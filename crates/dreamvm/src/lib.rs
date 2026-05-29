@@ -1681,7 +1681,46 @@ mod tests {
             .expect("b1b_sup_app.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_app_driver"))
             .expect("b1b_app_driver.beam must load");
+        // Task #54 teardown fixtures (registers the top supervisor so the
+        // driver can monitor the tree across application:stop/1).
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_teardown_app"))
+            .expect("b1b_teardown_app.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_teardown_driver"))
+            .expect("b1b_teardown_driver.beam must load");
         vm
+    }
+
+    #[test]
+    fn b1b_application_stop_tears_supervision_tree_down() {
+        // Task #54 (1): application:stop/1 must tear the WHOLE tree down (the
+        // application master, its top supervisor, and the child gen_server),
+        // not merely deregister the controller record. Pre-fix, stop/1 only
+        // called application_controller:stop_application (dropping the running
+        // record) and left the master + supervisor + child ALIVE -- a process
+        // and resource leak per stop/start cycle (Phoenix code-reload + test
+        // suites stop/restart apps repeatedly).
+        //
+        // The driver boots b1b_teardown_app (a spawning-supervisor callback that
+        // registers its top supervisor), MONITORS both the supervisor and its
+        // child gen_server, calls application:stop/1, and only returns `pass`
+        // once BOTH deliver a {'DOWN', ...} -- i.e. the tree actually died.
+        // (The existing b1b_app_driver only checks which_applications, so it
+        // could not catch this leak.)
+        let vm = build_b1b_application_vm();
+        let result = vm
+            .run_scheduled("b1b_teardown_driver", "run", &[])
+            .expect("b1b_teardown_driver:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "b1b_teardown_driver:run/0 must return `pass` (application:stop \
+                 killed the master, top supervisor, AND child gen_server), got: {result:?}"
+            );
+        } else {
+            panic!("b1b_teardown_driver:run/0 must return atom `pass`, got: {result:?}");
+        }
     }
 
     #[test]

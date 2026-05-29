@@ -948,6 +948,27 @@ fn resolve_hibernate3(
     }
 }
 
+/// Load an `AcOutcome::Redirect`'s synthesised args into `X[0..n]` and clear
+/// the X registers above them (task #54 (4)).
+///
+/// The controller synthesises the `boot/4` argument vector (it is NOT already
+/// laid out by a `CallExt` opcode the way an ordinary inter-module call's args
+/// are), so the redirect must place the args itself. Clearing `X[n..]` to nil
+/// is for consistency with a fresh function entry: `boot/4` allocates its own
+/// Y frame and reads only `X[0..4]`, so stale upper X registers are benign
+/// today, but leaving caller-leftover terms in registers the callee never reads
+/// is a latent footgun (a future `boot` arity bump, or a GC root walk over the
+/// register file, would observe stale values). One nil-fill keeps the redirect
+/// register state identical to what a real call boundary produces.
+fn load_redirect_args<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, args: &[Term]) {
+    for (i, a) in args.iter().enumerate() {
+        process.x_regs[i] = a.clone();
+    }
+    for reg in process.x_regs.iter_mut().skip(args.len()) {
+        *reg = Term(Repr::Nil);
+    }
+}
+
 /// Perform the `erlang:hibernate/3` stack discard and resume-context setup.
 ///
 /// Mirrors OTP `erts_hibernate` (`beam_common.c`): the call stack is discarded
@@ -1150,11 +1171,25 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
         ("stop_application", 1) => {
             let name = atom_name_of(&args[0])?;
             let ctrl = ctx.application.as_mut().unwrap();
-            // Deregister; OTP also shuts the master/top-sup down. The link to
-            // the controller means the top supervisor will receive the exit on
-            // a full implementation; B1 records the deregistration so
-            // which_applications no longer lists it. Returns ok per OTP.
-            ctrl.stop_application(&name);
+            // Deregister the controller `running` record, then SHUT THE TREE
+            // DOWN. Task #54 (1): `stop_application` returns the deregistered
+            // record (master pid); we deliver `exit(Master, shutdown)` so the
+            // application master tears its top supervisor (and the whole tree:
+            // gen_servers, ETS owners, sockets) down -- otherwise the tree
+            // leaks past every stop/start cycle. OTP `stop_application` ->
+            // `spawn_stopper` -> `application_master:stop/1`
+            // (`application_controller.erl:856`, `application_master.erl:67`):
+            // the master's `{stop}` handler runs `terminate/2` (shuts the
+            // child) before exiting (`application_master.erl:227,238`). DREAM's
+            // master is a BEAM process (`dreamvm_app_master`); we mirror this by
+            // delivering the shutdown exit signal it converts into a tree
+            // teardown (the `{'EXIT', Controller, shutdown}` clause in
+            // `dreamvm_app_master:main_loop/2`).
+            if let Some(stopped) = ctrl.stop_application(&name)
+                && let Some(master) = stopped.master
+            {
+                deliver_shutdown_to_master(ctx, &master);
+            }
             Some(AcOutcome::Value(ok()))
         }
         ("start_application", 2) => {
@@ -1321,6 +1356,34 @@ fn handle_start_application<P: SchedulingPolicy>(
     }
 }
 
+/// Deliver `exit(Master, shutdown)` to an application master, FROM the
+/// controller, so the master's `{'EXIT', Controller, Reason}` clause fires and
+/// it tears its supervision tree down (task #54). Used by `stop_application`
+/// and the node-teardown sweep.
+///
+/// The signal is enqueued (not applied synchronously) and the master is added
+/// to `signal_wakeups` so the scheduler wakes it -- the same path `exit/2`
+/// uses (`do_exit_2`). The `from` pid is the controller so the master can tell
+/// a controller-initiated stop from a transient application-group exit (OTP's
+/// `application_master:main_loop/2` keys on `Parent`, the controller). OTP:
+/// `application_controller.erl` `spawn_stopper` -> `application_master:stop/1`.
+fn deliver_shutdown_to_master(ctx: &mut ProcessBifCtx<'_>, master: &erly_symbols::Pid) {
+    let shutdown = Term::atom(erly_symbols::Atom::from_utf8(b"shutdown").expect("atom"));
+    let from = {
+        let ctrl = ctx.application.as_ref().expect("controller present");
+        dreamvm_term::Pid::new(ctrl.controller_pid().clone())
+    };
+    if let Some(master_proc) = ctx.table.get_mut(master) {
+        master_proc.push_signal(Signal::Exit {
+            from,
+            reason: dreamvm_process::ExitReason::Abnormal(shutdown),
+            link_exit: false,
+            normal_kills: false,
+        });
+        ctx.signal_wakeups.push(master.clone());
+    }
+}
+
 /// `application_controller:register_started/4` (B1b). Called by
 /// `dreamvm_app_master:master_init/5` once the callback `Mod:start/2` returned
 /// `{ok, SupPid}`. Records the started application against the controller and
@@ -1361,13 +1424,23 @@ fn handle_register_started(
     let master_pid = master.inner().clone();
     let top_sup_pid = top_sup.inner().clone();
 
-    // Link the master to the controller so the controller observes the master's
-    // exit (the scheduler applies the start-type policy on that exit signal).
-    let controller_pid = {
-        let ctrl = ctx.application.as_ref().expect("controller present");
-        ctrl.controller_pid().clone()
-    };
-    ctx.table.link(&controller_pid, &master_pid);
+    // Task #54 (3): DREAM does NOT link the master to the controller. The
+    // controller is a TASKLESS placeholder process (no run loop, no gen_server
+    // body), so it cannot drain a signal queue. Linking would cascade every
+    // abnormal master exit (and, under a `max_restarts` storm, every cascading
+    // link/monitor signal) into that placeholder's queue, which grows unbounded
+    // and is never read.
+    //
+    // The link was decorative for the exit policy from the start:
+    // `Scheduler::apply_app_master_exit_policy` scans the controller's `started`
+    // list BY MASTER PID on every process exit (`master_exited`), so node-down
+    // does not depend on the link. We drop the link and keep the scan -- the
+    // BEAM-faithful choice given DREAM's controller is not OTP's `gen_server`
+    // loop. OTP's controller IS a gen_server: it `spawn_link`s the master
+    // (`application_master.erl:159`) and processes the resulting `{'EXIT', ...}`
+    // in `handle_info` (`application_controller.erl:1230`). When DREAM grows a
+    // real controller process with a run loop, restore the link and drive the
+    // policy from its `handle_info` instead of the by-pid scan.
 
     let ctrl = ctx.application.as_mut().expect("controller present");
     ctrl.record_started(&app, start_type, master_pid, top_sup_pid);
@@ -2806,9 +2879,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 return_ip: process.ip + 1,
                                 return_module: Some(Arc::clone(&cur_module)),
                             });
-                            for (i, a) in args.into_iter().enumerate() {
-                                process.x_regs[i] = a;
-                            }
+                            load_redirect_args(process, &args);
                             cur_module = redir_mod;
                             process.ip = entry_ip;
                         }
@@ -3499,9 +3570,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             // WITHOUT pushing a frame (the caller tail-called
                             // start_application/2, so boot/4 returns directly to
                             // start_application's caller).
-                            for (i, a) in args.into_iter().enumerate() {
-                                process.x_regs[i] = a;
-                            }
+                            load_redirect_args(process, &args);
                             cur_module = redir_mod;
                             process.ip = entry_ip;
                         }
@@ -11495,6 +11564,83 @@ mod tests {
         assert!(
             result.is_ok(),
             "bs_set_position at exact bit_len must succeed; got {result:?}"
+        );
+    }
+
+    /// Task #54 (3): `register_started/4` must NOT link the master to the
+    /// taskless `application_controller` placeholder. The placeholder has no run
+    /// loop and never drains its signal queue, so a link would cascade an inert
+    /// exit signal into it on every master death -- under a `max_restarts`
+    /// storm (temporary apps repeatedly start + crash), that queue grows
+    /// unbounded.
+    ///
+    /// This drives a simulated storm: register N masters, then `exit_process`
+    /// each (an abnormal death). With the link present (pre-fix) the controller
+    /// placeholder would accrue one Exit signal per death; with the link dropped
+    /// it accrues none. We assert the controller's signal queue stays empty.
+    #[test]
+    fn register_started_does_not_flood_controller_placeholder_under_restart_storm() {
+        use dreamvm_atom_table::AtomTable as AtTable;
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtTable::default());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+
+        // The application_controller placeholder: a registered, taskless process.
+        let controller_pid = process_table.spawn(SpawnOpts::default());
+        let mut controller =
+            dreamvm_application::ApplicationController::new(controller_pid.clone());
+
+        let process_bif_table = ProcessBifTable::new();
+        let perm = Term(Repr::Atom(atom_table.intern("permanent").unwrap()));
+
+        // Simulate a restart storm: 200 temporary-app masters start (register)
+        // then die. Pre-fix, each death cascaded an exit signal into the
+        // controller via the master<->controller link.
+        let mut masters = Vec::new();
+        for _ in 0..200 {
+            let master_erl = process_table.spawn(SpawnOpts::default());
+            let master = Term(Repr::Pid(dreamvm_term::Pid::new(master_erl.clone())));
+            let sup = master.clone();
+            let app = Term(Repr::Atom(atom_table.intern("stormapp").unwrap()));
+
+            let mut ctx = ProcessBifCtx {
+                table: &mut process_table,
+                process_bif_table: &process_bif_table,
+                atom_table: &atom_table,
+                spawn_requests: Vec::new(),
+                wakeups: Vec::new(),
+                signal_wakeups: Vec::new(),
+                lists_ho_bif_table: None,
+                maps_ho_bif_table: None,
+                ets_bif_table: None,
+                ets_registry: None,
+                ets_ho_bif_table: None,
+                module_table: None,
+                application: Some(&mut controller),
+            };
+            handle_register_started(&mut ctx, &app, &perm, &master, &sup)
+                .expect("register_started must succeed");
+            masters.push(master_erl);
+        }
+
+        // Now kill every master (the abnormal-exit storm).
+        for master_erl in &masters {
+            process_table.exit_process(master_erl, ExitReason::Abnormal(Term::from(1i64)));
+        }
+
+        // The controller placeholder must have ZERO queued signals: with the
+        // link dropped, no master death enqueues into its undrainable queue.
+        let controller_proc = process_table
+            .get(&controller_pid)
+            .expect("controller placeholder must exist");
+        assert_eq!(
+            controller_proc.signal_queue.len(),
+            0,
+            "the taskless controller placeholder must not accumulate exit signals \
+             under a restart storm (the master<->controller link is dropped)"
         );
     }
 }

@@ -451,6 +451,28 @@ impl ApplicationController {
         }
     }
 
+    /// Node teardown: deregister every running application and return their
+    /// masters in REVERSE start order (newest-started first), each paired with
+    /// its name. The caller (`Scheduler`) then `exit(Master, shutdown)`s each so
+    /// every application tree is torn down orderly before the VM goes down.
+    ///
+    /// OTP `application_controller:terminate/2`
+    /// (`application_controller.erl:1263`) walks `S#state.running` -- which is
+    /// built newest-first (`keyreplaceadd` prepends, `:1490`) -- and
+    /// `exit(Id, shutdown)`s each master. DREAM stores `started` in start order
+    /// (it pushes), so reversing it yields OTP's newest-first teardown order.
+    /// Library applications (no master) are skipped, matching OTP's
+    /// `is_pid(Id)` guard.
+    pub fn drain_running_masters(&mut self) -> Vec<(String, ErlPid)> {
+        let drained: Vec<(String, ErlPid)> = self
+            .started
+            .drain(..)
+            .rev()
+            .filter_map(|s| s.master.map(|m| (s.name, m)))
+            .collect();
+        drained
+    }
+
     /// An application master process exited. Find the started app whose master
     /// is `master`, deregister it, and return `(app_name, node_down)`:
     /// `node_down` is `true` if the start type takes the node down. Returns

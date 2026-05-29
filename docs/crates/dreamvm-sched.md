@@ -374,6 +374,18 @@ process correctness fixture with C BEAM differential).
 
 ## BEAM-compat deviations
 
+- **Node-down teardown sweep (task #54).** When an application master exit takes
+  the node down, `apply_app_master_exit_policy` drives a controller teardown
+  pass before the verdict is surfaced: `deliver_node_teardown` `exit(Master,
+  shutdown)`s every remaining running master (newest-started first), and
+  `run`/`run_entry` keep draining the pool so each app tree tears down (orderly
+  `terminate/1`) before `NodeTerminated` is reported. Mirrors OTP
+  `application_controller:terminate/2` (`application_controller.erl:1263`).
+  `run`/`run_entry` no longer return on the *first* `NodeTerminated`; they record
+  the first reason, drain, then surface it. See `docs/crates/dreamvm-application.md`
+  (the "Teardown" section) for the full path and the minor residual divergence
+  (shutdown-func / shutdown-timeout hooks not modelled).
+
 - **Normal/Low fairness ratio (fixed).** `PriorityQueue` now merges Low
   into the Normal queue with a per-entry `schedule_count` and follows C
   BEAM's `check_requeue_process` 1:8 rotation (`erl_process.c:3953-3971`,

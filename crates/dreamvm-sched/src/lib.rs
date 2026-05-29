@@ -885,6 +885,18 @@ impl Scheduler {
         if !down {
             return None;
         }
+        // Task #54 (2): the node is going down. Before surfacing it, drive a
+        // controller teardown pass -- `exit(Master, shutdown)` EVERY remaining
+        // running application master, newest-started first. OTP's controller
+        // `terminate/2` does exactly this: it walks `S#state.running` and
+        // `exit(Id, shutdown)`s each master so each app gets an orderly
+        // teardown (`terminate/1` -> graceful socket close, PubSub deregister)
+        // before the VM dies (`application_controller.erl:1263`). Without this,
+        // DREAM left every other app's tree alive in the about-to-die VM -- a
+        // real BEAM-compat gap on the crash-handling path. The signals are
+        // enqueued + the masters woken; the `run`/`run_entry` drain loop then
+        // runs the teardown before surfacing `NodeTerminated`.
+        self.deliver_node_teardown();
         // OTP {application_terminated, AppName, Reason} -- the term the
         // controller `{stop, ...}`s on (application_controller.erl:1251).
         let atom = |s: &str| {
@@ -897,6 +909,43 @@ impl Scheduler {
             atom(&app_name),
             reason_term.clone(),
         ])))
+    }
+
+    /// Deliver `exit(Master, shutdown)` to every remaining running application
+    /// master (newest-started first), so each application tree is torn down
+    /// before the node goes down. The exiting master that triggered node-down
+    /// has already been removed by `master_exited`, so this drains the rest.
+    ///
+    /// Mirrors the interpreter's `deliver_shutdown_to_master`: the signal is
+    /// enqueued FROM the controller (so the master's `{'EXIT', Controller, _}`
+    /// teardown clause fires) and the master is woken if parked. OTP:
+    /// `application_controller:terminate/2` (`application_controller.erl:1263`).
+    fn deliver_node_teardown(&mut self) {
+        let masters = self.application_controller.drain_running_masters();
+        if masters.is_empty() {
+            return;
+        }
+        let controller = self.application_controller.controller_pid().clone();
+        let from = dreamvm_term::Pid::new(controller);
+        let shutdown = Term(dreamvm_term::Repr::Atom(
+            self.atom_table.intern("shutdown").expect("atom table cap"),
+        ));
+        for (_app, master) in masters {
+            if let Some(master_proc) = self.table.get_mut(&master) {
+                master_proc.push_signal(dreamvm_process::Signal::Exit {
+                    from: from.clone(),
+                    reason: ExitReason::Abnormal(shutdown.clone()),
+                    link_exit: false,
+                    normal_kills: false,
+                });
+                // Wake the (parked, in its main_loop receive) master so it
+                // drains the shutdown signal and tears its tree down.
+                if master_proc.status == ProcessStatus::Waiting {
+                    master_proc.status = ProcessStatus::Runnable;
+                    self.pool.wake(master.clone());
+                }
+            }
+        }
     }
 
     /// Drain pending wakeups from `ProcessTable` into the run pool.
@@ -1309,15 +1358,26 @@ impl Scheduler {
     /// Use `run_one()` directly when you need to observe individual process
     /// exits or exceptions before the pool drains.
     pub fn run(&mut self) -> RunResult {
+        // Task #54 (2): once node-down is determined, we do NOT return
+        // immediately. `apply_app_master_exit_policy` has enqueued
+        // `exit(Master, shutdown)` to every remaining running master; we keep
+        // draining so those teardown trees actually run (each app gets its
+        // orderly `terminate/1`) before surfacing the termination. The FIRST
+        // node-down reason wins; a master dying during teardown does not
+        // overwrite it.
+        let mut node_termination: Option<Term> = None;
         loop {
             match self.run_one() {
                 RunResult::Drained => {
                     // Run queue empty: park on the next timer if one is pending,
                     // otherwise the system is genuinely idle.
-                    if self.park_until_next_timer() {
+                    if node_termination.is_none() && self.park_until_next_timer() {
                         continue;
                     }
-                    return RunResult::Drained;
+                    return match node_termination {
+                        Some(reason) => RunResult::NodeTerminated(reason),
+                        None => RunResult::Drained,
+                    };
                 }
                 // v0.3: scheduler will detect yield mid-run; re-enqueue
                 // is handled by run_one; just continue driving.
@@ -1331,9 +1391,15 @@ impl Scheduler {
                 // matching message (via ProcessTable::send + Pool::wake).
                 RunResult::Waiting(_) => continue,
                 // B1b: a permanent/transient app's master died and the
-                // start-type policy takes the node down. Stop driving and
-                // surface it; a real node maps this to VM shutdown.
-                nt @ RunResult::NodeTerminated(_) => return nt,
+                // start-type policy takes the node down. Record the reason and
+                // keep draining so the controller teardown sweep runs; surface
+                // it once the pool empties.
+                RunResult::NodeTerminated(reason) => {
+                    if node_termination.is_none() {
+                        node_termination = Some(reason);
+                    }
+                    continue;
+                }
             }
         }
     }
@@ -1355,6 +1421,10 @@ impl Scheduler {
     /// Full link propagation is a v0.3 concern.
     pub fn run_entry(&mut self, entry_pid: &ErlPid) -> Result<Term, InterpError> {
         let mut entry_result: Option<Term> = None;
+        // Task #54 (2): a node-down verdict enqueues `exit(Master, shutdown)` to
+        // the remaining masters; keep draining so the teardown trees run, then
+        // surface the termination once the pool empties. The first reason wins.
+        let mut node_termination: Option<Term> = None;
         loop {
             match self.run_one() {
                 RunResult::Drained => {
@@ -1362,8 +1432,15 @@ impl Scheduler {
                     // entry process is parked in `receive ... after T`), park on
                     // the nearest deadline and loop -- the next `run_one` expires
                     // it and wakes the parked process (A4).
-                    if self.park_until_next_timer() {
+                    if node_termination.is_none() && self.park_until_next_timer() {
                         continue;
+                    }
+                    // Node went down: surface it as an exit-class exception
+                    // carrying the `{application_terminated, App, Reason}` term.
+                    if let Some(reason) = node_termination {
+                        return Err(InterpError::Exception(dreamvm_error::Exception::exit(
+                            reason,
+                        )));
                     }
                     // Pool exhausted with no pending timers. Return the entry
                     // process's result if it exited. Reaching here without the
@@ -1409,14 +1486,16 @@ impl Scheduler {
                 }
                 RunResult::Yielded(_) => continue,
                 RunResult::Waiting(_) => continue,
-                // B1b: the node went down (a permanent/transient app's master
-                // died). Surface it as an exit-class exception carrying the
-                // `{application_terminated, App, Reason}` term so the driving
-                // call returns an error rather than silently draining.
+                // B1b / task #54 (2): the node went down (a permanent/transient
+                // app's master died). Record the reason and keep draining so the
+                // controller teardown sweep runs (every remaining app gets its
+                // orderly `terminate/1`); surface it as an exit-class exception
+                // once the pool empties.
                 RunResult::NodeTerminated(reason) => {
-                    return Err(InterpError::Exception(dreamvm_error::Exception::exit(
-                        reason,
-                    )));
+                    if node_termination.is_none() {
+                        node_termination = Some(reason);
+                    }
+                    continue;
                 }
             }
         }
@@ -1816,6 +1895,91 @@ mod tests {
         assert!(
             matches!(result, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &entry),
             "temporary master exit must be a normal Exited, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn node_down_tears_down_every_other_running_master() {
+        // Task #54 (2): when a permanent app's master exit takes the node down,
+        // the scheduler drives a controller teardown pass -- exit(Master,
+        // shutdown) for EVERY OTHER running master -- before surfacing
+        // NodeTerminated, mirroring OTP application_controller:terminate/2
+        // (application_controller.erl:1263). Pre-fix the other apps were left
+        // alive in the about-to-die VM.
+        use dreamvm_application::StartType;
+        let atom_table = AtomTable::default();
+        let (module, _func_idx) = trivial_module(&atom_table, "permmaster", 0);
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // A second, still-running app whose master is parked in its main_loop
+        // receive: a table-only process (no runnable Task), standing in for a
+        // master blocked awaiting messages. The teardown must enqueue a shutdown
+        // exit signal into it. (We use a table-only process so the unit harness
+        // never tries to drive it -- a real parked master is likewise off the
+        // run queue.)
+        let other_master = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&other_master)
+            .unwrap()
+            .status = ProcessStatus::Waiting;
+
+        // The permanent app whose master we will drive to exit.
+        let perm_master = sched.spawn(
+            module.clone(),
+            EntryPoint {
+                function: sched.atom_table.intern("run").unwrap(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        {
+            let (ctrl, _ets) = sched.application_env_mut();
+            ctrl.record_started(
+                "other",
+                StartType::Temporary,
+                other_master.clone(),
+                other_master.clone(),
+            );
+            ctrl.record_started(
+                "perm",
+                StartType::Permanent,
+                perm_master.clone(),
+                perm_master.clone(),
+            );
+        }
+
+        // Drive only the permanent master: it returns normally -> node down.
+        // (We call run_one directly so the parked `other_master` -- which has no
+        // real loop -- is not driven; we inspect its signal queue afterwards.)
+        let perm_slot = loop {
+            match sched.run_one() {
+                RunResult::NodeTerminated(reason) => break reason,
+                RunResult::Drained => panic!("expected NodeTerminated before drain"),
+                _ => continue,
+            }
+        };
+        assert!(
+            matches!(&perm_slot.0, dreamvm_term::Repr::Tuple(e)
+                if matches!(&e[0].0, dreamvm_term::Repr::Atom(a)
+                    if a.atom().as_str() == "application_terminated")),
+            "node-down reason must be application_terminated, got {perm_slot:?}"
+        );
+
+        // The other app's master must have a shutdown exit signal enqueued by
+        // the teardown sweep (it would drain it at its next receive and tear its
+        // own tree down).
+        let other = sched.process_table().get(&other_master).unwrap();
+        assert!(
+            !other.signal_queue.is_empty(),
+            "the other running master must have a teardown exit signal enqueued"
+        );
+        // Both apps are deregistered (drain_running_masters cleared `started`,
+        // master_exited removed the permanent one).
+        let (ctrl, _ets) = sched.application_env_mut();
+        assert!(
+            !ctrl.is_running("other") && !ctrl.is_running("perm"),
+            "node teardown must deregister every running application"
         );
     }
 

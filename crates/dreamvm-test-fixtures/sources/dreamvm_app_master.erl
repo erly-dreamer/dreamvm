@@ -97,15 +97,21 @@ init_loop(Master) ->
 master_init(Caller, App, Mod, Type, Args) ->
     process_flag(trap_exit, true),
     Result = (catch apply(Mod, start, [Type, Args])),
+    %% The controller is the master's "parent" in OTP's main_loop sense: an
+    %% exit signal FROM the controller (delivered by application:stop/1 or the
+    %% node-teardown sweep as exit(Master, shutdown)) means "shut the tree down"
+    %% and is handled by terminate/2, not ignored like a transient child exit.
+    %% Resolve it once here (whereis is stable for the master's lifetime).
+    Controller = whereis(application_controller),
     case Result of
         {ok, SupPid} when is_pid(SupPid) ->
             application_controller:register_started(App, Type, self(), SupPid),
             Caller ! {ack, self(), ok},
-            main_loop(SupPid);
+            main_loop(Controller, SupPid);
         {ok, SupPid, _AppState} when is_pid(SupPid) ->
             application_controller:register_started(App, Type, self(), SupPid),
             Caller ! {ack, self(), ok},
-            main_loop(SupPid);
+            main_loop(Controller, SupPid);
         {error, Reason} ->
             %% Callback explicitly returned an error: exit with that reason; the
             %% caller's init_loop returns {error, Reason}.
@@ -117,15 +123,32 @@ master_init(Caller, App, Mod, Type, Args) ->
     end.
 
 %% The master main loop, linked to the supervisor. Mirrors
-%% application_master:main_loop/2 (line 185): on the supervisor's EXIT, exit
-%% with the same reason so the controller's link (and DREAM's scheduler-side
-%% start-type policy) observes it.
-main_loop(SupPid) ->
+%% application_master:main_loop/2 (line 185):
+%%   - {'EXIT', SupPid, Reason}: the top supervisor died on its own (a crash or
+%%     reached_max_restart_intensity); exit with the same reason so the
+%%     scheduler-side start-type policy observes it (a permanent app takes the
+%%     node down). OTP's {'EXIT', Child, Reason} clause (line 192).
+%%   - {'EXIT', Controller, Reason}: the controller asked us to stop
+%%     (application:stop/1 -> exit(Master, shutdown), or the node-teardown
+%%     sweep). Tear the supervision tree down (exit(SupPid, shutdown)) and exit
+%%     with the requested reason. OTP's {'EXIT', Parent, Reason} ->
+%%     terminate(Reason, State) clause (line 190); terminate/2 shuts the child
+%%     before exiting (application_master.erl:238).
+%%   - any other {'EXIT', _, _}: a non-top-supervisor link death (an
+%%     application-group member); log-and-continue, as OTP does (line 196).
+main_loop(Controller, SupPid) ->
     receive
         {'EXIT', SupPid, Reason} ->
             exit(Reason);
+        {'EXIT', Controller, Reason} ->
+            %% Controller-initiated teardown: shut the supervision tree down,
+            %% then exit. The supervisor's `shutdown` exit cascades to its
+            %% children (the gen_servers, ETS-owning procs, sockets), so the
+            %% whole tree dies rather than leaking past the application stop.
+            exit(SupPid, shutdown),
+            exit(Reason);
         {'EXIT', _Other, _Reason} ->
-            main_loop(SupPid);
+            main_loop(Controller, SupPid);
         _ ->
-            main_loop(SupPid)
+            main_loop(Controller, SupPid)
     end.

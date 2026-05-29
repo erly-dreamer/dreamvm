@@ -107,6 +107,11 @@ static B1B_APP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_app_driver.b
 // link death and return {error, _} rather than faulting the booting process.
 static B1B_BADBOOT_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1b_badboot_app.beam");
 static B1B_BADBOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_badboot_driver.beam");
+// Task #54 application teardown: a spawning-supervisor callback that registers
+// its top supervisor (b1b_top_sup) so the driver can monitor the tree across
+// application:stop/1, proving stop tears the master + supervisor + child down.
+static B1B_TEARDOWN_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1b_teardown_app.beam");
+static B1B_TEARDOWN_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_teardown_driver.beam");
 
 // ---------------------------------------------------------------------------
 // v0.4 A1a opcode-coverage fixtures.
@@ -295,6 +300,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "b1b_app_driver" => B1B_APP_DRIVER_BEAM,
         "b1b_badboot_app" => B1B_BADBOOT_APP_BEAM,
         "b1b_badboot_driver" => B1B_BADBOOT_DRIVER_BEAM,
+        "b1b_teardown_app" => B1B_TEARDOWN_APP_BEAM,
+        "b1b_teardown_driver" => B1B_TEARDOWN_DRIVER_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
         "function_clause_test" => FUNCTION_CLAUSE_TEST_BEAM,
@@ -388,6 +395,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "b1b_badboot_app",
         "b1b_badboot_driver",
         "b1b_sup_app",
+        "b1b_teardown_app",
+        "b1b_teardown_driver",
         "bignum_arith",
         "bignum_inline",
         "bignum_literal",
@@ -600,6 +609,8 @@ mod tests {
             "b1b_badboot_app",
             "b1b_badboot_driver",
             "b1b_sup_app",
+            "b1b_teardown_app",
+            "b1b_teardown_driver",
             "bignum_arith",
             "bignum_literal",
             "compare",

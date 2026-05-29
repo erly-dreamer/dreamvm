@@ -167,11 +167,11 @@ the controller now starts the callback in its **own process**:
   park and resume normally.
 - On `{ok, SupPid}` the master calls `application_controller:register_started(
   App, Type, MasterPid, SupPid)` -- a second intercept that records the started
-  app and LINKS the master to the controller -- then acks the caller (so
-  `start_application/2` returns `ok`) and enters its main loop linked to the
-  supervisor. This mirrors `application_master:init/3` ->
-  `gen_server:cast({application_started, ...})` (`application_master.erl:143`,
-  `application_controller.erl:993`).
+  app -- then acks the caller (so `start_application/2` returns `ok`) and enters
+  its main loop linked to the supervisor. This mirrors `application_master:init/3`
+  -> `gen_server:cast({application_started, ...})` (`application_master.erl:143`,
+  `application_controller.erl:993`). (`register_started` does **not** link the
+  master to the controller -- see the teardown section below for why.)
 
 The start-type exit policy is now **live**, wired scheduler-side. The master is
 linked to the controller; when it exits (e.g. the top supervisor crashed and the
@@ -184,20 +184,58 @@ maps that to VM shutdown. This mirrors
 `application_controller:handle_info({'EXIT', Pid, Reason})`
 (`application_controller.erl:1230`).
 
-> **Note for whoever makes the controller a real process.** The
-> master<->controller link established by `register_started/4` is currently
-> *decorative* for the exit policy: `apply_app_master_exit_policy` scans the
-> `started` list by master pid on *every* process exit, so node-down does not
-> depend on the link. The link only enqueues an (inert) exit signal into the
-> controller's **taskless, non-runnable placeholder** process -- safe today
-> purely because `Pool::wake` skips a process with no Task. If a future chunk
-> gives the controller a real Task (an `application_controller` `gen_server`
-> loop), that link would start cascading abnormal master exits *into* it.
-> Revisit the link then -- either have the controller's loop handle the
-> `{'EXIT', ...}` (the OTP shape) and drive the policy from there, or keep the
-> by-master-pid scan and drop the link. The link is kept now (not dropped)
-> because it is the OTP-faithful structure and the controller-as-process work is
-> a known later step; the scan is the actual mechanism.
+### Teardown: stop/1 and node-down shut the tree (task #54)
+
+Both teardown paths now actually kill the supervision tree, not just drop the
+controller record:
+
+- **`application:stop/1`.** The `stop_application/1` intercept deregisters the
+  `running` record (returning the master pid) and then delivers
+  `exit(MasterPid, shutdown)` *from the controller*. The master's
+  `dreamvm_app_master:main_loop/2` has a `{'EXIT', Controller, Reason}` clause
+  that `exit(SupPid, shutdown)`s its top supervisor (cascading to the
+  gen_servers / ETS owners / sockets under it) and then exits -- so the whole
+  tree dies. Mirrors OTP `stop_application` -> `spawn_stopper` ->
+  `application_master:stop/1` -> `terminate/2` (which shuts the child before the
+  master exits: `application_controller.erl:856,1451,1470`,
+  `application_master.erl:67,227,238`). Pre-fix, stop only removed the record
+  and left the master + supervisor + children alive -- a process/resource leak
+  per stop/start cycle.
+
+- **Node-down (`NodeTerminated`).** Before surfacing a node-down verdict, the
+  scheduler drives a controller teardown pass: `exit(Master, shutdown)` for
+  **every remaining running master**, newest-started first (DREAM stores
+  `started` in start order and reverses it, matching OTP's newest-first
+  `running` list). The `run`/`run_entry` drain loops keep running until the pool
+  empties so each app's tree actually tears down (orderly `terminate/1`) before
+  the termination is reported. Mirrors OTP `application_controller:terminate/2`
+  (`application_controller.erl:1263`), which walks `S#state.running` and
+  `exit(Id, shutdown)`s each master.
+
+  **Residual divergence (minor):** the `{application_terminated, App, Reason}`
+  term DREAM surfaces carries the master's actual exit reason term (`normal` for
+  a permanent app's clean exit, `{bad_return, Other}` for a bad callback return,
+  the supervisor's reason for a crash) -- which matches OTP's
+  `{stop, {application_terminated, AppName, Reason}}` shape
+  (`application_controller.erl:1251`). The shutdown-func / shutdown-timeout
+  hooks OTP's `terminate/2` consults (`kernel` env `shutdown_func` /
+  `shutdown_timeout`) are not modelled; DREAM exits the masters with a fixed
+  `shutdown` and does not monitor-and-wait with a kill-after-timeout fallback
+  (the single-scheduler drain loop runs each teardown to completion instead).
+
+> **No master<->controller link (task #54 (3)).** DREAM's
+> `apply_app_master_exit_policy` scans the `started` list *by master pid* on
+> every process exit, so node-down never depended on a link. Earlier B1b kept a
+> decorative master<->controller link "for OTP fidelity"; that was a latent leak:
+> the controller is a **taskless, non-runnable placeholder** with no run loop to
+> drain a signal queue, so the link enqueued an inert exit signal into it on
+> every master death -- under a `max_restarts` storm (temporary apps repeatedly
+> start + crash) that queue grows unbounded. The link is now **dropped**:
+> `register_started/4` records the start without linking. The by-master-pid scan
+> is the actual mechanism. When a future chunk gives the controller a real Task
+> (an `application_controller` `gen_server` loop), restore the link and drive the
+> policy from its `handle_info({'EXIT', ...})` (the OTP shape,
+> `application_controller.erl:1230`) instead of the scan.
 
 Production note: the boot path resolves `dreamvm_app_master` from the loaded
 module table, surfacing `undef` (loud) if it is absent. Auto-preloading the
@@ -222,7 +260,9 @@ path (D1); tests load it explicitly alongside the other behaviour fixtures.
       `dreamvm-code-server` (D1) territory; the boot uses the in-memory
       `{application, Name, Keys}` resource term, which `application:load/1`
       accepts without disk I/O.
-- [x] `application:stop/1`, `which_applications/0`, `loaded_applications/0`,
+- [x] `application:stop/1` (tears the supervision tree down via
+      `exit(Master, shutdown)`, not just deregisters -- task #54),
+      `which_applications/0`, `loaded_applications/0`,
       `load/1,2`, `unload/1`, `is_running/1`, `get_env/2,3`, `set_env/3,4`,
       `unset_env/2`, `get_all_env/1`, `get_key/2`. (`get_key/2` covers the
       static `.app` keys B1 parses -- `description`/`vsn`/`applications`/`mod`/
