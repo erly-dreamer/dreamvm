@@ -164,6 +164,28 @@ pub struct ProcessBifCtx<'a> {
     /// `Mod:start/2` via `apply_fun` and feeds the result back through
     /// `ApplicationController::record_started`.
     pub application: Option<&'a mut dreamvm_application::ApplicationController>,
+    /// The node's runtime code server + search path (D1b).
+    ///
+    /// When `Some`, the dispatch loop intercepts `code:*` external calls
+    /// (`ensure_loaded/1`, `load_file/1`, `which/1`, `get_path/0`,
+    /// `add_path/1`, `add_paths/1`, `add_pathz/1`, `priv_dir/1`, `lib_dir/1`)
+    /// and routes them into this Rust registry -- the analogue of the `ets:*`
+    /// and `application_controller:*` interceptions. `None` disables the
+    /// interception (unit-test call paths with no code server).
+    ///
+    /// OTP runs `code` as the `code_server` gen_server; DREAM intercepts the
+    /// `code:*` API as native BIFs over the same registry the auto-load hook
+    /// uses, so a `code:ensure_loaded/1` call and an implicit
+    /// undefined-function auto-load share one code path + module table.
+    ///
+    /// Threaded as two flat borrows (matching the `ets_bif_table` /
+    /// `ets_registry` pairing) rather than a nested struct, so the lifetimes
+    /// stay covariant like the other `Option<&'a mut _>` fields. `None`
+    /// disables the `code:*` interception.
+    pub code_server: Option<&'a mut dreamvm_code_server::CodeServer>,
+    /// The ordered `ebin` search dirs for the `code:*` BIFs (paired with
+    /// `code_server`). `Some` together with `code_server` or both `None`.
+    pub code_path: Option<&'a mut dreamvm_code_server::CodePath>,
 }
 
 // ---------------------------------------------------------------------------
@@ -551,6 +573,36 @@ pub enum InterpError {
         /// hibernate full-sweep GC can root them.
         resume_args: Vec<Term>,
     },
+
+    /// A cross-module call/apply targeted a module that is not in the
+    /// `module_table`: the auto-load hook (D1b). This is NOT a fault and NOT yet
+    /// `undef`; it is the interpreter's analogue of OTP's
+    /// `error_handler:undefined_function/3` trap. The scheduler resolves
+    /// `module` on the code path, loads + registers it, then RE-RUNS the slot at
+    /// `resume_ip` (the SAME call instruction) so the now-loaded module
+    /// dispatches normally. Only if the code server cannot resolve the `.beam`
+    /// does the scheduler inject the real `undef` exception and re-run, so the
+    /// caller's `fail`/catch semantics apply unchanged.
+    ///
+    /// `resume_ip` is the offset of the call/apply instruction itself (NOT the
+    /// instruction after it): on resume the dispatch loop re-fetches and
+    /// re-executes that instruction, this time finding the module present.
+    ///
+    /// OTP: when the loader has no export for an MFA, the emulator calls
+    /// `error_handler:undefined_function(Module, Func, Args)`, which calls
+    /// `code:ensure_loaded(Module)` and, on success, re-applies the MFA
+    /// (`lib/kernel/src/error_handler.erl:undefined_function/3`). DREAM hoists
+    /// the `ensure_loaded` step to the scheduler (the code server lives at the
+    /// same layer but the interpreter does not depend on it) and re-runs the
+    /// instruction in place of re-applying.
+    #[error("module not loaded (auto-load): {module:?} (resume ip: {resume_ip})")]
+    ModuleNotLoaded {
+        /// The target module atom whose `.beam` must be resolved + loaded.
+        module: AtomIndex,
+        /// Instruction pointer to resume at after the module is loaded -- the
+        /// offset of the call/apply instruction itself, re-executed in place.
+        resume_ip: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -791,6 +843,23 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP source: `erts/emulator/beam/erl_process.h` (`freg` array on the
     /// process struct); `float_instrs.tab` reads/writes via the `fr` operand.
     pub fr_regs: Vec<f64>,
+    /// Auto-load failure hint (D1b).
+    ///
+    /// When the scheduler tries to satisfy an [`InterpError::ModuleNotLoaded`]
+    /// signal by resolving `<module>.beam` on the code path and FAILS (the file
+    /// does not exist -- OTP `{error, nofile}`), it records the module here and
+    /// re-runs the slot. On the re-run the dispatch loop, seeing the same module
+    /// still absent AND matching this hint, raises a real `error:undef` instead
+    /// of signalling `ModuleNotLoaded` again -- breaking the load/retry loop and
+    /// delivering the genuine undefined-function error through the process's
+    /// `fail`/catch machinery.
+    ///
+    /// This mirrors OTP's `error_handler:undefined_function/3`, which itself
+    /// raises `undef` after `code:ensure_loaded/1` fails (the trap handler is
+    /// the one that decides undef, not the call site). Cleared by the dispatch
+    /// loop once consumed, and by the scheduler on a successful load, so it
+    /// never leaks into an unrelated later call.
+    pub failed_autoload: Option<AtomIndex>,
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -1384,6 +1453,241 @@ fn deliver_shutdown_to_master(ctx: &mut ProcessBifCtx<'_>, master: &erly_symbols
     }
 }
 
+// ---------------------------------------------------------------------------
+// code:* interception (D1b)
+// ---------------------------------------------------------------------------
+
+/// Build an Erlang charlist (list of integer code points) from a Rust string.
+/// OTP's `code:which/1`, `code:get_path/0`, `code:lib_dir/1` etc. return file
+/// names as charlists (strings), matching `filename` conventions.
+fn charlist_from_str(s: &str) -> Term {
+    let mut acc = Term(Repr::Nil);
+    for ch in s.chars().rev() {
+        acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+    }
+    acc
+}
+
+/// Read an Erlang string/charlist OR atom argument into a Rust `String`.
+/// `code:add_path/1` accepts a directory string; `code:which/1`,
+/// `code:lib_dir/1`, `code:priv_dir/1` accept atoms (module/app names).
+fn term_to_path_string(term: &Term) -> Option<String> {
+    match &term.0 {
+        Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+        Repr::Nil | Repr::Cons(_) => term_to_string(term),
+        _ => None,
+    }
+}
+
+/// Intercept a `code:Func/Arity` external call and route it into the
+/// scheduler-owned [`dreamvm_code_server::CodeServer`] + `CodePath` in `ctx`
+/// (D1b). Returns `Some(Ok(term))` / `Some(Err(exc))` when the MFA is one we
+/// handle; `None` when `code` is not configured or the function is unrecognised
+/// (the dispatch loop then falls through -- which, for an unrecognised `code:*`,
+/// raises `undef` via the auto-load hook attempting and failing to find
+/// `code.beam`, the OTP-faithful "unknown function" outcome).
+///
+/// OTP runs `code` as the `code_server` gen_server (`lib/kernel/src/code.erl`
+/// delegates to `code_server.erl`); DREAM serves the same API natively over the
+/// one registry the implicit auto-load hook also uses. Loads land in the
+/// `CodeServer`; the dispatch `module_table` is mirrored lazily by the auto-load
+/// hook on the module's first cross-module call (the registry is authoritative).
+fn dispatch_code_bif<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    ctx: &mut ProcessBifCtx<'_>,
+    func_name: &str,
+    arity: u32,
+    bif_resolver: &impl dreamvm_ir::BifResolver,
+) -> Option<Result<Term, Exception>> {
+    // Both halves must be present for any `code:*` interception.
+    if ctx.code_server.is_none() || ctx.code_path.is_none() {
+        return None;
+    }
+
+    let args: Vec<Term> = (0..arity as usize)
+        .map(|i| process.x_regs[i].clone())
+        .collect();
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(elems));
+
+    // The module-name argument as an `erly_symbols::Atom` (for ensure_loaded /
+    // which / load_file). Returns the badarg outcome for a non-atom.
+    let module_atom = |t: &Term| -> Option<erly_symbols::Atom> {
+        match &t.0 {
+            Repr::Atom(a) => Some(a.atom().clone()),
+            _ => None,
+        }
+    };
+
+    match (func_name, arity) {
+        // code:ensure_loaded(Module) -> {module, Module} | {error, Reason}
+        // OTP: lib/kernel/src/code.erl ensure_loaded/1 -> code_server.
+        ("ensure_loaded", 1) | ("load_file", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let atom_table = ctx.atom_table;
+            let server = ctx.code_server.as_deref_mut().unwrap();
+            let path = ctx.code_path.as_deref().unwrap();
+            // code:load_file/1 forces a (re)load even if already loaded; but the
+            // common boot path is ensure_loaded, and a forced reload that lands
+            // an unpurged third generation is a `not_purged` error. For D1b the
+            // boot path only needs first-load semantics, which ensure_loaded
+            // provides for both (it short-circuits when already loaded). The
+            // distinction (load_file always reloads) is deferred until a hot
+            // reload path drives it through the BIF rather than the cluster 2PC.
+            let lower = |repr: &dreamvm_loader::ModuleRepr| {
+                dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
+            };
+            match server.ensure_loaded(&m, path, lower) {
+                Ok(_) => Some(Ok(tuple(vec![atom("module"), args[0].clone()]))),
+                Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
+                    Some(Ok(tuple(vec![atom("error"), atom("nofile")])))
+                }
+                Err(_) => Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
+            }
+        }
+        // code:which(Module) -> Filename | non_existing
+        // OTP: code.erl which/1 -> where_is_file. A loaded module resolves to
+        // its (recorded) path; we resolve on the path the same way.
+        ("which", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let path = ctx.code_path.as_deref().unwrap();
+            match path.which(&m) {
+                Some(p) => Some(Ok(charlist_from_str(&p.to_string_lossy()))),
+                None => Some(Ok(atom("non_existing"))),
+            }
+        }
+        // code:is_loaded(Module) -> {file, Loaded} | false
+        // OTP: code.erl is_loaded/1. DREAM has no recorded path string per
+        // module, so a loaded module reports `{file, ModuleNameCharlist}` as a
+        // best-effort non-`false` truthy value (the boot path only branches on
+        // loaded-vs-not).
+        ("is_loaded", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let server = ctx.code_server.as_deref().unwrap();
+            if server.is_loaded(&m) {
+                Some(Ok(tuple(vec![atom("file"), charlist_from_str(m.as_str())])))
+            } else {
+                Some(Ok(atom("false")))
+            }
+        }
+        // code:get_path() -> [Dir]
+        ("get_path", 0) => {
+            let path = ctx.code_path.as_deref().unwrap();
+            let dirs: Vec<Term> = path
+                .get_path()
+                .iter()
+                .map(|d| charlist_from_str(&d.to_string_lossy()))
+                .collect();
+            let mut acc = Term(Repr::Nil);
+            for d in dirs.into_iter().rev() {
+                acc = Term(Repr::Cons(Box::new((d, acc))));
+            }
+            Some(Ok(acc))
+        }
+        // code:add_path/1 / add_patha/1 (prepend); add_pathz/1 (append).
+        // OTP: code.erl add_path/1 == add_pathz/1; all return `true | {error,_}`.
+        ("add_path", 1) | ("add_pathz", 1) | ("add_patha", 1) => {
+            let Some(dir) = term_to_path_string(&args[0]) else {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            };
+            let path = ctx.code_path.as_deref_mut().unwrap();
+            if func_name == "add_patha" {
+                path.add_patha(dir);
+            } else {
+                path.add_pathz(dir);
+            }
+            Some(Ok(atom("true")))
+        }
+        // code:add_paths/1 / add_pathsz/1 / add_pathsa/1 -> ok
+        ("add_paths", 1) | ("add_pathsz", 1) | ("add_pathsa", 1) => {
+            let dirs: Vec<std::path::PathBuf> = proper_list_iter(&args[0])
+                .filter_map(|d| term_to_path_string(&d))
+                .map(std::path::PathBuf::from)
+                .collect();
+            let path = ctx.code_path.as_deref_mut().unwrap();
+            if func_name == "add_pathsa" {
+                // Prepend each, preserving order: insert in reverse.
+                for d in dirs.into_iter().rev() {
+                    path.add_patha(d);
+                }
+            } else {
+                path.add_paths(dirs);
+            }
+            Some(Ok(atom("ok")))
+        }
+        // code:lib_dir(App) -> Dir | {error, bad_name}
+        // Resolve via the app's ebin on the path: <App>/ebin -> strip /ebin.
+        // OTP returns the application's lib directory (the parent of ebin).
+        ("lib_dir", 1) => Some(Ok(lib_dir_outcome(ctx, &args[0], None))),
+        // code:lib_dir(App, SubDir) -> Dir/SubDir | {error, bad_name}
+        ("lib_dir", 2) => {
+            let sub = term_to_path_string(&args[1]);
+            Some(Ok(lib_dir_outcome(ctx, &args[0], sub.as_deref())))
+        }
+        // code:priv_dir(App) -> Dir/priv | {error, bad_name}
+        ("priv_dir", 1) => Some(Ok(lib_dir_outcome(ctx, &args[0], Some("priv")))),
+        _ => None,
+    }
+}
+
+/// Resolve `code:lib_dir(App[, Sub])` / `code:priv_dir(App)` against the code
+/// path: find the app's `<App>/ebin` (or `<App>-<vsn>/ebin`) dir on the path,
+/// take its parent as the lib dir, optionally append `Sub`. Returns a charlist
+/// path or `{error, bad_name}` (OTP's outcome when the app is not on the path).
+fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) -> Term {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let Some(app) = (match &app_term.0 {
+        Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+        _ => None,
+    }) else {
+        return Term(Repr::Tuple(vec![atom("error"), atom("bad_name")]));
+    };
+    let path = match ctx.code_path.as_deref() {
+        Some(p) => p,
+        None => return Term(Repr::Tuple(vec![atom("error"), atom("bad_name")])),
+    };
+    // The app's lib dir is the parent of an `ebin` dir whose grandparent dir
+    // name is `<App>` or `<App>-<vsn>`.
+    for ebin in path.get_path() {
+        if ebin.file_name().and_then(|n| n.to_str()) != Some("ebin") {
+            continue;
+        }
+        let Some(lib) = ebin.parent() else { continue };
+        let matches = lib
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|name| name == app || name.starts_with(&format!("{app}-")))
+            .unwrap_or(false);
+        if matches {
+            let mut dir = lib.to_path_buf();
+            if let Some(s) = sub {
+                dir.push(s);
+            }
+            return charlist_from_str(&dir.to_string_lossy());
+        }
+    }
+    Term(Repr::Tuple(vec![atom("error"), atom("bad_name")]))
+}
+
+/// A `dreamvm_ir::AtomLowerer` over a borrowed `AtomTable`, used by the `code:*`
+/// load BIFs to lower a freshly-resolved `.beam` to IR (the same lowering the
+/// scheduler's auto-load hook performs).
+struct AtomTableLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
+
+impl dreamvm_ir::AtomLowerer for AtomTableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+        self.0
+            .intern(atom.as_str())
+            .expect("atom table cap exceeded in code:* IR lowering")
+    }
+}
+
 /// `application_controller:register_started/4` (B1b). Called by
 /// `dreamvm_app_master:master_init/5` once the callback `Mod:start/2` returned
 /// `{ok, SupPid}`. Records the started application against the controller and
@@ -1591,7 +1895,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pdict: Vec::new(),
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
+            failed_autoload: None,
             _policy: std::marker::PhantomData,
+        }
+    }
+
+    /// D1b auto-load decision: if a prior scheduler load attempt for `module`
+    /// already failed (the hint is set and names this module), consume the hint
+    /// and return `true` -- the dispatch site must raise `undef` rather than
+    /// signal [`InterpError::ModuleNotLoaded`] again. Otherwise return `false`
+    /// (the site signals `ModuleNotLoaded` so the scheduler attempts the load).
+    ///
+    /// Consuming (clearing) the hint ensures a single failed module does not
+    /// poison a later, unrelated cross-module call in the same process.
+    pub fn autoload_already_failed(&mut self, module: &AtomIndex) -> bool {
+        if self.failed_autoload.as_ref() == Some(module) {
+            self.failed_autoload = None;
+            true
+        } else {
+            // A hint for a *different* module is stale (the retry resolved a
+            // different miss); clear it so it cannot mis-fire later.
+            self.failed_autoload = None;
+            false
         }
     }
 
@@ -2884,6 +3209,26 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             process.ip = entry_ip;
                         }
                     }
+                } else if module_name == "code"
+                    && let Some(code_result) = proc_ctx.as_mut().and_then(|ctx| {
+                        dispatch_code_bif(process, ctx, func_name, dest.arity, bif_table)
+                    })
+                {
+                    // code:* interception (D1b, call path). Routes into the
+                    // scheduler-owned CodeServer + CodePath. `None` (no code ctx
+                    // or unhandled function) falls through; an unhandled `code:*`
+                    // then hits the auto-load hook, which fails to find
+                    // `code.beam` and raises undef -- the OTP outcome for an
+                    // unknown `code` function.
+                    match code_result {
+                        Ok(result) => {
+                            process.x_regs[0] = result;
+                            process.ip += 1;
+                        }
+                        Err(exc) => {
+                            raise_exc!(exc);
+                        }
+                    }
                 } else {
                     match bif_table.lookup(module_name, func_name, dest.arity) {
                         Some(bif_ref) => {
@@ -3167,6 +3512,17 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // OTP: the C BEAM makes direct inter-module calls via
                                     // the export table pointer. DREAM's IP is module-local
                                     // so cross-module calls need an explicit save/restore.
+                                    //
+                                    // Clone the target module atom up front (owned), so the
+                                    // D1b auto-load fallback below does not borrow `dest`
+                                    // (which is tied to `cur_module`) across the
+                                    // `cur_module` reassignment in the dispatched branch.
+                                    let target_module = dest.module.clone();
+                                    let module_present = ctx
+                                        .module_table
+                                        .as_ref()
+                                        .map(|mt| mt.contains_key(&dest.module))
+                                        .unwrap_or(false);
                                     let dispatched = if let Some(ref mt) = ctx.module_table {
                                         if let Some(target_mod) = mt.get(&dest.module) {
                                             // Find the exported function.
@@ -3203,6 +3559,32 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         false
                                     };
                                     if !dispatched {
+                                        // D1b auto-load hook: the module is not in the
+                                        // table -> signal the scheduler to resolve +
+                                        // load it on the code path and re-run this call
+                                        // (OTP error_handler:undefined_function/3 ->
+                                        // code:ensure_loaded/1). A module that IS loaded
+                                        // but lacks the export is a genuine undef (the
+                                        // re-applied MFA in OTP would raise undef), so
+                                        // fall through to the existing error. If the
+                                        // scheduler ALREADY tried + failed to load this
+                                        // module, raise the real undef now (breaks the
+                                        // load/retry loop; OTP error_handler raises undef
+                                        // after a failed ensure_loaded).
+                                        if !module_present {
+                                            // Auto-load only if a code server is
+                                            // wired AND no prior load for this module
+                                            // already failed; else raise undef now.
+                                            if ctx.code_server.is_some()
+                                                && !process.autoload_already_failed(&target_module)
+                                            {
+                                                return Err(InterpError::ModuleNotLoaded {
+                                                    module: target_module,
+                                                    resume_ip: process.ip,
+                                                });
+                                            }
+                                            raise_exc!(Exception::undef_no_interner());
+                                        }
                                         return Err(InterpError::UnsupportedInstruction {
                                             name: "call_ext",
                                         });
@@ -3220,6 +3602,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // Static BIF table was already consulted by
                                 // the outer match arm above; this branch only
                                 // handles cross-module user code.
+                                let target_module = dest.module.clone();
+                                let module_present = process
+                                    .module_table
+                                    .as_ref()
+                                    .map(|mt| mt.contains_key(&dest.module))
+                                    .unwrap_or(false);
                                 let dispatched = if let Some(mt) =
                                     process.module_table.as_ref().map(Arc::clone)
                                 {
@@ -3255,6 +3643,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     false
                                 };
                                 if !dispatched {
+                                    // D1b auto-load hook (apply_fun re-entry path).
+                                    if !module_present {
+                                        if process.autoload_already_failed(&target_module) {
+                                            raise_exc!(Exception::undef_no_interner());
+                                        }
+                                        return Err(InterpError::ModuleNotLoaded {
+                                            module: target_module,
+                                            resume_ip: process.ip,
+                                        });
+                                    }
                                     return Err(InterpError::UnsupportedInstruction {
                                         name: "call_ext",
                                     });
@@ -3575,6 +3973,31 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             process.ip = entry_ip;
                         }
                     }
+                } else if module_name == "code"
+                    && let Some(code_result) = proc_ctx.as_mut().and_then(|ctx| {
+                        dispatch_code_bif(process, ctx, func_name, dest.arity, bif_table)
+                    })
+                {
+                    // code:* interception (D1b, tail-call path). See the CallExt
+                    // arm; the difference is the tail-return (pop the frame, no
+                    // new frame).
+                    match code_result {
+                        Ok(result) => {
+                            process.x_regs[0] = result;
+                            match process.call_stack.pop() {
+                                Some(frame) => {
+                                    process.ip = frame.return_ip;
+                                    if let Some(cm) = frame.return_module {
+                                        cur_module = cm;
+                                    }
+                                }
+                                None => return Ok(process.x_regs[0].clone()),
+                            }
+                        }
+                        Err(exc) => {
+                            raise_exc!(exc);
+                        }
+                    }
                 } else {
                     match bif_table.lookup(module_name, func_name, dest.arity) {
                         Some(bif_ref) => {
@@ -3874,6 +4297,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // Fallback 3: cross-module user-code dispatch via
                                     // module_table (G1b). Tail-call variant: no new
                                     // return frame is pushed; just switch cur_module.
+                                    // Clone the target atom up front -- see the non-tail
+                                    // CallExt arm for the borrow rationale (D1b).
+                                    let target_module = dest.module.clone();
+                                    let module_present = ctx
+                                        .module_table
+                                        .as_ref()
+                                        .map(|mt| mt.contains_key(&dest.module))
+                                        .unwrap_or(false);
                                     let dispatched = if let Some(ref mt) = ctx.module_table {
                                         if let Some(target_mod) = mt.get(&dest.module) {
                                             let entry_label = target_mod
@@ -3906,6 +4337,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         false
                                     };
                                     if !dispatched {
+                                        // D1b auto-load hook (tail-call). resume_ip is
+                                        // this CallExtOnly so the scheduler re-runs the
+                                        // tail call after loading the module.
+                                        if !module_present {
+                                            // Auto-load only if a code server is
+                                            // wired AND no prior load for this module
+                                            // already failed; else raise undef now.
+                                            if ctx.code_server.is_some()
+                                                && !process.autoload_already_failed(&target_module)
+                                            {
+                                                return Err(InterpError::ModuleNotLoaded {
+                                                    module: target_module,
+                                                    resume_ip: process.ip,
+                                                });
+                                            }
+                                            raise_exc!(Exception::undef_no_interner());
+                                        }
                                         return Err(InterpError::UnsupportedInstruction {
                                             name: "call_ext_only",
                                         });
@@ -3916,6 +4364,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // by `apply_fun`. Fall back to `process.module_table`
                                 // for cross-module tail dispatch so a fun body
                                 // can tail-call user code in another module.
+                                let target_module = dest.module.clone();
+                                let module_present = process
+                                    .module_table
+                                    .as_ref()
+                                    .map(|mt| mt.contains_key(&dest.module))
+                                    .unwrap_or(false);
                                 let dispatched = if let Some(mt) =
                                     process.module_table.as_ref().map(Arc::clone)
                                 {
@@ -3948,6 +4402,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     false
                                 };
                                 if !dispatched {
+                                    // D1b auto-load hook (apply_fun re-entry, tail call).
+                                    if !module_present {
+                                        if process.autoload_already_failed(&target_module) {
+                                            raise_exc!(Exception::undef_no_interner());
+                                        }
+                                        return Err(InterpError::ModuleNotLoaded {
+                                            module: target_module,
+                                            resume_ip: process.ip,
+                                        });
+                                    }
                                     return Err(InterpError::UnsupportedInstruction {
                                         name: "call_ext_only",
                                     });
@@ -5493,9 +5957,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             }
                             ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                         } else {
+                            // D1b auto-load hook (apply/3): no user module, no BIF,
+                            // no process BIF. If the scheduler can load (a code
+                            // server is wired) and has not already failed for this
+                            // module, signal it to resolve M.beam on the code path
+                            // and re-run this apply; otherwise raise undef now.
+                            let can_autoload = ctx.code_server.is_some();
+                            if can_autoload && !process.autoload_already_failed(&mod_idx) {
+                                return Err(InterpError::ModuleNotLoaded {
+                                    module: mod_idx.clone(),
+                                    resume_ip: process.ip,
+                                });
+                            }
                             raise_exc!(dreamvm_error::Exception::undef_no_interner());
                         }
                     } else {
+                        // No proc_ctx: no code server reachable, so no auto-load is
+                        // possible -- raise undef directly (OTP: no code path).
                         raise_exc!(dreamvm_error::Exception::undef_no_interner());
                     }
                 }
@@ -5536,6 +6014,38 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 } else {
                     false
                 };
+                // D1b auto-load hook (apply_last/3): if M is neither a loaded user
+                // module nor a known BIF / process BIF, signal the scheduler to
+                // resolve M.beam on the code path and RE-RUN this instruction. This
+                // MUST happen BEFORE the Y-slot deallocate below: the deallocate is
+                // destructive and re-running it after a load would double-pop the
+                // stack. NoFile -> the scheduler injects undef and re-runs.
+                if !in_module_table {
+                    let is_bif = bif_table
+                        .lookup(&mod_name_str, &fun_name_str, *arity)
+                        .is_some();
+                    let is_process_bif = proc_ctx
+                        .as_ref()
+                        .map(|ctx| {
+                            ctx.process_bif_table
+                                .lookup(&mod_name_str, &fun_name_str, *arity)
+                                .is_some()
+                        })
+                        .unwrap_or(false);
+                    if !is_bif && !is_process_bif {
+                        let can_autoload = proc_ctx
+                            .as_ref()
+                            .map(|ctx| ctx.code_server.is_some())
+                            .unwrap_or(false);
+                        if can_autoload && !process.autoload_already_failed(&mod_idx) {
+                            return Err(InterpError::ModuleNotLoaded {
+                                module: mod_idx.clone(),
+                                resume_ip: process.ip,
+                            });
+                        }
+                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                    }
+                }
                 // Deallocate Y-slots before the tail call (for user-module case).
                 // For BIFs this is a no-op in effect since BIFs return inline, but
                 // we must deallocate unconditionally to maintain stack consistency.
@@ -7682,6 +8192,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -8244,6 +8756,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: Some(module_table),
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
@@ -10028,6 +10542,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         let result = run(&mut process, &module, &bif_table, Some(&mut ctx))
@@ -10090,6 +10606,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
@@ -10227,6 +10745,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -10309,6 +10829,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -10391,6 +10913,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -10537,6 +11061,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         // Return value is X(0) -- the first message received.
@@ -10658,6 +11184,8 @@ mod tests {
                 ets_ho_bif_table: None,
                 module_table: None,
                 application: None,
+                code_server: None,
+                code_path: None,
             };
 
             dispatch_loop::<LatencyPolicy>(
@@ -10748,6 +11276,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -11005,6 +11535,8 @@ mod tests {
                 ets_ho_bif_table: None,
                 module_table: None,
                 application: None,
+                code_server: None,
+                code_path: None,
             };
 
             let result = dispatch_loop::<LatencyPolicy>(
@@ -11150,6 +11682,8 @@ mod tests {
             ets_ho_bif_table: None,
             module_table: None,
             application: None,
+            code_server: None,
+            code_path: None,
         };
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }
@@ -11620,6 +12154,8 @@ mod tests {
                 ets_ho_bif_table: None,
                 module_table: None,
                 application: Some(&mut controller),
+                code_server: None,
+                code_path: None,
             };
             handle_register_started(&mut ctx, &app, &perm, &master, &sup)
                 .expect("register_started must succeed");

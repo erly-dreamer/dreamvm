@@ -159,11 +159,30 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - [x] Release-artifact ingestion (v0.5 D1): `.app` via `erly-app-resource`,
   `sys.config` / `vm.args` via `erly-config`; `vm_args_code_dirs` projects
   `-pa` / `-pz` from a parsed `vm.args`.
-- [ ] Core BIF set (code:load_file/1 etc.) wired to interpreter -- deferred to G1.
-  Engineering reason: BIF dispatch requires the interpreter's BifTable surface;
-  landing at G1 when the interpreter opcode expansion is done. NOTE: the
-  resolver + lazy loader (`ensure_loaded`, `which`) the BIFs will call now
-  exist (D1); G1 wires the `#[bif]` shims on top.
+- [x] Core BIF set (`code:ensure_loaded/1`, `load_file/1`, `which/1`,
+  `get_path/0`, `add_path/1`, `add_patha/1`, `add_pathz/1`, `add_paths/1`,
+  `lib_dir/1-2`, `priv_dir/1`, `is_loaded/1`) wired to the interpreter (v0.5
+  D1b). Not via the `#[bif]` table -- these need the scheduler-owned
+  `CodeServer` + `CodePath`, which the pure `BifFn(&[Term]) -> Term` surface
+  cannot reach -- but as a native dispatch-loop interception
+  (`dreamvm-interp::dispatch_code_bif`), the same shape as the `ets:*` and
+  `application_controller:*` interceptions. The two halves (`CodeServer`,
+  `CodePath`) thread into `ProcessBifCtx`; the scheduler passes
+  `Some(&mut self.code_server)` / `Some(&mut self.code_path)`. Loads land in the
+  registry; the interpreter `module_table` is mirrored lazily by the auto-load
+  hook on the module's first cross-module call (the registry is authoritative).
+- [x] **On-demand auto-load hook (v0.5 D1b -- the headline).** A cross-module
+  call/apply that misses the dispatch table makes the interpreter signal
+  `InterpError::ModuleNotLoaded { module, resume_ip }`; the scheduler's
+  `Scheduler::ensure_module_loaded` resolves the `.beam` on the `CodePath`,
+  loads + registers it in both the `CodeServer` and the interpreter
+  `module_table`, then re-runs the slot at `resume_ip`. On `NoFile` it arms the
+  process's `failed_autoload` hint and re-runs so the dispatch raises a real
+  `undef` (no infinite load/retry loop). This mirrors OTP's
+  `error_handler:undefined_function/3` -> `code:ensure_loaded/1`. The decisive
+  proof is `dreamvm-sched/tests/autoload_code_path.rs`: a caller (the only
+  registered module) cross-module-calls an unloaded callee compiled with the
+  mise OTP `erlc` and on the code path; it resolves on demand and runs.
 - [x] Cluster-wide hot reload 2PC -- landed at v0.5 D2 in the separate L9 crate
   `dreamvm-code-server-cluster` (its own scope doc). That crate's `ClusterReload`
   state machine stages the candidate and, on commit, calls this crate's
@@ -272,22 +291,25 @@ applies to foundation layers 4-6, not layer 7).
   may over-block in that case. Full frame-level precision requires the
   interpreter to expose a "has frame in module X?" query (v0.4 concern).
 
-- **Core BIF surface** (deferred to G1):
-  `code:load_file/1`, `code:load_binary/3`, `code:purge/1`, `code:soft_purge/1`,
-  `code:ensure_loaded/1`, `code:is_loaded/1`, `code:which/1` need wiring to the
-  `BifTable` + interpreter via `#[bif]`. Deferred to G1 when the OTP behaviour
-  acceptance chunk drives which BIFs are actually needed to boot gen_server /
-  supervisor / application.
+- **Core BIF surface** (resolved -- landed at v0.5 D1b):
+  `code:ensure_loaded/1`, `load_file/1`, `which/1`, `get_path/0`, `add_path/1`,
+  `add_patha/1`, `add_pathz/1`, `add_paths/1`, `lib_dir/1-2`, `priv_dir/1`,
+  `is_loaded/1` are wired -- NOT via `#[bif]` (the pure `BifFn(&[Term]) -> Term`
+  surface cannot reach the scheduler-owned `CodeServer` + `CodePath`), but as a
+  native dispatch-loop interception (`dreamvm-interp::dispatch_code_bif`), the
+  same shape as `ets:*` / `application_controller:*`. `code:load_binary/3`,
+  `code:purge/1`, `code:soft_purge/1` are NOT yet wired as BIFs -- they are not
+  on the lazy-boot critical path (purge/soft_purge are driven by the
+  cluster-reload coordinator, not user-called at boot); they land when a path
+  drives them.
 
-  `CodeServer::is_loaded` is an internal predicate that returns `bool`; it is
-  deliberately NOT the OTP-faithful return shape. OTP's `code:is_loaded/1`
-  returns `{file, Loaded} | false` where `Loaded` is the absolute `.beam` path,
-  or the atom `preloaded`, or `cover_compiled` (`lib/kernel/src/code.erl:744-756`).
-  Building that tuple is the `#[bif]` shim's responsibility when the BIF is
-  wired at G1: the shim calls `is_loaded`, and on `true` wraps the loaded path
-  (or `preloaded`) as `{file, _}`, passing `false` through unchanged. Keeping
-  the registry a plain predicate avoids threading filename/path state below the
-  BIF surface.
+  The `code:is_loaded/1` interception returns `{file, ModuleNameCharlist}` for a
+  loaded module (best-effort: DREAM records no per-module absolute path string,
+  and the boot path only branches loaded-vs-`false`) or `false`. OTP's faithful
+  shape is `{file, Loaded} | false` where `Loaded` is the absolute `.beam` path,
+  `preloaded`, or `cover_compiled` (`lib/kernel/src/code.erl:744-756`); recording
+  the resolved path per module to return the exact filename is a follow-up when a
+  consumer reads it (no acceptance path does).
 
 - **Boot-script format confirmation** (resolved):
   `erly-etf::decode_with_prefix` covers all ETF term shapes used in OTP `.boot`

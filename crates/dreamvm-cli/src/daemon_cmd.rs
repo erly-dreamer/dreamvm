@@ -24,15 +24,31 @@
 //! `--check` performs steps 1-2 + the banner and exits 0 without binding any
 //! socket: a dry-run that validates the config and is the G1 health-check hook.
 //!
+//! ## On-demand code loading (D1b)
+//!
+//! The daemon assembles the runtime code search path from `-pa`/`-pz` (the
+//! forward-compat flags + `--vm-args`), `ERL_LIBS`, and the `dream.toml`
+//! `[code] paths`, then installs it on the scheduler via
+//! [`configure_code_path`]. With the path set, a cross-module call into a
+//! module that is not yet in the dispatch table resolves its `.beam` on disk
+//! and loads it lazily -- DREAM's `error_handler:undefined_function/3` then
+//! `code:ensure_loaded/1` auto-load hook, where the scheduler's
+//! `ensure_module_loaded` fulfils the interpreter's `ModuleNotLoaded` signal.
+//! The `code:*` BIFs are served natively over the same registry. This lets a
+//! real OTP/Phoenix application load its hundreds of modules lazily on first
+//! call instead of needing every one preloaded.
+//!
 //! ## What is deferred to G1 (honestly)
 //!
-//! The daemon boots the VM substrate and the distribution layer, but it does
-//! **not** load + start OTP applications (`.boot` script execution, supervisor
-//! trees, `application:start`). Running real BEAM applications on top of the
-//! booted scheduler is G1's acceptance-harness work; this chunk delivers the
-//! node-runner lifecycle, config resolution, the seeder consumer, TLS-dist
-//! wiring, and the cluster pool the apps will run over. The full 3-node
-//! Phoenix-LiveView assertion lives in G1, not here.
+//! The daemon boots the VM substrate, the distribution layer, and on-demand
+//! code loading, but it does not yet drive `application:start` of a release app
+//! tree from the booted scheduler. The module-loading substrate that
+//! `application:start` needs is now in place; wiring the daemon to execute the
+//! boot and start the configured app -- and the full 3-node Phoenix-LiveView
+//! assertion -- is G1's acceptance-harness work. DREAM's own `dreamvm_app_master`
+//! mirror module must be provisioned onto the code path for the first
+//! `application:start` to redirect into `dreamvm_app_master:boot/4` without
+//! faulting; the acceptance harness places it alongside the app's `ebin` dirs.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -336,6 +352,14 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // `.app` env first (rung 1), then `sys.config` (rung 2) overriding it.
     seed_env_table(&mut scheduler, &args)?;
 
+    // D1b: assemble the runtime code search path from the BEAM-faithful
+    // precedence (`-pa` > `-pz` > `ERL_LIBS` > `dream.toml [code] paths`) and
+    // install it on the scheduler so a cross-module call into an unloaded
+    // module resolves its `.beam` on disk (the auto-load hook). Without this
+    // the daemon could not load a second module on demand -- Phoenix loads
+    // hundreds of modules lazily on first call.
+    configure_code_path(&mut scheduler, &args, &config)?;
+
     // A node without a name is a non-distributed node: boot the substrate, print
     // the banner (already done), and idle until signalled. With a name, bring up
     // distribution.
@@ -428,6 +452,66 @@ fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), Da
             .map_err(|e| DaemonError::usage(format!("{}: {e}", sys_path.display())))?;
     }
 
+    Ok(())
+}
+
+/// Assemble the runtime code search path (D1b) and install it on the scheduler.
+///
+/// The BEAM-faithful precedence (`code_server.erl::add_loader_path/2`, ADR
+/// 0010) is `-pa` ++ `ERL_LIBS`(`*/ebin`) ++ `dream.toml [code] paths` ++
+/// `-pz`. `-pa`/`-pz` come from the forward-compat OTP flags + `--vm-args`
+/// file; `ERL_LIBS` from the environment; the file-level `[code] paths` from
+/// the resolved `VmConfig`. With the path set, a cross-module call into a
+/// not-yet-loaded module resolves its `.beam` on disk via the auto-load hook
+/// (`error_handler:undefined_function/3` -> `code:ensure_loaded/1`).
+fn configure_code_path(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    config: &VmConfig,
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{CodePath, CodePathSources, vm_args_code_dirs};
+    use erly_config::parse_vm_args;
+
+    // -pa / -pz from a --vm-args file and/or inline forward-compat flags
+    // (inline appended after the file, preserving each flag's source order).
+    let mut pa: Vec<PathBuf> = Vec::new();
+    let mut pz: Vec<PathBuf> = Vec::new();
+
+    let mut collect = |bytes: &[u8], origin: &str| -> Result<(), DaemonError> {
+        let parsed =
+            parse_vm_args(bytes).map_err(|e| DaemonError::usage(format!("{origin}: {e}")))?;
+        let dirs = vm_args_code_dirs(&parsed);
+        pa.extend(dirs.pa);
+        pz.extend(dirs.pz);
+        Ok(())
+    };
+
+    if let Some(path) = &args.vm_args {
+        let bytes = std::fs::read(path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", path.display())))?;
+        collect(&bytes, &path.display().to_string())?;
+    }
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        collect(text.as_bytes(), "forward-compat flags")?;
+    }
+
+    let sources = CodePathSources {
+        pa,
+        pz,
+        erl_libs: std::env::var("ERL_LIBS").ok(),
+        dream_toml_paths: config.code_paths.clone(),
+        boot_paths: Vec::new(),
+    };
+    let path = CodePath::from_sources(&sources);
+    if !path.is_empty() {
+        let entries: Vec<PathBuf> = path.get_path().to_vec();
+        scheduler.code_path_mut().set_path(entries);
+        println!(
+            "dreamvm daemon: code path = {} ebin dir(s) (on-demand loading enabled)",
+            scheduler.code_path().get_path().len()
+        );
+    }
     Ok(())
 }
 

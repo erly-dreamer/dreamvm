@@ -19,6 +19,12 @@ dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+# D1b on-demand code loading: the scheduler owns the CodeServer + CodePath and
+# invokes ensure_loaded on a cross-module dispatch miss (the OTP
+# error_handler:undefined_function/3 -> code:ensure_loaded/1 auto-load hook).
+# Same layer (7); same-layer DAG, no cycle (code-server does not depend on sched).
+dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 # Owner-EOL socket/listener cleanup: the scheduler's process-exit path calls

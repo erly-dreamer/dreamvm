@@ -58,6 +58,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
+use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_error::Class as ExceptionClass;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_gc::ForceCloseResourceDropHook;
@@ -68,6 +69,26 @@ use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
 use dreamvm_resources::{async_bif, socket_delivery};
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_symbols::Pid as ErlPid;
+
+// ---------------------------------------------------------------------------
+// SchedAtomLowerer: AtomTable -> dreamvm_ir::AtomLowerer adapter (D1b)
+// ---------------------------------------------------------------------------
+
+/// Adapter that lets the scheduler lower a freshly-loaded `ModuleRepr` to a
+/// `DreamModule` using its own atom table when an on-demand code load resolves
+/// a `.beam` off the code path. Mirrors the `TableLowerer` in `dreamvm` and the
+/// `IrAtomLowerer` in the CLI; the IR-lowering trait lives in `dreamvm-ir` so
+/// each crate that lowers supplies its own thin adapter (no shared crate needed
+/// for a one-method wrapper).
+struct SchedAtomLowerer<'a>(&'a AtomTable);
+
+impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+        self.0
+            .intern(atom.as_str())
+            .expect("atom table cap exceeded in on-demand IR lowering")
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public re-exports from deps used by callers
@@ -220,6 +241,21 @@ pub struct Scheduler {
     /// it owns `ac_tab` and is the link target for application masters but
     /// never executes BEAM code itself.
     application_controller: ApplicationController,
+    /// On-demand code loading: the runtime module registry + search path (D1b).
+    ///
+    /// When a cross-module dispatch misses (the interpreter returns
+    /// [`InterpError::ModuleNotLoaded`]), `run_one` resolves the module on
+    /// `code_path`, reads + parses + lowers the `.beam`, registers it in both
+    /// `code_server` (the two-version registry, for purge/reload) AND
+    /// `module_table` (the interpreter's dispatch table), then re-runs the slot.
+    /// This is DREAM's `error_handler:undefined_function/3` ->
+    /// `code:ensure_loaded/1` auto-load hook.
+    ///
+    /// The same registry backs the `code:*` BIFs (`ensure_loaded/1`,
+    /// `load_file/1`, `which/1`, `get_path/0`, `add_path*`).
+    code_server: CodeServer,
+    /// The ordered list of `ebin` directories searched for `<module>.beam`.
+    code_path: CodePath,
 }
 
 impl Scheduler {
@@ -261,7 +297,29 @@ impl Scheduler {
             module_table: Arc::new(HashMap::new()),
             port_table: PortTable::new(),
             application_controller: ApplicationController::new(controller_pid),
+            code_server: CodeServer::new(),
+            code_path: CodePath::new(),
         }
+    }
+
+    /// Access the runtime code search path (D1b).
+    ///
+    /// The daemon/`Vm` boot path sets this from the BEAM-faithful precedence
+    /// (`-pa` / `-pz` / `ERL_LIBS` / `dream.toml [code]` / `.boot {path}`) so
+    /// on-demand loads can resolve `<module>.beam` on disk. The `code:*` BIFs
+    /// (`get_path`, `add_path*`) also operate on it.
+    pub fn code_path_mut(&mut self) -> &mut CodePath {
+        &mut self.code_path
+    }
+
+    /// Read-only access to the runtime code search path (D1b).
+    pub fn code_path(&self) -> &CodePath {
+        &self.code_path
+    }
+
+    /// Read-only access to the runtime code-server registry (D1b).
+    pub fn code_server(&self) -> &CodeServer {
+        &self.code_server
     }
 
     /// Access the port table for opening ports.
@@ -285,6 +343,61 @@ impl Scheduler {
         let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.module_table).clone();
         map.insert(module.name.clone(), module);
         self.module_table = Arc::new(map);
+    }
+
+    /// On-demand code loading (D1b): resolve `module` on the code path, read +
+    /// parse + lower its `.beam`, and register it in both the cross-module
+    /// dispatch table AND the code-server registry.
+    ///
+    /// This is the scheduler's half of DREAM's `error_handler:
+    /// undefined_function/3` -> `code:ensure_loaded/1` auto-load hook. It is
+    /// invoked when a process's cross-module dispatch returns
+    /// [`InterpError::ModuleNotLoaded`], and is also the engine behind the
+    /// `code:ensure_loaded/1` / `code:load_file/1` BIFs.
+    ///
+    /// Returns:
+    /// - `Ok(true)` -- the module is now loaded (freshly loaded, or it was
+    ///   already in the dispatch table).
+    /// - `Ok(false)` -- `<module>.beam` could not be found on the code path
+    ///   (OTP `{error, nofile}`); the caller raises `undef`.
+    /// - `Err(reason)` -- the `.beam` was found but failed to read/parse/lower;
+    ///   the string is a diagnostic (the caller surfaces it as a load error).
+    ///
+    /// Lowering needs the VM's atom table + BIF resolver, both of which the
+    /// scheduler already owns, so it threads them into the code server's
+    /// `ensure_loaded` lowering closure directly.
+    pub fn ensure_module_loaded(&mut self, module: &AtomIndex) -> Result<bool, String> {
+        // Authoritative check: the dispatch table. A module registered via
+        // `register_module` (boot preloads) is dispatchable even if it never
+        // went through the code server, so short-circuit on it.
+        if self.module_table.contains_key(module) {
+            return Ok(true);
+        }
+
+        let erl_atom = module.atom().clone();
+        let atom_table = Arc::clone(&self.atom_table);
+        let bif_table = &self.bif_table;
+        let lower = |repr: &dreamvm_loader::ModuleRepr| {
+            dreamvm_ir::lower(repr, &SchedAtomLowerer(&atom_table), bif_table)
+        };
+
+        match self
+            .code_server
+            .ensure_loaded(&erl_atom, &self.code_path, lower)
+        {
+            Ok(_) => {
+                // Mirror the freshly-loaded module into the interpreter dispatch
+                // table. The code server holds the authoritative two-version
+                // registry; the dispatch table is the flat current-generation
+                // view the interpreter reads.
+                if let Some(dm) = self.code_server.lookup_current(&erl_atom) {
+                    self.register_module(dm);
+                }
+                Ok(true)
+            }
+            Err(dreamvm_code_server::CodeServerError::NoFile(_)) => Ok(false),
+            Err(other) => Err(other.to_string()),
+        }
     }
 
     /// Spawn a new process that will execute `entry` against `module`.
@@ -468,6 +581,8 @@ impl Scheduler {
                 ets_ho_bif_table: Some(&self.ets_ho_bif_table),
                 module_table: Some(Arc::clone(&self.module_table)),
                 application: Some(&mut self.application_controller),
+                code_server: Some(&mut self.code_server),
+                code_path: Some(&mut self.code_path),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
             // K1: publish the running pid so a blocking-I/O BIF that traps can
@@ -804,6 +919,39 @@ impl Scheduler {
                     }
                     RunResult::Exception(erl_pid, InterpError::Exception(exc))
                 }
+            }
+            Err(InterpError::ModuleNotLoaded { module, resume_ip }) => {
+                // D1b auto-load hook: a cross-module call/apply targeted a module
+                // not in the dispatch table. Resolve + load it on the code path
+                // (OTP error_handler:undefined_function/3 -> code:ensure_loaded/1),
+                // then RE-RUN the slot at `resume_ip` (the same call instruction).
+                //
+                // On a successful load the module is now present, so the re-run
+                // dispatches normally. On NoFile (or a parse/lower failure -- a
+                // user-supplied .beam is data, so we degrade per resilience.md
+                // rather than crash the VM) we set the process's `failed_autoload`
+                // hint and re-run: the dispatch site sees the still-missing module
+                // + matching hint and raises a real `undef` through the process's
+                // own fail/catch machinery -- breaking the load/retry loop.
+                let load = self.ensure_module_loaded(&module);
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                    match load {
+                        Ok(true) => {
+                            // Loaded (or already present): clear any stale hint.
+                            task.interp.failed_autoload = None;
+                        }
+                        Ok(false) | Err(_) => {
+                            // Unresolvable: arm the undef-on-retry hint.
+                            task.interp.failed_autoload = Some(module);
+                        }
+                    }
+                }
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                self.pool.reenqueue(erl_pid.clone());
+                RunResult::Yielded(erl_pid)
             }
             Err(other_err) => {
                 // Interpreter fault (framework invariant violation).

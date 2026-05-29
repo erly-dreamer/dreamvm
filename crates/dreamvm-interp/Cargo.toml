@@ -13,6 +13,11 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+# D1b: the dispatch loop intercepts `code:*` external calls and routes them
+# into the scheduler-owned CodeServer + CodePath (the analogue of the `ets:*`
+# and `application_controller:*` interceptions). Same layer (7); same-layer
+# DAG (code-server does not depend on interp, so no cycle).
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-ir = { path = "../dreamvm-ir" }
