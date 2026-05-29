@@ -561,3 +561,32 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   Binary matching stubs (`bs_match`, `bs_start_match4`, `bs_get_tail`)
   load cleanly but return `UnsupportedInstruction` at runtime; full
   binary matching defers to v0.5 pending `BinaryMatchContext` term.
+- **Remote-process stacktrace stubbed** (A.9 residual). `process_info(Pid,
+  current_stacktrace)` returns real frames for self / the running process
+  but a stub for a remote pid. *Engineering reason:* reading another
+  process's saved interpreter frames needs per-process saved-stack
+  substrate DREAM lacks at v0.4 (the process table holds no saved stack
+  for parked processes). v0.5 substrate.
+- **Long HO BIFs unyieldable + shallow closure-recursion cap** (A.18
+  residual). Nested `apply_fun` is non-preemptible (correct per BIF) and
+  re-entry is capped at 256, so (a) `lists:foreach`/`foldl` over a huge
+  list runs to completion in one slot and stalls the scheduler -- OTP
+  traps long BIFs and yields; (b) a self-recursive *closure* invoked via
+  `apply_fun`/`apply/2` hits `system_limit` at 256, far shallower than
+  OTP's heap recursion (normal `Call`/`CallOnly` recursion is uncapped).
+  Real fix is the full `apply_fun` trampoline + BIF reduction-trapping
+  (ties to the K3 reduction-accounting sub-project). v0.5.
+- **Supervisor `max_restarts` cascade logic unverified** (C.4 residual).
+  `g1d_supervisor_restart_end_to_end` covers one restart; whether DREAM's
+  supervisor self-terminates when `{intensity, period}` is exceeded is
+  untested for a core OTP behaviour. The `c4_supervisor_max_restarts_
+  exceeded` test is `#[ignore]`'d, blocked on the timed-`receive`
+  wall-clock substrate gap (see `dreamvm-sched.md`); the ignore masks the
+  unverified cascade correctness. v0.5.
+- **`dispatch_loop` modularization remainder** (F.1 residual). Guards /
+  maps / data opcode groups are extracted into submodules; the call /
+  message / try-catch / binary groups plus `is_function2` /
+  `select_tuple_arity` remain in the main match because they thread
+  `raise_exc!` / `cur_module` control flow. *Engineering reason:* no
+  forcing function; finishing the split for its own sake is net-negative
+  per simplicity.md. Continue when a v0.5 opcode addition forces it.

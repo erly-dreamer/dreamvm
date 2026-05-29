@@ -215,6 +215,13 @@ dependencies]` only; ships no production code.
   dependent behaviour). Deferred to v0.2. *Engineering reason:*
   requires `ExecutionTrace` from the process model; no trace type
   exists at v0.1.
+- **Higher-order BIF oracle-driver support** (C.2, post-v0.4 residual).
+  The oracle test driver cannot dispatch through the `HO_BIF_REGISTRY`,
+  so oracle entries for `maps:map/filter/fold/foreach` and the 16 HO BIFs
+  are documentation-only (the OTP-verified values are recorded but no
+  assertion runs). *Engineering reason:* extending the driver to thread a
+  fun-value through HO dispatch is meaty oracle-infra work; queued for a
+  fresh context window. Real coverage is missing until then.
 
 ## Definition of done (v0.1)
 

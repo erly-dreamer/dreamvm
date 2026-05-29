@@ -336,3 +336,9 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   creation-counter rollover also not exercised. Owned by the erly
   project (`~/projects/erly/crates/erly-symbols/`); cross-ref here
   because multi-scheduler spawn pressure is the forcing consumer.
+- **`Signal::Down` has no producer** (E.9 residual). DOWN messages are
+  delivered straight to the observer mailbox rather than routed through
+  the signal queue. Correct at v0.4 single-scheduler; at v0.5
+  multi-scheduler it becomes a queue-ordering concern (a DOWN must
+  interleave with other signals in FIFO order). Wire a `Signal::Down`
+  producer when multi-scheduler ordering matters.

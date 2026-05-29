@@ -143,3 +143,10 @@ crate's conversion through the delegating wrapper.
 - `safe` enforcement for `binary_to_term/2` -> multi-tenant hardening, v0.5+.
 - Shapes with no DREAM analogue (`BitBinary`, `Export`, `NewFun`,
   `AtomCacheRef`, inbound `Port`, `NativeRecord`) -> `UnsupportedTermShape`.
+- **Port serialization** (post-v0.4 residual). `Repr::Port` returns
+  `UnsupportedTermShape` from `conv.rs`; `term_to_binary` cannot emit the
+  OTP `V4_PORT_EXT` (tag 120) form. The Pid+Ref roundtrip is wired and
+  tested (NEW_PID_EXT / NEWER_REFERENCE_EXT); the Port roundtrip test is
+  `#[ignore]`'d. *Engineering reason:* deferred until `dreamvm-port` wire
+  integration; ports are rarely serialized and DREAM port support is
+  limited. v0.5.

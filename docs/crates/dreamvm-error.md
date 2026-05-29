@@ -344,3 +344,9 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   freason flag DREAM uses maps to the right semantics; add
   differential entries for class+reason where they currently
   silent-pass.
+- **`REASON_CODE_MASK` retro-audit** (E.1, post-v0.4 residual; LOW,
+  likely-moot). The mask was corrected `0xFC00 -> 0x7C00` (5-bit, excludes
+  reserved bit 15) at v0.4 G2-main. Any pre-v0.4 test asserting on raw
+  flag values under the broken mask would have flipped at that fix, so
+  the risk is largely already realised; this is a confirm-only sweep that
+  no v0.2/v0.3 test silently depends on the old mask.

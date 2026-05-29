@@ -366,6 +366,20 @@ RPC-style callers observing `NoConnection` via other paths are unaffected.
 - **`erlang:error/3`** (EEP-54 `error_info` map): no current Phoenix-path
   consumer. The 2-argument form covers the v0.5 acceptance test. Deferred to
   a v0.5 BIF-surface sweep.
+- **`io:format` group-leader routing + `~p` pretty-print + `~g`
+  tightening** (post-v0.4 residual). `io:*` writes straight to OS
+  stdout/stderr instead of routing through the calling process's
+  group-leader I/O-server (breaks captured-output, redirection, remote
+  group leaders); `~p` reuses flat `Display` so it equals `~w` with no
+  width-80 line-wrap/indent; `~g` is an approximation of OTP `fwrite_g/1`
+  (exact digit-selection not reproduced -- tightenable now that float
+  Display is OTP-faithful). *Engineering reason:* group-leader routing
+  needs an io-server that does not exist at v0.4. v0.5.
+- **`phash2` on Fun / Resource is a placeholder** (post-v0.4 residual).
+  All other term shapes are byte-exact vs OTP-28; Fun/Resource return a
+  stable `uint32_hash(0, HCONST)` that is NOT OTP-verified. *Engineering
+  reason:* finish against the oracle before any code relies on their
+  phash2. BEAM-compat gap for those two shapes. v0.5.
 
 ## Dependencies
 

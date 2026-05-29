@@ -134,6 +134,12 @@ exposed to it and will not need to change as those internals grow.
 - **Multi-VM-instance support / multi-tenancy.** In-domain. Deferred
   to post-v0.5: requires tenant isolation, per-tenant atom tables, and
   the multi-tenancy work in `dreamvm-config`.
+- **`Vm::load_bytes` silent module replace** (post-v0.4 residual).
+  `load_bytes` uses `HashMap::insert` (silent replace on a re-load of the
+  same module name) where `CodeServer` uses `entry().or_insert_with`.
+  *Engineering reason:* benign today -- `Vm` is not `Sync` and there is no
+  concurrent load path -- but a multi-scheduler v0.5 concern; align with
+  the CodeServer semantics when multi-scheduler load lands. v0.5.
 - **ring.beam end-to-end correctness.** Deferred to v0.3 D1.
   *Engineering reason:* the C1 substrate runs `ring.beam` bytecode but
   the entry process returns a Pid instead of the expected integer hop

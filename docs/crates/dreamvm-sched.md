@@ -416,6 +416,18 @@ process correctness fixture with C BEAM differential).
   interp grow item; see TODO at `crates/dreamvm-sched/src/lib.rs`
   in the GC trigger block).
 
+- **No park/unpark loop -> idle node never fires timers or timed
+  receives** (post-v0.4 residual). `run()` / `run_entry()` return
+  `Drained` the moment no process is runnable, so a fully-idle node stops
+  calling `expire_timers` and never advances wall-clock. Consequences: a
+  `receive ... after T` on an otherwise-idle node never times out, and a
+  `start_timer` aimed at an idle system does not fire until the scheduler
+  is driven again. Same root as the `dreamvm-port` idle-poll gap. Fix is a
+  scheduler park/unpark loop parking on `min(next_timer_deadline(), port
+  readiness)`; `TimerWheel::next_deadline()` and
+  `ProcessTable::next_timer_deadline()` already expose the bound. v0.5
+  substrate (see `docs/crates/dreamvm-timer.md`).
+
 - **Signal wakeup path** (E2, v0.3). `Scheduler::run_one` now drains
   `proc_ctx.signal_wakeups` after the message-wakeup drain. Any Waiting
   process that received a signal (pushed via `Process::push_signal` by
