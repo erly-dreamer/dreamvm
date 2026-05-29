@@ -26,9 +26,12 @@ hand-crafted stubs (the first few bytes of a real BEAM header, or just zeroed
 bytes for the purpose of testing the tarball walker -- the release walker does
 not parse BEAM content).
 
-The `.rel` file bytes are crafted as real ETF (encoded via the `erly-etf`
-encoder path, which matches what OTP's `term_to_binary/1` produces for simple
-terms).
+The `.rel` file bytes are Erlang source text (period-terminated Erlang terms
+in `file:consult/1` format). `build.rs` produces them via `format!` in
+`build_rel_source` and writes the resulting bytes directly into the tarball.
+The crate parses them back via `erly_erl_term::parse_term` (`walk.rs`).
+OTP's `systools:make_tar/2,3` copies `.rel` files verbatim from disk into
+the tarball as source text; it never ETF-encodes them.
 
 ## Fixture files
 
