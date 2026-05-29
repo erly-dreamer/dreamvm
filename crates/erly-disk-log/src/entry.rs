@@ -19,6 +19,10 @@ pub struct DiskLogEntry {
     pub payload_size: u32,
     /// The 16-byte MD5 stored in the frame header, present only
     /// for large entries (declared size >= `MIN_MD5_TERM = 65528`).
-    /// `None` for small entries and legacy frames.
+    /// `None` for small entries and legacy frames. The scanner verifies
+    /// this digest against `md5(<<Size:32>>)` during iteration (matching
+    /// OTP's `handle_chunk_ro`), so for any entry returned as `Ok` this
+    /// value is guaranteed to match the declared size; a mismatch surfaces
+    /// as [`crate::DiskLogError::EntryBadMd5`] instead.
     pub stored_md5: Option<[u8; 16]>,
 }

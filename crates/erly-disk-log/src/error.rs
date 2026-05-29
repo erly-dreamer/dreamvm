@@ -33,6 +33,19 @@ pub enum DiskLogError {
         /// Observed magic word.
         magic: u32,
     },
+    /// A large entry's stored MD5 did not match `md5(<<Size:32>>)`.
+    /// Per OTP's `handle_chunk_ro` (`disk_log_1.erl:286`), a mismatched
+    /// MD5 means the size word itself is untrustworthy, so the scanner
+    /// does NOT consume the declared payload: it counts the entry Bad and
+    /// resumes 25 bytes past the entry start (8-byte header + 16-byte MD5
+    /// + 1 byte). Surfaced per-entry; the iterator continues past it.
+    #[error("disk_log large entry at 0x{offset:08x} has wrong MD5 (declared size {declared})")]
+    EntryBadMd5 {
+        /// On-disk byte offset of the corrupt large-entry header.
+        offset: u64,
+        /// Declared size word whose MD5 did not verify.
+        declared: u32,
+    },
     /// An entry's declared size exceeded the remaining file.
     #[error(
         "disk_log entry at 0x{offset:08x} declares {declared} bytes but only \

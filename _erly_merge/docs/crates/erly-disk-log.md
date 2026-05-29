@@ -110,37 +110,34 @@ impl<'a> DiskLogSegment<'a> {
     pub fn entries(&self)
         -> impl Iterator<Item = Result<DiskLogEntry, DiskLogError>> + '_;
 
-    /// Verify the stored MD5 for a large entry against the
-    /// recomputed digest. Per `disk_log.hrl:39` and the OTP write
-    /// path at `disk_log_1.erl:96-104`, large entries (declared
-    /// size >= `MIN_MD5_TERM = 65528`) carry a 16-byte
-    /// `md5(<<Size:32>>)` digest between the frame header and the
-    /// ETF payload.
-    ///
-    /// **What this digest actually covers.** The MD5 is computed
-    /// over the 4-byte size word ONLY -- *not* the payload bytes.
-    /// This is what OTP itself does; the digest protects the size
-    /// header from silent corruption (a corrupted size would
-    /// cascade into framing failures for every following entry)
-    /// but does NOT protect the ETF payload from corruption. A
-    /// consumer that wants payload-integrity verification must
-    /// hash the payload bytes themselves and compare against an
-    /// out-of-band digest. This crate's `verify_entry_md5` matches
-    /// OTP's verification semantics exactly; it is not a
-    /// payload-integrity check.
-    ///
-    /// Returns:
-    /// - `Some(true)` if `entry.stored_md5` is present and the
-    ///   recomputed digest matches.
-    /// - `Some(false)` if `entry.stored_md5` is present but the
-    ///   digest does not match (indicates disk corruption or
-    ///   truncation of the size word).
-    /// - `None` if `entry.stored_md5` is `None` (small or legacy
-    ///   frame; no digest to verify against).
-    ///
-    /// Per ADR 0013 (workspace hash-crate policy): uses `md-5 =
-    /// "0.10"` from RustCrypto/hashes.
-    pub fn verify_entry_md5(&self, entry: &DiskLogEntry) -> Option<bool>;
+    // Large-entry MD5 verification happens inline during `entries()`
+    // iteration, matching OTP's `handle_chunk_ro`
+    // (`disk_log_1.erl:276-290`). Per `disk_log.hrl:39` and the OTP
+    // write path at `disk_log_1.erl:96-104`, large entries (declared
+    // size >= `MIN_MD5_TERM = 65528`) carry a 16-byte `md5(<<Size:32>>)`
+    // digest between the frame header and the ETF payload.
+    //
+    // **What this digest actually covers.** The MD5 is computed over
+    // the 4-byte size word ONLY -- *not* the payload bytes. This is what
+    // OTP itself does; the digest protects the size header from silent
+    // corruption (a corrupted size would cascade into framing failures
+    // for every following entry) but does NOT protect the ETF payload
+    // from corruption. A consumer that wants payload-integrity
+    // verification must hash the payload bytes themselves and compare
+    // against an out-of-band digest.
+    //
+    // **Recovery posture (matches OTP).** The scanner verifies the
+    // stored MD5 against `md5(<<Size:32>>)` before trusting the size
+    // word. A match yields a normal `DiskLogEntry` (whose `stored_md5`
+    // is therefore always valid). A mismatch surfaces
+    // `DiskLogError::EntryBadMd5` and the scanner resumes 25 bytes past
+    // the entry start (8-byte header + 16-byte MD5 + 1 byte), exactly as
+    // OTP's `<<_BadMD5:16/binary, _:1/unit:8, Tail2/binary>>` clause does
+    // (`disk_log_1.erl:286`). A wrong-MD5 frame never escapes iteration
+    // as a valid entry.
+    //
+    // Per ADR 0013 (workspace hash-crate policy): uses `md-5 = "0.10"`
+    // from RustCrypto/hashes.
 }
 
 /// Parsed segment-file header.

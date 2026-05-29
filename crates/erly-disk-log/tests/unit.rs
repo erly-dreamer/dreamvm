@@ -147,6 +147,74 @@ fn entry_size_overflow_surfaces_then_iteration_continues() {
     );
 }
 
+/// OTP's `handle_chunk_ro` large-entry clause (`disk_log_1.erl:276-290`)
+/// matches the stored MD5 against `md5(<<Size:32>>)`. On a mismatch
+/// (`<<_BadMD5:16/binary, _:1/unit:8, Tail2/binary>>`, line 286) it counts
+/// the entry Bad and resumes scanning at `Tail2`, which begins 25 bytes
+/// from the entry start (8-byte header + 16-byte MD5 + 1 byte). erly must
+/// NOT consume the declared `size`-byte payload as a valid entry: a wrong
+/// MD5 means the size word itself is suspect.
+#[test]
+fn large_entry_wrong_md5_skips_and_resumes_25_bytes_in() {
+    // Corrupt large entry: header (8) + wrong MD5 (16), then a 1-byte gap,
+    // then a valid small {nil} entry placed exactly 25 bytes from the
+    // corrupt entry's start. OTP resumes at byte 25; erly must too.
+    //
+    // The declared size is MIN_MD5_TERM so the entry takes the large path,
+    // but we do NOT supply size bytes of payload -- the wrong MD5 means OTP
+    // never trusts the size, advancing only 25 bytes regardless of `size`.
+    let bigmagic: u32 = 1_649_888_321;
+    let size = MIN_MD5_TERM_U32;
+    let mut wrong_md5 = correct_md5_for_size(size);
+    wrong_md5[0] ^= 0xff;
+
+    // File header.
+    let mut file: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    let entry_start = file.len() as u64; // 8
+    // Corrupt large-entry header + wrong MD5.
+    file.extend_from_slice(&size.to_be_bytes()); // 4
+    file.extend_from_slice(&bigmagic.to_be_bytes()); // 4
+    file.extend_from_slice(&wrong_md5); // 16
+    // One filler byte: OTP's clause consumes 8 + 16 + 1 = 25 bytes.
+    file.push(0x00);
+    let resume_offset = entry_start + 25;
+    assert_eq!(file.len() as u64, resume_offset);
+
+    // A valid small {nil} entry the scanner must recover at offset 25.
+    let nil_etf: &[u8] = &[131, 106];
+    file.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
+    file.extend_from_slice(&bigmagic.to_be_bytes());
+    file.extend_from_slice(nil_etf);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let results: Vec<_> = seg.entries().collect();
+
+    // First item: the bad-MD5 skip at the corrupt entry's offset.
+    let first = &results[0];
+    assert!(
+        matches!(
+            first,
+            Err(DiskLogError::EntryBadMd5 { offset, declared })
+                if *offset == entry_start && *declared == size
+        ),
+        "first item must be EntryBadMd5 at entry_start, got: {first:?}"
+    );
+
+    // The trailing valid entry must be recovered, proving the cursor
+    // resumed at offset 25 rather than skipping past a fabricated
+    // size-byte payload.
+    let recovered = results
+        .iter()
+        .find_map(|r| r.as_ref().ok())
+        .expect("trailing valid entry must be recovered");
+    assert_eq!(
+        recovered.offset, resume_offset,
+        "recovered entry must sit at the OTP resume offset (25 bytes in)"
+    );
+}
+
+const MIN_MD5_TERM_U32: u32 = 65_528;
+
 #[test]
 fn idx_v2_parses() {
     // <<0:8, 0:32, 2:8, CurF:32, [Sz:64 ...]>>
@@ -240,14 +308,14 @@ fn siz_wrong_length_errors() {
 }
 
 // ---------------------------------------------------------------------------
-// verify_entry_md5 tests
+// Large-entry MD5 verification (inline during iteration)
 // ---------------------------------------------------------------------------
 
 // MIN_MD5_TERM = 65528. A payload of this length triggers the large-entry path.
 const MIN_MD5_PAYLOAD_LEN: usize = 65528;
 
 #[test]
-fn large_entry_correct_md5_returns_some_true() {
+fn large_entry_correct_md5_parses_and_carries_digest() {
     // Build a large-entry file whose MD5 is the correct md5(<<Size:32>>).
     let payload = etf_binary_payload(MIN_MD5_PAYLOAD_LEN).expect("large enough");
     assert_eq!(payload.len(), MIN_MD5_PAYLOAD_LEN);
@@ -258,19 +326,21 @@ fn large_entry_correct_md5_returns_some_true() {
     let seg = parse_segment(&file).expect("valid segment");
     let entry = seg.entries().next().expect("one entry").expect("entry ok");
 
-    assert!(
-        entry.stored_md5.is_some(),
-        "large entry must carry a stored MD5"
-    );
+    // The scanner verifies the MD5 during iteration; an entry that parses
+    // as Ok therefore always carries a digest that matches its size word.
     assert_eq!(
-        seg.verify_entry_md5(&entry),
-        Some(true),
-        "correct MD5 must verify as Some(true)"
+        entry.stored_md5,
+        Some(md5_bytes),
+        "verified large entry carries its stored MD5"
     );
 }
 
+/// A large entry whose stored MD5 does not match `md5(<<Size:32>>)` is
+/// rejected during iteration rather than returned as a valid entry: the
+/// scanner verifies the digest inline (matching OTP's `handle_chunk_ro`),
+/// so the corrupt frame never escapes as `Ok`.
 #[test]
-fn large_entry_wrong_md5_returns_some_false() {
+fn large_entry_wrong_md5_is_rejected_during_iteration() {
     let payload = etf_binary_payload(MIN_MD5_PAYLOAD_LEN).expect("large enough");
     let size = payload.len() as u32;
     let mut md5_bytes = correct_md5_for_size(size);
@@ -279,17 +349,19 @@ fn large_entry_wrong_md5_returns_some_false() {
     let file = segment_with_large_entry(&payload, md5_bytes);
 
     let seg = parse_segment(&file).expect("valid segment");
-    let entry = seg.entries().next().expect("one entry").expect("entry ok");
+    let first = seg.entries().next().expect("one item");
 
-    assert_eq!(
-        seg.verify_entry_md5(&entry),
-        Some(false),
-        "corrupted MD5 must verify as Some(false)"
+    assert!(
+        matches!(
+            first,
+            Err(DiskLogError::EntryBadMd5 { declared, .. }) if declared == size
+        ),
+        "wrong-MD5 large entry must surface EntryBadMd5, got: {first:?}"
     );
 }
 
 #[test]
-fn small_entry_verify_returns_none() {
+fn small_entry_carries_no_digest() {
     // Build a small entry (size < MIN_MD5_TERM): the Erlang nil term,
     // <<131, 106>> (2 bytes).
     let nil_etf: &[u8] = &[131, 106];
@@ -305,11 +377,6 @@ fn small_entry_verify_returns_none() {
     assert!(
         entry.stored_md5.is_none(),
         "small entry must have stored_md5 = None"
-    );
-    assert_eq!(
-        seg.verify_entry_md5(&entry),
-        None,
-        "small entry must return None from verify_entry_md5"
     );
 }
 

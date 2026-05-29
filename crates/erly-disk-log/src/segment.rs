@@ -78,30 +78,6 @@ impl<'a> DiskLogSegment<'a> {
             cursor: HEADER_LEN as u64,
         }
     }
-
-    /// Verify the stored MD5 for a large entry against the raw payload bytes.
-    ///
-    /// Per `disk_log.hrl:38-39` and `disk_log_1.erl:265-306`, large entries
-    /// (declared size >= `MIN_MD5_TERM = 65528`) carry a 16-byte
-    /// `md5(<<Size:32/big>>)` digest inserted between the frame header and
-    /// the ETF payload -- a digest over the 4-byte size word, not the payload
-    /// itself.
-    ///
-    /// Returns:
-    /// - `Some(true)` if `entry.stored_md5` is present and matches the
-    ///   recomputed digest.
-    /// - `Some(false)` if `entry.stored_md5` is present but the digest
-    ///   does not match.
-    /// - `None` if `entry.stored_md5` is `None` (small or legacy entry;
-    ///   no digest to verify against).
-    pub fn verify_entry_md5(&self, entry: &DiskLogEntry) -> Option<bool> {
-        let stored = entry.stored_md5?;
-        // The size word is the 4-byte big-endian u32 at the entry offset.
-        // It equals entry.payload_size for large entries.
-        let size_bytes = entry.payload_size.to_be_bytes();
-        let computed: [u8; 16] = Md5::digest(size_bytes).into();
-        Some(computed == stored)
-    }
 }
 
 /// Parse a single disk_log segment file.
@@ -212,14 +188,64 @@ impl EntryIter<'_> {
     /// Consume an entry whose frame is
     /// `[size:32, magic:32, md5:16, payload]`. The 16-byte MD5
     /// is the digest of the 4-byte big-endian size word
-    /// (`md5(<<Size:32>>)`); we read and store it, and verify on
-    /// demand via `DiskLogSegment::verify_entry_md5`.
+    /// (`md5(<<Size:32>>)`); we read it and verify it against the size
+    /// word inline before trusting the declared payload length.
+    ///
+    /// OTP's `handle_chunk_ro` (`disk_log_1.erl:276-290`) verifies the
+    /// stored MD5 against `md5(<<Size:32>>)` *before* trusting the size
+    /// word. We follow the same clause order:
+    ///
+    /// - MD5 matches and the full payload is present -> consume it.
+    /// - MD5 matches but the payload is incomplete -> `EntrySizeOverflow`
+    ///   (OTP re-reads more bytes; for a complete in-memory scan this is
+    ///   a truncated final entry).
+    /// - MD5 does NOT match -> the size word is untrustworthy, so we do
+    ///   NOT consume `size` bytes. Per OTP's
+    ///   `<<_BadMD5:16/binary, _:1/unit:8, Tail2/binary>>` clause
+    ///   (`disk_log_1.erl:286`), count the entry Bad and resume scanning
+    ///   25 bytes past the entry start (8 header + 16 MD5 + 1).
     fn consume_large(&mut self, size: u32) -> Result<DiskLogEntry, DiskLogError> {
         let entry_offset = self.cursor;
         let total = self.bytes.len() as u64;
         // The MD5 sits between the frame header and the payload.
         let md5_start = entry_offset + FRAME_HEADER_LEN as u64;
         let payload_start = md5_start + MD5_LEN as u64;
+
+        // The 16-byte MD5 must be fully present to verify it. If it is not,
+        // the entry is a truncated tail; report the size overflow against the
+        // bytes that would have followed.
+        if payload_start > total {
+            let remaining = total.saturating_sub(md5_start);
+            self.cursor = entry_offset + 1;
+            return Err(DiskLogError::EntrySizeOverflow {
+                offset: entry_offset,
+                declared: size,
+                remaining,
+            });
+        }
+
+        let md5_slice = &self.bytes[md5_start as usize..payload_start as usize];
+        let mut stored_md5 = [0u8; 16];
+        stored_md5.copy_from_slice(md5_slice);
+
+        // Verify the MD5 against the size word before trusting `size`.
+        let expected: [u8; 16] = Md5::digest(size.to_be_bytes()).into();
+        if stored_md5 != expected {
+            // OTP advances 8 + 16 + 1 = 25 bytes from the entry start on a
+            // wrong MD5 (the `_:1/unit:8` after `_BadMD5:16`). It only does so
+            // when at least one byte follows the MD5; with nothing after the
+            // MD5 the entry is a truncated tail (OTP's catch-all re-reads).
+            if payload_start < total {
+                self.cursor = entry_offset + (FRAME_HEADER_LEN + MD5_LEN + 1) as u64;
+            } else {
+                self.cursor = entry_offset + 1;
+            }
+            return Err(DiskLogError::EntryBadMd5 {
+                offset: entry_offset,
+                declared: size,
+            });
+        }
+
         let payload_end = match payload_start.checked_add(u64::from(size)) {
             Some(v) if v <= total => v,
             _ => {
@@ -232,13 +258,6 @@ impl EntryIter<'_> {
                 });
             }
         };
-        // Read the 16-byte stored MD5. The bounds are guaranteed: md5_start
-        // = entry_offset + 8, payload_start = md5_start + 16; we only reach
-        // here when payload_end <= total, so md5_start + 16 <= payload_end
-        // <= total.
-        let md5_slice = &self.bytes[md5_start as usize..payload_start as usize];
-        let mut stored_md5 = [0u8; 16];
-        stored_md5.copy_from_slice(md5_slice);
 
         let payload = &self.bytes[payload_start as usize..payload_end as usize];
         let term = erly_etf::decode_with_prefix(payload).map_err(|source| DiskLogError::Etf {
