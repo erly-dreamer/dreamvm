@@ -5,6 +5,7 @@
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
+use num_bigint::BigInt as NumBigInt;
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -35,6 +36,67 @@ pub(crate) fn vec_to_list(elems: Vec<Term>) -> Term {
         tail = Term(Repr::Cons(Box::new((elem, tail))));
     }
     tail
+}
+
+/// Numeric `Term` addition with BEAM mixed-arithmetic promotion, for the
+/// `sum/1` accumulator.
+///
+/// Mirrors `erlang:+/2` (`erts_mixed_plus`): Int+Int stays small when it fits
+/// `i64` and promotes to bignum on overflow; any Float operand yields a Float;
+/// a non-number operand raises `badarith`. `lists:sum/1` is the only consumer,
+/// so this lives here rather than pulling in the `dreamvm-bif-erlang` (layer-6
+/// sibling) arithmetic surface.
+///
+/// OTP source: `erts/emulator/beam/erl_arith.c` `erts_mixed_plus`.
+fn add_terms(acc: &Term, elem: &Term) -> Result<Term, Exception> {
+    match (&acc.0, &elem.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            if let Some(sum) = x.checked_add(*y) {
+                Ok(Term::from(sum))
+            } else {
+                Ok(Term::bigint_or_int(
+                    NumBigInt::from(*x) + NumBigInt::from(*y),
+                ))
+            }
+        }
+        (Repr::Float(fa), Repr::Float(fb)) => Ok(Term::from(fa + fb)),
+        (Repr::Float(fa), _) => match as_bigint(elem) {
+            Some(bi) => Ok(Term::from(fa + bigint_to_f64(&bi))),
+            None => Err(Exception::badarith_no_interner()),
+        },
+        (_, Repr::Float(fb)) => match as_bigint(acc) {
+            Some(ai) => Ok(Term::from(bigint_to_f64(&ai) + fb)),
+            None => Err(Exception::badarith_no_interner()),
+        },
+        _ => match (as_bigint(acc), as_bigint(elem)) {
+            (Some(ai), Some(bi)) => Ok(Term::bigint_or_int(ai + bi)),
+            _ => Err(Exception::badarith_no_interner()),
+        },
+    }
+}
+
+/// Coerce an integer `Term` (`Int` or `BigInt`) to a `NumBigInt`; `None` for
+/// any non-integer variant.
+fn as_bigint(t: &Term) -> Option<NumBigInt> {
+    match &t.0 {
+        Repr::Int(n) => Some(NumBigInt::from(*n)),
+        Repr::BigInt(b) => Some(b.clone()),
+        _ => None,
+    }
+}
+
+/// Convert a `NumBigInt` to `f64` for mixed float arithmetic. Matches OTP's
+/// `big_to_double`: out-of-range magnitudes saturate to the signed infinity.
+fn bigint_to_f64(n: &NumBigInt) -> f64 {
+    use num_bigint::Sign;
+    let f: Option<f64> = n.to_string().parse().ok();
+    match f {
+        Some(v) if v.is_finite() => v,
+        _ => match n.sign() {
+            Sign::Minus => f64::NEG_INFINITY,
+            _ => f64::INFINITY,
+        },
+    }
 }
 
 /// Cached `false` atom term.
@@ -132,11 +194,48 @@ pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
 
 /// `lists:reverse/1` -- reverse a proper list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:292` `reverse/1`. Calls `reverse(L, [])`.
-/// Raises `badarg` if the argument is not a proper list.
+/// OTP: `lib/stdlib/src/lists.erl` `reverse/1` is Erlang-implemented with
+/// explicit clauses, not a thin wrapper over the reverse/2 BIF:
+///
+/// ```erlang
+/// reverse([] = L) -> L;
+/// reverse([_] = L) -> L;
+/// reverse([A, B]) -> [B, A];
+/// reverse([A, B | L]) -> lists:reverse(L, [B, A]).
+/// ```
+///
+/// The clause structure dictates the exception class for non-conforming
+/// inputs (verified on live OTP 28.3):
+///
+/// - A non-list, or a single-element improper list `[X | Y]` where `Y` is
+///   not a list, matches no clause -> `function_clause`.
+/// - A 2+-element list with an improper tail (e.g. `[1, 2 | 3]`) matches
+///   `[A, B | L]` and delegates to the reverse/2 BIF, which raises `badarg`
+///   on the non-list `L`.
+/// - A proper list reverses normally.
 #[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 1, cost = 3)]
 pub fn bif_reverse_1(list: Term) -> Result<Term, Exception> {
-    bif_reverse_2_inner(list, Term(Repr::Nil))
+    // Clause 1: reverse([]) -> [].
+    let (first, rest) = match list.0 {
+        Repr::Nil => return Ok(Term(Repr::Nil)),
+        Repr::Cons(cell) => *cell,
+        // Non-list argument matches no clause.
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+    // Clause 2: reverse([_]) -> [_] (single element, proper tail).
+    let (second, tail) = match rest.0 {
+        Repr::Nil => return Ok(Term(Repr::Cons(Box::new((first, Term(Repr::Nil)))))),
+        Repr::Cons(cell) => *cell,
+        // Single-element improper list `[X | Y]` matches no clause.
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+    // Clauses 3 + 4: 2+ elements. `[A, B]` -> `[B, A]`; `[A, B | L]` ->
+    // reverse(L, [B, A]). reverse/2 raises `badarg` on an improper `L`.
+    let acc = Term(Repr::Cons(Box::new((
+        second,
+        Term(Repr::Cons(Box::new((first, Term(Repr::Nil))))),
+    ))));
+    bif_reverse_2_inner(tail, acc)
 }
 
 // ---------------------------------------------------------------------------
@@ -665,25 +764,42 @@ pub fn bif_max_1(list: Term) -> Result<Term, Exception> {
 
 /// `lists:sum/1` -- return the sum of all elements in a numeric list.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:570` `sum(L) -> sum(L, 0)`.
-/// At v0.3, integer-only. Raises `badarg` on non-list or non-integer elements
-/// (OTP raises `badarg` via arithmetic error). Integer overflow raises `badarg`
-/// (v0.3 is i64-only; bigint lands at v0.4).
+/// OTP: `lib/stdlib/src/lists.erl`:
+///
+/// ```erlang
+/// sum(L)          -> sum(L, 0).
+/// sum([H|T], Sum) -> sum(T, Sum + H);
+/// sum([], Sum)    -> Sum.
+/// ```
+///
+/// The clause structure dictates the exception class (verified on live OTP
+/// 28.3):
+///
+/// - A non-number element makes the `Sum + H` arithmetic fail -> `badarith`.
+/// - A non-list argument, or an improper tail (e.g. `[1, 2 | 3]`), reaches a
+///   non-`[H|T]`/non-`[]` value in `sum/2` and matches no clause ->
+///   `function_clause`.
+/// - Float elements promote the accumulator to a float, matching BEAM's
+///   mixed-arithmetic rules; integers overflowing `i64` promote to bignum.
 #[dreamvm_bif_macro::bif(module = "lists", name = "sum", arity = 1, cost = 3)]
 pub fn bif_sum_1(list: Term) -> Result<Term, Exception> {
-    let elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    let mut acc: i64 = 0;
-    for e in elems {
-        match e.0 {
-            Repr::Int(n) => {
-                acc = acc
-                    .checked_add(n)
-                    .ok_or_else(Exception::badarg_no_interner)?;
+    // Accumulator starts at the small integer 0, exactly as OTP's `sum(L, 0)`.
+    let mut acc = Term::from(0i64);
+    let mut cur = list;
+    loop {
+        match cur.0 {
+            // sum([], Sum) -> Sum.
+            Repr::Nil => return Ok(acc),
+            // sum([H|T], Sum) -> sum(T, Sum + H).
+            Repr::Cons(cell) => {
+                let (head, rest) = *cell;
+                acc = add_terms(&acc, &head)?;
+                cur = rest;
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            // A non-list argument or improper tail matches no sum/2 clause.
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
-    Ok(Term::from(acc))
 }
 
 // ---------------------------------------------------------------------------

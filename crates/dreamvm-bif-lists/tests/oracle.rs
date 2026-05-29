@@ -14,6 +14,40 @@
 //! The TOML entries carry a `function` extension field (beyond the shared
 //! `OracleEntry` schema) that routes each entry to the correct BIF. Arity is
 //! inferred from `args.len()`.
+//!
+//! # Residual: higher-order BIFs are not driven here (C.2)
+//!
+//! The 11 higher-order `lists:*` BIFs (`map/2`, `filter/2`, `foldl/3`,
+//! `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`, `dropwhile/2`,
+//! `partition/2`, `flatmap/2`) take a `Fun` argument and dispatch through
+//! `HoBifTable::dispatch::<P>` with a `P: BifProcess` whose `apply_fun`
+//! invokes the closure. They are deliberately absent from this oracle driver.
+//!
+//! Driving them through a *real* fun application (the only acceptable option;
+//! a mock `apply_fun` asserts on the mock, not on the VM -- ADR 0008) requires
+//! a loaded `.beam` module and the interpreter's dispatch loop:
+//! `Interpreter::apply_fun_inner` (dreamvm-interp) matches `Repr::Fun(closure)`,
+//! resolves `closure.module` to a loaded module's instruction stream, and
+//! re-enters `dispatch_loop` at the closure's label. A `FunClosure` that is
+//! not backed by loaded bytecode cannot be applied.
+//!
+//! Wiring that here would need, all outside this crate's fix scope:
+//!   1. A new `.erl`/`.beam` fixture in `dreamvm-test-fixtures` whose wrapper
+//!      functions call each HO BIF with locally-defined funs.
+//!   2. `dreamvm` (or `dreamvm-sched` + `dreamvm-interp`) plus
+//!      `dreamvm-test-fixtures` as dev-dependencies of `dreamvm-bif-lists`.
+//!      Because `dreamvm` already depends on `dreamvm-bif-lists` (layer 7 ->
+//!      layer 6), this introduces a dev-dependency cycle.
+//!   3. Fixture (re)generation against the pinned OTP toolchain
+//!      (`cargo xtask gen-fixtures`).
+//!
+//! The HO BIF *bodies* are unit-covered in `src/higher_order.rs` (a stub
+//! `BifProcess` exercises the iteration/short-circuit logic) and are reachable
+//! end-to-end through the scheduler (`supervisor:check_startspec` invokes
+//! `lists:all/2` over a closure in the G1 behaviour fixtures). The missing
+//! piece is a lists-owned differential oracle that round-trips each HO BIF
+//! through a real closure; that is the residual C.2 item, blocked on the
+//! cross-crate fixture + dev-dependency-cycle work above.
 
 use dreamvm_bif_lists::BifTable;
 use dreamvm_term::Term;

@@ -124,3 +124,122 @@ fn seq_3_normal_small_range_unaffected() {
     let r = call("seq", &[int(1), int(5), int(2)]).unwrap();
     assert_eq!(r, list(vec![int(1), int(3), int(5)]));
 }
+
+fn float(f: f64) -> Term {
+    Term(Repr::Float(f))
+}
+
+// ---------------------------------------------------------------------------
+// reverse/1 -- OTP clause structure raises function_clause, not badarg, when
+// no Erlang clause matches the argument (F-lists reverse class).
+//
+// OTP `lib/stdlib/src/lists.erl` reverse/1 clauses:
+//   reverse([] = L) -> L;
+//   reverse([_] = L) -> L;
+//   reverse([A, B]) -> [B, A];
+//   reverse([A, B | L]) -> lists:reverse(L, [B, A]).
+// A non-list, or a single-element improper list `[X|Y]` (Y not a list),
+// matches no clause -> function_clause. A 2+-element list with an improper
+// tail matches `[A, B | L]` and delegates to the reverse/2 BIF, which raises
+// badarg on the non-list `L`. Verified on live OTP 28.3.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reverse_1_non_list_raises_function_clause() {
+    // OTP: lists:reverse(42) -> error:function_clause.
+    let err = call("reverse", &[int(42)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("function_clause"));
+}
+
+#[test]
+fn reverse_1_atom_raises_function_clause() {
+    // OTP: lists:reverse(foo) -> error:function_clause.
+    let err = call("reverse", &[atom("foo")]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("function_clause"));
+}
+
+#[test]
+fn reverse_1_single_improper_raises_function_clause() {
+    // OTP: lists:reverse([1|2]) -> error:function_clause
+    // ([1|2] is one cons cell with a non-list tail; matches no clause).
+    let err = call("reverse", &[cons(int(1), int(2))]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("function_clause"));
+}
+
+#[test]
+fn reverse_1_multi_element_improper_raises_badarg() {
+    // OTP: lists:reverse([1,2|3]) -> error:badarg
+    // (matches [A,B|L] with L=3; reverse/2 BIF rejects the non-list 3).
+    let input = cons(int(1), cons(int(2), int(3)));
+    let err = call("reverse", &[input]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("badarg"));
+}
+
+#[test]
+fn reverse_1_proper_list_unaffected() {
+    // Regression guard: proper lists still reverse.
+    // OTP: lists:reverse([1,2,3]) -> [3,2,1]; reverse([1]) -> [1]; reverse([]) -> [].
+    assert_eq!(
+        call("reverse", &[list(vec![int(1), int(2), int(3)])]).unwrap(),
+        list(vec![int(3), int(2), int(1)])
+    );
+    assert_eq!(
+        call("reverse", &[list(vec![int(1)])]).unwrap(),
+        list(vec![int(1)])
+    );
+    assert_eq!(call("reverse", &[nil()]).unwrap(), nil());
+}
+
+// ---------------------------------------------------------------------------
+// sum/1 -- OTP `sum(L) -> sum(L, 0)` then `sum([H|T], Sum) -> sum(T, Sum+H)`.
+// A non-number element makes the `Sum + H` arithmetic fail -> badarith.
+// A non-list arg, or an improper tail, matches no `sum/2` clause ->
+// function_clause. Float elements promote the accumulator. Verified on OTP 28.3.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sum_1_non_number_element_raises_badarith() {
+    // OTP: lists:sum([1, a, 2]) -> error:badarith (the `Sum + a` fails).
+    let err = call("sum", &[list(vec![int(1), atom("a"), int(2)])]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("badarith"));
+}
+
+#[test]
+fn sum_1_non_list_raises_function_clause() {
+    // OTP: lists:sum(foo) -> error:function_clause.
+    let err = call("sum", &[atom("foo")]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("function_clause"));
+}
+
+#[test]
+fn sum_1_improper_tail_raises_function_clause() {
+    // OTP: lists:sum([1,2|3]) -> error:function_clause
+    // (sum/2 reaches the non-list tail 3, which matches no clause).
+    let input = cons(int(1), cons(int(2), int(3)));
+    let err = call("sum", &[input]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    assert_eq!(err.value, atom("function_clause"));
+}
+
+#[test]
+fn sum_1_float_element_promotes_accumulator() {
+    // OTP: lists:sum([1, 2.0, 3]) -> 6.0.
+    let r = call("sum", &[list(vec![int(1), float(2.0), int(3)])]).unwrap();
+    assert_eq!(r, float(6.0));
+}
+
+#[test]
+fn sum_1_integer_list_unaffected() {
+    // Regression guard: integer sums still work; empty list -> 0.
+    assert_eq!(
+        call("sum", &[list(vec![int(1), int(2), int(3)])]).unwrap(),
+        int(6)
+    );
+    assert_eq!(call("sum", &[nil()]).unwrap(), int(0));
+}

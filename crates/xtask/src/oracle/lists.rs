@@ -102,6 +102,22 @@ pub fn gen_lists_oracle() -> Result<(), String> {
         "error:function_clause",
         &otp_version,
     )?;
+    // reverse/1 is Erlang-clause-implemented: a non-list matches no clause, so
+    // it raises `function_clause` (not `badarg`).
+    expect_erl(
+        "reverse_non_list_function_clause",
+        "try lists:reverse(42) catch C:R -> io:format(\"~p:~p~n\", [C, R]) end, halt(0).",
+        "error:function_clause",
+        &otp_version,
+    )?;
+    // sum/1 folds with `Sum + H`: a non-number element fails the `+`, raising
+    // `badarith` (not `badarg`).
+    expect_erl(
+        "sum_non_number_badarith",
+        "try lists:sum([1, a]) catch C:R -> io:format(\"~p:~p~n\", [C, R]) end, halt(0).",
+        "error:badarith",
+        &otp_version,
+    )?;
 
     // Cross-type numeric semantics: usort/umerge dedup under `==`; member uses
     // `=:=` (no int/float coercion). These pin the comparison operators the

@@ -738,17 +738,17 @@ expected_value = "{[a, b], [1, 2], [x, y]}"
 # that does not match the head (empty list, out-of-bounds N, non-list) raises
 # `function_clause`, not `badarg`. Verified against OTP 28.3.
 #
-# reverse/1 and sum/1 carry no `expected_reason` yet: OTP raises
-# `function_clause` for `reverse(42)` and `badarith` for `sum([1, a])`, but
-# DREAM still raises `badarg` for both. Those functions are outside this pass's
-# fix scope; the entries pin the class only until they are corrected.
+# reverse/1 raises `function_clause` (its Erlang clauses match no non-list),
+# and sum/1 raises `badarith` on a non-number element (the `Sum + H` fails).
+# Both reasons are pinned below. Verified against OTP 28.3.
 # ---------------------------------------------------------------------------
 
 [[entries]]
-name = "reverse_1_non_list_raises_error"
+name = "reverse_1_non_list_raises_function_clause"
 function = "reverse"
 args = ["42"]
 expected_exception = "error"
+expected_reason = "function_clause"
 
 [[entries]]
 name = "last_1_empty_list_raises_function_clause"
@@ -800,10 +800,11 @@ expected_exception = "error"
 expected_reason = "function_clause"
 
 [[entries]]
-name = "sum_1_non_integer_elem_raises_error"
+name = "sum_1_non_integer_elem_raises_badarith"
 function = "sum"
 args = ["[1, a]"]
 expected_exception = "error"
+expected_reason = "badarith"
 
 # ---------------------------------------------------------------------------
 # lists:append/2 -- list concatenation (erlang:++/2 in Erlang syntax)
