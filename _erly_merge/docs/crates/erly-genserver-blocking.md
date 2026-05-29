@@ -136,14 +136,21 @@ loop's reply path therefore needs `&mut Node` on the same thread as the
   channel after `Node::poll` and calls `Node::reply_gen_call`. The `Defer`
   reply variant exists for this pattern.
 
-### Sys-reply wrapping
+### Sys-reply shape (no `{ok, _}` wrapping)
 
-`sys.erl:748-754` wraps the reply in `{ok, _}` before sending. The
-`Node::dispatch_system_message` path (when a `sys:` message is dispatched
-through the global handler) auto-wraps. The mailbox path -- where the
-gen_server's drive loop directly handles a `MailboxEvent::SysCall` -- is
-responsible for wrapping; the drive loop does this in
-`Outcome::SysReply` before calling `Node::reply_gen_call`.
+The drive loop sends each sys command's reply term verbatim. `sys.erl`'s
+`handle_system_msg` forwards `do_cmd`'s per-command reply via
+`gen:reply(From, Reply)` with NO extra wrapping (`sys.erl:830-841`). Each
+command carries its own reply shape: `ok` (suspend / resume /
+`{terminate, _}`), `{ok, State}` (get_state / replace_state), `{ok, NMisc}`
+(change_code), and the bare status tuple (get_status). The handler produces
+the full term; the drive loop does not reshape it.
+
+The `{ok, _}` that the caller-side `send_system_msg` unwraps (`sys.erl:750`)
+is `gen:call`'s own transport envelope, applied by `reply_gen_call`'s
+`{Tag, Reply}` framing -- not a wrapper the responder adds. Re-adding a
+`{ok, _}` wrap here would double-wrap get_state (`{ok, {ok, State}}`) and
+mis-wrap get_status (`{ok, status_tuple}`).
 
 ### Mailbox kill = clean exit
 
