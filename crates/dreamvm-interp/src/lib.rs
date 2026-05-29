@@ -3842,6 +3842,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     env: captured,
                     index: *index,
                     old_uniq: *old_uniq,
+                    // `make_fun3` builds a local closure (NEW_FUN_EXT).
+                    kind: dreamvm_term::FunKind::Local,
+                    // OTP stamps the creating process's pid into the
+                    // `ErlFunThing` at make_fun time (`external.c` enc_term
+                    // NEW_FUN_EXT reads it back). Capture it here so a later
+                    // term_to_binary / distribution send round-trips faithfully.
+                    creator: Some(process.pid.clone()),
                 };
                 let fun_term = Term::fun(closure);
                 match dst {
@@ -6563,6 +6570,8 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
         });
         // The element list `[0]` -- a single element so each level recurses once.
         let elem_list = Term(Repr::Cons(Box::new((Term::from(0i64), Term(Repr::Nil)))));
@@ -6736,6 +6745,8 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
         });
 
         assert_eq!(
@@ -6788,6 +6799,8 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
         });
 
         let exc = process
@@ -8227,6 +8240,8 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
         };
         let mut process = make_process();
         // X[0] = Fun; X[1] = [99] (proper list).
@@ -8260,6 +8275,8 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
         };
         let mut process = make_process();
         process.x_regs[0] = Term::fun(closure);
@@ -8335,6 +8352,8 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
         };
         let mut process = make_process();
         process.x_regs[0] = Term::fun(closure);
