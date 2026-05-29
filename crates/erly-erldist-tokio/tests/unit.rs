@@ -251,6 +251,22 @@ async fn connect_and_accept() -> (
     erly_erldist_tokio::DistConnection,
     erly_erldist_tokio::DistConnection,
 ) {
+    connect_and_accept_with(Duration::from_secs(60), 4).await
+}
+
+/// Establish a connected pair with caller-controlled keepalive timing.
+///
+/// `net_ticktime` sets the dead-peer deadline; `tick_intensity` divides it to
+/// produce the tick interval. The send-net-tick-failure tests need a short
+/// tick interval (so a tick comes due quickly) while keeping `net_ticktime`
+/// larger, so the dead-peer deadline does not fire first.
+async fn connect_and_accept_with(
+    net_ticktime: Duration,
+    tick_intensity: u32,
+) -> (
+    erly_erldist_tokio::DistConnection,
+    erly_erldist_tokio::DistConnection,
+) {
     let acceptor_id = HandshakeIdentity::new(
         NodeName::parse("server@127.0.0.1").expect("valid"),
         1,
@@ -259,7 +275,7 @@ async fn connect_and_accept() -> (
     );
     let accept_opts = AcceptOptions {
         handshake_timeout: Duration::from_secs(10),
-        net_ticktime: Duration::from_secs(60),
+        net_ticktime,
         ..Default::default()
     };
     let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
@@ -282,7 +298,8 @@ async fn connect_and_accept() -> (
     let connect_opts = ConnectOptions {
         connect_timeout: Duration::from_secs(10),
         handshake_timeout: Duration::from_secs(10),
-        net_ticktime: Duration::from_secs(60),
+        net_ticktime,
+        tick_intensity,
         ..Default::default()
     };
 
@@ -353,5 +370,118 @@ async fn health_check_does_not_lose_application_messages() {
             )
         )),
         "RegSend was lost by health_check; events: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// send_net_tick_failed attribution (cross-runtime fidelity with the blocking
+// driver, OTP `dist_util.erl:661`, and ADR 0026)
+// ---------------------------------------------------------------------------
+
+/// Force a keepalive-tick send to fail on an otherwise-idle connection and
+/// confirm `poll()` surfaces `Closed { SendNetTickFailed }` rather than
+/// folding it into `ConnectionClosed`.
+///
+/// The blocking driver attributes a failed dedicated tick send to
+/// `SendNetTickFailed` (`erly-erldist-blocking/src/driver.rs`); OTP fires
+/// `?shutdown2(Data, {send_net_tick_failed, Error})` (`dist_util.erl:661`);
+/// ADR 0026 ratifies the distinction. The tokio adapter previously never
+/// constructed `SendNetTickFailed` -- it batched the tick into `write_buf`
+/// alongside user data and let any flush failure fold to `ConnectionClosed`.
+///
+/// Fail-when-reverted: before the fix, `poll()` propagated the raw
+/// `DistTokioError::Write` (`?` on the flush) instead of returning
+/// `Ok([Closed { SendNetTickFailed }])`.
+///
+/// Determinism: the peer is dropped (TCP FIN). On loopback the first write
+/// after the peer closes is buffered and succeeds; the peer then replies RST,
+/// so the *next* write fails. We elicit the RST with a single successful
+/// `health_check` write, sleep to let it land, then drive a `poll()` whose
+/// due tick is the failing write -- attributed before the read path runs.
+#[tokio::test]
+async fn poll_attributes_failed_tick_send_to_send_net_tick_failed() {
+    use erly_erldist::{DistEvent, NodeDownReason};
+
+    // Short tick interval (4 s / 4 = 1 s) so a tick comes due quickly, while
+    // net_ticktime (4 s) stays larger so the dead-peer deadline does not fire
+    // first.
+    let (mut client_conn, server_conn) = connect_and_accept_with(Duration::from_secs(4), 4).await;
+
+    // Close the peer (graceful FIN). The client's first write will still be
+    // accepted (buffered); the peer then replies RST.
+    drop(server_conn);
+
+    // Elicit the RST with one successful write (a tick). This must succeed --
+    // the buffered first write after a peer FIN always does on loopback.
+    client_conn
+        .health_check()
+        .await
+        .expect("first tick write should buffer successfully");
+
+    // Let the RST propagate and let the tick interval elapse so the next
+    // poll() has a tick due.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let events = client_conn
+        .poll()
+        .await
+        .expect("poll should return Closed, not propagate the write error");
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            DistEvent::Closed {
+                reason: NodeDownReason::SendNetTickFailed
+            }
+        )),
+        "expected Closed {{ SendNetTickFailed }}; got {events:?}"
+    );
+}
+
+/// A failed `health_check` tick send on an idle connection records a
+/// `PeerClosed {{ SendNetTickFailed }}` lifecycle event.
+///
+/// `health_check` is a dedicated tick send that never reads, so there is no
+/// read-path race: the write failure is unambiguously a tick-send failure.
+///
+/// Fail-when-reverted: before the fix, a failed `health_check` returned
+/// `Err(Write)` without recording any close cause; no `PeerClosed` lifecycle
+/// event carrying `SendNetTickFailed` was emitted.
+#[tokio::test]
+async fn health_check_failed_tick_send_records_send_net_tick_failed() {
+    use erly_erldist::NodeDownReason;
+    use erly_erldist_tokio::DistConnectionEvent;
+
+    let (mut client_conn, server_conn) = connect_and_accept_with(Duration::from_secs(60), 4).await;
+
+    drop(server_conn);
+
+    // First write buffers successfully and elicits the peer RST.
+    client_conn
+        .health_check()
+        .await
+        .expect("first tick write should buffer successfully");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Second write hits the RST and fails.
+    let err = client_conn
+        .health_check()
+        .await
+        .expect_err("second tick write should fail on the reset connection");
+    assert!(
+        matches!(err, DistTokioError::Write(_)),
+        "expected a transport Write error, got {err:?}"
+    );
+
+    let lifecycle = client_conn.lifecycle_events();
+    assert!(
+        lifecycle.iter().any(|e| matches!(
+            e,
+            DistConnectionEvent::PeerClosed {
+                reason: NodeDownReason::SendNetTickFailed
+            }
+        )),
+        "expected PeerClosed {{ SendNetTickFailed }} on the lifecycle stream; got {lifecycle:?}"
     );
 }

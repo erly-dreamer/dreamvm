@@ -628,3 +628,63 @@ fn dynamic_name_assigned_event_emitted_by_sans_io_handshake() {
         "assigned creation must match"
     );
 }
+
+// ---------------------------------------------------------------------------
+// send_net_tick_failed attribution (parity with erly-erldist-tokio, the
+// blocking driver, OTP `dist_util.erl:661`, and ADR 0026)
+// ---------------------------------------------------------------------------
+
+/// A failed `health_check` tick send on an idle TLS connection records a
+/// `PeerClosed { SendNetTickFailed }` lifecycle event.
+///
+/// Mirrors `erly-erldist-tokio`'s plaintext test of the same name. The TLS
+/// adapter keeps its own copy of the post-handshake state machine, so the
+/// attribution must be mirrored here rather than inherited.
+///
+/// Fail-when-reverted: before the fix, a failed `health_check` returned
+/// `Err(Write)` with no `PeerClosed { SendNetTickFailed }` lifecycle event.
+///
+/// Determinism: the peer is dropped (TLS/TCP close). On loopback the first
+/// write after the peer closes is buffered and succeeds; the peer then resets,
+/// so the second write fails. `health_check` never reads, so there is no
+/// read-path race -- the write failure is unambiguously a tick-send failure.
+#[tokio::test]
+async fn health_check_failed_tick_send_records_send_net_tick_failed() {
+    use erly_erldist::NodeDownReason;
+    use erly_erldist_tokio::DistConnectionEvent;
+
+    let certs = generate_test_certs();
+    let (mut client_conn, server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+
+    drop(server_conn);
+
+    // First write buffers successfully and elicits the peer reset.
+    client_conn
+        .health_check()
+        .await
+        .expect("first tick write should buffer successfully");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Second write hits the reset and fails.
+    let err = client_conn
+        .health_check()
+        .await
+        .expect_err("second tick write should fail on the reset connection");
+    assert!(
+        matches!(err, TlsDistTokioError::Write(_)),
+        "expected a transport Write error, got {err:?}"
+    );
+
+    let lifecycle = client_conn.lifecycle_events();
+    assert!(
+        lifecycle.iter().any(|e| matches!(
+            e,
+            DistConnectionEvent::PeerClosed {
+                reason: NodeDownReason::SendNetTickFailed
+            }
+        )),
+        "expected PeerClosed {{ SendNetTickFailed }} on the lifecycle stream; got {lifecycle:?}"
+    );
+}

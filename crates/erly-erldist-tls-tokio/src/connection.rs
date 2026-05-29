@@ -477,9 +477,31 @@ impl TlsDistConnection {
         if self.state.closed_signaled {
             return Err(TlsDistTokioError::Closed);
         }
+        // A health check is a dedicated tick send. Capture idleness BEFORE
+        // enqueueing so a flush failure on an otherwise-idle connection is
+        // attributable to the tick (`SendNetTickFailed`), mirroring the
+        // blocking driver and OTP's `{send_net_tick_failed, Error}`. When
+        // user data is also queued the cause is unattributable
+        // (`ConnectionClosed`).
+        let tick_was_idle = self.state.write_buf.is_empty();
         self.state.enqueue_tick()?;
         let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
-        flush_tls_write_buf(stream, &mut self.state).await
+        match flush_tls_write_buf(stream, &mut self.state).await {
+            Ok(()) => Ok(()),
+            Err(source) => {
+                let reason = if tick_was_idle {
+                    NodeDownReason::SendNetTickFailed
+                } else {
+                    NodeDownReason::ConnectionClosed
+                };
+                // Record the attributed close on the lifecycle stream (a
+                // `PeerClosed { reason }` then `Closed`, observable via
+                // `lifecycle_events()`); the typed transport error still rides
+                // on the returned `Err`.
+                let _ = self.state.signal_closed(reason, vec![]);
+                Err(source)
+            }
+        }
     }
 
     /// Flush pending writes and close the TLS connection gracefully.
@@ -550,12 +572,36 @@ impl AsyncAdapter for TlsDistConnection {
             return Ok(events);
         }
 
-        if self.state.should_send_tick() {
+        // Send a tick if overdue, then flush. Capture whether the connection
+        // was idle (no pending user data) BEFORE enqueueing the tick: a flush
+        // failure is attributable to the tick itself ONLY when the buffer held
+        // nothing but the tick. That mirrors the blocking driver's dedicated
+        // tick-send path and OTP's
+        // `?shutdown2(Data, {send_net_tick_failed, Error})`
+        // (`dist_util.erl:661`). When user data is also queued the failure is
+        // unattributable and folds to `ConnectionClosed`, as OTP does.
+        let tick_was_idle = self.state.write_buf.is_empty();
+        let tick_sent = self.state.should_send_tick();
+        if tick_sent {
             self.state.enqueue_tick()?;
         }
 
-        if !self.state.write_buf.is_empty() {
-            flush_tls_write_buf(stream, &mut self.state).await?;
+        if !self.state.write_buf.is_empty()
+            && flush_tls_write_buf(stream, &mut self.state).await.is_err()
+        {
+            // The flush failed. Attribute the cause: a tick-only buffer
+            // (idle connection) folds to `SendNetTickFailed`; anything else
+            // (user data, possibly mixed with a tick) folds to
+            // `ConnectionClosed`, as OTP does. The typed transport error is
+            // not surfaced here, matching the EOF and net-tick-timeout close
+            // paths.
+            let reason = if tick_sent && tick_was_idle {
+                NodeDownReason::SendNetTickFailed
+            } else {
+                NodeDownReason::ConnectionClosed
+            };
+            let events = self.state.signal_closed(reason, vec![]);
+            return Ok(events);
         }
 
         let read_timeout = self.state.tick_interval;
