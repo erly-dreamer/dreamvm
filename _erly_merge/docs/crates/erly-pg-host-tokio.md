@@ -1,6 +1,8 @@
 # erly-pg-host-tokio
 
-**Status:** anticipated (Wave 8 of the concurrency buildout)
+**Status:** in progress -- local membership + cross-node peer-broadcast
+landed (Wave 8; first consumer: DREAM v0.5 pg host). The ADR-0005
+release-readiness walk is pending the OTP-29 validation pass.
 
 **Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
 

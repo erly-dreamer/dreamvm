@@ -522,11 +522,27 @@ impl PgHost {
         Ok(())
     }
 
-    /// Return all known groups in this scope (local view only).
+    /// Return all known groups in this scope: local groups unioned with the
+    /// remote overlay's groups (deduplicated). OTP `which_groups/1` reflects
+    /// the global table, which includes remote-only groups inserted by the
+    /// non-local update branch -- so a group that exists only on a peer must
+    /// appear here, matching the overlay that `get_members` already merges.
+    /// Both `groups` and `remote` prune empty groups (local `retain`; remote
+    /// `remove` when a group's last contribution leaves), so their key sets
+    /// are exactly the groups with members.
     ///
-    /// Reference: `pg.erl::which_groups/1` lines 410-412.
+    /// Reference: `pg.erl::which_groups/1` lines 410-412; the remote-only
+    /// rows from the non-local update branch, `pg.erl` lines 543-552.
     pub fn which_groups(&self) -> Vec<Term> {
-        self.groups.keys().cloned().collect()
+        let mut seen: std::collections::HashSet<&Term> =
+            std::collections::HashSet::with_capacity(self.groups.len() + self.remote.len());
+        let mut out = Vec::new();
+        for group in self.groups.keys().chain(self.remote.keys()) {
+            if seen.insert(group) {
+                out.push(group.clone());
+            }
+        }
+        out
     }
 
     /// Return the local members of `group`.

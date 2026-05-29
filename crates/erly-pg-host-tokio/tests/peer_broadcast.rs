@@ -230,6 +230,10 @@ async fn local_data_populates_remote_view() {
         members_sorted(pg.get_members(&group("g"))),
         members_sorted(vec![m1, m2])
     );
+    // which_groups must include a remote-only group (OTP's global view),
+    // matching the overlay get_members merges -- regression guard for the
+    // local-only which_groups divergence.
+    assert_eq!(pg.which_groups(), vec![group("g")]);
     // Local view is untouched by remote membership.
     assert!(pg.get_local_members(&group("g")).is_empty());
     assert_eq!(pg.peers().len(), 1);
