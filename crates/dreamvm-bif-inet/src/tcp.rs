@@ -38,7 +38,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use dreamvm_error::Exception;
@@ -52,8 +52,8 @@ use crate::atoms::{
     atom_ok, atom_timeout,
 };
 use crate::resource::{
-    ListenerState, SocketState, listener_accept, listener_close, socket_close, socket_recv,
-    socket_send,
+    ListenerState, SocketState, listener_accept, listener_close, socket_close, socket_local_addr,
+    socket_peer_addr, socket_recv, socket_send,
 };
 
 // ---------------------------------------------------------------------------
@@ -134,14 +134,6 @@ fn io_error_term(e: &std::io::Error) -> Term {
     Term::atom(atom)
 }
 
-/// Extract the raw bytes from a `Repr::Binary` term, or raise `badarg`.
-fn extract_binary(t: &Term) -> Result<Vec<u8>, Exception> {
-    match &t.0 {
-        Repr::Binary(bytes) => Ok(bytes.clone()),
-        _ => Err(badarg()),
-    }
-}
-
 /// Flatten a proper Erlang list of integers 0..=255 to a `Vec<u8>`.
 fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
     let mut bytes = Vec::new();
@@ -160,6 +152,93 @@ fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
         }
     }
     Ok(bytes)
+}
+
+/// Flatten an Erlang `iodata()` value (binary, byte, or arbitrarily-nested
+/// list of binaries and bytes) into a `Vec<u8>`, raising `badarg` on any
+/// element outside that grammar.
+///
+/// OTP's `gen_tcp:send/2` accepts the full `iodata()` type
+/// (`lib/kernel/src/gen_tcp.erl` `send/2` spec); the inet driver flattens it
+/// via `iolist_to_buf` before writing. This mirrors that flattening. A bare
+/// integer is rejected here (OTP `send/2` takes `iodata()`, which is a binary
+/// or a list -- not a naked integer); only integers nested inside a list are
+/// treated as bytes.
+fn extract_iodata(t: &Term) -> Result<Vec<u8>, Exception> {
+    match &t.0 {
+        Repr::Binary(bytes) => Ok(bytes.clone()),
+        Repr::Cons(_) | Repr::Nil => {
+            let mut out = Vec::new();
+            append_iolist(t, &mut out)?;
+            Ok(out)
+        }
+        _ => Err(badarg()),
+    }
+}
+
+/// Append the bytes of an `iolist()` (possibly improper-tailed with a binary)
+/// to `out`. Recurses into nested lists.
+fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    let mut current = list;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Binary(bytes) => {
+                // Improper list with a binary tail, e.g. `[<<"a">> | <<"b">>]`.
+                out.extend_from_slice(bytes);
+                break;
+            }
+            Repr::Cons(cell) => {
+                match &cell.0.0 {
+                    Repr::Int(n) if (0..=255).contains(n) => out.push(*n as u8),
+                    Repr::Binary(bytes) => out.extend_from_slice(bytes),
+                    Repr::Cons(_) | Repr::Nil => append_iolist(&cell.0, out)?,
+                    _ => return Err(badarg()),
+                }
+                current = &cell.1;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a `listen/2` `Port` argument to a `u16`.
+///
+/// Accepts an integer 0..=65535 directly, or a known service-name atom that
+/// resolves to its well-known port. OTP's `gen_tcp:listen/2` calls
+/// `Mod:getserv(Port)` which is `{ok, Port}` for integers and
+/// `inet:getservbyname(Name, tcp)` for atoms
+/// (`lib/kernel/src/inet_tcp.erl:63-64`); OTP defers the name lookup to the OS
+/// `getservbyname(3)`. DREAM is single-tenant at v0.4, so a small static table
+/// of the common TCP service names is used instead of a C-FFI dependency.
+/// Unknown names raise `badarg` (the lookup failure path).
+fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
+    match &port_term.0 {
+        Repr::Int(n) if (0..=65535).contains(n) => Ok(*n as u16),
+        Repr::Atom(a) => service_name_to_port(a.atom().as_str()).ok_or_else(badarg),
+        _ => Err(badarg()),
+    }
+}
+
+/// Map a well-known TCP service name to its port number.
+///
+/// Covers the common names OTP resolves via `getservbyname(3)`. Returns `None`
+/// for unknown names (the caller raises `badarg`).
+fn service_name_to_port(name: &str) -> Option<u16> {
+    match name {
+        "ftp-data" => Some(20),
+        "ftp" => Some(21),
+        "ssh" => Some(22),
+        "telnet" => Some(23),
+        "smtp" => Some(25),
+        "domain" => Some(53),
+        "http" => Some(80),
+        "pop3" => Some(110),
+        "imap" => Some(143),
+        "https" => Some(443),
+        _ => None,
+    }
 }
 
 /// Get the tokio runtime handle for the current thread.
@@ -183,14 +262,14 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
 /// Bind a TCP listener on `Port` (0 = OS-assigned). Returns an opaque
 /// `Repr::Resource(ListenerState)` as the listen socket handle.
 ///
+/// `Port` is an integer 0..=65535 (0 = OS-assigned) or a known service-name
+/// atom (`http` -> 80, etc.); OTP resolves the latter via `getserv/1`.
+///
 /// At v0.4 opts are accepted and ignored. Full option support deferred to v0.5.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:listen/2`
 pub(crate) fn bif_listen_2_inner(port_term: Term, _opts: Term) -> Result<Term, Exception> {
-    let port: u16 = match &port_term.0 {
-        Repr::Int(n) if (0..=65535).contains(n) => *n as u16,
-        _ => return Err(badarg()),
-    };
+    let port: u16 = resolve_port(&port_term)?;
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     let handle = tokio_handle()?;
@@ -305,36 +384,26 @@ pub(crate) fn bif_accept_2_inner(
 ///
 /// Open an outbound TCP connection to `Host:Port`.
 ///
-/// At v0.4 `Host` must be a binary or list of bytes representing a
-/// dotted-IPv4 string. Hostname resolution deferred to v0.5.
+/// `Host` accepts the OTP `connect/3` address forms that do not require DNS:
+/// a binary or list IP-literal string (`"127.0.0.1"`), an IP-literal atom or
+/// the special atoms `any` / `loopback`, and an IPv4 4-tuple or IPv6 8-tuple.
+/// DNS resolution of non-literal names is deferred to v0.5.
 ///
-/// OTP: `lib/kernel/src/gen_tcp.erl:connect/3`
+/// OTP: `lib/kernel/src/gen_tcp.erl:connect/3` (address guard at `connect/3`);
+/// `lib/kernel/src/inet.erl` `getaddrs_tm/3` (atom/tuple address handling).
 pub(crate) fn bif_connect_3_inner(
     host_term: Term,
     port_term: Term,
     _opts: Term,
 ) -> Result<Term, Exception> {
-    let host_str: String = match &host_term.0 {
-        Repr::Binary(bytes) => match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => return Err(badarg()),
-        },
-        Repr::Cons(_) | Repr::Nil => {
-            let bytes = collect_list_bytes(&host_term)?;
-            String::from_utf8(bytes).map_err(|_| badarg())?
-        }
-        _ => return Err(badarg()),
-    };
+    let ip: IpAddr = parse_connect_host(&host_term)?;
 
     let port: u16 = match &port_term.0 {
         Repr::Int(n) if (1..=65535).contains(n) => *n as u16,
         _ => return Err(badarg()),
     };
 
-    let addr: SocketAddr = match host_str.parse::<std::net::IpAddr>() {
-        Ok(ip) => SocketAddr::new(ip, port),
-        Err(_) => return Err(badarg()),
-    };
+    let addr = SocketAddr::new(ip, port);
 
     let handle = tokio_handle()?;
     let result = handle.block_on(async { tokio::net::TcpStream::connect(addr).await });
@@ -349,13 +418,86 @@ pub(crate) fn bif_connect_3_inner(
     }
 }
 
+/// Resolve a `connect/3` `Host` argument to an `IpAddr` without DNS.
+///
+/// Accepts the non-DNS address forms OTP's `connect/3` guard admits:
+/// - binary or list IP-literal string (`"127.0.0.1"`, `<<"::1">>`);
+/// - atom: the special `any` -> `0.0.0.0` and `loopback` -> `127.0.0.1`
+///   (per `lib/kernel/src/gen_tcp.erl:458-463`), or an IP-literal atom whose
+///   text parses as an address (OTP's `getaddrs_tm/3` does
+///   `atom_to_list` then re-dispatches, at `lib/kernel/src/inet.erl:3723`);
+/// - IPv4 4-tuple `{A,B,C,D}` with each octet 0..=255, or IPv6 8-tuple
+///   `{A..H}` with each segment 0..=65535 (the `?ip` / `?ip6` validation in
+///   `lib/kernel/src/inet.erl` `getaddrs_tm/3`).
+///
+/// Non-literal names (DNS) still raise `badarg` at v0.4; resolution is
+/// deferred to v0.5.
+fn parse_connect_host(host_term: &Term) -> Result<IpAddr, Exception> {
+    let host_str: String = match &host_term.0 {
+        Repr::Binary(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => return Err(badarg()),
+        },
+        Repr::Cons(_) | Repr::Nil => {
+            let bytes = collect_list_bytes(host_term)?;
+            String::from_utf8(bytes).map_err(|_| badarg())?
+        }
+        Repr::Atom(a) => match a.atom().as_str() {
+            "any" => return Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            "loopback" => return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            other => other.to_string(),
+        },
+        Repr::Tuple(elems) => return parse_ip_tuple(elems),
+        _ => return Err(badarg()),
+    };
+
+    host_str.parse::<IpAddr>().map_err(|_| badarg())
+}
+
+/// Parse an IPv4 4-tuple or IPv6 8-tuple of integers into an `IpAddr`.
+///
+/// OTP `getaddrs_tm/3` validates the octets/segments with the `?ip` / `?ip6`
+/// macros (`lib/kernel/src/inet_int.hrl:397-412`): each IPv4 octet 0..=255,
+/// each IPv6 segment 0..=65535.
+fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
+    match elems.len() {
+        4 => {
+            let mut octets = [0u8; 4];
+            for (slot, e) in octets.iter_mut().zip(elems) {
+                match &e.0 {
+                    Repr::Int(n) if (0..=255).contains(n) => *slot = *n as u8,
+                    _ => return Err(badarg()),
+                }
+            }
+            Ok(IpAddr::V4(Ipv4Addr::new(
+                octets[0], octets[1], octets[2], octets[3],
+            )))
+        }
+        8 => {
+            let mut segs = [0u16; 8];
+            for (slot, e) in segs.iter_mut().zip(elems) {
+                match &e.0 {
+                    Repr::Int(n) if (0..=65535).contains(n) => *slot = *n as u16,
+                    _ => return Err(badarg()),
+                }
+            }
+            Ok(IpAddr::V6(Ipv6Addr::new(
+                segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+            )))
+        }
+        _ => Err(badarg()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // gen_tcp:send/2
 // ---------------------------------------------------------------------------
 
 /// `gen_tcp:send(Socket, Data) -> ok | {error, Reason}`
 ///
-/// Send bytes over a connected socket. `Data` must be a binary.
+/// Send bytes over a connected socket. `Data` is `iodata()`: a binary, or a
+/// (possibly nested) list of binaries and bytes (integers 0..=255). The
+/// payload is flattened before writing, matching the inet driver.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:send/2`
 pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Term, Exception> {
@@ -364,7 +506,7 @@ pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Ter
         _ => return Err(badarg()),
     };
 
-    let data = extract_binary(&data_term)?;
+    let data = extract_iodata(&data_term)?;
 
     let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
     let inner_arc: Arc<Mutex<_>> = socket_res
@@ -643,6 +785,9 @@ fn getopts_pair(name: &Term) -> Option<Term> {
 /// Return the remote address of a connected socket.
 /// `Addr` is a 4-tuple for IPv4 (e.g. `{127,0,0,1}`).
 ///
+/// The address is read live from the kernel (`getpeername`), matching OTP's
+/// `prim_inet:peername` rather than returning a value cached at construction.
+///
 /// OTP: `lib/kernel/src/inet.erl:peername/1`
 pub(crate) fn bif_peername_1_inner(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
@@ -651,11 +796,15 @@ pub(crate) fn bif_peername_1_inner(socket_term: Term) -> Result<Term, Exception>
     };
 
     let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
-    let addr = socket_res
-        .with_value(|ss| ss.peer_addr())
+    let inner_arc = socket_res
+        .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    Ok(ok_tuple(sockaddr_to_term(addr)))
+    let handle = tokio_handle()?;
+    match handle.block_on(socket_peer_addr(&inner_arc)) {
+        Some(addr) => Ok(ok_tuple(sockaddr_to_term(addr))),
+        None => Ok(error_tuple(Term::atom(atom_closed()))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +815,11 @@ pub(crate) fn bif_peername_1_inner(socket_term: Term) -> Result<Term, Exception>
 ///
 /// Return the local address of a connected socket or listener.
 ///
+/// For a connected socket the address is read live from the kernel
+/// (`getsockname`), matching OTP's `prim_inet:sockname`. A listener's bound
+/// address is fixed at bind time, so the listener path keeps its captured
+/// value.
+///
 /// OTP: `lib/kernel/src/inet.erl:sockname/1`
 pub(crate) fn bif_sockname_1_inner(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
@@ -674,8 +828,14 @@ pub(crate) fn bif_sockname_1_inner(socket_term: Term) -> Result<Term, Exception>
     };
 
     if let Some(res) = lookup_socket(&rref) {
-        let addr = res.with_value(|ss| ss.local_addr()).map_err(|_| badarg())?;
-        return Ok(ok_tuple(sockaddr_to_term(addr)));
+        let inner_arc = res
+            .with_value(|ss| ss.clone_inner())
+            .map_err(|_| badarg())?;
+        let handle = tokio_handle()?;
+        return match handle.block_on(socket_local_addr(&inner_arc)) {
+            Some(addr) => Ok(ok_tuple(sockaddr_to_term(addr))),
+            None => Ok(error_tuple(Term::atom(atom_closed()))),
+        };
     }
 
     if let Some(res) = lookup_listener(&rref) {
@@ -702,8 +862,14 @@ pub(crate) fn bif_port_1_inner(socket_term: Term) -> Result<Term, Exception> {
     };
 
     if let Some(res) = lookup_socket(&rref) {
-        let addr = res.with_value(|ss| ss.local_addr()).map_err(|_| badarg())?;
-        return Ok(ok_tuple(Term::from(addr.port() as i64)));
+        let inner_arc = res
+            .with_value(|ss| ss.clone_inner())
+            .map_err(|_| badarg())?;
+        let handle = tokio_handle()?;
+        return match handle.block_on(socket_local_addr(&inner_arc)) {
+            Some(addr) => Ok(ok_tuple(Term::from(addr.port() as i64))),
+            None => Ok(error_tuple(Term::atom(atom_closed()))),
+        };
     }
 
     if let Some(res) = lookup_listener(&rref) {
@@ -1102,6 +1268,270 @@ mod tests {
             bif_recv_2_inner(server_rref_t.clone(), int(0)).expect("recv must not raise");
         let data = expect_ok_binary(recv_result);
         assert_eq!(data, b"world");
+
+        let _ = bif_close_1_inner(client_rref_t);
+        let _ = bif_close_1_inner(server_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // send/2 accepts iodata (F-0001)
+    // -----------------------------------------------------------------------
+
+    /// `gen_tcp:send/2` accepts an iolist (deep list of strings/binaries/ints),
+    /// not only a flat binary. OTP's `send/2` spec is `iodata()`.
+    #[test]
+    fn send_accepts_deep_iolist() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        let client_rref_t = raw_connect_and_register(port);
+        let accept_result = bif_accept_1_inner(listener_rref_t).expect("accept must succeed");
+        let server_rref_t = rref_term(&accept_result);
+
+        // ["hel", [108], <<"o">>] -> "hello": nested list + binary + integer.
+        let iolist = list(vec![
+            list(vec![int(b'h' as i64), int(b'e' as i64), int(b'l' as i64)]),
+            list(vec![int(b'l' as i64)]),
+            binary(b"o"),
+        ]);
+        let send_result =
+            bif_send_2_inner(client_rref_t.clone(), iolist).expect("send must not raise");
+        assert!(
+            is_ok_atom(&send_result),
+            "send of iolist must return ok, got {send_result:?}"
+        );
+
+        let recv_result =
+            bif_recv_2_inner(server_rref_t.clone(), int(5)).expect("recv must not raise");
+        assert_eq!(expect_ok_binary(recv_result), b"hello");
+
+        let _ = bif_close_1_inner(client_rref_t);
+        let _ = bif_close_1_inner(server_rref_t);
+    }
+
+    /// An iolist element out of the 0..=255 byte range raises `badarg`,
+    /// matching OTP's `iolist_to_binary` rejection.
+    #[test]
+    fn send_rejects_out_of_range_byte() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        let client_rref_t = raw_connect_and_register(port);
+        let _accept = bif_accept_1_inner(listener_rref_t).expect("accept must succeed");
+
+        // 256 is out of the byte range.
+        let bad = list(vec![int(256)]);
+        let r = bif_send_2_inner(client_rref_t.clone(), bad);
+        assert!(r.is_err(), "out-of-range byte must raise badarg, got {r:?}");
+
+        let _ = bif_close_1_inner(client_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // connect/3 host-form acceptance (F-0002, F-0003)
+    // -----------------------------------------------------------------------
+
+    /// `gen_tcp:connect/3` accepts atom hostnames. The IP-literal atom
+    /// `'127.0.0.1'` resolves directly; `loopback` and `any` are special-cased
+    /// per OTP `gen_tcp.erl` guards.
+    #[test]
+    fn connect_accepts_atom_loopback_host() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        let result = bif_connect_3_inner(atom_term("loopback"), int(port as i64), nil())
+            .expect("connect must not raise on atom host");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    is_ok_atom(&elems[0]),
+                    "connect to loopback must return ok tuple, got {result:?}"
+                );
+            }
+            _ => panic!("expected {{ok, Socket}}, got {result:?}"),
+        }
+
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    /// A DNS-name atom (non-IP-literal) still raises `badarg` at v0.4
+    /// (resolution deferred), matching the existing string-host behaviour.
+    #[test]
+    fn connect_dns_atom_host_still_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        let r = bif_connect_3_inner(atom_term("no.such.host.invalid"), int(80), nil());
+        assert!(r.is_err(), "DNS-name atom must still badarg at v0.4");
+    }
+
+    /// `gen_tcp:connect/3` accepts an IPv4 4-tuple address `{127,0,0,1}`.
+    #[test]
+    fn connect_accepts_ipv4_tuple_host() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        let ipv4 = Term(Repr::Tuple(vec![int(127), int(0), int(0), int(1)]));
+        let result = bif_connect_3_inner(ipv4, int(port as i64), nil())
+            .expect("connect must not raise on ipv4 tuple host");
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    is_ok_atom(&elems[0]),
+                    "connect to ipv4 tuple must return ok tuple, got {result:?}"
+                );
+            }
+            _ => panic!("expected {{ok, Socket}}, got {result:?}"),
+        }
+
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    /// An out-of-range octet in an IPv4 tuple raises `badarg`.
+    #[test]
+    fn connect_rejects_bad_ipv4_tuple_octet() {
+        let rt = rt();
+        let _g = rt.enter();
+        let bad = Term(Repr::Tuple(vec![int(127), int(0), int(0), int(256)]));
+        let r = bif_connect_3_inner(bad, int(80), nil());
+        assert!(r.is_err(), "octet 256 must raise badarg");
+    }
+
+    // -----------------------------------------------------------------------
+    // listen/2 service-name port (F-0005)
+    // -----------------------------------------------------------------------
+
+    /// `gen_tcp:listen/2` accepts a known service-name atom for the port.
+    /// `http` resolves to 80; a non-privileged caller cannot bind it, but the
+    /// resolution itself must succeed (no badarg). We verify the unknown-name
+    /// path raises badarg and the resolution path does not.
+    #[test]
+    fn listen_unknown_service_name_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        let r = bif_listen_2_inner(atom_term("definitely_not_a_service"), nil());
+        assert!(r.is_err(), "unknown service name must raise badarg");
+    }
+
+    /// A known service-name atom resolves to a port. We use a name that maps
+    /// to a high port so the bind can succeed unprivileged is not guaranteed;
+    /// instead assert the call does not raise badarg (resolution succeeded).
+    #[test]
+    fn listen_known_service_name_resolves() {
+        let rt = rt();
+        let _g = rt.enter();
+        // `http` -> 80. Binding 80 typically fails with eaddrinuse/eacces, but
+        // that surfaces as {error, _}, NOT a badarg exception. The point of the
+        // fix is that the service name resolved rather than badarg-ing.
+        let r = bif_listen_2_inner(atom_term("http"), nil());
+        assert!(
+            r.is_ok(),
+            "known service name must resolve, not raise badarg: {r:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // peername / sockname use live kernel addresses (F-0011)
+    // -----------------------------------------------------------------------
+
+    /// `inet:peername/1` returns the connected peer's address read live from
+    /// the kernel via `TcpStream::peer_addr()`, and it matches the listener's
+    /// bound port from the client's perspective.
+    #[test]
+    fn peername_reflects_live_peer_address() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let listen_port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        // Connect a real client to the listener so the server-accepted socket
+        // has a genuine kernel peer address.
+        let result = bif_connect_3_inner(atom_term("loopback"), int(listen_port as i64), nil())
+            .expect("connect must not raise");
+        let client_rref_t = rref_term(&result);
+
+        let accept_result =
+            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must succeed");
+        let server_rref_t = rref_term(&accept_result);
+
+        // The server's peername must equal the client's local (sockname) address.
+        let client_sockname = bif_sockname_1_inner(client_rref_t.clone()).expect("sockname");
+        let server_peername = bif_peername_1_inner(server_rref_t.clone()).expect("peername");
+        assert_eq!(
+            client_sockname, server_peername,
+            "server peername must equal client sockname (live kernel addr)"
+        );
+
+        let _ = bif_close_1_inner(client_rref_t);
+        let _ = bif_close_1_inner(server_rref_t);
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // recv(_, 0) drains buffered bytes without waiting on the network
+    // -----------------------------------------------------------------------
+
+    /// `recv(S, 0)` blocks for the first chunk, then drains everything already
+    /// buffered without waiting on a fresh network read. When a peer sends more
+    /// data than one `read()` returns, all of it comes back in one call.
+    #[test]
+    fn recv_zero_drains_all_buffered_bytes() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+
+        let client_rref_t = raw_connect_and_register(port);
+        let accept_result = bif_accept_1_inner(listener_rref_t).expect("accept must succeed");
+        let server_rref_t = rref_term(&accept_result);
+
+        // Send several distinct writes from the client. They may coalesce in
+        // the kernel buffer; recv(_, 0) must return all of them in one shot.
+        for chunk in [b"aaaa".as_slice(), b"bbbb", b"cccc"] {
+            let s = bif_send_2_inner(client_rref_t.clone(), binary(chunk)).expect("send");
+            assert!(is_ok_atom(&s));
+        }
+        // Give the bytes time to land in the server's socket buffer.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let recv_result =
+            bif_recv_2_inner(server_rref_t.clone(), int(0)).expect("recv must not raise");
+        let data = expect_ok_binary(recv_result);
+        assert_eq!(
+            data, b"aaaabbbbcccc",
+            "recv(_, 0) must drain all buffered bytes in one call, got {data:?}"
+        );
 
         let _ = bif_close_1_inner(client_rref_t);
         let _ = bif_close_1_inner(server_rref_t);

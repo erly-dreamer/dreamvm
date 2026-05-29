@@ -131,38 +131,16 @@ pub(crate) struct SocketInner {
 pub struct SocketState {
     /// Shared, async-lockable socket state.
     inner: Arc<Mutex<SocketInner>>,
-    /// Remote address, captured at construction.
-    peer_addr: SocketAddr,
-    /// Local address, captured at construction.
-    local_addr: SocketAddr,
 }
 
 impl SocketState {
     /// Wrap a `TcpStream` in `SocketState`.
     pub fn new(stream: tokio::net::TcpStream) -> Self {
-        let peer_addr = stream
-            .peer_addr()
-            .expect("TcpStream::peer_addr must succeed on a connected socket");
-        let local_addr = stream
-            .local_addr()
-            .expect("TcpStream::local_addr must succeed on a connected socket");
         Self {
             inner: Arc::new(Mutex::new(SocketInner {
                 stream: Some(stream),
             })),
-            peer_addr,
-            local_addr,
         }
-    }
-
-    /// Return the remote peer address for this socket.
-    pub fn peer_addr(&self) -> SocketAddr {
-        self.peer_addr
-    }
-
-    /// Return the local address this socket is bound to.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
     }
 
     /// Clone the inner `Arc` so the caller can drive async operations outside
@@ -170,6 +148,31 @@ impl SocketState {
     pub(crate) fn clone_inner(&self) -> Arc<Mutex<SocketInner>> {
         Arc::clone(&self.inner)
     }
+}
+
+/// Read the remote peer address live from the kernel via a cloned arc.
+///
+/// OTP's `inet:peername/1` makes a `getpeername` syscall on each call rather
+/// than returning a value cached at construction; this mirrors that by
+/// querying the live `TcpStream::peer_addr()`. Returns `None` if the socket is
+/// closed.
+///
+/// OTP: `lib/kernel/src/inet.erl` `peername/1` -> `prim_inet:peername`.
+pub async fn socket_peer_addr(inner: &Arc<Mutex<SocketInner>>) -> Option<SocketAddr> {
+    let guard = inner.lock().await;
+    guard.stream.as_ref().and_then(|s| s.peer_addr().ok())
+}
+
+/// Read the local address live from the kernel via a cloned arc.
+///
+/// OTP's `inet:sockname/1` makes a `getsockname` syscall on each call; this
+/// mirrors that via the live `TcpStream::local_addr()`. Returns `None` if the
+/// socket is closed.
+///
+/// OTP: `lib/kernel/src/inet.erl` `sockname/1` -> `prim_inet:sockname`.
+pub async fn socket_local_addr(inner: &Arc<Mutex<SocketInner>>) -> Option<SocketAddr> {
+    let guard = inner.lock().await;
+    guard.stream.as_ref().and_then(|s| s.local_addr().ok())
 }
 
 /// Send bytes via a cloned `SocketInner` arc.
@@ -192,6 +195,16 @@ pub async fn socket_send(
 
 /// Receive bytes via a cloned `SocketInner` arc.
 ///
+/// - `length == 0`: block until at least one byte (or EOF) arrives, then drain
+///   everything already buffered without waiting on a fresh network read. A
+///   single `read()` returns only as much as the kernel hands over in one call,
+///   which can be a partial slice of what the peer already sent; OTP's
+///   raw-mode `recv(S, 0)` returns all currently-available data. The
+///   zero-duration-timeout drain loop mirrors the ssl crate's
+///   `tls_socket_recv`: ready bytes are appended, a pending read ends the drain
+///   without blocking on the network.
+/// - `length > 0`: read exactly `length` bytes.
+///
 /// OTP: `gen_tcp:recv/2,3` -- `lib/kernel/src/gen_tcp.erl:recv/2`.
 pub async fn socket_recv(
     inner: &Arc<Mutex<SocketInner>>,
@@ -202,16 +215,32 @@ pub async fn socket_recv(
     match &mut guard.stream {
         Some(s) => {
             if length == 0 {
-                let mut buf = vec![0u8; 4096];
-                let n = s.read(&mut buf).await?;
+                // First read blocks until at least one byte (or EOF) arrives.
+                let mut out = vec![0u8; 4096];
+                let n = s.read(&mut out).await?;
                 if n == 0 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "connection closed",
                     ));
                 }
-                buf.truncate(n);
-                Ok(buf)
+                out.truncate(n);
+
+                // Drain any further bytes already sitting in the socket buffer.
+                // A zero-duration timeout polls the read once: ready bytes are
+                // appended, a pending read (nothing more buffered) ends the
+                // drain without waiting on the network.
+                let mut chunk = vec![0u8; 4096];
+                loop {
+                    match tokio::time::timeout(std::time::Duration::ZERO, s.read(&mut chunk)).await
+                    {
+                        Ok(Ok(0)) => break, // EOF -- nothing more buffered.
+                        Ok(Ok(m)) => out.extend_from_slice(&chunk[..m]),
+                        Ok(Err(e)) => return Err(e), // Real read error.
+                        Err(_elapsed) => break,      // No more immediately-ready bytes.
+                    }
+                }
+                Ok(out)
             } else {
                 let mut buf = vec![0u8; length];
                 s.read_exact(&mut buf).await?;
