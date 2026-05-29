@@ -97,8 +97,8 @@ What this crate adds on top of the codec:
 - The `SysClient` type and its `connect` constructor.
 - The six blocking methods that drive each BIF round trip through
   an `Adapter`.
-- The four blocking-only `SysClientError` variants (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`).
+- The five blocking-only `SysClientError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 - `From<SysError>` so codec errors flatten naturally into the
   blocking error during `?` propagation.
 - A re-export of the codec's public surface (`LogFlag`,
