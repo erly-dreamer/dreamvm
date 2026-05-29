@@ -4674,36 +4674,54 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
 /// Capped at `dreamvm_error::DEFAULT_BACKTRACE_SIZE` frames, matching OTP's
 /// `erts_backtrace_depth` default of 8.
 ///
+/// `top_frame_args` is the `erlang:error/2` argument list
+/// ([`dreamvm_error::Exception::top_frame_args`]). When `Some`, the innermost
+/// (raise-site) frame reports the materialised argument LIST as its third
+/// element instead of the function arity, matching OTP `build_stacktrace`
+/// (`beam_common.c:1247-1252`): `get_args_from_exc` returns the saved arglist
+/// when `EXF_ARGLIST` is set. Only the top frame is affected; deeper frames
+/// always report arity.
+///
 /// OTP source: `beam_common.c::build_stacktrace` -- iterates `s->trace[]`
 /// (saved continuation pointers) and calls `erts_lookup_function_info`
-/// on each, building `{Mod, Fun, Arity, []}` tuples via `erts_build_mfa_item`.
+/// on each, building `{Mod, Fun, Arity, []}` tuples via `erts_build_mfa_item`,
+/// with `args` (the arglist) supplied for the topmost item.
 fn build_stacktrace_term(
     cur_module: &DreamModule,
     cur_ip: usize,
     call_stack: &[ReturnFrame],
+    top_frame_args: Option<&Term>,
 ) -> Term {
     let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
     let mut frames: Vec<Term> = Vec::with_capacity(cap);
 
     // Helper: emit one {M, F, A, []} tuple for the given module + ip, if the
-    // function can be identified.
-    let push_frame = |m: &DreamModule, ip: usize, frames: &mut Vec<Term>| {
-        if frames.len() >= cap {
-            return;
-        }
-        if let Some(func) = m.function_at_ip(ip) {
-            let mod_term = Term(Repr::Atom(m.name.clone()));
-            let fun_term = Term(Repr::Atom(func.name.clone()));
-            let arity_term = Term(Repr::Int(func.arity as i64));
-            let info_term = Term(Repr::Nil); // [] -- no source location at v0.4
-            frames.push(Term(Repr::Tuple(vec![
-                mod_term, fun_term, arity_term, info_term,
-            ])));
-        }
-    };
+    // function can be identified. `args_override`, when present, replaces the
+    // arity slot with the materialised error/2 argument list (top frame only).
+    let push_frame =
+        |m: &DreamModule, ip: usize, args_override: Option<&Term>, frames: &mut Vec<Term>| {
+            if frames.len() >= cap {
+                return;
+            }
+            if let Some(func) = m.function_at_ip(ip) {
+                let mod_term = Term(Repr::Atom(m.name.clone()));
+                let fun_term = Term(Repr::Atom(func.name.clone()));
+                let arity_or_args = match args_override {
+                    Some(args) => args.clone(),
+                    None => Term(Repr::Int(func.arity as i64)),
+                };
+                let info_term = Term(Repr::Nil); // [] -- no source location at v0.4
+                frames.push(Term(Repr::Tuple(vec![
+                    mod_term,
+                    fun_term,
+                    arity_or_args,
+                    info_term,
+                ])));
+            }
+        };
 
-    // Innermost frame: the raise site.
-    push_frame(cur_module, cur_ip, &mut frames);
+    // Innermost frame: the raise site. error/2 supplies the arglist here.
+    push_frame(cur_module, cur_ip, top_frame_args, &mut frames);
 
     // Walk the call stack from top (most recent caller) to bottom.
     // `call_stack` is ordered bottom-to-top (index 0 = outermost), so we
@@ -4725,7 +4743,7 @@ fn build_stacktrace_term(
                 }
             }
         };
-        push_frame(m, ret_frame.return_ip, &mut frames);
+        push_frame(m, ret_frame.return_ip, None, &mut frames);
     }
 
     // Materialise as an Erlang list (cons-chain), most-recent frame first.
@@ -4775,7 +4793,7 @@ fn process_info_self_exec_state(
             // {current_stacktrace, [{M,F,A,[]}, ...]}. The running ip is the
             // caller of process_info, which is exactly where OTP starts the
             // trace for the self case (it skips the process_info pc).
-            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack);
+            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None);
             Some(Term(Repr::Tuple(vec![key.clone(), trace])))
         }
         "current_function" | "current_location" => {
@@ -4894,7 +4912,12 @@ fn raise_exception<P: SchedulingPolicy>(
         // trace from the live call stack before truncation.
         //
         // G2-main post-mortem #I.
-        let stacktrace_term = build_stacktrace_term(module, process.ip, &process.call_stack);
+        let stacktrace_term = build_stacktrace_term(
+            module,
+            process.ip,
+            &process.call_stack,
+            exc.top_frame_args.as_deref(),
+        );
 
         // Unwind the call stack to the depth it was at the catch/try entry.
         let target_depth = frame.stack_depth as usize;
@@ -6295,7 +6318,7 @@ mod tests {
             })
             .collect();
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None);
 
         // Count list elements.
         let mut count = 0usize;
@@ -6320,6 +6343,94 @@ mod tests {
             8,
             "OTP DEFAULT_BACKTRACE_SIZE is 8 (error.h:207); verified live on OTP 28.3"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:error/2 (#66-F): the Args argument replaces the arity of the
+    // top stacktrace frame.
+    //
+    // OTP `build_stacktrace` (beam_common.c:1247-1252) calls
+    // `get_args_from_exc` when `EXF_ARGLIST` is set, so the innermost frame
+    // becomes `{M, F, ArgsList, Loc}` instead of `{M, F, Arity, Loc}`.
+    // `save_stacktrace` (beam_common.c:477-494) splits the `{Reason, Args}`
+    // fvalue: Reason stays the caught value, Args becomes the top frame's
+    // arglist. Deeper frames keep their arity.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn build_stacktrace_term_uses_error_2_args_for_top_frame() {
+        use dreamvm_ir::FunctionIr;
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("err2_mod").unwrap();
+        let fn_name = atom_table.intern("f").unwrap();
+
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        let module = DreamModule {
+            name: mod_name,
+            functions: vec![FunctionIr {
+                name: fn_name,
+                arity: 2,
+                entry: Label(1),
+            }],
+            instructions: vec![Instruction::Label { n: 1 }, Instruction::Return],
+            label_offsets,
+        };
+
+        // One caller frame so we have a deeper frame to compare against.
+        let call_stack = vec![ReturnFrame {
+            return_ip: 0,
+            return_module: None,
+        }];
+
+        // error(my_reason, [1, 2]) -- the Args list for the top frame.
+        let args_list = Term(Repr::Cons(Box::new((
+            Term::from(1i64),
+            Term(Repr::Cons(Box::new((Term::from(2i64), Term(Repr::Nil))))),
+        ))));
+
+        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list));
+
+        // Innermost (head) frame must carry the Args LIST as its 3rd element,
+        // not the integer arity 2.
+        let head = match &trace.0 {
+            Repr::Cons(pair) => &pair.0,
+            other => panic!("stacktrace must be a non-empty list; got {other:?}"),
+        };
+        match &head.0 {
+            Repr::Tuple(elems) if elems.len() == 4 => {
+                assert_eq!(
+                    elems[2], args_list,
+                    "top frame's 3rd element must be the error/2 Args list [1,2], not arity"
+                );
+                assert_ne!(
+                    elems[2],
+                    Term(Repr::Int(2)),
+                    "top frame must NOT report the arity when error/2 supplies an arglist"
+                );
+            }
+            other => panic!("expected a 4-tuple frame; got {other:?}"),
+        }
+
+        // The deeper (caller) frame still reports its arity, not the arglist.
+        let tail = match &trace.0 {
+            Repr::Cons(pair) => &pair.1,
+            _ => unreachable!(),
+        };
+        let second = match &tail.0 {
+            Repr::Cons(pair) => &pair.0,
+            other => panic!("expected a second frame; got {other:?}"),
+        };
+        match &second.0 {
+            Repr::Tuple(elems) if elems.len() == 4 => {
+                assert_eq!(
+                    elems[2],
+                    Term(Repr::Int(2)),
+                    "deeper frames keep arity; only the top frame gets the arglist"
+                );
+            }
+            other => panic!("expected a 4-tuple frame; got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------

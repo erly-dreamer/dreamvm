@@ -73,20 +73,20 @@ pub fn bif_error(reason: Term) -> Result<Term, Exception> {
 /// atom `none` (use the calling function's arity instead). Either way it only
 /// shapes the stacktrace, not the reason.
 ///
-/// Limitation: DREAM's `StackFrame` carries the function arity, not a
-/// materialised argument list, so the `Args` association is not yet reflected
-/// in the captured stacktrace. The try/catch-visible reason (the
-/// behaviourally-load-bearing part) matches OTP exactly. Carrying the arglist
-/// in the top frame is a `dreamvm-error` `StackFrame` extension, tracked
-/// separately.
+/// `Exception::error_2` records `Args` as `top_frame_args` under the
+/// `EXF_ARGLIST` flag; the interpreter's stacktrace builder substitutes it for
+/// the function arity in the innermost frame, so `process_info(P,
+/// current_stacktrace)` and a caught `__STACKTRACE__` show `{M, F, Args, Loc}`
+/// rather than `{M, F, Arity, Loc}`, matching OTP.
 ///
 /// OTP source: `bif.c` line 1438 (`error_2`). Sets
 /// `fvalue = TUPLE2(Reason, Args)` and raises `EXC_ERROR_2`
 /// (`EXC_ERROR | EXF_ARGLIST`, `error.h` line 122). The arglist split happens
-/// in `beam_common.c:477-494` (`build_stacktrace`).
+/// in `beam_common.c:477-494` (`save_stacktrace`) and the substitution in
+/// `beam_common.c:1247-1252` (`build_stacktrace`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 2, cost = 1)]
-pub fn bif_error_2(reason: Term, _args: Term) -> Result<Term, Exception> {
-    Err(Exception::error(reason))
+pub fn bif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
+    Err(Exception::error_2(reason, args))
 }
 
 // ---------------------------------------------------------------------------

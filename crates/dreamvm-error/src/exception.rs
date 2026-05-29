@@ -70,6 +70,24 @@ pub struct Exception {
     pub value: Term,
     /// The raw stack trace, captured at raise time.
     pub stack_trace: StackTrace,
+    /// The argument list to substitute for the arity of the *top* stacktrace
+    /// frame, set by `erlang:error/2` and `erlang:error/3`.
+    ///
+    /// OTP carries this in the `{Reason, Args}` `fvalue` under the
+    /// `EXF_ARGLIST` flag; `save_stacktrace` (`beam_common.c:477-494`) splits
+    /// it so `Reason` stays the caught value and `Args` becomes the top frame's
+    /// argument list (`build_stacktrace`, `beam_common.c:1247-1252`). DREAM
+    /// keeps the split apart: `value` is `Reason`, and this holds `Args`. `None`
+    /// for every other exception, where the top frame reports the function
+    /// arity as usual. The accompanying flag bit is
+    /// [`ExceptionFlags::FLAG_ARGLIST`](crate::ExceptionFlags::FLAG_ARGLIST).
+    ///
+    /// Boxed: `Exception` is the `Err` variant returned from every BIF, so it
+    /// stays on the hot path and must remain small. The arglist is `None` for
+    /// all but the rare `error/2`/`error/3` call, so the box keeps the
+    /// common-case `Exception` pointer-sized here and only allocates on the
+    /// rare arglist path.
+    pub top_frame_args: Option<Box<Term>>,
 }
 
 impl Exception {
@@ -93,6 +111,7 @@ impl Exception {
             flags,
             value,
             stack_trace: StackTrace::empty(),
+            top_frame_args: None,
         }
     }
 
@@ -219,6 +238,7 @@ impl Exception {
             flags,
             value,
             stack_trace: StackTrace::empty(),
+            top_frame_args: None,
         }
     }
 
@@ -382,6 +402,7 @@ impl Exception {
             flags,
             value,
             stack_trace: crate::stack_trace::StackTrace::empty(),
+            top_frame_args: None,
         }
     }
 
@@ -458,6 +479,7 @@ impl Exception {
             flags,
             value,
             stack_trace: crate::stack_trace::StackTrace::empty(),
+            top_frame_args: None,
         }
     }
 
@@ -494,6 +516,35 @@ impl Exception {
             flags,
             value: reason,
             stack_trace: StackTrace::empty(),
+            top_frame_args: None,
+        }
+    }
+
+    /// `error:Reason` with the `Args` list for the top stacktrace frame.
+    ///
+    /// Like [`Self::error`], but records the second argument of
+    /// `erlang:error/2` as [`Self::top_frame_args`] and sets `EXF_ARGLIST`.
+    /// The reason visible to `try`/`catch` is `reason` alone -- identical to
+    /// `error/1`; `args` only shapes the innermost stacktrace frame, replacing
+    /// the function arity with the materialised argument list.
+    ///
+    /// OTP source: `bif.c:1438` (`error_2`) sets `fvalue = {Reason, Args}` and
+    /// raises `EXC_ERROR_2` (`EXC_ERROR | EXF_ARGLIST`, `error.h:122`).
+    /// `save_stacktrace` (`beam_common.c:477-494`) splits the tuple and
+    /// `build_stacktrace` (`beam_common.c:1247-1252`) substitutes `Args` for the
+    /// arity in the top frame.
+    pub fn error_2(reason: Term, args: Term) -> Self {
+        let flags = ExceptionFlags::new().with_bits(
+            ExceptionFlags::FLAG_SAVETRACE
+                | ExceptionFlags::FLAG_LOG
+                | ExceptionFlags::FLAG_ARGLIST,
+        );
+        Self {
+            class: Class::Error,
+            flags,
+            value: reason,
+            stack_trace: StackTrace::empty(),
+            top_frame_args: Some(Box::new(args)),
         }
     }
 
@@ -508,6 +559,7 @@ impl Exception {
             flags,
             value: reason,
             stack_trace: StackTrace::empty(),
+            top_frame_args: None,
         }
     }
 
@@ -524,6 +576,7 @@ impl Exception {
             flags,
             value,
             stack_trace: StackTrace::empty(),
+            top_frame_args: None,
         }
     }
 
@@ -578,5 +631,48 @@ mod tests {
             }
             other => panic!("expected 2-tuple, got {other:?}"),
         }
+    }
+
+    /// `error_2` keeps the reason as the caught value, captures the Args list
+    /// in `top_frame_args`, and sets the `EXF_ARGLIST` flag.
+    ///
+    /// OTP: `error_2` (`bif.c:1438`) stores `{Reason, Args}` and raises
+    /// `EXC_ERROR_2 = EXC_ERROR | EXF_ARGLIST`. The try/catch-visible reason is
+    /// `Reason` alone (split by `save_stacktrace`), so `value` must NOT be the
+    /// `{Reason, Args}` tuple.
+    #[test]
+    fn error_2_keeps_reason_and_captures_arglist() {
+        let reason = Term(Repr::Int(99));
+        let args = Term(Repr::Cons(Box::new((
+            Term(Repr::Int(1)),
+            Term(Repr::Cons(Box::new((Term(Repr::Int(2)), Term(Repr::Nil))))),
+        ))));
+
+        let exc = Exception::error_2(reason.clone(), args.clone());
+
+        assert_eq!(exc.class, Class::Error);
+        assert_eq!(
+            exc.value, reason,
+            "the caught reason must be Reason alone, not {{Reason, Args}}"
+        );
+        assert_eq!(
+            exc.top_frame_args,
+            Some(Box::new(args)),
+            "Args must be captured as top_frame_args for the stacktrace builder"
+        );
+        assert!(
+            exc.flags.is_arglist(),
+            "EXF_ARGLIST must be set so the stacktrace builder substitutes Args"
+        );
+        assert!(exc.flags.is_savetrace(), "EXC_ERROR sets EXF_SAVETRACE");
+        assert!(exc.flags.is_log(), "EXC_ERROR sets EXF_LOG");
+    }
+
+    /// `error/1` carries no arglist: the top frame keeps its arity.
+    #[test]
+    fn error_1_has_no_arglist() {
+        let exc = Exception::error(Term(Repr::Int(7)));
+        assert_eq!(exc.top_frame_args, None);
+        assert!(!exc.flags.is_arglist());
     }
 }
