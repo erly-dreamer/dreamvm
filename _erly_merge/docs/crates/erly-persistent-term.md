@@ -142,9 +142,9 @@ pub enum PersistentTermError {
 
 The blocking-client wrapping
 (`erly-persistent-term-blocking::PersistentTermClientError`) re-surfaces all
-three variants verbatim and adds four blocking-only variants (`Connect`,
-`Adapter`, `RpcTimeout`, `NodeDown`). `From<PersistentTermError>` lets the
-client methods `?`-propagate.
+three variants verbatim and adds five blocking-only variants (`Connect`,
+`Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`). `From<PersistentTermError>`
+lets the client methods `?`-propagate.
 
 The former `RpcEncode` variant is gone: `Rpc::new` is infallible
 (`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode path
