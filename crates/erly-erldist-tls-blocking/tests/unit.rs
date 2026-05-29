@@ -401,9 +401,7 @@ impl ServerCertVerifier for RejectAllVerifier {
         _intermediates: &[CertificateDer<'_>],
         _peer_node: &NodeName,
     ) -> Result<(), VerifyError> {
-        Err(VerifyError {
-            reason: "test rejection".to_owned(),
-        })
+        Err(VerifyError::new("test rejection"))
     }
 }
 
@@ -560,9 +558,7 @@ impl ClientCertVerifier for RejectAllClientVerifier {
         _intermediates: &[CertificateDer<'_>],
         _peer_node: Option<&NodeName>,
     ) -> Result<(), VerifyError> {
-        Err(VerifyError {
-            reason: "client cert rejected".to_owned(),
-        })
+        Err(VerifyError::new("client cert rejected"))
     }
 }
 
@@ -865,12 +861,46 @@ fn error_display_tls_handshake_io() {
     assert_eq!(downcast.kind(), std::io::ErrorKind::ConnectionReset);
 }
 
+/// `VerifyError::with_source` must preserve the typed cause through
+/// `Error::source`, and the recovered source must downcast back to the inner
+/// type. Mirrors OTP's `verify_fun` returning `{fail, Reason}` with an
+/// arbitrary structured term (`inet_tls_dist.erl:482-499`) rather than a flat
+/// string.
+#[test]
+fn verify_error_with_source_preserves_typed_cause() {
+    use std::error::Error;
+
+    #[derive(Debug)]
+    struct InnerCause {
+        code: u32,
+    }
+    impl std::fmt::Display for InnerCause {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "inner cause code {}", self.code)
+        }
+    }
+    impl Error for InnerCause {}
+
+    let err = VerifyError::with_source("policy denied", InnerCause { code: 42 });
+
+    // Display still renders the human reason.
+    assert!(err.to_string().contains("policy denied"));
+
+    // The typed source is reachable and downcasts back to InnerCause.
+    let source = err.source().expect("source should be Some");
+    let inner = source
+        .downcast_ref::<InnerCause>()
+        .expect("source should downcast to InnerCause");
+    assert_eq!(inner.code, 42);
+
+    // A plain `new` carries no source.
+    assert!(VerifyError::new("no cause").source().is_none());
+}
+
 #[test]
 fn error_display_tls_cert_verification() {
     let err = TlsDistBlockingError::TlsCertVerification {
-        source: VerifyError {
-            reason: "bad cert".to_owned(),
-        },
+        source: VerifyError::new("bad cert"),
     };
     assert!(err.to_string().contains("certificate verification failed"));
 }
