@@ -153,6 +153,16 @@ relevant scope doc when each is picked up.
   already-claimed `do:` short-form support (`def f(x), do: ...` IS captured).
   Bounded fix: extend `try_extract_function` to handle the identifier + `do:`
   keyword head. Not a principled deferral; a to-build.
+- **`erly-mnesia` differential-oracle coverage for the new cstruct fields.**
+  The 8 newly-typed `#cstruct{}` fields (load_order, access_mode, majority,
+  snmp, local_content, user_properties, frag_properties, storage_properties)
+  and `Cstruct::storage_for_node` (per-node classification) are unit-tested
+  but NOT covered by `mnesia_oracle.toml`. mnesia is a ready format crate, so
+  ADR 0008 wants differential coverage: author fixture directories that set
+  these fields (read_only / fragmented / heterogeneous-cluster / multi-external
+  schemas) and extend `gen-mnesia-fixtures` / `gen-mnesia-oracle` / `probe.erl`.
+  Captured as a deferred entry in the erly-mnesia scope doc; close before the
+  next release touching cstruct decoding.
 
 ### Discovered follow-ups (2026-05-29 design-review sweep)
 Surfaced while reconsidering this batch's design decisions.

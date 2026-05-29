@@ -720,12 +720,36 @@ missing file is interpreted as "no pending replay ops".
   -> Vec<Term>` helper lands when a second consumer
   surfaces.
 - **Parse the schema row's `frag_properties` and
-  `user_properties` deeply.** v0.1 leaves these as `extras`
-  entries (raw `Term` values). *Engineering reason:* both
-  fields are open shape -- mnesia does not constrain their
-  contents. Consumers that need the deep structure parse the
-  raw `Term` themselves; surfacing typed views earns its
-  place when a second consumer surfaces.
+  `user_properties` deeply.** v0.1 surfaces these (with `snmp`
+  and `storage_properties`) as typed fields holding the raw
+  `Term` -- they are no longer in `extras`, but they are not
+  structurally decomposed. *Engineering reason:* both fields
+  are open shape -- mnesia does not constrain their contents
+  (`user_properties` is `[Record]`, arbitrary tuples; `snmp`
+  is a ustruct, not a general proplist). Consumers that need
+  the deep structure parse the raw `Term` themselves; surfacing
+  typed views earns its place when a second consumer surfaces.
+- **Differential-oracle coverage for the newly-typed cstruct
+  fields and per-node storage classification.** The 8 typed
+  fields (`load_order`, `access_mode`, `majority`, `snmp`,
+  `local_content`, `user_properties`, `frag_properties`,
+  `storage_properties`) and `Cstruct::storage_for_node` are
+  currently exercised by constructed-input tests only; the
+  ADR-0008 differential oracle (`mnesia_oracle.toml`) does not
+  yet cover them. *Engineering reason:* differential coverage
+  needs new committed fixture directories whose schemas set
+  these fields (a `read_only` table, a non-default
+  `load_order`/`majority`/`local_content` table, a fragmented
+  table, a table with `storage_properties`/`user_properties`/
+  `snmp`, a heterogeneous ram/disc cluster, and a multi-external
+  schema), generated via the pinned toolchain by extending
+  `gen-mnesia-fixtures` / `gen-mnesia-oracle` / `probe.erl`.
+  This is a bounded fixture-authoring pass, tracked as forward
+  work in `docs/process/plan.md`; the decode paths are
+  OTP-cite-verified (`mnesia_schema.erl` `list2cs`/`cs2list`,
+  `mnesia_lib.erl` `cs_to_storage_type`) and unit-tested in the
+  interim. Close before the next release that touches cstruct
+  decoding.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern. *Engineering reason:* mnesia reads are a cold path
   (forensic snapshot once per case, migration once per
