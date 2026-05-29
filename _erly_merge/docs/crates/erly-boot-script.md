@@ -126,10 +126,10 @@ pub enum Instruction {
     /// during boot. Used by `systools` to bootstrap application
     /// startup (`application:start_boot/2` for each application
     /// in the release).
-    Apply(Mfa),
+    Apply(ApplyMfa),
 }
 
-pub struct Mfa {
+pub struct ApplyMfa {
     pub module: Atom,
     pub function: Atom,
     /// Arguments as opaque `Term`s. `apply/3` semantics; the
