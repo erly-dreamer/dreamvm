@@ -50,6 +50,17 @@ is deferred.
   - `ets:tab2list/1` -- all objects as BEAM list.
   - `ets:info/1`, `ets:info/2` -- table introspection.
   - `ets:select/2` -- match-spec query (compiler + interpreter wired).
+  - `ets:select/3` -- batched match-spec query with a result `Limit`; returns
+    `{Results, Continuation}` or `'$end_of_table'`. `EtsRegistry::select3`.
+  - `ets:select/1` -- resume a batched traversal from a continuation.
+    `EtsRegistry::select_continue`.
+  - `ets:select_delete/2` -- match-spec delete; returns the integer count of
+    objects deleted. The match-spec body must evaluate to the atom `true` for
+    the object to be deleted (OTP rule, `erl_db_hash.c::select_delete_on_match_res`
+    line 2622: `if (match_res != am_true) return 0;`). `EtsRegistry::select_delete`.
+  - `ets:match_delete/2` -- delete all objects matching a pattern; returns
+    `true`. Equivalent to `select_delete(Tab, [{Pattern, [], [true]}])`.
+    `EtsRegistry::match_delete`.
   - `ets:match/2` -- pattern match returning binding lists.
   - `ets:match_object/2` -- pattern match returning full objects.
   - `ets:give_away/3` -- ownership transfer; returns ETS-TRANSFER message.
@@ -66,25 +77,34 @@ is deferred.
     when the key is absent.
   - `ets:foldl/3` -- left fold over table via `BifProcess::apply_fun`.
   - `ets:foldr/3` -- right fold over table via `BifProcess::apply_fun`.
-- Match-spec compiler and evaluator for `ets:select/2` (wired; not a stub).
-  Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`, `>`, `=<`, `>=`,
-  `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`, `is_binary`,
-  `is_pid`, `is_number`, `not`, `and`, `or`. Head patterns: wildcard `_`,
-  variable `$N`, literal, tuple.
+- Match-spec compiler and evaluator for the `ets:select*`/`match*` family
+  (wired; not a stub). Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`,
+  `>`, `=<`, `>=`, `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`,
+  `is_binary`, `is_pid`, `is_number`, `not`, `and`, `or`. Head patterns:
+  wildcard `_`, variable `$N`, literal, tuple. Expression position (both guard
+  operands and result bodies) supports the OTP constant-tuple constructor
+  `{{ ... }}` -- an arity-1 tuple wrapping a tuple builds that tuple as a
+  value (`erl_db_util.c::dmc_expr` line 5625). This is what
+  Phoenix.Tracker.State's `not_in/2` guard relies on: `{rep}` where `rep` is a
+  `{name, vsn}` replica ref compiles to the constant `{name, vsn}`.
 - Owner-exit signaling: `EtsRegistry::handle_owner_exit` destroys or transfers
   tables owned by an exiting process. `EtsOwnerExitHook` carries the PID;
   scheduler drives the call site.
 - Heir/give_away protocol: `give_away/3` returns the ETS-TRANSFER 4-tuple for
   the scheduler to deliver; `{heir, Pid, Data}` option handled on owner exit.
-- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 22 regular
+- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 26 regular
   `ets:*/N` MFAs and the 2 higher-order MFAs (`foldl/3`, `foldr/3`) into the
   interpreter's `ProcessBifCtx` fallback chain. Both tables are constructed at
   `Scheduler::new` and live for the scheduler's lifetime. Interpreted Erlang
-  bytecode can call all 24 wired ETS BIFs via the `call_ext` / `call_ext_only`
-  dispatch path (A5 fix-pass; wired in `dreamvm-sched`).
-- Differential oracle entries in `tests/oracles/ets_oracle.toml` (44 entries
-  including the A3 fix-pass bigint/overflow vectors) and `tests/oracle.rs`
-  (44 tests, all green).
+  bytecode can call all 28 wired ETS BIFs via the `call_ext` / `call_ext_only`
+  dispatch path (A5 fix-pass; wired in `dreamvm-sched`). The B5 chunk added
+  `select/3`, `select/1`, `select_delete/2`, `match_delete/2`.
+- Differential oracle entries in `tests/oracles/ets_oracle.toml` and
+  `tests/oracle.rs` (all green). The B5 chunk added Tracker-shaped vectors:
+  `select/3` batching + `select/1` continuation, `select_delete/2` count +
+  actual deletion (including the body-must-be-`true` rule), `match_delete/2`,
+  and the `{rep}` constant-tuple-constructor guard, on ordered_set and
+  duplicate_bag, verified against pinned OTP 28.3.
 
 ## Out of scope
 
@@ -120,19 +140,28 @@ is deferred.
 - **ETS-to-dets sync.** Not required until Mnesia support is targeted (v0.5+).
 - **Multi-tenant ETS quotas (per-tenant table limits, reduction budgets).** v0.5+
   per the multi-tenant security roadmap; single-tenant trust model at v0.4.
-- **Full `#[bif]` macro decoration for `ets:*/N`**: the A5 fix-pass wired
-  22 regular + 2 HO ETS BIFs via `EtsBifTable` / `EtsHoBifTable` in the
-  `ProcessBifCtx` fallback chain (not via the `#[bif]` macro). Full `#[bif]`
-  macro rewrite deferred to v0.5 alongside the macro extension for context-
-  bearing BIFs (`#[bif(wants_ets = true)]`). The wired dispatch is sufficient
-  for v0.4 acceptance criteria.
+- **Full `#[bif]` macro decoration for `ets:*/N`**: the A5 fix-pass wired the
+  regular + 2 HO ETS BIFs via `EtsBifTable` / `EtsHoBifTable` in the
+  `ProcessBifCtx` fallback chain (not via the `#[bif]` macro); B5 added 4 more
+  regular BIFs (`select/3`, `select/1`, `select_delete/2`, `match_delete/2`)
+  the same way, for 26 regular + 2 HO. Full `#[bif]` macro rewrite deferred to
+  v0.5 alongside the macro extension for context-bearing BIFs
+  (`#[bif(wants_ets = true)]`). The wired dispatch is sufficient for acceptance.
 
 ## Definition of done
 
 - [x] Four table types functional with correct OTP access semantics.
-- [x] Core BIF set implemented and passing the differential oracle (26 BIFs;
-      44 oracle entries; all tests green).
+- [x] Core BIF set implemented and passing the differential oracle (26 regular
+      + 2 HO BIFs; all oracle tests green).
 - [x] Match-spec compiler and evaluator for `ets:select/2` (wired, not a stub).
+- [x] `ets:select/3` + `ets:select/1` -- batched query with a deterministic
+      continuation cursor; `{Results, Continuation}` | `'$end_of_table'` per
+      OTP (B5 chunk). Unblocks Phoenix.Tracker.State.foldl over `select/3`.
+- [x] `ets:select_delete/2` -- match-spec delete returning the deleted count;
+      body-must-be-`true` deletion rule per OTP (B5 chunk).
+- [x] `ets:match_delete/2` -- pattern delete returning `true` (B5 chunk).
+- [x] Constant-tuple constructor `{{ ... }}` in guard/body Expr position --
+      handles Phoenix.Tracker `not_in/2` `{rep}` guards (B5 chunk).
 - [x] Heir/give_away protocol and owner-exit signaling.
 - [x] Table-level RwLock.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.

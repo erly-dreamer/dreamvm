@@ -326,6 +326,196 @@ MS = [{{'$1','_'},[{'>','$1',3}],['$_']}],
 expected_value = "2"
 
 # ---------------------------------------------------------------------------
+# ets:select/3 + ets:select/1 -- batched match-spec query with continuation
+#
+# Phoenix.Tracker.State.foldl/3 folds over ets:select(table, ms, batch_size)
+# and resumes with ets:select(cont) (state.ex:679-685). select/3 returns
+# {[Match], Continuation} or '$end_of_table'; select/1 resumes.
+#
+# Verified against OTP 28.3:
+#   T = ets:new(f, [ordered_set, public]),
+#   [ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)],
+#   MS = [{'_',[],['$_']}],
+#   {[{1,10},{2,20}], C1} = ets:select(T, MS, 2),
+#   {[{3,30},{4,40}], C2} = ets:select(C1),
+#   {[{5,50}], '$end_of_table'} = ets:select(C2).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select3_batches_ordered_set_then_continuation"
+bif = "select3"
+description = "select/3 returns a Limit-bounded batch + continuation; select/1 resumes in key order"
+otp_verification = """
+T = ets:new(f, [ordered_set, public]),
+[ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)],
+MS = [{'_',[],['$_']}],
+{[{1,10},{2,20}], C1} = ets:select(T, MS, 2),
+{[{3,30},{4,40}], C2} = ets:select(C1),
+{[{5,50}], '$end_of_table'} = ets:select(C2).
+"""
+expected_value = "[{1,10},{2,20}]"
+
+[[entries]]
+name = "select3_limit_ge_size_then_end_of_table"
+bif = "select3"
+description = "select/3 with Limit >= size returns whole table; select/1 then yields '$end_of_table'"
+otp_verification = """
+T = ets:new(f, [ordered_set, public]),
+[ets:insert(T, {N, N*10}) || N <- lists:seq(1,4)],
+{B, C} = ets:select(T, [{'_',[],['$_']}], 10),
+4 = length(B),
+'$end_of_table' = ets:select(C).
+"""
+expected_value = "'$end_of_table'"
+
+[[entries]]
+name = "select3_no_match_returns_end_of_table"
+bif = "select3"
+description = "select/3 returns '$end_of_table' directly when the spec matches nothing"
+otp_verification = """
+T = ets:new(f, [ordered_set, public]),
+[ets:insert(T, {N, N*10}) || N <- lists:seq(1,4)],
+'$end_of_table' = ets:select(T, [{{'$1','_'},[{'>','$1',100}],['$_']}], 2).
+"""
+expected_value = "'$end_of_table'"
+
+[[entries]]
+name = "select3_empty_table_returns_end_of_table"
+bif = "select3"
+description = "select/3 on an empty table returns '$end_of_table'"
+otp_verification = """
+T = ets:new(e, [set, public]),
+'$end_of_table' = ets:select(T, [{'_',[],['$_']}], 10).
+"""
+expected_value = "'$end_of_table'"
+
+[[entries]]
+name = "select3_nonpositive_limit_raises_badarg"
+bif = "select3_badarg"
+description = "select/3 with Limit < 1 raises error:badarg"
+otp_verification = """
+T = ets:new(f, [ordered_set, public]),
+try ets:select(T, [{'_',[],['$_']}], 0)
+catch error:badarg -> ok
+end.
+"""
+expected_exception = "error:badarg"
+
+# ---------------------------------------------------------------------------
+# Tracker not_in/2 guard: the {rep} constant-tuple constructor in guard Expr
+# position. rep is a {name, vsn} replica ref, so {rep} == {{name, vsn}} (OTP's
+# canonical constant-tuple form). online_list/1 shape (state.ex:138).
+#
+# Verified against OTP 28.3:
+#   online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_tracker_not_in_guard_constant_tuple"
+bif = "select"
+description = "select/2 with Tracker not_in/2 guard ({rep} constant-tuple ctor) filters by replica"
+otp_verification = """
+T = ets:new(values, [ordered_set, public]),
+RepA = {nodea, 111}, RepB = {nodeb, 222},
+ets:insert(T, {{topic1, p1, k1}, m1, {RepA, 0}}),
+ets:insert(T, {{topic2, p2, k2}, m2, {RepB, 0}}),
+MS = [{ {'_','_',{'$1','_'}}, [{'not', {'=:=', '$1', {RepA}}}], ['$_'] }],
+[{{topic2,p2,k2},m2,{{nodeb,222},0}}] = ets:select(T, MS).
+"""
+expected_value = "[{{topic2,p2,k2},m2,{{nodeb,222},0}}]"
+
+[[entries]]
+name = "select_tracker_tracked_values_or_guard_body_tuple"
+bif = "select"
+description = "select/2 with Tracker tracked_values/3 shape: not/or guard + [{{'$1','$2'}}] body tuple"
+otp_verification = """
+T = ets:new(values, [ordered_set, public]),
+RepA = {nodea, 111}, RepB = {nodeb, 222},
+ets:insert(T, {{topic1, p1, k1}, m1, {RepA, 0}}),
+ets:insert(T, {{topic1, p2, k2}, m2, {RepB, 0}}),
+MS = [{ {{topic1,'_','$1'}, '$2', {'$3','_'}},
+        [{'not', {'=:=', '$3', {RepA}}}],
+        [{{'$1','$2'}}] }],
+[{k2,m2}] = ets:select(T, MS).
+"""
+expected_value = "[{k2,m2}]"
+
+# ---------------------------------------------------------------------------
+# ets:select_delete/2 -- match-spec delete; returns the count deleted.
+#
+# OTP deletion rule: the match-spec body must evaluate to the atom `true` for
+# the object to be deleted; any other value leaves it in place.
+# Source: erts/emulator/beam/erl_db_hash.c::select_delete_on_match_res
+#   line 2622: `if (match_res != am_true) return 0;`
+# Phoenix.Tracker uses it on every leave (state.ex:571-572).
+#
+# Verified against OTP 28.3:
+#   select_delete_count=1, select_delete_false_body_count=0.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_delete_tracker_values_spec_returns_count"
+bif = "select_delete"
+description = "select_delete/2 returns the deleted count and removes matched rows (Tracker values spec)"
+otp_verification = """
+T = ets:new(values, [ordered_set, public]),
+ets:insert(T, {{topicX, pidX, keyX}, m1, c1}),
+ets:insert(T, {{topicY, pidY, keyY}, m2, c2}),
+1 = ets:select_delete(T, [{{{topicX, pidX, keyX}, '_', '_'}, [], [true]}]),
+[] = ets:lookup(T, {topicX, pidX, keyX}),
+1 = length(ets:tab2list(T)).
+"""
+expected_value = "1"
+
+[[entries]]
+name = "select_delete_false_body_deletes_nothing"
+bif = "select_delete"
+description = "select_delete/2 with a non-true body deletes nothing (count 0)"
+otp_verification = """
+T = ets:new(v, [ordered_set, public]),
+ets:insert(T, {1, a}),
+0 = ets:select_delete(T, [{'_', [], [false]}]),
+1 = length(ets:tab2list(T)).
+"""
+expected_value = "0"
+
+[[entries]]
+name = "select_delete_pids_spec_duplicate_bag"
+bif = "select_delete"
+description = "select_delete/2 on a duplicate_bag pids table (Tracker pids spec)"
+otp_verification = """
+T = ets:new(pids, [duplicate_bag, public]),
+ets:insert(T, {pidA, topicX, keyX}),
+ets:insert(T, {pidB, topicY, keyY}),
+1 = ets:select_delete(T, [{{pidA, '_', '_'}, [], [true]}]),
+[{pidB, topicY, keyY}] = ets:tab2list(T).
+"""
+expected_value = "1"
+
+# ---------------------------------------------------------------------------
+# ets:match_delete/2 -- delete all objects matching a pattern; returns true.
+# Equivalent to select_delete(Tab, [{Pattern, [], [true]}]).
+# Phoenix.Tracker uses it on leave (state.ex:358, 516).
+#
+# Verified against OTP 28.3:
+#   match_delete_remaining=[{pidB,t3,k3}].
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "match_delete_tracker_pids_pattern"
+bif = "match_delete"
+description = "match_delete/2 deletes all objects matching the pattern, returns true (Tracker pids)"
+otp_verification = """
+T = ets:new(pids, [duplicate_bag, public]),
+ets:insert(T, {pidA, t1, k1}),
+ets:insert(T, {pidA, t2, k2}),
+ets:insert(T, {pidB, t3, k3}),
+true = ets:match_delete(T, {pidA, '_', '_'}),
+[{pidB, t3, k3}] = ets:tab2list(T).
+"""
+expected_value = "true"
+
+# ---------------------------------------------------------------------------
 # ets:match/2
 #
 # Verified against OTP 28.3:

@@ -67,13 +67,59 @@ pub fn gen_ets_oracle() -> Result<(), String> {
                   io:format(\"ok~n\"), halt(0).";
     run_spot_check(5, spot5, "ok", &otp_version)?;
 
+    // Spot-check 6: select/3 batched fold + select/1 continuation
+    // (Phoenix.Tracker.State.foldl over ets:select/3, state.ex:679-685).
+    let spot6 = "T = ets:new(f,[ordered_set,public]), \
+                  [ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)], \
+                  {[{1,10},{2,20}], C1} = ets:select(T, [{'_',[],['$_']}], 2), \
+                  {[{3,30},{4,40}], C2} = ets:select(C1), \
+                  {[{5,50}], '$end_of_table'} = ets:select(C2), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(6, spot6, "ok", &otp_version)?;
+
+    // Spot-check 7: select_delete/2 count + actual deletion (Tracker leave,
+    // state.ex:571). Body must be `true` for the row to be deleted.
+    let spot7 = "T = ets:new(values,[ordered_set,public]), \
+                  ets:insert(T, {{tx, px, kx}, m1, c1}), \
+                  ets:insert(T, {{ty, py, ky}, m2, c2}), \
+                  1 = ets:select_delete(T, [{{{tx, px, kx}, '_', '_'}, [], [true]}]), \
+                  1 = length(ets:tab2list(T)), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(7, spot7, "ok", &otp_version)?;
+
+    // Spot-check 8: match_delete/2 on a duplicate_bag (Tracker pids,
+    // state.ex:358,516).
+    let spot8 = "T = ets:new(pids,[duplicate_bag,public]), \
+                  ets:insert(T, {pidA, t1, k1}), \
+                  ets:insert(T, {pidA, t2, k2}), \
+                  ets:insert(T, {pidB, t3, k3}), \
+                  true = ets:match_delete(T, {pidA, '_', '_'}), \
+                  [{pidB, t3, k3}] = ets:tab2list(T), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(8, spot8, "ok", &otp_version)?;
+
+    // Spot-check 9: the {rep} constant-tuple constructor in a not_in/2 guard
+    // (Tracker online_list/1, state.ex:138). rep is a {name, vsn} replica ref.
+    let spot9 = "T = ets:new(values,[ordered_set,public]), \
+                  RepA = {nodea, 111}, RepB = {nodeb, 222}, \
+                  ets:insert(T, {{topic1, p1, k1}, m1, {RepA, 0}}), \
+                  ets:insert(T, {{topic2, p2, k2}, m2, {RepB, 0}}), \
+                  MS = [{ {'_','_',{'$1','_'}}, [{'not', {'=:=', '$1', {RepA}}}], ['$_'] }], \
+                  [{{topic2,p2,k2},m2,{{nodeb,222},0}}] = ets:select(T, MS), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(9, spot9, "ok", &otp_version)?;
+
     eprintln!(
         "gen-ets-oracle: all spot-checks passed against OTP {otp_version}:\n\
          - member/2 returns false on fresh table\n\
          - insert/lookup roundtrip\n\
          - ordered_set first/1 returns smallest key\n\
          - bag allows multiple entries per key\n\
-         - select/2 with guard filter"
+         - select/2 with guard filter\n\
+         - select/3 batched fold + select/1 continuation\n\
+         - select_delete/2 count + deletion (body=true rule)\n\
+         - match_delete/2 on duplicate_bag\n\
+         - {{rep}} constant-tuple constructor in not_in/2 guard"
     );
     eprintln!("gen-ets-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(

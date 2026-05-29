@@ -769,6 +769,71 @@ impl Table {
     }
 
     // -----------------------------------------------------------------------
+    // select_delete
+    // -----------------------------------------------------------------------
+
+    /// Delete every object for which the compiled match spec yields the atom
+    /// `true`, returning the number of objects removed.
+    ///
+    /// OTP semantics: `ets:select_delete/2` runs the match spec against each
+    /// object; the object is deleted only when the match-spec *body* evaluates
+    /// to the atom `true`.  Any other body value (or no match) leaves the
+    /// object in place.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db_hash.c::select_delete_on_match_res`
+    /// (line 2622): `if (match_res != am_true) return 0;` -- the object is
+    /// erased and counted only when the body result is exactly `am_true`.
+    /// The tree backend (`erl_db_tree.c`) applies the identical rule.
+    pub(crate) fn select_delete(&self, ms: &crate::match_spec::MatchSpec) -> i64 {
+        let mut guard = self.inner.write().unwrap();
+        let mut deleted: i64 = 0;
+        let drain = |entries: &mut Vec<Term>, deleted: &mut i64| {
+            entries.retain(|obj| {
+                if ms.run(obj).is_some_and(|r| is_true_atom(&r)) {
+                    *deleted += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        };
+        match &mut *guard {
+            TableBackend::Hash(map) => {
+                map.retain(|_k, entries| {
+                    drain(entries, &mut deleted);
+                    !entries.is_empty()
+                });
+            }
+            TableBackend::BTree(map) => {
+                map.retain(|_k, entries| {
+                    drain(entries, &mut deleted);
+                    !entries.is_empty()
+                });
+            }
+        }
+        deleted
+    }
+
+    // -----------------------------------------------------------------------
+    // match_delete
+    // -----------------------------------------------------------------------
+
+    /// Delete every object matching the compiled head pattern, returning the
+    /// number of objects removed.
+    ///
+    /// `ets:match_delete/2` is equivalent to
+    /// `ets:select_delete(Tab, [{Pattern, [], [true]}])`: a pattern match with
+    /// no guards whose body marks the object for deletion.  We compile the
+    /// pattern into the same `MatchSpec` machinery so the two share one code
+    /// path.
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::match_delete/2` (delegates to
+    /// `ets:select_delete/2` with a `[{Pattern,[],[true]}]` match spec).
+    pub(crate) fn match_delete(&self, ms: &crate::match_spec::MatchSpec) -> i64 {
+        self.select_delete(ms)
+    }
+
+    // -----------------------------------------------------------------------
     // update_element
     // -----------------------------------------------------------------------
 
@@ -1109,6 +1174,15 @@ pub(crate) fn atom_term(s: &'static str) -> Term {
 // Helper to construct a Pid Term from an ErlPid.
 pub(crate) fn pid_term(p: ErlPid) -> Term {
     Term(Repr::Pid(Pid::new(p)))
+}
+
+/// Return `true` if `t` is the atom `true`.
+///
+/// Used by `select_delete` to decide whether a match-spec body marks an
+/// object for deletion.  OTP compares the body result against `am_true`
+/// (`erl_db_hash.c::select_delete_on_match_res`).
+fn is_true_atom(t: &Term) -> bool {
+    matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "true")
 }
 
 #[cfg(test)]

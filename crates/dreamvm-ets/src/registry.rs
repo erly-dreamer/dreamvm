@@ -546,6 +546,114 @@ impl EtsRegistry {
     }
 
     // -----------------------------------------------------------------------
+    // ets:select/3 -- batched match-spec query with a result limit
+    // -----------------------------------------------------------------------
+
+    /// Run a compiled match spec over the table, returning at most `limit`
+    /// results plus a continuation, or `'$end_of_table'`.
+    ///
+    /// Returns `{Results, Continuation}` when at least one object matches, or
+    /// the atom `'$end_of_table'` when the whole table is scanned with no
+    /// match (matching OTP's contract: `ets:select/3` returns
+    /// `'$end_of_table'` rather than `{[], Cont}` when nothing matches).
+    ///
+    /// # Continuation model
+    ///
+    /// OTP's continuation is an opaque term the caller passes back to
+    /// `select/1`; its internal shape is unspecified and no correct program
+    /// inspects it (`lib/stdlib/src/ets.erl::select/3` spec). DREAM snapshots
+    /// the full match result on the first call and threads the *remaining*
+    /// results through the continuation. This is sound because OTP explicitly
+    /// leaves concurrent modification during a `select` traversal unspecified
+    /// (objects must be fixated via `safe_fixtable` for a stable view), and
+    /// DREAM is single-scheduler: the snapshot is the stable view. The
+    /// observable batching contract is identical to OTP's.
+    ///
+    /// OTP source: `erl_db.c::ets_select_3`; per-backend `db_select_chunk`.
+    pub fn select3(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        spec_term: &Term,
+        limit: i64,
+    ) -> Result<Term, EtsError> {
+        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        // OTP: a non-positive Limit raises badarg.
+        // Source: erl_db.c::ets_select_3 checks `is_small(BIF_ARG_3)` and
+        // `Sint chunk_size > 0`.
+        if limit < 1 {
+            return Err(EtsError::BadArg);
+        }
+        let all: Vec<Term> = t.tab2list().iter().filter_map(|obj| ms.run(obj)).collect();
+        drop(t);
+        Ok(batch_results(all, limit as usize))
+    }
+
+    /// Resume a batched `select/3` traversal from a continuation produced by
+    /// [`EtsRegistry::select3`] or a previous `select/1` call.
+    ///
+    /// Returns the next `{Results, Continuation}` batch, or `'$end_of_table'`
+    /// when the continuation is exhausted.
+    ///
+    /// OTP source: `erl_db.c::ets_select_1` (the `select/1` continuation BIF).
+    pub fn select_continue(&self, cont: &Term) -> Result<Term, EtsError> {
+        let (remaining, limit) = decode_continuation(cont).ok_or(EtsError::BadArg)?;
+        Ok(batch_results(remaining, limit))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:select_delete/2 -- match-spec delete
+    // -----------------------------------------------------------------------
+
+    /// Delete every object whose match-spec body evaluates to the atom `true`,
+    /// returning the number of objects deleted as an integer `Term`.
+    ///
+    /// OTP source: `erl_db.c::ets_internal_select_delete_2`; the deletion rule
+    /// (body result must be `am_true`) lives in
+    /// `erl_db_hash.c::select_delete_on_match_res` (line 2622).
+    pub fn select_delete(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        spec_term: &Term,
+    ) -> Result<Term, EtsError> {
+        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        let deleted = t.select_delete(&ms);
+        Ok(Term(Repr::Int(deleted)))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:match_delete/2 -- pattern delete
+    // -----------------------------------------------------------------------
+
+    /// Delete every object matching `pattern`, returning the atom `true`.
+    ///
+    /// Equivalent to `ets:select_delete(Tab, [{Pattern, [], [true]}])`.
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::match_delete/2`.
+    pub fn match_delete(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        pattern: &Term,
+    ) -> Result<Term, EtsError> {
+        // match_delete(Tab, Pattern) == select_delete(Tab, [{Pattern,[],[true]}]).
+        let spec_term = build_match_delete_spec(pattern);
+        let ms = compile_match_spec(&spec_term).map_err(|_| EtsError::BadArg)?;
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        let _ = t.match_delete(&ms);
+        Ok(atom_term("true"))
+    }
+
+    // -----------------------------------------------------------------------
     // ets:match/2 -- pattern match (simplified select)
     // -----------------------------------------------------------------------
 
@@ -881,6 +989,66 @@ fn ets_transfer_msg(id: TableId, from: ErlPid, data: Term) -> Term {
     let tid_term = id.to_term();
     let from_term = pid_term(from);
     Term(Repr::Tuple(vec![tag, tid_term, from_term, data]))
+}
+
+/// Internal tag atom for a `select/3` continuation.
+///
+/// OTP's `select/1` continuation is an opaque term the caller round-trips
+/// without inspecting; DREAM encodes it as a 3-tuple tagged with this atom
+/// (`{'$dream_ets_cont', RemainingResults, Limit}`). The leading `$` keeps it
+/// out of any namespace a user program would construct deliberately.
+const SELECT_CONT_TAG: &str = "$dream_ets_cont";
+
+/// Split `results` into a batch of at most `limit` items plus a continuation.
+///
+/// Returns `'$end_of_table'` when `results` is empty (OTP returns
+/// `'$end_of_table'` rather than `{[], Cont}` when a `select/3` /`select/1`
+/// step yields no matches). Otherwise returns `{Batch, Continuation}` where
+/// `Continuation` carries the leftover results and the same `limit`, so the
+/// next `select/1` resumes deterministically.
+fn batch_results(results: Vec<Term>, limit: usize) -> Term {
+    if results.is_empty() {
+        return atom_term("$end_of_table");
+    }
+    let take = limit.min(results.len());
+    let mut iter = results.into_iter();
+    let batch: Vec<Term> = iter.by_ref().take(take).collect();
+    let remaining: Vec<Term> = iter.collect();
+    let cont = Term(Repr::Tuple(vec![
+        atom_term(SELECT_CONT_TAG),
+        vec_to_list(remaining),
+        Term(Repr::Int(limit as i64)),
+    ]));
+    Term(Repr::Tuple(vec![vec_to_list(batch), cont]))
+}
+
+/// Decode a `select/1` continuation produced by [`batch_results`].
+///
+/// Returns `(remaining_results, limit)` or `None` if the term is not a
+/// well-formed DREAM ETS continuation.
+fn decode_continuation(cont: &Term) -> Option<(Vec<Term>, usize)> {
+    let Repr::Tuple(elems) = &cont.0 else {
+        return None;
+    };
+    if elems.len() != 3 || atom_name_str(&elems[0])?.as_str() != SELECT_CONT_TAG {
+        return None;
+    }
+    let remaining = term_to_list(&elems[1])?;
+    let Repr::Int(limit) = &elems[2].0 else {
+        return None;
+    };
+    if *limit < 1 {
+        return None;
+    }
+    Some((remaining, *limit as usize))
+}
+
+/// Build a `select_delete`-equivalent spec for `ets:match_delete/2`:
+/// `[{Pattern, [], [true]}]`.
+fn build_match_delete_spec(pattern: &Term) -> Term {
+    let body = vec_to_list(vec![atom_term("true")]);
+    let clause = Term(Repr::Tuple(vec![pattern.clone(), Term(Repr::Nil), body]));
+    vec_to_list(vec![clause])
 }
 
 /// Build a match spec term `[{Pattern, [], '$$'}]`.

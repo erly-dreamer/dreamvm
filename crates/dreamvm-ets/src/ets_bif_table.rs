@@ -13,14 +13,19 @@
 //! `EtsBifFn` carries an explicit `&mut EtsRegistry` parameter, matching the
 //! pattern established by `ProcessBifTable` for `ProcessTable`-dependent BIFs.
 //!
-//! # MFA surface (22 BIFs)
+//! # MFA surface (26 BIFs)
 //!
-//! Covers the OTP `ets:*` BIFs exercised by OTP behaviours and Phoenix at v0.4:
+//! Covers the OTP `ets:*` BIFs exercised by OTP behaviours and Phoenix:
 //! `new/2`, `insert/2`, `lookup/2`, `delete/1`, `delete/2`, `delete_object/2`,
 //! `member/2`, `tab2list/1`, `first/1`, `next/2`, `last/1`, `prev/2`,
-//! `info/1`, `info/2`, `select/2`, `match_object/2`, `match/2`,
+//! `info/1`, `info/2`, `select/1`, `select/2`, `select/3`,
+//! `select_delete/2`, `match/2`, `match_object/2`, `match_delete/2`,
 //! `lookup_element/3`, `lookup_element/4`, `give_away/3`,
 //! `update_element/3`, `update_counter/3`.
+//!
+//! The `select/1,3` + `select_delete/2` + `match_delete/2` family unblocks
+//! Phoenix.Tracker.State's CRDT (join/leave/list use `select/3` batched folds,
+//! `select_delete/2`, and `match_delete/2` on every presence change).
 //!
 //! OTP source for each BIF is cited in `dreamvm-ets::registry`.
 //!
@@ -175,6 +180,46 @@ fn shim_select_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Resul
         .map_err(|e| e.into_exception())
 }
 
+fn shim_select_3(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    let limit = match &args[2].0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    ets.select3(&args[0], caller, &args[1], limit)
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_select_1(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.select_continue(&args[0])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_select_delete_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.select_delete(&args[0], caller, &args[1])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_match_delete_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.match_delete(&args[0], caller, &args[1])
+        .map_err(|e| e.into_exception())
+}
+
 fn shim_match_object_2(
     caller: &ErlPid,
     args: &[Term],
@@ -257,8 +302,10 @@ fn shim_update_counter_3(
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static ETS BIF registry: 22 BIFs covering the OTP `ets:*` surface
-/// needed for v0.4 OTP-behaviour and Phoenix acceptance.
+/// Static ETS BIF registry: 26 BIFs covering the OTP `ets:*` surface
+/// needed for OTP-behaviour and Phoenix acceptance (including the
+/// `select/1,3` + `select_delete/2` + `match_delete/2` family that
+/// Phoenix.Tracker.State requires).
 ///
 /// Reduction costs:
 /// - Table-structural ops (new/delete-table): 10.
@@ -372,6 +419,34 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         arity: 2,
         cost: 20,
         func: shim_select_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "select",
+        arity: 3,
+        cost: 20,
+        func: shim_select_3,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "select",
+        arity: 1,
+        cost: 20,
+        func: shim_select_1,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "select_delete",
+        arity: 2,
+        cost: 20,
+        func: shim_select_delete_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "match_delete",
+        arity: 2,
+        cost: 20,
+        func: shim_match_delete_2,
     },
     EtsBifEntry {
         module: "ets",
@@ -676,16 +751,17 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_22_entries() {
-        // 22 BIFs: new/2, insert/2, lookup/2, delete/1, delete/2,
+    fn registry_has_exactly_26_entries() {
+        // 26 BIFs: new/2, insert/2, lookup/2, delete/1, delete/2,
         // delete_object/2, member/2, tab2list/1, first/1, next/2,
-        // last/1, prev/2, info/1, info/2, select/2, match_object/2,
-        // match/2, lookup_element/3, lookup_element/4, give_away/3,
+        // last/1, prev/2, info/1, info/2, select/2, select/3, select/1,
+        // select_delete/2, match_delete/2, match_object/2, match/2,
+        // lookup_element/3, lookup_element/4, give_away/3,
         // update_element/3, update_counter/3.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            22,
-            "ETS_BIF_REGISTRY must contain exactly 22 entries"
+            26,
+            "ETS_BIF_REGISTRY must contain exactly 26 entries"
         );
     }
 

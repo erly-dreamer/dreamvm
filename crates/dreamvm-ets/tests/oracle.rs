@@ -950,3 +950,463 @@ fn oracle_update_counter_bigint_result_exceeds_threshold_wraps() {
     let result = reg.update_counter(&tid, &owner, int(1), &op, None).unwrap();
     assert_eq!(result, int(0));
 }
+
+// ---------------------------------------------------------------------------
+// B5: ets:select/3, ets:select/1, ets:select_delete/2, ets:match_delete/2
+//
+// These BIFs unblock Phoenix.Tracker.State's CRDT. Every entry below is a
+// Tracker-shaped operation verified against OTP 28.3. The replica refs are
+// `{name, vsn}` tuples (per Phoenix.Tracker.Replica.ref/1), so the `not_in/2`
+// guard's `{rep}` constant becomes the OTP `{{name, vsn}}` constant-tuple
+// constructor in guard Expr position.
+//
+// OTP verification harness (the spike escript, run against pinned OTP 28.3):
+//   tracked_values_result=[{k2,m2}]
+//   online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
+//   batch1=[{1,10},{2,20}]  batch2=[{3,30},{4,40}]  batch3={[{5,50}],'$end_of_table'}
+//   select_delete_count=1   pids_remaining=[{pidB,topicY,keyY}]
+//   select_delete_false_body_count=0
+//   match_delete_remaining=[{pidB,t3,k3}]
+//   select3_empty='$end_of_table'
+// ---------------------------------------------------------------------------
+
+fn ordered_set_table(reg: &mut EtsRegistry, owner: &ErlPid, name: &str) -> Term {
+    let opts = TableOptions {
+        table_type: TableType::OrderedSet,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    reg.new_table(atom_term(name), opts, owner.clone())
+        .unwrap()
+        .to_term()
+}
+
+fn dup_bag_table(reg: &mut EtsRegistry, owner: &ErlPid, name: &str) -> Term {
+    let opts = TableOptions {
+        table_type: TableType::DuplicateBag,
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    reg.new_table(atom_term(name), opts, owner.clone())
+        .unwrap()
+        .to_term()
+}
+
+// Drive a full select/3 + select/1 fold, collecting every batch's items.
+// Mirrors Phoenix.Tracker.State.foldl over ets:select(table, ms, batch_size).
+fn drain_select(reg: &EtsRegistry, first: Term) -> Vec<Term> {
+    let mut acc = Vec::new();
+    let mut cur = first;
+    loop {
+        match &cur.0 {
+            // '$end_of_table'
+            Repr::Atom(a) if a.atom().as_str() == "$end_of_table" => break,
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                acc.extend(term_to_list_vec(&elems[0]));
+                cur = reg.select_continue(&elems[1]).unwrap();
+            }
+            other => panic!("unexpected select result: {other:?}"),
+        }
+    }
+    acc
+}
+
+#[test]
+fn oracle_select3_batches_ordered_set_then_end_of_table() {
+    // OTP: T = ets:new(f,[ordered_set,public]), insert {1,10}..{5,50},
+    //      {[{1,10},{2,20}], C1} = ets:select(T, [{'_',[],['$_']}], 2),
+    //      {[{3,30},{4,40}], C2} = ets:select(C1),
+    //      {[{5,50}], '$end_of_table'} = ets:select(C2).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "f");
+    for i in 1i64..=5 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("$_")]),
+    ])]);
+
+    let b1 = reg.select3(&tid, &owner, &ms, 2).unwrap();
+    let Repr::Tuple(b1e) = &b1.0 else {
+        panic!("select/3 must return a 2-tuple");
+    };
+    assert_eq!(
+        term_to_list_vec(&b1e[0]),
+        vec![tuple(vec![int(1), int(10)]), tuple(vec![int(2), int(20)])],
+        "ordered_set batch 1 is key-ordered"
+    );
+
+    // Continuation resumes deterministically; full drain yields all 5 in order.
+    let all = drain_select(&reg, b1);
+    let expected: Vec<Term> = (1i64..=5)
+        .map(|i| tuple(vec![int(i), int(i * 10)]))
+        .collect();
+    assert_eq!(all, expected);
+}
+
+#[test]
+fn oracle_select3_limit_ge_size_then_end_of_table() {
+    // OTP: limit >= size returns the whole table in one batch; select/1 on the
+    //      continuation returns '$end_of_table'.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "f");
+    for i in 1i64..=4 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("$_")]),
+    ])]);
+    let b = reg.select3(&tid, &owner, &ms, 10).unwrap();
+    let Repr::Tuple(be) = &b.0 else { panic!() };
+    assert_eq!(term_to_list_vec(&be[0]).len(), 4);
+    let next = reg.select_continue(&be[1]).unwrap();
+    assert_eq!(next, atom_term("$end_of_table"));
+}
+
+#[test]
+fn oracle_select3_no_match_returns_end_of_table() {
+    // OTP: a spec that matches nothing returns '$end_of_table' directly
+    //      (not {[], Cont}).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "f");
+    for i in 1i64..=4 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    // [{{'$1','_'},[{'>','$1',100}],['$_']}] -- matches no key.
+    let head = tuple(vec![atom_term("$1"), atom_term("_")]);
+    let guard = tuple(vec![atom_term(">"), atom_term("$1"), int(100)]);
+    let ms = list(vec![tuple(vec![
+        head,
+        list(vec![guard]),
+        list(vec![atom_term("$_")]),
+    ])]);
+    let r = reg.select3(&tid, &owner, &ms, 2).unwrap();
+    assert_eq!(r, atom_term("$end_of_table"));
+}
+
+#[test]
+fn oracle_select3_nonpositive_limit_raises_badarg() {
+    // OTP: ets:select(T, MS, 0) raises error:badarg.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "f");
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("$_")]),
+    ])]);
+    assert!(reg.select3(&tid, &owner, &ms, 0).is_err());
+}
+
+#[test]
+fn oracle_select3_tracker_online_list_not_in_guard() {
+    // OTP online_list/1 shape (state.ex:138):
+    //   :ets.select(values, [{{:_, :_, {:"$1", :_}}, not_in(:"$1", replicas), [:"$_"]}])
+    // with not_in('$1', [RepA]) == [{'not', {'=:=', '$1', {RepA}}}] and
+    // RepA = {nodea, 111} (a {name, vsn} replica ref).
+    // Verified against OTP 28.3: online_list_result=[{{topic2,p2,k2},m2,{{nodeb,222},0}}]
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "values");
+    let rep_a = tuple(vec![atom_term("nodea"), int(111)]);
+    let rep_b = tuple(vec![atom_term("nodeb"), int(222)]);
+    let obj_a = tuple(vec![
+        tuple(vec![atom_term("topic1"), atom_term("p1"), atom_term("k1")]),
+        atom_term("m1"),
+        tuple(vec![rep_a.clone(), int(0)]),
+    ]);
+    let obj_b = tuple(vec![
+        tuple(vec![atom_term("topic2"), atom_term("p2"), atom_term("k2")]),
+        atom_term("m2"),
+        tuple(vec![rep_b.clone(), int(0)]),
+    ]);
+    reg.insert(&tid, &owner, obj_a).unwrap();
+    reg.insert(&tid, &owner, obj_b.clone()).unwrap();
+
+    // head: {'_','_',{'$1','_'}}
+    let head = tuple(vec![
+        atom_term("_"),
+        atom_term("_"),
+        tuple(vec![atom_term("$1"), atom_term("_")]),
+    ]);
+    // guard: [{'not', {'=:=', '$1', {RepA}}}]  ({RepA} == constant-tuple ctor)
+    let const_rep_a = tuple(vec![rep_a]);
+    let eq = tuple(vec![atom_term("=:="), atom_term("$1"), const_rep_a]);
+    let guard = tuple(vec![atom_term("not"), eq]);
+    let ms = list(vec![tuple(vec![
+        head,
+        list(vec![guard]),
+        list(vec![atom_term("$_")]),
+    ])]);
+
+    let r = reg.select(&tid, &owner, &ms).unwrap();
+    // Only the nodeb object survives the not_in(nodea) filter.
+    assert_eq!(term_to_list_vec(&r), vec![obj_b]);
+}
+
+#[test]
+fn oracle_select_tracker_tracked_values_or_guard_and_body_tuple() {
+    // OTP tracked_values/3 shape (state.ex:165-173):
+    //   {{{topic, :_, :"$1"}, :"$2", {:"$3", :_}}, not_in(:"$3", down), [{{:"$1", :"$2"}}]}
+    // not_in('$3', [RepA, RepB]) == [{'not', {'or', {'=:=','$3',{RepA}}, {'=:=','$3',{RepB}}}}]
+    // body [{{'$1','$2'}}] builds the {key, meta} pair.
+    // Verified against OTP 28.3: tracked_values_result=[{k2,m2}].
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "values");
+    let rep_a = tuple(vec![atom_term("nodea"), int(111)]);
+    let rep_b = tuple(vec![atom_term("nodeb"), int(222)]);
+    // topic1 entries: one on nodea (filtered), one on nodeb (kept).
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![
+            tuple(vec![atom_term("topic1"), atom_term("p1"), atom_term("k1")]),
+            atom_term("m1"),
+            tuple(vec![rep_a.clone(), int(0)]),
+        ]),
+    )
+    .unwrap();
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![
+            tuple(vec![atom_term("topic1"), atom_term("p2"), atom_term("k2")]),
+            atom_term("m2"),
+            tuple(vec![rep_b.clone(), int(0)]),
+        ]),
+    )
+    .unwrap();
+
+    // head: {{topic1, '_', '$1'}, '$2', {'$3', '_'}}
+    let head = tuple(vec![
+        tuple(vec![atom_term("topic1"), atom_term("_"), atom_term("$1")]),
+        atom_term("$2"),
+        tuple(vec![atom_term("$3"), atom_term("_")]),
+    ]);
+    // guard: [{'not', {'or', {'=:=','$3',{RepA}}, {'=:=','$3',{RepB}}}}]
+    // down_replicas = [RepA] only (nodea is down); nodeb stays online.
+    let const_rep_a = tuple(vec![rep_a]);
+    let eq_a = tuple(vec![atom_term("=:="), atom_term("$3"), const_rep_a]);
+    let guard = tuple(vec![atom_term("not"), eq_a]);
+    // body: [{{'$1','$2'}}]
+    let body = list(vec![tuple(vec![tuple(vec![
+        atom_term("$1"),
+        atom_term("$2"),
+    ])])]);
+    let ms = list(vec![tuple(vec![head, list(vec![guard]), body])]);
+
+    let r = reg.select(&tid, &owner, &ms).unwrap();
+    // Only the nodeb entry survives -> {k2, m2}.
+    assert_eq!(
+        term_to_list_vec(&r),
+        vec![tuple(vec![atom_term("k2"), atom_term("m2")])]
+    );
+}
+
+#[test]
+fn oracle_select_delete_tracker_values_spec_returns_count_and_deletes() {
+    // OTP (state.ex:571): 1 = :ets.select_delete(values,
+    //   [{{{topic, pid, key}, :_, :_}, [], [true]}]).
+    // Verified against OTP 28.3: select_delete_count=1, the matched row gone.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "values");
+    let target_key = tuple(vec![
+        atom_term("topicX"),
+        atom_term("pidX"),
+        atom_term("keyX"),
+    ]);
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![target_key.clone(), atom_term("m1"), atom_term("c1")]),
+    )
+    .unwrap();
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![
+            tuple(vec![
+                atom_term("topicY"),
+                atom_term("pidY"),
+                atom_term("keyY"),
+            ]),
+            atom_term("m2"),
+            atom_term("c2"),
+        ]),
+    )
+    .unwrap();
+    // head: {{topicX, pidX, keyX}, '_', '_'}, guard [], body [true]
+    let head = tuple(vec![target_key.clone(), atom_term("_"), atom_term("_")]);
+    let ms = list(vec![tuple(vec![
+        head,
+        nil(),
+        list(vec![atom_term("true")]),
+    ])]);
+    let count = reg.select_delete(&tid, &owner, &ms).unwrap();
+    assert_eq!(count, int(1), "select_delete returns the deleted count");
+    // The matched row is gone; the other remains.
+    assert!(reg.lookup(&tid, &owner, target_key).unwrap() == nil());
+    assert_eq!(
+        reg.tab2list(&tid, &owner)
+            .map(|t| term_to_list_vec(&t).len())
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn oracle_select_delete_false_body_deletes_nothing() {
+    // OTP: a body that yields a non-`true` value deletes nothing (count 0).
+    // Verified against OTP 28.3: select_delete_false_body_count=0.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "v");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    // [{'_', [], [false]}] -- body is the atom false.
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("false")]),
+    ])]);
+    let count = reg.select_delete(&tid, &owner, &ms).unwrap();
+    assert_eq!(count, int(0));
+    assert_eq!(
+        reg.tab2list(&tid, &owner)
+            .map(|t| term_to_list_vec(&t).len())
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn oracle_select_delete_pids_spec_duplicate_bag() {
+    // OTP (state.ex:572): 1 = :ets.select_delete(pids,
+    //   [{{pid, topic, key}, [], [true]}]) on the duplicate_bag pids table.
+    // Verified against OTP 28.3: pids_remaining=[{pidB,topicY,keyY}].
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = dup_bag_table(&mut reg, &owner, "pids");
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![
+            atom_term("pidA"),
+            atom_term("topicX"),
+            atom_term("keyX"),
+        ]),
+    )
+    .unwrap();
+    let surviving = tuple(vec![
+        atom_term("pidB"),
+        atom_term("topicY"),
+        atom_term("keyY"),
+    ]);
+    reg.insert(&tid, &owner, surviving.clone()).unwrap();
+    let head = tuple(vec![
+        atom_term("pidA"),
+        atom_term("topicX"),
+        atom_term("keyX"),
+    ]);
+    let ms = list(vec![tuple(vec![
+        head,
+        nil(),
+        list(vec![atom_term("true")]),
+    ])]);
+    let count = reg.select_delete(&tid, &owner, &ms).unwrap();
+    assert_eq!(count, int(1));
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![surviving]
+    );
+}
+
+#[test]
+fn oracle_match_delete_tracker_pids_pattern_duplicate_bag() {
+    // OTP (state.ex:358,516): :ets.match_delete(pids, Pattern) deletes all
+    //   objects matching Pattern, returns true.
+    // Verified against OTP 28.3: match_delete_remaining=[{pidB,t3,k3}].
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = dup_bag_table(&mut reg, &owner, "pids");
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![atom_term("pidA"), atom_term("t1"), atom_term("k1")]),
+    )
+    .unwrap();
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![atom_term("pidA"), atom_term("t2"), atom_term("k2")]),
+    )
+    .unwrap();
+    let surviving = tuple(vec![atom_term("pidB"), atom_term("t3"), atom_term("k3")]);
+    reg.insert(&tid, &owner, surviving.clone()).unwrap();
+    // Pattern {pidA, '_', '_'} -- delete all rows for pidA.
+    let pattern = tuple(vec![atom_term("pidA"), atom_term("_"), atom_term("_")]);
+    let r = reg.match_delete(&tid, &owner, &pattern).unwrap();
+    assert_eq!(r, atom_term("true"), "match_delete returns true");
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![surviving]
+    );
+}
+
+#[test]
+fn oracle_match_delete_whole_pid_pattern() {
+    // OTP (state.ex:358): :ets.match_delete(pids, pid) where the pattern is a
+    //   bare value matches objects equal to that value. For the pids table the
+    //   stored objects are {pid, topic, key}; a bare-atom pattern matches none
+    //   (no tuple equals the atom), so the table is unchanged but true is
+    //   returned. Models the leave path's whole-key match_delete.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = dup_bag_table(&mut reg, &owner, "pids");
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![atom_term("pidA"), atom_term("t1"), atom_term("k1")]),
+    )
+    .unwrap();
+    // A whole-object pattern that matches the stored object exactly.
+    let pattern = tuple(vec![atom_term("pidA"), atom_term("t1"), atom_term("k1")]);
+    let r = reg.match_delete(&tid, &owner, &pattern).unwrap();
+    assert_eq!(r, atom_term("true"));
+    assert!(reg.tab2list(&tid, &owner).map(|t| t == nil()).unwrap());
+}
+
+#[test]
+fn oracle_select3_empty_table_returns_end_of_table() {
+    // OTP: ets:select(EmptyTable, MS, 10) = '$end_of_table'.
+    // Verified against OTP 28.3: select3_empty='$end_of_table'.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let tid = reg
+        .new_table(atom_term("e"), opts, owner.clone())
+        .unwrap()
+        .to_term();
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("$_")]),
+    ])]);
+    let r = reg.select3(&tid, &owner, &ms, 10).unwrap();
+    assert_eq!(r, atom_term("$end_of_table"));
+}

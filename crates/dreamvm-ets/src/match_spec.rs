@@ -435,6 +435,20 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
             }
         }
         Repr::Tuple(elems) => {
+            // OTP match-spec tuple construction (`erl_db_util.c::dmc_expr`,
+            // line 5625): an arity-1 tuple whose single element is itself a
+            // tuple is the *constant-tuple constructor* -- `{{E1, E2, ...}}`
+            // builds a tuple from `E1, E2, ...`.  This is the canonical OTP
+            // syntax (the error message in `dmc_expr` is literally "tuples are
+            // written {{ ... }}").  Phoenix.Tracker's `not_in/2` guard relies
+            // on it: `{rep}` where `rep` is a `{name, vsn}` tuple compiles to
+            // `{{name, vsn}}`, i.e. the constant tuple value.
+            if elems.len() == 1
+                && let Repr::Tuple(inner) = &elems[0].0
+            {
+                let sub: Result<Vec<_>, _> = inner.iter().map(compile_expr).collect();
+                return Ok(Expr::Tuple(sub?));
+            }
             // Check for special `{element, N, E}` form.
             if elems.len() == 3
                 && let Some(op) = atom_name(&elems[0])
@@ -445,6 +459,12 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
                 let inner = compile_expr(&elems[2])?;
                 return Ok(Expr::Element(n, Box::new(inner)));
             }
+            // Lenient extension: a bare (non-wrapped) tuple `{E1, E2, ...}` is
+            // treated as element-wise construction.  OTP rejects this form
+            // (requiring `{{ ... }}`), but DREAM's internal match-spec builders
+            // and earlier callers emit it; accepting it is additive and never
+            // changes the result for the OTP-canonical `{{ ... }}` form, which
+            // is handled above.
             let sub: Result<Vec<_>, _> = elems.iter().map(compile_expr).collect();
             Ok(Expr::Tuple(sub?))
         }
@@ -1032,6 +1052,62 @@ mod tests {
     // -----------------------------------------------------------------------
     // Guard: >=
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // Constant-tuple constructor `{{...}}` in guard Expr position
+    //
+    // SPIKE: Phoenix.Tracker.State's `not_in/2` guard builds
+    // `[{'not', {'=:=', '$3', {rep}}}]` where `rep` is a `{name, vsn}` tuple,
+    // so `{rep}` compiles to `{{name, vsn}}` -- the OTP constant-tuple form.
+    // The compiler must unwrap the outer arity-1 tuple and compare against the
+    // inner `{name, vsn}` value. Verified against OTP 28.3 (see oracle).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_constant_tuple_constructor_compares_against_inner_tuple() {
+        // Head: {{'_','_','$1'}, '_', {'$3','_'}}  (Tracker tracked_values shape)
+        // Guard: [{'not', {'=:=', '$3', {{nodea, 111}}}}]
+        // Body: [{{'$1'}}]  (return key var)
+        let rep_a = tuple(vec![atom("nodea"), int(111)]);
+        let rep_b = tuple(vec![atom("nodeb"), int(222)]);
+        let key_pat = tuple(vec![atom("_"), atom("_"), atom("$1")]);
+        let head = tuple(vec![key_pat, atom("_"), tuple(vec![atom("$3"), atom("_")])]);
+        // {rep} where rep is a tuple == the constant-tuple constructor {{...}}.
+        let const_rep = tuple(vec![rep_a.clone()]);
+        let eq = tuple(vec![atom("=:="), atom("$3"), const_rep]);
+        let guard = tuple(vec![atom("not"), eq]);
+        let body = list(vec![atom("$1")]);
+        let clause = tuple(vec![head, list(vec![guard]), body]);
+        let spec = compile_match_spec(&list(vec![clause])).unwrap();
+
+        // Object with replica nodeb -> '$3' = nodeb != nodea -> not(...) true -> matches.
+        let obj_b = tuple(vec![
+            tuple(vec![atom("t2"), atom("p2"), atom("k2")]),
+            atom("m2"),
+            tuple(vec![rep_b.clone(), int(0)]),
+        ]);
+        assert_eq!(spec.run(&obj_b), Some(atom("k2")));
+
+        // Object with replica nodea -> '$3' = nodea =:= nodea -> not(...) false -> filtered.
+        let obj_a = tuple(vec![
+            tuple(vec![atom("t1"), atom("p1"), atom("k1")]),
+            atom("m1"),
+            tuple(vec![rep_a.clone(), int(0)]),
+        ]);
+        assert!(spec.run(&obj_a).is_none());
+    }
+
+    #[test]
+    fn body_constant_tuple_constructor_builds_inner_tuple() {
+        // Body `[{{'$1','$2'}}]` constructs the 2-tuple {$1,$2} (Tracker form),
+        // not a 1-tuple wrapping it.
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let body = list(vec![tuple(vec![tuple(vec![atom("$1"), atom("$2")])])]);
+        let clause = tuple(vec![head, nil(), body]);
+        let spec = compile_match_spec(&list(vec![clause])).unwrap();
+        let obj = tuple(vec![atom("k"), int(7)]);
+        assert_eq!(spec.run(&obj), Some(tuple(vec![atom("k"), int(7)])));
+    }
 
     #[test]
     fn guard_ge_passes_on_equal_and_greater() {
