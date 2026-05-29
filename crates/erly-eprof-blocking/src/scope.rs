@@ -111,8 +111,8 @@ pub enum PatternPart {
 pub enum PatternArity {
     /// `'_'` -- match any arity.
     Any,
-    /// Match exactly this arity value.
-    Exact(u32),
+    /// Match exactly this arity value (0..=255, per OTP's `arity()` type).
+    Exact(u8),
 }
 
 impl EprofPattern {
@@ -154,7 +154,11 @@ impl EprofPattern {
     }
 
     /// Restrict tracing to an exact MFA: `{Mod, Fun, Arity}`.
-    pub fn mfa(module: Atom, function: Atom, arity: u32) -> Self {
+    ///
+    /// `arity` is a `u8` because OTP's `arity()` type spans 0..=255
+    /// (erl_vm.h `MAX_ARG 255`). Values above 255 would be rejected by OTP
+    /// with `badarg`; the type makes them unrepresentable.
+    pub fn mfa(module: Atom, function: Atom, arity: u8) -> Self {
         Self {
             module: PatternPart::Atom(module),
             function: PatternPart::Atom(function),

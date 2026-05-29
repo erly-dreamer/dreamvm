@@ -311,13 +311,8 @@ fn encode_pattern(pattern: &EprofPattern) -> Term {
     };
     let arity_term = match &pattern.arity {
         PatternArity::Any => Term::Atom(atom("_")),
-        PatternArity::Exact(n) => {
-            if *n <= 255 {
-                Term::SmallInteger(*n as u8)
-            } else {
-                Term::Integer(*n as i32)
-            }
-        }
+        // u8 is always 0..=255, so SMALL_INTEGER_EXT is always sufficient.
+        PatternArity::Exact(n) => Term::SmallInteger(*n),
     };
     Term::Tuple(vec![module_term, function_term, arity_term])
 }

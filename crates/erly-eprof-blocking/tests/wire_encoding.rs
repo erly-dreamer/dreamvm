@@ -233,6 +233,52 @@ fn start_profiling_module_pattern_encodes_correct_tuple() {
 }
 
 // ---------------------------------------------------------------------------
+// eprof:start_profiling/2 -- MFA pattern arity boundaries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_profiling_mfa_pattern_arity_zero_encodes_small_integer_zero() {
+    // Arity 0 is the minimum valid OTP arity; must encode as SmallInteger(0).
+    let pattern = EprofPattern::mfa(atom("mod"), atom("fun"), 0);
+    let env = encode_start_profiling_call(&EprofScope::Empty, &pattern);
+    match &env.args {
+        Term::List { elements, .. } => match &elements[1] {
+            Term::Tuple(parts) => {
+                assert_eq!(
+                    parts[2],
+                    Term::SmallInteger(0),
+                    "arity 0 must be SmallInteger(0)"
+                );
+            }
+            other => panic!("expected pattern tuple, got {other:?}"),
+        },
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_profiling_mfa_pattern_arity_255_encodes_small_integer_255() {
+    // 255 is the OTP arity ceiling (erl_vm.h MAX_ARG). With Exact(u8) the
+    // type makes values above 255 unrepresentable; this test confirms 255
+    // itself encodes as SmallInteger(255), not an Integer or BigInt.
+    let pattern = EprofPattern::mfa(atom("mod"), atom("fun"), 255);
+    let env = encode_start_profiling_call(&EprofScope::Empty, &pattern);
+    match &env.args {
+        Term::List { elements, .. } => match &elements[1] {
+            Term::Tuple(parts) => {
+                assert_eq!(
+                    parts[2],
+                    Term::SmallInteger(255),
+                    "arity 255 must be SmallInteger(255)"
+                );
+            }
+            other => panic!("expected pattern tuple, got {other:?}"),
+        },
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // eprof:stop_profiling/0
 // ---------------------------------------------------------------------------
 
