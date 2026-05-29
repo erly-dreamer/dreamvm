@@ -237,6 +237,14 @@ pub enum DiskLogError {
     #[error("disk_log entry at 0x{offset:08x} has bad magic \
              0x{magic:08x}")]
     EntryBadMagic { offset: u64, magic: u32 },
+    /// A large entry's stored MD5 did not match `md5(<<Size:32>>)`.
+    /// The scanner resumes 25 bytes past the entry start (8-byte
+    /// header + 16-byte MD5 + 1 byte), matching OTP's
+    /// `handle_chunk_ro` (`disk_log_1.erl:286`). Surfaced per-entry;
+    /// the iterator continues past it.
+    #[error("disk_log large entry at 0x{offset:08x} has wrong MD5 \
+             (declared size {declared})")]
+    EntryBadMd5 { offset: u64, declared: u32 },
     /// An entry's declared size exceeded the remaining file.
     #[error("disk_log entry at 0x{offset:08x} declares {declared} \
              bytes but only {remaining} remain")]
