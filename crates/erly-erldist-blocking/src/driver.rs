@@ -892,7 +892,11 @@ pub fn send_blocking<T: BlockingTransport>(
                     .poll_interval
                     .min(deadline.saturating_duration_since(Instant::now()));
                 match poll(state, transport, poll_dur) {
-                    Ok(_events) => {}
+                    Ok(events) => {
+                        if requeue_poll_events(state, events) {
+                            return Err(DriverError::Closed);
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -908,13 +912,44 @@ pub fn send_blocking<T: BlockingTransport>(
                     .poll_interval
                     .min(deadline.saturating_duration_since(Instant::now()));
                 match poll(state, transport, poll_dur) {
-                    Ok(_events) => {}
+                    Ok(events) => {
+                        if requeue_poll_events(state, events) {
+                            return Err(DriverError::Closed);
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
             }
             Err(e) => return Err(DriverError::Write { source: e }),
         }
     }
+}
+
+/// Re-queue events returned by an internal `poll` during `send_blocking`'s
+/// flush loop so the caller's next `poll()` observes them.
+///
+/// `send_blocking` polls the transport between partial flushes to make
+/// progress and to surface connection-down errors promptly. Any
+/// `DistEvent::Message` / `DistEvent::Tick` the peer sends while the blocking
+/// write is in flight comes back from that poll; dropping it would silently
+/// lose inbound traffic (RPC replies, monitor signals, ticks). `poll` drains
+/// the event queue before returning, so the queue is empty here and a
+/// `push_back` of each event restores FIFO order for the next `poll`.
+///
+/// Returns `true` if the batch contained a `DistEvent::Closed`: the connection
+/// is going down (peer EOF, net-tick timeout, transport failure surfaced by
+/// `poll` as `Ok([.., Closed])`), so the flush loop must stop. The `Closed`
+/// event is still re-queued so the consumer's next `poll` observes the
+/// lifecycle transition; the caller maps the stop to `Err(Closed)`.
+fn requeue_poll_events(state: &mut BlockingDistState, events: Vec<DistEvent>) -> bool {
+    let mut closed = false;
+    for event in events {
+        if matches!(event, DistEvent::Closed { .. }) {
+            closed = true;
+        }
+        state.event_queue.push_back(event);
+    }
+    closed
 }
 
 /// Build the `(from_pid, tag_ref)` identity for a health-check probe from a
@@ -1220,6 +1255,20 @@ pub fn close<T: BlockingTransport>(
     // Discard the connection state machine; it has no cleanup.
     let _ = state.connection.take();
 
+    // Emit the lifecycle close transition so a consumer polling after `close`
+    // observes a typed `DistEvent::Closed` rather than only a bare
+    // `Err(Closed)`. Mirrors `signal_closed_or_err`: idempotent on
+    // `closed_signaled` so a connection torn down by the peer (poll already
+    // signalled) is not double-reported when the consumer then calls `close`.
+    // A local graceful close maps to OTP's `connection_closed` nodedown reason.
+    if !state.closed_signaled {
+        state.closed_signaled = true;
+        state.push_lifecycle(DistConnectionEvent::Closed);
+        state.event_queue.push_back(DistEvent::Closed {
+            reason: NodeDownReason::ConnectionClosed,
+        });
+    }
+
     if !state.write_buf.is_empty() {
         // Best-effort flush; ignore timeout errors.
         let _ = transport.set_write_timeout(Some(Duration::from_secs(1)));
@@ -1234,11 +1283,11 @@ pub fn close<T: BlockingTransport>(
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockingDistState, health_reply_term, poll, probe_identity, send_blocking};
+    use super::{BlockingDistState, close, health_reply_term, poll, probe_identity, send_blocking};
     use crate::clock::ClockSource;
     use crate::tick::TickConfig;
     use crate::transport::BlockingTransport;
-    use erly_erldist::{Connection, DFlag, DFlags, DistMessage, PeerInfo};
+    use erly_erldist::{Connection, DFlag, DFlags, DistEvent, DistMessage, PeerInfo};
     use erly_etf::Term;
     use erly_symbols::{Atom, NodeName, Pid, Ref};
     use std::cell::{Cell, RefCell};
@@ -1635,6 +1684,191 @@ mod tests {
                 panic!("expected PeerNotResponding or Closed from send_blocking, got: {other:?}")
             }
         }
+    }
+
+    /// A transport that drains writes one byte at a time (forcing
+    /// `send_blocking` into its partial-flush poll branch) and serves a single
+    /// scripted inbound read before timing out.
+    struct DripTransport {
+        read_queue: RefCell<VecDeque<Vec<u8>>>,
+        saved_write_timeout: Cell<Option<Duration>>,
+        /// Toggles each `write` call: accept one byte, then report `Ok(0)` so
+        /// `try_flush_write_buf` returns with the buffer still non-empty and
+        /// `send_blocking`'s flush loop is forced into its poll branch.
+        write_stall: Cell<bool>,
+    }
+
+    impl DripTransport {
+        fn new(inbound: Vec<u8>) -> Self {
+            let mut q = VecDeque::new();
+            q.push_back(inbound);
+            Self {
+                read_queue: RefCell::new(q),
+                saved_write_timeout: Cell::new(None),
+                write_stall: Cell::new(false),
+            }
+        }
+    }
+
+    impl io::Read for DripTransport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.read_queue.borrow_mut().pop_front() {
+                Some(bytes) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                None => Err(io::Error::from(io::ErrorKind::TimedOut)),
+            }
+        }
+    }
+
+    impl io::Write for DripTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            // Accept one byte, then stall on the next call so the buffer
+            // drains across many flush-loop iterations, each separated by a
+            // poll (where the scripted inbound read is delivered).
+            if self.write_stall.get() {
+                self.write_stall.set(false);
+                Ok(0)
+            } else {
+                self.write_stall.set(true);
+                Ok(1)
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl BlockingTransport for DripTransport {
+        fn set_read_timeout(&mut self, _t: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+            self.saved_write_timeout.set(t);
+            Ok(())
+        }
+        fn write_timeout(&self) -> io::Result<Option<Duration>> {
+            Ok(self.saved_write_timeout.get())
+        }
+        fn shutdown_write(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Encode a `RegSend` from a peer-side `Connection` into the wire bytes our
+    /// `state.connection` will decode into a `DistEvent::Message`.
+    fn inbound_regsend_frame(flags: DFlags) -> Vec<u8> {
+        let mut peer = Connection::establish(flags, 7, 1);
+        let msg = DistMessage::RegSend {
+            from: Pid::new("peer@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 7),
+            to_name: "rex".parse::<Atom>().expect("atom"),
+            message: Term::Atom("ping".parse().expect("atom")),
+            trace_token: None,
+        };
+        peer.send(msg).expect("peer encodes RegSend")
+    }
+
+    // -----------------------------------------------------------------------
+    // FAILING TEST -- F-0004
+    //
+    // Before the fix: `send_blocking`'s flush loop discards the events
+    // returned by its internal `poll` (`Ok(_events) => {}`). An inbound
+    // `DistEvent::Message` arriving during the blocking write is silently
+    // lost -- the caller's next `poll()` never sees it.
+    //
+    // After the fix: those events are re-queued onto `state.event_queue`, so
+    // the next `poll()` returns the inbound message.
+    // -----------------------------------------------------------------------
+
+    /// An inbound message arriving during `send_blocking` is observable on the
+    /// next `poll`.
+    ///
+    /// Fail-when-reverted: with the events dropped, the post-send `poll`
+    /// returns no `DistEvent::Message` and the assert fails.
+    #[test]
+    fn send_blocking_requeues_inbound_message_for_next_poll() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        // Keep the dead-peer deadline far away; the inbound read also bumps
+        // last_read_at during the poll.
+        let _ = &shared;
+
+        let inbound = inbound_regsend_frame(flags);
+        let mut transport = DripTransport::new(inbound);
+
+        let out = DistMessage::RegSend {
+            from: Pid::new(local(), 0, 0, 1),
+            to_name: "rex".parse::<Atom>().expect("atom"),
+            message: Term::Nil,
+            trace_token: None,
+        };
+
+        // Generous deadline so the slow one-byte-per-write drain completes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        send_blocking(&mut state, &mut transport, out, deadline)
+            .expect("send_blocking drains and returns Ok");
+
+        // The inbound message must survive: it was read during a flush-loop
+        // poll and re-queued. The next poll returns it.
+        let events = poll(&mut state, &mut transport, Duration::from_millis(10))
+            .expect("poll after send_blocking");
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Message(_))),
+            "inbound message arriving during send_blocking must be observable on \
+             the next poll; got events: {events:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // FAILING TEST -- F-0010
+    //
+    // Before the fix: `close()` discards the state machine but never sets
+    // `closed_signaled` or emits `DistEvent::Closed`. A consumer polling
+    // after `close()` gets a bare `Err(Closed)` with no lifecycle event.
+    //
+    // After the fix: `close()` emits the lifecycle `Closed` transition, so the
+    // next `poll()` returns `DistEvent::Closed`.
+    // -----------------------------------------------------------------------
+
+    /// `poll` after `close` yields the `Closed` lifecycle event.
+    ///
+    /// Fail-when-reverted: without the lifecycle emit in `close`, the post-close
+    /// poll returns `Err(Closed)` and never a `DistEvent::Closed`.
+    #[test]
+    fn poll_after_close_yields_closed_lifecycle_event() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        let mut transport = ScriptedTransport::idle();
+        close(&mut state, &mut transport).expect("close succeeds");
+
+        // The lifecycle close event must have been emitted.
+        let events =
+            poll(&mut state, &mut transport, Duration::from_millis(10)).expect("poll after close");
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "poll after close must return DistEvent::Closed; got events: {events:?}"
+        );
+
+        // The lifecycle stream must also carry the Closed transition.
+        let lifecycle = state.drain_lifecycle_events();
+        assert!(
+            lifecycle
+                .iter()
+                .any(|e| matches!(e, crate::events::DistConnectionEvent::Closed)),
+            "close must push a lifecycle Closed event; got: {lifecycle:?}"
+        );
     }
 
     fn a_ref(id: u32) -> Ref {
