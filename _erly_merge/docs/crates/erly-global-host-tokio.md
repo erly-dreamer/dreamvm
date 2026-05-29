@@ -21,9 +21,16 @@ local node.
   -- local registration. Returns `AlreadyRegistered` if taken.
 - `unregister_name(name: &Atom) -> Result<(), GlobalHostError>`
   -- remove a name. Returns `NotRegistered` if absent.
-- `whereis_name(name: &Atom) -> Option<&Pid>` -- local lookup.
+- `whereis_name(&self, node: &Node, name: &Atom) -> Option<Pid>` (async)
+  -- local lookup with liveness check (OTP `global:where/1`,
+  `global.erl:2070-2082`): local pids are checked via
+  `Node::is_process_alive`; dead local pids return `None` even if still
+  in the registry. Remote pids are returned as-is. Returns `None` if the
+  name is not registered.
 - `send(node: &Node, name: &Atom, message: Term) -> Result<(), GlobalHostError>` (async)
-  -- send to a locally-registered pid via the tokio node.
+  -- send to a registered pid via the tokio node. Local-vs-remote routing
+  uses `Node::is_local_pid` (creation-aware): a pid with this node's name
+  but a stale creation routes via distribution.
 - `registered_names() -> Vec<Atom>` -- all locally-registered names.
 - `registered_count() -> usize` -- number of registered names.
 - `GlobalHostError`: `Node`, `AlreadyRegistered`, `NotRegistered`.
@@ -42,8 +49,10 @@ local node.
 ## Design notes
 
 `GlobalHost` is `!` node-bound at construction: `new()` takes no `&Node`
-because the registry is pure in-memory state. The `send` method takes `&Node`
-as an argument because it performs an async node operation.
+because the registry is pure in-memory state. The `send` and `whereis_name`
+methods take `&Node` as an argument because they perform async node
+operations (`send` routes a message; `whereis_name` runs the local-pid
+liveness check).
 
 The tokio node's `GlobalStrategy` is not exposed in `NodeConfig` at v0.1;
 the node silently drops `global` protocol messages. This is acceptable for

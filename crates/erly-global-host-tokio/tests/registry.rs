@@ -2,8 +2,9 @@
 //!
 //! Coverage:
 //! - `register_name` adds a name-pid mapping.
-//! - `whereis_name` returns the registered pid.
+//! - `whereis_name` returns the registered pid when it is alive.
 //! - `whereis_name` returns `None` for unknown name.
+//! - `whereis_name` returns `None` for a dead (never-subscribed) local pid.
 //! - `register_name` returns `AlreadyRegistered` for a duplicate name.
 //! - `unregister_name` removes the mapping.
 //! - `unregister_name` returns `NotRegistered` for unknown name.
@@ -35,19 +36,52 @@ fn fake_pid() -> Pid {
     Pid::new(atom("globalhost_tokio_test@127.0.0.1"), 1, 0, 1)
 }
 
-#[test]
-fn register_and_whereis() {
-    let mut global = GlobalHost::new();
-    let name = atom("svc");
-    let pid = fake_pid();
-    global.register_name(name.clone(), pid.clone()).unwrap();
-    assert_eq!(global.whereis_name(&name), Some(&pid));
+fn unbounded_opts() -> MailboxOptions {
+    MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    }
 }
 
-#[test]
-fn whereis_unknown_returns_none() {
+#[tokio::test]
+async fn register_and_whereis() {
+    // whereis_name applies a liveness check (OTP global:where/1,
+    // global.erl:2070-2082): a live local pid must have a subscribed
+    // mailbox. Spawn one so the lookup succeeds.
+    let node = test_node();
+    let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
+    let mut global = GlobalHost::new();
+    let name = atom("svc");
+    global.register_name(name.clone(), pid.clone()).unwrap();
+    assert_eq!(global.whereis_name(&node, &name).await, Some(pid));
+}
+
+#[tokio::test]
+async fn whereis_unknown_returns_none() {
+    let node = test_node();
     let global = GlobalHost::new();
-    assert!(global.whereis_name(&atom("nothing")).is_none());
+    assert!(global.whereis_name(&node, &atom("nothing")).await.is_none());
+}
+
+#[tokio::test]
+async fn whereis_dead_local_pid_returns_none() {
+    // A name registered to a never-subscribed (dead) local pid must NOT be
+    // returned by whereis_name -- OTP global:where/1 filters out dead local
+    // pids via is_process_alive. Pre-liveness-check this returned the dead
+    // pid as if alive.
+    let node = test_node();
+    let dead = node.local_pid().await; // allocated but never subscribed
+    assert!(
+        !node.is_process_alive(&dead).await,
+        "sanity: an unsubscribed local pid is not alive"
+    );
+    let mut global = GlobalHost::new();
+    let name = atom("dead_svc");
+    global.register_name(name.clone(), dead).unwrap();
+    assert!(
+        global.whereis_name(&node, &name).await.is_none(),
+        "whereis_name must filter out a dead local pid"
+    );
 }
 
 #[test]
@@ -62,13 +96,15 @@ fn register_duplicate_fails() {
     ));
 }
 
-#[test]
-fn unregister_removes_name() {
+#[tokio::test]
+async fn unregister_removes_name() {
+    let node = test_node();
+    let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
     let mut global = GlobalHost::new();
     let name = atom("gone");
-    global.register_name(name.clone(), fake_pid()).unwrap();
+    global.register_name(name.clone(), pid).unwrap();
     global.unregister_name(&name).unwrap();
-    assert!(global.whereis_name(&name).is_none());
+    assert!(global.whereis_name(&node, &name).await.is_none());
 }
 
 #[test]

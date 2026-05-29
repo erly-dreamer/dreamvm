@@ -23,8 +23,8 @@
 //! let (pid, _mb) = node.spawn_local(opts).await;
 //! global.register_name(name, pid)?;
 //!
-//! // Look up:
-//! let found = global.whereis_name(&name);
+//! // Look up (returns the pid only if it is still alive):
+//! let found = global.whereis_name(&node, &name).await;
 //! ```
 //!
 //! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends on
