@@ -91,6 +91,13 @@ pub struct DaemonArgs {
     #[arg(long = "listen-port", value_name = "PORT")]
     pub listen_port: Option<u16>,
 
+    /// EPMD daemon address (`host:port`). Highest precedence; beats the
+    /// `dream.toml [dist] epmd`. Absent: the standard `127.0.0.1:4369`. Point a
+    /// node at a private EPMD on an ephemeral port to avoid contending for the
+    /// well-known port across parallel test clusters (#53).
+    #[arg(long = "epmd-address", value_name = "ADDR")]
+    pub epmd_address: Option<String>,
+
     /// Resolve config, init logging, print the banner, and exit 0 without
     /// binding any socket. The G1 health-check / config-validation hook.
     #[arg(long = "check")]
@@ -184,11 +191,23 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
 fn resolve_config(args: &DaemonArgs) -> Result<VmConfig, DaemonError> {
     let file = load_dream_toml(args.config.as_deref())?;
 
+    // Validate an explicit `--epmd-address` up front so a typo'd `host:port` is
+    // a loud usage error here, not a silent fall-back to the file/default at
+    // resolve time (dream.toml's own `[dist] epmd` is validated by `parse`).
+    if let Some(addr) = &args.epmd_address
+        && addr.parse::<SocketAddr>().is_err()
+    {
+        return Err(DaemonError::usage(format!(
+            "--epmd-address must be a host:port address, got {addr:?}"
+        )));
+    }
+
     // The explicit flags (highest precedence at the CLI rung).
     let explicit = CliOverrides {
         node: args.name.clone(),
         cookie: args.cookie.clone(),
         log_level: args.log_level.clone(),
+        epmd_address: args.epmd_address.clone(),
     };
 
     // The forward-compat OTP flags, projected into CLI-rung overrides via B2.
@@ -328,7 +347,16 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     };
 
     let cookie = config.cookie.clone().unwrap_or_default();
-    let mut node = DreamNode::start(&node_name, &cookie, scheduler.arc_atom_table())
+    // The EPMD daemon address: the resolved `[dist] epmd` / `--epmd-address`,
+    // else the standard 127.0.0.1:4369. A private EPMD on an ephemeral port lets
+    // the acceptance harness + parallel dist tests stop contending for the
+    // well-known port (#53). The same address is used for registration (listen)
+    // and every outbound seed dial (connect).
+    let epmd_addr = config
+        .dist
+        .epmd
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
+    let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
         .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
         .with_visibility(true);
 
@@ -348,11 +376,20 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         .listen(listen_addr)
         .await
         .map_err(|e| DaemonError::load(format!("dist listen/EPMD registration failed: {e}")))?;
-    println!("dreamvm daemon: {node_name} listening on dist port {bound}, registered with EPMD");
+    println!(
+        "dreamvm daemon: {node_name} listening on dist port {bound}, \
+         registered with EPMD at {epmd_addr}"
+    );
 
-    // Run the accept + poll loop until a shutdown signal arrives, then tear the
-    // node down cleanly (unregister EPMD, drop peer connections).
-    run_until_signal(&mut node, &mut scheduler).await;
+    // C9: the seed nodes the daemon dials on boot + reconnects to on drop.
+    let seeds = config.cluster.seed_nodes.clone();
+    if !seeds.is_empty() {
+        println!("dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)");
+    }
+
+    // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
+    // then tear the node down cleanly (unregister EPMD, drop peer connections).
+    run_until_signal(&mut node, &mut scheduler, &seeds).await;
 
     node.stop_listening();
     for peer in node.nodes_connected() {
@@ -395,7 +432,7 @@ fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), Da
 }
 
 /// Drive the unified single-scheduler node loop until a shutdown signal fires
-/// (K1: the combined node drive loop).
+/// (K1: the combined node drive loop; C8/C9 extend it).
 ///
 /// This is the event-driven node loop, not a polled tick: it interleaves BEAM
 /// reductions (`scheduler.run_one`) with tokio dist accept/poll and the async-IO
@@ -407,23 +444,51 @@ fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), Da
 ///     progress (run reductions while runnable). `run_one` drains completed
 ///     blocking-BIF traps (K1), socket deliveries (A7), and fires timers (A4)
 ///     at the top of every slot, so async-IO completions are picked up here.
-///  2. Accepts pending inbound dist peers + polls every peer once, routing
-///     incoming dist traffic into the scheduler's `ProcessTable`.
-///  3. Chooses how long to wait before the next iteration: when BEAM work
+///  2. **Off-tick inbound accept (C8).** If no handshake is in flight and the
+///     node is listening, it detaches the acceptor and spawns ONE accept on its
+///     own task. The handshake -- including a multi-round-trip **TLS** handshake
+///     -- runs to completion on that task, bounded only by the transport's own
+///     `handshake_timeout` (~30s), NOT by this loop's per-iteration budget. The
+///     prior K1 code wrapped the whole handshake in a 1ms accept window, which a
+///     TLS handshake could never finish inside, so inbound TLS dist links never
+///     formed (the peer saw a TLS EOF). The completed connection folds back into
+///     the single-threaded pool here.
+///  3. Polls every peer once, routing incoming dist traffic into the scheduler's
+///     `ProcessTable`. **This is also where the dist net-tick fires** (erly's
+///     `poll_events` services ticks + the dead-peer deadline every call), so it
+///     runs every iteration regardless of inbound traffic -- see the idle-wait
+///     note below.
+///  4. **Periodic seed reconnect (C9).** On a coarse timer, re-dials any
+///     configured seed not currently in the pool, so a dropped mesh link heals
+///     (the distributed-Elixir reconnect pattern). The boot dial happens once
+///     before the loop.
+///  5. Chooses how long to wait before the next iteration: when BEAM work
 ///     remains runnable (the batch did not drain) OR a blocking-BIF trap is
 ///     in flight, it yields briefly so trap/socket completions and reductions
 ///     interleave at low latency; when the node is genuinely idle (all
-///     processes parked, no traps pending) it waits a full dist-poll tick,
-///     which blocks the thread rather than spinning.
+///     processes parked, no traps pending) it waits a full dist-poll tick.
+///
+/// # Net-tick on a fully-idle node (steady-state invariant)
+///
+/// Under Phoenix the steady state is FULLY IDLE: every BEAM process parked on
+/// `accept`/`recv`, zero inbound traffic. The dist net-tick (~60s heartbeat that
+/// stops peers declaring nodedown) is driven by `poll_all`. The idle wait below
+/// is 50ms -- far under `net_ticktime / tick_intensity` (~15s) -- and the loop
+/// ALWAYS wakes from it to run `poll_all` (the `sleep(wait)` arm fires on the
+/// timer; it is never gated on socket readiness). So three idle nodes keep
+/// ticking and stay connected. Do not make `poll_all`/the tick event-driven on
+/// inbound readiness, or idle nodes would spuriously nodedown each other.
 ///
 /// The SIGTERM/SIGINT handler is installed for the duration of the loop. Once it
 /// returns, the caller runs the disconnect drain with no signal handler armed,
 /// so a SECOND SIGTERM during that drain hard-kills the process mid-drain -- an
 /// accepted operator double-tap (a single signal drains cleanly; insisting twice
 /// means "stop now").
-async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler) {
+async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds: &[String]) {
+    use dreamvm_node::InboundAcceptor;
     use dreamvm_sched::RunResult;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+    use tokio::task::JoinHandle;
 
     // Bound the number of reduction slots driven per loop iteration so the dist
     // poll + shutdown check stay responsive even under a busy BEAM workload. A
@@ -433,12 +498,38 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler) {
     // Idle wait: the dist-poll cadence. The loop blocks here only when the node
     // is fully idle (no runnable BEAM work, no in-flight traps), so it is not a
     // busy-spin -- it is the "block on next event" wait, bounded by the poll
-    // cadence so a new inbound peer is still picked up within one tick.
+    // cadence so a new inbound peer is still picked up within one tick AND the
+    // net-tick fires well within its interval on an otherwise-idle node.
     let idle_wait = Duration::from_millis(50);
     // Active yield: a near-zero wait that lets the tokio reactor drive socket
     // reader + trap driver tasks (and accept the shutdown future) between
     // reduction batches when there is still BEAM work or a pending trap.
     let active_wait = Duration::from_millis(1);
+    // Seed reconnect cadence: re-dial dropped seeds on this interval. Coarse --
+    // reconnect is a healing background concern, not a latency-critical path.
+    // Comfortably under the net-tick interval so a healed link re-ticks promptly.
+    let reconnect_interval = Duration::from_secs(2);
+
+    // C9: dial the configured seeds once on boot, announcing both the seeds we
+    // reached and the ones still unreachable (so the operator sees the boot
+    // mesh state once). Thereafter the periodic sweep re-dials dropped seeds
+    // quietly. An unreachable seed at boot (it is still starting) is expected,
+    // not an error -- the sweep heals it.
+    if !seeds.is_empty() {
+        let outcome = node.dial_seeds(seeds, scheduler.process_table_mut()).await;
+        for name in &outcome.connected {
+            println!("dreamvm daemon: connected to seed {name}");
+        }
+        for (name, err) in &outcome.failed {
+            println!("dreamvm daemon: seed {name} not yet reachable (will retry): {err}");
+        }
+    }
+    let mut next_reconnect = Instant::now() + reconnect_interval;
+
+    // C8: the in-flight inbound handshake task, if one is running. `None` means
+    // the acceptor is attached to the node and idle; `Some` means it is detached
+    // and a handshake is running off the tick budget.
+    let mut accept_task: Option<JoinHandle<(InboundAcceptor, AcceptResult)>> = None;
 
     loop {
         // 1. Drive a bounded batch of BEAM reductions. Stop early on Drained
@@ -465,31 +556,94 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler) {
             break;
         }
 
-        // 2. Interleave the dist I/O leg: accept pending inbound peers (short
-        //    idle timeout so the loop stays responsive) + poll every peer once.
-        //    Transport errors are logged, not fatal -- a single bad peer must
-        //    not down the node.
-        if node.is_listening() {
-            let _ = node
-                .accept_loop(Some(1), Some(Duration::from_millis(1)))
-                .await;
+        // 2. Off-tick accept (C8): if no handshake is running and we are
+        //    listening, detach the acceptor and spawn ONE accept on its own
+        //    task. The handshake completes there, off this loop's budget.
+        if accept_task.is_none()
+            && let Some(acceptor) = node.detach_acceptor()
+        {
+            accept_task = Some(tokio::spawn(acceptor.accept()));
         }
+
+        // 3. Poll every peer once, routing inbound dist traffic into the
+        //    ProcessTable. ALSO drives the net-tick (every iteration, idle or
+        //    not). Transport errors are logged, not fatal -- a single bad peer
+        //    must not down the node.
         if let Err(e) = node.poll_all(scheduler.process_table_mut()).await {
             eprintln!("warning: dist poll error: {e}");
         }
 
-        // 3. Choose the wait. When BEAM still has runnable work or a blocking
+        // 4. Periodic seed reconnect (C9): re-dial any seed not in the pool.
+        //    Newly-connected seeds are announced; failed dials stay quiet (an
+        //    unreachable seed during bring-up retries on the next sweep -- it is
+        //    not an error worth printing on every cycle).
+        if !seeds.is_empty() && Instant::now() >= next_reconnect {
+            let outcome = node.dial_seeds(seeds, scheduler.process_table_mut()).await;
+            for name in &outcome.connected {
+                println!("dreamvm daemon: connected to seed {name}");
+            }
+            next_reconnect = Instant::now() + reconnect_interval;
+        }
+
+        // 5. Choose the wait. When BEAM still has runnable work or a blocking
         //    BIF is parked awaiting its driver task, yield briefly so async-IO
         //    completions and reductions interleave at low latency. Otherwise the
-        //    node is idle: block on the dist-poll tick (or the shutdown signal),
-        //    not a spin.
+        //    node is idle: block on the dist-poll tick (or the shutdown signal /
+        //    a completed inbound handshake), not a spin.
         let busy = !drained || scheduler.has_pending_traps();
         let wait = if busy { active_wait } else { idle_wait };
         tokio::select! {
             biased;
             _ = wait_for_shutdown() => break,
+            // A completed inbound handshake: reattach the acceptor + fold the
+            // peer in. Only polled while a task is in flight (`if let`).
+            joined = async { accept_task.as_mut().unwrap().await }, if accept_task.is_some() => {
+                accept_task = None;
+                handle_accept_join(node, joined).await;
+            }
             _ = tokio::time::sleep(wait) => {}
         }
+    }
+
+    // Drain the in-flight accept task (if any) so its acceptor + EPMD-registered
+    // listener are reattached before the shutdown teardown unregisters EPMD.
+    if let Some(task) = accept_task.take() {
+        handle_accept_join(node, task.await).await;
+    }
+}
+
+/// The result an inbound-accept task yields: the established peer, or a
+/// handshake error. Aliased so the [`run_until_signal`] join-handle type stays
+/// readable.
+type AcceptResult =
+    Result<(String, dreamvm_distribution::PeerConnection), dreamvm_node::NodeCoordError>;
+
+/// Reattach the acceptor from a completed inbound-accept task and, on success,
+/// fold the peer into the pool. A handshake error is logged, not fatal: a
+/// bad-cookie / TLS-verify-failed / hung peer must not down the node.
+async fn handle_accept_join(
+    node: &mut DreamNode,
+    joined: Result<(dreamvm_node::InboundAcceptor, AcceptResult), tokio::task::JoinError>,
+) {
+    match joined {
+        Ok((acceptor, result)) => {
+            node.reattach_acceptor(acceptor);
+            match result {
+                Ok((peer_node, conn)) => {
+                    if let Err(e) = node.register_inbound_peer(peer_node.clone(), conn).await {
+                        eprintln!("warning: failed to register inbound peer {peer_node}: {e}");
+                    } else {
+                        println!("dreamvm daemon: accepted inbound peer {peer_node}");
+                    }
+                }
+                Err(e) => eprintln!("warning: inbound handshake failed: {e}"),
+            }
+        }
+        // The accept task panicked or was cancelled. The acceptor + its EPMD
+        // registration are lost with the task; the node will not accept further
+        // inbound peers, but it keeps polling existing ones. Loud, since a
+        // panicking handshake task is a bug, not an expected peer error.
+        Err(e) => eprintln!("error: inbound-accept task did not complete cleanly: {e}"),
     }
 }
 

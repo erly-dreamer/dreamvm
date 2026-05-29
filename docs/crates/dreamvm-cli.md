@@ -1,7 +1,11 @@
 # dreamvm-cli
 
 Status: ready
-Milestone: v0.2 (routes through Vm::run_scheduled at C1)
+Milestone: v0.2 (routes through Vm::run_scheduled at C1);
+  v0.5 Z1 (daemon node-runner + cluster prober subcommands);
+  v0.5 C8/C9 + #53 (daemon cluster mesh: `[cluster] seed_nodes` dial-on-boot +
+  periodic reconnect, off-tick inbound TLS handshake, `--epmd-address` /
+  `[dist] epmd` knob)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -77,10 +81,14 @@ later `run-release` / `migrate` surface is still future work.
   B2's `seed_app_env` / `seed_sys_config`; construct a `DreamNode` from the
   resolved node name + cookie, enabling TLS distribution (the C5
   `DreamNode::with_tls` seam) when `dream.toml [dist]` carries TLS material;
-  `listen` (bind dist listener + register with EPMD) when a node name is
-  set; print the banner; run the accept + poll loop until SIGTERM/SIGINT;
-  then shut down cleanly (`stop_listening` -> EPMD unregister, disconnect
-  peers). Options:
+  `listen` (bind dist listener + register with EPMD, at the resolved
+  `[dist] epmd` address) when a node name is set; dial the configured
+  `[cluster] seed_nodes` on boot; print the banner; run the unified drive loop
+  (K1 reductions + dist poll/net-tick + the C8 off-tick inbound accept + the C9
+  periodic seed reconnect) until SIGTERM/SIGINT; then shut down cleanly
+  (`stop_listening` -> EPMD unregister, disconnect peers). The cluster-mesh
+  details (seed-dial, off-tick handshake) are the **C8/C9** additions below.
+  Options:
   - `--config <FILE>` -- `dream.toml` path (default-discovers `./dream.toml`).
   - `--name <NODE>` / `--cookie <COOKIE>` / `--log-level <LEVEL>` --
     highest-precedence overrides (the explicit CLI rung).
@@ -90,9 +98,26 @@ later `run-release` / `migrate` surface is still future work.
     seeders' inputs.
   - `--listen-port <PORT>` -- dist listen port (else `dream.toml [dist]
     port_min`, else ephemeral).
+  - `--epmd-address <ADDR>` (#53) -- the EPMD daemon `host:port` (else
+    `dream.toml [dist] epmd`, else the standard `127.0.0.1:4369`). A bad
+    `host:port` is a loud usage error. Pointing a node at a private EPMD on an
+    ephemeral port stops parallel test clusters contending for the well-known
+    port.
   - `--check` -- resolve config + init logging + print banner, then exit 0
     without binding any socket (the G1 health-check / config-validation
     hook).
+
+  **Cluster mesh (C8/C9).** A daemon configured with `[cluster] seed_nodes`
+  dials each seed on boot via `DreamNode::dial_seeds` and re-dials any dropped
+  seed on a periodic timer in the drive loop (the distributed-Elixir /
+  `libcluster` static-seed + reconnect pattern), so three daemons seeding each
+  other form a real dist mesh -- not just three EPMD registrations. Each inbound
+  connection's handshake (a multi-round-trip TLS handshake included) runs OFF
+  the per-tick budget on its own task via the C8 `DreamNode::detach_acceptor` /
+  `InboundAcceptor::accept` seam, then folds back into the pool; the prior
+  1ms-per-tick accept window could not complete a TLS handshake (the G1 finding
+  that left inbound TLS dist links unformed). The drive loop keeps servicing the
+  net-tick on its idle timer throughout, so a fully-idle cluster stays connected.
   - Trailing `-- ERL_FLAGS...` -- OTP `erl`-style forward-compat flags a
     release boot script may pass (`-name`, `-sname`, `-setcookie`, `-config`,
     `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, ...). Recognised knobs
