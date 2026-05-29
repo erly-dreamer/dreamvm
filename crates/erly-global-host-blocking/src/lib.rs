@@ -36,11 +36,12 @@
 //! let mut node = Node::start_no_epmd(config)?;
 //! let mut global = GlobalHost::with_node(&mut node)?;
 //!
-//! // Register a local pid.
-//! let name = atom("my_service");
+//! // Register a local pid. Names are arbitrary terms; wrap an atom in
+//! // Term::Atom.
+//! let name = Term::Atom(atom("my_service"));
 //! let pid = node.local_pid();
 //! node.subscribe(pid.clone());
-//! global.register_name(name, pid)?;
+//! global.register_name(name, pid, &node)?;
 //!
 //! loop {
 //!     let events = node.poll(timeout);

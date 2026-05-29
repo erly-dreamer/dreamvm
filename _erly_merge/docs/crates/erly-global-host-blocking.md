@@ -19,31 +19,48 @@ and deferred.
 
 ### In scope
 
+- **Names are arbitrary terms** (`Name :: term()` in OTP): the registry keys on
+  `erly_etf::Term`, so atoms, tuples (`{shard, 17}`), integers, binaries, and
+  lists are all legal names, matching `global.erl:399-401`. Callers wrapping an
+  atom write `Term::Atom(name)`.
 - `GlobalHost::with_node(&mut Node) -> Result<Self, GlobalHostError>`
-  -- constructs the host; the registry starts empty; no node interaction at
-  construction time.
-- `register_name(name: Atom, pid: Pid) -> Result<(), GlobalHostError>`
-  -- add name -> pid to the local registry. Returns `AlreadyRegistered` if
-  the name is already taken.
-- `unregister_name(name: &Atom) -> Result<(), GlobalHostError>`
-  -- remove a name. Returns `NotRegistered` if absent.
-- `whereis_name(&self, node: &Node, name: &Atom) -> Option<Pid>`
+  -- constructs the host with OTP-default duplicate-name behavior (reject a pid
+  holding a second name; `global_multi_name_action = error`); the registry
+  starts empty; no node interaction at construction time.
+- `GlobalHost::with_node_allowing_multi_name(&mut Node) -> Result<Self, GlobalHostError>`
+  -- constructs the host with the OTP `global_multi_name_action = allow` escape
+  hatch: one pid may hold multiple names; `register_name` skips the dup-pid
+  check (`global.erl:468-482`).
+- `register_name(name: Term, pid: Pid, node: &Node) -> Result<(), GlobalHostError>`
+  -- add name -> pid to the local registry. Returns `AlreadyRegistered` only if
+  the name is taken by a *live* pid; a name whose registered LOCAL pid has died
+  is treated as free and overwritten, mirroring OTP's `where(Name) =:= undefined`
+  gate (`global.erl:454-456`, `global.erl:2070-2082`). Takes `&Node` for the
+  liveness check.
+- `unregister_name(name: &Term) -> Result<(), GlobalHostError>`
+  -- remove a name. **Idempotent**: returns `Ok(())` whether or not the name was
+  registered, matching OTP `global:unregister_name/1` (`global.erl:484-500`).
+  Callers needing to distinguish call `whereis_name` first.
+- `whereis_name(&self, node: &Node, name: &Term) -> Option<Pid>`
   -- local lookup with liveness check: local pids are checked via
   `Node::is_process_alive`; dead local pids return `None` even if still
   in the registry. Remote pids are returned as-is. Returns `None` if the
   name is not registered.
-- `send(node: &mut Node, name: &Atom, message: Term) -> Result<(), GlobalHostError>`
+- `send(node: &mut Node, name: &Term, message: Term) -> Result<(), GlobalHostError>`
   -- send a message to the pid registered under `name`. Returns `NotRegistered`
-  if the name is absent.
-- `registered_names() -> Vec<Atom>` -- all locally-registered names.
-- `registered_count() -> usize` -- number of registered names.
+  if the name is absent OR its registered local pid is dead, mirroring OTP
+  `send/2` exiting `{badarg, ...}` when `whereis_name/1` returns `undefined`
+  (`global.erl:360-373`); we do not silently route to a dead pid.
+- `registered_names() -> Vec<Term>` -- all locally-registered names (raw keys,
+  including any whose local pid has since died).
+- `registered_count() -> usize` -- number of registered names (raw count).
 - `handle_node_events(&[NodeEvent], &mut Node) -> Result<(), GlobalHostError>`
   -- no-op at v0.1; the node's `GlobalStrategy::HonestStub` handles
   `GlobalProtocol` handshake messages.
-- `GlobalHostError`: `Node`, `AlreadyRegistered`, `NotRegistered`,
-  `PidAlreadyRegistered` (returned when the pid is already registered under
-  a different name; mirrors OTP `global:register_name/2`'s `check_dupname`
-  at `global.erl:452-482`).
+- `GlobalHostError`: `Node`, `AlreadyRegistered`, `NotRegistered` (send to an
+  absent or dead name), `PidAlreadyRegistered` (returned when the pid is already
+  registered under a different name and multi-name is not allowed; mirrors OTP
+  `global:register_name/2`'s `check_dupname` at `global.erl:468-482`).
 
 ### Out of scope
 
@@ -64,10 +81,15 @@ and deferred.
 - **`global:trans/3,4`** (deferred): the `trans` global lock primitive. Requires
   the lock-set protocol above.
 - **Monitor-based departure detection** (deferred; follows from cluster deferral):
-  OTP's `global` monitors registered processes and unregisters them on exit.
-  The local-only surface does not monitor processes; if a registered pid exits
-  without an explicit `unregister_name` call, the name remains stale in the
-  local registry. Trigger: cluster-wide protocol lands (brings monitoring with it).
+  OTP's `global` monitors registered processes and *eagerly* unregisters them on
+  exit. The local-only surface does not monitor processes, so a dead pid's entry
+  is not eagerly removed. It is, however, handled *lazily* on the read/write
+  paths exactly as OTP's `where/1` does: `whereis_name`/`send` skip a dead local
+  pid (return `None` / `NotRegistered`), and `register_name` overwrites a name
+  held by a dead local pid. The remaining gap versus OTP is purely the eager
+  cleanup (`registered_count`/`registered_names` may include a since-dead entry
+  until it is overwritten or unregistered). Trigger: cluster-wide protocol lands
+  (brings monitoring with it).
 - **`global:send/3` with resolver** (out-of-domain): OTP 23+ `send/3` with a
   custom resolver is not in scope for a local-only registry.
 - **Thread ownership** (out-of-domain): the host does not own or spawn threads.
@@ -76,13 +98,28 @@ and deferred.
 
 ## Design notes
 
-`GlobalHost` uses a `HashMap<Atom, Pid>` for O(1) lookup. No ETS equivalent
-is needed at local scope.
+`GlobalHost` uses a `HashMap<Term, Pid>` for O(1) lookup, keyed on the full
+Erlang term so non-atom names (tuples, integers, ...) round-trip faithfully.
+`erly_etf::Term` derives `Hash + Eq + Clone`, so it is a valid map key. No ETS
+equivalent is needed at local scope.
 
 The node should be configured with `GlobalStrategy::HonestStub` (the default)
 so peer `global:sync` requests are replied to with "no names", which is
 truthful for a local-only registry. `GlobalStrategy::Refuse` is also valid
 if the consumer wants to decline cluster participation entirely.
+
+### Creation-aware local-pid identity (vs OTP's name-only `node/1`)
+
+OTP's `where/1` decides "is this pid local?" with `node(Pid) == node()`, the
+node *name* atom only -- OTP cannot have two incarnations of the same node alive
+at once to disambiguate by creation. erly's `Node::is_local_pid` additionally
+compares the creation counter. This is correct here, not a fidelity gap: within
+a single `Node` instance every local pid this crate registers shares that Node's
+creation, so a "same node name, different creation" pid (a previous incarnation)
+cannot arise through this crate's API. The creation-aware test is strictly more
+precise -- a hand-fabricated stale-incarnation pid is treated as remote (returned
+as-is, no false liveness claim), exactly as OTP would treat a genuinely remote
+pid. `erly-node-blocking`'s `is_local_pid` is therefore left unchanged.
 
 ---
 
