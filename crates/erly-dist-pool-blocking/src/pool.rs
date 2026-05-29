@@ -1029,7 +1029,6 @@ fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
         NodeDownReason::NetTickTimeout => PeerDownReason::PeerNotResponding,
         NodeDownReason::ConnectionClosed => PeerDownReason::Closed,
         NodeDownReason::SendNetTickFailed => PeerDownReason::SendNetTickFailed,
-        NodeDownReason::ConnectionSetupFailed => PeerDownReason::ConnectionSetupFailed,
     }
 }
 
@@ -1040,7 +1039,6 @@ fn nodedown_detail(reason: NodeDownReason) -> &'static str {
         NodeDownReason::NetTickTimeout => "net tick timeout",
         NodeDownReason::ConnectionClosed => "connection closed",
         NodeDownReason::SendNetTickFailed => "send net tick failed",
-        NodeDownReason::ConnectionSetupFailed => "connection setup failed",
     }
 }
 
@@ -1085,10 +1083,6 @@ mod tests {
         assert!(matches!(
             map_nodedown_reason(NodeDownReason::SendNetTickFailed),
             PeerDownReason::SendNetTickFailed
-        ));
-        assert!(matches!(
-            map_nodedown_reason(NodeDownReason::ConnectionSetupFailed),
-            PeerDownReason::ConnectionSetupFailed
         ));
     }
 }

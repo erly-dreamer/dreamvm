@@ -246,19 +246,6 @@ pub enum PeerDownReason {
     /// on the `Err(..)` the adapter returned on the operation that detected
     /// the failed send; the reason here mirrors OTP's coarse vocabulary.
     SendNetTickFailed,
-    /// A connection that had previously triggered a `nodeup` notification
-    /// failed during the handshake setup phase after that notification was
-    /// sent.
-    ///
-    /// Matches OTP `net_kernel`'s `nodedown_reason => connection_setup_failed`
-    /// (see `kernel/src/net_kernel.erl`). erly does not currently emit this
-    /// at the `erly-erldist` layer -- the sans-io state machine folds all
-    /// transport-level teardowns, including those during setup, into
-    /// `ConnectionClosed`/`Closed`. The variant exists for 1:1 correspondence
-    /// with the OTP `nodedown_reason` vocabulary and for the forward case
-    /// where a state-machine extension tracks the `nodeup`-before-handshake-
-    /// commit window.
-    ConnectionSetupFailed,
     /// The peer's actor panicked. Carries the panic payload as a string
     /// (`&'static str` and `String` payloads are extracted; other payload
     /// types render as `<non-string panic payload>`). The pool catches the
@@ -305,7 +292,6 @@ impl fmt::Display for PeerDownReason {
             Self::LivenessProbeFailed(detail) => write!(f, "liveness probe failed: {detail}"),
             Self::AdapterError(detail) => write!(f, "adapter error: {detail}"),
             Self::SendNetTickFailed => write!(f, "failed to send keepalive tick to peer"),
-            Self::ConnectionSetupFailed => write!(f, "connection setup failed"),
             Self::Panicked(payload) => write!(f, "actor panicked: {payload}"),
             Self::Disconnect => write!(f, "local pool initiated disconnect"),
         }

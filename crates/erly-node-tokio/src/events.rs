@@ -43,7 +43,6 @@ impl From<erly_erldist::NodeDownReason> for NodeDownReason {
                 impl std::error::Error for SendNetTickFailed {}
                 NodeDownReason::Error(Arc::new(SendNetTickFailed))
             }
-            Wire::ConnectionSetupFailed => NodeDownReason::Closed,
         }
     }
 }

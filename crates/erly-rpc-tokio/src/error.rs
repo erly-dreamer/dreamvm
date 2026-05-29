@@ -27,9 +27,6 @@ impl From<erly_erldist::NodeDownReason> for ClosedReason {
             NodeDownReason::ConnectionClosed => ClosedReason::ConnectionClosed,
             NodeDownReason::NetTickTimeout => ClosedReason::NetTickTimeout,
             NodeDownReason::SendNetTickFailed => ClosedReason::SendNetTickFailed,
-            // ConnectionSetupFailed is a dist-handshake failure; treat as
-            // ConnectionClosed for the driver's close-reason mapping.
-            NodeDownReason::ConnectionSetupFailed => ClosedReason::ConnectionClosed,
         }
     }
 }

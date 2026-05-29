@@ -54,10 +54,6 @@ impl From<erly_erldist::NodeDownReason> for NodeDownReason {
                 impl std::error::Error for SendNetTickFailed {}
                 NodeDownReason::Error(Arc::new(SendNetTickFailed))
             }
-            // ConnectionSetupFailed: no current erly emit site; forward-compat
-            // for consumers mapping the full OTP nodedown_reason vocabulary.
-            // Treat as a generic connection close at the erly-node-blocking boundary.
-            Wire::ConnectionSetupFailed => NodeDownReason::Closed,
         }
     }
 }
