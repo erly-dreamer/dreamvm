@@ -236,10 +236,18 @@ goal). 1.0 sweep follows per ADR 0007.
 
 ## Open questions
 
-- **CI gate for `--features unsafe-jit`**: JIT code paths rot silently
-  without a CI exercise of the `unsafe-jit` feature. Track against task #64.
+- **Oracle generators: spot-checkers vs true regenerators.** All `xtask
+  gen-*-oracle` subcommands are OTP-driven spot-checkers by design today,
+  not TOML regenerators. Whether to build true live-OTP regenerators is a
+  deferred workspace-wide ADR-0008 decision (no forcing function yet).
 
-- **Signal-drain review and signal-matrix property test**: the signal
-  drain path was touched heavily in the audit pass; a consolidated
-  correctness review and property-test matrix would close the gap.
-  Track against task #65.
+- **Pre-v0.5 independent audit re-run (recommended).** 60 commits of new
+  surface landed since the last audit; a fresh independent audit against
+  the current tree is the highest-value external check before v0.5 build
+  begins (especially the new oracle `expected_reason` values). Maintainer
+  call.
+
+RESOLVED since this section was last written: the `--features unsafe-jit`
+CI gate (now in `cargo xtask preflight`) and the signal-drain
+consolidated review + 13-cell composition-matrix property test (review
+came back clean; matrix test landed).
