@@ -1,0 +1,436 @@
+# io_lib_oracle.toml -- committed differential oracle for erly-io-lib
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-io-lib-oracle
+#
+# OTP release: 29
+# Probe:       crates/xtask/oracles/io-lib/probe.erl
+# Inputs:      crates/xtask/oracles/io-lib/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description   -- human-readable label for the input case
+#   kind          -- "format" (io_lib:format/2) or "write" (io_lib:write/1)
+#   format        -- the format string ('-' for write cases)
+#   output_hex    -- hex of the UTF-8 bytes OTP rendered
+#   args_etf_hex  -- hex of term_to_binary(Args) (the exact Term values)
+
+[[entry]]
+description = "literal: plain text"
+kind = "format"
+format = "hello world"
+output_hex = "68656C6C6F20776F726C64"
+args_etf_hex = "836A"
+
+[[entry]]
+description = "tilde: escaped"
+kind = "format"
+format = "100~~ done"
+output_hex = "3130307E20646F6E65"
+args_etf_hex = "836A"
+
+[[entry]]
+description = "newline: ~n"
+kind = "format"
+format = "line~n"
+output_hex = "6C696E650A"
+args_etf_hex = "836A"
+
+[[entry]]
+description = "newline: ~3n repeats"
+kind = "format"
+format = "~3n"
+output_hex = "0A0A0A"
+args_etf_hex = "836A"
+
+[[entry]]
+description = "s: atom"
+kind = "format"
+format = "~s"
+output_hex = "68656C6C6F"
+args_etf_hex = "836C00000001770568656C6C6F6A"
+
+[[entry]]
+description = "s: char list"
+kind = "format"
+format = "~s"
+output_hex = "616263"
+args_etf_hex = "836C000000016B00036162636A"
+
+[[entry]]
+description = "s: binary"
+kind = "format"
+format = "~s"
+output_hex = "62696E737472"
+args_etf_hex = "836C000000016D0000000662696E7374726A"
+
+[[entry]]
+description = "s: right-justified width 10"
+kind = "format"
+format = "[~10s]"
+output_hex = "5B202020202020202068695D"
+args_etf_hex = "836C000000016B000268696A"
+
+[[entry]]
+description = "s: left-justified width 10"
+kind = "format"
+format = "[~-10s]"
+output_hex = "5B686920202020202020205D"
+args_etf_hex = "836C000000016B000268696A"
+
+[[entry]]
+description = "s: precision truncates"
+kind = "format"
+format = "[~.3s]"
+output_hex = "5B6162635D"
+args_etf_hex = "836C000000016B00066162636465666A"
+
+[[entry]]
+description = "s: width and precision"
+kind = "format"
+format = "[~10.3s]"
+output_hex = "5B202020202020206162635D"
+args_etf_hex = "836C000000016B00066162636465666A"
+
+[[entry]]
+description = "s: star width from arg, star pad from arg"
+kind = "format"
+format = "[~*..*s]"
+output_hex = "5B78787878787861625D"
+args_etf_hex = "836C00000003610861786B000261626A"
+
+[[entry]]
+description = "c: single char"
+kind = "format"
+format = "~c"
+output_hex = "41"
+args_etf_hex = "836B000141"
+
+[[entry]]
+description = "c: repeated via field width"
+kind = "format"
+format = "~5c"
+output_hex = "4141414141"
+args_etf_hex = "836B000141"
+
+[[entry]]
+description = "c: latin1 masking band 255"
+kind = "format"
+format = "~c"
+output_hex = "41"
+args_etf_hex = "836C0000000162000001416A"
+
+[[entry]]
+description = "w: integer"
+kind = "format"
+format = "~w"
+output_hex = "2D3432"
+args_etf_hex = "836C0000000162FFFFFFD66A"
+
+[[entry]]
+description = "w: tuple"
+kind = "format"
+format = "~w"
+output_hex = "7B612C622C637D"
+args_etf_hex = "836C0000000168037701617701627701636A"
+
+[[entry]]
+description = "w: nested list and tuple"
+kind = "format"
+format = "~w"
+output_hex = "7B68656C6C6F2C5B3130342C3130355D2C5B312C322C335D7D"
+args_etf_hex = "836C000000016803770568656C6C6F6B000268696B00030102036A"
+
+[[entry]]
+description = "w: improper list"
+kind = "format"
+format = "~w"
+output_hex = "5B317C325D"
+args_etf_hex = "836C000000016C00000001610161026A"
+
+[[entry]]
+description = "w: map"
+kind = "format"
+format = "~w"
+output_hex = "237B61203D3E20312C62203D3E20327D"
+args_etf_hex = "836C000000017400000002770161610177016261026A"
+
+[[entry]]
+description = "w: empty containers"
+kind = "format"
+format = "~w ~w ~w"
+output_hex = "7B7D205B5D20237B7D"
+args_etf_hex = "836C0000000368006A74000000006A"
+
+[[entry]]
+description = "w: quoted atom"
+kind = "format"
+format = "~w"
+output_hex = "2768656C6C6F20776F726C6427"
+args_etf_hex = "836C00000001770B68656C6C6F20776F726C646A"
+
+[[entry]]
+description = "w: char list stays integers"
+kind = "format"
+format = "~w"
+output_hex = "5B3130342C3130355D"
+args_etf_hex = "836C000000016B000268696A"
+
+[[entry]]
+description = "w: binary as bytes"
+kind = "format"
+format = "~w"
+output_hex = "3C3C312C322C3235353E3E"
+args_etf_hex = "836C000000016D000000030102FF6A"
+
+[[entry]]
+description = "W: depth-limited tuple"
+kind = "format"
+format = "~W"
+output_hex = "7B612C2E2E2E7D"
+args_etf_hex = "836C0000000268037701616B0003010203680277016277016361026A"
+
+[[entry]]
+description = "W: depth-limited nested"
+kind = "format"
+format = "~W"
+output_hex = "7B312C5B325D2C5B335D2C5B2E2E2E5D2C2E2E2E7D"
+args_etf_hex = "836C00000002680861016B0001026B0001036B00020405610661076108610961056A"
+
+[[entry]]
+description = "p: char list as string"
+kind = "format"
+format = "~p"
+output_hex = "22776F726C6422"
+args_etf_hex = "836C000000016B0005776F726C646A"
+
+[[entry]]
+description = "p: printable binary as string"
+kind = "format"
+format = "~p"
+output_hex = "3C3C226869223E3E"
+args_etf_hex = "836C000000016D0000000268696A"
+
+[[entry]]
+description = "p: non-printable binary as bytes"
+kind = "format"
+format = "~p"
+output_hex = "3C3C302C312C323E3E"
+args_etf_hex = "836C000000016D000000030001026A"
+
+[[entry]]
+description = "p: mixed tuple with strings"
+kind = "format"
+format = "~p"
+output_hex = "7B68656C6C6F2C22776F726C64222C237B61203D3E20317D7D"
+args_etf_hex = "836C000000016803770568656C6C6F6B0005776F726C64740000000177016161016A"
+
+[[entry]]
+description = "lp: l modifier disables string detection"
+kind = "format"
+format = "~lp"
+output_hex = "5B3130342C3130355D"
+args_etf_hex = "836C000000016B000268696A"
+
+[[entry]]
+description = "P: depth-limited pretty"
+kind = "format"
+format = "~P"
+output_hex = "7B612C2E2E2E7D"
+args_etf_hex = "836C0000000268037701616B0003010203680277016277016361026A"
+
+[[entry]]
+description = "e: default precision"
+kind = "format"
+format = "~e"
+output_hex = "322E3735303030652B30"
+args_etf_hex = "836C000000014640060000000000006A"
+
+[[entry]]
+description = "e: precision 3"
+kind = "format"
+format = "~.3e"
+output_hex = "312E3233652B34"
+args_etf_hex = "836C000000014640C81CD6C8B439586A"
+
+[[entry]]
+description = "f: default precision"
+kind = "format"
+format = "~f"
+output_hex = "322E373530303030"
+args_etf_hex = "836C000000014640060000000000006A"
+
+[[entry]]
+description = "f: precision 2"
+kind = "format"
+format = "~.2f"
+output_hex = "322E3735"
+args_etf_hex = "836C000000014640060A3D70A3D70A6A"
+
+[[entry]]
+description = "f: large value"
+kind = "format"
+format = "~.2f"
+output_hex = "3132333435363738392E3030"
+args_etf_hex = "836C0000000146419D6F34540000006A"
+
+[[entry]]
+description = "g: default precision"
+kind = "format"
+format = "~g"
+output_hex = "322E3735303030"
+args_etf_hex = "836C000000014640060000000000006A"
+
+[[entry]]
+description = "g: small value uses e form"
+kind = "format"
+format = "~g"
+output_hex = "312E3530303030652D3130"
+args_etf_hex = "836C00000001463DE49DA7E361CE4C6A"
+
+[[entry]]
+description = "g: precision 3"
+kind = "format"
+format = "~.3g"
+output_hex = "312E3233652B34"
+args_etf_hex = "836C000000014640C81CD6C8B439586A"
+
+[[entry]]
+description = "e: negative value"
+kind = "format"
+format = "~e"
+output_hex = "2D322E3530303030652B30"
+args_etf_hex = "836C0000000146C0040000000000006A"
+
+[[entry]]
+description = "f: zero"
+kind = "format"
+format = "~f"
+output_hex = "302E303030303030"
+args_etf_hex = "836C000000014600000000000000006A"
+
+[[entry]]
+description = "b: hex via precision"
+kind = "format"
+format = "~.16b"
+output_hex = "6666"
+args_etf_hex = "836B0001FF"
+
+[[entry]]
+description = "B: uppercase hex"
+kind = "format"
+format = "~.16B"
+output_hex = "4646"
+args_etf_hex = "836B0001FF"
+
+[[entry]]
+description = "b: binary base"
+kind = "format"
+format = "~.2b"
+output_hex = "313031"
+args_etf_hex = "836B000105"
+
+[[entry]]
+description = "b: negative"
+kind = "format"
+format = "~.16b"
+output_hex = "2D6666"
+args_etf_hex = "836C0000000162FFFFFF016A"
+
+[[entry]]
+description = "x: lowercase with atom prefix"
+kind = "format"
+format = "~.16x"
+output_hex = "30786666"
+args_etf_hex = "836C0000000261FF6B000230786A"
+
+[[entry]]
+description = "X: uppercase with atom prefix"
+kind = "format"
+format = "~.16X"
+output_hex = "30784646"
+args_etf_hex = "836C0000000261FF6B000230786A"
+
+[[entry]]
+description = "plus: self-prefixed lowercase"
+kind = "format"
+format = "~.16+"
+output_hex = "3136236666"
+args_etf_hex = "836B0001FF"
+
+[[entry]]
+description = "hash: self-prefixed uppercase"
+kind = "format"
+format = "~.16#"
+output_hex = "3136234646"
+args_etf_hex = "836B0001FF"
+
+[[entry]]
+description = "b: padded width"
+kind = "format"
+format = "[~8.16b]"
+output_hex = "5B20202020202066665D"
+args_etf_hex = "836B0001FF"
+
+[[entry]]
+description = "i: ignore arg"
+kind = "format"
+format = "~i~w"
+output_hex = "6B657074"
+args_etf_hex = "836C00000002770769676E6F72656477046B6570746A"
+
+[[entry]]
+description = "combo: mixed directives"
+kind = "format"
+format = "~s = ~w (~.2f)"
+output_hex = "6E616D65203D207B312C327D2028332E313429"
+args_etf_hex = "836C0000000377046E616D6568026101610246400921F9F01B866E6A"
+
+[[entry]]
+description = "write: atom"
+kind = "write"
+format = "-"
+output_hex = "666F6F"
+args_etf_hex = "837703666F6F"
+
+[[entry]]
+description = "write: nested structure"
+kind = "write"
+format = "-"
+output_hex = "7B312C5B325D2C5B335D2C5B342C355D2C362C372C382C397D"
+args_etf_hex = "83680861016B0001026B0001036B000204056106610761086109"
+
+[[entry]]
+description = "write: map"
+kind = "write"
+format = "-"
+output_hex = "237B6B6579203D3E2076616C75652C6E203D3E2034327D"
+args_etf_hex = "83740000000277036B6579770576616C756577016E612A"
+
+[[entry]]
+description = "write: char list as integers"
+kind = "write"
+format = "-"
+output_hex = "5B39372C39382C39395D"
+args_etf_hex = "836B0003616263"
+
+[[entry]]
+description = "write: quoted atom"
+kind = "write"
+format = "-"
+output_hex = "2777656972642061746F6D2127"
+args_etf_hex = "83770B77656972642061746F6D21"
+
+[[entry]]
+description = "write: binary"
+kind = "write"
+format = "-"
+output_hex = "3C3C312C322C333E3E"
+args_etf_hex = "836D00000003010203"
+
+[[entry]]
+description = "write: big integer"
+kind = "write"
+format = "-"
+output_hex = "313233343536373839303132333435363738393031323334353637383930"
+args_etf_hex = "836E0D00D20A3F4EEEE073C3F60FE98E01"

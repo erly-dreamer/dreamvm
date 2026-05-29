@@ -356,6 +356,11 @@
 //!                              `instrument_oracle.toml` under
 //!                              `crates/erly-instrument/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH. See ADR 0008.
+//!   gen-io-lib-oracle          Regenerate the erly-io-lib differential oracle by driving
+//!                              `oracles/io-lib/probe.erl` over io_lib:format/2 and
+//!                              io_lib:write/1 cases. Writes `io_lib_oracle.toml` under
+//!                              `crates/erly-io-lib/tests/fixtures/`. Requires OTP
+//!                              (`escript`) on PATH. See ADR 0008.
 //!   gen-edoc-fixtures          Copy OTP stdlib `lists.erl` and `gen_server.erl` from
 //!                              `~/github/erlang/otp/lib/stdlib/src/` into
 //!                              `crates/erly-edoc/tests/fixtures/`. No OTP toolchain
@@ -470,6 +475,7 @@ fn main() {
         Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
         Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
+        Some("gen-io-lib-oracle") => exit_on_err(oracle::gen_io_lib_oracle()),
         Some("gen-edoc-fixtures") => exit_on_err(oracle::gen_edoc_fixtures()),
         Some("gen-exdoc-fixtures") => exit_on_err(oracle::gen_exdoc_fixtures()),
         Some("sync-fixture-cache") => exit_on_err(oracle::sync_fixture_cache()),
@@ -518,6 +524,7 @@ fn usage() {
          gen-cover-fixtures, gen-cover-oracle, \
          gen-msacc-fixtures, gen-msacc-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \
+         gen-io-lib-oracle, \
          gen-behaviours-fixtures, \
          gen-edoc-fixtures, gen-exdoc-fixtures, gen-elixir-spec-oracle"
     );

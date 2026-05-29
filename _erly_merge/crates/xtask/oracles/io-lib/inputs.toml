@@ -1,0 +1,415 @@
+# inputs.toml -- curated erly-io-lib oracle inputs.
+#
+# Each entry drives OTP's io_lib:format/2 (kind = "format") or io_lib:write/1
+# (kind = "write"). The probe renders the output, the Rust oracle test renders
+# the same Term values with erly_io_lib, and the two are compared byte-for-byte.
+#
+# Fields:
+#   description  -- unique human-readable label (echoed by the probe).
+#   kind         -- "format" or "write".
+#   format       -- the format string (for "write", conventionally "-").
+#   args_source  -- Erlang term source. For "format" it must be a *list* of
+#                   arguments; for "write" it is a single term.
+#
+# Adding an input here, then running `cargo xtask gen-io-lib-oracle`, is the
+# only sanctioned way to grow the committed oracle. See ADR 0008.
+#
+# Pids / ports / references / funs are intentionally absent: their textual
+# form carries runtime-assigned identifiers that a sans-io renderer cannot
+# reproduce (see the crate scope doc).
+
+# ---------------------------------------------------------------------------
+# Literal text and ~~ / ~n
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "literal: plain text"
+kind = "format"
+format = "hello world"
+args_source = "[]"
+
+[[input]]
+description = "tilde: escaped"
+kind = "format"
+format = "100~~ done"
+args_source = "[]"
+
+[[input]]
+description = "newline: ~n"
+kind = "format"
+format = "line~n"
+args_source = "[]"
+
+[[input]]
+description = "newline: ~3n repeats"
+kind = "format"
+format = "~3n"
+args_source = "[]"
+
+# ---------------------------------------------------------------------------
+# ~s strings (atoms, char lists, binaries) + field widths
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "s: atom"
+kind = "format"
+format = "~s"
+args_source = "[hello]"
+
+[[input]]
+description = "s: char list"
+kind = "format"
+format = "~s"
+args_source = "[\"abc\"]"
+
+[[input]]
+description = "s: binary"
+kind = "format"
+format = "~s"
+args_source = "[<<\"binstr\">>]"
+
+[[input]]
+description = "s: right-justified width 10"
+kind = "format"
+format = "[~10s]"
+args_source = "[\"hi\"]"
+
+[[input]]
+description = "s: left-justified width 10"
+kind = "format"
+format = "[~-10s]"
+args_source = "[\"hi\"]"
+
+[[input]]
+description = "s: precision truncates"
+kind = "format"
+format = "[~.3s]"
+args_source = "[\"abcdef\"]"
+
+[[input]]
+description = "s: width and precision"
+kind = "format"
+format = "[~10.3s]"
+args_source = "[\"abcdef\"]"
+
+[[input]]
+description = "s: star width from arg, star pad from arg"
+kind = "format"
+format = "[~*..*s]"
+args_source = "[8, $x, \"ab\"]"
+
+# ---------------------------------------------------------------------------
+# ~c characters
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "c: single char"
+kind = "format"
+format = "~c"
+args_source = "[$A]"
+
+[[input]]
+description = "c: repeated via field width"
+kind = "format"
+format = "~5c"
+args_source = "[$A]"
+
+[[input]]
+description = "c: latin1 masking band 255"
+kind = "format"
+format = "~c"
+args_source = "[321]"
+
+# ---------------------------------------------------------------------------
+# ~w / ~W term rendering
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "w: integer"
+kind = "format"
+format = "~w"
+args_source = "[-42]"
+
+[[input]]
+description = "w: tuple"
+kind = "format"
+format = "~w"
+args_source = "[{a, b, c}]"
+
+[[input]]
+description = "w: nested list and tuple"
+kind = "format"
+format = "~w"
+args_source = "[{hello, [104, 105], [1, 2, 3]}]"
+
+[[input]]
+description = "w: improper list"
+kind = "format"
+format = "~w"
+args_source = "[[1 | 2]]"
+
+[[input]]
+description = "w: map"
+kind = "format"
+format = "~w"
+args_source = "[#{a => 1, b => 2}]"
+
+[[input]]
+description = "w: empty containers"
+kind = "format"
+format = "~w ~w ~w"
+args_source = "[{}, [], #{}]"
+
+[[input]]
+description = "w: quoted atom"
+kind = "format"
+format = "~w"
+args_source = "['hello world']"
+
+[[input]]
+description = "w: char list stays integers"
+kind = "format"
+format = "~w"
+args_source = "[\"hi\"]"
+
+[[input]]
+description = "w: binary as bytes"
+kind = "format"
+format = "~w"
+args_source = "[<<1, 2, 255>>]"
+
+[[input]]
+description = "W: depth-limited tuple"
+kind = "format"
+format = "~W"
+args_source = "[{a, [1, 2, 3], {b, c}}, 2]"
+
+[[input]]
+description = "W: depth-limited nested"
+kind = "format"
+format = "~W"
+args_source = "[{1, [2], [3], [4, 5], 6, 7, 8, 9}, 5]"
+
+# ---------------------------------------------------------------------------
+# ~p / ~P pretty (single-line) printable detection
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "p: char list as string"
+kind = "format"
+format = "~p"
+args_source = "[\"world\"]"
+
+[[input]]
+description = "p: printable binary as string"
+kind = "format"
+format = "~p"
+args_source = "[<<\"hi\">>]"
+
+[[input]]
+description = "p: non-printable binary as bytes"
+kind = "format"
+format = "~p"
+args_source = "[<<0, 1, 2>>]"
+
+[[input]]
+description = "p: mixed tuple with strings"
+kind = "format"
+format = "~p"
+args_source = "[{hello, \"world\", #{a => 1}}]"
+
+[[input]]
+description = "lp: l modifier disables string detection"
+kind = "format"
+format = "~lp"
+args_source = "[\"hi\"]"
+
+[[input]]
+description = "P: depth-limited pretty"
+kind = "format"
+format = "~P"
+args_source = "[{a, [1, 2, 3], {b, c}}, 2]"
+
+# ---------------------------------------------------------------------------
+# ~e / ~f / ~g floats
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "e: default precision"
+kind = "format"
+format = "~e"
+args_source = "[2.75]"
+
+[[input]]
+description = "e: precision 3"
+kind = "format"
+format = "~.3e"
+args_source = "[12345.678]"
+
+[[input]]
+description = "f: default precision"
+kind = "format"
+format = "~f"
+args_source = "[2.75]"
+
+[[input]]
+description = "f: precision 2"
+kind = "format"
+format = "~.2f"
+args_source = "[2.755]"
+
+[[input]]
+description = "f: large value"
+kind = "format"
+format = "~.2f"
+args_source = "[123456789.0]"
+
+[[input]]
+description = "g: default precision"
+kind = "format"
+format = "~g"
+args_source = "[2.75]"
+
+[[input]]
+description = "g: small value uses e form"
+kind = "format"
+format = "~g"
+args_source = "[1.5e-10]"
+
+[[input]]
+description = "g: precision 3"
+kind = "format"
+format = "~.3g"
+args_source = "[12345.678]"
+
+[[input]]
+description = "e: negative value"
+kind = "format"
+format = "~e"
+args_source = "[-2.5]"
+
+[[input]]
+description = "f: zero"
+kind = "format"
+format = "~f"
+args_source = "[0.0]"
+
+# ---------------------------------------------------------------------------
+# ~b / ~B / ~x / ~X / ~# / ~+ integer radix
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "b: hex via precision"
+kind = "format"
+format = "~.16b"
+args_source = "[255]"
+
+[[input]]
+description = "B: uppercase hex"
+kind = "format"
+format = "~.16B"
+args_source = "[255]"
+
+[[input]]
+description = "b: binary base"
+kind = "format"
+format = "~.2b"
+args_source = "[5]"
+
+[[input]]
+description = "b: negative"
+kind = "format"
+format = "~.16b"
+args_source = "[-255]"
+
+[[input]]
+description = "x: lowercase with atom prefix"
+kind = "format"
+format = "~.16x"
+args_source = "[255, \"0x\"]"
+
+[[input]]
+description = "X: uppercase with atom prefix"
+kind = "format"
+format = "~.16X"
+args_source = "[255, \"0x\"]"
+
+[[input]]
+description = "plus: self-prefixed lowercase"
+kind = "format"
+format = "~.16+"
+args_source = "[255]"
+
+[[input]]
+description = "hash: self-prefixed uppercase"
+kind = "format"
+format = "~.16#"
+args_source = "[255]"
+
+[[input]]
+description = "b: padded width"
+kind = "format"
+format = "[~8.16b]"
+args_source = "[255]"
+
+# ---------------------------------------------------------------------------
+# ~i ignore + multi-directive combinations
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "i: ignore arg"
+kind = "format"
+format = "~i~w"
+args_source = "[ignored, kept]"
+
+[[input]]
+description = "combo: mixed directives"
+kind = "format"
+format = "~s = ~w (~.2f)"
+args_source = "[name, {1, 2}, 3.14159]"
+
+# ---------------------------------------------------------------------------
+# io_lib:write/1 (the write API)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "write: atom"
+kind = "write"
+format = "-"
+args_source = "foo"
+
+[[input]]
+description = "write: nested structure"
+kind = "write"
+format = "-"
+args_source = "{1, [2], [3], [4, 5], 6, 7, 8, 9}"
+
+[[input]]
+description = "write: map"
+kind = "write"
+format = "-"
+args_source = "#{key => value, n => 42}"
+
+[[input]]
+description = "write: char list as integers"
+kind = "write"
+format = "-"
+args_source = "\"abc\""
+
+[[input]]
+description = "write: quoted atom"
+kind = "write"
+format = "-"
+args_source = "'weird atom!'"
+
+[[input]]
+description = "write: binary"
+kind = "write"
+format = "-"
+args_source = "<<1, 2, 3>>"
+
+[[input]]
+description = "write: big integer"
+kind = "write"
+format = "-"
+args_source = "123456789012345678901234567890"
