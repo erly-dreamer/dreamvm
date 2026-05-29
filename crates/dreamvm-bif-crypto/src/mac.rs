@@ -42,7 +42,7 @@ use sm3::Sm3;
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
-use crate::hash::{atom_badarg, atom_notsup, extract_binary};
+use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 
 /// `crypto:mac(hmac, HashAlgo, Key, Data) -> binary()`
 ///
@@ -70,8 +70,10 @@ pub(crate) fn bif_mac_4_inner(
         }
     }
 
-    let key_bytes = extract_binary(&key)?;
-    let data_bytes = extract_binary(&data)?;
+    let key_bytes = flatten_iodata(&key)?;
+    let key_bytes = key_bytes.as_slice();
+    let data_bytes = flatten_iodata(&data)?;
+    let data_bytes = data_bytes.as_slice();
 
     let mac_bytes: Vec<u8> = match &hash_algo.0 {
         Repr::Atom(a) => match a.atom().as_str() {

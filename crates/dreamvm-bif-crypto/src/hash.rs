@@ -78,14 +78,87 @@ pub(crate) fn atom_badarg() -> &'static Atom {
 }
 
 // ---------------------------------------------------------------------------
-// Helper: extract binary bytes from a Term or raise badarg
+// Helper: flatten an iodata() term into a flat byte vector or raise badarg
 // ---------------------------------------------------------------------------
 
-pub(crate) fn extract_binary(term: &Term) -> Result<&[u8], Exception> {
+/// Flatten an OTP `iodata()` term into a flat byte vector.
+///
+/// `crypto:hash/2`, `crypto:mac/4`, and `crypto:hash_update/2` all accept
+/// `iodata()` (a binary, or an arbitrarily nested `iolist()` of bytes and
+/// binaries). The OTP Erlang wrappers normalise via `iolist_to_binary/1`
+/// before dispatching to the NIF (`lib/crypto/src/crypto.erl:1068` for
+/// `hash/2`, `:1090` for `hash_xof/3`, `:1130` for `hash_update/2`, `:1231`
+/// for `mac/4`'s key). The NIF layer also inspects iolists natively via
+/// `enif_inspect_iolist_as_binary` (`lib/crypto/c_src/hash.c:117,221`).
+///
+/// `iodata()` grammar (per `erlang:iolist_to_binary/1`): a `binary()` is
+/// iodata; an `iolist()` is a (possibly improper) list whose elements are
+/// each a `byte()` (`0..255`), a `binary()`, or a nested `iolist()`, and
+/// whose tail is `[]`, a `binary()`, or a further `iolist()`. Anything
+/// outside this grammar (a non-byte integer, an atom, a float, a tuple,
+/// etc.) raises `error:badarg`, matching `iolist_to_binary/1`.
+pub(crate) fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
+    let mut out = Vec::new();
+    append_iodata(term, &mut out)?;
+    Ok(out)
+}
+
+/// Append the bytes of an iodata term to `out`. Top-level entry accepts a
+/// bare `binary()` or an `iolist()`.
+fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     match &term.0 {
-        Repr::Binary(v) => Ok(v.as_slice()),
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        Repr::Binary(v) => {
+            out.extend_from_slice(v);
+            Ok(())
+        }
+        Repr::Nil | Repr::Cons(_) => append_iolist(term, out),
+        _ => Err(badarg()),
     }
+}
+
+/// Walk an `iolist()` (a `Nil`-or-`Cons` spine), appending element bytes.
+/// The list may be improper: a non-`Nil` tail must itself be a `binary()` or
+/// a further `iolist()` (`iolist_to_binary/1` semantics).
+fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    let mut cursor = list;
+    loop {
+        match &cursor.0 {
+            Repr::Nil => return Ok(()),
+            Repr::Cons(cell) => {
+                let (head, tail) = cell.as_ref();
+                append_iolist_elem(head, out)?;
+                cursor = tail;
+            }
+            // Improper tail: a binary or nested iolist is allowed.
+            Repr::Binary(v) => {
+                out.extend_from_slice(v);
+                return Ok(());
+            }
+            _ => return Err(badarg()),
+        }
+    }
+}
+
+/// Append a single `iolist()` element: a `byte()`, a `binary()`, or a nested
+/// `iolist()`.
+fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    match &elem.0 {
+        Repr::Int(n) if (0..=255).contains(n) => {
+            out.push(*n as u8);
+            Ok(())
+        }
+        Repr::Binary(v) => {
+            out.extend_from_slice(v);
+            Ok(())
+        }
+        Repr::Nil | Repr::Cons(_) => append_iolist(elem, out),
+        _ => Err(badarg()),
+    }
+}
+
+/// Build a fresh `error:badarg` exception.
+fn badarg() -> Exception {
+    Exception::error(Term::atom(atom_badarg().clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -102,7 +175,8 @@ pub(crate) fn extract_binary(term: &Term) -> Result<&[u8], Exception> {
 /// Note: SHAKE128/SHAKE256 are XOF algorithms -- they raise `error:notsup` here
 ///       and are only accessible via `crypto:hash_xof/3`.
 pub(crate) fn bif_hash_2_inner(algo: Term, data: Term) -> Result<Term, Exception> {
-    let bytes = extract_binary(&data)?;
+    let bytes = flatten_iodata(&data)?;
+    let bytes = bytes.as_slice();
 
     let digest_bytes: Vec<u8> = match &algo.0 {
         Repr::Atom(a) => match a.atom().as_str() {
@@ -199,7 +273,8 @@ pub(crate) fn bif_hash_xof_3_inner(
     data: Term,
     output_length: Term,
 ) -> Result<Term, Exception> {
-    let bytes = extract_binary(&data)?;
+    let bytes = flatten_iodata(&data)?;
+    let bytes = bytes.as_slice();
 
     // OutputLength is in BITS (OTP semantics; verified against OTP 28.3).
     // Convert to bytes by dividing by 8 (truncating; odd lengths produce

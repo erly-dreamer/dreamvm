@@ -21,7 +21,7 @@ xtask_command = "cargo xtask gen-crypto-oracle"
 #
 # Verified against OTP 28.3:
 #   1> crypto:hash(sha256, <<"abc">>).
-#   <<186,120,22,191,143,1,207,234,65,20,13,229,218,226,34,
+#   <<186,120,22,191,143,1,207,234,65,65,64,222,93,174,34,
 #     35,176,3,97,163,150,23,122,156,180,16,255,97,242,0,21,173>>
 #   (hex: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad)
 #   2> crypto:hash(sha256, <<>>).
@@ -485,3 +485,103 @@ algo = "md5"
 key_hex = "746573746b6579"
 input_hex = "68656c6c6f20776f726c64"
 expected_hex = "977efc65d93981f343ff875c708b414c"
+
+# ---------------------------------------------------------------------------
+# crypto:mac/4 -- HMAC, remaining fixed-length hash algorithms
+#
+# Same Key = <<"testkey">> (746573746b6579) and Data = <<"hello world">>
+# (68656c6c6f20776f726c64) as the entries above. Verified against OTP 28.3:
+#   crypto:mac(hmac, A, <<"testkey">>, <<"hello world">>) for each algo A.
+# Covers every HMAC hash sub-type DREAM ships beyond sha/sha256/sha512/md5,
+# so each Hmac<...> generic instantiation has an oracle vector.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "mac_hmac_sha224"
+function = "mac"
+mac_type = "hmac"
+algo = "sha224"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "462c043fa2ba96dd32bf8836508fed77c682d2be7f015235ad861ad3"
+
+[[entries]]
+name = "mac_hmac_sha384"
+function = "mac"
+mac_type = "hmac"
+algo = "sha384"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "5834d115770a73d822ff1d765ca61b258bb67b27efe049fe27d0e2ea9d3caf27756e39c36daebfd1fc49b37cf81eb798"
+
+[[entries]]
+name = "mac_hmac_sha512_224"
+function = "mac"
+mac_type = "hmac"
+algo = "sha512_224"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "f0edffac37d8811e05d975b482d977d13f10edb5fac341c806e96636"
+
+[[entries]]
+name = "mac_hmac_sha512_256"
+function = "mac"
+mac_type = "hmac"
+algo = "sha512_256"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "4df7b16b7f687e4ff4c3b7730b562fd980a6939b030e418aebd5c3502709f2dd"
+
+[[entries]]
+name = "mac_hmac_sha3_224"
+function = "mac"
+mac_type = "hmac"
+algo = "sha3_224"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "52dc388ad8101fb1640ab381cfb786deb10f5f7ed294a74f3cc0f128"
+
+[[entries]]
+name = "mac_hmac_sha3_256"
+function = "mac"
+mac_type = "hmac"
+algo = "sha3_256"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "f64c90fe1b3c3632d123378e04acede20ef2dfbcc5ccda66d8bc697c2e6d6d8f"
+
+[[entries]]
+name = "mac_hmac_sha3_384"
+function = "mac"
+mac_type = "hmac"
+algo = "sha3_384"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "89a23901d5369952b8e090638286297dcff838d9cd3c40bba9fc259b9b3aebcade60f4b90de2fd56791690a7b50d178e"
+
+[[entries]]
+name = "mac_hmac_sha3_512"
+function = "mac"
+mac_type = "hmac"
+algo = "sha3_512"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "9e84845b355142fdce829a5540a6630adb821bb3d89a875a6dd29fb0dc426a4faa272f9797ed2562717e4437febfbbf06456641ebb4416bebb0fc88309e05605"
+
+[[entries]]
+name = "mac_hmac_ripemd160"
+function = "mac"
+mac_type = "hmac"
+algo = "ripemd160"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "28559e928b8948a61ac543deeb358e06852e1a3f"
+
+[[entries]]
+name = "mac_hmac_sm3"
+function = "mac"
+mac_type = "hmac"
+algo = "sm3"
+key_hex = "746573746b6579"
+input_hex = "68656c6c6f20776f726c64"
+expected_hex = "edd190c06ac429aa12841d589d2d9927e19af6f11a553cf4ecec305d2f73d6b9"

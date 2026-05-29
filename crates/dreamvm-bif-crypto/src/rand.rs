@@ -8,6 +8,8 @@
 //!
 //! Returns a binary of exactly N random bytes sourced from the OS CSPRNG.
 //! Raises `error:badarg` if N is not a non-negative integer.
+//! Raises `error:low_entropy` if the OS entropy source fails (OTP semantics;
+//! `lib/crypto/src/crypto.erl:2031-2032`).
 //!
 //! OTP source: `lib/crypto/src/crypto.erl:strong_rand_bytes/1`
 //! C NIF:      `lib/crypto/c_src/rand.c:strong_rand_bytes_nif`
@@ -32,6 +34,17 @@ use ring::rand::{SecureRandom, SystemRandom};
 fn atom_badarg() -> &'static Atom {
     static ATOM: OnceLock<Atom> = OnceLock::new();
     ATOM.get_or_init(|| Atom::from_utf8(b"badarg").expect("badarg is valid ASCII"))
+}
+
+/// `low_entropy` -- raised when the OS CSPRNG fails to produce bytes.
+///
+/// OTP: `crypto:strong_rand_bytes/1` converts the NIF's `false` return into
+/// `erlang:error(low_entropy)` (`lib/crypto/src/crypto.erl:2031-2032`). The
+/// NIF itself only raises `badarg` for invalid arguments (non-uint, >INT_MAX),
+/// never for entropy failure (`lib/crypto/c_src/rand.c`).
+fn atom_low_entropy() -> &'static Atom {
+    static ATOM: OnceLock<Atom> = OnceLock::new();
+    ATOM.get_or_init(|| Atom::from_utf8(b"low_entropy").expect("low_entropy is valid ASCII"))
 }
 
 // ---------------------------------------------------------------------------
@@ -67,8 +80,10 @@ pub(crate) fn bif_strong_rand_bytes_1_inner(n: Term) -> Result<Term, Exception> 
     let rng = system_random();
     let mut buf = vec![0u8; len];
     rng.fill(&mut buf).map_err(|_| {
-        // ring::error::Unspecified -- OS entropy source failed.
-        let atom = atom_badarg().clone();
+        // ring::error::Unspecified -- OS entropy source failed. OTP raises
+        // error:low_entropy (not badarg) for this path.
+        // OTP source: lib/crypto/src/crypto.erl:2031-2032.
+        let atom = atom_low_entropy().clone();
         Exception::error(Term::atom(atom))
     })?;
 

@@ -561,8 +561,529 @@ fn hash_update_non_resource_raises_badarg() {
 }
 
 // ---------------------------------------------------------------------------
+// iodata() acceptance: hash/2, mac/4, hash_update/2 accept iolists
+//
+// OTP normalises iodata() via iolist_to_binary/1 before the NIF
+// (crypto.erl:1068/1090/1130/1231). DREAM must flatten the same grammar.
+// ---------------------------------------------------------------------------
+
+/// `crypto:hash(sha256, [<<"a">>, "bc"])` equals `crypto:hash(sha256, <<"abc">>)`.
+///
+/// "bc" is the Erlang string `[$b, $c]` -- a list of byte integers. The full
+/// argument is a nested iolist mixing a binary chunk and a byte-list chunk.
+#[test]
+fn hash_accepts_iolist() {
+    let bif_table = BifTable::new();
+    let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
+    let algo = atom_term("sha256");
+
+    // iolist: [<<"a">>, [$b, $c]] -- binary chunk then a byte list.
+    let byte_list = cons(
+        Term(Repr::Int(b'b' as i64)),
+        cons(Term(Repr::Int(b'c' as i64)), Term(Repr::Nil)),
+    );
+    let iolist = cons(
+        Term(Repr::Binary(b"a".to_vec())),
+        cons(byte_list, Term(Repr::Nil)),
+    );
+
+    let from_iolist = bif_table
+        .dispatch(hash_ref, &[algo.clone(), iolist])
+        .expect("hash(sha256, iolist) must succeed");
+    let from_binary = bif_table
+        .dispatch(hash_ref, &[algo, Term(Repr::Binary(b"abc".to_vec()))])
+        .expect("hash(sha256, <<\"abc\">>) must succeed");
+
+    match (&from_iolist.0, &from_binary.0) {
+        (Repr::Binary(a), Repr::Binary(b)) => {
+            assert_eq!(a, b, "hash of iolist must equal hash of flattened binary")
+        }
+        _ => panic!("expected Binary from both"),
+    }
+}
+
+/// `crypto:hash(sha256, [])` equals `crypto:hash(sha256, <<>>)` (empty iolist).
+#[test]
+fn hash_accepts_empty_iolist() {
+    let bif_table = BifTable::new();
+    let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
+    let algo = atom_term("sha256");
+
+    let from_nil = bif_table
+        .dispatch(hash_ref, &[algo.clone(), Term(Repr::Nil)])
+        .expect("hash(sha256, []) must succeed");
+    let from_empty = bif_table
+        .dispatch(hash_ref, &[algo, Term(Repr::Binary(vec![]))])
+        .expect("hash(sha256, <<>>) must succeed");
+
+    assert_eq!(from_nil, from_empty, "hash of [] must equal hash of <<>>");
+}
+
+/// `crypto:hash(sha256, [256])` raises `error:badarg` -- 256 is not a byte.
+#[test]
+fn hash_iolist_out_of_range_byte_raises_badarg() {
+    let bif_table = BifTable::new();
+    let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
+    let bad = cons(Term(Repr::Int(256)), Term(Repr::Nil));
+    let result = bif_table.dispatch(hash_ref, &[atom_term("sha256"), bad]);
+    assert!(result.is_err(), "hash(sha256, [256]) must raise badarg");
+}
+
+/// `crypto:mac(hmac, sha256, [<<"te">>, "stkey"], [<<"hello ">>, "world"])`
+/// equals the flattened-binary MAC.
+#[test]
+fn mac_accepts_iolist_key_and_data() {
+    let bif_table = BifTable::new();
+    let mac_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
+
+    let key_iolist = cons(
+        Term(Repr::Binary(b"te".to_vec())),
+        cons(string_list("stkey"), Term(Repr::Nil)),
+    );
+    let data_iolist = cons(
+        Term(Repr::Binary(b"hello ".to_vec())),
+        cons(string_list("world"), Term(Repr::Nil)),
+    );
+
+    let from_iolist = bif_table
+        .dispatch(
+            mac_ref,
+            &[
+                atom_term("hmac"),
+                atom_term("sha256"),
+                key_iolist,
+                data_iolist,
+            ],
+        )
+        .expect("mac with iolist key/data must succeed");
+    let from_binary = bif_table
+        .dispatch(
+            mac_ref,
+            &[
+                atom_term("hmac"),
+                atom_term("sha256"),
+                Term(Repr::Binary(b"testkey".to_vec())),
+                Term(Repr::Binary(b"hello world".to_vec())),
+            ],
+        )
+        .expect("mac with binary key/data must succeed");
+
+    assert_eq!(
+        from_iolist, from_binary,
+        "mac of iolist key/data must equal mac of flattened binaries"
+    );
+}
+
+/// Streaming `hash_update/2` accepts an iolist chunk.
+#[test]
+fn hash_update_accepts_iolist() {
+    let bif_table = BifTable::new();
+    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
+    let final_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
+    let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
+    let algo = atom_term("sha256");
+
+    let state0 = bif_table
+        .dispatch(init_ref, std::slice::from_ref(&algo))
+        .expect("hash_init");
+    // Feed [<<"ab">>, "c"] as a single iolist chunk.
+    let chunk = cons(
+        Term(Repr::Binary(b"ab".to_vec())),
+        cons(string_list("c"), Term(Repr::Nil)),
+    );
+    let state1 = bif_table
+        .dispatch(update_ref, &[state0, chunk])
+        .expect("hash_update with iolist must succeed");
+    let streamed = bif_table
+        .dispatch(final_ref, &[state1])
+        .expect("hash_final");
+    let oneshot = bif_table
+        .dispatch(hash_ref, &[algo, Term(Repr::Binary(b"abc".to_vec()))])
+        .expect("hash oneshot");
+
+    assert_eq!(
+        streamed, oneshot,
+        "streaming hash of iolist chunk must equal one-shot hash"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// hash_xof/3 error paths (F-0004)
+// ---------------------------------------------------------------------------
+
+/// `crypto:hash_xof(shake128, not_a_binary, 256)` raises `error:badarg`.
+#[test]
+fn hash_xof_non_binary_data_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_xof", 3).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("shake128"),
+            atom_term("not_a_binary"),
+            Term(Repr::Int(256)),
+        ],
+    );
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:hash_xof(shake128, <<"abc">>, not_an_int)` raises `error:badarg`.
+#[test]
+fn hash_xof_non_integer_length_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_xof", 3).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("shake128"),
+            Term(Repr::Binary(b"abc".to_vec())),
+            atom_term("oops"),
+        ],
+    );
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:hash_xof(shake128, <<"abc">>, -8)` raises `error:badarg`.
+#[test]
+fn hash_xof_negative_length_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_xof", 3).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("shake128"),
+            Term(Repr::Binary(b"abc".to_vec())),
+            Term(Repr::Int(-8)),
+        ],
+    );
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:hash_xof(not_an_atom, <<"abc">>, 256)` raises `error:badarg`.
+#[test]
+fn hash_xof_non_atom_algo_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_xof", 3).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            Term(Repr::Int(7)),
+            Term(Repr::Binary(b"abc".to_vec())),
+            Term(Repr::Int(256)),
+        ],
+    );
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:hash_xof(blake3, <<"abc">>, 256)` raises `error:notsup` (unknown algo).
+#[test]
+fn hash_xof_unknown_atom_algo_raises_notsup() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_xof", 3).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("blake3"),
+            Term(Repr::Binary(b"abc".to_vec())),
+            Term(Repr::Int(256)),
+        ],
+    );
+    assert_eq!(error_reason(&result), "notsup");
+}
+
+// ---------------------------------------------------------------------------
+// mac/4 error paths (F-0005)
+// ---------------------------------------------------------------------------
+
+/// `crypto:mac(hmac, sha256, not_a_binary, <<"data">>)` raises `error:badarg`.
+#[test]
+fn mac_non_binary_key_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("hmac"),
+            atom_term("sha256"),
+            Term(Repr::Int(42)),
+            Term(Repr::Binary(b"data".to_vec())),
+        ],
+    );
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:mac(hmac, sha256, <<"key">>, not_a_binary)` raises `error:badarg`.
+#[test]
+fn mac_non_binary_data_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("hmac"),
+            atom_term("sha256"),
+            Term(Repr::Binary(b"key".to_vec())),
+            Term(Repr::Int(42)),
+        ],
+    );
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:mac(not_an_atom, sha256, <<"key">>, <<"data">>)` raises `error:badarg`.
+#[test]
+fn mac_non_atom_mac_type_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            Term(Repr::Int(1)),
+            atom_term("sha256"),
+            Term(Repr::Binary(b"key".to_vec())),
+            Term(Repr::Binary(b"data".to_vec())),
+        ],
+    );
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:mac(hmac, not_an_atom, <<"key">>, <<"data">>)` raises `error:badarg`.
+#[test]
+fn mac_non_atom_hash_algo_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("hmac"),
+            Term(Repr::Int(7)),
+            Term(Repr::Binary(b"key".to_vec())),
+            Term(Repr::Binary(b"data".to_vec())),
+        ],
+    );
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:mac(hmac, blake3, <<"key">>, <<"data">>)` raises `error:notsup`.
+#[test]
+fn mac_unknown_hash_algo_raises_notsup() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("hmac"),
+            atom_term("blake3"),
+            Term(Repr::Binary(b"key".to_vec())),
+            Term(Repr::Binary(b"data".to_vec())),
+        ],
+    );
+    assert_eq!(error_reason(&result), "notsup");
+}
+
+// ---------------------------------------------------------------------------
+// hash_init/1, hash_update/2, hash_final/1 error paths (F-0009/F-0010/F-0011)
+// ---------------------------------------------------------------------------
+
+/// `crypto:hash_init(7)` (non-atom) raises `error:badarg`.
+#[test]
+fn hash_init_non_atom_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let result = bif_table.dispatch(bif_ref, &[Term(Repr::Int(7))]);
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:hash_init(shake128)` (XOF algo) raises `error:notsup`.
+#[test]
+fn hash_init_xof_algo_raises_notsup() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let result = bif_table.dispatch(bif_ref, &[atom_term("shake128")]);
+    assert_eq!(error_reason(&result), "notsup");
+}
+
+/// `crypto:hash_update(ValidState, not_a_binary)` raises `error:badarg`.
+#[test]
+fn hash_update_non_binary_data_raises_badarg() {
+    let bif_table = BifTable::new();
+    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
+
+    let state = bif_table
+        .dispatch(init_ref, &[atom_term("sha256")])
+        .expect("hash_init(sha256)");
+    // Data is an atom -- not iodata.
+    let result = bif_table.dispatch(update_ref, &[state, atom_term("not_a_binary")]);
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+/// `crypto:hash_final(not_a_resource)` raises `error:badarg`.
+#[test]
+fn hash_final_non_resource_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
+    let result = bif_table.dispatch(bif_ref, &[atom_term("not_a_resource")]);
+    assert_eq!(error_reason(&result), "badarg");
+}
+
+// ---------------------------------------------------------------------------
+// Streaming hash over all 14 algorithms (F-0006)
+// ---------------------------------------------------------------------------
+
+/// For every fixed-length algorithm, streaming init->update->update->final
+/// equals the one-shot hash. Exercises each `HashStateInner` variant,
+/// including the ring-backed SHA-1 path which does not use the Digest trait.
+#[test]
+fn streaming_hash_equals_oneshot_all_algos() {
+    let bif_table = BifTable::new();
+    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
+    let final_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
+    let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
+
+    // The 14 fixed-length algorithms backing hash_init/HashStateInner.
+    let algos = [
+        "sha",
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "sha512_224",
+        "sha512_256",
+        "sha3_224",
+        "sha3_256",
+        "sha3_384",
+        "sha3_512",
+        "ripemd160",
+        "sm3",
+        "md5",
+    ];
+
+    for algo_str in algos {
+        let algo = atom_term(algo_str);
+
+        let oneshot = bif_table
+            .dispatch(
+                hash_ref,
+                &[algo.clone(), Term(Repr::Binary(b"hello world".to_vec()))],
+            )
+            .unwrap_or_else(|_| panic!("hash({algo_str}, _) must succeed"));
+
+        let state0 = bif_table
+            .dispatch(init_ref, std::slice::from_ref(&algo))
+            .unwrap_or_else(|_| panic!("hash_init({algo_str}) must succeed"));
+        let state1 = bif_table
+            .dispatch(
+                update_ref,
+                &[state0, Term(Repr::Binary(b"hello ".to_vec()))],
+            )
+            .unwrap_or_else(|_| panic!("hash_update for {algo_str} must succeed"));
+        let state2 = bif_table
+            .dispatch(update_ref, &[state1, Term(Repr::Binary(b"world".to_vec()))])
+            .unwrap_or_else(|_| panic!("hash_update for {algo_str} must succeed"));
+        let streamed = bif_table
+            .dispatch(final_ref, &[state2])
+            .unwrap_or_else(|_| panic!("hash_final for {algo_str} must succeed"));
+
+        assert_eq!(
+            streamed, oneshot,
+            "streaming {algo_str} must equal one-shot {algo_str}"
+        );
+    }
+}
+
+/// Copy-on-update holds for every fixed-length algorithm: branching from a
+/// shared state produces independent digests, each matching its one-shot hash.
+#[test]
+fn streaming_hash_copy_on_update_all_algos() {
+    let bif_table = BifTable::new();
+    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
+    let final_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
+    let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
+
+    let algos = [
+        "sha",
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "sha512_224",
+        "sha512_256",
+        "sha3_224",
+        "sha3_256",
+        "sha3_384",
+        "sha3_512",
+        "ripemd160",
+        "sm3",
+        "md5",
+    ];
+
+    for algo_str in algos {
+        let algo = atom_term(algo_str);
+        let state0 = bif_table
+            .dispatch(init_ref, std::slice::from_ref(&algo))
+            .unwrap_or_else(|_| panic!("hash_init({algo_str})"));
+
+        let state_a = bif_table
+            .dispatch(
+                update_ref,
+                &[state0.clone(), Term(Repr::Binary(b"a".to_vec()))],
+            )
+            .expect("update a");
+        let state_b = bif_table
+            .dispatch(update_ref, &[state0, Term(Repr::Binary(b"b".to_vec()))])
+            .expect("update b");
+
+        let digest_a = bif_table.dispatch(final_ref, &[state_a]).expect("final a");
+        let digest_b = bif_table.dispatch(final_ref, &[state_b]).expect("final b");
+
+        let oneshot_a = bif_table
+            .dispatch(hash_ref, &[algo.clone(), Term(Repr::Binary(b"a".to_vec()))])
+            .expect("oneshot a");
+        let oneshot_b = bif_table
+            .dispatch(hash_ref, &[algo, Term(Repr::Binary(b"b".to_vec()))])
+            .expect("oneshot b");
+
+        assert_eq!(digest_a, oneshot_a, "stream({algo_str}, a) != oneshot(a)");
+        assert_eq!(digest_b, oneshot_b, "stream({algo_str}, b) != oneshot(b)");
+        assert_ne!(
+            digest_a, digest_b,
+            "{algo_str}: hash(a) must differ from hash(b)"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Build a cons cell `[head | tail]`.
+fn cons(head: Term, tail: Term) -> Term {
+    Term(Repr::Cons(Box::new((head, tail))))
+}
+
+/// Build an Erlang string (a list of byte integers) from ASCII text.
+fn string_list(s: &str) -> Term {
+    s.bytes().rev().fold(Term(Repr::Nil), |tail, b| {
+        cons(Term(Repr::Int(b as i64)), tail)
+    })
+}
+
+/// Extract the reason atom string from an expected-error result. Panics if the
+/// result is `Ok` or the reason is not an atom -- both are test failures.
+fn error_reason(result: &Result<Term, dreamvm_error::Exception>) -> String {
+    match result {
+        Ok(t) => panic!("expected an exception, got Ok({t:?})"),
+        Err(exc) => match &exc.value.0 {
+            Repr::Atom(a) => a.atom().as_str().to_string(),
+            other => panic!("expected an atom reason, got {other:?}"),
+        },
+    }
+}
 
 fn load_oracle() -> CryptoOracleFile {
     let oracle_path = concat!(
@@ -606,11 +1127,46 @@ fn check_result(
             }
         }
 
-        // Exception expected.
-        (Err(_), None, Some(_class_reason)) => {
-            // Exception raised as expected.
-            // v0.4 limitation: verifying the exception class/reason string
-            // requires atom interner support in the harness.
+        // Exception expected: verify both the class and the reason atom.
+        // `class_reason` has the form "error:notsup" -- the part before the
+        // colon is the exception class, the part after is the reason atom.
+        (Err(exc), None, Some(class_reason)) => {
+            let (expected_class, expected_reason) =
+                class_reason.split_once(':').unwrap_or_else(|| {
+                    panic!(
+                        "oracle entry {:?}: expected_exception {class_reason:?} must be \
+                     \"class:reason\" (e.g. \"error:notsup\")",
+                        entry.name
+                    )
+                });
+
+            assert_eq!(
+                exc.class.as_str(),
+                expected_class,
+                "oracle entry {:?}: {}({}, ...) -- expected exception class {:?}, got {:?}",
+                entry.name,
+                bif_name,
+                entry.algo,
+                expected_class,
+                exc.class.as_str(),
+            );
+
+            match &exc.value.0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    expected_reason,
+                    "oracle entry {:?}: {}({}, ...) -- expected reason atom {:?}, got {:?}",
+                    entry.name,
+                    bif_name,
+                    entry.algo,
+                    expected_reason,
+                    a.atom().as_str(),
+                ),
+                other => panic!(
+                    "oracle entry {:?}: {}({}, ...) -- expected reason atom {:?}, got non-atom {:?}",
+                    entry.name, bif_name, entry.algo, expected_reason, other
+                ),
+            }
         }
 
         // Mismatch: expected Ok but got Err.

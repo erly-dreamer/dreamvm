@@ -71,7 +71,7 @@ confined to three files: `dreamvm-term/src/resource.rs`,
 - `crypto:strong_rand_bytes/1` -- N random bytes via `ring::rand::SystemRandom`.
   `badarg` on negative or non-integer N.
 
-- Differential oracle entries for all shipped BIFs (ADR 0008; 44 entries total):
+- Differential oracle entries for all shipped BIFs (ADR 0008; 50 entries total):
   hash/2, hash_xof/3, mac/4 all have deterministic oracle entries verified
   against OTP 28.3.
 
@@ -108,7 +108,7 @@ confined to three files: `dreamvm-term/src/resource.rs`,
 - [x] `crypto:mac/4` implemented (hmac type; all fixed-length hash algorithms).
 - [x] `crypto:hash_init/1`, `hash_update/2`, `hash_final/1` implemented via `Repr::Resource`.
 - [x] `ErasedResource::as_any` added to `dreamvm-term` to enable typed downcast.
-- [x] Oracle entries expanded to 44 (up from 14 at v0.3); all verified against OTP 28.3.
+- [x] Oracle entries expanded to 50 (up from 14 at v0.3); all verified against OTP 28.3.
 - [x] Streaming hash oracle: copy-on-update test (branching) and equals-oneshot test.
 - [x] Scope doc updated; deferred items documented with engineering reasons.
 - [x] All workspace gates green (fmt / clippy / check-layers / cargo test).
@@ -121,21 +121,43 @@ confined to three files: `dreamvm-term/src/resource.rs`,
 
 ## Test strategy
 
-- **Differential oracle**: 44 entries in `tests/oracles/crypto_oracle.toml`
+- **Differential oracle**: 50 entries in `tests/oracles/crypto_oracle.toml`
   against OTP 28.3, verified green. Coverage:
   - `crypto:hash/2`: 2 vectors (input + empty) for each of sha/sha1/sha256/sha512/
     sha3_256/sha3_512/md5 (v0.3) + sha224/sha384/sha512_224/sha512_256/sha3_224/
     sha3_384/ripemd160/sm3 (v0.4 new). Error entries: blake2b, blake3 (notsup).
   - `crypto:hash_xof/3`: shake128 and shake256, 2 vectors each.
-  - `crypto:mac/4`: hmac with sha256/sha512/sha1/md5, 1 vector each.
+  - `crypto:mac/4`: hmac over every fixed-length hash sub-type DREAM ships
+    (sha/sha256/sha512/md5 + sha224/sha384/sha512_224/sha512_256/sha3_224/
+    sha3_256/sha3_384/sha3_512/ripemd160/sm3), 1 vector each.
 - **Constructed-input tests**: SHAKE via hash/2 raises notsup; non-XOF via
   hash_xof/3 raises notsup; cmac raises notsup; hmac with SHAKE raises notsup;
   hash_init with unknown algo; hash_update with non-resource; non-binary data;
   strong_rand_bytes error cases.
 - **Streaming hash**: init->update->update->final equals one-shot; copy-on-update
   (branching from same state produces independent digests).
-- **Exception class/reason verification**: the oracle test confirms an exception
-  is raised; full class/reason atom check deferred to v0.4 harness extension.
+- **Exception class/reason verification**: the oracle test asserts both the
+  exception class and the reason atom for every error entry (e.g. an entry
+  marked `error:notsup` fails if DREAM raises `error:badarg`). The constructed-
+  input error-path tests assert the reason atom directly.
+
+## Known deviations from OTP
+
+- **Reduction costs are fixed baselines, not proportional to input size.**
+  Each crypto BIF charges a fixed reduction cost (e.g. `CRYPTO_HASH_COST = 10`,
+  `CRYPTO_MAC_COST = 20` in `dispatch.rs`). OTP charges reductions proportional
+  to the input data size: the C NIF calls `CONSUME_REDS(env, data)` with
+  `reds = data.size / 10` (`lib/crypto/c_src/hash.c:162,234`), and the Erlang
+  wrapper switches to a streaming path for inputs over `MAX_BYTES_TO_NIF = 20000`
+  bytes (`lib/crypto/src/crypto.erl:349`). DREAM's fixed-cost model means a 4KB
+  hash and a 1MB hash consume the same reduction budget.
+
+  This does not change cryptographic output -- only when a process yields,
+  which affects interleaving with other processes in multi-process scenarios.
+  It is not observable from a single-process `.beam` file with deterministic
+  output. A proportional reduction model is scheduler-fairness infrastructure
+  and belongs with the scheduler crate, not here; it is deferred to the
+  scheduler-fairness milestone rather than bolted onto BIF dispatch.
 
 ## Runtime stance
 

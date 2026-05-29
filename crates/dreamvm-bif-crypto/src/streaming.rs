@@ -295,7 +295,7 @@ pub(crate) fn bif_hash_init_1_inner(algo: Term) -> Result<Term, Exception> {
 ///
 /// Raises `error:badarg` if State is not a hash resource or Data is not binary.
 pub(crate) fn bif_hash_update_2_inner(state: Term, data: Term) -> Result<Term, Exception> {
-    let data_bytes = crate::hash::extract_binary(&data)?;
+    let data_bytes = crate::hash::flatten_iodata(&data)?;
 
     let resource_ref = match &state.0 {
         Repr::Resource(r) => r,
@@ -303,7 +303,7 @@ pub(crate) fn bif_hash_update_2_inner(state: Term, data: Term) -> Result<Term, E
     };
 
     let hash_state = downcast_hash_resource_ref(resource_ref)?;
-    let new_arc = hash_state.clone_and_update(data_bytes);
+    let new_arc = hash_state.clone_and_update(&data_bytes);
     Ok(Term::resource(new_arc.into_resource_ref()))
 }
 
