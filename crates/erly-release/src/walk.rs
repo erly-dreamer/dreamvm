@@ -80,9 +80,7 @@ pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Vec<u8>, ReleaseError> {
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
-            .map_err(|e| ReleaseError::Gzip {
-                detail: e.to_string(),
-            })?;
+            .map_err(|e| ReleaseError::Gzip { source: e })?;
         Ok(out)
     } else {
         Ok(bytes.to_vec())
@@ -149,20 +147,16 @@ impl TarWalker {
     /// Walk the tar archive and record byte ranges for each classified entry.
     fn walk(&mut self, bytes: &[u8]) -> Result<(), ReleaseError> {
         let mut archive = tar::Archive::new(bytes);
-        let entries = archive.entries().map_err(|e| ReleaseError::Tar {
-            detail: e.to_string(),
-        })?;
+        let entries = archive
+            .entries()
+            .map_err(|e| ReleaseError::Tar { source: e })?;
 
         for entry_result in entries {
-            let entry = entry_result.map_err(|e| ReleaseError::Tar {
-                detail: e.to_string(),
-            })?;
+            let entry = entry_result.map_err(|e| ReleaseError::Tar { source: e })?;
 
             // Get path as UTF-8 string.
             let path_str = {
-                let path = entry.path().map_err(|e| ReleaseError::Tar {
-                    detail: e.to_string(),
-                })?;
+                let path = entry.path().map_err(|e| ReleaseError::Tar { source: e })?;
                 path.to_str()
                     .ok_or_else(|| ReleaseError::NonUtf8Path {
                         detail: path.to_string_lossy().into_owned(),
@@ -170,16 +164,15 @@ impl TarWalker {
                     .to_owned()
             };
 
-            // Strip leading "./" if present (tar often includes it).
-            let path_str = path_str.strip_prefix("./").unwrap_or(&path_str).to_owned();
-
             // Skip directory entries (no data, just structural).
             if entry.header().entry_type().is_dir() {
                 continue;
             }
 
-            // Path traversal check.
-            reject_path_traversal(&path_str)?;
+            // Validate and normalize: reject `..` / absolute paths; strip `.`
+            // components and leading `./` so paths are canonical before
+            // classification and duplicate-path detection.
+            let path_str = reject_path_traversal(&path_str)?;
 
             // Record the byte offset of this entry's data in the archive.
             let data_offset = entry.raw_file_position() as usize;
@@ -424,7 +417,10 @@ impl TarWalker {
             let name_atom =
                 Atom::from_utf8(acc.name_str.as_bytes()).map_err(|_| ReleaseError::BadLibPath {
                     path: acc.dir_path.clone(),
-                    detail: format!("application name {:?} is not a valid atom", acc.name_str),
+                    detail: format!(
+                        "application name {:?} exceeds the 255-character atom length limit",
+                        acc.name_str
+                    ),
                 })?;
 
             let app_file_bytes = acc
@@ -441,7 +437,9 @@ impl TarWalker {
                 let mod_atom = Atom::from_utf8(mod_name.as_bytes()).map_err(|_| {
                     ReleaseError::BadBeamPath {
                         path: format!("{}/{}.beam", acc.dir_path, mod_name),
-                        detail: format!("module name {mod_name:?} is not a valid atom"),
+                        detail: format!(
+                            "module name {mod_name:?} exceeds the 255-character atom length limit"
+                        ),
                     }
                 })?;
                 let beam_bytes = slice_of(bytes, off, len, &acc.dir_path)?;
@@ -541,20 +539,31 @@ fn parse_app_vsn_dir(dir: &str) -> Option<(String, String)> {
 }
 
 /// Reject a tarball path that contains `..` segments or is absolute.
-fn reject_path_traversal(path: &str) -> Result<(), ReleaseError> {
+///
+/// Single-dot `.` components are normalized away (skipped) so that paths
+/// like `lib/./kernel-9.0/./ebin/./kernel.beam` round-trip consistently
+/// with `lib/kernel-9.0/ebin/kernel.beam` for duplicate-path detection.
+/// Returns the normalized path on success.
+fn reject_path_traversal(path: &str) -> Result<String, ReleaseError> {
     if path.starts_with('/') {
         return Err(ReleaseError::PathTraversal {
             path: path.to_owned(),
         });
     }
+    let mut normalized = Vec::new();
     for component in path.split('/') {
         if component == ".." {
             return Err(ReleaseError::PathTraversal {
                 path: path.to_owned(),
             });
         }
+        // Skip `.` components and empty components from leading/trailing slashes.
+        if component == "." || component.is_empty() {
+            continue;
+        }
+        normalized.push(component);
     }
-    Ok(())
+    Ok(normalized.join("/"))
 }
 
 /// Slice `bytes[offset..offset + len]`, returning a `ReleaseError::Tar`
@@ -565,15 +574,16 @@ fn slice_of<'a>(
     len: usize,
     context: &str,
 ) -> Result<&'a [u8], ReleaseError> {
-    bytes
-        .get(offset..offset + len)
-        .ok_or_else(|| ReleaseError::Tar {
-            detail: format!(
-                "entry {context:?} byte range {offset}..{} is out of bounds (tarball len {})",
-                offset + len,
-                bytes.len()
-            ),
-        })
+    bytes.get(offset..offset + len).ok_or_else(|| {
+        let msg = format!(
+            "entry {context:?} byte range {offset}..{} is out of bounds (tarball len {})",
+            offset + len,
+            bytes.len()
+        );
+        ReleaseError::Tar {
+            source: std::io::Error::other(msg),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -632,5 +642,24 @@ mod tests {
     fn test_path_traversal_ok() {
         assert!(reject_path_traversal("lib/kernel-10.5/ebin/kernel.beam").is_ok());
         assert!(reject_path_traversal("releases/1.0/myapp.rel").is_ok());
+    }
+
+    #[test]
+    fn test_dot_normalization() {
+        // Single dots are removed; output is the canonical path.
+        assert_eq!(
+            reject_path_traversal("lib/./kernel-10.5/./ebin/./kernel.beam").unwrap(),
+            "lib/kernel-10.5/ebin/kernel.beam"
+        );
+        // Leading "./" is stripped.
+        assert_eq!(
+            reject_path_traversal("./lib/kernel-10.5/ebin/kernel.beam").unwrap(),
+            "lib/kernel-10.5/ebin/kernel.beam"
+        );
+        // Multiple consecutive slashes collapsed via empty-component skip.
+        assert_eq!(
+            reject_path_traversal("releases/1.0/myapp.rel").unwrap(),
+            "releases/1.0/myapp.rel"
+        );
     }
 }

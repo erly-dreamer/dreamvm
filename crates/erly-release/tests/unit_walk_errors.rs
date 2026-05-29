@@ -4,6 +4,8 @@
 //! malformed tarball (built in-process via the `tar` crate's writer).
 //! Tests for path-traversal errors live in `unit_path_traversal.rs`.
 
+use std::error::Error;
+
 use erly_release::{ReleaseError, decompress_if_gzip, from_tarball_bytes};
 
 // ---------------------------------------------------------------------------
@@ -51,6 +53,49 @@ fn test_gzip_invalid_bytes() {
     assert!(
         matches!(err, ReleaseError::Gzip { .. }),
         "expected Gzip, got {err}"
+    );
+}
+
+/// The `Gzip` variant preserves the typed `io::Error` source so consumers
+/// can inspect the kind without string-matching.
+#[test]
+fn test_gzip_error_carries_typed_source() {
+    let bogus = b"\x1f\x8b\x00\x00\x00\x00\x00\x00";
+    let err = decompress_if_gzip(bogus).unwrap_err();
+    // The source chain is reachable via std::error::Error::source.
+    let source = err
+        .source()
+        .expect("Gzip variant must carry a typed io::Error source");
+    // The source is an io::Error; downcasting it confirms the chain is intact
+    // (not a stringified copy).
+    assert!(
+        source.downcast_ref::<std::io::Error>().is_some(),
+        "Gzip source must be a std::io::Error, got {source:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseError::Tar -- source chain
+// ---------------------------------------------------------------------------
+
+/// The `Tar` variant preserves the typed `io::Error` source so consumers
+/// can inspect the kind without string-matching.
+#[test]
+fn test_tar_error_carries_typed_source() {
+    // Not-a-tar-archive: the tar crate will return an io::Error when it
+    // fails to read a valid header block.
+    let not_a_tar = b"this is not a tar archive at all, just garbage bytes padded";
+    let err = from_tarball_bytes(not_a_tar).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::Tar { .. }),
+        "expected Tar, got {err}"
+    );
+    let source = err
+        .source()
+        .expect("Tar variant must carry a typed io::Error source");
+    assert!(
+        source.downcast_ref::<std::io::Error>().is_some(),
+        "Tar source must be a std::io::Error, got {source:?}"
     );
 }
 

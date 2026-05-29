@@ -3,6 +3,8 @@
 //! All variants surface structural problems in the tarball or `.rel` term.
 //! No source positions -- tarball entries have paths, not line numbers.
 
+use std::io;
+
 use erly_appup::ApplicationStartType;
 use erly_symbols::Atom;
 use thiserror::Error;
@@ -13,20 +15,31 @@ use thiserror::Error;
 pub enum ReleaseError {
     /// Gzip decompression failed.
     ///
-    /// The underlying `flate2` message is captured in `detail` for human
-    /// diagnosis. Callers wanting to distinguish gzip-vs-raw archives do not
-    /// need to inspect this; `from_tarball_bytes` auto-detects the magic bytes.
-    #[error("gzip decode failed: {detail}")]
+    /// The typed [`io::Error`] source is preserved so callers can inspect
+    /// the kind (e.g. `UnexpectedEof` for a truncated stream vs `InvalidData`
+    /// for a malformed header) without string-matching the message.
+    /// Callers wanting to distinguish gzip-vs-raw archives do not need to
+    /// inspect this; `decompress_if_gzip` auto-detects the magic bytes.
+    #[error("gzip decode failed: {source}")]
     Gzip {
-        /// Human-readable description from `flate2`.
-        detail: String,
+        /// The typed I/O error from `flate2`.
+        #[source]
+        source: io::Error,
     },
 
     /// Tar archive walking failed.
-    #[error("tar walking failed: {detail}")]
+    ///
+    /// The typed [`io::Error`] source is preserved so callers can inspect
+    /// the kind without string-matching.  The `tar` crate wraps its internal
+    /// `TarError` into an `io::Error` (preserving the kind) before returning.
+    /// Also used by `slice_of` when a header claims a byte range beyond the
+    /// archive length.
+    #[error("tar walking failed: {source}")]
     Tar {
-        /// Human-readable description from the `tar` crate.
-        detail: String,
+        /// The typed I/O error from the `tar` crate, or a bounds-check error
+        /// when a header claims a byte range beyond the archive.
+        #[source]
+        source: io::Error,
     },
 
     /// The tarball did not contain any `releases/<Vsn>/<Name>.rel` file.

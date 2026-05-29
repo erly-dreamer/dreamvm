@@ -152,12 +152,13 @@ fn test_absolute_path_lib() {
 
 #[test]
 fn test_legitimate_path_no_traversal() {
-    // A clean path does not trigger PathTraversal.
-    // The tarball has no .rel file so it will fail with RelFileMissing.
+    // A clean lib/ path passes the traversal check. Because the tarball has
+    // no .rel file the walker continues past the entry and ultimately returns
+    // RelFileMissing -- proving the entry was accepted, not rejected.
     let tar = build_raw_tar_with_path("lib/myapp-1.0/ebin/myapp.beam");
     let err = from_tarball_bytes(&tar).unwrap_err();
     assert!(
-        !matches!(err, ReleaseError::PathTraversal { .. }),
-        "should not trigger PathTraversal for clean path, got {err}"
+        matches!(err, ReleaseError::RelFileMissing),
+        "clean path should fail with RelFileMissing (walker accepted the entry), got {err}"
     );
 }
