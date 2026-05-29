@@ -143,6 +143,21 @@ fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
+    // --- logger:* and error_logger:* (v0.5 B3) ---
+    // The real logger backend. Replaces the v0.4 no-op `logger_stub` that used
+    // to live in `dreamvm-bif-erlang`: `allow/2` is now a real level gate, the
+    // level/log/macro_log entries emit into the ring buffer + tracing bridge,
+    // and the `error_logger`/SASL report shims route through the same path.
+    table.extend(dreamvm_logging::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
     table
 }
 

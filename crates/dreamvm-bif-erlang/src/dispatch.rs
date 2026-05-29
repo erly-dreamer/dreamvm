@@ -34,10 +34,6 @@ use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
     bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner,
 };
-use crate::logger_stub::{
-    bif_error_logger_get_format_depth_0_inner, bif_logger_allow_2_inner,
-    bif_logger_macro_log_3_inner, bif_logger_macro_log_4_inner, bif_logger_macro_log_5_inner,
-};
 use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
 use crate::stdlib::{
     STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_bit_size_inner, bif_byte_size_inner,
@@ -312,47 +308,11 @@ fn shim_subtract_op(args: &[Term]) -> Result<Term, Exception> {
     bif_subtract_op_inner(args[0].clone(), args[1].clone())
 }
 
-// --- logger:* and error_logger:* v0.4 stubs (G1d) -------------------
-// Allow/2 returns `false` so the ?DO_LOG case-expression short-circuits
-// before reaching erlang:apply(logger, macro_log, ...). macro_log/3,4,5
-// are defensive no-ops for direct callers. See `crate::logger_stub`.
-
-fn shim_logger_allow_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_logger_allow_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_logger_macro_log_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_logger_macro_log_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_logger_macro_log_4(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 4);
-    bif_logger_macro_log_4_inner(
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-    )
-}
-
-fn shim_logger_macro_log_5(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 5);
-    bif_logger_macro_log_5_inner(
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-        args[4].clone(),
-    )
-}
-
-fn shim_error_logger_get_format_depth_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_error_logger_get_format_depth_0_inner()
-}
+// logger:* and error_logger:* moved to the real `dreamvm-logging` backend in
+// v0.5 B3. The v0.4 no-op stubs (allow/2 -> false, macro_log/* -> ok,
+// error_logger:get_format_depth/0 -> unlimited) that lived here are gone; the
+// `dreamvm-logging` registry now owns those MFAs and is aggregated into the
+// merged BIF table by `dreamvm::build_bif_table`.
 
 // --- io:format / io:fwrite (B.7) ------------------------------------------
 // Phoenix logging, OTP crash reports, and ordinary debugging route through
@@ -838,45 +798,9 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: STDLIB_COST,
         func: shim_subtract_op,
     },
-    // --- logger / error_logger v0.4 stubs (G1d) ---
-    // logger:allow/2 returns `false` so `?DO_LOG` short-circuits before
-    // reaching `erlang:apply(logger, macro_log, ...)`. Real logger lands
-    // at v0.5 alongside `dreamvm-logging`.
-    BifEntry {
-        module: "logger",
-        function: "allow",
-        arity: 2,
-        cost: STDLIB_COST,
-        func: shim_logger_allow_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "macro_log",
-        arity: 3,
-        cost: STDLIB_COST,
-        func: shim_logger_macro_log_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "macro_log",
-        arity: 4,
-        cost: STDLIB_COST,
-        func: shim_logger_macro_log_4,
-    },
-    BifEntry {
-        module: "logger",
-        function: "macro_log",
-        arity: 5,
-        cost: STDLIB_COST,
-        func: shim_logger_macro_log_5,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "get_format_depth",
-        arity: 0,
-        cost: STDLIB_COST,
-        func: shim_error_logger_get_format_depth_0,
-    },
+    // logger:* and error_logger:* now live in the real `dreamvm-logging`
+    // backend (v0.5 B3) and are aggregated by `dreamvm::build_bif_table`. The
+    // v0.4 no-op stubs that were registered here are removed.
     BifEntry {
         module: "erlang",
         function: "tuple_to_list",

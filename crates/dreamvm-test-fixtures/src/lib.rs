@@ -128,6 +128,7 @@ static BIGNUM_LITERAL_BEAM: &[u8] = include_bytes!("../fixtures/bignum_literal.b
 
 static BIGNUM_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/bignum_arith.beam");
 static FLOAT_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/float_arith.beam");
+static LOGGER_CALLS_BEAM: &[u8] = include_bytes!("../fixtures/logger_calls.beam");
 
 // ---------------------------------------------------------------------------
 // v0.5 A1: real binary pattern matching.
@@ -260,6 +261,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Arithmetic coverage: bignum promotion + bignum-to-bignum, floats.
         "bignum_arith" => BIGNUM_ARITH_BEAM,
         "float_arith" => FLOAT_ARITH_BEAM,
+        "logger_calls" => LOGGER_CALLS_BEAM,
         // v0.4 G3: hot reload polish (code_change/3 callback chain).
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
@@ -357,6 +359,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "gc_stress",
         "guards",
         "jump_test",
+        "logger_calls",
         "map_ops_test",
         "otp/application",
         "otp/code",
@@ -453,8 +456,9 @@ mod tests {
         // + 1 bignum_literal (BigInt ETF-literal loader coverage)
         // + 2 arithmetic coverage (bignum_arith, float_arith)
         // + 1 bin_match (v0.5 A1 binary pattern matching)
-        // + 1 bin_construct (v0.5 A2 binary construction) = 55.
-        assert_eq!(names.len(), 55, "expected 55 fixtures; got {names:?}");
+        // + 1 bin_construct (v0.5 A2 binary construction)
+        // + 1 logger_calls (v0.5 B3 logger BIF dispatch) = 56.
+        assert_eq!(names.len(), 56, "expected 56 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();

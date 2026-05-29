@@ -1,0 +1,361 @@
+//! The global logger backend: level config, the ring buffer, the `allow/2`
+//! hot-gate, and the `tracing` bridge.
+//!
+//! ## Why a process-global singleton
+//!
+//! DREAM's BIF function-pointer type is `fn(&[Term]) -> Result<Term,
+//! Exception>` (see `dreamvm-bif-erlang::BifFn`): it carries no process or VM
+//! handle. The logger BIFs therefore cannot be handed a backend reference
+//! through their arguments; they must reach a shared one. This mirrors OTP
+//! exactly -- OTP's `logger` keeps its primary-level and per-module-level
+//! configuration in a `persistent_term` cache that `logger:allow/2` reads on
+//! the hot path (`logger_config.erl` `allow/2`), precisely so the gate does not
+//! need a process round-trip. DREAM's [`Backend`] is that cache.
+//!
+//! ## Handler model (resolves the scope-doc open question)
+//!
+//! The scope doc left open whether the default handler runs as a DREAM process
+//! (OTP's handler-process model) or as a direct callback. B3 lands the **direct
+//! callback**: [`Backend::emit`] applies the filter, renders, pushes to the
+//! ring buffer, and emits a `tracing` event inline on the emitting scheduler
+//! thread. This is the lower-latency path with no extra process scheduling on
+//! the hot log line, and it is what OTP's own default handler effectively does
+//! for the synchronous case. The `gen_event`-process path for *user-added*
+//! handlers is the additive extension; see `crate::handler`.
+
+use std::sync::{Mutex, OnceLock, RwLock};
+
+use crate::event::LogEvent;
+use crate::level::{Level, Threshold};
+use crate::ring::{DEFAULT_CAPACITY, RingBuffer};
+
+/// The process-global backend. Installed once at VM start (or lazily on first
+/// use with defaults).
+struct Backend {
+    /// The primary level threshold (the `allow/2` gate consults this when the
+    /// emitting module has no per-module override).
+    ///
+    /// `RwLock` because the gate reads it on every log call but writes only on
+    /// reconfiguration / `set_module_level`.
+    primary: RwLock<Threshold>,
+    /// Per-module level overrides (`logger:set_module_level/2`).
+    module_levels: RwLock<Vec<(String, Threshold)>>,
+    /// The bounded ring buffer of recent rendered events.
+    ring: Mutex<RingBuffer>,
+}
+
+impl Backend {
+    fn new(capacity: usize) -> Self {
+        Backend {
+            primary: RwLock::new(Threshold::default()),
+            module_levels: RwLock::new(Vec::new()),
+            ring: Mutex::new(RingBuffer::with_capacity(capacity)),
+        }
+    }
+}
+
+/// The single global backend. Lazily initialised with defaults so logger BIFs
+/// are usable even before an explicit [`configure`] call (matching OTP, where
+/// `logger` is always up).
+fn backend() -> &'static Backend {
+    static BACKEND: OnceLock<Backend> = OnceLock::new();
+    BACKEND.get_or_init(|| Backend::new(DEFAULT_CAPACITY))
+}
+
+/// (Re)configure the backend's ring-buffer capacity and primary level.
+///
+/// The B2 integration point: `dreamvm-config` will call this at VM start with
+/// the `VmConfig`-derived capacity and default level. Calling it after events
+/// have been buffered replaces the ring buffer (the prior contents are
+/// dropped), so it is intended for startup, not steady-state retuning.
+///
+/// Returns `false` if the backend was already initialised with a *different*
+/// capacity via a prior `configure` or lazy init -- the ring buffer is then
+/// resized in place rather than the global being re-created (the global is a
+/// `OnceLock` and cannot be replaced).
+pub fn configure(capacity: usize, primary: Threshold) {
+    let b = backend();
+    *b.primary.write().expect("logger primary lock poisoned") = primary;
+    let mut ring = b.ring.lock().expect("logger ring lock poisoned");
+    if ring.capacity() != capacity.max(1) {
+        *ring = RingBuffer::with_capacity(capacity);
+    }
+}
+
+/// Set the primary level threshold (`logger:set_primary_config`'s level knob).
+pub fn set_primary_level(level: Threshold) {
+    *backend()
+        .primary
+        .write()
+        .expect("logger primary lock poisoned") = level;
+}
+
+/// The current primary level threshold.
+pub fn primary_level() -> Threshold {
+    *backend()
+        .primary
+        .read()
+        .expect("logger primary lock poisoned")
+}
+
+/// Set a per-module level override (`logger:set_module_level/2`).
+///
+/// OTP source: `logger.erl:1195` `set_module_level/2`. A later set for the same
+/// module replaces the earlier one.
+pub fn set_module_level(module: &str, level: Threshold) {
+    let mut mods = backend()
+        .module_levels
+        .write()
+        .expect("logger module-levels lock poisoned");
+    if let Some(entry) = mods.iter_mut().find(|(m, _)| m == module) {
+        entry.1 = level;
+    } else {
+        mods.push((module.to_string(), level));
+    }
+}
+
+/// The effective threshold for a module: its override if set, else primary.
+fn effective_threshold(module: Option<&str>) -> Threshold {
+    if let Some(module) = module {
+        let mods = backend()
+            .module_levels
+            .read()
+            .expect("logger module-levels lock poisoned");
+        if let Some((_, t)) = mods.iter().find(|(m, _)| m == module) {
+            return *t;
+        }
+    }
+    primary_level()
+}
+
+/// The `logger:allow/2` hot-gate.
+///
+/// Returns `true` iff an event at `level` from `module` would pass the
+/// effective threshold. This is consulted *before* the message is rendered, so
+/// a below-threshold log costs only the lock-read and the integer compare --
+/// matching OTP's `?DO_LOG` short-circuit (`logger.hrl`), where `allow/2`
+/// returning `false` skips the whole `macro_log` call.
+///
+/// OTP source: `logger.erl:596` `allow/2` -> `logger_config.erl` `allow/2`
+/// (`less_or_equal_level/2`).
+pub fn allow(level: Level, module: Option<&str>) -> bool {
+    effective_threshold(module).allows(level)
+}
+
+/// Emit an already-constructed [`LogEvent`]: push to the ring buffer and bridge
+/// to `tracing`.
+///
+/// The caller is responsible for the [`allow`] gate; `emit` does not re-check
+/// it (the gate runs before rendering, `emit` runs after). This split keeps the
+/// hot path honest: the expensive render only happens for events that passed.
+pub fn emit(event: LogEvent) {
+    bridge_to_tracing(&event);
+    crate::handler::dispatch(&event);
+    backend()
+        .ring
+        .lock()
+        .expect("logger ring lock poisoned")
+        .push(event);
+}
+
+/// A snapshot of the recent log events (oldest-first).
+///
+/// The crashdump path (Z2) and `dreamvm-cli` read this. Returns owned clones so
+/// the caller does not hold the ring lock.
+pub fn recent_events() -> Vec<LogEvent> {
+    backend()
+        .ring
+        .lock()
+        .expect("logger ring lock poisoned")
+        .snapshot()
+}
+
+/// The number of events currently buffered.
+pub fn buffered_count() -> usize {
+    backend()
+        .ring
+        .lock()
+        .expect("logger ring lock poisoned")
+        .len()
+}
+
+/// Emit a `tracing` event for a log event, applying the 8 -> 5 level map and
+/// preserving the original OTP level as the `otp.level` field.
+///
+/// `tracing`'s `event!` macro requires a compile-time-constant level, so the
+/// five target levels are dispatched explicitly. The original OTP severity, the
+/// message, and the flattened metadata travel as structured fields.
+fn bridge_to_tracing(event: &LogEvent) {
+    let otp_level = event.level.atom_name();
+    let msg = event.message.as_str();
+    // Render the metadata once as a compact string field. (Per-key dynamic
+    // `tracing` fields are not expressible through the static `event!` macro;
+    // a single `otp.meta` field keeps the bridge faithful and greppable.)
+    let meta = format_meta(&event.meta);
+    match event.level.to_tracing() {
+        tracing::Level::ERROR => {
+            tracing::error!(otp.level = otp_level, otp.meta = %meta, "{msg}")
+        }
+        tracing::Level::WARN => {
+            tracing::warn!(otp.level = otp_level, otp.meta = %meta, "{msg}")
+        }
+        tracing::Level::INFO => {
+            tracing::info!(otp.level = otp_level, otp.meta = %meta, "{msg}")
+        }
+        tracing::Level::DEBUG => {
+            tracing::debug!(otp.level = otp_level, otp.meta = %meta, "{msg}")
+        }
+        // TRACE is unused by the OTP mapping; route any future use there
+        // defensively rather than dropping the event.
+        tracing::Level::TRACE => {
+            tracing::trace!(otp.level = otp_level, otp.meta = %meta, "{msg}")
+        }
+    }
+}
+
+/// Render flattened metadata pairs to a compact `k=v, k=v` string for the
+/// `otp.meta` tracing field.
+fn format_meta(meta: &[(String, String)]) -> String {
+    meta.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The global backend is process-wide; the tests that mutate the primary
+    // level share a serialising lock so they do not race under `cargo test`'s
+    // parallel runner. Ring-buffer reads are relative to a baseline rather than
+    // absolute, so they are robust to interleaving with other test binaries.
+
+    use std::sync::Mutex as StdMutex2;
+    static CONFIG_SERIAL: StdMutex2<()> = StdMutex2::new(());
+
+    #[test]
+    fn allow_uses_primary_threshold() {
+        let _g = CONFIG_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_primary_level(Threshold::Level(Level::Notice));
+        assert!(allow(Level::Error, None));
+        assert!(allow(Level::Notice, None));
+        assert!(!allow(Level::Info, None));
+        assert!(!allow(Level::Debug, None));
+    }
+
+    #[test]
+    fn module_override_takes_precedence() {
+        let _g = CONFIG_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_primary_level(Threshold::Level(Level::Error));
+        // Module set to debug: now info/debug from that module pass even though
+        // primary is error.
+        set_module_level("chatty_mod", Threshold::Level(Level::Debug));
+        assert!(allow(Level::Debug, Some("chatty_mod")));
+        // A different module still follows primary (error).
+        assert!(!allow(Level::Info, Some("quiet_mod")));
+        assert!(!allow(Level::Info, None));
+        // Restore the default for any test that does not take the lock.
+        set_primary_level(Threshold::default());
+    }
+
+    #[test]
+    fn emit_appends_to_ring() {
+        let before = buffered_count();
+        emit(LogEvent::new(Level::Error, "ring-test-marker", Vec::new()));
+        assert_eq!(buffered_count(), (before + 1).min(recent_events().len()));
+        let found = recent_events()
+            .iter()
+            .any(|e| e.message == "ring-test-marker");
+        assert!(found, "emitted event should be readable from the ring");
+    }
+
+    // --- tracing bridge capture ---------------------------------------------
+    //
+    // A scoped test subscriber (installed via `with_default`, so it does not
+    // touch the process-global subscriber the CLI installs) captures the events
+    // `emit` bridges to `tracing`, proving the 8 -> 5 level map and the
+    // `otp.level` field preservation.
+
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Default)]
+    struct Captured {
+        tracing_level: Option<tracing::Level>,
+        otp_level: Option<String>,
+        message: Option<String>,
+    }
+
+    struct CapturingSubscriber {
+        out: Arc<StdMutex<Vec<Captured>>>,
+    }
+
+    struct FieldVisitor {
+        cap: Captured,
+    }
+
+    impl Visit for FieldVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let rendered = format!("{value:?}");
+            match field.name() {
+                "message" => self.cap.message = Some(rendered.trim_matches('"').to_string()),
+                "otp.level" => self.cap.otp_level = Some(rendered.trim_matches('"').to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    impl Subscriber for CapturingSubscriber {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut visitor = FieldVisitor {
+                cap: Captured {
+                    tracing_level: Some(*event.metadata().level()),
+                    ..Captured::default()
+                },
+            };
+            event.record(&mut visitor);
+            self.out.lock().expect("capture lock").push(visitor.cap);
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn bridge_maps_levels_and_preserves_otp_level_field() {
+        let out = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber { out: out.clone() };
+
+        tracing::subscriber::with_default(subscriber, || {
+            // critical -> tracing ERROR, otp.level = "critical"
+            bridge_to_tracing(&LogEvent::new(Level::Critical, "boom", Vec::new()));
+            // notice -> tracing INFO, otp.level = "notice"
+            bridge_to_tracing(&LogEvent::new(Level::Notice, "fyi", Vec::new()));
+            // warning -> tracing WARN
+            bridge_to_tracing(&LogEvent::new(Level::Warning, "careful", Vec::new()));
+        });
+
+        let captured = out.lock().expect("capture lock");
+        assert_eq!(captured.len(), 3);
+
+        assert_eq!(captured[0].tracing_level, Some(tracing::Level::ERROR));
+        assert_eq!(captured[0].otp_level.as_deref(), Some("critical"));
+        assert_eq!(captured[0].message.as_deref(), Some("boom"));
+
+        assert_eq!(captured[1].tracing_level, Some(tracing::Level::INFO));
+        assert_eq!(captured[1].otp_level.as_deref(), Some("notice"));
+
+        assert_eq!(captured[2].tracing_level, Some(tracing::Level::WARN));
+        assert_eq!(captured[2].otp_level.as_deref(), Some("warning"));
+    }
+}

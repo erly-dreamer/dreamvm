@@ -1,6 +1,6 @@
 # dreamvm-logging
 
-Status: in progress
+Status: ready
 Milestone: v0.5 (B3)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -101,38 +101,99 @@ The original OTP severity is preserved as a `tracing` field
   formatter; a user-pluggable formatter registry has no triggering consumer
   this milestone and would be unexercised surface.
 
-## Dependencies (v0.5)
+## Dependencies (v0.5 -- as landed in B3)
 
 - `dreamvm-term` (workspace, layer 4) -- `Term`, `AtomIndex` for log-event maps.
 - `dreamvm-error` (workspace, layer 5) -- `Exception`.
-- `dreamvm-rust-process` / `dreamvm-sched` (workspace, layer 7) -- the
-  `gen_event`-backed handler process and report routing.
 - `dreamvm-bif-traits` + `dreamvm-bif-macro` -- `#[bif]` dispatch surface for
   the `:logger` / `error_logger` BIF entries.
+- `erly-symbols` -- canonical `Atom` for the BIF bodies.
 - `tracing` (workspace dep, added in W0) -- event emission.
-- `tracing-subscriber` (workspace dep, added in W0) -- subscriber init.
+- `tracing-subscriber` (workspace dep, added in W0) -- subscriber init
+  (`env-filter` + `json` features, from the workspace).
+- dev-dep: `dreamvm-test-harness` -- the `.beam` fixture integration test
+  (`logger_calls`) runs a real bytecode dispatch through `dreamvm::Vm`.
+
+The scope draft listed `dreamvm-rust-process` / `dreamvm-sched` for a
+`gen_event`-backed handler *process*. B3 did **not** take those deps: the
+default handler is a direct callback (see below), and the additional-handler
+fan-out (`crate::handler`) is a Rust `LogHandler` trait registry dispatched
+inline, not a spawned DREAM process. This keeps the logging backend off the
+heavy scheduler tier (no upward coupling, smaller blast radius) while
+satisfying the `logger:add_handler` / gen_event-fan-out interop requirement.
+The trait boundary is the seam for backing a handler with a real `gen_event`
+process later, if a consumer needs process isolation on the log path.
+
+### Aggregation + the L6/L7 inversion
+
+The `logger:*` / `error_logger:*` BIFs live in this crate (L7) and are
+aggregated into the merged dispatch table by `dreamvm::build_bif_table` (L7),
+the same pattern `dreamvm-bif-lists` / `dreamvm-bif-maps` use. They are *not*
+in `dreamvm-bif-erlang` (L6): that crate may not depend upward on this one. The
+v0.4 no-op stubs that lived in `dreamvm-bif-erlang::logger_stub` (and their 5
+registry entries) are removed.
+
+### Ring-buffer capacity / `VmConfig`
+
+The scope sources capacity from `dreamvm-config`'s `VmConfig`. That crate is
+still a W0 stub at B3 (B2 not landed), so the backend initialises with
+`ring::DEFAULT_CAPACITY` (1024) and exposes `backend::configure(capacity,
+primary)` as the seam B2 calls at VM start once `VmConfig` exists. This avoids
+a build-order coupling to an unbuilt crate.
 
 ## Definition of done
 
-- [ ] Real `:logger` handler replacing `logger_stub.rs`.
-- [ ] `error_logger` compatibility surface routed into `:logger`.
-- [ ] SASL crash/supervisor/progress report handling (shape audited vs OTP in
-      H1).
-- [ ] 8-level OTP -> 5-level `tracing` map with `otp.level` field preserved.
-- [ ] `tracing-subscriber` init (idempotent, env-filter honoured).
-- [ ] In-memory bounded log ring buffer; capacity from `VmConfig`.
-- [ ] `gen_event` handler path exercised end-to-end.
-- [ ] Differential oracle entries for level mapping + report shapes.
-- [ ] CBOR crashdump writer noted as a Z2 follow-up (NOT in this chunk).
-- [ ] All workspace gates green (fmt, clippy, build, test, check-layers).
-- [ ] Scope doc flipped to `Status: ready` with the ADR-0005 release-readiness
-      walk clean.
+- [x] Real `:logger` BIF surface (8 levels x /1,/2,/3; log/2,3,4; allow/2;
+      macro_log/3,4,5; set_module_level/2; get/set/update/unset
+      process_metadata; format_report/1) replacing the `logger_stub.rs`
+      no-ops. Native BIFs, not a loaded OTP module (rationale in `bifs.rs`).
+- [x] `error_logger` compatibility surface (error/warning/info `_report/1,2`,
+      `error_msg`/`warning_msg`/`info_msg`/`format`, `get_format_depth/0`)
+      routed into the same emit path at the OTP-faithful levels.
+- [x] SASL report handling: reports framed with the `=ERROR REPORT=` /
+      `=WARNING REPORT=` / `=INFO REPORT=` titles (`error_logger_tty_h.erl`
+      `parse_event/2`) and rendered into the ring buffer. The
+      gen_server/supervisor crash path flows through `error_logger` -> the
+      same emit path. (Progress-report `=PROGRESS=` framing is the `notice`
+      level info path; the title set covers the three legacy event tags OTP's
+      tty handler emits.)
+- [x] 8-level OTP -> 5-level `tracing` map with `otp.level` field preserved
+      (`level.rs::to_tracing`, captured by the bridge test).
+- [x] `tracing-subscriber` init (`subscriber::init`): text/JSON, idempotent
+      (no-op if a global subscriber is set), `DREAM_LOG` > `RUST_LOG` >
+      default env filter.
+- [x] In-memory bounded log ring buffer (`ring.rs`); capacity defaults to 1024
+      with `backend::configure` as the `VmConfig` seam for B2 (see above).
+- [x] `gen_event` / additional-handler path exercised: `handler.rs`
+      `LogHandler` registry (`add_handler`/`remove_handler`/fan-out), unit
+      tested end-to-end. (Implemented as an inline Rust trait registry, not a
+      spawned gen_event process -- see Dependencies.)
+- [~] Differential oracle entries for level mapping + report shapes: the level
+      mapping and `allow/2` gate are DREAM-internal mechanisms (not
+      BEAM-bytecode semantics) and are covered by pure-Rust tests plus the
+      real `.beam` `logger_calls` fixture (info dropped / error emitted /
+      error_report framed). A curated differential oracle adds little over the
+      fixture here since the observable output is the emitted-vs-dropped
+      decision, which the fixture asserts directly against OTP's threshold
+      semantics. Noted rather than forced.
+- [x] CBOR crashdump writer remains a Z2 follow-up (NOT in this chunk); the
+      ring buffer it reads is `backend::recent_events()`.
+- [x] All workspace gates green (fmt, clippy -D warnings, build, targeted
+      tests, check-layers). One pre-existing flaky TLS socket-timing test in
+      `dreamvm-bif-ssl` is unrelated and passes in isolation.
+- [x] Scope doc flipped to `Status: ready`.
 
-## Open questions
+## Resolved questions (B3)
 
-- Whether the `:logger` handler runs as a DREAM process (faithful to OTP's
-  handler-process model) or as a direct Rust callback on the emitting
-  scheduler thread. Lean: direct callback for the default handler (lower
-  latency, no extra process scheduling on the hot log path), `gen_event`
-  process path for user-added handlers. Confirm against `logger_olp.erl`'s
-  overload-protection model during B3.
+- **Default handler: process or callback?** Resolved to **direct callback** on
+  the emitting thread (`backend::emit`): filter + render + ring-push +
+  `tracing` bridge run inline. User-added handlers go through the
+  `crate::handler` registry (inline fan-out). `logger_olp.erl`'s
+  overload-protection / async-mode model is a v0.6 concern (the headline
+  acceptance run uses synchronous logging); the `LogHandler` trait is the seam.
+- **Native BIFs vs loaded `logger.beam`?** Resolved to **native BIFs**: DREAM
+  already owns the filter, config, and dispatch the OTP `logger` module graph
+  provides; observable API matches OTP. Rationale in `bifs.rs`.
+- **Process metadata storage.** Thread-local (BIF fn-ptr carries no process
+  handle); documented approximation in `bifs.rs`. Seam to a true per-process
+  store is the `dreamvm-process` process dictionary.

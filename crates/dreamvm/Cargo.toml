@@ -20,6 +20,7 @@ dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-term = { path = "../dreamvm-term" }

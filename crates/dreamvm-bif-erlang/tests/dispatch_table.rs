@@ -163,8 +163,11 @@ fn registry_has_expected_entry_count() {
     // Count is updated as BIFs are added; this anchors the value so unintentional
     // additions or removals are caught.  Update deliberately when adding new BIFs.
     //
-    // v0.4 G1d additions (+7): erlang:++/2, erlang:--/2, logger:allow/2,
-    // logger:macro_log/3,4,5, error_logger:get_format_depth/0.
+    // v0.4 G1d additions (+2): erlang:++/2, erlang:--/2.
+    // (logger:allow/2, logger:macro_log/3,4,5, and
+    // error_logger:get_format_depth/0 were here as v0.4 no-op stubs; they
+    // moved to the real `dreamvm-logging` backend in v0.5 B3, so they are no
+    // longer in this registry -- count dropped by 5, from 67 to 62.)
     // v0.4 G1e additions (+1): erlang:yield/0.
     // post-v0.4 data BIFs (+5): erlang:tuple_to_list/1, list_to_tuple/1,
     // size/1, byte_size/1, bit_size/1.
@@ -176,21 +179,19 @@ fn registry_has_expected_entry_count() {
     // erlang:error/2 (+1): error/1 with a stacktrace arglist arg.
     assert_eq!(
         BIF_REGISTRY.len(),
-        67,
+        62,
         "registry entry count changed; update this assertion if the change was intentional"
     );
 }
 
 #[test]
-fn registry_all_entries_are_erlang_or_logger_module() {
-    // v0.4 G1d: logger:* and error_logger:* stubs registered in the
-    // BIF table so they dispatch from `call_ext` without needing a
-    // user-loaded module. See `crate::logger_stub`.
-    // B.7: io:* formatting BIFs registered for the same reason. See
-    // `crate::io_format`.
+fn registry_all_entries_are_erlang_or_io_module() {
+    // The `erlang:*` BIFs plus the `io:*` formatting BIFs. logger:* and
+    // error_logger:* moved to the `dreamvm-logging` backend in v0.5 B3 and are
+    // no longer registered here. See `crate::io_format`.
     for entry in BIF_REGISTRY {
         assert!(
-            matches!(entry.module, "erlang" | "logger" | "error_logger" | "io"),
+            matches!(entry.module, "erlang" | "io"),
             "unexpected module on entry {}:{}/{}",
             entry.module,
             entry.function,
