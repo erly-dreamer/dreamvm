@@ -452,15 +452,27 @@ impl BlockingDistState {
             None => return Ok(()),
         };
         for event in conn.feed_bytes(&remainder) {
-            if let DistEvent::BadFrame { source } = event {
-                self.closed_signaled = true;
-                self.push_lifecycle(DistConnectionEvent::Closed);
-                self.event_queue.push_back(DistEvent::Closed {
-                    reason: NodeDownReason::ConnectionClosed,
-                });
-                return Err(source);
+            match event {
+                DistEvent::BadFrame { source } => {
+                    self.closed_signaled = true;
+                    self.push_lifecycle(DistConnectionEvent::Closed);
+                    self.event_queue.push_back(DistEvent::Closed {
+                        reason: NodeDownReason::ConnectionClosed,
+                    });
+                    return Err(source);
+                }
+                DistEvent::Tick => {
+                    // Count ticks from the remainder path the same way the
+                    // main read loop does (driver.rs:743-745) so that any Tick
+                    // in event_queue is pre-counted regardless of path.
+                    self.ticks_received += 1;
+                    self.push_lifecycle(DistConnectionEvent::TickReceived);
+                    self.event_queue.push_back(DistEvent::Tick);
+                }
+                other => {
+                    self.event_queue.push_back(other);
+                }
             }
-            self.event_queue.push_back(event);
         }
         Ok(())
     }

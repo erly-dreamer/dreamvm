@@ -217,7 +217,7 @@ impl AsyncAdapter for DistConnection {
 
         // Return any already-buffered events.
         if !self.state.event_queue.is_empty() {
-            return Ok(self.state.event_queue.drain(..).collect());
+            return Ok(self.state.drain_event_queue_counted());
         }
 
         let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;

@@ -250,6 +250,36 @@ impl TlsDistState {
         TlsDistTokioError::DecodeAfterHandshake(source)
     }
 
+    /// Drain `event_queue`, counting ticks and emitting `TickReceived`
+    /// lifecycle events for each. Returns the consumer-visible events.
+    ///
+    /// Used by `poll` so that ticks arriving via the remainder path (pipelined
+    /// bytes after the final handshake frame, pushed into `event_queue` by
+    /// `build_tls_connection`) are counted even when the early-return branch
+    /// is taken before any read happens.
+    pub(crate) fn drain_event_queue_counted(&mut self) -> Vec<DistEvent> {
+        let raw: Vec<DistEvent> = self.event_queue.drain(..).collect();
+        let mut out = Vec::with_capacity(raw.len());
+        for event in raw {
+            match event {
+                DistEvent::Tick => {
+                    self.ticks_received += 1;
+                    self.push_lifecycle(DistConnectionEvent::TickReceived);
+                    // Ticks are not surfaced to the consumer.
+                }
+                other => {
+                    if matches!(other, DistEvent::Closed { .. }) {
+                        self.closed_signaled = true;
+                    } else {
+                        self.messages_received += 1;
+                    }
+                    out.push(other);
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn is_peer_not_responding(&self) -> bool {
         self.last_read_at.elapsed() > self.net_ticktime
     }
@@ -508,7 +538,7 @@ impl AsyncAdapter for TlsDistConnection {
         }
 
         if !self.state.event_queue.is_empty() {
-            return Ok(self.state.event_queue.drain(..).collect());
+            return Ok(self.state.drain_event_queue_counted());
         }
 
         let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
@@ -596,5 +626,201 @@ pub(crate) async fn flush_tls_write_buf(
             Ok(())
         }
         Err(e) => Err(TlsDistTokioError::Write(e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use erly_erldist::{
+        DFlags, DistEvent, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
+        PeerInfo,
+    };
+    use erly_erldist_tokio::DistConnectionEvent;
+    use erly_symbols::NodeName;
+
+    use super::TlsDistState;
+
+    /// Run a sans-io initiator+acceptor handshake to completion and return
+    /// the `Connection` for each side. Used to build a `TlsDistState` with a
+    /// real state machine without needing a live network.
+    fn make_connection_pair() -> (erly_erldist::Connection, erly_erldist::Connection) {
+        let local_name = NodeName::parse("initiator@127.0.0.1").expect("valid");
+        let peer_name = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+        let cookie = "test_cookie";
+
+        let (initiator_hs, init_bytes) = Handshake::initiate(
+            HandshakeIdentity::new(
+                local_name.clone(),
+                1,
+                HandshakeRole::Initiator,
+                DFlags::default(),
+            ),
+            peer_name.clone(),
+            cookie,
+            0,
+            Framing::Packet4,
+        );
+        let acceptor_hs = Handshake::accept(
+            HandshakeIdentity::new(peer_name, 2, HandshakeRole::Acceptor, DFlags::default()),
+            cookie,
+            Framing::Packet4,
+        );
+
+        let mut to_acceptor: Vec<u8> = init_bytes;
+        let mut to_initiator: Vec<u8> = Vec::new();
+        let mut init_conn: Option<erly_erldist::Connection> = None;
+        let mut accept_conn: Option<erly_erldist::Connection> = None;
+
+        // Wrap in Option to allow consuming via into_connection_with_remainder.
+        let mut opt_initiator = Some(initiator_hs);
+        let mut opt_acceptor = Some(acceptor_hs);
+
+        for _ in 0..100 {
+            if let (true, Some(ref mut hs)) = (!to_acceptor.is_empty(), opt_acceptor.as_mut()) {
+                let events = hs.feed_bytes(&to_acceptor);
+                to_acceptor.clear();
+                let mut done = false;
+                for ev in events {
+                    match ev {
+                        HandshakeEvent::WriteBytes(b) => to_initiator.extend(b),
+                        HandshakeEvent::HandshakeComplete { .. } => done = true,
+                        _ => {}
+                    }
+                }
+                if done {
+                    let hs = opt_acceptor.take().unwrap();
+                    let (c, _) = hs
+                        .into_connection_with_remainder()
+                        .expect("acceptor handshake complete");
+                    accept_conn = Some(c);
+                }
+            }
+            if let (true, Some(ref mut hs)) = (!to_initiator.is_empty(), opt_initiator.as_mut()) {
+                let events = hs.feed_bytes(&to_initiator);
+                to_initiator.clear();
+                let mut done = false;
+                for ev in events {
+                    match ev {
+                        HandshakeEvent::WriteBytes(b) => to_acceptor.extend(b),
+                        HandshakeEvent::HandshakeComplete { .. } => done = true,
+                        _ => {}
+                    }
+                }
+                if done {
+                    let hs = opt_initiator.take().unwrap();
+                    let (c, _) = hs
+                        .into_connection_with_remainder()
+                        .expect("initiator handshake complete");
+                    init_conn = Some(c);
+                }
+            }
+            if init_conn.is_some() && accept_conn.is_some() {
+                break;
+            }
+        }
+
+        (
+            init_conn.expect("initiator connection not built"),
+            accept_conn.expect("acceptor connection not built"),
+        )
+    }
+
+    fn make_state(connection: erly_erldist::Connection) -> TlsDistState {
+        let peer_info = PeerInfo {
+            name: NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+            creation: 2,
+        };
+        TlsDistState::new(
+            connection,
+            peer_info,
+            DFlags::default(),
+            Duration::from_secs(60),
+            Duration::from_secs(15),
+            16 * 1024 * 1024,
+            50,
+            25,
+            Instant::now(),
+            NodeName::parse("initiator@127.0.0.1").expect("valid"),
+            1,
+        )
+    }
+
+    /// F-0003: a `DistEvent::Tick` in `event_queue` is counted in
+    /// `ticks_received` and emits a `TickReceived` lifecycle event when
+    /// drained via `drain_event_queue_counted`.
+    ///
+    /// Before the fix, `poll` used `event_queue.drain(..).collect()` without
+    /// tick accounting, so ticks that arrived via the handshake-remainder path
+    /// (pushed into `event_queue` by `build_tls_connection`) escaped counting.
+    #[test]
+    fn tick_in_event_queue_is_counted_on_drain() {
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+
+        // Drain the initial HandshakeBegin + HandshakeComplete lifecycle events.
+        state.drain_lifecycle_events();
+
+        // Inject a Tick directly into event_queue, simulating the remainder
+        // path in `build_tls_connection` (handshake.rs:559).
+        state.event_queue.push_back(DistEvent::Tick);
+        assert_eq!(state.ticks_received, 0, "baseline: no ticks counted yet");
+
+        let out = state.drain_event_queue_counted();
+
+        // Ticks are consumed (not surfaced to the consumer).
+        assert!(
+            out.is_empty(),
+            "Tick must not be surfaced to consumer; got: {out:?}"
+        );
+        assert_eq!(state.ticks_received, 1, "tick must be counted after drain");
+
+        let lifecycle = state.drain_lifecycle_events();
+        assert!(
+            lifecycle
+                .iter()
+                .any(|e| matches!(e, DistConnectionEvent::TickReceived)),
+            "TickReceived lifecycle event must be emitted; got: {lifecycle:?}"
+        );
+    }
+
+    /// F-0003: non-tick events in `event_queue` are surfaced to the consumer
+    /// and counted as `messages_received`.
+    #[test]
+    fn message_in_event_queue_is_surfaced_on_drain() {
+        use erly_erldist::DistEvent;
+        use erly_etf::Term;
+        use erly_symbols::{Atom, Pid};
+
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+        state.drain_lifecycle_events();
+
+        let from = Pid::new(
+            Atom::from_latin1(b"acceptor@127.0.0.1").expect("valid atom"),
+            1,
+            0,
+            2,
+        );
+        let msg = erly_erldist::DistMessage::RegSend {
+            from,
+            to_name: Atom::from_latin1(b"target").expect("valid atom"),
+            message: Term::Atom(Atom::from_latin1(b"hello").expect("valid atom")),
+            trace_token: None,
+        };
+
+        state
+            .event_queue
+            .push_back(DistEvent::Message(Box::new(msg)));
+        assert_eq!(state.messages_received, 0);
+
+        let out = state.drain_event_queue_counted();
+        assert_eq!(out.len(), 1, "message must be surfaced to consumer");
+        assert_eq!(state.messages_received, 1);
     }
 }

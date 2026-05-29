@@ -247,6 +247,36 @@ impl AsyncDistState {
         DistTokioError::DecodeAfterHandshake(source)
     }
 
+    /// Drain `event_queue`, counting ticks and emitting `TickReceived`
+    /// lifecycle events for each. Returns the consumer-visible events.
+    ///
+    /// Used by `poll` so that ticks arriving via the remainder path (pipelined
+    /// bytes after the final handshake frame, pushed into `event_queue` by
+    /// `build_dist_connection`) are counted even when the early-return branch
+    /// is taken before any read happens.
+    pub(crate) fn drain_event_queue_counted(&mut self) -> Vec<DistEvent> {
+        let raw: Vec<DistEvent> = self.event_queue.drain(..).collect();
+        let mut out = Vec::with_capacity(raw.len());
+        for event in raw {
+            match event {
+                DistEvent::Tick => {
+                    self.ticks_received += 1;
+                    self.push_lifecycle(DistConnectionEvent::TickReceived);
+                    // Ticks are not surfaced to the consumer.
+                }
+                other => {
+                    if matches!(other, DistEvent::Closed { .. }) {
+                        self.closed_signaled = true;
+                    } else {
+                        self.messages_received += 1;
+                    }
+                    out.push(other);
+                }
+            }
+        }
+        out
+    }
+
     /// Check if net_ticktime has expired (peer not responding).
     pub(crate) fn is_peer_not_responding(&self) -> bool {
         self.last_read_at.elapsed() > self.net_ticktime
