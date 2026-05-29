@@ -1801,18 +1801,35 @@ M, F, A, GL}` request, the responder replies
 `{badrpc, {'EXIT', {undef, [{M, F, A, []}]}}}` -- the exact term
 a real node returns when the function is not loaded
 (`rpc.erl:306-323`, `erpc:execute_call` on an undefined MFA) --
-so a peer blocked in `rpc:call` fails fast with a faithful
-`undef` instead of hanging until its timeout (rex always
-replies, `rpc.erl:173-204`). This is the minimal correct
-behaviour; a richer design -- a **consumer-supplied rex / RPC
-handler hook** (analogous to `SpawnHandler` per ADR 0023) that
-lets a consumer answer additional MFAs while `process_info`
-stays the built-in -- is the natural next step if a consumer
-needs to serve more than `process_info` over rex. Deferred
-until such a consumer surfaces: the API shape (sync reply vs
-deferred reply, per-MFA dispatch vs catch-all) wants a real
-workload to anchor it, and the `undef` reply keeps callers
-honest in the meantime.
+so a peer blocked in `rpc:call` fails fast instead of hanging
+until its timeout (rex always replies, `rpc.erl:173-204`).
+
+`undef` is the faithful term only for MFAs that genuinely do
+not exist. It is **semantically imprecise** for MFAs that *do*
+exist on a real node but erly simply has not implemented --
+`erlang:system_info/1`, `erlang:statistics/1`, and similar
+node-introspection BIFs. A real node would execute those and
+return a value; replying `{undef, [{erlang, system_info, ...}]}`
+falsely claims the function is undefined, which a caller cannot
+distinguish from a genuine `undef`. Fail-fast wins over hanging,
+but the reply lies about *why* it failed. This is an accepted
+imprecision for the minimal built-in, not a faithful answer.
+
+A richer design -- a **consumer-supplied rex / RPC handler
+hook** (analogous to `SpawnHandler` per ADR 0023) that lets a
+consumer answer additional MFAs while `process_info` stays the
+built-in -- is the natural next step if a consumer needs to
+serve more than `process_info` over rex. Beyond serving extra
+MFAs, the hook should let the consumer return *truthful*
+results and distinguish "unimplemented-by-erly" (the MFA exists
+on a real node; erly has no handler) from a genuine `undef`
+(the function does not exist anywhere), so the caller is not
+told a real function is undefined. Deferred until such a
+consumer surfaces: the API shape (sync reply vs deferred reply,
+per-MFA dispatch vs catch-all, and how the
+unimplemented-vs-undef distinction is signalled back) wants a
+real workload to anchor it, and the fail-fast `undef` reply
+keeps callers from hanging in the meantime.
 
 ## Out of scope
 
