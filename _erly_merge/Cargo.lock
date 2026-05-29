@@ -1577,6 +1577,7 @@ dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-etf",
+ "erly-io-lib",
  "erly-node-blocking",
  "erly-otp-harness",
  "erly-rpc",
@@ -1589,10 +1590,22 @@ name = "erly-io-host-tokio"
 version = "0.0.0"
 dependencies = [
  "erly-etf",
+ "erly-io-lib",
  "erly-node-tokio",
  "erly-symbols",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "erly-io-lib"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]

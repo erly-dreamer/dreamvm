@@ -2,7 +2,8 @@
 
 **Status:** anticipated (Wave 9 of the concurrency buildout)
 
-**Layer:** 8 (depends on `erly-node-blocking` at layer 7; ADR 0031)
+**Layer:** 8 (depends on `erly-node-blocking` at layer 7, ADR 0031; and on
+`erly-io-lib` at layer 2 for OTP-faithful format/write rendering)
 
 **Purpose:** `io_protocol` group-leader host for `erly-node-blocking`. `IoHost`
 registers a local pid as `group_leader` and handles inbound `io_protocol`
@@ -34,10 +35,14 @@ assertions).
   `Other(Term)`.
 - Wire encoding: charlist (list of codepoint integers) or binary; both decoded
   to Rust `String` via UTF-8 lossless conversion.
-- Formatted output shape: `{put_chars, unicode, io_lib, format | fwrite |
-  write, Args}` is treated as supported output. The host preserves the
-  supported reply semantics and provides a best-effort rendered string for the
-  sink.
+- Formatted output shape: `{put_chars, Enc, io_lib, format | fwrite, [Fmt,
+  Args]}` is rendered through `erly_io_lib::format` (the full
+  control-sequence set: `~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i
+  ~~ ~*`, field width / precision / pad-char / left-adjust modifiers, and the
+  `t` / `l` modifiers), and `{put_chars, Enc, io_lib, write, [Term]}` through
+  `erly_io_lib::write`. A render failure (arg-count or type mismatch, or a
+  format that is not decodable chardata) falls back to `IoRequest::Other` and a
+  `{error, request}` reply.
 - `{requests, [...]}` batch: decoded recursively; sink receives one `Requests`
   event. If any nested request is unsupported, the batch receives
   `{error, request}`.
@@ -58,9 +63,11 @@ assertions).
   registration. A consumer wanting per-pid group leaders would need the node
   to expose a `set_group_leader(pid, gl)` API. Trigger: a consumer with a
   multi-group-leader scenario files an issue.
-- **Structured formatting** (out-of-domain): `IoHost` does not interpret format
-  strings; it decodes the final rendered output that OTP's io library already
-  computed. Structured format-argument access is not available here.
+- **Structured format-argument access** (out-of-domain): the host renders the
+  formatted string via `erly_io_lib` and hands the sink the rendered text; it
+  does not expose the parsed format directives or the individual argument terms
+  to the sink as a structured value. A consumer wanting the raw `(Fmt, Args)`
+  pair would observe it as `IoRequest::Other`.
 - **Thread ownership** (out-of-domain): the host does not own or spawn threads.
 - **Terminal option semantics for `{setopts, ...}` / `{getopts, ...}`**
   (deferred): terminal option queries are not implemented. The host returns

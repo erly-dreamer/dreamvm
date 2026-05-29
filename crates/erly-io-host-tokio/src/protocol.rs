@@ -159,10 +159,14 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
     };
 
     let text = match function.as_str() {
+        // `{put_chars, Enc, io_lib, format|fwrite, [Fmt, Args]}` -- render via
+        // the full erly_io_lib control-sequence interpreter.
         "format" | "fwrite" if args.len() == 2 => match format_io_text(&args[0], &args[1]) {
             Some(text) => text,
             None => return IoRequest::Other(Term::Tuple(els.to_vec())),
         },
+        // `{put_chars, Enc, io_lib, write, [Term]}` -- render via io_lib:write.
+        "write" if args.len() == 1 => erly_io_lib::write(&args[0]),
         _ => return IoRequest::Other(Term::Tuple(els.to_vec())),
     };
 
@@ -172,19 +176,17 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
     }
 }
 
+/// Render `io_lib:format(Fmt, Args)` via [`erly_io_lib::format`].
+///
+/// `format` is OTP chardata (charlist or binary); `args` is a proper list of
+/// term arguments passed straight through to the interpreter. Returns `None`
+/// if the format is not decodable chardata, the args are not a proper list,
+/// or the render fails (arg-count / type mismatch) -- the caller then surfaces
+/// the request as [`IoRequest::Other`].
 fn format_io_text(format: &Term, args: &Term) -> Option<String> {
     let format = chardata_to_string(format)?;
-    if format == "~s" || format == "~s~n" {
-        let args = collect_proper_list(args)?;
-        if args.len() == 1 {
-            let mut text = chardata_to_string(&args[0])?;
-            if format.ends_with("~n") {
-                text.push('\n');
-            }
-            return Some(text);
-        }
-    }
-    None
+    let args = collect_proper_list(args)?;
+    erly_io_lib::format(&format, &args).ok()
 }
 
 fn decode_requests(els: &[Term]) -> IoRequest {

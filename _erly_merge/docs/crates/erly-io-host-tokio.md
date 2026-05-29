@@ -2,7 +2,8 @@
 
 **Status:** anticipated (Wave 9 of the concurrency buildout)
 
-**Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
+**Layer:** 8 (depends on `erly-node-tokio` at layer 7, ADR 0031; and on
+`erly-io-lib` at layer 2 for OTP-faithful format/write rendering)
 
 **Purpose:** Async counterpart of `erly-io-host-blocking`. `IoHost` registers a
 local pid as `group_leader` and handles inbound `io_protocol` messages from
@@ -37,10 +38,14 @@ consumer-chosen sink.
   binary as latin1 (each byte is a codepoint), not UTF-8, matching the
   wire encoding OTP sends when `dflag_unicode_io` is false
   (`stdlib/src/io.erl:1786-1789`).
-- Formatted output shape: `{put_chars, unicode, io_lib, format | fwrite,
-  Args}` is decoded when the format string is `"~s"` or `"~s~n"` with a
-  single string argument. All other format strings (e.g. `~p`, `~w`,
-  `~B`) and the `write` function reply `{error, request}`.
+- Formatted output shape: `{put_chars, Enc, io_lib, format | fwrite, [Fmt,
+  Args]}` is rendered through `erly_io_lib::format` (the full
+  control-sequence set: `~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i
+  ~~ ~*`, field width / precision / pad-char / left-adjust modifiers, and the
+  `t` / `l` modifiers), and `{put_chars, Enc, io_lib, write, [Term]}` through
+  `erly_io_lib::write`. A render failure (arg-count or type mismatch, or a
+  format that is not decodable chardata) falls back to `IoRequest::Other` and a
+  `{error, request}` reply.
 - Unsupported top-level and nested requests, including OTP 29's
   `{put_ansi, ...}`, are preserved for sink observability and replied to
   with `{error, request}`.
@@ -51,16 +56,15 @@ consumer-chosen sink.
 
 ### Out of scope
 
-- **Faithful `io_lib:format` / `io_lib:write` rendering** (deferred):
-  a full control-sequence interpreter covering `~p`, `~w`, field
-  width/precision, `~B`, `~t*` unicode directives, float formats, and
-  depth-limited term pretty-printing for `write`. This is a substantial
-  self-contained capability -- an `io_lib:format`-equivalent renderer --
-  that does not exist anywhere in the workspace yet. Only `~s`/`~s~n`
-  with a single string argument are rendered today; all other format
-  strings and `write` reply `{error, request}`. This is the headline gap
-  for logging-redirect fidelity. Trigger: when an `io_lib:format`
-  renderer is built (likely its own focused module or crate).
+- **Faithful `io_lib:format` / `io_lib:write` rendering** (implemented):
+  the full control-sequence interpreter is provided by `erly-io-lib` and
+  wired into the `{put_chars, _, io_lib, format | fwrite | write, _}` path.
+  Supported: `~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i ~~ ~*` with
+  field-width / precision / pad-char / left-adjust modifiers and the `t` / `l`
+  modifiers, plus `io_lib:write/1`. The single-line `~p`/`~P` pretty form is
+  faithful; the `~p`/`~P` multi-line column-breaking layout and `chars_limit`
+  soft truncation remain deferred in `erly-io-lib` itself (see
+  `docs/crates/erly-io-lib.md`), not in this host.
 - **`get_chars` / `get_until` / `get_line`** (deferred): input-mode io
   requests. Trigger: a consumer needing interactive REPL-style IO
   redirect.

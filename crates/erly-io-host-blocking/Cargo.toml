@@ -15,6 +15,7 @@ description = "io_protocol group-leader host for erly-node-blocking: receives pe
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
+erly-io-lib = { path = "../erly-io-lib" }
 thiserror.workspace = true
 
 [dev-dependencies]

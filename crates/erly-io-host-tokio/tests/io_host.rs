@@ -93,7 +93,9 @@ fn put_chars_format(text: &str) -> Term {
     ])
 }
 
-fn put_chars_unsupported_format() -> Term {
+/// `{put_chars, unicode, io_lib, format, ["~p", [Atom]]}` -- the full
+/// control-sequence set is now rendered via erly_io_lib (~p prints the atom).
+fn put_chars_p_format() -> Term {
     Term::Tuple(vec![
         Term::Atom(atom("put_chars")),
         Term::Atom(atom("unicode")),
@@ -103,7 +105,7 @@ fn put_chars_unsupported_format() -> Term {
             elements: vec![
                 Term::Binary(b"~p".to_vec()),
                 Term::List {
-                    elements: vec![Term::Atom(atom("not_rendered"))],
+                    elements: vec![Term::Atom(atom("rendered_atom"))],
                     tail: Box::new(Term::Nil),
                 },
             ],
@@ -112,6 +114,7 @@ fn put_chars_unsupported_format() -> Term {
     ])
 }
 
+/// `{put_chars, unicode, io_lib, write, [Term]}` -- rendered via io_lib:write.
 fn put_chars_write_mfa() -> Term {
     Term::Tuple(vec![
         Term::Atom(atom("put_chars")),
@@ -119,7 +122,10 @@ fn put_chars_write_mfa() -> Term {
         Term::Atom(atom("io_lib")),
         Term::Atom(atom("write")),
         Term::List {
-            elements: vec![Term::Atom(atom("not_rendered"))],
+            elements: vec![Term::Tuple(vec![
+                Term::SmallInteger(1),
+                Term::Atom(atom("two")),
+            ])],
             tail: Box::new(Term::Nil),
         },
     ])
@@ -269,33 +275,33 @@ async fn unsupported_top_level_request_replies_error_request() {
 }
 
 #[tokio::test]
-async fn unsupported_formatted_put_chars_replies_error_request() {
+async fn p_directive_format_put_chars_replies_ok() {
     let node = test_node();
-    let sink = SeenSink::default();
-    let seen = Arc::clone(&sink.seen);
+    let sink = CollectSink::default();
+    let texts = Arc::clone(&sink.texts);
     let mut io = IoHost::with_node(&node, sink).await.expect("host start");
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
-    let event = io_request_msg_from(from, mref.clone(), put_chars_unsupported_format());
+    let event = io_request_msg_from(from, mref.clone(), put_chars_p_format());
     io.handle_mailbox_event(event, &node).await.expect("handle");
 
-    assert_reply(&mut mailbox, &mref, error_request_term());
-    assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
+    assert_reply(&mut mailbox, &mref, ok_term());
+    assert_eq!(texts.lock().unwrap().as_slice(), &["rendered_atom"]);
 }
 
 #[tokio::test]
-async fn unsupported_write_mfa_replies_error_request() {
+async fn write_mfa_put_chars_replies_ok() {
     let node = test_node();
-    let sink = SeenSink::default();
-    let seen = Arc::clone(&sink.seen);
+    let sink = CollectSink::default();
+    let texts = Arc::clone(&sink.texts);
     let mut io = IoHost::with_node(&node, sink).await.expect("host start");
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), put_chars_write_mfa());
     io.handle_mailbox_event(event, &node).await.expect("handle");
 
-    assert_reply(&mut mailbox, &mref, error_request_term());
-    assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
+    assert_reply(&mut mailbox, &mref, ok_term());
+    assert_eq!(texts.lock().unwrap().as_slice(), &["{1,two}"]);
 }
 
 #[tokio::test]

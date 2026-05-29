@@ -15,6 +15,7 @@ description = "io_protocol group-leader host for erly-node-tokio: receives peer-
 erly-node-tokio = { path = "../erly-node-tokio" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
+erly-io-lib = { path = "../erly-io-lib" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
