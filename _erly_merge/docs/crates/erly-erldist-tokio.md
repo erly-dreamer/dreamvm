@@ -81,6 +81,11 @@ impl DistConnection {
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> DistConnectionStats;
     pub async fn health_check(&mut self) -> Result<(), DistTokioError>;
+    // Short-timeout poll for multi-peer drivers; the inbound read is clamped
+    // to `min(read_timeout, tick_interval)` so a quiet peer returns promptly.
+    // Ticks/deadline still run every call, so it must be polled at least once
+    // per tick interval to stay net-tick-alive.
+    pub async fn poll_with_timeout(&mut self, read_timeout: Duration) -> Result<Vec<DistEvent>, DistTokioError>;
     pub async fn close(self) -> Result<(), DistTokioError>;
 }
 

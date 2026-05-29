@@ -485,3 +485,144 @@ async fn health_check_failed_tick_send_records_send_net_tick_failed() {
         "expected PeerClosed {{ SendNetTickFailed }} on the lifecycle stream; got {lifecycle:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// poll_with_timeout: short-timeout poll for multi-peer drivers
+//
+// `poll_with_timeout(read_timeout)` clamps the inbound-read window to
+// `min(read_timeout, tick_interval)` so a quiet peer returns `Ok(vec![])`
+// promptly instead of blocking up to a full tick (~15 s by default). The tick
+// schedule and dead-peer deadline are wall-clock-driven and run on every call
+// regardless of the read window.
+// ---------------------------------------------------------------------------
+
+/// A short `poll_with_timeout` against a quiet peer returns `Ok(vec![])`
+/// inside the short window -- nowhere near a full tick interval.
+///
+/// The pair uses the default keepalive timing (net_ticktime 60 s,
+/// tick_intensity 4 -> tick_interval 15 s). With a 150 ms read timeout the
+/// call must return empty in well under a second; a regression that ignored
+/// the short window and blocked for a full tick would take ~15 s, blowing the
+/// generous 5 s wall-clock bound this test asserts.
+///
+/// Fail-when-reverted: if `poll_with_timeout` stopped clamping to the
+/// caller's window (e.g. delegated straight to `poll()`), the elapsed time
+/// would jump to ~one tick interval and the elapsed-bound assertion fails.
+#[tokio::test]
+async fn poll_with_timeout_quiet_peer_returns_empty_within_window() {
+    use std::time::Instant;
+
+    // server_conn is held but never polled: a quiet (silent) peer.
+    let (mut client_conn, _server_conn) = connect_and_accept().await;
+
+    let short = Duration::from_millis(150);
+    let started = Instant::now();
+    let events = client_conn
+        .poll_with_timeout(short)
+        .await
+        .expect("poll_with_timeout should not error on a quiet peer");
+    let elapsed = started.elapsed();
+
+    assert!(
+        events.is_empty(),
+        "quiet peer should yield no events; got {events:?}"
+    );
+    // tick_interval here is 15 s; the read window is 150 ms. Allow generous
+    // slack for CI scheduling jitter but stay far below a tick.
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "poll_with_timeout({short:?}) on a quiet peer took {elapsed:?}; \
+         expected to return inside its short window, not after a full tick"
+    );
+}
+
+/// A `poll_with_timeout` window longer than a tick is clamped to the tick
+/// interval: it gains nothing over `poll()` and never out-waits a tick.
+///
+/// The pair uses a 250 ms tick interval (net_ticktime 10 s / tick_intensity
+/// 40); net_ticktime stays at 10 s so the dead-peer deadline does not fire.
+/// Passing an absurdly large read timeout (10 minutes) must still return
+/// within roughly the 250 ms tick interval, because the read is internally
+/// clamped to `min(read_timeout, tick_interval)`.
+///
+/// Fail-when-reverted: drop the `read_timeout.min(tick_interval)` clamp and
+/// this call blocks for the full 10-minute window (the quiet peer never
+/// sends), tripping the wall-clock bound.
+#[tokio::test]
+async fn poll_with_timeout_clamps_window_to_tick_interval() {
+    use std::time::Instant;
+
+    // tick_interval = 10 s / 40 = 250 ms; net_ticktime = 10 s.
+    let (mut client_conn, _server_conn) =
+        connect_and_accept_with(Duration::from_secs(10), 40).await;
+
+    let huge = Duration::from_secs(600);
+    let started = Instant::now();
+    let events = client_conn
+        .poll_with_timeout(huge)
+        .await
+        .expect("poll_with_timeout should not error on a quiet peer");
+    let elapsed = started.elapsed();
+
+    assert!(
+        events.is_empty(),
+        "quiet peer should yield no events; got {events:?}"
+    );
+    // Clamped to the 250 ms tick interval; 5 s is generous CI slack while
+    // staying nowhere near the 600 s window an unclamped read would wait.
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "poll_with_timeout({huge:?}) took {elapsed:?}; expected the read \
+         window to be clamped to the ~250 ms tick interval"
+    );
+}
+
+/// Across repeated short `poll_with_timeout` calls spanning more than a tick
+/// interval, the keepalive tick still fires -- the tick bookkeeping is driven
+/// by wall-clock (`last_write_at.elapsed() >= tick_interval`) and is
+/// independent of the per-call read window.
+///
+/// The pair uses a 250 ms tick interval (net_ticktime 10 s / tick_intensity
+/// 40). We drive a tight loop of 50 ms short polls for ~800 ms (> 3 tick
+/// intervals). `stats().ticks_sent` is the observable: a quiet connection
+/// driven only through short polls must still have sent at least one tick by
+/// the end, proving the overdue-tick send runs regardless of the clamped read
+/// window.
+///
+/// Fail-when-reverted: if the tick schedule were gated on the read window
+/// (e.g. a tick only sent when the full read timeout elapsed), short 50 ms
+/// polls would never let a 250 ms tick come due and `ticks_sent` would stay
+/// at its post-handshake value.
+#[tokio::test]
+async fn poll_with_timeout_still_services_overdue_ticks() {
+    use std::time::Instant;
+
+    // tick_interval = 10 s / 40 = 250 ms; net_ticktime = 10 s (dead-peer
+    // deadline stays well clear of this ~800 ms test window).
+    let (mut client_conn, _server_conn) =
+        connect_and_accept_with(Duration::from_secs(10), 40).await;
+
+    let ticks_before = client_conn.stats().ticks_sent;
+
+    // Drive short polls for longer than three tick intervals. Each individual
+    // read window (50 ms) is far shorter than the 250 ms tick interval, so a
+    // tick can only fire if the tick schedule is independent of the window.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(800) {
+        let events = client_conn
+            .poll_with_timeout(Duration::from_millis(50))
+            .await
+            .expect("poll_with_timeout should not error on a quiet peer");
+        assert!(
+            events.is_empty(),
+            "quiet peer should yield no events; got {events:?}"
+        );
+    }
+
+    let ticks_after = client_conn.stats().ticks_sent;
+    assert!(
+        ticks_after > ticks_before,
+        "an overdue tick must fire across repeated short polls spanning \
+         > tick_interval; ticks_sent before={ticks_before}, after={ticks_after}"
+    );
+}
