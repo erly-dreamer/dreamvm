@@ -38,7 +38,7 @@ behind Phase 1. Read `~/dreamvm-post-v0.4.md` end-to-end on resume
 (Part 1 letter + completed-list + "Surfaced during the cleanup pass"
 section). No agents in flight; main is green.
 
-**LANDED this pass (~40 commits, all gated, preflight green):** every
+**LANDED this pass (49 commits, all gated, final preflight green):** every
 real bug and missing BIF closed -- erly drift fix; A.6 exact int/float;
 A.7/A.8; A.10/A.11 jit; F.3+A.2 (Ctx GAT, apply_fun unsafe + BifCtx
 gone, interp `forbid(unsafe_code)`, ETS ctx); B.4 name registry; B.8
@@ -54,14 +54,37 @@ ETS stress (C.5); behaviour failure tests (C.3 + C.4 partial); ETF
 DRIFT-1 fix (E.7); F.1 dispatch modularization; F.2 layer-8; timer
 wheel (A.4/A.5/F.4). Section G erly concerns handed off.
 
-**DEFERRED cosmetic/latent tail (need NOT block Phase 2; see the
-"Surfaced" + remaining sections of post-v0.4.md):** C.1/C.2 oracle
-entries; D.2/D.4/D.5/D.9/D.10 hygiene; E.1 REASON_CODE_MASK retro-audit;
-and the queued latent items -- timer idle-wakeup + timed-`receive`
-wall-clock advance, send_after, Term::nil(), phash2 fun/resource,
-remote-process stacktrace, F.1-remainder (call/msg/try/bin groups),
-Vm::load_bytes silent-replace, Signal::Down producer, timer ref
-counter. All MEDIUM-or-LOW; fold into v0.5 or do opportunistically.
+Also landed (the "address everything positive, even minor" pass):
+C.1 oracle entries (un-deferred via scheduler-driven oracle); D.2
+fixture rename; D.4 verified (DREAMVM_DEBUG_SCHED env-gated, clean);
+D.5 (g1d_sup_probe confirmed live); D.6/D.8 (stray debug eprintln
+removed + stale doc field-names fixed); D.9/D.10 (status audit clean +
+CHANGELOG); Term::nil(); send_after/3,4; io:format ~i/~t directives;
+get/put dual-reg documented (load-bearing for IR lowering); #44 JIT
+cache-key on canonical atom; verifies #5 (atom-packing safe) / #6
+(process_info dual-dispatch safe) / #9 (Pid+Ref roundtrip; Port
+deferred). 49 commits total since v0.4.0; final preflight green;
+2 ignored tests (both documented substrate gaps).
+
+**RESIDUAL (genuinely can't move cheaply now):**
+- **C.2** -- HO BIF oracle-driver extension (oracle entries for
+  maps:map/filter/fold/foreach). Meaty oracle-infra work; queued for a
+  fresh context window. The one addressable item deliberately deferred.
+- **E.1** -- REASON_CODE_MASK retro-audit; LOW / likely-moot (the mask
+  fix landed at G2-main, so any test depending on the old mask would
+  have been caught then). A quick confirm-only.
+- **Substrate-blocked v0.5** (need infra, not laziness): timer
+  idle-wakeup + timed-`receive` wall-clock (scheduler park loop);
+  remote-process stacktrace (per-proc saved stacks); `binary_to_term
+  [safe]` (multi-tenant); long-HO-BIF preemption/trapping + the full
+  apply_fun trampoline (>256 recursive closures); io:format
+  group-leader routing + `~p` pretty-print + `~g` tighten; Port
+  serialization (V4_PORT_EXT); supervisor max_restarts (cascade LOGIC
+  unverified -- the c4 test is one of the 2 ignored, blocked on
+  timed-receive); phash2 fun/resource; Signal::Down producer;
+  Vm::load_bytes silent-replace; timer ref counter; F.1-remainder
+  (no forcing function -- net-negative per simplicity.md).
+All recorded in post-v0.4.md; fold into the v0.5 plan.
 
 **Erly drift watch.** `../erly` changes under us; build breaks on
 upstream API drift (removed variants/new fields/changed sigs) are
