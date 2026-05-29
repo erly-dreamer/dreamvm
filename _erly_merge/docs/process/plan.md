@@ -153,11 +153,17 @@ when the peer name is unavailable.
   erly-crashdump, erly-etf, erly-trace-events, plus
   fprof's siblings. Remaining candidates wait for a non-test
   consumer.
-- **`erly-project-probe/gleam_demo` third-party drift.**
-  Committed `build/packages/glisten` uses `list.range/2`
-  which no longer exists in `gleam_stdlib`; filtered out by
-  `check-fixtures-compile` today. Needs an upstream-version-
-  pinned regeneration pass eventually. Not blocking.
+- **`erly-project-probe/gleam_demo` third-party drift.** *Resolved.*
+  A fetched (gitignored, not committed) `build/packages/glisten`
+  transitively uses `gleam/list.range`, removed from the pinned
+  `gleam_stdlib`. `check-fixtures-compile` now decides gleam-fixture
+  eligibility from committed metadata (`manifest.toml` / `gleam.toml`
+  deps), not the fetch-populated `build/packages/`, so a project
+  pulling any package beyond `gleam_stdlib` is skipped regardless of
+  fetch state -- the fixture exists to test dependency-metadata
+  parsing, not third-party compilation. No deps regeneration needed;
+  if `gleam_demo` ever needs to compile, its manifest can be re-pinned
+  to a `gleam_stdlib`-compatible closure as a separate task.
 - **Analysis substrate.** `erly-types` + `erly-spec-lower` +
   `erly-types-stdlib` are ready. The tier above (`erly-ir`,
   IR-callgraph, signature inference) is shaped-now / built-at-
