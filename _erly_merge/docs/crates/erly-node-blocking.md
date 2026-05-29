@@ -1650,6 +1650,19 @@ or not):
   deferred; the current process model does not mint
   outbound aliases, so no such inbound carrier arises in
   the exercised shape.
+- `DFLAG_ALTACT_SIG` (16#20 bsl 32) -- OTP-28+ alternative-
+  action signal API. erly-node-blocking advertises (it is in
+  `DFlags::default()` as part of `DFLAG_DIST_HOPEFULLY`;
+  `dflags.rs:399-405`). Inbound `DOP_ALTACT_SIG_SEND`
+  (op 37) is handled: the alias-targeted non-exit sub-case
+  routes to the hosted client's `Rpc` via `is_rpc_reply`
+  (modern OTP-28+ peers carry the alias reply this way), and
+  the Pid-targeted / Name-targeted sub-cases (both send-style
+  and exit-signal style) are dispatched the same as their
+  `Send` / `RegSend` / `Exit2` analogues. Alias-targeted
+  sub-cases that are not RPC replies are deferred (no alias
+  registry on the Rust side). Outbound op 37 is emitted by
+  `erly-rpc` when the peer negotiated the flag.
 
 Mode B vs Mode C difference:
 
@@ -1658,8 +1671,6 @@ Mode B vs Mode C difference:
 
 Not advertised:
 
-- `DFLAG_ALTACT_SIG` (16#20 bsl 32) -- OTP 27+ alternative-
-  action signal API. Deferred.
 - `DFLAG_NAME_ME` (16#02 bsl 32) -- dynamic node name
   request. Deferred per Open question 10.
 - `DFLAG_NATIVE_RECORDS` (16#40 bsl 32) -- OTP-side record
