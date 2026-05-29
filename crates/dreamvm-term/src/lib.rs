@@ -48,11 +48,13 @@ mod atom_index;
 mod bif_ref;
 mod float_fmt;
 mod identity;
+pub mod match_context;
 pub mod resource;
 mod term;
 
 pub use atom_index::AtomIndex;
 pub use bif_ref::{BifRef, BifResolver};
 pub use identity::{NodeName, Pid, Port, Ref};
+pub use match_context::{BinaryMatchContext, BitExtractError, FieldFlags};
 pub use resource::{ErasedResource, ResourceRef};
 pub use term::{FunClosure, FunKind, Repr, Term};

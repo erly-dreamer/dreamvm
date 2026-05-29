@@ -130,6 +130,13 @@ static BIGNUM_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/bignum_arith.beam"
 static FLOAT_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/float_arith.beam");
 
 // ---------------------------------------------------------------------------
+// v0.5 A1: real binary pattern matching.
+// Exercises bs_start_match3, the bs_match command interpreter, and bs_get_tail
+// on byte-aligned binaries (the HTTP/header/proc_lib parsing shape).
+// ---------------------------------------------------------------------------
+static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
+
+// ---------------------------------------------------------------------------
 // v0.4 G3: hot reload polish fixture.
 // Exercises code_change/3 callback via sys:suspend + sys:change_code +
 // sys:resume; validates the full gen_server system_code_change/4 chain.
@@ -238,6 +245,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // BigInt ETF-literal loader coverage.
+        "bin_match" => BIN_MATCH_BEAM,
         "bignum_literal" => BIGNUM_LITERAL_BEAM,
         // Arithmetic coverage: bignum promotion + bignum-to-bignum, floats.
         "bignum_arith" => BIGNUM_ARITH_BEAM,
@@ -310,6 +318,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "arith",
         "bignum_arith",
         "bignum_literal",
+        "bin_match",
         "compare",
         "cons_ops_test",
         "ets_basic_test",
@@ -431,8 +440,9 @@ mod tests {
         // + 1 G3 (g3_code_change_test) + 3 C3 (g3_cc_{error,exception,undef}_test)
         // + 2 C4 (g4_max_restart_{sup,driver})
         // + 1 bignum_literal (BigInt ETF-literal loader coverage)
-        // + 2 arithmetic coverage (bignum_arith, float_arith) = 53.
-        assert_eq!(names.len(), 53, "expected 53 fixtures; got {names:?}");
+        // + 2 arithmetic coverage (bignum_arith, float_arith)
+        // + 1 bin_match (v0.5 A1 binary pattern matching) = 54.
+        assert_eq!(names.len(), 54, "expected 54 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();

@@ -331,6 +331,15 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         Repr::NonValue => Err(EtfError::UnsupportedTermShape {
             reason: "NonValue sentinel must never be serialised",
         }),
+
+        // A binary match context is a transient internal interpreter value; it
+        // never escapes the binary-matching opcode sequence and is never sent
+        // over the distribution protocol. OTP's match context (ErlSubBits
+        // flagged ERL_SUB_BITS_FLAGS_MATCH_CONTEXT) is likewise not a term that
+        // can be ETF-encoded.
+        Repr::MatchContext(_) => Err(EtfError::UnsupportedTermShape {
+            reason: "binary match context must never be serialised",
+        }),
     }
 }
 

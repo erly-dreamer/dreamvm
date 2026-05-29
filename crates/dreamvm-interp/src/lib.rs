@@ -4474,36 +4474,53 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
-            // bs_start_match4 {fail, live, src, dst}
+            // bs_start_match3 / bs_start_match4 {fail, src, live, dst}
             //
-            // Binary match contexts are not yet implemented in dreamvm-term.
-            // Return UnsupportedInstruction so callers can detect the gap;
-            // full binary matching is a separate chunk.
+            // Build a binary match context from `src` (or reuse an existing
+            // context). Branches to `fail` if `src` is not a bitstring.
             // ------------------------------------------------------------------
-            Instruction::BsStartMatch4 { .. } => {
-                return Err(InterpError::UnsupportedInstruction {
-                    name: "bs_start_match4",
-                });
+            Instruction::BsStartMatch3 { fail, src, dst, .. } => {
+                dispatch::binary::start_match(process, &cur_module, *fail, src, *dst)?;
+            }
+            Instruction::BsStartMatch4 { fail, src, dst, .. } => {
+                dispatch::binary::start_match(process, &cur_module, *fail, src, *dst)?;
             }
 
             // ------------------------------------------------------------------
             // bs_get_tail {src, dst, live}
             //
-            // Binary match contexts not yet implemented; deferred.
+            // Bind the remaining bits of the match context as a sub-binary.
             // ------------------------------------------------------------------
-            Instruction::BsGetTail { .. } => {
-                return Err(InterpError::UnsupportedInstruction {
-                    name: "bs_get_tail",
-                });
+            Instruction::BsGetTail { src, dst, .. } => {
+                dispatch::binary::get_tail(process, src, *dst)?;
             }
 
             // ------------------------------------------------------------------
             // bs_match {fail, ctx, commands}
             //
-            // Binary match contexts not yet implemented; deferred.
+            // Run the command list against the match context; branch to `fail`
+            // on any mismatch.
             // ------------------------------------------------------------------
-            Instruction::BsMatch { .. } => {
-                return Err(InterpError::UnsupportedInstruction { name: "bs_match" });
+            Instruction::BsMatch {
+                fail,
+                ctx,
+                commands,
+            } => {
+                dispatch::binary::bs_match(process, &cur_module, *fail, ctx, commands)?;
+            }
+
+            // ------------------------------------------------------------------
+            // bs_get_position {ctx, dst, live} -- save the match position.
+            // ------------------------------------------------------------------
+            Instruction::BsGetPosition { ctx, dst, .. } => {
+                dispatch::binary::get_position(process, ctx, *dst)?;
+            }
+
+            // ------------------------------------------------------------------
+            // bs_set_position {ctx, pos} -- restore a saved match position.
+            // ------------------------------------------------------------------
+            Instruction::BsSetPosition { ctx, pos } => {
+                dispatch::binary::set_position(process, ctx, pos)?;
             }
 
             // ------------------------------------------------------------------

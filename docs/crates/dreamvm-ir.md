@@ -1,7 +1,7 @@
 # dreamvm-ir
 
 Status: ready
-Milestone: v0.2 (new opcodes for process model at C1); v0.4 (function_at_ip for stacktrace, G2-main)
+Milestone: v0.2 (new opcodes for process model at C1); v0.4 (function_at_ip for stacktrace, G2-main); v0.5 (A1 binary-match lowering: BsMatch command list, BsStartMatch3, BsGetPosition/BsSetPosition, BsMatchCommand + BsFieldFlags)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -139,6 +139,23 @@ directly.
   - `LabelOutOfRange { label: u32 }` -- a label reference in an
     instruction does not appear in `label_offsets`
   Derives `thiserror::Error`.
+
+### Binary-match lowering (v0.5 A1)
+
+- **`pub enum BsMatchCommand`** -- one command in a `bs_match` command
+  list, decoded from the flat operand sequence per
+  `resolve_bs_match_commands` (`lib/compiler/src/beam_disasm.erl:1462`):
+  `EnsureAtLeast`, `EnsureExactly`, `Integer`, `Binary` (size `Option<u64>`;
+  `None` = `all`), `Eq` (literal compare), `Skip`, `GetTail`
+  (`{Live, Unit, Dst}` per `beam_ssa_codegen.erl:2865`).
+- **`pub struct BsFieldFlags`** -- `little`/`signed`/`native`, decoded from
+  the raw `BSF_*` bitfield (`erl_bits.h:461-465`); the interpreter maps it
+  onto `dreamvm_term::FieldFlags`.
+- `Instruction::BsMatch` now carries `commands: Vec<BsMatchCommand>` (the
+  v0.4 stub discarded the command list). New `Instruction` variants:
+  `BsStartMatch3 { fail, src, live, dst }` (the form OTP 28 `.beam` files
+  emit), `BsGetPosition { ctx, dst, live }`, `BsSetPosition { ctx, pos }`.
+  `BsStartMatch4` and `BsGetTail` are unchanged in shape.
 
 ## Out of scope
 

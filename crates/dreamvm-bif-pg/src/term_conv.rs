@@ -197,6 +197,10 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
 
         // NonValue is an internal sentinel and must never be serialised.
         Repr::NonValue => Err(PgBifError::UnsupportedGroupShape("NonValue")),
+
+        // A binary match context is a transient internal interpreter value and
+        // must never be serialised.
+        Repr::MatchContext(_) => Err(PgBifError::UnsupportedGroupShape("MatchContext")),
     }
 }
 

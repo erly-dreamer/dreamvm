@@ -1,7 +1,7 @@
 # dreamvm-term
 
 Status: ready
-Milestone: v0.4 (Repr::Resource + Repr::BigInt + ErasedResource + ResourceRef; P1+P2; Repr::Fun A1c; Display G2-prep)
+Milestone: v0.4 (Repr::Resource + Repr::BigInt + ErasedResource + ResourceRef; P1+P2; Repr::Fun A1c; Display G2-prep); v0.5 (Repr::MatchContext + BinaryMatchContext for binary pattern matching, A1)
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -45,6 +45,15 @@ canonical identity remains in erly.
     exception (via `process.set_exception`) and the caller must
     propagate it. Must never appear in a mailbox, a live register
     that escapes the BIF-dispatch boundary, or ETF-encoded output.
+  - `MatchContext(Box<BinaryMatchContext>)` -- internal binary
+    pattern-match cursor (v0.5 A1); not a user-visible BEAM term.
+    Threaded through the `bs_start_match*` / `bs_match` / `bs_get_tail`
+    opcode sequence and discarded when matching completes. Like
+    `NonValue`, it must never appear in a mailbox, an escaping register,
+    or ETF-encoded output -- it mirrors OTP's `ErlSubBits` match context
+    (flagged `ERL_SUB_BITS_FLAGS_MATCH_CONTEXT`), which is opaque to
+    Erlang. `term_rank`/`Ord`/`Hash` treat it as a sentinel (panic on
+    rank/ordering; deterministic discriminant-only hash).
 - **`Term::NON_VALUE: Term`** -- associated constant; the canonical
   sentinel value (`Term(Repr::NonValue)`). The dispatch loop checks
   `Term::is_non_value()` after every BIF wrapper call.
@@ -79,6 +88,36 @@ canonical identity remains in erly.
   binary), extended with a deterministic tie-break (`Int < Float` on
   numeric equality; bit-pattern comparison for `±0.0`) to satisfy Rust's
   `Ord` contract. `Hash` is consistent with `=:=`.
+- **Named constructors** (v0.5 A1 widened the public surface):
+  `Term::int(i64)`, `Term::binary(Vec<u8>)`, `Term::match_context(..)`,
+  plus accessors `Term::as_binary() -> Option<&[u8]>`,
+  `Term::as_match_context()`, and `Term::as_match_context_mut()`. These
+  back binary pattern matching (`Term::binary` materialises extracted
+  sub-binaries; `Term::int` builds extracted integers).
+
+### Binary match context (v0.5 A1)
+
+- **`pub struct BinaryMatchContext`** (module `match_context`) -- a position
+  cursor over shared base bytes: `Arc<[u8]>` base + current bit offset +
+  total bit length. Built by `bs_start_match*`, advanced through a
+  `bs_match` command sequence, and discarded at match end. The base is
+  shared via `Arc<[u8]>` so the context and any sub-binaries it spawns alias
+  the original storage without copying, and without `unsafe`. Mirrors OTP's
+  `ErlSubBits` (`erl_bits.c:81`). Methods: `from_bytes`, `bits_remaining`,
+  `bit_pos`/`bit_len`/`set_bit_pos`, `get_integer`, `get_binary`,
+  `get_tail`, `skip`, `match_eq`.
+- **`pub struct FieldFlags`** -- decoded `BSF_*` field flags
+  (`little`/`signed`/`native`), per `erl_bits.h:461-465`. `native` resolves
+  to the host byte order at extraction time.
+- **`pub enum BitExtractError`** -- `NotEnoughBits` (maps to a match
+  failure / branch, per OTP's `THE_NON_VALUE` return) and `Unaligned` (a
+  non-byte-aligned binary/tail result DREAM's byte-granular `Repr::Binary`
+  cannot represent; see Deferred).
+
+  Integer extraction is bit-exact against `erts_bs_get_integer_2`
+  (`erl_bits.c:170`): MSB-first bit order, big-endian byte assembly,
+  little-endian byte reversal, two's-complement sign extension, and
+  promotion to `Repr::BigInt` for results outside `i64`.
 
 ## Out of scope
 
@@ -136,6 +175,20 @@ canonical identity remains in erly.
   *Engineering reason:* full representations require the heap
   layout that v0.2 ships; v0.1 factorial does not exercise maps
   or binaries.
+
+- **Bit-level binaries (bitstrings / non-byte-aligned sub-binaries).**
+  `Repr::Binary` is still byte-granular (`Vec<u8>`). Binary pattern
+  matching (v0.5 A1) tracks bit offsets *inside* `BinaryMatchContext` so
+  the extraction math is exact, but it can only materialise a sub-binary
+  result that is byte-aligned and a whole number of bytes; a
+  non-byte-aligned `binary`/`get_tail` result returns
+  `BitExtractError::Unaligned` (which the interpreter surfaces as
+  `UnsupportedInstruction` rather than wrong bytes). *Engineering reason:*
+  the bit-level heap-binary / refc-binary / sub-binary representation is
+  owned by the GC binary rework (the same work as binary construction,
+  chunk A2). The common HTTP/header/proc_lib/logger match shape
+  (`<<Len:16, Type:8, Rest/binary>>`) is byte-aligned and fully supported;
+  bitstring matching is a deliberate, documented deferral.
 
 ## Definition of done (v0.1)
 

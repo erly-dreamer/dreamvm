@@ -17,6 +17,7 @@
 //! in the main match. This keeps the extracted surface free of the loop's
 //! control-flow plumbing.
 
+pub(crate) mod binary;
 pub(crate) mod data;
 pub(crate) mod guards;
 pub(crate) mod maps;

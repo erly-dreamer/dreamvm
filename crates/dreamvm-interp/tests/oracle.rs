@@ -70,17 +70,18 @@ struct InterpOracleFile {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Parse an arg string as an integer Term.
+/// Parse an arg string into a Term.
 ///
-/// Only integer literals are supported. All current interp oracle entries
-/// use integer args; atom/list arg entries are not yet needed.
+/// Integer literals take the fast path; any other notation (atoms, tuples,
+/// lists, binaries) is parsed via the shared `parse_term_notation`. This lets
+/// binary-matching fixtures pass `<<...>>` arguments.
 fn parse_arg(s: &str) -> Term {
-    s.trim().parse::<i64>().map(Term::from).unwrap_or_else(|_| {
-        panic!(
-            "oracle arg {:?} is not a valid integer -- interp oracle supports integer args only",
-            s
-        )
-    })
+    let s = s.trim();
+    if let Ok(i) = s.parse::<i64>() {
+        return Term::from(i);
+    }
+    dreamvm_test_harness::parse_term_notation(s)
+        .unwrap_or_else(|e| panic!("oracle arg {s:?} failed to parse as a term: {e}"))
 }
 
 /// Convert an `InterpOracleEntry` to the shared `OracleEntry` schema for

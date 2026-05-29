@@ -1121,20 +1121,69 @@ pub enum Instruction {
 
     /// `bs_match {fail, ctx, commands}` -- multi-command binary pattern match.
     ///
-    /// Executes a list of match commands against the binary match context in
-    /// `ctx`.  Each command is a sub-operation (e.g. `ensure_at_least`,
-    /// `=:=`, integer extraction).  Branches to `fail` on any mismatch.
+    /// Executes a list of [`BsMatchCommand`]s against the binary match context
+    /// in `ctx`. Each command is a sub-operation (e.g. `ensure_at_least`,
+    /// `=:=`, integer extraction). Branches to `fail` on any mismatch.
     ///
-    /// At v0.4 binary match contexts are not yet implemented; the dispatch
-    /// arm returns `InterpError::UnsupportedInstruction`.
-    ///
-    /// OTP source: `erts/emulator/beam/emu/` -- `bs_match` is the OTP 25+
-    /// combined binary-match opcode (opcode 182).
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1102` -- `bs_match` is the
+    /// OTP 25+ combined binary-match opcode. The command list is decoded per
+    /// `lib/compiler/src/beam_disasm.erl:1462` (`resolve_bs_match_commands`).
     BsMatch {
         /// Failure label.
         fail: Label,
         /// The match context register.
         ctx: Operand,
+        /// The decoded command list, executed left-to-right.
+        commands: Vec<BsMatchCommand>,
+    },
+
+    /// `bs_start_match3 {fail, src, live, dst}` -- begin a binary match.
+    ///
+    /// The pre-OTP-26 start-match opcode. `bs_start_match4` lowers to this in
+    /// the loader (`ops.tab:1240-1246`), but some `.beam` files emit it
+    /// directly. Semantics match `bs_start_match4`: build a match context from
+    /// `src`, store in `dst`, branch to `fail` if `src` is not a bitstring.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1267` `i_bs_start_match3`.
+    BsStartMatch3 {
+        /// Failure label (or `Label::NO_FAIL`).
+        fail: Label,
+        /// Source binary operand.
+        src: Operand,
+        /// Live X-register count (GC hint).
+        live: u32,
+        /// Destination register for the new match context.
+        dst: Register,
+    },
+
+    /// `bs_get_position {ctx, dst, live}` -- save the match position.
+    ///
+    /// Stores the current bit offset of the match context in `ctx` into `dst`
+    /// as an opaque term (DREAM uses a small integer). Paired with
+    /// `bs_set_position` to backtrack or resume matching, including across
+    /// function boundaries.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1275` `i_bs_get_position`.
+    BsGetPosition {
+        /// The match-context register.
+        ctx: Operand,
+        /// Destination register for the saved position term.
+        dst: Register,
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+    },
+
+    /// `bs_set_position {ctx, pos}` -- restore a saved match position.
+    ///
+    /// Sets the bit offset of the match context in `ctx` to the position term
+    /// previously saved by `bs_get_position`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1277` `bs_set_position`.
+    BsSetPosition {
+        /// The match-context register.
+        ctx: Operand,
+        /// The saved-position operand.
+        pos: Operand,
     },
 
     // -----------------------------------------------------------------------
@@ -1348,6 +1397,121 @@ pub enum Instruction {
     ///
     /// OTP source: opcode 73 (`if_end/0`).
     IfEnd,
+}
+
+// ---------------------------------------------------------------------------
+// BsMatchCommand
+// ---------------------------------------------------------------------------
+
+/// One command in a `bs_match` command list.
+///
+/// The `bs_match` opcode (OTP 25+) folds a whole pattern-match sequence into
+/// a single instruction whose third operand is a list of these commands,
+/// executed left-to-right against the match context.
+///
+/// The decode mirrors `resolve_bs_match_commands`
+/// (`lib/compiler/src/beam_disasm.erl:1462-1480`). Commands `utf8`/`utf16`/
+/// `utf32` do not appear in the OTP 28 `bs_match` command set -- UTF segments
+/// are emitted as separate `bs_get_utf*` opcodes -- so they are not modelled
+/// here; see the scope doc's Deferred section.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BsMatchCommand {
+    /// `{ensure_at_least, Size, Unit}` -- fail unless at least `size` bits
+    /// (a multiple of `unit`) remain. OTP `i_bs_ensure_bits_unit`.
+    EnsureAtLeast {
+        /// Minimum bits required.
+        size: u64,
+        /// Unit (the size must be a multiple of this).
+        unit: u32,
+    },
+    /// `{ensure_exactly, Stride}` -- fail unless exactly `stride` bits remain.
+    /// OTP `i_bs_ensure_bits`.
+    EnsureExactly {
+        /// Exact number of bits that must remain.
+        stride: u64,
+    },
+    /// `{integer, Live, Flags, Size, Unit, Dst}` -- extract `size * unit` bits
+    /// as an integer into `dst`. OTP `i_bs_get_fixed_integer` /
+    /// `i_bs_extract_integer`.
+    Integer {
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Field flags (signed / endianness).
+        flags: BsFieldFlags,
+        /// Field size in units.
+        size: u64,
+        /// Bits per unit.
+        unit: u32,
+        /// Destination register.
+        dst: Register,
+    },
+    /// `{binary, Live, Flags, Size, Unit, Dst}` -- extract `size * unit` bits
+    /// as a sub-binary into `dst`. A `size` of `all` (`None`) extracts the
+    /// remaining bits. OTP `i_bs_get_fixed_binary` / `i_bs_get_binary_all2`.
+    Binary {
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Field flags (endianness; not meaningful for binaries but carried).
+        flags: BsFieldFlags,
+        /// Field size in units; `None` means "all remaining" (`all`).
+        size: Option<u64>,
+        /// Bits per unit.
+        unit: u32,
+        /// Destination register.
+        dst: Register,
+    },
+    /// `{'=:=', nil, Bits, Value}` -- read `bits` bits and require they equal
+    /// the literal `value`. OTP `i_bs_eq`.
+    Eq {
+        /// Number of bits to compare.
+        bits: u64,
+        /// Expected literal value.
+        value: i64,
+    },
+    /// `{skip, Stride}` -- advance the position by `stride` bits without
+    /// extracting. OTP `i_bs_skip`.
+    Skip {
+        /// Bits to skip.
+        stride: u64,
+    },
+    /// `{get_tail, Live, Unit, Dst}` -- bind the remaining bits as a sub-binary
+    /// into `dst`. The tail length must be a multiple of `unit` bits.
+    ///
+    /// OTP source: `beam_ssa_codegen.erl:2865` (`{get_tail,Live,Unit,Dst}`).
+    GetTail {
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Bits-per-unit; the remaining length must be a multiple of this.
+        unit: u32,
+        /// Destination register for the tail binary.
+        dst: Register,
+    },
+}
+
+/// Field flags for a `bs_match` integer/binary command.
+///
+/// Decoded from the raw `BSF_*` bitfield. OTP source:
+/// `erts/emulator/beam/erl_bits.h:461-465`. Carried into the interpreter,
+/// which maps it onto `dreamvm_term::FieldFlags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BsFieldFlags {
+    /// Little-endian (`BSF_LITTLE`).
+    pub little: bool,
+    /// Signed two's-complement (`BSF_SIGNED`).
+    pub signed: bool,
+    /// Native endianness (`BSF_NATIVE`).
+    pub native: bool,
+}
+
+impl BsFieldFlags {
+    /// Decode from the raw `BSF_*` bitfield.
+    pub fn from_bits(bits: u64) -> Self {
+        BsFieldFlags {
+            little: bits & 0x02 != 0,
+            signed: bits & 0x04 != 0,
+            native: bits & 0x10 != 0,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

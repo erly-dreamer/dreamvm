@@ -832,3 +832,114 @@ expected_value = "integer"
 #
 # OTP source: erts/emulator/beam/emu/msg_instrs.tab:329-384 (wait_timeout_*).
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# bin_match fixture: real binary pattern matching (chunk A1).
+#
+# Exercises bs_start_match3, the bs_match command interpreter (ensure_at_least,
+# ensure_exactly, integer big/little/signed, =:= literal compare, get_tail),
+# and bs_get_tail on byte-aligned binaries -- the HTTP/header/proc_lib shape.
+#
+# Verified against OTP 28.3 (erl -noshell, bin_match.beam on the pinned OTP):
+#   1> bin_match:parse_header(<<0,5,7,1,2,3>>).
+#   {5,7,<<1,2,3>>}
+#   2> bin_match:parse_header(<<1,255,42>>).
+#   {511,42,<<>>}
+#   3> bin_match:parse_header(<<1>>).
+#   nomatch
+#   4> bin_match:fixed_prefix(<<"GET /index">>).
+#   {get,<<"/index">>}
+#   5> bin_match:fixed_prefix(<<"POST data">>).
+#   {post,<<"data">>}
+#   6> bin_match:fixed_prefix(<<"HEAD x">>).
+#   other
+#   7> bin_match:sum_words(<<0,10,0,20>>).
+#   30
+#   8> bin_match:signed_byte(<<255>>).
+#   -1
+#   9> bin_match:signed_byte(<<127>>).
+#   127
+#   10> bin_match:little_word(<<1,0>>).
+#   1
+#   11> bin_match:little_word(<<0,1>>).
+#   256
+#
+# OTP source: erts/emulator/beam/erl_bits.c:170 (erts_bs_get_integer_2),
+# erts/emulator/beam/emu/ops.tab:1102 (bs_match).
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "bin_match_parse_header_full"
+fixture = "bin_match"
+function = "parse_header"
+args = ["<<0,5,7,1,2,3>>"]
+expected_value = "{5, 7, <<1,2,3>>}"
+
+[[entries]]
+name = "bin_match_parse_header_empty_tail"
+fixture = "bin_match"
+function = "parse_header"
+args = ["<<1,255,42>>"]
+expected_value = "{511, 42, <<>>}"
+
+[[entries]]
+name = "bin_match_parse_header_too_short"
+fixture = "bin_match"
+function = "parse_header"
+args = ["<<1>>"]
+expected_value = "nomatch"
+
+[[entries]]
+name = "bin_match_fixed_prefix_get"
+fixture = "bin_match"
+function = "fixed_prefix"
+args = ["<<\"GET /index\">>"]
+expected_value = "{get, <<\"/index\">>}"
+
+[[entries]]
+name = "bin_match_fixed_prefix_post"
+fixture = "bin_match"
+function = "fixed_prefix"
+args = ["<<\"POST data\">>"]
+expected_value = "{post, <<\"data\">>}"
+
+[[entries]]
+name = "bin_match_fixed_prefix_other"
+fixture = "bin_match"
+function = "fixed_prefix"
+args = ["<<\"HEAD x\">>"]
+expected_value = "other"
+
+[[entries]]
+name = "bin_match_sum_words"
+fixture = "bin_match"
+function = "sum_words"
+args = ["<<0,10,0,20>>"]
+expected_value = "30"
+
+[[entries]]
+name = "bin_match_signed_byte_negative"
+fixture = "bin_match"
+function = "signed_byte"
+args = ["<<255>>"]
+expected_value = "-1"
+
+[[entries]]
+name = "bin_match_signed_byte_positive"
+fixture = "bin_match"
+function = "signed_byte"
+args = ["<<127>>"]
+expected_value = "127"
+
+[[entries]]
+name = "bin_match_little_word_one"
+fixture = "bin_match"
+function = "little_word"
+args = ["<<1,0>>"]
+expected_value = "1"
+
+[[entries]]
+name = "bin_match_little_word_256"
+fixture = "bin_match"
+function = "little_word"
+args = ["<<0,1>>"]
+expected_value = "256"

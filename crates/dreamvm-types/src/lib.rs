@@ -202,6 +202,9 @@ pub fn classify(term: &Term) -> Type {
         Repr::Binary(_) => Type::Binary,
         // NonValue is not a BEAM value; map to None (the empty type).
         Repr::NonValue => Type::None,
+        // A binary match context is an internal interpreter value, never a
+        // BEAM value the type lattice classifies. Map to None.
+        Repr::MatchContext(_) => Type::None,
     }
 }
 

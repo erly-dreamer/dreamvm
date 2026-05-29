@@ -576,10 +576,10 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
             // See the module docs and the ignored oracle entries.
             h.uint32_hash(0, HCONST);
         }
-        Repr::NonValue => {
-            // NON_VALUE is an internal sentinel and never a user term; if it
-            // reaches here it is a dispatch bug. Hash it deterministically
-            // rather than panic inside a BIF body.
+        Repr::NonValue | Repr::MatchContext(_) => {
+            // NON_VALUE and a binary match context are internal sentinels,
+            // never user terms; if one reaches here it is a dispatch bug. Hash
+            // deterministically rather than panic inside a BIF body.
             h.uint32_hash(0, HCONST);
         }
     }

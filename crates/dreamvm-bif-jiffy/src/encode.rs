@@ -88,12 +88,13 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
         Repr::BigInt(n) => Err(jiffy_error::invalid_ejson(Term(Repr::BigInt(n)))),
         // Fun: not JSON-serialisable (no representation for a closure).
         Repr::Fun(f) => Err(jiffy_error::invalid_ejson(Term(Repr::Fun(f)))),
-        // Ref, Port, Pid, Resource, NonValue: no JSON representation.
+        // Ref, Port, Pid, Resource, NonValue, MatchContext: no JSON representation.
         other @ (Repr::Ref(_)
         | Repr::Port(_)
         | Repr::Resource(_)
         | Repr::Pid(_)
-        | Repr::NonValue) => Err(jiffy_error::invalid_ejson(Term(other))),
+        | Repr::NonValue
+        | Repr::MatchContext(_)) => Err(jiffy_error::invalid_ejson(Term(other))),
     }
 }
 

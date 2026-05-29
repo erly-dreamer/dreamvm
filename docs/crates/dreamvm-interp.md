@@ -1,7 +1,7 @@
 # dreamvm-interp
 
 Status: ready
-Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx)
+Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -454,8 +454,62 @@ in `dreamvm-ir::lower`, and a dispatch arm in the `dispatch_loop`.
   `recv_marker_clear`, `recv_marker_reserve`, `recv_marker_use` (all
   no-ops; selective-receive marker optimisation deferred), `test_arity`
   (tuple arity guard), `bs_get_tail`, `bs_match`, `bs_start_match4`
-  (binary match stubs: load cleanly, return `UnsupportedInstruction` at
-  runtime; full binary matching deferred pending `BinaryMatchContext` term).
+  (binary match stubs at v0.4; **real implementation landed at v0.5 A1**
+  -- see below).
+
+### v0.5 A1: real binary pattern matching (consume/match side)
+
+Binary pattern matching is implemented in `dispatch::binary`. The match
+context is `dreamvm_term::BinaryMatchContext` (`Repr::MatchContext`):
+shared base bytes (`Arc<[u8]>`) + current bit offset + total bit length.
+Construction (`bs_create_bin`) is a **separate** chunk and is not in scope
+here.
+
+Opcodes implemented:
+- `bs_start_match3` / `bs_start_match4` -- build a match context from a
+  binary (or reuse an existing one for the `resume` case); branch to `fail`
+  on a non-bitstring. OTP `erts_bs_start_match_3` (`erl_bits.c:81`). OTP 28
+  `.beam` files emit `bs_start_match3` directly (the loader lowers
+  `bs_start_match4` to it); both forms are handled.
+- `bs_match` -- the OTP 25+ combined opcode. Its third operand is a command
+  list, decoded in `dreamvm-ir` into typed `BsMatchCommand`s and executed
+  left-to-right against a clone of the context, committing the advanced
+  context and extracted register writes only on full success (so a failed
+  match branches to `fail` with nothing committed -- BEAM-faithful because
+  the leading `ensure_*` command checks length before any advance).
+  Commands landed: `ensure_at_least`, `ensure_exactly`, `integer`
+  (signed/unsigned, big/little/native endian, size, unit -> i64/BigInt per
+  OTP `erts_bs_get_integer_2`, `erl_bits.c:170`), `binary` (fixed size +
+  `all`), `=:=` (literal big-endian compare), `skip`, `get_tail`.
+- `bs_get_tail` -- standalone tail extraction (proc_lib emits this lone).
+- `bs_get_position` / `bs_set_position` -- save/restore the bit offset as a
+  small integer (backtracking / cross-function resume).
+
+**Deferred (with engineering reason):**
+- **Non-byte-aligned binary/tail results.** DREAM's `Repr::Binary` is
+  byte-granular (`Vec<u8>`); it cannot represent a bitstring whose length is
+  not a whole number of bytes or a sub-binary starting at a non-byte-aligned
+  bit offset. The bit-extraction *math* is exact (sub-byte integer fields
+  work), but a `binary`/`get_tail` command that would produce a
+  non-byte-aligned result raises `UnsupportedInstruction` rather than
+  returning wrong bytes. *Engineering reason:* the bit-level
+  heap-binary/sub-binary representation is owned by the GC binary rework
+  (the same work as binary construction, chunk A2); the common
+  HTTP/header/proc_lib/logger shape (`<<Len:16, Type:8, Rest/binary>>`) is
+  byte-aligned and fully supported.
+- **`utf8`/`utf16`/`utf32` match segments.** These do *not* appear in the
+  OTP 28 `bs_match` command set -- the compiler emits separate
+  `bs_get_utf8`/`bs_get_utf16`/`bs_get_utf32` opcodes for them. Those
+  opcodes are not yet lowered or dispatched. *Engineering reason:* they are
+  distinct opcodes with their own decode/dispatch, not part of the
+  `bs_match` command list this chunk owns; they land when a fixture forces
+  them (no proc_lib/logger/HTTP-header path observed needs UTF extraction in
+  a match). `test_tail` / `test_unit` are likewise folded by the compiler
+  into `ensure_exactly` / `ensure_at_least` before bytecode emission, so
+  they never appear as standalone `bs_match` commands in OTP 28 output.
+- **Float-in-match (`bs_get_float2`).** Separate opcode, not a `bs_match`
+  command; deferred with the UTF segments. *Engineering reason:* no current
+  blocker path extracts a float from a binary match.
 
 | Opcode                | What it does                                                   | OTP module that needs it           |
 | --------------------- | -------------------------------------------------------------- | ---------------------------------- |
@@ -567,8 +621,12 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   enumerated from OTP behaviour modules landed (A1a: 14 opcodes;
   A1b: 7 + bonus; A1c: 5 opcodes + apply_fun; A1d: 8 opcodes).
   Binary matching stubs (`bs_match`, `bs_start_match4`, `bs_get_tail`)
-  load cleanly but return `UnsupportedInstruction` at runtime; full
-  binary matching defers to v0.5 pending `BinaryMatchContext` term.
+  loaded cleanly at v0.4 but returned `UnsupportedInstruction` at runtime.
+  RESOLVED at v0.5 A1: real binary pattern matching landed (the
+  `BinaryMatchContext` term + the `bs_match` command interpreter +
+  `bs_start_match3/4`, `bs_get_tail`, `bs_get/set_position`). See the
+  "v0.5 A1: real binary pattern matching" section above for what landed
+  and what is deferred (non-byte-aligned results, UTF segments).
 - **Remote-process stacktrace stubbed** (A.9 residual). `process_info(Pid,
   current_stacktrace)` returns real frames for self / the running process
   but a stub for a remote pid. *Engineering reason:* reading another
@@ -592,9 +650,11 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   wall-clock substrate gap (see `dreamvm-sched.md`); the ignore masks the
   unverified cascade correctness. v0.5.
 - **`dispatch_loop` modularization remainder** (F.1 residual). Guards /
-  maps / data opcode groups are extracted into submodules; the call /
-  message / try-catch / binary groups plus `is_function2` /
-  `select_tuple_arity` remain in the main match because they thread
-  `raise_exc!` / `cur_module` control flow. *Engineering reason:* no
-  forcing function; finishing the split for its own sake is net-negative
-  per simplicity.md. Continue when a v0.5 opcode addition forces it.
+  guards / maps / data / binary opcode groups are extracted into
+  submodules (`dispatch::{guards,maps,data,binary}`; the binary group
+  landed at v0.5 A1). The call / message / try-catch groups plus
+  `is_function2` / `select_tuple_arity` remain in the main match because
+  they thread `raise_exc!` / `cur_module` control flow. *Engineering
+  reason:* no forcing function; finishing the split for its own sake is
+  net-negative per simplicity.md. Continue when a v0.5 opcode addition
+  forces it.

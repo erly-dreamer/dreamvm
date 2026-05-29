@@ -12,8 +12,8 @@ use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
 
 use crate::{
-    AtomLowerer, DreamModule, ExtFunc, FunctionIr, Instruction, IrError, Label, Operand, Register,
-    term_nil,
+    AtomLowerer, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FunctionIr, Instruction,
+    IrError, Label, Operand, Register, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -130,6 +130,7 @@ fn check_label_refs(
             | Instruction::PutMapExact { fail, .. }
             | Instruction::Catch { fail, .. }
             | Instruction::Try { fail, .. }
+            | Instruction::BsStartMatch3 { fail, .. }
             | Instruction::BsStartMatch4 { fail, .. }
             | Instruction::BsMatch { fail, .. }
             | Instruction::TestArity { fail, .. } => std::slice::from_ref(fail),
@@ -1504,37 +1505,37 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
-        // bs_start_match4/4 -- begin a binary match context.
+        // bs_start_match3/4 + bs_start_match4/4 -- begin a binary match context.
         //
-        // Operands: [Fail, U(live), Src, Dst].
-        //   - Fail: label to branch to on type mismatch, or an atom
-        //     `no_fail` (Atom(Some("no_fail"))) / `resume` (Atom(Some("resume")))
-        //     as a hint that no branch is needed.
-        //   - Live: live X-register count (GC hint; ignored at v0.4).
-        //   - Src: source binary or existing match context.
-        //   - Dst: destination register for the new match context.
+        // bs_start_match3 raw operands: [Fail, Src, U(live), Dst].
+        //   OTP source: erts/emulator/beam/emu/ops.tab:1246 (bs_start_match3
+        //   Fail Bin Live Ctx). This is the form OTP 28 emits in .beam files;
+        //   bs_start_match4 lowers to it at load time, so the .beam carries the
+        //   3-form directly.
         //
-        // OTP source: erts/emulator/beam/emu/ops.tab bs_start_match4.
-        // At v0.4 dispatch returns UnsupportedInstruction (no BinaryMatchContext).
+        // bs_start_match4 raw operands: [Fail, U(live), Src, Dst].
+        //   OTP source: erts/emulator/beam/emu/ops.tab:1240 (bs_start_match4
+        //   Fail Live Src Ctx). Handled for completeness.
+        //
+        // Fail may be an atom (`no_fail` / `resume`) instead of a label; both
+        // mean "no branch" -- the compiler proved Src is a bitstring.
         // ------------------------------------------------------------------
+        "bs_start_match3" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = lower_bs_fail(op, args, 0)?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let live = require_u(op, args, 2, "live")?;
+            let dst = require_dst_reg(op, args, 3, "dst")?;
+            out.push(Instruction::BsStartMatch3 {
+                fail,
+                src,
+                live,
+                dst,
+            });
+        }
         "bs_start_match4" => {
             expect_arg_count(op, args, 4)?;
-            // Arg 0 is either a Label(n) or an Atom (no_fail / resume hint).
-            // Both are valid; treat atoms as Label::NO_FAIL.
-            let fail = match get_arg(op, args, 0, "fail")? {
-                DisasmOperand::Label(n) => Label(*n),
-                DisasmOperand::Atom(_) => Label::NO_FAIL,
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "fail",
-                        &format!(
-                            "expected Label or Atom for bs_start_match4 fail, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
+            let fail = lower_bs_fail(op, args, 0)?;
             let live = require_u(op, args, 1, "live")?;
             let src = lower_operand(op, args, 2, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
@@ -1549,10 +1550,9 @@ fn lower_instruction_into(
         // ------------------------------------------------------------------
         // bs_get_tail/3 -- extract remaining binary tail from a match context.
         //
-        // Operands: [Src, Dst, U(live)].
+        // Raw operands: [Src, Dst, U(live)].
         //
         // OTP source: erts/emulator/beam/emu/bs_instrs.tab i_bs_get_tail.
-        // At v0.4 dispatch returns UnsupportedInstruction.
         // ------------------------------------------------------------------
         "bs_get_tail" => {
             expect_arg_count(op, args, 3)?;
@@ -1563,22 +1563,63 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_get_position/3 -- save the current match position into a register.
+        // Raw operands: [Ctx, Dst, U(live)].
+        // OTP source: erts/emulator/beam/emu/ops.tab:1275 i_bs_get_position.
+        // ------------------------------------------------------------------
+        "bs_get_position" => {
+            expect_arg_count(op, args, 3)?;
+            let ctx = lower_operand(op, args, 0, "ctx", atom_table)?;
+            let dst = require_dst_reg(op, args, 1, "dst")?;
+            let live = require_u(op, args, 2, "live")?;
+            out.push(Instruction::BsGetPosition { ctx, dst, live });
+        }
+
+        // ------------------------------------------------------------------
+        // bs_set_position/2 -- restore a saved match position.
+        // Raw operands: [Ctx, Pos].
+        // OTP source: erts/emulator/beam/emu/ops.tab:1277 bs_set_position.
+        // ------------------------------------------------------------------
+        "bs_set_position" => {
+            expect_arg_count(op, args, 2)?;
+            let ctx = lower_operand(op, args, 0, "ctx", atom_table)?;
+            let pos = lower_operand(op, args, 1, "pos", atom_table)?;
+            out.push(Instruction::BsSetPosition { ctx, pos });
+        }
+
+        // ------------------------------------------------------------------
         // bs_match/3 -- multi-command binary pattern match (OTP 25+ opcode).
         //
-        // Operands: [Fail, Ctx, List(commands)].
-        //   - Fail: failure label.
-        //   - Ctx: match context register.
-        //   - Commands: z=1 list of match sub-commands (ignored at v0.4).
+        // Raw operands: [Fail, Ctx, List(commands)]. The command list is a
+        // flat operand sequence; each command begins with an atom selector.
         //
-        // At v0.4 dispatch returns UnsupportedInstruction.
+        // OTP source: erts/emulator/beam/emu/ops.tab:1102 bs_match; command
+        // decode mirrors lib/compiler/src/beam_disasm.erl:1462
+        // (resolve_bs_match_commands).
         // ------------------------------------------------------------------
         "bs_match" => {
             expect_arg_count(op, args, 3)?;
             let fail = require_label(op, args, 0, "fail")?;
             let ctx = lower_operand(op, args, 1, "ctx", atom_table)?;
-            // Arg 2 is the command list; consumed to complete the parse but not
-            // represented in the IR (dispatch is stubbed out at v0.4).
-            out.push(Instruction::BsMatch { fail, ctx });
+            let cmd_list = match get_arg(op, args, 2, "commands")? {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "commands",
+                        &format!(
+                            "expected List for bs_match commands, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            let commands = lower_bs_match_commands(op, cmd_list)?;
+            out.push(Instruction::BsMatch {
+                fail,
+                ctx,
+                commands,
+            });
         }
 
         // ------------------------------------------------------------------
@@ -1742,6 +1783,290 @@ fn lower_instruction_into(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Binary-match lowering helpers
+// ---------------------------------------------------------------------------
+
+/// Lower a `bs_start_match*` fail operand: a `Label`, or an atom
+/// (`no_fail` / `resume`) which means "no branch" -> [`Label::NO_FAIL`].
+fn lower_bs_fail(op: Opcode, args: &[DisasmOperand], pos: usize) -> Result<Label, IrError> {
+    match get_arg(op, args, pos, "fail")? {
+        DisasmOperand::Label(n) => Ok(Label(*n)),
+        DisasmOperand::Atom(_) => Ok(Label::NO_FAIL),
+        other => Err(mismatch(
+            op,
+            "fail",
+            &format!(
+                "expected Label or Atom for bs_start_match fail, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+    }
+}
+
+/// Decode the flat `bs_match` command list into typed [`BsMatchCommand`]s.
+///
+/// The list is a flat operand sequence; each command begins with an atom
+/// selector that determines how many of the following operands it consumes.
+/// Mirrors `resolve_bs_match_commands`
+/// (`lib/compiler/src/beam_disasm.erl:1462-1480`).
+fn lower_bs_match_commands(
+    op: Opcode,
+    items: &[DisasmOperand],
+) -> Result<Vec<BsMatchCommand>, IrError> {
+    let mut cmds = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let selector = match &items[i] {
+            DisasmOperand::Atom(Some(a)) => a.to_string(),
+            other => {
+                return Err(mismatch(
+                    op,
+                    "bs_match command",
+                    &format!(
+                        "expected atom selector, got {:?}",
+                        std::mem::discriminant(other)
+                    ),
+                ));
+            }
+        };
+        i += 1;
+        match selector.as_str() {
+            // {ensure_at_least, Size, Unit}
+            "ensure_at_least" => {
+                let size = bs_u64(op, items, i, "ensure_at_least size")?;
+                let unit = bs_u32(op, items, i + 1, "ensure_at_least unit")?;
+                i += 2;
+                cmds.push(BsMatchCommand::EnsureAtLeast { size, unit });
+            }
+            // {ensure_exactly, Stride}
+            "ensure_exactly" => {
+                let stride = bs_u64(op, items, i, "ensure_exactly stride")?;
+                i += 1;
+                cmds.push(BsMatchCommand::EnsureExactly { stride });
+            }
+            // {integer, Live, Flags, Size, Unit, Dst}
+            "integer" => {
+                let live = bs_u32(op, items, i, "integer live")?;
+                let flags = bs_flags(op, items, i + 1, "integer flags")?;
+                let size = bs_u64(op, items, i + 2, "integer size")?;
+                let unit = bs_u32(op, items, i + 3, "integer unit")?;
+                let dst = bs_reg(op, items, i + 4, "integer dst")?;
+                i += 5;
+                cmds.push(BsMatchCommand::Integer {
+                    live,
+                    flags,
+                    size,
+                    unit,
+                    dst,
+                });
+            }
+            // {binary, Live, Flags, Size, Unit, Dst}; Size may be `all` (atom).
+            "binary" => {
+                let live = bs_u32(op, items, i, "binary live")?;
+                let flags = bs_flags(op, items, i + 1, "binary flags")?;
+                let size = bs_size_or_all(op, items, i + 2, "binary size")?;
+                let unit = bs_u32(op, items, i + 3, "binary unit")?;
+                let dst = bs_reg(op, items, i + 4, "binary dst")?;
+                i += 5;
+                cmds.push(BsMatchCommand::Binary {
+                    live,
+                    flags,
+                    size,
+                    unit,
+                    dst,
+                });
+            }
+            // {'=:=', nil, Bits, Value}
+            "=:=" => {
+                // items[i] is the `nil` live placeholder; skip it.
+                let bits = bs_u64(op, items, i + 1, "=:= bits")?;
+                let value = bs_i64(op, items, i + 2, "=:= value")?;
+                i += 3;
+                cmds.push(BsMatchCommand::Eq { bits, value });
+            }
+            // {skip, Stride}
+            "skip" => {
+                let stride = bs_u64(op, items, i, "skip stride")?;
+                i += 1;
+                cmds.push(BsMatchCommand::Skip { stride });
+            }
+            // {get_tail, Live, Unit, Dst}
+            "get_tail" => {
+                let live = bs_u32(op, items, i, "get_tail live")?;
+                let unit = bs_u32(op, items, i + 1, "get_tail unit")?;
+                let dst = bs_reg(op, items, i + 2, "get_tail dst")?;
+                i += 3;
+                cmds.push(BsMatchCommand::GetTail { live, unit, dst });
+            }
+            other => {
+                return Err(mismatch(
+                    op,
+                    "bs_match command",
+                    &format!("unsupported bs_match command `{other}`"),
+                ));
+            }
+        }
+    }
+    Ok(cmds)
+}
+
+/// Read a `U`/`Integer` operand from a bs_match command list as `u64`.
+fn bs_u64(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    what: &'static str,
+) -> Result<u64, IrError> {
+    match items.get(idx) {
+        Some(DisasmOperand::U(n)) => Ok(*n),
+        Some(DisasmOperand::Integer(n)) => {
+            u64::try_from(*n).map_err(|_| mismatch(op, what, "negative integer where u64 expected"))
+        }
+        Some(other) => Err(mismatch(
+            op,
+            what,
+            &format!(
+                "expected U/Integer, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+        None => Err(mismatch(op, what, "command list truncated")),
+    }
+}
+
+/// Read a `U`/`Integer` operand from a bs_match command list as `u32`.
+fn bs_u32(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    what: &'static str,
+) -> Result<u32, IrError> {
+    let n = bs_u64(op, items, idx, what)?;
+    u32::try_from(n).map_err(|_| mismatch(op, what, "value exceeds u32"))
+}
+
+/// Read a signed `Integer`/`U` operand from a bs_match command list as `i64`.
+fn bs_i64(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    what: &'static str,
+) -> Result<i64, IrError> {
+    match items.get(idx) {
+        Some(DisasmOperand::Integer(n)) => Ok(*n),
+        Some(DisasmOperand::U(n)) => {
+            i64::try_from(*n).map_err(|_| mismatch(op, what, "U value overflows i64"))
+        }
+        Some(other) => Err(mismatch(
+            op,
+            what,
+            &format!(
+                "expected Integer/U, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+        None => Err(mismatch(op, what, "command list truncated")),
+    }
+}
+
+/// Read a destination register from a bs_match command list.
+fn bs_reg(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    what: &'static str,
+) -> Result<Register, IrError> {
+    match items.get(idx) {
+        Some(raw) => operand_to_register(op, raw, what),
+        None => Err(mismatch(op, what, "command list truncated")),
+    }
+}
+
+/// Read a binary-segment size: either a `U`/`Integer` count of units, or the
+/// `all` atom (extract the remaining bits), which maps to `None`.
+fn bs_size_or_all(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    what: &'static str,
+) -> Result<Option<u64>, IrError> {
+    match items.get(idx) {
+        Some(DisasmOperand::Atom(Some(a))) if a.to_string() == "all" => Ok(None),
+        Some(DisasmOperand::U(_)) | Some(DisasmOperand::Integer(_)) => {
+            Ok(Some(bs_u64(op, items, idx, what)?))
+        }
+        Some(other) => Err(mismatch(
+            op,
+            what,
+            &format!(
+                "expected U/Integer/all, got {:?}",
+                std::mem::discriminant(other)
+            ),
+        )),
+        None => Err(mismatch(op, what, "command list truncated")),
+    }
+}
+
+/// Decode a bs_match field-flags operand into [`BsFieldFlags`].
+///
+/// The flags arrive as a literal list of flag atoms (`[signed]`, `[little]`,
+/// ...) or `[]` / nil for the default. OTP source:
+/// `lib/compiler/src/beam_disasm.erl:1483` (`resolve_bs_match_flags`).
+fn bs_flags(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    what: &'static str,
+) -> Result<BsFieldFlags, IrError> {
+    let mut flags = BsFieldFlags::default();
+    let atoms: Vec<String> = match items.get(idx) {
+        // Empty flag set: nil atom or an empty literal list.
+        Some(DisasmOperand::Atom(None)) => Vec::new(),
+        Some(DisasmOperand::Literal(term)) => collect_flag_atoms(term),
+        // A bare U bitfield (some encodings carry the raw BSF_* bits).
+        Some(DisasmOperand::U(bits)) => return Ok(BsFieldFlags::from_bits(*bits)),
+        Some(other) => {
+            return Err(mismatch(
+                op,
+                what,
+                &format!(
+                    "expected flag list/nil/U, got {:?}",
+                    std::mem::discriminant(other)
+                ),
+            ));
+        }
+        None => return Err(mismatch(op, what, "command list truncated")),
+    };
+    for a in atoms {
+        match a.as_str() {
+            "little" => flags.little = true,
+            "signed" => flags.signed = true,
+            "native" => flags.native = true,
+            // `big`/`unsigned`/`aligned` are the defaults / non-semantic hints.
+            "big" | "unsigned" | "aligned" => {}
+            _ => {}
+        }
+    }
+    Ok(flags)
+}
+
+/// Collect the atom names from an erly-etf list literal of flag atoms.
+fn collect_flag_atoms(term: &erly_etf::Term) -> Vec<String> {
+    use erly_etf::Term as E;
+    match term {
+        E::Nil => Vec::new(),
+        E::List { elements, .. } => elements
+            .iter()
+            .filter_map(|e| match e {
+                E::Atom(a) => Some(a.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -626,6 +626,11 @@ impl<'a> Parser<'a> {
             // Tuple
             Some(b'{') => self.parse_tuple(),
 
+            // Binary: `<<...>>`
+            Some(b'<') if self.input.as_bytes().get(self.pos + 1) == Some(&b'<') => {
+                self.parse_binary()
+            }
+
             // Quoted atom
             Some(b'\'') => self.parse_quoted_atom(),
 
@@ -877,6 +882,118 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Term(dreamvm_term::Repr::Tuple(elems)))
+    }
+
+    // -----------------------------------------------------------------------
+    // Binary: `<<>>`, `<<1,2,3>>`, `<<"text">>`, or a mix `<<"GET", 32>>`
+    // -----------------------------------------------------------------------
+
+    /// Parse a binary literal in BEAM `<<...>>` notation.
+    ///
+    /// Supports a comma-separated sequence of byte integers (`0..=255`) and
+    /// double-quoted string literals (each character contributing its UTF-8
+    /// bytes). This is the byte-granular subset DREAM's `Repr::Binary`
+    /// represents; bit-size segments (`<<X:4>>`) are not supported (DREAM has
+    /// no bitstring representation yet -- see dreamvm-term's binary deferral).
+    fn parse_binary(&mut self) -> Result<Term, ParseError> {
+        // Consume the opening `<<`.
+        self.expect_byte(b'<')?;
+        self.expect_byte(b'<')?;
+        self.skip_ws();
+
+        let mut bytes: Vec<u8> = Vec::new();
+
+        // Empty binary `<<>>`.
+        if self.peek() == Some(b'>') {
+            self.expect_byte(b'>')?;
+            self.expect_byte(b'>')?;
+            return Ok(Term::binary(bytes));
+        }
+
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                // String segment: each char's UTF-8 bytes are appended.
+                Some(b'"') => {
+                    self.advance(); // opening quote
+                    loop {
+                        match self.peek() {
+                            Some(b'"') => {
+                                self.advance();
+                                break;
+                            }
+                            Some(_) => {
+                                let ch = self.input[self.pos..]
+                                    .chars()
+                                    .next()
+                                    .expect("pos within str bounds");
+                                self.pos += ch.len_utf8();
+                                let mut buf = [0u8; 4];
+                                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                            None => {
+                                return Err(ParseError(
+                                    "unterminated string in binary literal".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Byte-integer segment.
+                Some(b) if b.is_ascii_digit() => {
+                    let start = self.pos;
+                    while self.pos < self.input.len()
+                        && self.input.as_bytes()[self.pos].is_ascii_digit()
+                    {
+                        self.pos += 1;
+                    }
+                    let s = &self.input[start..self.pos];
+                    let n: u16 = s.parse().map_err(|_| {
+                        ParseError(format!("malformed byte value {s:?} in binary literal"))
+                    })?;
+                    if n > 255 {
+                        return Err(ParseError(format!(
+                            "byte value {n} out of range 0..=255 in binary literal"
+                        )));
+                    }
+                    bytes.push(n as u8);
+                }
+                Some(b) => {
+                    return Err(ParseError(format!(
+                        "unexpected character '{}' in binary literal at column {}",
+                        b as char, self.pos
+                    )));
+                }
+                None => {
+                    return Err(ParseError(
+                        "unterminated binary literal: expected '>>'".to_string(),
+                    ));
+                }
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'>') => {
+                    self.expect_byte(b'>')?;
+                    self.expect_byte(b'>')?;
+                    break;
+                }
+                Some(b) => {
+                    return Err(ParseError(format!(
+                        "expected ',' or '>>' in binary at column {}, found '{}'",
+                        self.pos, b as char
+                    )));
+                }
+                None => {
+                    return Err(ParseError(
+                        "unterminated binary literal: expected '>>'".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(Term::binary(bytes))
     }
 }
 

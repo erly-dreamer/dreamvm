@@ -41,6 +41,7 @@ use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
 use num_traits::ToPrimitive;
 
+use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
 use crate::{AtomIndex, Pid, Port, Ref};
 
@@ -345,6 +346,20 @@ pub enum Repr {
     /// impl. `term_rank` panics on `NonValue`; callers must gate on
     /// `is_non_value()` before comparing or ordering.
     NonValue,
+
+    // --- internal: binary match cursor -- not a BEAM term ---
+    /// A binary pattern-match context: a transient cursor over a binary's
+    /// bits, threaded through the `bs_start_match*` / `bs_match` /
+    /// `bs_get_tail` opcode sequence.
+    ///
+    /// Like `NonValue`, this is an internal interpreter value, not a BEAM
+    /// term ordinary code can observe. OTP's match context (`ErlSubBits`
+    /// flagged `ERL_SUB_BITS_FLAGS_MATCH_CONTEXT`) is likewise opaque to
+    /// Erlang comparison operators. `term_rank`, `Ord`, and `Hash` therefore
+    /// treat it as unreachable / sentinel: the dispatch loop never compares,
+    /// orders, sends, or ETF-encodes a match context. It is boxed so the
+    /// common `Repr` variants stay small.
+    MatchContext(Box<BinaryMatchContext>),
 }
 
 // Manual Debug to give clean output even for the boxed variants.
@@ -372,6 +387,7 @@ impl std::fmt::Debug for Repr {
             Self::Cons(cell) => write!(f, "Cons({:?}, {:?})", cell.0, cell.1),
             Self::Binary(bytes) => write!(f, "Binary({bytes:?})"),
             Self::NonValue => write!(f, "NonValue"),
+            Self::MatchContext(c) => write!(f, "MatchContext(pos={}/{})", c.bit_pos(), c.bit_len()),
         }
     }
 }
@@ -552,6 +568,69 @@ impl Term {
     #[inline]
     pub fn nil() -> Term {
         Term(Repr::Nil)
+    }
+
+    /// Construct a small-integer `Term`.
+    ///
+    /// Demotes nothing: callers with arbitrary-precision values should use
+    /// [`Term::bigint_or_int`]. This is the named constructor for the common
+    /// `i64`-fits case, equivalent to `Term::from(n)`.
+    #[inline]
+    pub fn int(n: i64) -> Term {
+        Term(Repr::Int(n))
+    }
+
+    /// Construct a binary `Term` from owned bytes.
+    ///
+    /// Corresponds to BEAM's `BINARY_EXT`. DREAM's binary representation is
+    /// byte-granular at v0.4/v0.5 (`Repr::Binary(Vec<u8>)`); see the
+    /// crate-level binary-representation deferral note. Used by binary
+    /// pattern matching (`bs_get_tail`, fixed-size `binary` segments) to
+    /// materialise extracted sub-binaries.
+    #[inline]
+    pub fn binary(bytes: Vec<u8>) -> Term {
+        Term(Repr::Binary(bytes))
+    }
+
+    /// Construct a binary match-context `Term` from a [`BinaryMatchContext`].
+    ///
+    /// Produced by `bs_start_match3`/`bs_start_match4`. This is an internal
+    /// interpreter value, not a user-visible BEAM term: it must never escape
+    /// the binary-matching opcode sequence into a mailbox, an ETF-encoded
+    /// term, or any comparison. See [`BinaryMatchContext`] for the OTP model.
+    #[inline]
+    pub fn match_context(ctx: BinaryMatchContext) -> Term {
+        Term(Repr::MatchContext(Box::new(ctx)))
+    }
+
+    /// Borrow the inner [`BinaryMatchContext`], if this term is one.
+    #[inline]
+    pub fn as_match_context(&self) -> Option<&BinaryMatchContext> {
+        match &self.0 {
+            Repr::MatchContext(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrow the inner [`BinaryMatchContext`], if this term is one.
+    #[inline]
+    pub fn as_match_context_mut(&mut self) -> Option<&mut BinaryMatchContext> {
+        match &mut self.0 {
+            Repr::MatchContext(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Borrow the inner binary bytes, if this term is a binary.
+    ///
+    /// Returns `None` for any non-`Binary` term. Used by `bs_start_match*`
+    /// to build a match context and to type-test bitstrings.
+    #[inline]
+    pub fn as_binary(&self) -> Option<&[u8]> {
+        match &self.0 {
+            Repr::Binary(b) => Some(b),
+            _ => None,
+        }
     }
 
     /// BEAM `==` (loose equality, with numeric coercion).
@@ -864,6 +943,11 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // term, to aid debugging of call sites that incorrectly propagate NonValue
         // beyond the BIF-dispatch boundary.
         Repr::NonValue => write!(f, "#NonValue<sentinel>"),
+
+        // --- MatchContext ---
+        // Internal binary-match cursor; never a user-visible term. Printed in
+        // a distinct form for debugging, like NonValue.
+        Repr::MatchContext(c) => write!(f, "#MatchContext<{}/{}>", c.bit_pos(), c.bit_len()),
     }
 }
 
@@ -1715,6 +1799,11 @@ fn term_rank(repr: &Repr) -> u8 {
         Repr::NonValue => {
             panic!("term_rank called on Term::NON_VALUE -- caller must check is_non_value() first")
         }
+        // A match context is an internal interpreter value, never compared,
+        // ordered, sent, or ETF-encoded. Reaching here is a bug in the caller.
+        Repr::MatchContext(_) => {
+            panic!("term_rank called on a binary match context -- internal value, never ordered")
+        }
     }
 }
 
@@ -2112,6 +2201,13 @@ impl Hash for Term {
             Repr::NonValue => {
                 255u8.hash(state);
             }
+            // A match context is never used as a map key or hashed in practice
+            // (it never escapes the binary-match opcode sequence). Hash only
+            // the discriminant so the impl is total; collisions are irrelevant
+            // because no two match contexts are ever compared for equality.
+            Repr::MatchContext(_) => {
+                254u8.hash(state);
+            }
         }
     }
 }
@@ -2138,6 +2234,7 @@ impl Clone for Term {
             Repr::Cons(cell) => Self(Repr::Cons(cell.clone())),
             Repr::Binary(bytes) => Self(Repr::Binary(bytes.clone())),
             Repr::NonValue => Self(Repr::NonValue),
+            Repr::MatchContext(c) => Self(Repr::MatchContext(c.clone())),
         }
     }
 }
