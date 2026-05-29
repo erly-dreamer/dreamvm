@@ -166,8 +166,47 @@ G-tier (headline):
 - **G2** -- smoke-test personas before declaring ready.
 
 Z/H-tier (cross-cutting + release):
-- **H1** -- hygiene (`InterpError::UnsupportedInstruction { name }` +
-  v0.5-pickup mechanicals + SASL report-shape audit).
+- **H1** -- hygiene. [partly built: the disjoint scope landed]
+  Landed in this pass (the part that does not collide with the in-flight B1b
+  interp chunk):
+  - **pg `join/3` / `leave/3` error reasons (BEAM-compat).** A non-pid/non-list
+    PidOrPids -> `error:function_clause` (head-guard miss); a non-local pid (or
+    non-pid list element) -> `error:{nolocal, Bad}`. The offending pid threads
+    through the typed `HostRuntimeError::PidNotLocal { pid }` (the host-runtime
+    task identifies it via node identity); the `.contains("local")` string-match
+    smell is gone. The two Z3 `#[ignore]`d `host_bif_dispatch.rs` tripwires are
+    now active passing guards; the `pg_oracle.toml` divergence notes are cleared.
+  - **pg `leave/3` list semantics** delegate to erly `PgHost::leave_many` /
+    `join_many` (OTP-atomic `not_joined` only when all pids weren't members).
+  - **f16 round-to-nearest-even (BEAM-compat).** `dreamvm-term::binary_builder`
+    now ports OTP's `f64->f32->f16` (`f32_to_f16`, erl_bits.c 426-492) bit-for-
+    bit. The interp `interp_oracle.toml` `float16` `known_divergence` marker is
+    removed -> normal passing match; tie-case unit tests added in `binary_builder`.
+  - **inet/ssl `parse_active_value` alignment (A7).** A bad `{active, BadVal}`
+    no longer silently drops (ssl) or raises badarg (inet): inet returns
+    `{error, einval}`, ssl `{error, {options, {socket_options, Entry, einval}}}`
+    (OTP wraps the inet einval). `socket_delivery.rs` OTP citations corrected
+    (3963->3966, 4186->4190, macro-def 1554->1552).
+  - **tracing-init test flake (Z2).** The scoped-subscriber bridge test and the
+    global subscriber-init test share a crate-level test guard (handler.rs
+    `serialize` pattern); verified green over 30 repeats.
+  - **CLI dep cleanup + daemon doc (Z1).** Dropped unused `dreamvm-application`
+    / `dreamvm-ets` direct deps (transitive via sched); documented the
+    second-SIGTERM-during-drain hard-kill in `run_until_signal`.
+  - **SASL report-shape audit:** no divergence found. error_logger level
+    mappings (error/warning/notice), titles, and all cited OTP line numbers
+    verified against OTP 28.3. DREAM renders generic `{report, _}` terms via its
+    formatter rather than synthesizing OTP crash/supervisor/progress proplist
+    shapes (no synthesis path exists at v0.5; documented additive-gap, not a
+    divergence).
+  - **Gates:** fmt/clippy(-Dwarnings)/build/check-layers green; `gen-all-oracles`
+    all 15 OTP-backed oracles PASS against pinned OTP 28.3.
+
+  **H1b (remains, post-B1b):** the interp-wide `InterpError::UnsupportedInstruction
+  { name }` rename and the `bs_set_position` bounds fix were held OUT of this
+  pass -- they touch `dreamvm-interp`'s instruction-dispatch/error enums, which
+  collide with the in-flight B1b chunk. They land as a separate follow-up once
+  B1b merges.
 - **Z1** -- CLI growth (daemon/node-runner, `cluster`/`crashdump`
   subcommands, `dream.toml` loading, banner). [built] `dreamvm-cli daemon`
   resolves `VmConfig` via B2's precedence chain, inits logging, boots a
@@ -218,21 +257,20 @@ Z/H-tier (cross-cutting + release):
     spot-checks for the join/3 arg-validation reasons and demonitor/2.
   New xtask spot-checkers: `gen-application-oracle`, `gen-logger-oracle` (both
   wired into `gen-all-oracles`); `gen-pg-oracle` gained spot-checks 8-10.
-  **Two genuine DREAM-vs-OTP divergences exposed (routed to H1, oracles encode
-  OTP truth per ADR 0008, never DREAM's wrong output):**
-  - **pg join/3 non-pid arg:** DREAM raises `error:badarg`; OTP 28.3 raises
+  **Three genuine DREAM-vs-OTP divergences exposed (routed to H1, oracles encode
+  OTP truth per ADR 0008, never DREAM's wrong output) -- ALL FIXED in H1:**
+  - **pg join/3 non-pid arg:** was `error:badarg`; OTP 28.3 raises
     `error:function_clause` (join/3 head-guard miss, kernel-10.5 pg.erl). Pinned
-    in `pg_oracle.toml`; `host_bif_dispatch.rs`
-    `join_non_pid_arg_reason_matches_otp_function_clause` is `#[ignore]`d
-    pending H1.
-  - **pg join/3 non-local pid:** DREAM raises `error:badarg`; OTP raises
-    `error:{nolocal, Pid}` (`ensure_local/1`). Pinned; `..._matches_otp_nolocal`
-    is `#[ignore]`d pending H1.
+    in `pg_oracle.toml`. **[H1: FIXED]** `host_bif_dispatch.rs`
+    `join_non_pid_arg_reason_matches_otp_function_clause` is now an active guard.
+  - **pg join/3 non-local pid:** was `error:badarg`; OTP raises
+    `error:{nolocal, Pid}` (`ensure_local/1`). Pinned. **[H1: FIXED]**
+    `..._matches_otp_nolocal` is now an active guard.
   - **f16 round-to-nearest-even:** `dreamvm-term::binary_builder::
-    f64_to_f16_bits` TRUNCATES the mantissa instead of RNE, so `float16(3)`
-    (a tie) yields `<<60,1>>` where OTP yields `<<60,2>>`. The interp oracle
-    entry carries OTP's value and is marked `known_divergence` (xfail tripwire:
-    flips to a normal match when H1 implements RNE).
+    f64_to_f16_bits` TRUNCATED the mantissa instead of RNE, so `float16(3)`
+    (a tie) yielded `<<60,1>>` where OTP yields `<<60,2>>`. **[H1: FIXED]** now
+    ports OTP's `f32_to_f16`; the interp oracle `known_divergence` marker is
+    removed -> normal passing match.
   - **(non-divergence) pg demonitor/2:** on the simple cancel-then-unknown path
     DREAM matches OTP (ok then false); the `flush/1`-tied return only differs
     with queued update messages, which the read-only single-node path has none
