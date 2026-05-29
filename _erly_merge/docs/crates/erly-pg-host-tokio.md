@@ -39,6 +39,10 @@ v0 (OTP 23-28) peers. The protocol state machine mirrors OTP's
   -- allocates a local pid and subscribes an `AsyncMailbox` for `MonitorDown`
   delivery.
 - `PgHost::scope() -> &Atom` -- scope name accessor.
+- `PgHost::self_pid() -> &Pid` -- the host's own local pid (the `Peer`
+  embedded in outbound `discover` / `local_data` / `update` terms). A
+  consumer re-emitting captured outbound sends over its own transport uses
+  it as the `DOP_REG_SEND` sender.
 - `join(node, group: Term, pid: Pid) -> Result<(), PgHostError>` (async)
   -- add one local pid. Enforces local-pid invariant. Establishes monitor
   on first join. Group key is `erly_etf::Term` per OTP `group() :: term()`

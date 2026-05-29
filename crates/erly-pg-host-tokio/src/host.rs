@@ -163,6 +163,17 @@ impl PgHost {
         &self.scope
     }
 
+    /// Return the host's own local pid.
+    ///
+    /// This is the pid embedded as `Peer` in the host's outbound `discover` /
+    /// `local_data` / `update` terms (`data_publisher.erl` sends from the scope
+    /// process's own pid). A consumer re-emitting those captured sends over its
+    /// own transport (see `erly_node_tokio::Node::enable_outbound_capture`) uses
+    /// it as the `DOP_REG_SEND` sender so the wire `from` matches OTP.
+    pub fn self_pid(&self) -> &Pid {
+        &self.self_pid
+    }
+
     /// Return a reference to the host's mailbox.
     pub fn mailbox(&mut self) -> &mut AsyncMailbox {
         &mut self.mailbox
