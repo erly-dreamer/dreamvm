@@ -50,15 +50,28 @@ impl GlobalHost {
 
     /// Register `name` -> `pid` in the local registry.
     ///
-    /// Returns `Err(AlreadyRegistered)` if the name is already taken.
+    /// Returns `Err(AlreadyRegistered)` if the name is already taken by
+    /// another pid.
+    ///
+    /// Returns `Err(PidAlreadyRegistered)` if `pid` is already registered
+    /// under a different name. OTP `global:register_name/2` runs a
+    /// `check_dupname` before accepting a new registration
+    /// (`global.erl:452-482`). The `allow` escape hatch (kernel-wide
+    /// `global_multi_name_action` config) is NOT modelled here.
     ///
     /// OTP `global:register_name/2` performs a cluster-wide transaction; this
     /// implementation is local-only.
     ///
-    /// Reference: `global.erl:205-224`.
+    /// Reference: `global.erl:205-224`, `global.erl:452-482`.
     pub fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), GlobalHostError> {
         if self.registry.contains_key(&name) {
             return Err(GlobalHostError::AlreadyRegistered { name });
+        }
+        if let Some((existing_name, _)) = self.registry.iter().find(|(_, v)| **v == pid) {
+            return Err(GlobalHostError::PidAlreadyRegistered {
+                pid,
+                name: existing_name.clone(),
+            });
         }
         self.registry.insert(name, pid);
         Ok(())

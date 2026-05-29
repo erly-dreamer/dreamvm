@@ -133,8 +133,11 @@ fn registered_names_and_count() {
     let mut global = GlobalHost::with_node(&mut node).expect("host start");
 
     let names = ["alpha", "beta", "gamma"];
-    for n in &names {
-        global.register_name(atom(n), fake_pid()).expect("register");
+    for (i, n) in names.iter().enumerate() {
+        // Each name needs a distinct pid -- OTP rejects the same pid
+        // registered under multiple names (check_dupname).
+        let pid = Pid::new(atom("globalhost_test@127.0.0.1"), i as u32 + 1, 0, 1);
+        global.register_name(atom(n), pid).expect("register");
     }
 
     assert_eq!(global.registered_count(), 3);
@@ -179,4 +182,53 @@ fn send_to_unknown_name_fails() {
         result,
         Err(erly_global_host_blocking::GlobalHostError::NotRegistered { .. })
     ));
+}
+
+#[test]
+fn register_same_pid_under_second_name_fails_with_pid_already_registered() {
+    // OTP global:register_name/2 rejects a pid already registered under a
+    // different name (check_dupname, global.erl:452-482). Registering pid
+    // under name `a` then again under name `b` must return
+    // PidAlreadyRegistered carrying the existing name `a`.
+    let mut node = test_node();
+    let mut global = GlobalHost::with_node(&mut node).expect("host start");
+
+    let name_a = atom("service_a");
+    let name_b = atom("service_b");
+    let pid = fake_pid();
+
+    global
+        .register_name(name_a.clone(), pid.clone())
+        .expect("first register");
+
+    let result = global.register_name(name_b, pid.clone());
+    match result {
+        Err(erly_global_host_blocking::GlobalHostError::PidAlreadyRegistered {
+            pid: got_pid,
+            name: got_name,
+        }) => {
+            assert_eq!(got_pid, pid);
+            assert_eq!(got_name, name_a);
+        }
+        other => panic!("expected PidAlreadyRegistered, got {other:?}"),
+    }
+}
+
+#[test]
+fn register_two_different_pids_under_different_names_succeeds() {
+    // Two distinct pids may each hold one name simultaneously.
+    let mut node = test_node();
+    let mut global = GlobalHost::with_node(&mut node).expect("host start");
+
+    let pid1 = Pid::new(atom("globalhost_test@127.0.0.1"), 1, 0, 1);
+    let pid2 = Pid::new(atom("globalhost_test@127.0.0.1"), 2, 0, 1);
+
+    global
+        .register_name(atom("name_one"), pid1)
+        .expect("first register");
+    global
+        .register_name(atom("name_two"), pid2)
+        .expect("second register");
+
+    assert_eq!(global.registered_count(), 2);
 }
