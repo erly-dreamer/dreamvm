@@ -1,0 +1,490 @@
+//! Interpreter-vs-JIT differential equivalence tests for
+//! `dreamvm-jit-cranelift`.
+//!
+//! ## Why interpreter-equivalence is the oracle
+//!
+//! The Tier 1 JIT re-implements interpreter semantics (it emits direct calls
+//! to thin shims that perform the same Term operations the interpreter does).
+//! The correct oracle for such a JIT is **JIT-output == interpreter-output**:
+//! the interpreter already carries the C BEAM differential oracle (ADR 0008),
+//! so a JIT that matches the interpreter transitively matches C BEAM. A
+//! separate C-BEAM oracle for the JIT would re-prove what the interpreter
+//! oracle already covers, and would be circular for the JIT-specific lowering
+//! (ADR 0008's "Optional" rationale: an oracle against DREAM's own model is
+//! circular). The load-bearing property here is the *delta* between the two
+//! execution paths, which is exactly what these tests pin.
+//!
+//! ## How these tests are structured
+//!
+//! Each test builds a constructed-IR `DreamModule` that exercises one
+//! supported Tier 1 opcode (comparison or type-test) with X-register
+//! operands, then:
+//!
+//! 1. Runs it through the interpreter directly (`call_function`).
+//! 2. Runs the SAME module through `run_or_interpret`.
+//! 3. Asserts the two results are identical.
+//!
+//! Under `--features unsafe-jit`, step 2 compiles the function and executes
+//! native JIT'd code, so the assertion is a genuine interp-vs-JIT differential
+//! check. Without the feature, `run_or_interpret` compiles-then-falls-back to
+//! the interpreter, so the assertion degrades to interp-vs-interp (still valid,
+//! but the JIT codegen is only *exercised* with the feature enabled -- which is
+//! why the meaningful coverage runs under `cargo test --features unsafe-jit`).
+//!
+//! The comparison family (`IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom`)
+//! is wired so that the test's pass-path and fail-path return *different*
+//! terms: a mis-lowered branch flips the returned value, so a silent codegen
+//! bug surfaces as an inequality between the two paths. `Swap` is exercised by
+//! returning the post-swap register so a no-op or wrong-slot lowering shows up.
+//!
+//! ## Scope
+//!
+//! These exercise the opcodes that were previously covered only by
+//! deopt-rejection tests (Y-register pre-scan), never by execution: a bug in
+//! the Cranelift lowering of any of them would have been silent before this
+//! suite existed.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
+use dreamvm_term::{Repr, Term};
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+/// Run a constructed-IR module through both the interpreter and
+/// `run_or_interpret`, asserting the results match.
+///
+/// The entry label is the function body label (the one *after* `FuncInfo`, per
+/// BEAM convention). Returns the (identical) result so callers can additionally
+/// assert on the concrete value.
+fn assert_jit_matches_interp(
+    module: &DreamModule,
+    func: dreamvm_term::AtomIndex,
+    arity: u32,
+    args: &[Term],
+    bif_table: &BifTable,
+) -> Term {
+    let interp = dreamvm_interp::call_function(module, func.clone(), args, bif_table)
+        .expect("interpreter must produce a result");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        module,
+        func,
+        arity,
+        args,
+        bif_table,
+    )
+    .expect("run_or_interpret must produce a result");
+
+    assert_eq!(
+        jit, interp,
+        "JIT result must equal interpreter result (differential equivalence)"
+    );
+    jit
+}
+
+/// Build a single-function module whose body is a comparison/type-test that
+/// branches: on pass it returns `pass_val`, on fail it returns `fail_val`.
+///
+/// Layout:
+///   L1: FuncInfo
+///   L2: <test instr, fail -> L4>
+///       Move pass_val -> X0; Return     (test passed -- fell through)
+///   L4: Move fail_val -> X0; Return     (test failed -- branched here)
+///
+/// The `test` closure receives the fail label (L4) and returns the test
+/// instruction.
+fn branch_module(
+    atom_table: &AtomTable,
+    module_name: &str,
+    func_name: &str,
+    arity: u32,
+    pass_val: Term,
+    fail_val: Term,
+    test: impl Fn(Label) -> Instruction,
+) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let module_atom = atom_table.intern(module_name).expect("intern module");
+    let func_atom = atom_table.intern(func_name).expect("intern func");
+
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity,
+        },
+        Instruction::Label { n: 2 },
+        test(Label(4)),
+        Instruction::Move {
+            src: Operand::Literal(pass_val),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 4 },
+        Instruction::Move {
+            src: Operand::Literal(fail_val),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(4), 6);
+
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity,
+            entry: Label(2),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+    (module, func_atom)
+}
+
+fn atom_term(table: &AtomTable, name: &str) -> Term {
+    Term(Repr::Atom(table.intern(name).expect("intern atom term")))
+}
+
+// ---------------------------------------------------------------------------
+// IsEqExact
+// ---------------------------------------------------------------------------
+
+/// `IsEqExact { X0, X1 }`: equal args take the pass path, unequal take fail.
+#[test]
+fn is_eq_exact_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = branch_module(
+        &table,
+        "eq_mod",
+        "eq_fn",
+        2,
+        Term(Repr::Int(1)), // pass: equal
+        Term(Repr::Int(0)), // fail: not equal
+        |fail| Instruction::IsEqExact {
+            fail,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+        },
+    );
+
+    // Equal -> pass path -> 1.
+    let r = assert_jit_matches_interp(
+        &module,
+        func.clone(),
+        2,
+        &[Term(Repr::Int(7)), Term(Repr::Int(7))],
+        &bif,
+    );
+    assert_eq!(r, Term(Repr::Int(1)), "7 =:= 7 must take pass path");
+
+    // Unequal -> fail path -> 0.
+    let r = assert_jit_matches_interp(
+        &module,
+        func.clone(),
+        2,
+        &[Term(Repr::Int(7)), Term(Repr::Int(8))],
+        &bif,
+    );
+    assert_eq!(r, Term(Repr::Int(0)), "7 =:= 8 must take fail path");
+
+    // =:= is type-exact: Int(1) /= Float(1.0) -> fail path.
+    let r = assert_jit_matches_interp(
+        &module,
+        func,
+        2,
+        &[Term(Repr::Int(1)), Term(Repr::Float(1.0))],
+        &bif,
+    );
+    assert_eq!(r, Term(Repr::Int(0)), "1 =:= 1.0 must take fail path (=:=)");
+}
+
+// ---------------------------------------------------------------------------
+// IsGe
+// ---------------------------------------------------------------------------
+
+/// `IsGe { X0, X1 }`: X0 >= X1 takes the pass path.
+#[test]
+fn is_ge_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = branch_module(
+        &table,
+        "ge_mod",
+        "ge_fn",
+        2,
+        Term(Repr::Int(1)),
+        Term(Repr::Int(0)),
+        |fail| Instruction::IsGe {
+            fail,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+        },
+    );
+
+    for (a, b, expect) in [(5, 3, 1), (3, 3, 1), (3, 5, 0)] {
+        let r = assert_jit_matches_interp(
+            &module,
+            func.clone(),
+            2,
+            &[Term(Repr::Int(a)), Term(Repr::Int(b))],
+            &bif,
+        );
+        assert_eq!(r, Term(Repr::Int(expect)), "{a} >= {b}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IsLt
+// ---------------------------------------------------------------------------
+
+/// `IsLt { X0, X1 }`: X0 < X1 takes the pass path.
+#[test]
+fn is_lt_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = branch_module(
+        &table,
+        "lt_mod",
+        "lt_fn",
+        2,
+        Term(Repr::Int(1)),
+        Term(Repr::Int(0)),
+        |fail| Instruction::IsLt {
+            fail,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+        },
+    );
+
+    for (a, b, expect) in [(3, 5, 1), (3, 3, 0), (5, 3, 0)] {
+        let r = assert_jit_matches_interp(
+            &module,
+            func.clone(),
+            2,
+            &[Term(Repr::Int(a)), Term(Repr::Int(b))],
+            &bif,
+        );
+        assert_eq!(r, Term(Repr::Int(expect)), "{a} < {b}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IsInteger
+// ---------------------------------------------------------------------------
+
+/// `IsInteger { X0 }`: integer arg takes the pass path, non-integer the fail.
+#[test]
+fn is_integer_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = branch_module(
+        &table,
+        "isint_mod",
+        "isint_fn",
+        1,
+        Term(Repr::Int(1)),
+        Term(Repr::Int(0)),
+        |fail| Instruction::IsInteger {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+    );
+
+    let int_arg = Term(Repr::Int(42));
+    let float_arg = Term(Repr::Float(4.2));
+    let atom_arg = atom_term(&table, "not_an_int");
+
+    let r = assert_jit_matches_interp(&module, func.clone(), 1, &[int_arg], &bif);
+    assert_eq!(r, Term(Repr::Int(1)), "integer must take pass path");
+
+    let r = assert_jit_matches_interp(&module, func.clone(), 1, &[float_arg], &bif);
+    assert_eq!(r, Term(Repr::Int(0)), "float must take fail path");
+
+    let r = assert_jit_matches_interp(&module, func, 1, &[atom_arg], &bif);
+    assert_eq!(r, Term(Repr::Int(0)), "atom must take fail path");
+}
+
+// ---------------------------------------------------------------------------
+// IsAtom
+// ---------------------------------------------------------------------------
+
+/// `IsAtom { X0 }`: atom arg takes the pass path, non-atom the fail.
+#[test]
+fn is_atom_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = branch_module(
+        &table,
+        "isatom_mod",
+        "isatom_fn",
+        1,
+        Term(Repr::Int(1)),
+        Term(Repr::Int(0)),
+        |fail| Instruction::IsAtom {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+    );
+
+    let atom_arg = atom_term(&table, "yes_atom");
+    let int_arg = Term(Repr::Int(7));
+
+    let r = assert_jit_matches_interp(&module, func.clone(), 1, &[atom_arg], &bif);
+    assert_eq!(r, Term(Repr::Int(1)), "atom must take pass path");
+
+    let r = assert_jit_matches_interp(&module, func, 1, &[int_arg], &bif);
+    assert_eq!(r, Term(Repr::Int(0)), "integer must take fail path");
+}
+
+// ---------------------------------------------------------------------------
+// Swap
+// ---------------------------------------------------------------------------
+
+/// `Swap { X0, X1 }` then `Return X0`: the returned value must be the
+/// pre-swap X1 (the slots actually exchanged).
+///
+/// A no-op lowering (the `_ => {}` arm hazard) would return the pre-swap X0,
+/// which the interpreter never does -- so the differential catches it.
+#[test]
+fn swap_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("swap_mod").expect("intern module");
+    let func_atom = table.intern("swap_fn").expect("intern func");
+
+    // L1 FuncInfo L2 Swap{X0,X1} Return  (returns X0, which is the old X1).
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Swap {
+            a: Register::X(0),
+            b: Register::X(1),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    // X0=11, X1=22 -> after swap X0=22 -> return 22.
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom,
+        2,
+        &[Term(Repr::Int(11)), Term(Repr::Int(22))],
+        &bif,
+    );
+    assert_eq!(
+        r,
+        Term(Repr::Int(22)),
+        "Swap then Return X0 must return the pre-swap X1 (22)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Chained type-test + comparison (representative multi-opcode path)
+// ---------------------------------------------------------------------------
+
+/// A function that chains `IsInteger` then `IsGe`: only integer args at or
+/// above the threshold take the pass path. Exercises two test opcodes feeding
+/// the same continuation block, which is the realistic guard-sequence shape.
+///
+///   L1 FuncInfo
+///   L2 IsInteger X0 fail->L4
+///      IsGe X0, Lit(10) fail->L4
+///      Move Lit(1) -> X0; Return        (both passed)
+///   L4 Move Lit(0) -> X0; Return        (either failed)
+#[test]
+fn chained_is_integer_then_is_ge_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("chain_mod").expect("intern module");
+    let func_atom = table.intern("chain_fn").expect("intern func");
+
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::IsInteger {
+            fail: Label(4),
+            src: Operand::Register(Register::X(0)),
+        },
+        Instruction::IsGe {
+            fail: Label(4),
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(Term(Repr::Int(10))),
+        },
+        Instruction::Move {
+            src: Operand::Literal(Term(Repr::Int(1))),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 4 },
+        Instruction::Move {
+            src: Operand::Literal(Term(Repr::Int(0))),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(4), 7);
+    let module = DreamModule {
+        name: module_atom,
+        functions: vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instructions: instrs,
+        label_offsets,
+    };
+
+    // 15 is an integer >= 10 -> 1.
+    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term(Repr::Int(15))], &bif);
+    assert_eq!(r, Term(Repr::Int(1)), "15 is int and >= 10");
+
+    // 5 is an integer but < 10 -> 0 (second test fails).
+    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term(Repr::Int(5))], &bif);
+    assert_eq!(r, Term(Repr::Int(0)), "5 is int but < 10");
+
+    // A float fails the first test -> 0.
+    let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term(Repr::Float(15.0))], &bif);
+    assert_eq!(r, Term(Repr::Int(0)), "float fails IsInteger");
+}

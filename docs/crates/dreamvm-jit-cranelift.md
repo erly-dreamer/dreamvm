@@ -83,6 +83,49 @@ exercised and correct without the feature gate.
 - **Tier 2 type specialisation.** Type-guarded code paths with
   `dreamvm-types` defer to v0.5+.
 
+### Deferred: JIT reduction accounting (part of the workspace reduction-cost sub-project)
+
+The JIT does not decrement a reduction budget while executing compiled code,
+and the BIF dispatch shims do not charge per-BIF cost. This is deliberate and
+deferred -- it is the JIT slice of the workspace-wide reduction-accounting
+sub-project (the same sub-project that defers reduction-cost wiring across the
+interpreter and BIF tiers), not a standalone JIT bug. It is recorded here so
+the design is on the record and so the deferral is not mistaken for an
+oversight.
+
+What is deferred, concretely:
+
+- No `fcalls` decrement in the JIT instruction loop (`compiler.rs`). In C BEAM
+  every dispatch decrements the reduction counter (`erts/emulator/beam/emu/
+  macros.tab:160-161`: the `DISPATCH` macro does `FCALLS--` before
+  `Goto(dis_next)`, with the budget `CONTEXT_REDS = 4000` at
+  `erts/emulator/beam/erl_vm.h:53`).
+- No `fcalls` decrement and no per-BIF cost in the BIF dispatch shims
+  (`shims.rs`). C BEAM's `call_light_bif` checks the budget then stores
+  `c_p->fcalls = FCALLS - 1` (`erts/emulator/beam/emu/bif_instrs.tab`),
+  with expensive BIFs charging extra via `BUMP_REDS`. `BifEntry::cost` exists
+  but is not yet charged by the shims.
+- No backward-branch pre-scan in the compiler pre-pass: a JIT'd function with
+  a backward conditional branch could spin without ever yielding, because the
+  loop does not decrement reductions (same root cause -- no per-dispatch
+  `FCALLS--`).
+- `JitFrame::fcalls` is initialized but never read back by `execute_jit`
+  (`compiler.rs`): the caller cannot learn how many reductions a JIT'd call
+  consumed. C BEAM computes this as `reds_used = REDS_IN(c_p) - FCALLS`
+  (`erts/emulator/beam/emu/beam_emu.c:491`).
+- `BifTable::dispatch` (`crates/dreamvm-bif-erlang/src/dispatch.rs`) has no
+  process/`fcalls` access and no cost-returning variant, so a shim cannot charge
+  reductions without a process pointer. Wiring a `cost`-returning dispatch path
+  is part of the same sub-project.
+
+Why deferred at Tier 1: leaf functions return fast enough that preemption
+during a single JIT'd call is not a correctness concern, and threading unused
+`fcalls` plumbing now would add overhead and dead code without a consumer. The
+wiring lands at Tier 2 (v0.5), where call depth, latency, and the
+backward-branch case make reduction accounting a real correctness requirement,
+and where it is sequenced with the workspace reduction-cost sub-project so the
+interpreter, BIF, and JIT tiers charge reductions consistently.
+
 ## Out of scope
 
 ### Out of domain
@@ -112,11 +155,46 @@ exercised and correct without the feature gate.
   - `y_reg_deopt_routes_to_interpreter_only` -- cache path test for Y-reg deopt.
   - `unguarded_bif_failure_propagates_exception` -- verifies `arith:div_/2`
     raises correctly on divide-by-zero (Fix 3 regression).
+- Interpreter-vs-JIT equivalence tests in `tests/equivalence.rs`:
+  `is_eq_exact_equivalence`, `is_ge_equivalence`, `is_lt_equivalence`,
+  `is_integer_equivalence`, `is_atom_equivalence`, `swap_equivalence`,
+  `chained_is_integer_then_is_ge_equivalence`. Each builds a constructed-IR
+  function exercising one supported comparison/type-test opcode with
+  X-register operands, runs it through both the interpreter (`call_function`)
+  and `run_or_interpret`, and asserts the two results are identical. Under
+  `--features unsafe-jit` the second path executes native JIT'd code, so the
+  assertion is a genuine interp-vs-JIT differential check; a mis-lowered
+  comparison branch or no-op `Swap` surfaces as an inequality. These cover the
+  execution path for opcodes that were previously exercised only by the
+  Y-register deopt-rejection tests.
 - Benchmark: `benches/arith_jit.rs` measures JIT vs interpreter for
   `arith:add/2` (a genuine Tier 1 leaf function). Baseline: ~1x interp
   at Tier 1 shim-dispatch level. Run with `--features unsafe-jit`.
-- No differential oracle at v0.4: JIT output is semantically equivalent
-  to interpreter output by construction; interpreter is the oracle.
+
+### Oracle: interpreter-equivalence, not a separate C BEAM oracle
+
+The Tier 1 JIT re-implements interpreter semantics -- it emits direct calls
+to thin shims that perform the same `Term` operations the interpreter does.
+JIT correctness is therefore verified by **interpreter-equivalence
+differential tests** (`tests/equivalence.rs` above): JIT output must equal
+interpreter output for the same input. Because the interpreter already carries
+the C BEAM differential oracle (ADR 0008), a JIT that matches the interpreter
+transitively matches C BEAM.
+
+Honest ADR 0008 classification: the JIT's output *is* observable from a
+`.beam` file, so it sits in the "Required" category (ADR 0008:79-89). A
+separate JIT-specific C BEAM oracle table, however, would re-prove what the
+interpreter's oracle already covers, and an oracle against DREAM's own model
+is circular -- exactly the rationale ADR 0008 gives for its "Optional"
+category. The interp-equivalence delta is the load-bearing property, and that
+is what the equivalence tests pin. This replaces the earlier "semantically
+equivalent by construction; interpreter is the oracle" phrasing, which
+provided false cover for the absence of any check (the implementation-bias
+risk named in ADR 0008:13-17): "by construction" is not a proof, and the
+equivalence tests now supply the actual verification. Aligned with
+beam-compatibility.md:76-80 (every behaviour-must-match crate carries a
+differential check), here satisfied via the interpreter as the differential
+reference rather than a duplicate C BEAM table.
 
 ## Runtime stance
 
