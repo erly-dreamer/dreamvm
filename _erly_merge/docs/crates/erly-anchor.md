@@ -265,6 +265,25 @@ pub enum AnchorError<E> {
     OrphanedInstall {
         last_known_state: OrphanState,
     },
+    /// The remote `rex` process returned `{badrpc, Reason}`.
+    /// Detected before any success-shape matching so that a
+    /// `{badrpc, _}` envelope surfaces as `BadRpc` rather
+    /// than being fabricated into a success or swallowed as
+    /// `UnexpectedReply`.
+    BadRpc { call: &'static str, reason: Box<Term> },
+    /// The registered action count overflows `i32`, which is
+    /// the wire width the companion expects for the second
+    /// arg of `cleanup_anchor/2`.
+    ActionCountOverflow(ActionCountOverflow),
+    /// `cleanup_now` was called with a timeout shorter than
+    /// the companion's reply window for the registered action
+    /// count. Use `min_cleanup_timeout(action_count)` to
+    /// compute the minimum sensible timeout.
+    CleanupTimeoutTooShort {
+        action_count: usize,
+        provided: std::time::Duration,
+        minimum: std::time::Duration,
+    },
 }
 
 pub enum OrphanState {
@@ -303,6 +322,15 @@ pub enum CompanionError {
     /// Companion returned `{error, Reason}` with a
     /// reason term we forward verbatim.
     PeerError { reason: Term },
+    /// The peer's cleanup reply timeout fired before the
+    /// anchor process sent its reply. The cleanup may still
+    /// be running on the peer; retry after a delay rather
+    /// than treating this as a permanent failure.
+    CleanupTimeoutStillRunning { elapsed: std::time::Duration },
+    /// The peer's cleanup reply arrived and reported that one
+    /// or more actions failed. All actions were attempted
+    /// (no short-circuit); each failure is an `ActionFailure`.
+    CleanupFailed { failures: Vec<ActionFailure> },
 }
 ```
 
