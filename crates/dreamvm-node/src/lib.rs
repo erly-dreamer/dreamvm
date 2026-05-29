@@ -9,20 +9,24 @@
 //! `DreamNode` wraps `erly_node_tokio::Node` (peer-connection lifecycle) and
 //! owns:
 //!
-//! - A registered-name table (`name -> ErlPid`): enables REG_SEND routing.
 //! - A per-peer connection map (one `DistClient` entry per peer at v0.3).
 //! - Incoming dist signal routing: EXIT / DOWN / LINK / MONITOR -> the target
 //!   process's typed `SignalQueue` via `Process::push_signal`.
-//! - Incoming dist message routing: SEND -> the target process's `Mailbox`
-//!   via `ProcessTable::send`.
+//! - Incoming dist message routing: SEND / REG_SEND -> the target process's
+//!   mailbox (the registered-name table that resolves REG_SEND lives in
+//!   `dreamvm-process::ProcessTable`, shared with the `erlang:register/2` BIF
+//!   surface; the distribution router resolves names against it directly).
 //! - Outbound SEND: DREAM term -> ETF -> dist wire via `DistClient::send`.
+//! - The local-process-exit hook that drives the reverse `DOP_EXIT` /
+//!   `DOP_MONITOR_P_EXIT` to remote peers that linked to or monitored the
+//!   dying process (`DreamNode::exit_local_process`).
 //!
 //! # v0.3 scope
 //!
 //! - Single connection per peer (multi-peer pool is a v0.5 concern).
 //! - Initiator-only: DREAM connects out, does not accept inbound connections.
 //!   (Visible-node mode with EPMD registration defers to v0.5.)
-//! - REG_SEND routing enabled (registered-name table lives here at C2).
+//! - REG_SEND routing enabled (resolved against `ProcessTable`'s name table).
 //!
 //! # Deferred
 //!
@@ -50,11 +54,14 @@
 //! # OTP citations
 //!
 //! - Node identity and registration: `erts/emulator/beam/erl_node_tables.c`.
-//! - Registered names (`net_kernel`): `lib/kernel/src/net_kernel.erl`.
+//! - Registered-name table: `erts/emulator/beam/register.c`
+//!   (`erts_register_name` / `erts_whereis_name_to_id`).
 //! - Signal routing: `erts/emulator/beam/dist.c` (per-opcode handlers) and
 //!   `erts/emulator/beam/erl_proc_sig_queue.c` (signal enqueue path).
 //! - SEND routing: `dist.c:2530-2545` (`erts_proc_lookup` + `erts_queue_message`).
 //! - REG_SEND routing: `dist.c case DOP_REG_SEND` (`erts_whereis_name` + `erts_queue_message`).
+//! - Reverse exit on local death: `erts_proc_sig_send_dist_link_exit` /
+//!   `erts_proc_sig_send_dist_monitor_down`.
 //!
 //! # Layer
 //!
@@ -67,8 +74,6 @@
 
 pub mod error;
 pub mod node;
-pub mod reg_names;
 
 pub use error::NodeCoordError;
 pub use node::DreamNode;
-pub use reg_names::RegisteredNames;

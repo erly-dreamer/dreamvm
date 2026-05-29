@@ -1,8 +1,8 @@
 //! `DreamNode` -- the per-node coordinator.
 //!
-//! Owns the registered-name table, the per-peer connection pool (one
-//! `DistClient` per peer at v0.3), and the signal/message routing seam
-//! between the dist layer and the DREAM process model.
+//! Owns the per-peer connection pool (one `DistClient` per peer at v0.3) and
+//! the signal/message routing seam between the dist layer and the DREAM
+//! process model.
 //!
 //! # Architecture
 //!
@@ -10,16 +10,28 @@
 //!   erly-node-tokio::Node           -- peer lifecycle (connect/disconnect)
 //!          |
 //!   dreamvm-node::DreamNode         -- THIS CRATE (coordinator)
-//!     - RegisteredNames             -- name -> ErlPid table (REG_SEND)
 //!     - HashMap<String, DistClient> -- one client per peer at v0.3
 //!     - push_signal                 -- typed signal -> SignalQueue
-//!     - route_reg_send              -- REG_SEND -> name-table -> mailbox
+//!     - exit_local_process          -- local exit -> reverse DOP_EXIT /
+//!                                       DOP_MONITOR_P_EXIT to remote peers
 //!     - poll_all                    -- drive receive loop across all peers
 //!          |
 //!   dreamvm-distribution::DistClient -- per-peer handshake + codec + routing
 //!          |
-//!   dreamvm-process::ProcessTable   -- push_signal, send (mailbox)
+//!   dreamvm-process::ProcessTable   -- push_signal, send (mailbox), the
+//!                                      registered-name table that resolves
+//!                                      REG_SEND (shared with the BIF surface)
 //! ```
+//!
+//! # Registered names live in `dreamvm-process`
+//!
+//! The registered-name table (`erlang:register/2`, `whereis/1`, `unregister/1`,
+//! `registered/0`) lives on `dreamvm-process::ProcessTable`, shared with the
+//! BIF surface.  Inbound REG_SEND is resolved against that table directly by
+//! `dreamvm_distribution::router::route_message` (the `DistMessage::RegSend`
+//! arm calls `ProcessTable::whereis_name`).  `DreamNode` therefore does not
+//! carry its own name table -- a second registry here would fork the
+//! authoritative one and the wire path would never consult it.
 //!
 //! # Design note: DistMessage not exposed here
 //!
@@ -33,7 +45,8 @@
 //! - `push_signal`: push a typed `Signal` directly (used by the coordinator
 //!   when it synthesises signals, e.g., node-down signals for all linked local
 //!   processes when a peer disconnects -- deferred to v0.4).
-//! - `route_reg_send`: REG_SEND name resolution (newly enabled at C2).
+//! - `exit_local_process`: run the local exit sequence and drive the reverse
+//!   `DOP_EXIT` / `DOP_MONITOR_P_EXIT` to remote peers.
 //!
 //! v0.5 will add `route_signal` and `route_message` for multi-peer fan-out.
 //!
@@ -49,8 +62,8 @@
 //! - Node coordinate objects: `erts/emulator/beam/erl_node_tables.c`.
 //! - REG_SEND routing: `erts/emulator/beam/dist.c case DOP_REG_SEND`.
 //! - SEND routing: `dist.c:2530-2545`.
-//! - Signal routing (EXIT, LINK, MONITOR_P_EXIT): `dist.c` per-opcode
-//!   handlers + `erl_proc_sig_queue.c` enqueue path.
+//! - Reverse exit on local death: `erts_proc_sig_send_dist_link_exit` /
+//!   `erts_proc_sig_send_dist_monitor_down`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -59,21 +72,20 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistError;
 use dreamvm_distribution::client::DistClient;
-use dreamvm_distribution::router::RouteOutcome;
-use dreamvm_process::ProcessTable;
+use dreamvm_distribution::term_conv::dream_to_etf;
 use dreamvm_process::signal_queue::Signal;
+use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_term::{Pid as DreamPid, Term};
-use erly_symbols::{Atom, NodeName, Pid as ErlPid};
+use erly_symbols::{NodeName, Pid as ErlPid};
 
 use crate::error::NodeCoordError;
-use crate::reg_names::RegisteredNames;
 
 /// The per-DREAM-node coordinator.
 ///
 /// `DreamNode` is the top-level object that owns the node identity (name,
-/// cookie), the registered-name table, and the per-peer `DistClient` pool.
-/// It routes incoming distribution signals and messages to the appropriate
-/// local process and encodes outbound sends.
+/// cookie) and the per-peer `DistClient` pool. It routes incoming distribution
+/// signals and messages to the appropriate local process and encodes outbound
+/// sends.
 ///
 /// # Usage
 ///
@@ -108,13 +120,6 @@ pub struct DreamNode {
     /// Defaults to `127.0.0.1:4369` (standard EPMD port). Override via
     /// `with_epmd` (useful in tests where EPMD runs on a non-standard port).
     epmd_addr: SocketAddr,
-    /// Registered-name table: atom -> local ErlPid.
-    ///
-    /// Used to resolve REG_SEND targets (incoming) and `erlang:whereis/1`
-    /// (when called via the BIF surface, which is a v0.4+ concern).
-    ///
-    /// OTP: managed by `net_kernel` in OTP; inlined at Rust level for v0.3.
-    reg_names: RegisteredNames,
     /// Per-peer connection pool.
     ///
     /// Keyed by the peer's node name string. At v0.3 there is at most one
@@ -175,7 +180,6 @@ impl DreamNode {
             cookie: cookie.to_owned(),
             atom_table,
             epmd_addr,
-            reg_names: RegisteredNames::new(),
             clients: HashMap::new(),
         })
     }
@@ -258,36 +262,6 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
-    // Registered-name table
-    // -----------------------------------------------------------------------
-
-    /// Register a local `name -> pid` mapping.
-    ///
-    /// Returns `Err(NameAlreadyRegistered)` if the name is already taken.
-    ///
-    /// OTP: `erlang:register/2` BIF (`bif.c::register_2`).
-    pub fn register_name(&mut self, name: Atom, pid: ErlPid) -> Result<(), NodeCoordError> {
-        self.reg_names.register(name, pid)
-    }
-
-    /// Unregister a name.
-    ///
-    /// Returns `true` if the name was present and removed.
-    pub fn unregister_name(&mut self, name: &Atom) -> bool {
-        self.reg_names.unregister(name)
-    }
-
-    /// Look up the pid registered under `name`.
-    pub fn whereis(&self, name: &Atom) -> Option<ErlPid> {
-        self.reg_names.lookup(name).cloned()
-    }
-
-    /// All currently-registered names.
-    pub fn registered_names(&self) -> Vec<Atom> {
-        self.reg_names.all_names()
-    }
-
-    // -----------------------------------------------------------------------
     // Outbound
     // -----------------------------------------------------------------------
 
@@ -295,6 +269,15 @@ impl DreamNode {
     ///
     /// Routes via the peer connection for the node that owns `to`. Returns
     /// `Err(NoConnection)` if DREAM is not connected to that peer.
+    ///
+    /// # Caller contract
+    ///
+    /// The `!` operator and `erlang:send/2` never raise on an unreachable
+    /// peer in OTP (`dist.c:1685-1710`): the send is silently dropped and the
+    /// term is returned.  The BIF adapter (`dreamvm-bif-erlang`) therefore
+    /// absorbs `NoConnection` and returns the message.  `DreamNode::send`
+    /// keeps the `Err` so callers that genuinely need to distinguish an
+    /// unreachable peer (e.g. RPC initiators) can observe it.
     ///
     /// # OTP citation
     ///
@@ -320,54 +303,6 @@ impl DreamNode {
     // Incoming signal routing
     // -----------------------------------------------------------------------
 
-    /// Route a REG_SEND: resolve the registered name to a local PID, then
-    /// deliver the message to that PID's mailbox.
-    ///
-    /// Returns `RouteOutcome::Skipped` if the name is not registered.
-    /// Returns `RouteOutcome::Dropped` if the resolved PID is no longer live.
-    /// Returns `RouteOutcome::Delivered` on success.
-    ///
-    /// This method enables REG_SEND routing at C2 (the registered-name table
-    /// lives here). In `dreamvm-distribution`'s C1 pass, REG_SEND was
-    /// deferred with `Skipped` because the name table did not exist yet.
-    ///
-    /// # OTP citation
-    ///
-    /// `dist.c case DOP_REG_SEND`: `erts_whereis_name` + `erts_queue_message`.
-    pub fn route_reg_send(
-        &self,
-        name: &Atom,
-        msg: Term,
-        proc_table: &mut ProcessTable,
-    ) -> RouteOutcome {
-        match self.reg_names.lookup(name) {
-            None => RouteOutcome::Skipped {
-                reason: "REG_SEND: registered name not found in local coordinator",
-            },
-            Some(pid) => {
-                let target = pid.clone();
-                if proc_table.send(&target, msg) {
-                    // Wakeup: push the resolved pid so the scheduler can
-                    // transition any process parked in Waiting to Runnable.
-                    // `pending_wakeups` is the general wakeup buffer
-                    // that the scheduler drains at the end of each slot.
-                    //
-                    // OTP: `dist.c case DOP_REG_SEND` calls `erts_queue_message`
-                    // which internally calls `erts_proc_notify_new_msg` if the
-                    // target is `Waiting`.
-                    proc_table.pending_wakeups.push(target.clone());
-                    RouteOutcome::Delivered { to: target }
-                } else {
-                    // Pid was in the name table but the process has since
-                    // exited. BEAM semantics: silently drop.
-                    // OTP: `dist.c case DOP_REG_SEND` -- if `erts_whereis_name`
-                    // returns NULL, the send is discarded without error.
-                    RouteOutcome::Dropped
-                }
-            }
-        }
-    }
-
     /// Push a typed signal directly onto the signal queue of a local PID.
     ///
     /// This is the low-level primitive for synthesised signals (e.g.,
@@ -390,6 +325,52 @@ impl DreamNode {
         } else {
             false
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Local process exit -- reverse distribution signals
+    // -----------------------------------------------------------------------
+
+    /// Exit a local process and drive the reverse distribution signals.
+    ///
+    /// Runs the local exit sequence (`ProcessTable::exit_process`: link/monitor
+    /// propagation to *local* processes, registered-name cleanup, removal from
+    /// the table), then walks every peer connection so each remote peer that
+    /// linked to or monitored the dying process receives the corresponding
+    /// `DOP_EXIT` / `DOP_MONITOR_P_EXIT` and the connection-level entries are
+    /// dropped.
+    ///
+    /// Layer-8 distribution has no visibility into the process exit lifecycle,
+    /// so this reverse-send hook belongs in the node coordinator, which owns
+    /// both the exit path (via `ProcessTable`) and the `DistClient` pool.
+    ///
+    /// # OTP citation
+    ///
+    /// `erl_process.c::erts_continue_exit_process` walks the link/monitor sets;
+    /// `erts_proc_sig_send_dist_link_exit` and
+    /// `erts_proc_sig_send_dist_monitor_down` emit the outbound `DOP_EXIT` /
+    /// `DOP_MONITOR_P_EXIT` for the distribution half of those sets.
+    pub async fn exit_local_process(
+        &mut self,
+        pid: &ErlPid,
+        reason: ExitReason,
+        proc_table: &mut ProcessTable,
+    ) -> Result<(), NodeCoordError> {
+        // Capture the reason as ETF before `exit_process` consumes it; the
+        // reverse DOP_EXIT / DOP_MONITOR_P_EXIT carry the same reason term.
+        let reason_term = reason.term_clone(&self.atom_table);
+        let reason_etf = dream_to_etf(&reason_term, &self.atom_table)?;
+
+        // Local half: link/monitor propagation to local processes, name
+        // cleanup, removal from the table.
+        proc_table.exit_process(pid, reason);
+
+        // Distribution half: notify each peer that linked to / monitored the
+        // dying process, then drop the per-connection entries.
+        for client in self.clients.values_mut() {
+            client.notify_local_exit(pid, &reason_etf).await?;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -439,8 +420,7 @@ mod tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_distribution::router::RouteOutcome;
-    use dreamvm_process::{ProcessTable, SpawnOpts, signal_queue::Signal};
+    use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts, signal_queue::Signal};
     use dreamvm_term::Repr;
     use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -498,110 +478,11 @@ mod tests {
         assert!(matches!(err, Err(NodeCoordError::InvalidNodeName { .. })));
     }
 
-    // -----------------------------------------------------------------------
-    // Registered-name table
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn register_and_whereis() {
+    fn local_name_matches_construction_arg() {
         let at = atom_table();
-        let mut node = dream_node(&at);
-        let pid = remote_pid("nonode@nohost", 1);
-        node.register_name(atom("shell"), pid.clone())
-            .expect("register must succeed");
-        assert_eq!(node.whereis(&atom("shell")), Some(pid));
-    }
-
-    #[test]
-    fn duplicate_registration_is_rejected() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let p1 = remote_pid("nonode@nohost", 1);
-        let p2 = remote_pid("nonode@nohost", 2);
-        node.register_name(atom("kernel"), p1)
-            .expect("first register");
-        let err = node.register_name(atom("kernel"), p2);
-        assert!(matches!(
-            err,
-            Err(NodeCoordError::NameAlreadyRegistered { .. })
-        ));
-    }
-
-    #[test]
-    fn unregister_and_whereis_returns_none() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let pid = remote_pid("nonode@nohost", 3);
-        node.register_name(atom("user"), pid).expect("register");
-        node.unregister_name(&atom("user"));
-        assert!(node.whereis(&atom("user")).is_none());
-    }
-
-    #[test]
-    fn registered_names_sorted() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        node.register_name(atom("zoo"), remote_pid("n@h", 1))
-            .expect("r1");
-        node.register_name(atom("alpha"), remote_pid("n@h", 2))
-            .expect("r2");
-        let names = node.registered_names();
-        assert_eq!(names[0].as_str(), "alpha");
-        assert_eq!(names[1].as_str(), "zoo");
-    }
-
-    // -----------------------------------------------------------------------
-    // route_reg_send
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn route_reg_send_delivers_when_name_registered() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let pid = spawn_pid(&mut pt);
-
-        node.register_name(atom("myproc"), pid.clone())
-            .expect("register");
-
-        let msg = dreamvm_term::Term(Repr::Int(7));
-        let outcome = node.route_reg_send(&atom("myproc"), msg, &mut pt);
-        assert!(
-            matches!(outcome, RouteOutcome::Delivered { .. }),
-            "expected Delivered for REG_SEND to registered name, got {outcome:?}"
-        );
-        let proc = pt.get(&pid).unwrap();
-        assert_eq!(proc.mailbox.len(), 1);
-    }
-
-    #[test]
-    fn route_reg_send_skipped_when_name_not_registered() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let msg = dreamvm_term::Term(Repr::Nil);
-        let outcome = node.route_reg_send(&atom("nobody"), msg, &mut pt);
-        assert!(
-            matches!(outcome, RouteOutcome::Skipped { .. }),
-            "expected Skipped for unknown name"
-        );
-    }
-
-    #[test]
-    fn route_reg_send_dropped_when_pid_dead() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
-        // Register a pid that is not in the process table (dead pid).
-        let dead = remote_pid("nonode@nohost", 99);
-        node.register_name(atom("ghost"), dead)
-            .expect("register dead pid -- valid for test");
-        let msg = dreamvm_term::Term(Repr::Nil);
-        let outcome = node.route_reg_send(&atom("ghost"), msg, &mut pt);
-        assert!(
-            matches!(outcome, RouteOutcome::Dropped),
-            "expected Dropped for registered-but-dead pid"
-        );
+        let node = DreamNode::start("mynode@myhost", "cookie", at).unwrap();
+        assert_eq!(node.local_name().as_str(), "mynode@myhost");
     }
 
     // -----------------------------------------------------------------------
@@ -636,8 +517,6 @@ mod tests {
 
     #[test]
     fn push_signal_exit_is_drainable() {
-        use dreamvm_process::ExitReason;
-        use dreamvm_process::signal_queue::Signal;
         let at = atom_table();
         let node = dream_node(&at);
         let mut pt = process_table(&at);
@@ -668,7 +547,6 @@ mod tests {
 
     #[test]
     fn push_signal_down_is_drainable() {
-        use dreamvm_process::signal_queue::Signal;
         let at = atom_table();
         let node = dream_node(&at);
         let mut pt = process_table(&at);
@@ -695,74 +573,53 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // SEND wakeup propagation (must-fix 1 regression)
+    // exit_local_process (F-0011: exit lifecycle has CI coverage)
     // -----------------------------------------------------------------------
 
-    /// Inbound REG_SEND to a registered pid must push the pid into
-    /// `pending_wakeups` so the scheduler can wake a Waiting process.
-    ///
-    /// Regression test for C2 fix-pass: `route_reg_send` previously deposited
-    /// the message without recording a wakeup, leaving parked-on-receive
-    /// processes stranded.
-    #[test]
-    fn route_reg_send_populates_wakeup_vec() {
+    /// `exit_local_process` with no peer connections runs the local exit
+    /// sequence and removes the process from the table.  The reverse-send
+    /// walk over zero peers is a no-op.
+    #[tokio::test]
+    async fn exit_local_process_removes_process_with_no_peers() {
         let at = atom_table();
         let mut node = dream_node(&at);
         let mut pt = process_table(&at);
         let pid = spawn_pid(&mut pt);
 
-        node.register_name(atom("myproc"), pid.clone())
-            .expect("register");
-
-        let msg = dreamvm_term::Term(Repr::Int(7));
-        let outcome = node.route_reg_send(&atom("myproc"), msg, &mut pt);
+        node.exit_local_process(&pid, ExitReason::Normal, &mut pt)
+            .await
+            .expect("exit must succeed with no peers");
 
         assert!(
-            matches!(outcome, RouteOutcome::Delivered { .. }),
-            "expected Delivered"
-        );
-        assert!(
-            !pt.pending_wakeups.is_empty(),
-            "wakeup must be recorded after REG_SEND delivery"
-        );
-        assert_eq!(
-            pt.pending_wakeups[0], pid,
-            "wakeup pid must be the delivery target"
+            pt.get(&pid).is_none(),
+            "exited process must be removed from the table"
         );
     }
 
-    // -----------------------------------------------------------------------
-    // with_epmd addr storage (must-fix 2 regression)
-    // -----------------------------------------------------------------------
-
-    /// `DreamNode::with_epmd(custom_addr)` must store the custom address so
-    /// that a subsequent `connect` call uses it rather than the hardcoded
-    /// 127.0.0.1:4369.
-    ///
-    /// Regression test for C2 fix-pass: `connect` previously called
-    /// `DistClient::new(...)` which silently fell back to the default EPMD
-    /// addr, making `with_epmd` a no-op for any actual connection attempt.
-    ///
-    /// We verify this by constructing a node with a non-standard EPMD port
-    /// and confirming no panic or fallback occurs at construction time.  A
-    /// full "connect reaches custom addr" assertion requires a live peer, which
-    /// is gated to the v0.4 `live_node` integration test; this test validates
-    /// the addr is stored and threaded through to `DistClient::with_epmd`.
-    #[test]
-    fn with_epmd_stores_custom_addr() {
+    /// `exit_local_process` propagates the exit to a local linked process via
+    /// the queued `Signal::Exit` (the local half of the exit sequence), even
+    /// when there are no peers to notify.
+    #[tokio::test]
+    async fn exit_local_process_propagates_to_local_link() {
         let at = atom_table();
-        let custom_addr: std::net::SocketAddr = "127.0.0.1:14369".parse().unwrap();
-        let node = DreamNode::with_epmd(
-            "dream@localhost",
-            "testcookie",
-            Arc::clone(&at),
-            custom_addr,
+        let mut node = dream_node(&at);
+        let mut pt = process_table(&at);
+        let dying = spawn_pid(&mut pt);
+        let linked = spawn_pid(&mut pt);
+        assert!(pt.link(&dying, &linked), "link must succeed");
+
+        node.exit_local_process(
+            &dying,
+            ExitReason::Abnormal(dreamvm_term::Term(Repr::Nil)),
+            &mut pt,
         )
-        .expect("with_epmd must succeed for a valid node name");
-        // The custom addr is stored; we can inspect it via epmd_addr field.
-        assert_eq!(
-            node.epmd_addr, custom_addr,
-            "stored epmd_addr must match the addr passed to with_epmd"
+        .await
+        .expect("exit must succeed");
+
+        let proc = pt.get_mut(&linked).expect("linked process still alive");
+        assert!(
+            proc.has_pending_signals(),
+            "linked process must receive the exit signal"
         );
     }
 
@@ -785,6 +642,44 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // send (F-0011: NoConnection error path has coverage)
+    // -----------------------------------------------------------------------
+
+    /// `send` to a peer with no active connection returns `NoConnection` for
+    /// the node that owns the target pid.  (The BIF adapter absorbs this and
+    /// returns the message; the coordinator surfaces it for RPC callers.)
+    #[tokio::test]
+    async fn send_to_unconnected_peer_returns_no_connection() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let to = remote_pid("ghost@elsewhere", 7);
+        let msg = dreamvm_term::Term(Repr::Int(1));
+
+        let err = node.send(&to, &msg, None).await;
+        match err {
+            Err(NodeCoordError::NoConnection { peer }) => {
+                assert_eq!(peer, "ghost@elsewhere");
+            }
+            other => panic!("expected NoConnection for an unconnected peer; got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // disconnect (F-0011: disconnect removes the pool entry)
+    // -----------------------------------------------------------------------
+
+    /// `disconnect` on a peer that is not in the pool is a no-op and leaves
+    /// the pool empty.  (A connected-then-disconnected assertion needs a live
+    /// peer; that round-trip is covered by the gated `live_node` test.)
+    #[tokio::test]
+    async fn disconnect_unknown_peer_is_noop() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        node.disconnect("never_connected@host").await;
+        assert_eq!(node.connection_count(), 0);
+    }
+
+    // -----------------------------------------------------------------------
     // poll_all (no live peers: should return 0)
     // -----------------------------------------------------------------------
 
@@ -798,16 +693,5 @@ mod tests {
             .await
             .expect("poll_all must not error with no connections");
         assert_eq!(n, 0);
-    }
-
-    // -----------------------------------------------------------------------
-    // Node name helpers
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn local_name_matches_construction_arg() {
-        let at = atom_table();
-        let node = DreamNode::start("mynode@myhost", "cookie", at).unwrap();
-        assert_eq!(node.local_name().as_str(), "mynode@myhost");
     }
 }

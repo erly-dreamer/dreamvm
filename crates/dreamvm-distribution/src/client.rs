@@ -31,6 +31,7 @@ use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DFlag, DFlags, DistConnection, DistEvent, DistMessage,
     HandshakeIdentity, HandshakeRole, MonitorTarget, connect,
 };
+use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid};
 
 use crate::dist_link_table::{DistLinkTable, DistMonitorTable};
@@ -396,6 +397,45 @@ impl DistClient {
         if let Some(peer) = self.connections.remove(peer_node) {
             let _ = peer.conn.close().await;
         }
+    }
+
+    /// Drive the reverse distribution signals when a local process exits.
+    ///
+    /// When a local process that a remote peer linked to or monitored dies,
+    /// OTP sends that peer a `DOP_EXIT` (for each link) and a
+    /// `DOP_MONITOR_P_EXIT` (for each monitor), then drops the connection-level
+    /// entries.  The per-connection link/monitor tables (`DistLinkTable` /
+    /// `DistMonitorTable`) hold exactly the remote peers that must be told; this
+    /// method walks every peer connection, flushes the resulting messages, and
+    /// removes the matching entries.
+    ///
+    /// `reason` is the exit reason already converted to ETF by the caller (the
+    /// node coordinator, which owns the `ExitReason` -> `Term` -> ETF path).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts_proc_sig_send_dist_link_exit` (reverse `DOP_EXIT`) and
+    /// `erts_proc_sig_send_dist_monitor_down` (reverse `DOP_MONITOR_P_EXIT`):
+    /// the dist link/monitor tables drive the outbound signal on local death.
+    pub async fn notify_local_exit(
+        &mut self,
+        local_pid: &ErlPid,
+        reason: &EtfTerm,
+    ) -> Result<(), DistError> {
+        for peer in self.connections.values_mut() {
+            let exits = peer.dist_links.links_to_notify(local_pid, reason.clone());
+            let downs = peer
+                .dist_monitors
+                .monitors_to_notify(local_pid, reason.clone());
+
+            for msg in exits.into_iter().chain(downs) {
+                peer.conn.send(msg).await?;
+            }
+
+            peer.dist_links.remove_local(local_pid);
+            peer.dist_monitors.remove_local(local_pid);
+        }
+        Ok(())
     }
 }
 

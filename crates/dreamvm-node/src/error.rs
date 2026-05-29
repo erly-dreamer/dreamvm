@@ -6,7 +6,7 @@ use thiserror::Error;
 ///
 /// Distinct from `dreamvm_distribution::DistError` (transport layer) and
 /// `erly_node_tokio::NodeError` (erly peer-connection layer). This type covers
-/// coordinator-level failures: name resolution, routing, and lifecycle.
+/// coordinator-level failures: connection lifecycle and outbound routing.
 #[derive(Debug, Error)]
 pub enum NodeCoordError {
     /// The coordinator failed to start because the node name is invalid.
@@ -37,16 +37,6 @@ pub enum NodeCoordError {
     NoConnection {
         /// The target peer node name.
         peer: String,
-    },
-
-    /// The registered name is already claimed by a live process.
-    ///
-    /// OTP: `net_kernel` rejects duplicate registration with `{error,
-    /// already_registered}`.
-    #[error("name '{name}' is already registered")]
-    NameAlreadyRegistered {
-        /// The contested name.
-        name: String,
     },
 
     /// A distribution transport error propagated up from `DistClient`.

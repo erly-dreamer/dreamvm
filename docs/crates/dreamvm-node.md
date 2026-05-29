@@ -7,10 +7,9 @@ Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem
 ## What this crate is
 
 The per-DREAM-node coordinator: the top-level object that owns the node
-identity (name, cookie), the registered-name table (`Atom -> ErlPid`), and
-the per-peer `DistClient` pool. Routes incoming distribution signals to the
-correct `dreamvm-process::Process` signal queue and incoming distribution
-messages to the correct `dreamvm-mailbox::Mailbox`. Wraps
+identity (name, cookie) and the per-peer `DistClient` pool. Routes incoming
+distribution signals to the correct `dreamvm-process::Process` signal queue and
+incoming distribution messages to the correct mailbox. Wraps
 `dreamvm-distribution::DistClient` for the per-peer transport layer and
 `erly-node-tokio::Node` (peer-connection lifecycle) as an encapsulated
 implementation detail.
@@ -20,22 +19,31 @@ implementation detail.
 OTP's node identity is managed by `erts/emulator/beam/erl_node_tables.c` and
 the `net_kernel` process. DREAM does not run `net_kernel` as an Erlang process
 at v0.3; instead `dreamvm-node` provides the equivalent functionality in Rust.
-The registered-name table (enabling REG_SEND routing) lives here -- this is
-the key C2 addition on top of C1's `dreamvm-distribution`, which deferred
-REG_SEND routing with a comment pointing to C2.
+
+The registered-name table lives in `dreamvm-process::ProcessTable`, shared with
+the `erlang:register/2` / `whereis/1` / `unregister/1` / `registered/0` BIF
+surface. Inbound REG_SEND is resolved against that table directly by
+`dreamvm_distribution::router::route_message` (the `DistMessage::RegSend` arm
+calls `ProcessTable::whereis_name`). A second name table in `dreamvm-node`
+would fork the authoritative one and the wire path would never consult it, so
+`DreamNode` carries no name table of its own.
 
 The routing responsibility -- "incoming SEND for pid X goes to that process's
 mailbox" -- delegates entirely to `dreamvm_distribution::router::route_message`
-via `DistClient::poll_all`. `DreamNode` adds the coordinator layer on top:
-registered-name resolution for REG_SEND, and the `push_signal` primitive for
-synthesised signals (node-down fan-out, deferred to v0.4).
+via `DistClient::poll_all`. `DreamNode` adds the coordinator layer on top: the
+`push_signal` primitive for synthesised signals (node-down fan-out, deferred to
+v0.4), and the local-process-exit hook (`exit_local_process`) that drives the
+reverse `DOP_EXIT` / `DOP_MONITOR_P_EXIT` to remote peers that linked to or
+monitored the dying process. Layer-8 distribution has no exit visibility, so
+that hook belongs here, where the exit lifecycle (`ProcessTable`) and the
+`DistClient` pool meet.
 
 ## Scope
 
 ### Shipped at v0.3 (C2)
 
-- `DreamNode` struct: node name (atom), cookie, registered-name table, per-peer
-  `DistClient` pool (`HashMap<String, DistClient>`, one entry at v0.3).
+- `DreamNode` struct: node name, cookie, per-peer `DistClient` pool
+  (`HashMap<String, DistClient>`, one entry at v0.3).
 - `DreamNode::start(local_name, cookie, atom_table)` -- construct the
   coordinator (no network I/O at construction time).
 - `DreamNode::with_epmd(local_name, cookie, atom_table, epmd_addr)` -- as
@@ -44,19 +52,23 @@ synthesised signals (node-down fan-out, deferred to v0.4).
   to `DistClient::connect`).
 - `DreamNode::disconnect(peer_node)` -- close the connection to a peer.
 - `DreamNode::send(to, msg, from)` -- outbound SEND to a remote PID via the
-  pool.
+  pool. Returns `NoConnection` for an unreachable peer; the `!` BIF adapter
+  absorbs that and returns the message (OTP fire-and-forget), while RPC-style
+  callers can observe it.
 - `DreamNode::poll_all(proc_table)` -- drive the receive loop on all peer
   connections; routes incoming messages and signals.
-- `DreamNode::register_name(name, pid)` -- register a local name.
-- `DreamNode::unregister_name(name)` -- unregister a name.
-- `DreamNode::whereis(name)` -- look up a registered name.
-- `DreamNode::registered_names()` -- list all registered names (sorted).
-- `DreamNode::route_reg_send(name, msg, proc_table)` -- resolve a registered
-  name and deliver a message to the target's mailbox (the C2 REG_SEND handler).
 - `DreamNode::push_signal(to, signal, proc_table)` -- push a typed signal onto
   a local PID's `SignalQueue` and record a wakeup in `pending_wakeups`.
-- `RegisteredNames` struct (in `reg_names` module) -- BEAM-faithful name table.
+- `DreamNode::exit_local_process(pid, reason, proc_table)` -- run the local exit
+  sequence (`ProcessTable::exit_process`) then drive the reverse `DOP_EXIT` /
+  `DOP_MONITOR_P_EXIT` to every peer that linked to or monitored the process,
+  dropping the per-connection link/monitor entries.
 - `NodeCoordError` error type (in `error` module).
+
+Registered names (`register/2`, `whereis/1`, `unregister/1`, `registered/0`)
+are NOT a `dreamvm-node` surface: they live on `dreamvm-process::ProcessTable`,
+shared with the BIF surface, and REG_SEND resolves against that table in the
+distribution router. See "Design background".
 
 ## Out of scope
 
@@ -111,11 +123,11 @@ observable protocol consists of non-reproducible nonces and port assignments.
 - [x] `DreamNode::start` constructs the coordinator (no live peers at start).
 - [x] `DreamNode::connect` delegates to `DistClient` (EPMD lookup + handshake).
 - [x] `DreamNode::poll_all` drives the receive loop and routes incoming events.
-- [x] Registered-name table: `register_name`, `unregister_name`, `whereis`,
-      `registered_names`.
-- [x] `DreamNode::route_reg_send` resolves names and delivers to mailboxes.
+- [x] REG_SEND resolves against `ProcessTable`'s name table in the dist router.
 - [x] `DreamNode::push_signal` pushes typed signals and populates wakeups.
 - [x] `DreamNode::send` encodes and sends outbound messages.
+- [x] `DreamNode::exit_local_process` drives the reverse `DOP_EXIT` /
+      `DOP_MONITOR_P_EXIT` on local process exit.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 
@@ -128,13 +140,18 @@ observable protocol consists of non-reproducible nonces and port assignments.
 
 ## Test strategy
 
-- **Unit tests (25 in lib)**: `DreamNode::start` validity, name registration /
-  lookup / removal, REG_SEND routing (delivered / skipped / dropped), signal
-  push (live pid returns true + wakeup, dead pid returns false), signal
-  drainability (Exit, Down), connection state queries, `poll_all` with no peers.
-- **Integration test**: `live_node` (gated behind `TEST_ERL_SNAME` env-var;
-  requires a running OTP peer) -- deferred; the test structure is set up for
-  v0.4 when the acceptor lands.
+- **Unit tests (in lib)**: `DreamNode::start` validity, signal push (live pid
+  returns true + wakeup, dead pid returns false), signal drainability (Exit,
+  Down), `exit_local_process` (process removed; local link receives the exit
+  signal), `send` to an unconnected peer returns `NoConnection`, `disconnect`
+  of an unknown peer is a no-op, connection state queries, `poll_all` with no
+  peers.
+- **Integration test**: `tests/live_node.rs` (gated behind `TEST_ERL_SNAME`
+  env-var; self-skips headless). Exercises the coordinator wiring against a
+  real OTP peer: connect through the pool, register a local `echo` name in the
+  shared `ProcessTable`, drive `poll_all`, and confirm an inbound REG_SEND
+  resolves and delivers. The distribution-crate `live_node` covers the
+  handshake half; this covers the coordinator + name-resolution half.
 - **Differential oracle**: N/A at v0.3 (protocol conformance tested via
   round-trip; documented in `lib.rs`).
 
@@ -166,6 +183,10 @@ Resolved at C2:
   the runtime context. This matches the pattern established in
   `dreamvm-distribution` (no internal runtime; the scheduler provides the
   runtime at v0.3).
-- **Process registry for REG_SEND**: lives in `dreamvm-node` (`RegisteredNames`
-  in the `reg_names` module). This avoids a dep on a hypothetical
-  `dreamvm-process-registry` crate and keeps the dep graph clean.
+- **Process registry for REG_SEND**: lives in `dreamvm-process::ProcessTable`,
+  shared with the `erlang:register/2` BIF surface. The distribution router
+  resolves inbound REG_SEND against it directly. An earlier C2 iteration kept a
+  separate `RegisteredNames` table in `dreamvm-node`; once the distribution
+  crate wired REG_SEND to `ProcessTable::whereis_name` that node-local table
+  became a disconnected fork that the wire path never consulted, so it was
+  removed (pre-1.0 dead-variant deletion; never fork the authoritative table).

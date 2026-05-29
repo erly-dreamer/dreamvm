@@ -73,6 +73,12 @@ impl DistLinkTable {
             .retain(|(l, r)| !(l == local_pid && r == remote_pid));
     }
 
+    /// Remove every link entry for `local_pid` (used after the reverse
+    /// `DOP_EXIT` flush when the local process has exited).
+    pub fn remove_local(&mut self, local_pid: &ErlPid) {
+        self.links.retain(|(l, _)| l != local_pid);
+    }
+
     /// Whether the table holds the given `(local, remote)` link.
     pub fn contains(&self, local_pid: &ErlPid, remote_pid: &ErlPid) -> bool {
         self.links
@@ -137,6 +143,12 @@ impl DistMonitorTable {
     /// Remove a monitor by reference (e.g. on `DEMONITOR_P`).
     pub fn remove(&mut self, ref_: &ErlRef) {
         self.monitors.retain(|(r, _, _)| r != ref_);
+    }
+
+    /// Remove every monitor entry whose monitored process is `local_pid`
+    /// (used after the reverse `DOP_MONITOR_P_EXIT` flush on local exit).
+    pub fn remove_local(&mut self, local_pid: &ErlPid) {
+        self.monitors.retain(|(_, l, _)| l != local_pid);
     }
 
     /// Whether the table holds a monitor under `ref_`.
@@ -206,6 +218,42 @@ mod tests {
         t.insert(local.clone(), remote.clone());
         t.remove(&local, &remote);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn link_table_remove_local_drops_all_entries_for_pid() {
+        let mut t = DistLinkTable::new();
+        let local = pid("dream@host", 1);
+        let r1 = pid("otp1@host", 2);
+        let r2 = pid("otp2@host", 3);
+        let other = pid("dream@host", 9);
+        t.insert(local.clone(), r1.clone());
+        t.insert(local.clone(), r2);
+        t.insert(other.clone(), r1.clone());
+
+        t.remove_local(&local);
+
+        assert_eq!(t.len(), 1, "only the unrelated local pid's link remains");
+        assert!(t.contains(&other, &r1));
+        assert!(!t.contains(&local, &r1));
+    }
+
+    #[test]
+    fn monitor_table_remove_local_drops_all_entries_for_pid() {
+        let mut t = DistMonitorTable::new();
+        let local = pid("dream@host", 1);
+        let w1 = pid("otp1@host", 2);
+        let w2 = pid("otp2@host", 3);
+        let other = pid("dream@host", 9);
+        t.insert(mref(1), local.clone(), w1);
+        t.insert(mref(2), local.clone(), w2);
+        let keep = mref(3);
+        t.insert(keep.clone(), other, pid("otp3@host", 4));
+
+        t.remove_local(&local);
+
+        assert_eq!(t.len(), 1, "only the unrelated local pid's monitor remains");
+        assert!(t.contains(&keep));
     }
 
     #[test]
