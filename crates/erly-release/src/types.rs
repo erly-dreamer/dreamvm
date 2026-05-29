@@ -25,8 +25,8 @@ use erly_symbols::Atom;
 /// The `Release` value is concerned with *shape*, not *consistency*. It does
 /// not verify that every application in `.rel` has a matching `lib/` directory,
 /// or that any two `.beam` files agree on module attributes. Consistency
-/// analysis belongs one level up in `rizer-hcr-safety` (in rizer-tools) or a hypothetical
-/// `erly-release-validator`.
+/// analysis belongs one level up in a higher-layer HCR safety analyser or a
+/// hypothetical `erly-release-validator`.
 #[derive(Debug)]
 pub struct Release<'a> {
     /// The release name from the `.rel` file.
