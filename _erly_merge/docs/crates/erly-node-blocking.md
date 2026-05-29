@@ -1937,44 +1937,24 @@ deferred for concrete engineering reasons.
   Complementary to inbound delivery; lands when a tool
   surfaces that needs the cluster-wide view from a peer's
   perspective.
-- **Remote `MONITOR_P_EXIT` for accepted-spawn monitors.**
-  *Tool-builder test:* a tool hosting a spawn server (e.g.
-  `erly-erpc-host-blocking`) whose remote caller monitors the
-  spawned pid and reads the call result from the `'DOWN'` --
-  exactly how OTP `erpc:call/4` delivers its return value.
-  *Engineering reason:* when an inbound `SPAWN_REQUEST` carries
-  the monitor flag, the requesting remote pid must be recorded
-  as a monitor of the accepted local pid, and that pid's exit
-  must emit `MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT` to the
-  peer. Today `propagate_exit_from_kill` fires `DOWN` only to
-  *local* monitors and never registers the inbound spawn-accept
-  monitor. The async sibling already has this
-  (`erly-node-tokio::send_remote_monitor_down`; test
-  `accepted_spawn_monitor_fires_remote_down_on_exit`); porting
-  it is layer-7 protocol work with workspace blast radius, so it
-  lands as its own focused chunk rather than a drive-by.
-  *Consequence:* `erly-erpc-host-blocking` decodes, dispatches,
-  and drains a real OTP `erpc:call/4` spawn request correctly,
-  but cannot deliver the result back to the OTP caller until
-  this lands. *Trigger:* the node-blocking spawn-monitor
-  fidelity pass (pairs with the `erly-node-tokio` link-subsystem
-  follow-up).
-- **Raw sys-message replies in `dispatch_system_message`.**
-  *Tool-builder test:* a node-level `SystemMessageHandler`
-  answering `sys:suspend` / `resume` / `get_status` /
-  `{terminate, _}` should reply with OTP's raw value (bare `ok`,
-  or the status term), not `{ok, _}`. *Engineering reason:*
-  `Node::dispatch_system_message` wraps every handler reply in
-  `{ok, _}` -- the same misconception corrected in
-  `erly-genserver-blocking` (the wrap is correct only for
-  `get_state` / `replace_state`, whose callbacks already return
-  `{ok, State}`; `sys.erl` sends the `do_cmd` return raw via
-  `gen:reply`). The fix mirrors the genserver one, but this path
-  has its own consumers / tests that currently encode the
-  wrapped shape, so it must be corrected in lockstep with a
-  workspace test -- a foundation-crate change deferred only to
-  avoid widening this audit pass. *Trigger:* the node-blocking
-  sys-fidelity pass.
+- **Monitor/link propagation on inbound peer `Exit2` to an
+  unsubscribed local pid.** *Tool-builder test:* a tool that
+  monitors a node-blocking-hosted pid which never subscribed a
+  mailbox, where a peer sends `EXIT2` / `PAYLOAD_EXIT2` for it --
+  the watcher should still get its `DOWN`. *Engineering reason:*
+  `dispatch_exit2_to_local` returns early when the target pid has
+  no mailbox subscription, before monitor/link propagation -- the
+  same early-return that was fixed for the explicit-`Node::exit`
+  path (`dispatch_exit_to_local`) when the accepted-spawn monitor
+  work landed. It is NOT on the erpc critical path (erpc exits
+  its own pid via `Node::exit`), so it was left to avoid scope
+  creep. *Trigger:* a consumer that monitors an unsubscribed
+  node-blocking-hosted pid and expects an inbound peer-initiated
+  exit to fire `DOWN`. (The accepted-spawn remote
+  `MONITOR_P_EXIT` path and the raw sys-message replies that were
+  previously deferred here are now implemented -- erpc round-trips
+  against real OTP, and `dispatch_system_message` forwards the
+  per-command reply without the `{ok, _}` wrap.)
 - **Dynamic node names (`DFLAG_NAME_ME`).** *Tool-builder
   test:* a short-lived erly-node-blocking that wants the peer to
   assign its name (the way ephemeral observer nodes do).

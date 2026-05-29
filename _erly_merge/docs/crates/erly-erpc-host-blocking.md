@@ -141,28 +141,18 @@ stable across the supported range.
   drive loop that calls `handle_node_events` / `drain_results`; consumers
   drive from their `Node::poll` loop on the node's owning thread.
 
-### Known dependency limitation: remote monitor-down delivery
+### End-to-end round-trip against real OTP
 
-The host delivers the erpc result by calling `Node::exit(pid, exit_term)`
-on the local pid it allocated for the spawned process. For the OTP caller's
-`erpc:call` to observe that result, `erly-node-blocking` must send a remote
-`MONITOR_P_EXIT` (or `PAYLOAD_MONITOR_P_EXIT`) to the OTP process that
-monitored the spawn-accepted pid -- the OTP caller reads the result from the
-`'DOWN'` reason. As of this writing `erly-node-blocking`'s
-`propagate_exit_from_kill` fires DOWN only to LOCAL monitors; it does not
-register the inbound spawn-accept monitor nor send a remote monitor-down on
-exit. `erly-node-tokio` has this path (`send_remote_monitor_down`, covered by
-`accepted_spawn_monitor_fires_remote_down_on_exit`).
-
-Consequence: against a real OTP peer the host correctly decodes, defers,
-dispatches, and builds + delivers the exit term, but the OTP `erpc:call`
-hangs until its own timeout because the DOWN never crosses the wire. The
-`realotp.rs` test asserts the host's own end-to-end responsibility (a real
-OTP-issued spawn request is decoded, dispatched, and drained with the
-correct return value) and does not assert OTP-side unwrap for this reason.
-Closing the gap is layer-7 work in `erly-node-blocking` (mirror the tokio
-spawn-monitor registration + remote monitor-down propagation), tracked as a
-follow-up.
+The host delivers the erpc result by calling `Node::exit(pid, exit_term)` on
+the local pid it allocated for the spawned process. `erly-node-blocking`
+registers the requesting remote pid as a monitor of that pid when the
+inbound `SPAWN_REQUEST` carries the monitor flag, and on exit emits a remote
+`MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT` (payload variant gated on
+`DFlag::ExitPayload`) -- so the OTP `erpc:call` reads the result from the
+`'DOWN'` reason exactly as it does against a native node. The `realotp.rs`
+test asserts the full round-trip: a real OTP-issued `erpc:call/4` observes the
+handler's return value (not merely that the host decoded and drained the
+request). Verified live against the `mise.toml`-pinned toolchain.
 
 ---
 
