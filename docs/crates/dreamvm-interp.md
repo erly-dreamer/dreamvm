@@ -228,6 +228,14 @@ in `dreamvm-cli/tests/integration.rs` for the canonical regression.
 - `GuardFailedNoBranch` -- guard failed with `Label::NO_FAIL`.
 - `RegisterOutOfBounds { reg }` -- out-of-bounds register access.
 - `FunctionNotFound { name, arity }` -- `call_function` couldn't find entry.
+- `WaitingForMessage { resume_ip }` -- process parked in a `receive`; the
+  scheduler resumes it at `resume_ip` when a message arrives (v0.2/v0.3).
+- `Yielded { resume_ip }` -- process yielded at a reduction boundary; the
+  scheduler reschedules it at `resume_ip` on a later slot (v0.3).
+- `WaitingForTimeout { resume_ip, timeout_ip, timeout_ms }` -- process parked
+  in `receive ... after`; resumes at `resume_ip` on a message, or at
+  `timeout_ip` when the armed timer fires (v0.5 A4). See `dreamvm-sched`'s
+  park/unpark loop and `dreamvm-process`'s receive-timer surface.
 
 ### Exception propagation
 

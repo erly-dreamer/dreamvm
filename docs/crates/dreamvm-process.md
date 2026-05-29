@@ -121,6 +121,13 @@ Exit signal semantics cited from OTP source:
 - `SignalQueue`: per-process `VecDeque<Signal>` wrapper with
   `push/pop/is_empty` API. (v0.3 E2)
 - `Process::push_signal`, `next_signal`, `has_pending_signals`. (v0.3 E2)
+- `Process::{receive_timer, receive_timeout_ip, receive_timed_out}`: the
+  `receive ... after` timer state -- the armed timer ref, the after-clause
+  resume IP, and the fired flag. (v0.5 A4)
+- `ProcessTable::{arm_receive_timer, cancel_receive_timer,
+  take_receive_timeout_resume_ip}`: arm a `receive ... after` timer (counted
+  by `next_timer_deadline`), cancel it on a matching message, and retrieve
+  the after-clause resume IP when it fires. (v0.5 A4)
 - Spawn: allocate a `Process`, assign a PID, return PID to caller.
 - `spawn_link`: atomic spawn-and-link closing the spawn-link race.
 - Exit (normal): silently consumed by non-trapping linked processes.
