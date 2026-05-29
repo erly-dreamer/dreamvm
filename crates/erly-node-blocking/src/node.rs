@@ -2740,16 +2740,19 @@ impl NodeCore {
                 tag: env.tag,
                 request: env.request,
             };
-            // sys.erl's send_system_msg/2,3 always unwraps `{ok, Res} -> Res`
-            // (see lib/stdlib/src/sys.erl:748-754). Responders MUST wrap their
-            // reply in `{ok, _}` for gen:call to match; auto-wrap here so the
-            // user-facing `SystemMessageHandler` API stays "return the bare
-            // value" without forcing every caller to learn the convention.
-            let wrapped = Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(b"ok").expect("static atom")),
-                reply,
-            ]);
-            let _ = self.reply_gen_call(&reply_env, wrapped);
+            // `sys:handle_system_msg` forwards `do_cmd`'s per-command reply via
+            // `gen:reply(From, Reply)` with NO extra wrapping (sys.erl:826-840,
+            // do_cmd at sys.erl:830-953). Each command carries its own reply
+            // shape: `suspend`/`resume`/`{terminate,_}` reply the bare atom
+            // `ok`; `get_state`/`{replace_state,_}` reply `{ok, State}` (the
+            // callback already wraps); `get_status` replies the raw status
+            // term. The `{ok, Res}` match in `send_system_msg` (sys.erl:748-754)
+            // is the wrap `gen:call` itself adds around every reply
+            // (gen.erl:245-247), not a wrapper the responder sends. So forward
+            // the handler's reply verbatim -- the handler owns the correct
+            // per-command shape, exactly as `erly-genserver-blocking`'s
+            // `SysReply` does.
+            let _ = self.reply_gen_call(&reply_env, reply);
         }
     }
 

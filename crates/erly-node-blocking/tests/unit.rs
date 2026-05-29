@@ -1023,6 +1023,103 @@ fn system_message_no_handler_drops_silently() {
 }
 
 // ---------------------------------------------------------------------------
+// System message handler: replies are forwarded raw (no {ok, _} wrap)
+// ---------------------------------------------------------------------------
+//
+// OTP's `sys:handle_system_msg` forwards `do_cmd`'s per-command reply via
+// `gen:reply(From, Reply)` with no extra wrapping (sys.erl `do_cmd`,
+// ~830-953). `suspend` replies the bare atom `ok`. Before the fix,
+// `dispatch_system_message` wrapped every reply in `{ok, _}`, so a `suspend`
+// reply went out as `{ok, ok}` -- a real OTP `sys:suspend` would then see
+// `gen:call` return `{ok, {ok, ok}}` and `send_system_msg` would hand the
+// caller `{ok, ok}` instead of `ok`.
+
+#[test]
+fn system_message_suspend_replies_bare_ok() {
+    use erly_erldist::DistEvent;
+    use erly_node_blocking::{SystemMessage, SystemMessageHandler};
+
+    // Handler that answers `suspend` with the OTP-correct bare `ok`.
+    struct SuspendHandler;
+    impl SystemMessageHandler for SuspendHandler {
+        fn handle(&self, _from_pid: Pid, message: SystemMessage) -> Option<Term> {
+            match message {
+                SystemMessage::Suspend => Some(Term::Atom(atom("ok"))),
+                _ => None,
+            }
+        }
+    }
+
+    let cookie = "sys_suspend_cookie";
+    let node_name_str = "syssusp@127.0.0.1";
+    let peer_name_str = "syssusppeer@127.0.0.1";
+
+    let mut config = make_config_named(node_name_str, 1, cookie);
+    config.system_message_handler = Some(Box::new(SuspendHandler));
+    let mut node = Node::start_no_epmd(config).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // The target local pid has no active mailbox, so the sys message falls
+    // through to the node-level handler (matches the get_state realotp path).
+    let local_pid = node.local_pid();
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let tag_ref = make_ref_for_peer(peer_name_str);
+    let msg = Term::Tuple(vec![
+        Term::Atom(atom("system")),
+        Term::Tuple(vec![
+            Term::Pid(from_pid.clone()),
+            Term::Reference(tag_ref.clone()),
+        ]),
+        Term::Atom(atom("suspend")),
+    ]);
+
+    peer_conn
+        .send(DistMessage::Send {
+            to: local_pid,
+            message: msg,
+            trace_token: None,
+        })
+        .expect("send sys suspend");
+
+    // Drive both sides so the node processes the request and flushes its reply.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut reply_payload: Option<Term> = None;
+    while std::time::Instant::now() < deadline {
+        let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in peer_events {
+            if let DistEvent::Message(boxed) = ev
+                && let DistMessage::Send { message, .. } = *boxed
+                && let Term::Tuple(parts) = &message
+                && parts.len() == 2
+                && matches!(&parts[0], Term::Reference(r) if *r == tag_ref)
+            {
+                reply_payload = Some(parts[1].clone());
+            }
+        }
+        if reply_payload.is_some() {
+            break;
+        }
+        let _ = node.poll(Duration::from_millis(5));
+    }
+
+    node.shutdown().ok();
+
+    let payload = reply_payload.expect("peer should receive a {Tag, reply} sys reply");
+    assert_eq!(
+        payload,
+        Term::Atom(atom("ok")),
+        "sys:suspend must reply the bare atom `ok`, not `{{ok, ok}}`; got {payload:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Simultaneous-connect tiebreak (OTP net_kernel.erl:1500-1542)
 // ---------------------------------------------------------------------------
 //

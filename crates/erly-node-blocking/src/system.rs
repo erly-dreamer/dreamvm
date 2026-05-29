@@ -6,11 +6,22 @@ pub trait SystemMessageHandler: Send + Sync {
     /// Return `Some(reply)` to reply to the calling process. `None` drops the
     /// message and the peer's `sys:` call times out.
     ///
-    /// The returned term is the BARE reply value (e.g. the state atom for
-    /// `GetState`). `Node`'s dispatch path wraps it in `{ok, _}` before
-    /// sending, per the sys protocol's universal unwrap convention at
-    /// `lib/stdlib/src/sys.erl:748-754`. Returning `{ok, _}` explicitly would
-    /// cause the peer to receive a doubly-wrapped reply.
+    /// `reply` is the FULL, verbatim reply term for the command. `Node`'s
+    /// dispatch path forwards it unchanged via `gen:reply`; it does NOT add a
+    /// `{ok, _}` wrapper. OTP's `sys:handle_system_msg` forwards `do_cmd`'s
+    /// per-command reply with no extra wrapping (`lib/stdlib/src/sys.erl`
+    /// `do_cmd`, ~830-953), and each command has its own reply shape:
+    ///
+    /// - `suspend` / `resume` / `{terminate, _}` -> the bare atom `ok`
+    /// - `get_state` / `{replace_state, _}` -> `{ok, State}`
+    /// - `get_status` -> the raw status term (no `{ok, _}` wrapper)
+    ///
+    /// Return the term the command expects. For example, answering
+    /// [`SystemMessage::GetState`] yields `{ok, State}`; answering
+    /// [`SystemMessage::Suspend`] yields the bare atom `ok`. (The `{ok, Res}`
+    /// match in `sys:send_system_msg`, sys.erl:748-754, is the wrap `gen:call`
+    /// adds around every reply at gen.erl:245-247 -- not a wrapper the
+    /// responder is expected to send.)
     fn handle(&self, from_pid: Pid, message: SystemMessage) -> Option<Term>;
 }
 
