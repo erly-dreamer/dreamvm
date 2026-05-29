@@ -22,6 +22,8 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::oneshot;
 
+use crate::error::HostRuntimeError;
+
 /// A scope membership snapshot: each known group with its current member pids.
 ///
 /// Returned by `monitor_scope` alongside the subscription `Ref`, taken
@@ -40,23 +42,30 @@ pub type ScopeSnapshot = Vec<(EtfTerm, Vec<ErlPid>)>;
 /// of `pg`'s scope process (`lib/kernel/src/pg.erl`): `join_local` /
 /// `leave_local` are casts; `get_members` / `which_groups` are calls.
 pub enum HostCommand {
-    /// `pg:join(Scope, Group, Pid)` -- add `pid` to `group`.
+    /// `pg:join(Scope, Group, PidOrPids)` -- add one or more local pids to
+    /// `group` in a single OTP-atomic call (`PgHost::join_many`).
     Join {
         /// The group key (any term; OTP `group() :: term()`, `pg.erl:168`).
         group: EtfTerm,
-        /// The local member pid to add.
-        pid: ErlPid,
-        /// Reply with the join result (`Ok` or a host error string).
-        reply: oneshot::Sender<Result<(), String>>,
+        /// The local member pids to add (a bare pid widens to a one-element
+        /// list at the BIF boundary).
+        pids: Vec<ErlPid>,
+        /// Reply with the join result: `Ok(())` or a typed
+        /// [`HostRuntimeError`] (a non-local pid surfaces as
+        /// [`HostRuntimeError::PidNotLocal`] carrying the offending pid).
+        reply: oneshot::Sender<Result<(), HostRuntimeError>>,
     },
-    /// `pg:leave(Scope, Group, Pid)` -- remove one occurrence of `pid`.
+    /// `pg:leave(Scope, Group, PidOrPids)` -- remove one or more pids from
+    /// `group` in a single OTP-atomic call (`PgHost::leave_many`).
     Leave {
         /// The group key.
         group: EtfTerm,
-        /// The member pid to remove one occurrence of.
-        pid: ErlPid,
-        /// Reply with the leave result.
-        reply: oneshot::Sender<Result<(), String>>,
+        /// The member pids to remove (a bare pid widens to a one-element list).
+        pids: Vec<ErlPid>,
+        /// Reply with the leave result: `Ok(true)` when at least one pid was
+        /// removed, `Ok(false)` when none were members (OTP `not_joined`), or
+        /// a typed [`HostRuntimeError`] (`PidNotLocal` for a non-local pid).
+        reply: oneshot::Sender<Result<bool, HostRuntimeError>>,
     },
     /// `pg:monitor_scope(Scope)` -- subscribe `subscriber` to every group.
     ///

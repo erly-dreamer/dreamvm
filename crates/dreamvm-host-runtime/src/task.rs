@@ -45,11 +45,12 @@ use std::collections::HashMap;
 use std::sync::mpsc::Sender as StdSender;
 
 use erly_node_tokio::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node};
-use erly_pg_host_tokio::PgHost;
+use erly_pg_host_tokio::{PgHost, PgHostError};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::command::{HostCommand, HostEvent};
+use crate::error::HostRuntimeError;
 
 /// Run the host event loop to completion.
 ///
@@ -121,15 +122,28 @@ async fn service_command(
     cmd: HostCommand,
 ) {
     match cmd {
-        HostCommand::Join { group, pid, reply } => {
-            let result = pg.join(node, group, pid).await.map_err(|e| e.to_string());
+        HostCommand::Join { group, pids, reply } => {
+            // OTP's pg:join/3 with a list issues a single atomic
+            // data_publisher:update over the whole add set after validating
+            // locality for every pid (`pg.erl::join/3` lines 236-241,
+            // `ensure_local/1` lines 657-668); join_many mirrors that.
+            let result = pg
+                .join_many(node, group, pids.clone())
+                .await
+                .map_err(|e| map_host_error(e, node, &pids));
             let _ = reply.send(result);
         }
-        HostCommand::Leave { group, pid, reply } => {
-            let result = pg
-                .leave(node, &group, &pid)
-                .await
-                .map_err(|e| e.to_string());
+        HostCommand::Leave { group, pids, reply } => {
+            // leave_many validates locality for ALL pids before mutating, and
+            // returns NotJoined only when none were members -- OTP's
+            // list-path `not_joined` semantics (`pg.erl::leave/3` lines
+            // 259-268). Map NotJoined to Ok(false) (the BIF emits the
+            // `not_joined` atom); a non-local pid stays a typed error.
+            let result = match pg.leave_many(node, &group, &pids).await {
+                Ok(()) => Ok(true),
+                Err(PgHostError::NotJoined { .. }) => Ok(false),
+                Err(e) => Err(map_host_error(e, node, &pids)),
+            };
             let _ = reply.send(result);
         }
         HostCommand::MonitorScope { subscriber, reply } => {
@@ -237,6 +251,40 @@ fn drain_sink(
 /// OTP `pg.erl::notify/5` always builds the notification as a 4-tuple whose
 /// first element is the subscription reference; matching on that shape lets the
 /// task route by `Ref` without re-decoding the whole tuple.
+/// Map a `PgHostError` from a `join_many` / `leave_many` to the typed
+/// [`HostRuntimeError`] the BIF surface consumes.
+///
+/// `PgHostError::PidNotLocal` does not carry the offending pid, but the task
+/// owns the node identity and the pid list, so it identifies the first
+/// non-local pid here -- exactly the element OTP's `ensure_local/1`
+/// `lists:foreach` reports as `Bad` in `error:{nolocal, Bad}`
+/// (`pg.erl::ensure_local/1` lines 657-668). That typed pid lets the BIF build
+/// the `{nolocal, Pid}` reason without string-matching a flattened message.
+fn map_host_error(err: PgHostError, node: &Node, pids: &[ErlPid]) -> HostRuntimeError {
+    match err {
+        PgHostError::PidNotLocal => {
+            let bad = pids
+                .iter()
+                .find(|p| p.node().as_str() != node.name().as_str())
+                .cloned()
+                // ensure_local only returns PidNotLocal when some pid is
+                // non-local; if the scan somehow finds none, fall back to the
+                // first pid rather than fabricate, so the reason stays a real
+                // input pid.
+                .or_else(|| pids.first().cloned());
+            match bad {
+                Some(pid) => HostRuntimeError::PidNotLocal { pid },
+                None => HostRuntimeError::Host {
+                    reason: PgHostError::PidNotLocal.to_string(),
+                },
+            }
+        }
+        other => HostRuntimeError::Host {
+            reason: other.to_string(),
+        },
+    }
+}
+
 fn notification_ref(term: &erly_etf::Term) -> Option<ErlRef> {
     match term {
         erly_etf::Term::Tuple(elems) if elems.len() == 4 => match &elems[0] {

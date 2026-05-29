@@ -385,11 +385,11 @@ pub fn scope_atom_opt(scope: &Term) -> Option<ErlAtom> {
 // ---------------------------------------------------------------------------
 
 /// Extract a single `erly_symbols::Pid` from a DREAM `Term` expected to be a
-/// pid (the `Pid` argument to `pg:join/3` / `leave/3` / `monitor*`).
+/// pid.
 ///
-/// Returns `Err(PgBifError::NotAPid)` for any non-pid term. OTP `pg:join/3`
-/// accepts `pid() | [pid()]`; a non-pid scalar fails `ensure_local`'s
-/// `is_pid` filter and raises `badarg` (`pg.erl::ensure_local/1`).
+/// Returns `Err(PgBifError::NotAPid)` (-> `badarg`) for any non-pid term. Used
+/// outside the `join`/`leave` argument path (which has its own `{nolocal, _}` /
+/// `function_clause` shaping via [`extract_pids`]).
 pub fn extract_pid(term: &Term) -> Result<ErlPid, PgBifError> {
     match &term.0 {
         Repr::Pid(p) => Ok(p.inner().clone()),
@@ -398,17 +398,44 @@ pub fn extract_pid(term: &Term) -> Result<ErlPid, PgBifError> {
 }
 
 /// Extract the `pid() | [pid()]` argument of `pg:join/3` / `pg:leave/3` into a
-/// `Vec<ErlPid>`. A bare pid widens to a one-element vector; a proper list of
-/// pids maps element-wise. Any non-pid element (or an improper list) is
-/// `PgBifError::NotAPid`.
+/// `Vec<ErlPid>`, shaping the OTP error classes the head guard and
+/// `ensure_local/1` produce, validating locality against `self_node` in list
+/// order (exactly the order OTP's `ensure_local` `lists:foreach` walks):
 ///
-/// OTP `pg:join(Scope, Group, PidOrPids)` accepts a single pid or a list and
-/// validates each is local (`pg.erl::join/3` lines 235-241, `ensure_local/1`
-/// lines 660-672); the host enforces locality, so this helper only shapes the
-/// argument into the pid list the host's `join`/`leave` consume.
-pub fn extract_pids(term: &Term) -> Result<Vec<ErlPid>, PgBifError> {
+/// - a bare pid that is local widens to a one-element vector; a proper list of
+///   local pids maps element-wise; `[]` is the empty list;
+/// - a non-pid, non-list scalar (atom / integer / tuple) misses the `join/3`
+///   head guard `when is_pid(PidOrPids); is_list(PidOrPids)` ->
+///   `PgBifError::PidOrPidsGuardMiss` (`error:function_clause`)
+///   (`pg.erl::join/3` line 236, `leave/3` line 260);
+/// - the FIRST element (in list order) that is either NOT a pid or a non-local
+///   pid -> `PgBifError::NotLocal(element)` (`error:{nolocal, Bad}`), matching
+///   `ensure_local/1`'s per-element `erlang:error({nolocal, Bad})` reporting the
+///   first failure (`pg.erl::ensure_local/1` lines 657-668). A bare non-local
+///   pid takes the same path with the pid itself as `Bad`;
+/// - an improper-list tail crashes OTP's `lists:foreach` with a
+///   `function_clause`, so it maps to `PgBifError::PidOrPidsGuardMiss`.
+///
+/// `self_node` is the DREAM node's own name; a pid is local iff
+/// `pid.node() == self_node`, the same check the host's `ensure_local` applies.
+/// Validating here (rather than relying on the host) is what lets the
+/// `{nolocal, Bad}` reason name the FIRST bad element in list order even when a
+/// non-pid follows a non-local pid.
+pub fn extract_pids(term: &Term, self_node: &ErlAtom) -> Result<Vec<ErlPid>, PgBifError> {
+    // True iff `pid` is local to this node.
+    let is_local = |pid: &ErlPid| pid.node().as_str() == self_node.as_str();
+
     match &term.0 {
-        Repr::Pid(p) => Ok(vec![p.inner().clone()]),
+        Repr::Pid(p) => {
+            let pid = p.inner();
+            if is_local(pid) {
+                Ok(vec![pid.clone()])
+            } else {
+                // A bare non-local pid: ensure_local's third clause ->
+                // {nolocal, Pid}.
+                Err(PgBifError::NotLocal(term.clone()))
+            }
+        }
         Repr::Nil => Ok(vec![]),
         Repr::Cons(_) => {
             let mut out = Vec::new();
@@ -416,16 +443,24 @@ pub fn extract_pids(term: &Term) -> Result<Vec<ErlPid>, PgBifError> {
             loop {
                 match &cursor.0 {
                     Repr::Cons(c) => {
-                        out.push(extract_pid(&c.0)?);
+                        match &c.0.0 {
+                            // First bad-in-order wins: a non-pid OR a non-local
+                            // pid is `{nolocal, Element}`.
+                            Repr::Pid(p) if is_local(p.inner()) => out.push(p.inner().clone()),
+                            _ => return Err(PgBifError::NotLocal(c.0.clone())),
+                        }
                         cursor = &c.1;
                     }
                     Repr::Nil => return Ok(out),
-                    // Improper list tail: not a valid pid list.
-                    _ => return Err(PgBifError::NotAPid),
+                    // Improper list tail: OTP's lists:foreach crashes with
+                    // function_clause on the non-list tail.
+                    _ => return Err(PgBifError::PidOrPidsGuardMiss),
                 }
             }
         }
-        _ => Err(PgBifError::NotAPid),
+        // A bare non-pid, non-list scalar never reaches ensure_local: it misses
+        // the join/3 / leave/3 head guard -> function_clause.
+        _ => Err(PgBifError::PidOrPidsGuardMiss),
     }
 }
 

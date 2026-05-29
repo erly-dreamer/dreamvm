@@ -74,7 +74,7 @@ fn dispatch(rt: &Runtime) -> (PgHostBifDispatch, PgHostHandle, Arc<AtomTable>) {
     let (handle, _events) =
         PgHostHandle::spawn(HOST_NODE, COOKIE, erl_atom("pg"), rt.handle().clone())
             .expect("host task spawns");
-    let d = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table));
+    let d = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table), erl_atom(HOST_NODE));
     (d, handle, atom_table)
 }
 
@@ -289,10 +289,10 @@ fn reason_is_nolocal_tuple(exc: &dreamvm_error::Exception) -> bool {
     }
 }
 
+// H1 fixed the reason: a non-pid/non-list join arg misses the join/3 head guard
+// and now raises error:function_clause (was error:badarg). Active regression
+// guard -- reverting the fix makes this fail.
 #[test]
-#[ignore = "Z3 finding routed to H1: DREAM raises error:badarg for a non-pid \
-            join arg; OTP 28.3 raises error:function_clause (join/3 head-guard \
-            miss). pg_oracle.toml pins OTP's reason. Un-ignore when H1 fixes it."]
 fn join_non_pid_arg_reason_matches_otp_function_clause() {
     let rt = runtime();
     let (d, handle, _at) = dispatch(&rt);
@@ -314,21 +314,18 @@ fn join_non_pid_arg_reason_matches_otp_function_clause() {
     handle.shutdown();
 }
 
+// H1 fixed the reason: a non-local pid passes the join/3 head guard, then
+// ensure_local rejects it -> error:{nolocal, Pid} (was error:badarg). The
+// offending pid is threaded through the typed HostRuntimeError::PidNotLocal, so
+// the {nolocal, _} tuple carries the real pid. Active regression guard.
 #[test]
-#[ignore = "Z3 finding routed to H1: DREAM raises error:badarg for a non-local \
-            pid join arg; OTP 28.3 raises error:{nolocal, Pid} (ensure_local). \
-            pg_oracle.toml pins OTP's reason. Un-ignore when H1 fixes it."]
 fn join_non_local_pid_reason_matches_otp_nolocal() {
     let rt = runtime();
     let (d, handle, _at) = dispatch(&rt);
     let join = lookup(&d, "join", 3);
 
-    let foreign = Term(Repr::Pid(DreamPid::new(ErlPid::new(
-        erl_atom("other@127.0.0.1"),
-        9,
-        0,
-        1,
-    ))));
+    let foreign_pid = ErlPid::new(erl_atom("other@127.0.0.1"), 9, 0, 1);
+    let foreign = Term(Repr::Pid(DreamPid::new(foreign_pid.clone())));
     let err = d
         .dispatch(join, &[atom_term("pg"), atom_term("g"), foreign])
         .expect_err("non-local pid is an error");
@@ -338,6 +335,87 @@ fn join_non_local_pid_reason_matches_otp_nolocal() {
         "OTP 28.3: pg:join(s, g, NonLocalPid) -> error:{{nolocal, Pid}}; DREAM gave reason {:?}",
         err.value
     );
+    // The {nolocal, Bad} tuple carries the offending pid itself (ensure_local's
+    // erlang:error({nolocal, Bad})), not a placeholder.
+    if let Repr::Tuple(elems) = &err.value.0
+        && let Repr::Pid(p) = &elems[1].0
+    {
+        assert_eq!(
+            p.inner(),
+            &foreign_pid,
+            "the nolocal tuple carries the offending pid"
+        );
+    } else {
+        panic!(
+            "expected {{nolocal, Pid}} with a pid second element, got {:?}",
+            err.value
+        );
+    }
+
+    handle.shutdown();
+}
+
+// OTP's ensure_local walks the list and raises {nolocal, Bad} for the FIRST
+// element that is non-pid OR non-local (pg.erl:657-668, verified live against
+// OTP 28.3: pg:join(s, g, [self(), an_atom]) -> {nolocal, an_atom}). For
+// [NonLocalPid, an_atom] the FIRST bad is the non-local pid, so the reason must
+// be {nolocal, NonLocalPid} -- NOT {nolocal, an_atom}. extract_pids scans in
+// list order and reports the first non-pid-or-non-local element.
+#[test]
+fn join_list_first_bad_in_order_is_the_nolocal_reason() {
+    let rt = runtime();
+    let (d, handle, _at) = dispatch(&rt);
+    let join = lookup(&d, "join", 3);
+
+    // [NonLocalPid, an_atom]: the non-local pid comes first, so it is Bad.
+    let foreign_pid = ErlPid::new(erl_atom("other@127.0.0.1"), 9, 0, 1);
+    let foreign = Term(Repr::Pid(DreamPid::new(foreign_pid.clone())));
+    let list = Term(Repr::Cons(Box::new((
+        foreign,
+        Term(Repr::Cons(Box::new((
+            atom_term("an_atom"),
+            Term(Repr::Nil),
+        )))),
+    ))));
+    let err = d
+        .dispatch(join, &[atom_term("pg"), atom_term("g"), list])
+        .expect_err("a non-local pid in the list is an error");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert!(reason_is_nolocal_tuple(&err), "got {:?}", err.value);
+    match &err.value.0 {
+        Repr::Tuple(elems) => match &elems[1].0 {
+            Repr::Pid(p) => assert_eq!(
+                p.inner(),
+                &foreign_pid,
+                "first bad in list order is the non-local pid, not the trailing atom"
+            ),
+            other => panic!("expected the non-local pid as Bad, got {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+
+    // Mirror: [LocalPid, an_atom] -- the local pid is fine, so the FIRST bad is
+    // the atom -> {nolocal, an_atom}.
+    let local = local_pid_term(1);
+    let list2 = Term(Repr::Cons(Box::new((
+        local,
+        Term(Repr::Cons(Box::new((
+            atom_term("an_atom"),
+            Term(Repr::Nil),
+        )))),
+    ))));
+    let err2 = d
+        .dispatch(join, &[atom_term("pg"), atom_term("g"), list2])
+        .expect_err("a non-pid element is an error");
+    assert!(reason_is_nolocal_tuple(&err2), "got {:?}", err2.value);
+    match &err2.value.0 {
+        Repr::Tuple(elems) => assert!(
+            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "an_atom"),
+            "first bad after a local pid is the trailing atom, got {:?}",
+            elems[1]
+        ),
+        _ => unreachable!(),
+    }
 
     handle.shutdown();
 }

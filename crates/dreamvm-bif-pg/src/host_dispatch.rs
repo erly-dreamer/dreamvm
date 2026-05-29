@@ -46,6 +46,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_error::Exception;
 use dreamvm_host_runtime::{HostRuntimeError, PgHostHandle};
 use dreamvm_term::{Repr, Term};
+use erly_symbols::Atom as ErlAtom;
 
 use crate::error::PgBifError;
 use crate::term_conv::{
@@ -87,12 +88,27 @@ impl PgHostBifId {
 pub struct PgHostBifDispatch {
     handle: PgHostHandle,
     atom_table: Arc<AtomTable>,
+    /// This DREAM node's own name. `join/3` / `leave/3` validate pid locality
+    /// against it in list order so a `{nolocal, Bad}` reason names the FIRST
+    /// bad element exactly as OTP's `ensure_local/1` does. Must be the same
+    /// name the host task's erly node carries (the name passed to
+    /// `PgHostHandle::spawn`), so the BIF-side and host-side locality checks
+    /// agree.
+    self_node: ErlAtom,
 }
 
 impl PgHostBifDispatch {
     /// Build a host-backed dispatch table around a spawned host handle.
-    pub fn new(handle: PgHostHandle, atom_table: Arc<AtomTable>) -> Self {
-        Self { handle, atom_table }
+    ///
+    /// `self_node` is the DREAM node's own name (the same name passed to
+    /// [`PgHostHandle::spawn`]); it is the locality reference for `join/3` /
+    /// `leave/3` argument validation.
+    pub fn new(handle: PgHostHandle, atom_table: Arc<AtomTable>, self_node: ErlAtom) -> Self {
+        Self {
+            handle,
+            atom_table,
+            self_node,
+        }
     }
 
     /// Look up a host-side pg BIF by MFA.
@@ -129,8 +145,18 @@ impl PgHostBifDispatch {
     }
 
     /// Map a `HostRuntimeError` to a `PgBifError` (then a BEAM exception).
+    ///
+    /// The host's typed [`HostRuntimeError::PidNotLocal`] carries the offending
+    /// pid, so it maps to OTP's `error:{nolocal, Pid}` -- no string-matching on
+    /// a flattened message (the smell the Z3 review flagged). Every other host
+    /// failure (host gone, etc.) is a DREAM-extension infra fault.
     fn host_err(e: HostRuntimeError) -> PgBifError {
-        PgBifError::Host(e.to_string())
+        match e {
+            HostRuntimeError::PidNotLocal { pid } => {
+                PgBifError::NotLocal(Term(Repr::Pid(dreamvm_term::Pid::new(pid))))
+            }
+            other => PgBifError::Host(other.to_string()),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -139,11 +165,16 @@ impl PgHostBifDispatch {
 
     /// `pg:join(Scope, Group, PidOrPids) -> ok`
     ///
-    /// Adds the given local pid(s) to `Group` in the host scope. A non-local
-    /// pid is rejected by the host (`PgHost::ensure_local`) and surfaces as
-    /// `error:badarg`, matching OTP `ensure_local/1`.
+    /// Adds the given local pid(s) to `Group` in the host scope via a single
+    /// atomic `PgHost::join_many` (OTP issues one `data_publisher:update` over
+    /// the whole add set). OTP argument-validation error classes:
+    /// - a non-pid, non-list `PidOrPids` misses the head guard
+    ///   (`when is_pid; is_list`) -> `error:function_clause`;
+    /// - a non-pid list element or a non-local pid -> `error:{nolocal, Bad}`
+    ///   (`ensure_local/1`).
     ///
-    /// OTP reference: `pg.erl::join/3` lines 235-241.
+    /// OTP reference: `pg.erl::join/3` lines 235-241, `ensure_local/1` lines
+    /// 657-668.
     fn bif_join(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 3, "pg:join/3 needs exactly 3 args");
         // Scope must be an atom; the host owns exactly one scope, so we accept
@@ -151,13 +182,16 @@ impl PgHostBifDispatch {
         // `is_atom` shape OTP requires (a non-atom Scope is badarg).
         extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
-        let pids = extract_pids(&args[2]).map_err(PgBifError::into_exception)?;
+        // PidOrPids shape + non-pid-element validation (function_clause /
+        // {nolocal, Bad}) happens here, before any state mutation -- matching
+        // OTP's `ok = ensure_local(PidOrPids)` running ahead of the update.
+        let pids = extract_pids(&args[2], &self.self_node).map_err(PgBifError::into_exception)?;
 
-        for pid in pids {
-            self.handle
-                .join(group.clone(), pid)
-                .map_err(|e| Self::host_err(e).into_exception())?;
-        }
+        // A single atomic join_many: a non-LOCAL pid is rejected for the whole
+        // batch before mutation, surfaced as {nolocal, Pid} by host_err.
+        self.handle
+            .join(group, pids)
+            .map_err(|e| Self::host_err(e).into_exception())?;
         Ok(ok_atom())
     }
 
@@ -167,34 +201,25 @@ impl PgHostBifDispatch {
 
     /// `pg:leave(Scope, Group, PidOrPids) -> ok | not_joined`
     ///
-    /// Removes one occurrence of each given pid from `Group`. OTP returns
-    /// `not_joined` if none of the pids were members; the host returns a
-    /// `NotJoined` error in that case, which we map to the `not_joined` atom.
+    /// Removes one occurrence of each given pid from `Group` via a single
+    /// atomic `PgHost::leave_many`. OTP returns `not_joined` only when NONE of
+    /// the pids were members (the list-path semantics); the host reports that
+    /// as `Ok(false)`, which maps to the `not_joined` atom. Argument-validation
+    /// error classes match `join/3` (function_clause / {nolocal, Bad}).
     ///
-    /// OTP reference: `pg.erl::leave/3` lines 259-268.
+    /// OTP reference: `pg.erl::leave/3` lines 259-268, `ensure_local/1` lines
+    /// 657-668.
     fn bif_leave(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 3, "pg:leave/3 needs exactly 3 args");
         extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
-        let pids = extract_pids(&args[2]).map_err(PgBifError::into_exception)?;
+        let pids = extract_pids(&args[2], &self.self_node).map_err(PgBifError::into_exception)?;
 
-        // OTP's leave/3 returns `not_joined` if no pid was a member, `ok`
-        // otherwise (`pg.erl::leave/3`). The host's `leave` errors per-pid with
-        // `NotJoined`; treat "every pid failed" as `not_joined`.
-        let mut any_ok = false;
-        let mut last_err: Option<PgBifError> = None;
-        for pid in pids {
-            match self.handle.leave(group.clone(), pid) {
-                Ok(()) => any_ok = true,
-                Err(HostRuntimeError::Host { .. }) => { /* not joined: record below */ }
-                Err(e) => last_err = Some(Self::host_err(e)),
-            }
-        }
-        // A transport/host-gone failure (not a NotJoined) is a real error.
-        if let Some(e) = last_err {
-            return Err(e.into_exception());
-        }
-        if any_ok {
+        let removed_any = self
+            .handle
+            .leave(group, pids)
+            .map_err(|e| Self::host_err(e).into_exception())?;
+        if removed_any {
             Ok(ok_atom())
         } else {
             Ok(atom("not_joined"))

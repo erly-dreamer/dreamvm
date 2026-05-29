@@ -213,7 +213,8 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
         ]))
         .expect("local_data");
 
-    let dispatch = PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table));
+    let dispatch =
+        PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table), erl_atom(HOST_NODE));
     let get_members = dispatch
         .lookup("pg", "get_members", 2)
         .expect("get_members host BIF");

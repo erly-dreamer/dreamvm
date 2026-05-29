@@ -116,7 +116,9 @@ fn join_is_observable_via_get_members() {
     let (handle, _events) = spawn_host(&rt);
 
     let pid = local_pid(1);
-    handle.join(group("workers"), pid.clone()).expect("join ok");
+    handle
+        .join(group("workers"), vec![pid.clone()])
+        .expect("join ok");
 
     assert_eq!(
         handle.get_members(group("workers")).unwrap(),
@@ -137,8 +139,13 @@ fn leave_removes_the_member() {
     let (handle, _events) = spawn_host(&rt);
 
     let pid = local_pid(2);
-    handle.join(group("workers"), pid.clone()).expect("join");
-    handle.leave(group("workers"), pid).expect("leave");
+    handle
+        .join(group("workers"), vec![pid.clone()])
+        .expect("join");
+    assert!(
+        handle.leave(group("workers"), vec![pid]).expect("leave"),
+        "leave removed the member"
+    );
 
     assert!(handle.get_members(group("workers")).unwrap().is_empty());
     assert!(handle.which_groups().unwrap().is_empty());
@@ -147,17 +154,21 @@ fn leave_removes_the_member() {
 }
 
 #[test]
-fn join_of_non_local_pid_surfaces_host_error() {
+fn join_of_non_local_pid_surfaces_typed_pid_not_local() {
     let rt = runtime();
     let (handle, _events) = spawn_host(&rt);
 
     // A pid on a different node: PgHost::join rejects it (PidNotLocal). The
-    // error must cross the bridge as a typed HostRuntimeError::Host.
+    // error must cross the bridge as the typed HostRuntimeError::PidNotLocal
+    // carrying the offending pid, so the pg BIF can build OTP's
+    // error:{nolocal, Pid} reason without string-matching.
     let foreign = ErlPid::new(atom("other@127.0.0.1"), 7, 0, 1);
-    let err = handle.join(group("workers"), foreign).unwrap_err();
+    let err = handle
+        .join(group("workers"), vec![foreign.clone()])
+        .unwrap_err();
     assert!(
-        matches!(err, HostRuntimeError::Host { .. }),
-        "expected a host error, got {err:?}"
+        matches!(&err, HostRuntimeError::PidNotLocal { pid } if *pid == foreign),
+        "expected PidNotLocal carrying the offending pid, got {err:?}"
     );
 
     handle.shutdown();
@@ -179,7 +190,9 @@ fn monitor_scope_subscriber_receives_join_notification() {
     assert!(snapshot.is_empty(), "fresh scope snapshot is empty");
 
     let member = local_pid(101);
-    handle.join(group("workers"), member.clone()).expect("join");
+    handle
+        .join(group("workers"), vec![member.clone()])
+        .expect("join");
 
     let drained = await_events(&events, 50);
     assert_eq!(drained.len(), 1, "exactly one notification: {drained:?}");
@@ -214,7 +227,7 @@ fn monitor_group_only_sees_its_own_group() {
 
     // A join on a DIFFERENT group must not notify this group subscriber.
     handle
-        .join(group("beta"), local_pid(201))
+        .join(group("beta"), vec![local_pid(201)])
         .expect("join beta");
     assert!(
         await_events(&events, 5).is_empty(),
@@ -224,7 +237,7 @@ fn monitor_group_only_sees_its_own_group() {
     // A join on the watched group DOES notify.
     let watched = local_pid(202);
     handle
-        .join(group("alpha"), watched.clone())
+        .join(group("alpha"), vec![watched.clone()])
         .expect("join alpha");
     let drained = await_events(&events, 50);
     assert_eq!(drained.len(), 1);
@@ -250,7 +263,9 @@ fn demonitor_stops_notifications() {
         "unknown ref returns false"
     );
 
-    handle.join(group("workers"), local_pid(301)).expect("join");
+    handle
+        .join(group("workers"), vec![local_pid(301)])
+        .expect("join");
     assert!(
         await_events(&events, 5).is_empty(),
         "no notification after demonitor"
@@ -285,7 +300,7 @@ fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
     // no-op in PgHost, so local membership is unaffected.)
     let pid = local_pid(400);
     handle
-        .join(group("g"), pid.clone())
+        .join(group("g"), vec![pid.clone()])
         .expect("join after peer events");
     assert_eq!(handle.get_members(group("g")).unwrap(), vec![pid]);
 
@@ -469,7 +484,7 @@ fn supervised_host_lifecycle_owns_the_task() {
     // While the process lives, the host serves queries through the BIF handle.
     let member = local_pid(500);
     bif_handle
-        .join(group("workers"), member.clone())
+        .join(group("workers"), vec![member.clone()])
         .expect("join while alive");
     assert_eq!(
         bif_handle.get_members(group("workers")).unwrap(),

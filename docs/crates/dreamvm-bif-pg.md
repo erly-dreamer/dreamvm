@@ -21,7 +21,8 @@ directly to `erly-pg-tokio`'s `PgClient` RPC surface.
 
 `pg:join`, `pg:leave`, `pg:monitor`, `pg:demonitor` **require a local pg
 scope process** on the DREAM node. OTP's `pg:join/3` calls
-`ensure_local(PidOrPids)` (which rejects non-local pids with `badarg`) and
+`ensure_local(PidOrPids)` (which rejects non-local pids with
+`error:{nolocal, Pid}`) and
 then dispatches to `data_publisher:update/2` on the local scope server
 (`pg.erl` lines 236-238). This is a local operation -- NOT an RPC to the
 remote host. DREAM cannot implement these without hosting a local pg scope
@@ -48,8 +49,10 @@ These cover Phoenix.PubSub's pg-based broadcast membership query surface.
   and `dispatch(id, args) -> Result<Term, Exception>`.
 - `term_conv` -- minimal DREAM<->ETF converter for pg BIF arguments and
   results. Covers atoms, integers, binaries, tuples, lists, pids.
-- `error` -- `PgBifError` type; arg-shape errors map to `badarg`, client
-  errors map to `error:{pg_error, Msg}`.
+- `error` -- `PgBifError` type; Scope/group shape errors map to `badarg`,
+  `join/3` / `leave/3` PidOrPids guard misses to `function_clause`, non-local
+  pids / non-pid list elements to `error:{nolocal, Bad}`, client errors to
+  `error:{pg_error, Msg}`.
 
 ### Design note: why not `BIF_REGISTRY` / `BifFn`
 
@@ -91,9 +94,20 @@ stays untouched and no adapter generic threads through the host path).
 
 ### BIFs shipped at C7
 
-- `pg:join/3` (Scope, Group, Pid | [Pid]) -- add local pid(s); the host's
-  `ensure_local` rejects non-local pids as `badarg` (OTP `ensure_local/1`).
-- `pg:leave/3` -- remove local pid(s); returns `ok` or `not_joined` (OTP).
+- `pg:join/3` (Scope, Group, Pid | [Pid]) -- add local pid(s) via a single
+  atomic `PgHost::join_many`. A non-pid/non-list arg misses the join/3 head
+  guard -> `error:function_clause`; the FIRST element (in list order) that is
+  non-pid OR non-local -> `error:{nolocal, Bad}`, matching OTP `ensure_local/1`'s
+  `lists:foreach` first-failure reporting. H1 fixed these reasons (they were
+  `badarg`). The BIF validates locality itself, in list order, against the node
+  name held in `PgHostBifDispatch` (so the `Bad` element matches OTP even when a
+  non-local pid precedes a non-pid); the host's `ensure_local` is a redundant
+  defense whose typed `HostRuntimeError::PidNotLocal { pid }` still maps to
+  `{nolocal, Pid}`.
+- `pg:leave/3` -- remove local pid(s) via a single atomic `PgHost::leave_many`;
+  returns `ok` or `not_joined` (OTP list-path semantics: `not_joined` only when
+  NONE of the pids were members). Same `function_clause` / `{nolocal, Bad}`
+  argument-validation classes as `join/3`.
 - `pg:monitor_scope/1` -- subscribe to every group; returns `{Ref, #{Group =>
   [Pid]}}`.
 - `pg:monitor/2` -- subscribe to one group; returns `{Ref, [Pid]}`.
@@ -149,19 +163,22 @@ Mode-A erly node, which has no transport):
   The `erly-pg-tokio` oracle separately covers the client RPC wire behaviour
   against a real OTP peer. The earlier deferral to a multi-node "Z2" round-trip
   was unnecessary: nothing in the read-only surface requires a cluster.
-- **v0.5 Z3 coverage + two KNOWN DREAM-vs-OTP divergences (routed to H1).** The
+- **v0.5 Z3 coverage + H1: two former DREAM-vs-OTP divergences FIXED.** The
   oracle gained the `join/3` argument-validation error reasons and a
   `demonitor/2` non-divergence entry (`gen-pg-oracle` spot-checks 8-10, live
-  against OTP 28.3). Two genuine divergences surfaced; per ADR 0008 the oracle
-  encodes OTP's CORRECT reason (never DREAM's wrong one), and the
-  `host_bif_dispatch.rs` reason-checking tests are `#[ignore]`d until H1:
-  - `join(Scope, Group, NonPidNonList)` (e.g. an atom): DREAM raises
-    `error:badarg` (`PgHostBifError::NotAPid` -> `Exception::badarg_no_interner`,
-    `src/error.rs`); **OTP 28.3 raises `error:function_clause`** -- the join/3
-    head guard `when is_pid; is_list` misses (kernel-10.5 `pg.erl` join/3).
-  - `join(Scope, Group, NonLocalPid)` (or a list with a non-pid): DREAM raises
-    `error:badarg` (`NotLocalPid`); **OTP raises `error:{nolocal, Bad}`**
-    (`ensure_local/1`, kernel-10.5 `pg.erl`).
+  against OTP 28.3). Two genuine divergences surfaced at Z3 and were fixed in H1;
+  the `host_bif_dispatch.rs` reason-checking tests are now active guards (no
+  longer `#[ignore]`d):
+  - `join(Scope, Group, NonPidNonList)` (e.g. an atom): now
+    `error:function_clause` -- `extract_pids` reports `PidOrPidsGuardMiss` for a
+    bare non-pid/non-list arg (the join/3 head guard `when is_pid; is_list`
+    misses, kernel-10.5 `pg.erl` join/3).
+  - `join(Scope, Group, NonLocalPid)` (or a list with a non-pid): now
+    `error:{nolocal, Bad}` -- a non-local pid threads through the typed
+    `HostRuntimeError::PidNotLocal { pid }` (the task identifies the first
+    non-local pid via the node identity), a non-pid list element through
+    `PgBifError::NotLocal(elem)` (`ensure_local/1`, kernel-10.5 `pg.erl`). The
+    string-match on `.contains("local")` the Z3 review flagged is gone.
   - `demonitor/2` on the simple cancel-then-unknown path matches OTP (`ok` then
     `false`); the `flush/1`-tied return only differs with queued update
     messages, which the read-only path has none of (deferred refinement, plan

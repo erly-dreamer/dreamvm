@@ -114,23 +114,28 @@ impl PgHostHandle {
         ))
     }
 
-    /// `pg:join(Scope, Group, Pid)` -- add `pid` to `group`.
+    /// `pg:join(Scope, Group, PidOrPids)` -- add `pids` to `group` atomically.
     ///
-    /// Blocks until the host task applies the join. Returns the host error
-    /// string (e.g. a non-local pid) on failure.
-    pub fn join(&self, group: EtfTerm, pid: ErlPid) -> Result<(), HostRuntimeError> {
+    /// Blocks until the host task applies the join (a single
+    /// `PgHost::join_many`, OTP-atomic over the whole add set). A non-local
+    /// pid surfaces as the typed [`HostRuntimeError::PidNotLocal`] carrying the
+    /// offending pid, so the BIF can build OTP's `error:{nolocal, Pid}`.
+    pub fn join(&self, group: EtfTerm, pids: Vec<ErlPid>) -> Result<(), HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Join { group, pid, reply })?;
+        self.send(HostCommand::Join { group, pids, reply })?;
         self.recv(rx)?
-            .map_err(|e| HostRuntimeError::Host { reason: e })
     }
 
-    /// `pg:leave(Scope, Group, Pid)` -- remove one occurrence of `pid`.
-    pub fn leave(&self, group: EtfTerm, pid: ErlPid) -> Result<(), HostRuntimeError> {
+    /// `pg:leave(Scope, Group, PidOrPids)` -- remove `pids` from `group`.
+    ///
+    /// Returns `Ok(true)` when at least one pid was removed, `Ok(false)` when
+    /// none of the pids were members (OTP `not_joined`), via a single
+    /// `PgHost::leave_many`. A non-local pid surfaces as the typed
+    /// [`HostRuntimeError::PidNotLocal`].
+    pub fn leave(&self, group: EtfTerm, pids: Vec<ErlPid>) -> Result<bool, HostRuntimeError> {
         let (reply, rx) = oneshot::channel();
-        self.send(HostCommand::Leave { group, pid, reply })?;
+        self.send(HostCommand::Leave { group, pids, reply })?;
         self.recv(rx)?
-            .map_err(|e| HostRuntimeError::Host { reason: e })
     }
 
     /// `pg:monitor_scope(Scope)` -- subscribe `subscriber` to every group.

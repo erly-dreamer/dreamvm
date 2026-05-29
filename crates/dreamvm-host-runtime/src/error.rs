@@ -1,5 +1,6 @@
 //! Errors surfaced by the host-runtime adapter.
 
+use erly_symbols::Pid as ErlPid;
 use thiserror::Error;
 
 /// An error from spawning or driving the supervised pg host.
@@ -31,7 +32,22 @@ pub enum HostRuntimeError {
     #[error("pg host task is gone")]
     HostGone,
 
-    /// `PgHost` rejected an operation (e.g. a non-local pid on `join`, or a
+    /// `PgHost` rejected a `join` / `leave` because the offending pid is not
+    /// local to this node.
+    ///
+    /// Threads erly's typed `PgHostError::PidNotLocal` through with the
+    /// offending pid in hand, so the pg BIF surface can build OTP's
+    /// `error:{nolocal, Pid}` reason (`pg.erl::ensure_local/1` lines 657-668)
+    /// rather than string-matching a flattened message. The offending pid is
+    /// the one DREAM handed to the host, so the BIF can reconstruct the
+    /// `{nolocal, Pid}` tuple faithfully.
+    #[error("pid {pid:?} is not local to this node")]
+    PidNotLocal {
+        /// The offending non-local pid.
+        pid: ErlPid,
+    },
+
+    /// `PgHost` rejected an operation other than the locality check (e.g. a
     /// `leave` for a pid that is not a member). The string is the
     /// `erly_pg_host_tokio::PgHostError` display.
     #[error("pg host error: {reason}")]

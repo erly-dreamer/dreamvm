@@ -104,7 +104,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
     // Spot-check 8 (Z3): join/3 with a NON-PID, NON-LIST arg misses the join/3
     // head guard (`when is_pid; is_list`) -> error:function_clause. This pins
     // the OTP truth behind the `join_non_pid_arg_raises_function_clause` oracle
-    // entry and the H1-routed DREAM divergence (DREAM raises badarg).
+    // entry; H1 fixed DREAM to match (it raised badarg before).
     let spot8 = "{ok,_} = pg:start_link(s), \
                   {error, function_clause} = \
                     try pg:join(s, g, notapid) catch C:E -> {C, E} end, \
@@ -114,7 +114,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
     // Spot-check 9 (Z3): join/3 with a LIST containing a non-pid passes the
     // head guard, then ensure_local raises error:{nolocal, Bad}. (A non-local
     // PID takes the same path.) Pins the OTP truth behind the
-    // `join_non_local_pid_raises_nolocal` oracle entry + H1 divergence.
+    // `join_non_local_pid_raises_nolocal` oracle entry; H1 fixed DREAM to match.
     let spot9 = "{ok,_} = pg:start_link(s), \
                   {error, {nolocal, notapid}} = \
                     try pg:join(s, g, [notapid]) catch C:E -> {C, E} end, \
@@ -140,8 +140,8 @@ pub fn gen_pg_oracle() -> Result<(), String> {
          - get_members/2 unknown group returns []\n\
          - which_groups/1 non-atom Scope raises function_clause\n\
          - which_groups/1 unknown scope raises badarg\n\
-         - join/3 non-pid arg raises function_clause (DREAM divergence -> H1)\n\
-         - join/3 list-with-non-pid raises {{nolocal, Bad}} (DREAM divergence -> H1)\n\
+         - join/3 non-pid arg raises function_clause (H1: DREAM now matches)\n\
+         - join/3 list-with-non-pid raises {{nolocal, Bad}} (H1: DREAM now matches)\n\
          - demonitor/2 returns ok then false"
     );
     eprintln!("gen-pg-oracle: oracle still valid against OTP {otp_version}");

@@ -147,6 +147,14 @@ that the handle/task surfaces speak, so they are direct, not transitive-only.
       `join` / `leave` / `monitor_scope` / `monitor` / `demonitor` /
       `get_members` / `which_groups` / `get_local_members`; peer-broadcast via
       `peer_connected` / `peer_disconnected`).
+- [x] **(H1) `join` / `leave` take `Vec<ErlPid>` and delegate to
+      `PgHost::join_many` / `leave_many`** (OTP-atomic list semantics: validate
+      locality for all pids before mutating; `not_joined` only when none were
+      members). A non-local pid surfaces as the typed
+      `HostRuntimeError::PidNotLocal { pid }` -- the task identifies the first
+      non-local pid via the node identity (erly's `PgHostError::PidNotLocal`
+      carries none) so the pg BIF builds OTP's `error:{nolocal, Pid}` without
+      string-matching a flattened message (the Z3-flagged smell).
 - [x] Peer connect/disconnect receive-end wiring: `peer_connected` ->
       `PgHost::handle_peer_connected`, `peer_disconnected` ->
       `PgHost::handle_peer_disconnected`, as handle entry points the node

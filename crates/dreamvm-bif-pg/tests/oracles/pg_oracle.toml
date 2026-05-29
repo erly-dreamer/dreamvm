@@ -160,20 +160,17 @@ otp_verification = "{error, badarg} = try pg:which_groups(never_started) catch C
 #   {error, function_clause} = try pg:join(s, g, notapid) catch C:E -> {C,E} end.
 #   {error, function_clause} = try pg:join(s, g, 42)       catch C:E -> {C,E} end.
 #
-# KNOWN DIVERGENCE (Z3 finding, routed to H1): DREAM's host `ensure_local`
-# maps a non-pid join arg to error:badarg (PgHostBifError::NotAPid ->
-# Exception::badarg_no_interner, dreamvm-bif-pg/src/error.rs). OTP raises
-# error:function_clause (the join/3 head-guard miss). The oracle below carries
-# OTP's CORRECT reason; the host_bif_dispatch test marks it
-# `#[ignore]` with the H1 routing note (do NOT change the oracle to match
-# DREAM's wrong reason -- ADR 0008).
+# H1 FIXED: DREAM's `extract_pids` now maps a non-pid/non-list PidOrPids to
+# PgBifError::PidOrPidsGuardMiss -> error:function_clause (the join/3 head-guard
+# miss), matching OTP. The host_bif_dispatch test
+# `join_non_pid_arg_reason_matches_otp_function_clause` is an active guard.
 [[entries]]
 name = "join_non_pid_arg_raises_function_clause"
 bif = "join"
 args = "s, g, notapid"
 expected_exception = "error"
 expected_reason = "function_clause"
-description = "non-pid/non-list join arg misses the join/3 head guard -> function_clause (DREAM diverges: badarg -- H1)"
+description = "non-pid/non-list join arg misses the join/3 head guard -> function_clause"
 otp_verification = "{error, function_clause} = try pg:join(s, g, notapid) catch C:E -> {C, E} end."
 
 # Verified against OTP 28.3:
@@ -181,18 +178,19 @@ otp_verification = "{error, function_clause} = try pg:join(s, g, notapid) catch 
 #     try pg:join(s, g, [notapid]) catch C:E -> {C,E} end.
 #   (a non-local PID takes the same ensure_local path -> {nolocal, Pid}.)
 #
-# KNOWN DIVERGENCE (Z3 finding, routed to H1): DREAM maps a non-local pid (and
-# a list with a non-pid) to error:badarg (PgHostBifError::NotLocalPid ->
-# Exception::badarg_no_interner). OTP raises error:{nolocal, Bad}. The oracle
-# carries OTP's correct {nolocal, _} reason; the dispatch test is `#[ignore]`
-# pending the H1 fix.
+# H1 FIXED: DREAM maps a non-local pid (and a list with a non-pid) to
+# error:{nolocal, Bad}. The offending pid is threaded through the typed
+# HostRuntimeError::PidNotLocal (a non-pid list element is caught by
+# extract_pids as PgBifError::NotLocal(elem)), so the {nolocal, Bad} tuple
+# carries the real offending term. The dispatch test
+# `join_non_local_pid_reason_matches_otp_nolocal` is an active guard.
 [[entries]]
 name = "join_non_local_pid_raises_nolocal"
 bif = "join"
 args = "s, g, <pid on other node>  (or [notapid])"
 expected_exception = "error"
 expected_reason = "{nolocal, _}"
-description = "non-local pid / list-with-non-pid -> error:{nolocal, Bad} (DREAM diverges: badarg -- H1)"
+description = "non-local pid / list-with-non-pid -> error:{nolocal, Bad}"
 otp_verification = "{error, {nolocal, notapid}} = try pg:join(s, g, [notapid]) catch C:E -> {C, E} end."
 
 # ---------------------------------------------------------------------------
