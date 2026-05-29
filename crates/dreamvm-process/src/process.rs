@@ -323,6 +323,40 @@ pub struct Process {
     /// (clears) it via `take_receive_timeout_resume_ip` when it re-enqueues
     /// the woken process.
     pub receive_timed_out: Option<usize>,
+
+    /// Cross-node hot-reload canary pin (v0.5 D3). ADDITIVE single field.
+    ///
+    /// When a hot reload swaps a module to a new generation while this process
+    /// is mid-execution in the old generation, BEAM keeps the process running
+    /// the OLD code until it makes a fully-qualified call into the module. This
+    /// records that pin: `Some(CodePin)` means "resolve calls to `CodePin.module`
+    /// against the OLD generation, not the freshly-installed `curr`, until the
+    /// process naturally transitions." The driver (G1) sets it at commit time for
+    /// affected processes and clears it on the process's next fully-qualified
+    /// entry / `code_change`; the two-version registry retains the old generation
+    /// for exactly this window.
+    ///
+    /// The pin names only the module (the target generation is always OLD; you
+    /// never pin forward), keeping `dreamvm-process` (L6) free of an upward
+    /// dependency on the L7 code-server's `ModuleGeneration`.
+    ///
+    /// NOTE (B1b merge seam): B1b concurrently adds an application-master boot
+    /// field to this struct. Both are single additive fields with `Default`
+    /// initialisation in `Process::new`; the two reconcile mechanically at merge.
+    pub pinned_code_gen: Option<CodePin>,
+}
+
+/// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
+///
+/// See [`Process::pinned_code_gen`]. Holding only the module atom is sufficient:
+/// a pin is always onto the old generation (a reload never pins a process
+/// forward), so there is no generation discriminant to carry. Layer-clean: this
+/// lives in `dreamvm-process` (L6) and names no L7 code-server type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodePin {
+    /// The module whose OLD generation this process stays pinned to until its
+    /// next fully-qualified entry.
+    pub module: dreamvm_term::AtomIndex,
 }
 
 impl Process {
@@ -354,6 +388,7 @@ impl Process {
             receive_timer: None,
             receive_timeout_ip: None,
             receive_timed_out: None,
+            pinned_code_gen: None,
         }
     }
 
