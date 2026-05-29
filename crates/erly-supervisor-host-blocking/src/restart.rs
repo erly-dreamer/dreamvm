@@ -56,9 +56,11 @@ impl IntensityTracker {
 
     /// Record a restart and return whether intensity has been exceeded.
     ///
-    /// Returns `true` when the restart count within the sliding window exceeds
-    /// `max_restarts`, matching OTP supervisor's `add_restart/1` logic in
-    /// `supervisor.erl`.
+    /// Returns `true` when this restart would push the count within the sliding
+    /// window past `max_restarts`. On exceed the restart is NOT recorded,
+    /// matching OTP `add_restart/1` (`supervisor.erl:2273-2281`): the
+    /// `{terminate, State}` branch keeps the evicted-but-not-prepended
+    /// `restarts` list, so the over-limit `Now` never enters the history.
     pub(crate) fn record_restart(&mut self) -> bool {
         let now = Instant::now();
         // Evict entries outside the window (oldest first).
@@ -69,8 +71,13 @@ impl IntensityTracker {
                 break;
             }
         }
+        // OTP records the restart only when it stays within the limit. The
+        // exceeding restart trips the supervisor without being prepended.
+        if self.history.len() as u32 >= self.max_restarts {
+            return true;
+        }
         self.history.push_back(now);
-        self.history.len() as u32 > self.max_restarts
+        false
     }
 
     /// Accessors used by `SupervisorHostError::MaxRestartIntensityExceeded`.
@@ -93,8 +100,8 @@ mod tests {
         // 1, 2, 3 restarts: count <= max_restarts (3), not yet exceeded.
         assert!(!tracker.record_restart()); // 1
         assert!(!tracker.record_restart()); // 2
-        assert!(!tracker.record_restart()); // 3: count == max, but > check fails; not exceeded
-        // 4th restart: count (4) > max_restarts (3) -> exceeded.
+        assert!(!tracker.record_restart()); // 3: third allowed restart, recorded
+        // 4th restart: history already holds max_restarts (3) -> exceeded.
         assert!(tracker.record_restart()); // 4
     }
 
@@ -112,11 +119,11 @@ mod tests {
         // Use a 1-second window and simulate by exhausting max immediately, then
         // verifying the tracker's state is consistent.
         let mut tracker = IntensityTracker::new(1, 60);
-        assert!(!tracker.record_restart()); // 1
-        assert!(tracker.record_restart()); // 2 > 1 -> exceeded
-        // History has two entries; if window were very short, they'd be evicted.
-        // We can't easily advance Instant in tests, but we verify the history len.
-        assert_eq!(tracker.history.len(), 2);
+        assert!(!tracker.record_restart()); // 1: within limit, recorded
+        assert!(tracker.record_restart()); // 2 -> exceeded, NOT recorded
+        // Only the within-limit restart is held; the exceeding one is dropped
+        // per OTP `add_restart/1`'s `{terminate, State}` branch.
+        assert_eq!(tracker.history.len(), 1);
     }
 
     #[test]
@@ -124,5 +131,22 @@ mod tests {
         let tracker = IntensityTracker::new(5, 10);
         assert_eq!(tracker.max_restarts(), 5);
         assert_eq!(tracker.max_seconds(), 10);
+    }
+
+    #[test]
+    fn exceeding_restart_is_not_recorded_in_history() {
+        // OTP `add_restart/1` (`supervisor.erl:2273-2281`) returns
+        // `{terminate, State}` WITHOUT prepending the over-limit `Now` to the
+        // restarts list. After the exceeding restart, the within-limit history
+        // must hold exactly `max_restarts` entries, not `max_restarts + 1`.
+        let mut tracker = IntensityTracker::new(2, 60);
+        assert!(!tracker.record_restart()); // 1: count == 1
+        assert!(!tracker.record_restart()); // 2: count == 2 == max
+        assert!(tracker.record_restart()); // 3: exceeds; must NOT be recorded
+        assert_eq!(
+            tracker.history.len(),
+            2,
+            "exceeding restart must not be prepended to history"
+        );
     }
 }
