@@ -49,7 +49,8 @@
 //!
 //! Parses OTP `.boot` files (ETF-encoded `.script` terms) and interprets
 //! instructions: `preLoaded`, `progress`, `path`, `primLoad`,
-//! `kernelProcess`, `apply`, `stop`.
+//! `kernelProcess`, `apply`, `kernel_load_completed` (the OTP `init.erl`
+//! `eval_script/2` instruction set; there is no `stop` instruction).
 //!
 //! OTP source: `init.erl:1317` -- `eval_script/2`.
 //!
