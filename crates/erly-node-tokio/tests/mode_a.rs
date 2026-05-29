@@ -456,3 +456,55 @@ async fn monitor_down_name_target_is_name_node_tuple() {
         _ => panic!("expected tuple"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Killed carries the sender pid
+// ---------------------------------------------------------------------------
+
+/// A non-trapping pid killed via `Node::exit` must receive a
+/// `MailboxEvent::Killed { from, reason }` whose `from` is the sending pid.
+/// OTP's exit signal is always `{'EXIT', From, Reason}`
+/// (`erl_proc_sig_queue.c` `TUPLE3(.., am_EXIT, xsigd->from, msg)`), so the
+/// non-trapping path must carry the sender just like the trapping `Exit`
+/// path does.
+#[tokio::test]
+async fn killed_carries_from_pid() {
+    use erly_etf::Term;
+
+    let node = Node::new(test_config("erly-killed@127.0.0.1")).unwrap();
+    let pid = node.local_pid().await;
+    // Non-trapping mailbox: exit() takes the Killed branch.
+    let mut mb = node
+        .subscribe_with_options(
+            pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+        .await
+        .expect("subscribe");
+
+    node.exit(
+        pid.clone(),
+        Term::Atom(Atom::from_utf8(b"shutdown").unwrap()),
+    )
+    .await
+    .unwrap();
+
+    let ev = mb.try_recv().unwrap().expect("Killed should be queued");
+    match ev {
+        MailboxEvent::Killed { from, reason } => {
+            // The sender is the node's stable synthetic pid (id=0, serial=0),
+            // the same value the trapping Exit path carries.
+            assert_eq!(from.node().as_str(), "erly-killed@127.0.0.1");
+            assert_eq!(from.id(), 0, "from must be the synthetic node pid");
+            assert_eq!(from.serial(), 0, "from must be the synthetic node pid");
+            assert!(
+                matches!(&reason, Term::Atom(a) if a.as_str() == "shutdown"),
+                "reason must round-trip; got {reason:?}"
+            );
+        }
+        other => panic!("expected Killed, got {other:?}"),
+    }
+}

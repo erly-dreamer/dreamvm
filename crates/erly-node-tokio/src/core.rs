@@ -688,11 +688,12 @@ impl NodeCore {
             // Check if the target has a mailbox with trap_exit.
             // The MailboxManager's slot carries the trap_exit flag.
             let traps = self.mailbox_manager.trap_exit_for(&to);
+            let from = self.process_registry.peek_or_synthetic_pid(&self.name);
             if traps {
                 self.mailbox_manager.enqueue(
                     &to,
                     crate::mailbox::MailboxEvent::Exit {
-                        from: self.process_registry.peek_or_synthetic_pid(&self.name),
+                        from,
                         reason: reason.clone(),
                     },
                 );
@@ -700,6 +701,7 @@ impl NodeCore {
                 self.mailbox_manager.enqueue(
                     &to,
                     crate::mailbox::MailboxEvent::Killed {
+                        from,
                         reason: reason.clone(),
                     },
                 );

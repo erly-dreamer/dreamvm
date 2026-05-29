@@ -53,6 +53,13 @@ pub enum MailboxEvent {
     /// The subscription was killed (KillSubscription policy fired, or a
     /// non-trapping EXIT terminated the mailbox).
     Killed {
+        /// The pid that sent the exit.
+        ///
+        /// OTP's exit signal is always the 3-tuple `{'EXIT', From, Reason}`
+        /// even for a non-trapping process killed by the runtime
+        /// (`erl_proc_sig_queue.c` `TUPLE3(.., am_EXIT, xsigd->from, msg)`),
+        /// so the sender pid is carried here just as it is on [`Self::Exit`].
+        from: Pid,
         /// The exit reason.
         reason: Term,
     },

@@ -288,7 +288,7 @@ async fn dispatch_event<G: AsyncGenServer>(
             handle_info_to_outcome::<G>(state, msg).await
         }
 
-        MailboxEvent::Killed { reason } => {
+        MailboxEvent::Killed { from: _, reason } => {
             // The mailbox was killed externally. Call terminate immediately;
             // the outer loop receives Killed and exits without a second call.
             G::terminate(reason, state).await;
