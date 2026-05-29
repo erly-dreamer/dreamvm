@@ -308,6 +308,10 @@ mod tests {
         assert!(!allow(Level::Info, None));
         // Restore the default for any test that does not take the lock.
         set_primary_level(Threshold::default());
+        // There is no public `unset_module_level` API (correct: OTP has none),
+        // so "chatty_mod" remains in the module_levels table with Level::Debug.
+        // This is safe: the name is unique to this test and no other test calls
+        // `allow(_, Some("chatty_mod"))`, so the residue is inert.
     }
 
     #[test]
@@ -331,12 +335,14 @@ mod tests {
 
     #[test]
     fn emit_appends_to_ring() {
-        let before = buffered_count();
-        emit(LogEvent::new(Level::Error, "ring-test-marker", Vec::new()));
-        assert_eq!(buffered_count(), (before + 1).min(recent_events().len()));
-        let found = recent_events()
-            .iter()
-            .any(|e| e.message == "ring-test-marker");
+        // Use a unique marker so the assertion is find-based rather than a raw
+        // count: parallel tests may emit into the same process-global ring
+        // between the emit() call and a buffered_count() read, making a
+        // count-equality assert racy. The find proves the event landed in the
+        // ring without assuming exclusive ownership of the buffer.
+        const MARKER: &str = "ring-test-marker-b9e2";
+        emit(LogEvent::new(Level::Error, MARKER, Vec::new()));
+        let found = recent_events().iter().any(|e| e.message == MARKER);
         assert!(found, "emitted event should be readable from the ring");
     }
 
