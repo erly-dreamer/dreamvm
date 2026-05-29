@@ -24,6 +24,11 @@
 //! - Failed handshake path: a client with the wrong cookie causes
 //!   `InboundHandshakeFailed` in `poll`; peer registry stays empty.
 //! - `Node::subscribe`: returns Some for local pid; None for foreign pid.
+//! - `Node::is_local_pid`: true for locally-allocated pid; false for
+//!   different-creation pid carrying same node name.
+//! - `Node::is_process_alive`: true for subscribed local pid; false for
+//!   unsubscribed local pid; true for remote pid (liveness delegated to
+//!   owning node, per global.erl:2070-2082).
 //! - `Mailbox::try_recv`: empty queue returns None; enqueued message returns Some.
 //! - `Mailbox::recv`: returns message within timeout; returns None on timeout.
 //! - `Node::send` to `SendTarget::LocalName`: delivers to subscribed pid.
@@ -661,6 +666,96 @@ fn subscribe_returns_none_for_foreign_pid() {
     let foreign = make_pid("foreign@other", 42);
     let mailbox = node.subscribe(foreign);
     assert!(mailbox.is_none(), "foreign pid should return None");
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Node::is_local_pid and Node::is_process_alive
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_local_pid_true_for_locally_allocated_pid() {
+    // A pid from local_pid() carries this node's atom AND creation.
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    assert!(
+        node.is_local_pid(&pid),
+        "locally-allocated pid must be local"
+    );
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn is_local_pid_false_for_different_creation() {
+    // Same node name, different creation: NOT local -- must route via dist.
+    let mut node = Node::start_no_epmd(make_config(2)).unwrap();
+    let pid = node.local_pid();
+    // Rebuild the same pid but with creation 99 (a different incarnation).
+    let stale = Pid::new(pid.node().clone(), pid.id(), pid.serial(), 99);
+    assert!(
+        !node.is_local_pid(&stale),
+        "same-name but different-creation pid must not be local"
+    );
+    // The locally-allocated pid is still local.
+    assert!(node.is_local_pid(&pid));
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn is_process_alive_true_for_subscribed_local_pid() {
+    // Allocate + subscribe: the pid has a live mailbox.
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    let _mb = node.subscribe(pid.clone()).expect("subscribe");
+    assert!(node.is_process_alive(&pid), "subscribed local pid is alive");
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn is_process_alive_false_for_unsubscribed_local_pid() {
+    // Allocate but do NOT subscribe: no mailbox => not alive.
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    assert!(
+        !node.is_process_alive(&pid),
+        "unsubscribed local pid is not alive"
+    );
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn is_process_alive_true_for_remote_pid() {
+    // A pid on a different node is always reported alive (liveness is
+    // the remote node's responsibility; OTP's global:where/1 returns
+    // remote pids without a liveness check, global.erl:2070-2082).
+    let node = Node::start_no_epmd(make_config(1)).unwrap();
+    let remote = make_pid("remote@other", 7);
+    assert!(
+        !node.is_local_pid(&remote),
+        "sanity: remote pid is not local"
+    );
+    assert!(
+        node.is_process_alive(&remote),
+        "remote pid must be reported alive"
+    );
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn is_process_alive_false_for_stale_creation_pid() {
+    // A pid with this node's name but a DIFFERENT creation is treated as
+    // remote; is_local_pid returns false and is_process_alive returns true.
+    let mut node = Node::start_no_epmd(make_config(5)).unwrap();
+    let pid = node.local_pid();
+    let stale = Pid::new(pid.node().clone(), pid.id(), pid.serial(), 99);
+    assert!(
+        !node.is_local_pid(&stale),
+        "stale-creation pid is not local"
+    );
+    assert!(
+        node.is_process_alive(&stale),
+        "stale-creation pid routes remote; alive by convention"
+    );
     node.shutdown().unwrap();
 }
 

@@ -492,6 +492,39 @@ impl Node {
     }
 
     // -----------------------------------------------------------------------
+    // Pid identity and liveness
+    // -----------------------------------------------------------------------
+
+    /// Whether `pid` was issued by THIS node incarnation.
+    ///
+    /// Both the node atom AND the creation counter must match. A pid carrying
+    /// this node's name but a different `creation` (a previous incarnation, or
+    /// a different node instance that happens to share the same name@host) is
+    /// NOT local -- it must route via distribution.
+    ///
+    /// This is a read-only operation: it never mutates node state.
+    pub fn is_local_pid(&self, pid: &Pid) -> bool {
+        self.core.borrow().is_local_pid(pid)
+    }
+
+    /// Whether `pid` refers to a live process from this node's perspective.
+    ///
+    /// This is erly's analog of OTP's `is_process_alive/1`. For a LOCAL pid
+    /// (see [`is_local_pid`]), returns whether it currently has a subscribed
+    /// mailbox. For a REMOTE pid, returns `true`: liveness is the owning
+    /// node's responsibility. OTP's `global:where/1` returns remote pids
+    /// without a liveness check (`global.erl:2070-2082`).
+    ///
+    /// NOTE: erly models a live local process as one with a subscribed
+    /// mailbox. A local pid that was allocated (via [`local_pid`]) but never
+    /// subscribed reads as not alive.
+    ///
+    /// This is a read-only operation: it never mutates node state.
+    pub fn is_process_alive(&self, pid: &Pid) -> bool {
+        self.core.borrow().is_process_alive(pid)
+    }
+
+    // -----------------------------------------------------------------------
     // Mailbox subscribe
     // -----------------------------------------------------------------------
 
@@ -3164,10 +3197,23 @@ impl NodeCore {
     }
 
     /// Check whether `pid` was issued by this node (same node atom + creation).
-    fn is_local_pid(&self, pid: &Pid) -> bool {
+    pub(crate) fn is_local_pid(&self, pid: &Pid) -> bool {
         let node_atom = Atom::from_utf8(self.name.as_str().as_bytes())
             .expect("NodeName already validated UTF-8");
         pid.node() == &node_atom && pid.creation() == self.creation
+    }
+
+    /// Whether `pid` refers to a live process from this node's perspective.
+    ///
+    /// For a local pid (same node atom AND creation), returns whether it
+    /// currently has a subscribed mailbox. For a remote pid, returns `true`:
+    /// liveness of remote pids is the responsibility of the owning node.
+    pub(crate) fn is_process_alive(&self, pid: &Pid) -> bool {
+        if self.is_local_pid(pid) {
+            self.mailbox_manager.is_subscribed(pid)
+        } else {
+            true
+        }
     }
 }
 
