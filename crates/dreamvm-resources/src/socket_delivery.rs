@@ -57,7 +57,7 @@
 //! - `True`: deliver continuously; never reverts.
 //!
 //! OTP: `INET_CHECK_ACTIVE_TO_PASSIVE` in
-//! `erts/emulator/drivers/common/inet_drv.c:1554` decrements the active state on
+//! `erts/emulator/drivers/common/inet_drv.c:1552` decrements the active state on
 //! each delivered data message; `INET_ONCE`/`INET_MULTI`/`INET_ACTIVE` constants
 //! at `inet_drv.c:786-789`.
 
@@ -75,7 +75,7 @@ use dreamvm_term::{Pid, Term};
 /// `dreamvm-bif-inet` and `dreamvm-bif-ssl`.
 ///
 /// OTP shapes (`inet_drv.c`): `{tcp, S, Data}` (`tcp_message`,
-/// `inet_drv.c:3963`), `{tcp_closed, S}` (`tcp_closed_message`,
+/// `inet_drv.c:3966`), `{tcp_closed, S}` (`tcp_closed_message`,
 /// `inet_drv.c:4037`), `{tcp_error, S, Reason}` (`tcp_error_message`,
 /// `inet_drv.c:4058`). SSL mirrors these as `{ssl, S, Data}` /
 /// `{ssl_closed, S}` / `{ssl_error, S, Reason}` (`lib/ssl/src/ssl_gen_statem.erl`).
@@ -378,7 +378,7 @@ where
 
 /// Build the `{tcp_passive, Socket}` / `{ssl_passive, Socket}` notification term.
 ///
-/// OTP: `packet_passive_message` (`inet_drv.c:4186`), emitted when an active:N
+/// OTP: `packet_passive_message` (`inet_drv.c:4190`), emitted when an active:N
 /// socket reverts to passive.
 pub fn passive_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
 where

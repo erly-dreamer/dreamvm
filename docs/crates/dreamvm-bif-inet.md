@@ -37,7 +37,11 @@ BIF list:
 - `gen_tcp:close/1` -- close a socket.
 - `gen_tcp:controlling_process/2` -- transfer the controlling process (records
   the new owner pid on the socket; see the A6 follow-up section).
-- `inet:setopts/2` -- set socket options.
+- `inet:setopts/2` -- set socket options. A bad `{active, BadVal}` value returns
+  `{error, einval}` as a VALUE (not a raised `badarg`, not a silent drop),
+  matching OTP `prim_inet:setopts` (`enc_opt_val` -> `throw(einval)` ->
+  `{error, einval}`). The ssl sibling aligns (A7 hygiene: it wraps the same
+  einval in `{options, {socket_options, Entry, einval}}`).
 - `inet:getopts/2` -- get socket options.
 - `inet:peername/1`, `inet:sockname/1` -- address info.
 

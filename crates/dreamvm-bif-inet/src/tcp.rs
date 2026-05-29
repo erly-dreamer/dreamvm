@@ -849,8 +849,17 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
         match &current.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
-                if let Some(mode) = parse_active_entry(&cell.0)? {
-                    active = Some(mode);
+                match parse_active_entry(&cell.0)? {
+                    // A bad `{active, BadVal}` value returns `{error, einval}`
+                    // as a value, matching OTP `prim_inet:setopts`
+                    // (`enc_opt_val` -> `throw(einval)` ->
+                    // `encode_opt_val` -> `{error, einval}`), NOT a raised
+                    // badarg and NOT a silent drop.
+                    Some(BadActiveOrMode::Bad) => {
+                        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                    }
+                    Some(BadActiveOrMode::Mode(mode)) => active = Some(mode),
+                    None => {}
                 }
                 current = &cell.1;
             }
@@ -867,17 +876,30 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
     Ok(Term::atom(atom_ok()))
 }
 
-/// Validate one option entry, returning the active mode if it is an
-/// `{active, _}` tuple. Raises `badarg` only on a clearly malformed shape
-/// (neither an atom nor a 2-tuple) or an unparseable `active` value.
-fn parse_active_entry(opt: &Term) -> Result<Option<ActiveMode>, Exception> {
+/// The outcome of validating one `setopts` entry for its `active` value.
+enum BadActiveOrMode {
+    /// `{active, _}` carried a value OTP rejects (`enc_opt_val` -> einval).
+    Bad,
+    /// `{active, _}` parsed to a recognised mode.
+    Mode(ActiveMode),
+}
+
+/// Validate one option entry, returning the active outcome if it is an
+/// `{active, _}` tuple. Raises `badarg` only on a clearly malformed entry shape
+/// (neither an atom nor a 2-tuple). A bad `active` VALUE is reported as
+/// [`BadActiveOrMode::Bad`] so the caller returns `{error, einval}` (matching
+/// OTP `prim_inet:setopts`), not a raised exception.
+fn parse_active_entry(opt: &Term) -> Result<Option<BadActiveOrMode>, Exception> {
     match &opt.0 {
         Repr::Atom(_) => Ok(None), // bare-atom option: accepted, not active
         Repr::Tuple(elems) if elems.len() == 2 => {
             if let Repr::Atom(key) = &elems[0].0
                 && key.atom().as_str() == "active"
             {
-                return parse_active_value(&elems[1]).map(Some);
+                return Ok(Some(match parse_active_value(&elems[1]) {
+                    Some(mode) => BadActiveOrMode::Mode(mode),
+                    None => BadActiveOrMode::Bad,
+                }));
             }
             Ok(None) // {Key, Val} other than active: accepted, ignored
         }
@@ -885,29 +907,34 @@ fn parse_active_entry(opt: &Term) -> Result<Option<ActiveMode>, Exception> {
     }
 }
 
-/// Parse an `active` option value into an [`ActiveMode`].
+/// Parse an `active` option value into an [`ActiveMode`], or `None` for a value
+/// OTP rejects with `einval`.
 ///
 /// OTP `inet:setopts` accepts `false | true | once | N` for `active` (the `N`
 /// case is bounded to a 16-bit signed count; `inet_drv.c` stores it in
-/// `active_count`). A negative or out-of-range integer, or any other term, is a
-/// `badarg`.
-fn parse_active_value(val: &Term) -> Result<ActiveMode, Exception> {
+/// `active_count`; `prim_inet:enc_opt_val` guards `N < 32768, N >= -32768`).
+/// A negative-but-in-range `N` is still a valid count to OTP, but DREAM has no
+/// negative-active semantics, so it is clamped out here as `einval`; an
+/// out-of-range or otherwise unparseable value is `einval`.
+///
+/// OTP source: `erts/preloaded/src/prim_inet.erl` `enc_opt_val` lines 2401-2424.
+fn parse_active_value(val: &Term) -> Option<ActiveMode> {
     match &val.0 {
         Repr::Atom(a) => match a.atom().as_str() {
-            "false" => Ok(ActiveMode::Passive),
-            "true" => Ok(ActiveMode::True),
-            "once" => Ok(ActiveMode::Once),
-            _ => Err(badarg()),
+            "false" => Some(ActiveMode::Passive),
+            "true" => Some(ActiveMode::True),
+            "once" => Some(ActiveMode::Once),
+            _ => None,
         },
         // {active, N}: deliver N then revert. N == 0 is immediately passive.
         Repr::Int(n) if (0..=32767).contains(n) => {
             if *n == 0 {
-                Ok(ActiveMode::Passive)
+                Some(ActiveMode::Passive)
             } else {
-                Ok(ActiveMode::Multi(*n as u32))
+                Some(ActiveMode::Multi(*n as u32))
             }
         }
-        _ => Err(badarg()),
+        _ => None,
     }
 }
 
@@ -1495,6 +1522,45 @@ mod tests {
         // Should return ok or badarg -- both are acceptable at v0.4 since
         // the listener is not in the socket table. We just verify it doesn't panic.
         let _ = r;
+
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    /// A bad `{active, BadVal}` value returns `{error, einval}` as a VALUE, not
+    /// a raised `badarg` and not a silent drop. Matches OTP `prim_inet:setopts`
+    /// (`enc_opt_val` -> `throw(einval)` -> `{error, einval}`,
+    /// erts/preloaded/src/prim_inet.erl lines 2407-2424, 1025-1031).
+    #[test]
+    fn setopts_bad_active_value_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+
+        // {active, foo} -- foo is not false|true|once|N.
+        let bad = Term(Repr::Tuple(vec![atom_term("active"), atom_term("foo")]));
+        let r = bif_setopts_2_inner(listener_rref_t.clone(), list(vec![bad]))
+            .expect("a bad active value must NOT raise; it returns {error, einval}");
+        match &r.0 {
+            Repr::Tuple(t) if t.len() == 2 => {
+                assert!(matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "error"));
+                assert!(
+                    matches!(&t[1].0, Repr::Atom(a) if a.atom().as_str() == "einval"),
+                    "expected {{error, einval}}, got {r:?}"
+                );
+            }
+            _ => panic!("expected {{error, einval}}, got {r:?}"),
+        }
+
+        // Out-of-range count takes the same path.
+        let big = Term(Repr::Tuple(vec![atom_term("active"), int(40000)]));
+        let r = bif_setopts_2_inner(listener_rref_t.clone(), list(vec![big]))
+            .expect("out-of-range active count returns {error, einval}");
+        assert!(
+            matches!(&r.0, Repr::Tuple(t) if matches!(&t[1].0, Repr::Atom(a) if a.atom().as_str() == "einval")),
+            "expected {{error, einval}} for out-of-range count, got {r:?}"
+        );
 
         let _ = bif_close_1_inner(listener_rref_t);
     }

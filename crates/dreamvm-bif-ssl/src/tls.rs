@@ -876,8 +876,14 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
                 if let Some(err) = validate_opt_entry(&cell.0) {
                     return Ok(err);
                 }
-                if let Some(mode) = parse_active_entry(&cell.0) {
-                    active = Some(mode);
+                match parse_active_entry(&cell.0) {
+                    // A bad `{active, BadVal}` value surfaces an einval
+                    // socket_options error rather than being silently dropped
+                    // (matching OTP wrapping the inet einval); the inet sibling
+                    // already rejects it, so ssl must too.
+                    Err(err) => return Ok(err),
+                    Ok(Some(mode)) => active = Some(mode),
+                    Ok(None) => {}
                 }
                 current = &cell.1;
             }
@@ -893,24 +899,35 @@ pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<
     Ok(Term::atom(atom_ok()))
 }
 
-/// Extract the [`ActiveMode`] from an `{active, _}` option entry, or `None` for
-/// any other entry. A malformed `active` value is treated as "not active" here
-/// (the entry already passed `validate_opt_entry`'s shape check); OTP would
-/// reject an out-of-range count, but the lenient v0.4/v0.5 inet/ssl stance keeps
-/// the socket passive rather than erroring.
-fn parse_active_entry(opt: &Term) -> Option<ActiveMode> {
+/// Extract the [`ActiveMode`] from an `{active, _}` option entry.
+///
+/// - `Ok(None)` for any non-`active` entry (the entry already passed
+///   `validate_opt_entry`'s shape check);
+/// - `Ok(Some(mode))` for a recognised `active` value;
+/// - `Err(error_term)` for a bad `active` value: the
+///   `{error, {options, {socket_options, Entry, einval}}}` shape OTP surfaces
+///   by wrapping the inet `einval` (`lib/ssl/src/ssl.erl:3300-3306`). This must
+///   NOT be silently dropped -- the inet sibling rejects the same value (A7).
+fn parse_active_entry(opt: &Term) -> Result<Option<ActiveMode>, Term> {
     if let Repr::Tuple(elems) = &opt.0
         && elems.len() == 2
         && let Repr::Atom(key) = &elems[0].0
         && key.atom().as_str() == "active"
     {
-        return parse_active_value(&elems[1]);
+        return match parse_active_value(&elems[1]) {
+            Some(mode) => Ok(Some(mode)),
+            None => Err(options_error(Term(Repr::Tuple(vec![
+                Term::atom(atom_socket_options()),
+                opt.clone(),
+                Term::atom(atom_einval()),
+            ])))),
+        };
     }
-    None
+    Ok(None)
 }
 
-/// Parse an `active` option value into an [`ActiveMode`]. `None` for an
-/// unrecognised value (leaves the socket passive).
+/// Parse an `active` option value into an [`ActiveMode`]. `None` for a value
+/// OTP rejects with `einval` (mirrors `dreamvm_bif_inet::tcp::parse_active_value`).
 fn parse_active_value(val: &Term) -> Option<ActiveMode> {
     match &val.0 {
         Repr::Atom(a) => match a.atom().as_str() {
@@ -1813,6 +1830,43 @@ mod tests {
             ])),
         ])));
         assert_eq!(result, expected);
+
+        let _ = bif_close_1_inner(socket_t);
+    }
+
+    /// `ssl:setopts/2` with a bad `{active, BadVal}` value returns
+    /// `{error, {options, {socket_options, {active, BadVal}, einval}}}` instead
+    /// of silently dropping it and leaving the socket passive (the A7 smell:
+    /// the inet sibling rejects this; ssl must too). OTP wraps the inet
+    /// `einval` in `{options, {socket_options, Options, InetError}}`
+    /// (`lib/ssl/src/ssl.erl:3300-3306`).
+    #[test]
+    fn setopts_bad_active_value_returns_socket_options_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-setopts-active", &cert_pem);
+        let key_path = write_temp_pem("key-setopts-active", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let socket_t = rref_term(&listen_result);
+
+        let bad_active = Term(Repr::Tuple(vec![atom_term("active"), atom_term("foo")]));
+        let set_opts = list(vec![bad_active.clone()]);
+        let result = bif_setopts_2_inner(socket_t.clone(), set_opts)
+            .expect("a bad active value must NOT raise; it returns a socket_options error");
+        let expected = error_tuple(Term(Repr::Tuple(vec![
+            Term::atom(atom_options()),
+            Term(Repr::Tuple(vec![
+                Term::atom(atom_socket_options()),
+                bad_active,
+                Term::atom(atom_einval()),
+            ])),
+        ])));
+        assert_eq!(
+            result, expected,
+            "a bad active value must surface an einval socket_options error, not be dropped"
+        );
 
         let _ = bif_close_1_inner(socket_t);
     }

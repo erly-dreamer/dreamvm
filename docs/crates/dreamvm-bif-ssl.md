@@ -34,7 +34,11 @@ BIF list (all in module `ssl`):
 - `ssl:controlling_process/2` -- ownership transfer (records the new
   controlling pid on the socket; see the A6 follow-up section).
 - `ssl:setopts/2` -- accept-and-ignore for most options; `{active, _}` arms
-  active-mode delivery (A7, see below).
+  active-mode delivery (A7, see below). A bad `{active, BadVal}` value returns
+  `{error, {options, {socket_options, {active, BadVal}, einval}}}` (A7 hygiene:
+  was silently dropped, leaving the socket passive) -- OTP wraps the inet
+  `einval` this way (`ssl.erl:3300-3306`); the inet sibling rejects the same
+  value with `{error, einval}`.
 - `ssl:getopts/2` -- placeholder option values; `active` reports the live state.
 
 ## Cert / key loading
