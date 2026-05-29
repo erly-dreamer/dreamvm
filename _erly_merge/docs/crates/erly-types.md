@@ -267,7 +267,12 @@ prior-art BDD bench as the starting point.
   `A | none = A`; double negation; De Morgan; `A <: B` iff
   `is_empty(A & ~B)`; subtype reflexive and transitive; constructor
   round-trips through the view surface. Port from the prior-art
-  `lattice_proptest.rs` / `algebra.rs`.
+  `lattice_proptest.rs` / `algebra.rs`. Default case count is 4096
+  (chosen as the highest count keeping the suite under ~5 s wall-clock;
+  measured at ~3.5 s). The 64-case predecessor missed two ImproperList
+  soundness bugs that only surfaced at 2000-10000 cases. Set
+  `ERLY_TYPES_PROPTEST_CASES` to any u32 to override for deep-stress runs
+  (e.g. `ERLY_TYPES_PROPTEST_CASES=20000`).
 - **Per-kind unit tests:** integer-range gcd intersection, tuple
   arity-disjointness, cons / proper-list structure, map required /
   optional / rest, Frisch arrow emptiness, opaque D-OPAQUE-VIEW. Port

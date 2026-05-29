@@ -17,6 +17,23 @@
 //! window / atom alphabet; the Frisch tally's conservative proper-subset
 //! short-circuits are tolerated because both sides of every equivalence
 //! see the same approximation.
+//!
+//! # Case counts and the deep-stress mode
+//!
+//! The default case count is `PROPTEST_CASES` (4096). This was chosen as
+//! the highest count that keeps the full suite under ~5 s wall-clock on a
+//! typical dev machine (measured at ~3.5 s), while covering the
+//! combinatorially-rich region where two ImproperList soundness bugs were
+//! only found at 2000-10000 cases -- a 64-case config would have missed
+//! both.
+//!
+//! For periodic deep coverage (e.g. nightly CI or a manual audit run),
+//! set `ERLY_TYPES_PROPTEST_CASES` to any u32. When the env var is present
+//! and parses cleanly, it overrides the compiled-in default. Example:
+//!
+//! ```text
+//! ERLY_TYPES_PROPTEST_CASES=20000 cargo test -p erly-types --test lattice_proptest
+//! ```
 
 use erly_types::{IntBound, IntRange, MapShape, TypeCtx, ops};
 use proptest::prelude::*;
@@ -27,7 +44,19 @@ const INT_BOUND: i32 = 100;
 const ATOMS: &[&str] = &[
     "ok", "error", "true", "false", "nil", "left", "right", "leaf", "node",
 ];
-const PROPTEST_CASES: u32 = 64;
+/// Default proptest case count. Chosen as the highest value that keeps the
+/// full suite under ~5 s wall-clock (~3.5 s measured). Override at run time
+/// with the `ERLY_TYPES_PROPTEST_CASES` env var for deep-stress runs.
+const PROPTEST_CASES: u32 = 4096;
+
+/// Read the effective case count: `ERLY_TYPES_PROPTEST_CASES` when set and
+/// parseable as u32, otherwise `PROPTEST_CASES`.
+fn effective_cases() -> u32 {
+    std::env::var("ERLY_TYPES_PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(PROPTEST_CASES)
+}
 
 // ---------------------------------------------------------------------------
 // Shape generation
@@ -283,7 +312,7 @@ fn any_is_not_empty() {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: PROPTEST_CASES,
+        cases: effective_cases(),
         max_shrink_iters: 256,
         ..ProptestConfig::default()
     })]
