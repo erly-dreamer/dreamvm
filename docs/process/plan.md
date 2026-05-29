@@ -71,6 +71,13 @@ A-tier (substrate; load-bearing foundation):
   depends on ERLY-2.
 - **A6** -- `controlling_process/2` real ownership transfer + inet
   read/write split + ResourceDropHook + async DNS.
+- **A7** -- active-mode socket->mailbox delivery pump (DISCOVERED during
+  A6; confirmed hard blocker for LiveView WebSocket). `{tcp/ssl,Socket,
+  Data}` delivery to the owner mailbox + scheduler wakeup; also wires the
+  currently-uncalled `PortTable::drain_port_messages` (ports don't deliver
+  async messages either). Passive `recv` already covers the HTTP request
+  leg; active:once delivery is the WebSocket/LiveView path. Depends on
+  A6 + A4. Sequence before B1/G1.
 
 B-tier (boot/config/logging; B1->B2, B3 parallel):
 - **B1** -- `dreamvm-application` (needs A1 to run `proc_lib`). See
@@ -128,7 +135,8 @@ Z/H-tier (cross-cutting + release):
 - **Z5** -- release-readiness walks (ADR 0005); flip statuses.
 - **Z6** -- tag v0.5.0 (done directly, not via agent).
 
-Dependency notes: A5 depends on ERLY-2; C6/C7 depend on ERLY-1.
+Dependency notes: A5 depends on ERLY-2; C6/C7 depend on ERLY-1; A7
+depends on A6 + A4 (both landed) and is a hard blocker for G1.
 
 ## Scope decisions (v0.5)
 
