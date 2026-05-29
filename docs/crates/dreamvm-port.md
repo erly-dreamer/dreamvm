@@ -51,9 +51,17 @@ to its BEAM mailbox term (`{Port, {data, Bytes}}` / `{Port, eof}` /
 > Wiring note (A7): `drain_port_messages` existed since v0.3 but was never
 > actually called in `Scheduler::run_one` -- so port stdout never reached a
 > mailbox. A7 wired the call (alongside the new socket active-mode delivery),
-> closing the long-standing `dreamvm-port` idle-poll / delivery gap that the
-> `dreamvm-sched` scope doc tracked. Covered by `port_stdout_delivered_to_owner_mailbox`
-> in `dreamvm-sched/tests/async_io_delivery.rs`.
+> closing the *delivery-wiring* gap. The separate *idle-poll* gap is NOT
+> closed: `run_one` only drains while the scheduler is already slotting, and
+> the park loop wakes on timer deadlines only (A4), not on async-IO arrival.
+> A fully-idle node (no pending timers) will not loop back to drain a
+> late-arriving port/socket message until something else schedules it. In
+> practice a live node always has pending timers (net_ticktime, gen_server
+> timeouts, heartbeats) keeping the scheduler slotting, so delivery works --
+> but incidentally, not by design. Closing the idle-poll gap (park wakes on
+> async-IO arrival) is tracked as a follow-up (A8). Delivery wiring is covered
+> by `port_stdout_delivered_to_owner_mailbox` in
+> `dreamvm-sched/tests/async_io_delivery.rs`.
 
 Stdin writes: synchronous via `Handle::block_on` at v0.3 (single-threaded
 scheduler; full async write path defers to v0.4 with multi-pool scheduling).
