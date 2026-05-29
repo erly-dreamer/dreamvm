@@ -378,7 +378,18 @@ fn oracle_matches_every_fixture() {
                     .unwrap_or_else(|e| panic!("{fixture}/{table}: read_table failed: {e}"));
 
                 let our_hex: Vec<String> = match (&view, &cstruct.storage) {
-                    (TableView::DiscCopies { records, ops }, _) => {
+                    (
+                        TableView::DiscCopies {
+                            records,
+                            ops,
+                            dcl_recovery,
+                        },
+                        _,
+                    ) => {
+                        assert!(
+                            dcl_recovery.is_none(),
+                            "{fixture}/{table}: unexpected DCL recovery error: {dcl_recovery:?}"
+                        );
                         let folded = fold_disc_copies(cstruct.table_type, records, ops);
                         folded
                             .iter()

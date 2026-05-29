@@ -308,7 +308,12 @@ pub struct DirectoryState {
 // ----- per-table reader ---------------------------------------------
 
 /// One table's content, shape-determined by storage type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Not `PartialEq`/`Eq`/`Clone`: `DiscCopies` carries an optional
+/// typed `MnesiaError` (`dcl_recovery`), whose `Io` variant wraps a
+/// non-clonable `std::io::Error`. Preserving the typed source chain
+/// takes priority over derives that had no consumer.
+#[derive(Debug)]
 pub enum TableView {
     /// `ram_copies` table: no on-disk content. Surfaced for
     /// uniformity so consumers iterating every table get a
@@ -320,10 +325,15 @@ pub enum TableView {
     /// does not eagerly fold the redo log over the snapshot
     /// (consumers that want the current committed view fold
     /// themselves; consumers that want the audit trail keep
-    /// them separate).
+    /// them separate). Mirroring OTP's `dcd2ets/2`
+    /// (`mnesia_log.erl:942-994`), the DCD loads independently of
+    /// the DCL: a DCL that fails to read or parse does not discard
+    /// the DCD `records`; the DCL error is surfaced (typed) in
+    /// `dcl_recovery` with `ops` left empty, rather than swallowed.
     DiscCopies {
         records: Vec<erly_etf::Term>,
         ops: Vec<DclOp>,
+        dcl_recovery: Option<Box<MnesiaError>>,
     },
     /// `disc_only_copies` table: every object as a decoded
     /// `(key, term)` pair from the underlying DETS file.

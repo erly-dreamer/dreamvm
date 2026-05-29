@@ -8,7 +8,9 @@
 //! `disk_log:log/2`.
 
 use erly_etf::Term;
-use erly_mnesia::{DclOp, MnesiaError, parse_dcd, parse_dcl, parse_disc_only, parse_schema};
+use erly_mnesia::{
+    DclOp, MnesiaError, TableView, parse_dcd, parse_dcl, parse_disc_only, parse_schema,
+};
 use erly_symbols::Atom;
 
 const FILE_MAGIC: [u8; 4] = [1, 2, 3, 4];
@@ -285,6 +287,90 @@ fn open_disc_only_typical_classifies_storage() {
         cstruct.storage,
         erly_mnesia::Storage::DiscOnlyCopies { .. }
     ));
+}
+
+// Baseline: the intact disc-copies fixture reads cleanly -- DCD
+// records present, no DCL recovery error.
+#[test]
+fn read_disc_copies_intact_has_no_dcl_recovery() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-copies-typical");
+    let dir = erly_mnesia::open(&path).expect("opens");
+    let accounts: Atom = "accounts".parse().unwrap();
+    let view = dir.read_table(&accounts).expect("reads accounts");
+    match view {
+        TableView::DiscCopies {
+            records,
+            dcl_recovery,
+            ..
+        } => {
+            assert!(!records.is_empty(), "DCD should yield records");
+            assert!(
+                dcl_recovery.is_none(),
+                "intact DCL must not report recovery: {dcl_recovery:?}"
+            );
+        }
+        other => panic!("expected DiscCopies, got {other:?}"),
+    }
+}
+
+// F-0004: a corrupt DCL must NOT discard the successfully-read DCD
+// records. OTP's dcd2ets/2 (mnesia_log.erl:942-994) loads the DCD
+// independently and then reads the DCL; a bad DCL contributes zero
+// ops without dropping the DCD. Before the fix, read_disc_copies
+// propagated the DCL parse error with `?`, returning Err and
+// discarding the already-read DCD records entirely.
+#[test]
+fn read_disc_copies_corrupt_dcl_preserves_dcd_records() {
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-copies-typical");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Copy the intact fixture, then overwrite the DCL with garbage
+    // bytes that cannot parse as a disk_log halt-log.
+    for entry in std::fs::read_dir(&src).expect("read fixture dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        std::fs::copy(entry.path(), tmp.path().join(&name)).expect("copy fixture file");
+    }
+    std::fs::write(
+        tmp.path().join("accounts.DCL"),
+        b"this is not a valid disk_log file at all",
+    )
+    .expect("clobber DCL");
+
+    let dir = erly_mnesia::open(tmp.path()).expect("opens copied dir");
+    let accounts: Atom = "accounts".parse().unwrap();
+    let view = dir
+        .read_table(&accounts)
+        .expect("read_table must succeed despite corrupt DCL (DCD survives)");
+
+    match view {
+        TableView::DiscCopies {
+            records,
+            ops,
+            dcl_recovery,
+        } => {
+            assert!(
+                !records.is_empty(),
+                "DCD records must survive a corrupt DCL, not be discarded"
+            );
+            assert!(ops.is_empty(), "corrupt DCL yields zero replay ops");
+            // The DCL error is surfaced as a value, not swallowed.
+            let err = dcl_recovery.expect("corrupt DCL must surface a recovery error");
+            assert!(
+                matches!(
+                    *err,
+                    MnesiaError::Dcl { .. }
+                        | MnesiaError::DclBadHeader { .. }
+                        | MnesiaError::DclOpShape { .. }
+                        | MnesiaError::Io { .. }
+                ),
+                "expected a typed DCL error, got {err:?}"
+            );
+        }
+        other => panic!("expected DiscCopies, got {other:?}"),
+    }
 }
 
 #[test]

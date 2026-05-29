@@ -64,15 +64,28 @@ impl MnesiaDirectory {
             Vec::new()
         };
 
+        // OTP's dcd2ets/2 (mnesia_log.erl:942-994) loads the DCD into
+        // the table first (insert_dcdchunk, :975-976) and only then
+        // reads the DCL via load_dcl/2; a DCL that is missing or
+        // unreadable contributes zero ops (:992-993) without discarding
+        // the already-loaded DCD. Mirror that best-effort behaviour: a
+        // DCL read/parse failure surfaces as a typed value in
+        // `dcl_recovery` rather than discarding the DCD `records`.
         let dcl_path = self.root.join(format!("{}.DCL", cstruct.name));
-        let ops = if dcl_path.exists() {
-            let bytes = read_file(&dcl_path)?;
-            parse_dcl_for(&bytes, &cstruct.name)?
+        let (ops, dcl_recovery) = if dcl_path.exists() {
+            match read_file(&dcl_path).and_then(|bytes| parse_dcl_for(&bytes, &cstruct.name)) {
+                Ok(ops) => (ops, None),
+                Err(err) => (Vec::new(), Some(Box::new(err))),
+            }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
 
-        Ok(TableView::DiscCopies { records, ops })
+        Ok(TableView::DiscCopies {
+            records,
+            ops,
+            dcl_recovery,
+        })
     }
 
     fn read_disc_only(&self, cstruct: &Cstruct) -> Result<TableView, MnesiaError> {
@@ -106,12 +119,36 @@ pub struct DirectoryState {
 }
 
 /// One table's content, shape-determined by storage type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Not `PartialEq`/`Eq`/`Clone`: [`TableView::DiscCopies`] carries an
+/// optional typed [`MnesiaError`] (`dcl_recovery`), whose `Io` variant
+/// wraps a non-clonable `std::io::Error`. Preserving the typed source
+/// chain (per the resilience discipline) takes priority over the
+/// derives, which had no consumer.
+#[derive(Debug)]
 pub enum TableView {
     RamCopies,
-    DiscCopies { records: Vec<Term>, ops: Vec<DclOp> },
-    DiscOnlyCopies { objects: Vec<DetsObject> },
-    External { backend: Atom, nodes: Vec<Atom> },
+    DiscCopies {
+        records: Vec<Term>,
+        ops: Vec<DclOp>,
+        /// Best-effort DCL recovery, mirroring OTP's `dcd2ets/2`
+        /// (`mnesia_log.erl:942-994`): the DCD snapshot loads
+        /// independently of the DCL redo log, so a DCL that fails to
+        /// read does not discard the DCD `records`. When the DCL read
+        /// or parse failed, the DCD records are still returned and the
+        /// DCL error is surfaced here rather than swallowed; `ops` is
+        /// then empty. `None` means the DCL read cleanly (or was
+        /// absent, which OTP treats as zero ops at
+        /// `mnesia_log.erl:992-993`).
+        dcl_recovery: Option<Box<MnesiaError>>,
+    },
+    DiscOnlyCopies {
+        objects: Vec<DetsObject>,
+    },
+    External {
+        backend: Atom,
+        nodes: Vec<Atom>,
+    },
 }
 
 /// Open a mnesia data directory and parse its schema.
