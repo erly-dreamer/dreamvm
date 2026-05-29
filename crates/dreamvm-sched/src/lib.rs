@@ -1198,6 +1198,21 @@ impl Scheduler {
         Arc::clone(&self.atom_table)
     }
 
+    /// Mutable borrow of the `ApplicationController` and its backing
+    /// `EtsRegistry` together, for the boot-time config seeders.
+    ///
+    /// The `dreamvm-cli daemon` boot path (the L9 consumer B2 was waiting on)
+    /// drives B2's `seed_sys_config` / `seed_app_env` into the scheduler's
+    /// *own* `ac_tab` before applications start, so a later
+    /// `application:get_env` -- routed through B1's interception against this
+    /// same controller -- observes the seeded value. The controller and the
+    /// registry are returned together because the seeders take both (`ac_tab`
+    /// lives in the registry; the controller gates the `set_env` writes), and a
+    /// single split borrow avoids two overlapping `&mut self` calls.
+    pub fn application_env_mut(&mut self) -> (&mut ApplicationController, &mut EtsRegistry) {
+        (&mut self.application_controller, &mut self.ets_registry)
+    }
+
     /// Number of processes currently enqueued in the pool.
     pub fn process_count(&self) -> usize {
         self.pool.task_count()

@@ -148,7 +148,20 @@ Z/H-tier (cross-cutting + release):
 - **H1** -- hygiene (`InterpError::UnsupportedInstruction { name }` +
   v0.5-pickup mechanicals + SASL report-shape audit).
 - **Z1** -- CLI growth (daemon/node-runner, `cluster`/`crashdump`
-  subcommands, `dream.toml` loading, banner).
+  subcommands, `dream.toml` loading, banner). [built] `dreamvm-cli daemon`
+  resolves `VmConfig` via B2's precedence chain, inits logging, boots a
+  `Scheduler` substrate, seeds `.app`/`sys.config` env at boot order (the
+  pending B2 consumer -- flips B2 to ready; added `Scheduler::application_env_mut`),
+  brings up `DreamNode` distribution (EPMD register, optional TLS via the C5
+  `with_tls` seam built from `dream.toml [dist]` cert/key/CA), and runs the
+  accept+poll loop until SIGTERM/SIGINT -> orderly shutdown. `--check` is the
+  G1 health-check dry-run. Forward-compat OTP `erl`-style flags
+  (`-name`/`-setcookie`/`-pa`/`-proto_dist`/`-boot`/...) route through B2's
+  `from_vm_args`; `cluster ping`/`nodes` probe a peer (net_adm:ping shape).
+  Deferred to G1 (honestly): executing `.boot` + `application:start` of the
+  release app tree on the booted scheduler, and the full 3-node assertion. A
+  `cluster` attach-to-live-daemon RPC needs a node-local control socket not
+  yet exposed.
 - **Z2** -- CBOR crashdump writer (`dreamvm-logging`) + reader. [built]
   Versioned/self-describing `CrashDump` serde model (OTP `erl_crash.dump`
   section set), `ciborium` writer, and `dream crashdump` CBOR->JSON reader.

@@ -96,8 +96,8 @@ pub use seed::{SeedError, seed_app_env, seed_sys_config};
 pub use vm_args::vm_arg_value;
 pub use vm_config::{
     CliOverrides, CodeTable, ConfigError, CrashdumpConfig, CrashdumpTable, DistConfig, DistTable,
-    DreamToml, EnvOverrides, LoggingConfig, LoggingTable, SchedulerConfig, SchedulerTable,
-    VmConfig, resolve,
+    DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, LoggingConfig, LoggingTable,
+    SchedulerConfig, SchedulerTable, VmConfig, resolve,
 };
 
 #[cfg(test)]

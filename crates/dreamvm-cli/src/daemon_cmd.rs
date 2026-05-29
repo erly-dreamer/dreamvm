@@ -1,0 +1,514 @@
+//! `dreamvm-cli daemon`: the long-lived node-runner mode (v0.5 Z1).
+//!
+//! This is the process the v0.5 acceptance harness (G1) spawns three times to
+//! form a cluster. One invocation:
+//!
+//! 1. Resolves a [`VmConfig`] via B2's precedence chain
+//!    (`CLI flags > env > dream.toml > defaults`), reading an optional
+//!    `dream.toml` (`--config`) and projecting any OTP `vm.args`-style
+//!    forward-compat flags through `CliOverrides::from_vm_args`.
+//! 2. Initialises the logging backend from the resolved level
+//!    (`dreamvm_logging::configure` via `Threshold::from_atom_name`).
+//! 3. Boots a [`Scheduler`] (the VM substrate: it owns the `ProcessTable` the
+//!    node routes incoming dist messages into, and the `ac_tab` the B2 seeders
+//!    write into) and seeds `sys.config` / `.app` env into that controller at
+//!    boot order via B2's `seed_sys_config` / `seed_app_env`.
+//! 4. Constructs a [`DreamNode`] from the resolved node name + cookie, enabling
+//!    TLS distribution (the C5 seam) when `dream.toml [dist]` carries TLS
+//!    material, and -- when a node name is configured -- `listen`s (binding a
+//!    dist listener + registering with EPMD).
+//! 5. Prints a startup banner (node name, version, OTP-compat line).
+//! 6. Runs the accept + poll loop until SIGTERM/SIGINT, then shuts down
+//!    cleanly: `stop_listening` (unregister EPMD) + disconnect peers.
+//!
+//! `--check` performs steps 1-2 + the banner and exits 0 without binding any
+//! socket: a dry-run that validates the config and is the G1 health-check hook.
+//!
+//! ## What is deferred to G1 (honestly)
+//!
+//! The daemon boots the VM substrate and the distribution layer, but it does
+//! **not** load + start OTP applications (`.boot` script execution, supervisor
+//! trees, `application:start`). Running real BEAM applications on top of the
+//! booted scheduler is G1's acceptance-harness work; this chunk delivers the
+//! node-runner lifecycle, config resolution, the seeder consumer, TLS-dist
+//! wiring, and the cluster pool the apps will run over. The full 3-node
+//! Phoenix-LiveView assertion lives in G1, not here.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+use dreamvm_config::{
+    CliOverrides, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, VmConfig, resolve,
+    seed_app_env, seed_sys_config,
+};
+use dreamvm_distribution::DistTlsConfig;
+use dreamvm_node::DreamNode;
+use dreamvm_sched::Scheduler;
+
+use crate::{EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
+
+/// Arguments for `dreamvm-cli daemon`.
+#[derive(Args, Debug)]
+pub struct DaemonArgs {
+    /// Path to a `dream.toml` VM-config file. Absent: discovered as `dream.toml`
+    /// in the current directory, else built-in defaults under any env/flags.
+    #[arg(long = "config", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
+    /// Node name (`name@host`). Highest precedence; beats `DREAM_NODE`, the
+    /// `dream.toml node`, and any `-name`/`-sname` in the forward-compat flags.
+    #[arg(long = "name", value_name = "NODE")]
+    pub name: Option<String>,
+
+    /// Distribution cookie. Highest precedence; beats `DREAM_COOKIE` /
+    /// `ERL_COOKIE`, the `dream.toml cookie`, and `-setcookie`.
+    #[arg(long = "cookie", value_name = "COOKIE")]
+    pub cookie: Option<String>,
+
+    /// Override the primary log level (`emergency`..`debug`, or `none`/`all`).
+    #[arg(long = "log-level", value_name = "LEVEL")]
+    pub log_level: Option<String>,
+
+    /// Path to an OTP `vm.args` file (`-args_file` equivalent). Its `-name` /
+    /// `-sname` / `-setcookie` entries project into the CLI precedence rung
+    /// (explicit `--name`/`--cookie` flags still win).
+    #[arg(long = "vm-args", value_name = "FILE")]
+    pub vm_args: Option<PathBuf>,
+
+    /// Path to an OTP `sys.config` (`-config` equivalent). Seeded into the
+    /// application-environment table at boot order, before any app start.
+    #[arg(long = "sys-config", value_name = "FILE")]
+    pub sys_config: Option<PathBuf>,
+
+    /// Path to a `.app` / `.app.src` resource whose `{env, ...}` defaults seed
+    /// the env table first (below `sys.config`). Repeatable.
+    #[arg(long = "boot-app", value_name = "FILE")]
+    pub boot_app: Vec<PathBuf>,
+
+    /// Distribution listen port. `0` (the default) binds an ephemeral port. A
+    /// `dream.toml [dist] port_min` is used when this is unset.
+    #[arg(long = "listen-port", value_name = "PORT")]
+    pub listen_port: Option<u16>,
+
+    /// Resolve config, init logging, print the banner, and exit 0 without
+    /// binding any socket. The G1 health-check / config-validation hook.
+    #[arg(long = "check")]
+    pub check: bool,
+
+    /// OTP `erl`-style forward-compat flags a release boot script may pass
+    /// (`-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`,
+    /// `-proto_dist`, `-boot`, `-mode`, ...). Captured raw and projected through
+    /// B2's `vm.args` machinery (recognised knobs feed the precedence chain;
+    /// the rest are accepted-and-ignored so a stock boot script does not choke).
+    /// Pass after `--`, e.g. `dreamvm-cli daemon -- -name n@h -setcookie c`.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ERL_FLAGS"
+    )]
+    pub erl_flags: Vec<String>,
+}
+
+/// Run the daemon. Returns the process exit code.
+pub fn run(args: DaemonArgs) -> std::process::ExitCode {
+    match run_inner(args) {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(DaemonError { code, message }) => {
+            eprintln!("error: {message}");
+            std::process::ExitCode::from(code)
+        }
+    }
+}
+
+/// A daemon-startup failure: an exit code + a human-readable diagnostic.
+struct DaemonError {
+    code: u8,
+    message: String,
+}
+
+impl DaemonError {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_USAGE,
+            message: message.into(),
+        }
+    }
+    fn load(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_LOAD_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
+    // 1. Resolve VmConfig via B2's precedence chain. The mapping logic lives in
+    //    dreamvm-config; the CLI only fills the override structs and calls
+    //    `resolve` (thin-shell discipline).
+    let config = resolve_config(&args)?;
+
+    // 2. Configure logging from the resolved level. An unrecognised level keeps
+    //    the backend default rather than failing startup -- it is
+    //    operator-supplied config, not a hard invariant.
+    if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&config.logging.level) {
+        dreamvm_logging::configure(config.logging.ring_capacity, threshold);
+    }
+
+    // 3. Banner.
+    print_banner(&config);
+
+    // 4. --check: validate-and-exit (no socket bound). The G1 health hook.
+    if args.check {
+        println!("dreamvm daemon: config OK (--check), not starting");
+        return Ok(EXIT_SUCCESS);
+    }
+
+    // 5. Boot the VM substrate + seed the env table, then run the node lifecycle
+    //    on a tokio runtime until a shutdown signal arrives.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
+
+    runtime.block_on(run_node(args, config))
+}
+
+/// Build the resolved [`VmConfig`] from the daemon's flags, environment, any
+/// `dream.toml`, and the forward-compat `vm.args`-style flags.
+///
+/// Precedence (highest first): explicit `--name`/`--cookie`/`--log-level`
+/// flags, then the projected `vm.args` flags (same CLI rung, explicit wins via
+/// `merge_over`), then environment, then `dream.toml`, then defaults. B2 owns
+/// the fold; this only assembles the override structs.
+fn resolve_config(args: &DaemonArgs) -> Result<VmConfig, DaemonError> {
+    let file = load_dream_toml(args.config.as_deref())?;
+
+    // The explicit flags (highest precedence at the CLI rung).
+    let explicit = CliOverrides {
+        node: args.name.clone(),
+        cookie: args.cookie.clone(),
+        log_level: args.log_level.clone(),
+    };
+
+    // The forward-compat OTP flags, projected into CLI-rung overrides via B2.
+    // Two sources, merged in this order (explicit wins): an `--vm-args` file
+    // (the `-args_file` mechanism) and any inline `-- -name ...` trailing flags.
+    let from_args = projected_vm_args(args)?;
+    let cli = explicit.merge_over(from_args);
+
+    Ok(resolve(&cli, &EnvOverrides::from_env(), &file))
+}
+
+/// Load the `dream.toml`, honouring `--config` then default-discovering a
+/// `dream.toml` in the current directory. A malformed file is a loud usage
+/// error (operator-facing dev tooling: fail fast with a clear diagnostic).
+fn load_dream_toml(explicit: Option<&Path>) -> Result<DreamToml, DaemonError> {
+    let path = match explicit {
+        Some(p) => Some(p.to_path_buf()),
+        None => {
+            let default = PathBuf::from("dream.toml");
+            default.is_file().then_some(default)
+        }
+    };
+    match path {
+        Some(p) => {
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", p.display())))?;
+            DreamToml::parse(&text).map_err(|e| DaemonError::usage(format!("{}: {e}", p.display())))
+        }
+        None => Ok(DreamToml::default()),
+    }
+}
+
+/// Parse the forward-compat OTP flags (a `--vm-args` file plus any inline
+/// trailing `-- -name ...` tokens) and project them through B2's
+/// `CliOverrides::from_vm_args`. The inline flags layer over the file (inline
+/// wins) at the same CLI precedence rung.
+fn projected_vm_args(args: &DaemonArgs) -> Result<CliOverrides, DaemonError> {
+    use erly_config::parse_vm_args;
+
+    let mut overrides = CliOverrides::default();
+
+    if let Some(path) = &args.vm_args {
+        let bytes = std::fs::read(path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", path.display())))?;
+        let parsed = parse_vm_args(&bytes)
+            .map_err(|e| DaemonError::usage(format!("{}: {e}", path.display())))?;
+        overrides = CliOverrides::from_vm_args(&parsed);
+    }
+
+    if !args.erl_flags.is_empty() {
+        // The trailing argv tokens are command-line flags, not a vm.args file:
+        // re-shape `-flag val...` groups into one-flag-per-line text so the
+        // vm.args parser (which is line-oriented) tokenises them faithfully.
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        let parsed = parse_vm_args(text.as_bytes())
+            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
+        // Inline flags win over the file: project then merge over.
+        overrides = CliOverrides::from_vm_args(&parsed).merge_over(overrides);
+    }
+
+    Ok(overrides)
+}
+
+/// Re-shape a flat argv flag stream (`["-name","n@h","-setcookie","c"]`) into
+/// `vm.args`-style one-flag-per-line text (`"-name n@h\n-setcookie c\n"`).
+///
+/// A token starting with `-` or `+` opens a new flag line; subsequent
+/// non-flag tokens are that flag's arguments. Leading non-flag tokens (none in
+/// well-formed input) are dropped. This is the bridge between an `erl`-style
+/// command line and the line-oriented `vm.args` parser B2 consumes.
+fn erl_flags_to_vm_args_text(tokens: &[String]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for tok in tokens {
+        if tok.starts_with('-') || tok.starts_with('+') {
+            lines.push(tok.clone());
+        } else if let Some(last) = lines.last_mut() {
+            last.push(' ');
+            last.push_str(tok);
+        }
+        // A leading value with no preceding flag is ignored (malformed input).
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+/// Build a [`DistTlsConfig`] from B2's parsed [`DistTlsParams`].
+///
+/// This is the C5 seam: B2 carries the cert/key/CA PEM paths + verify posture
+/// forward as plain data (it does not depend on `dreamvm-distribution`), and
+/// the daemon -- an L9 consumer that legitimately depends on both -- constructs
+/// the transport config here and threads it into `DreamNode::with_tls`.
+fn build_tls_config(params: &DistTlsParams) -> DistTlsConfig {
+    match params.verify {
+        DistTlsVerify::MutualAuth => {
+            DistTlsConfig::mutual_auth(&params.cert, &params.key, &params.ca)
+        }
+        DistTlsVerify::ServerAuth => {
+            DistTlsConfig::server_auth(&params.cert, &params.key, &params.ca)
+        }
+    }
+}
+
+/// Print the startup banner: node name, version, OTP-compat line.
+fn print_banner(config: &VmConfig) {
+    let node = config.node.as_deref().unwrap_or("nonode@nohost");
+    let tls = if config.dist.tls.is_some() {
+        " +tls"
+    } else {
+        ""
+    };
+    println!("DREAM {} -- node {node}{tls}", env!("CARGO_PKG_VERSION"));
+    println!("BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [dist] TLS set)");
+}
+
+/// Boot the scheduler + node and run the lifecycle until a shutdown signal.
+async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError> {
+    // The scheduler is the VM substrate: it owns the ProcessTable the node
+    // routes incoming dist traffic into and the ac_tab the seeders write.
+    let mut scheduler = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    );
+
+    // Seed the application-environment table at boot order (B2 consumer path):
+    // `.app` env first (rung 1), then `sys.config` (rung 2) overriding it.
+    seed_env_table(&mut scheduler, &args)?;
+
+    // A node without a name is a non-distributed node: boot the substrate, print
+    // the banner (already done), and idle until signalled. With a name, bring up
+    // distribution.
+    let Some(node_name) = config.node.clone() else {
+        eprintln!("note: no node name configured; running non-distributed. Signal to stop.");
+        wait_for_shutdown().await;
+        println!("dreamvm daemon: shutdown complete");
+        return Ok(EXIT_SUCCESS);
+    };
+
+    let cookie = config.cookie.clone().unwrap_or_default();
+    let mut node = DreamNode::start(&node_name, &cookie, scheduler.arc_atom_table())
+        .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
+        .with_visibility(true);
+
+    // C5: enable TLS distribution when dream.toml [dist] carried TLS material.
+    if let Some(tls_params) = &config.dist.tls {
+        node = node.with_tls(build_tls_config(tls_params));
+    }
+
+    // Bind the dist listener + register with EPMD. The listen port is the
+    // explicit --listen-port, else dream.toml [dist] port_min, else ephemeral.
+    let port = args
+        .listen_port
+        .or(config.dist.port_range.map(|(lo, _hi)| lo))
+        .unwrap_or(0);
+    let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let bound = node
+        .listen(listen_addr)
+        .await
+        .map_err(|e| DaemonError::load(format!("dist listen/EPMD registration failed: {e}")))?;
+    println!("dreamvm daemon: {node_name} listening on dist port {bound}, registered with EPMD");
+
+    // Run the accept + poll loop until a shutdown signal arrives, then tear the
+    // node down cleanly (unregister EPMD, drop peer connections).
+    run_until_signal(&mut node, &mut scheduler).await;
+
+    node.stop_listening();
+    for peer in node.nodes_connected() {
+        node.disconnect(&peer).await;
+    }
+    println!("dreamvm daemon: shutdown complete (EPMD unregistered, peers closed)");
+    Ok(EXIT_SUCCESS)
+}
+
+/// Seed `.app` env then `sys.config` into the scheduler's `ac_tab` at boot
+/// order (the B2 ingestion consumer). A malformed config file is a loud usage
+/// error -- operator-facing startup, fail fast with a clear diagnostic.
+fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+    use erly_config::parse_sys_config;
+
+    let atoms = scheduler.arc_atom_table();
+    let (ctrl, ets) = scheduler.application_env_mut();
+
+    // Rung 1: `.app` env defaults.
+    for app_path in &args.boot_app {
+        let bytes = std::fs::read(app_path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", app_path.display())))?;
+        let app = erly_app_resource::from_source_bytes(&bytes)
+            .map_err(|e| DaemonError::usage(format!("{}: {e}", app_path.display())))?;
+        seed_app_env(ctrl, ets, &atoms, &app)
+            .map_err(|e| DaemonError::usage(format!("{}: {e}", app_path.display())))?;
+    }
+
+    // Rung 2: `sys.config` overrides.
+    if let Some(sys_path) = &args.sys_config {
+        let bytes = std::fs::read(sys_path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", sys_path.display())))?;
+        let cfg = parse_sys_config(&bytes)
+            .map_err(|e| DaemonError::usage(format!("{}: {e}", sys_path.display())))?;
+        seed_sys_config(ctrl, ets, &atoms, &cfg)
+            .map_err(|e| DaemonError::usage(format!("{}: {e}", sys_path.display())))?;
+    }
+
+    Ok(())
+}
+
+/// Drive the node's accept + poll loop, returning when a shutdown signal fires.
+async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    use std::time::Duration;
+    use tokio::time::interval;
+
+    let mut tick = interval(Duration::from_millis(50));
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown() => break,
+            _ = tick.tick() => {
+                // Accept any pending inbound peers (short idle timeout so the
+                // loop stays responsive to the shutdown signal), then poll every
+                // peer once, routing incoming dist traffic into the scheduler's
+                // ProcessTable. Transport errors are logged, not fatal: a single
+                // bad peer must not down the node.
+                if node.is_listening() {
+                    let _ = node
+                        .accept_loop(Some(1), Some(Duration::from_millis(1)))
+                        .await;
+                }
+                if let Err(e) = node.poll_all(scheduler.process_table_mut()).await {
+                    eprintln!("warning: dist poll error: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Resolve when SIGTERM or SIGINT (Ctrl-C) is received. On non-unix platforms,
+/// resolves on Ctrl-C alone.
+async fn wait_for_shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => {
+                // No SIGTERM handler available: fall back to Ctrl-C only.
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_distribution::PeerVerifyMode;
+
+    #[test]
+    fn erl_flags_reshape_into_vm_args_lines() {
+        let tokens = vec![
+            "-name".to_string(),
+            "n@h".to_string(),
+            "-setcookie".to_string(),
+            "c".to_string(),
+            "-proto_dist".to_string(),
+            "inet_tls".to_string(),
+        ];
+        let text = erl_flags_to_vm_args_text(&tokens);
+        assert_eq!(text, "-name n@h\n-setcookie c\n-proto_dist inet_tls\n");
+    }
+
+    #[test]
+    fn erl_flags_handle_valueless_and_multi_value_flags() {
+        let tokens = vec![
+            "-noshell".to_string(),
+            "-pa".to_string(),
+            "a/ebin".to_string(),
+            "b/ebin".to_string(),
+        ];
+        let text = erl_flags_to_vm_args_text(&tokens);
+        assert_eq!(text, "-noshell\n-pa a/ebin b/ebin\n");
+    }
+
+    #[test]
+    fn leading_value_without_flag_is_dropped() {
+        let tokens = vec!["stray".to_string(), "-name".to_string(), "n@h".to_string()];
+        let text = erl_flags_to_vm_args_text(&tokens);
+        assert_eq!(text, "-name n@h\n");
+    }
+
+    #[test]
+    fn tls_params_mutual_builds_mutual_auth_config() {
+        // Smoke: the C5 seam maps the verify posture onto the right constructor.
+        // (The PEM files need not exist; construction is lazy until a handshake.)
+        let params = DistTlsParams {
+            cert: PathBuf::from("c.pem"),
+            key: PathBuf::from("k.pem"),
+            ca: PathBuf::from("ca.pem"),
+            verify: DistTlsVerify::MutualAuth,
+        };
+        let cfg = build_tls_config(&params);
+        assert_eq!(cfg.mode(), PeerVerifyMode::MutualAuth);
+    }
+
+    #[test]
+    fn tls_params_server_builds_server_auth_config() {
+        let params = DistTlsParams {
+            cert: PathBuf::from("c.pem"),
+            key: PathBuf::from("k.pem"),
+            ca: PathBuf::from("ca.pem"),
+            verify: DistTlsVerify::ServerAuth,
+        };
+        let cfg = build_tls_config(&params);
+        assert_eq!(cfg.mode(), PeerVerifyMode::ServerAuth);
+    }
+}

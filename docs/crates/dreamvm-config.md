@@ -1,10 +1,10 @@
 # dreamvm-config
 
-Status: in progress (VmConfig parse/precedence/CLI is consumed end-to-end by
-`run`; the sys.config/.app/vm.args *ingestion* half is implemented + tested
-but has no production caller yet -- the daemon/node-boot (Z1) is the pending
-consumer that drives the seeders at boot order. Flips to ready when Z1 wires
-it. Per ADR 0005.)
+Status: ready (Z1 wired the pending consumer: `dreamvm-cli daemon` drives
+`resolve` + `seed_app_env` / `seed_sys_config` + `CliOverrides::from_vm_args`
+at boot order, and turns the `[dist]` TLS material into a
+`dreamvm_distribution::DistTlsConfig`. Release-readiness walk per ADR 0005
+clean -- see the bottom-of-doc note.)
 Milestone: v0.5 (B2)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -91,6 +91,13 @@ remain supported for OTP-release compatibility and are parsed here too.
   generic `-Name Value`) for OTP-release compatibility, projecting into the
   CLI rung of the precedence chain (`CliOverrides::from_vm_args`). `-pa`/`-pz`
   are projected by D1 to code dirs, not re-handled here.
+- `[dist]` TLS material (Z1/C5): `tls_cert`/`tls_key`/`tls_ca` PEM paths +
+  `tls_verify` (`mutual`/`server`) parse into a `DistTlsParams` on
+  `VmConfig::dist.tls`. All-or-nothing + verify-posture validation at parse
+  time (loud errors, never a silent fall-back to plaintext). B2 carries this
+  as plain data and does **not** construct the transport config -- building a
+  `dreamvm_distribution::DistTlsConfig` and calling `DreamNode::with_tls` is
+  the daemon's job (the same out-of-domain stance as `[code] paths`).
 - The env BIF surface and its differential oracle coverage live with B1 (see
   the reconciliation note above) -- B2 owns ingestion, not the get/set BIFs.
 
@@ -154,19 +161,30 @@ code-server resolver and `dreamvm_logging::configure`.
       from its own highest source independently).
 - [x] CLI flag-to-config mapping wired for `dreamvm-cli` (`CliOverrides` seam;
       `--config`/`--log-level` flags + `dream.toml [code] paths` -> the code
-      resolver; integration tests drive the real binary).
+      resolver; integration tests drive the real binary). Z1 added the
+      `daemon` consumer (`--name`/`--cookie`/`--log-level` + the boot path).
+- [x] `[dist]` TLS material in `dream.toml` (Z1/C5): `tls_cert`/`tls_key`/
+      `tls_ca` + `tls_verify` (`mutual`/`server`) parse into `DistTlsParams`
+      carried on `VmConfig::dist.tls`. All-or-nothing validation + the
+      verify-posture string are checked at `DreamToml::parse` (loud
+      `IncompleteTls` / `BadTlsVerify`). B2 stays out of `dreamvm-distribution`
+      (the same out-of-domain stance as `[code] paths`): the daemon builds the
+      transport `DistTlsConfig` from this plain data. Unit-tested.
 - [N/A] `application:get_env/...` BIFs -- subsumed by B1's interception (see the
       reconciliation note above). B2 defines no env BIF.
-- [~] `sys.config` + `.app` env ingestion seeding `ac_tab` at boot order
+- [x] `sys.config` + `.app` env ingestion seeding `ac_tab` at boot order
       through B1's API (`seed_sys_config` / `seed_app_env`), with the
       `set_env > sys.config > .app env` precedence; a harness test proves
-      `sys.config -> ac_tab -> get_env` (the read routes through B1). The seed
-      CAPABILITY is implemented + tested, but no production boot path calls it
-      yet -- the daemon/node-boot (Z1) is the pending consumer. Pending-consumer
-      per ADR 0005.
-- [~] `vm.args` parsing feeding the precedence chain
-      (`CliOverrides::from_vm_args` + `vm_arg_value`) -- same pending-consumer
-      status: parsed + tested, driven by the Z1 boot path.
+      `sys.config -> ac_tab -> get_env` (the read routes through B1). Z1's
+      `dreamvm-cli daemon` is the production consumer: it reads the
+      `--sys-config` / `--boot-app` files and drives the seeders into the
+      scheduler's own controller (`Scheduler::application_env_mut`) at boot
+      order, before the node idles/serves.
+- [x] `vm.args` parsing feeding the precedence chain
+      (`CliOverrides::from_vm_args` + `vm_arg_value`) -- the daemon's
+      `--vm-args` file and the trailing OTP `erl`-style forward-compat flags
+      both project through `from_vm_args` at the CLI rung (explicit flag wins
+      via `merge_over`).
 - [N/A] Differential oracle entries for the env BIFs -- with B1 (it owns the
       BIF surface and its end-to-end + controller oracle coverage). B2's
       sys.config-seeding equivalence is asserted via the seed-then-`get_env`

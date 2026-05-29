@@ -15,18 +15,24 @@ use std::process::ExitCode;
 // chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
 mod crashdump_cmd;
 
+// The `cluster` operator-probe subcommand (v0.5 Z1).
+mod cluster_cmd;
+// The `daemon` node-runner subcommand (v0.5 Z1): the long-lived process G1
+// spawns x3 to form a cluster.
+mod daemon_cmd;
+
 // ---------------------------------------------------------------------------
 // Exit codes
 // ---------------------------------------------------------------------------
 
 /// Exit 0: success; result printed.
-const EXIT_SUCCESS: u8 = 0;
+pub(crate) const EXIT_SUCCESS: u8 = 0;
 /// Exit 1: runtime exception in the called function.
-const EXIT_EXCEPTION: u8 = 1;
+pub(crate) const EXIT_EXCEPTION: u8 = 1;
 /// Exit 2: usage error (bad args, bad MFA syntax, missing file).
-const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_USAGE: u8 = 2;
 /// Exit 3: load error (malformed .beam, missing module or export).
-const EXIT_LOAD_ERROR: u8 = 3;
+pub(crate) const EXIT_LOAD_ERROR: u8 = 3;
 /// Exit 4: internal DREAM bug; structured diagnostic on stderr.
 const EXIT_INTERNAL: u8 = 4;
 
@@ -95,6 +101,17 @@ enum Command {
     /// minimal Z2 seam (one variant + one match arm) so `dream crashdump <file>`
     /// works today. The behaviour lives in `crashdump_cmd`.
     Crashdump(crashdump_cmd::CrashdumpArgs),
+    /// Run as a long-lived distributed node (v0.5 Z1).
+    ///
+    /// Resolves config (`dream.toml` + env + flags), initialises logging, boots
+    /// the VM substrate, seeds the application-env table, brings up distribution
+    /// (EPMD register, optionally over TLS), and runs until SIGTERM/SIGINT.
+    /// `--check` resolves config + prints the banner and exits 0. The behaviour
+    /// lives in `daemon_cmd`.
+    Daemon(daemon_cmd::DaemonArgs),
+    /// Inspect / probe the cluster (v0.5 Z1): `ping` / `nodes`. The behaviour
+    /// lives in `cluster_cmd`.
+    Cluster(cluster_cmd::ClusterArgs),
 }
 
 #[derive(Subcommand)]
@@ -136,6 +153,8 @@ fn main() -> ExitCode {
         } => cmd_run(beam_file, &mfa, &args, pa, pz, config, log_level),
         Command::Inspect { what } => cmd_inspect(what),
         Command::Crashdump(args) => crashdump_cmd::run(&args.file),
+        Command::Daemon(args) => daemon_cmd::run(args),
+        Command::Cluster(args) => cluster_cmd::run(args),
     }
 }
 

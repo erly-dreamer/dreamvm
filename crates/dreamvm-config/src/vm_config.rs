@@ -88,6 +88,48 @@ pub struct DistConfig {
     /// (`inet_dist` chooses), the OTP default. A `(lo, hi)` pins
     /// `inet_dist_listen_min`/`max`.
     pub port_range: Option<(u16, u16)>,
+    /// TLS material for node-to-node distribution (the `-proto_dist inet_tls`
+    /// equivalent, v0.5 C5). `None` -> plaintext dist (the default). `Some`
+    /// carries the cert/key/CA PEM paths + verify posture; the boot path
+    /// (`dreamvm-cli daemon`, an L9 consumer) builds a
+    /// `dreamvm_distribution::DistTlsConfig` from it and calls
+    /// `DreamNode::with_tls`. This crate deliberately does not depend on
+    /// `dreamvm-distribution`, so it carries the parsed material forward as
+    /// plain data rather than constructing the transport config itself --
+    /// the same out-of-domain stance it takes for `[code] paths`.
+    pub tls: Option<DistTlsParams>,
+}
+
+/// Verify posture for TLS distribution, parsed from `dream.toml`
+/// (`[dist] tls_verify`). Mirrors `dreamvm_distribution::PeerVerifyMode` as
+/// plain config data, without depending on that crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DistTlsVerify {
+    /// Mutual TLS: both ends present and verify certs against the CA. The
+    /// production clustered posture and the default when a `[dist]` TLS
+    /// section is present.
+    #[default]
+    MutualAuth,
+    /// One-way TLS: the initiator verifies the acceptor's cert; the acceptor
+    /// does not require a client cert.
+    ServerAuth,
+}
+
+/// Parsed TLS-distribution material: PEM paths + verify posture.
+///
+/// Carried forward by [`VmConfig`] for the boot path to turn into a
+/// `dreamvm_distribution::DistTlsConfig`. All three PEM paths are required
+/// once a `[dist]` TLS section is present (validated at [`DreamToml::parse`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistTlsParams {
+    /// This node's certificate chain (PEM).
+    pub cert: PathBuf,
+    /// This node's private key (PEM) matching `cert`.
+    pub key: PathBuf,
+    /// The CA bundle (PEM) used to verify the peer's certificate chain.
+    pub ca: PathBuf,
+    /// Verify posture (mutual vs one-way).
+    pub verify: DistTlsVerify,
 }
 
 impl Default for LoggingConfig {
@@ -180,6 +222,15 @@ pub struct DistTable {
     pub port_min: Option<u16>,
     /// `port_max = 9200`.
     pub port_max: Option<u16>,
+    /// `tls_cert = "node.pem"` -- this node's certificate chain (PEM).
+    pub tls_cert: Option<PathBuf>,
+    /// `tls_key = "node.key"` -- this node's private key (PEM).
+    pub tls_key: Option<PathBuf>,
+    /// `tls_ca = "ca.pem"` -- the CA bundle (PEM) peers must chain to.
+    pub tls_ca: Option<PathBuf>,
+    /// `tls_verify = "mutual" | "server"` -- verify posture. Defaults to
+    /// `mutual` when the cert/key/CA are present.
+    pub tls_verify: Option<String>,
 }
 
 /// Error parsing a `dream.toml`.
@@ -192,6 +243,16 @@ pub enum ConfigError {
     /// (`min` present without `max` or vice-versa, or `min > max`).
     #[error("dream.toml [dist]: port_min/port_max must both be set with min <= max")]
     BadPortRange,
+    /// A `[dist]` TLS section was partially specified: the cert/key/CA are
+    /// all-or-nothing (a half-configured TLS posture would leave the node
+    /// listening plaintext while believing it was secured -- fail loud).
+    #[error(
+        "dream.toml [dist]: TLS requires tls_cert, tls_key, and tls_ca to all be set (or none)"
+    )]
+    IncompleteTls,
+    /// `[dist] tls_verify` was neither `mutual` nor `server`.
+    #[error("dream.toml [dist]: tls_verify must be \"mutual\" or \"server\", got {0:?}")]
+    BadTlsVerify(String),
 }
 
 impl DreamToml {
@@ -209,7 +270,43 @@ impl DreamToml {
             (Some(lo), Some(hi)) if lo <= hi => {}
             _ => return Err(ConfigError::BadPortRange),
         }
+        // TLS cert/key/CA are all-or-nothing: a half-specified posture is a
+        // loud error, never a silent fall-back to plaintext.
+        let d = &parsed.dist;
+        match (
+            d.tls_cert.is_some(),
+            d.tls_key.is_some(),
+            d.tls_ca.is_some(),
+        ) {
+            (false, false, false) => {
+                // No TLS material; a stray tls_verify without it is still a
+                // mistake worth flagging rather than silently ignoring.
+                if d.tls_verify.is_some() {
+                    return Err(ConfigError::IncompleteTls);
+                }
+            }
+            (true, true, true) => {
+                // Validate the verify posture eagerly so an unknown value is a
+                // parse-time error, not a surprise at boot.
+                if let Some(v) = &d.tls_verify
+                    && parse_tls_verify(v).is_none()
+                {
+                    return Err(ConfigError::BadTlsVerify(v.clone()));
+                }
+            }
+            _ => return Err(ConfigError::IncompleteTls),
+        }
         Ok(parsed)
+    }
+}
+
+/// Parse a `[dist] tls_verify` string into a [`DistTlsVerify`]. Returns `None`
+/// for an unrecognised value (the caller maps that to [`ConfigError::BadTlsVerify`]).
+fn parse_tls_verify(s: &str) -> Option<DistTlsVerify> {
+    match s {
+        "mutual" => Some(DistTlsVerify::MutualAuth),
+        "server" => Some(DistTlsVerify::ServerAuth),
+        _ => None,
     }
 }
 
@@ -325,11 +422,35 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         schedulers: file.scheduler.schedulers.or(defaults.scheduler.schedulers),
     };
 
+    // TLS material comes only from dream.toml (no CLI/env rung -- PEM paths are
+    // a deployment-file concern). `parse` already validated the all-or-nothing
+    // shape and the verify-posture string, so the triple is either all present
+    // (with a known verify posture) or all absent here.
+    let dist_tls = match (
+        file.dist.tls_cert.clone(),
+        file.dist.tls_key.clone(),
+        file.dist.tls_ca.clone(),
+    ) {
+        (Some(cert), Some(key), Some(ca)) => Some(DistTlsParams {
+            cert,
+            key,
+            ca,
+            verify: file
+                .dist
+                .tls_verify
+                .as_deref()
+                .and_then(parse_tls_verify)
+                .unwrap_or_default(),
+        }),
+        _ => defaults.dist.tls,
+    };
+
     let dist = DistConfig {
         port_range: match (file.dist.port_min, file.dist.port_max) {
             (Some(lo), Some(hi)) => Some((lo, hi)),
             _ => defaults.dist.port_range,
         },
+        tls: dist_tls,
     };
 
     VmConfig {
@@ -421,6 +542,87 @@ mod tests {
         assert!(matches!(err, ConfigError::BadPortRange));
         let err = DreamToml::parse("[dist]\nport_min = 9200\nport_max = 9100\n").unwrap_err();
         assert!(matches!(err, ConfigError::BadPortRange));
+    }
+
+    // -- dist TLS (v0.5 C5 seam, wired by Z1) ---------------------------------
+
+    #[test]
+    fn full_dist_tls_section_resolves_to_params() {
+        let toml = r#"
+            [dist]
+            tls_cert = "node.pem"
+            tls_key = "node.key"
+            tls_ca = "ca.pem"
+            tls_verify = "mutual"
+        "#;
+        let file = DreamToml::parse(toml).expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let tls = cfg.dist.tls.expect("TLS params present");
+        assert_eq!(tls.cert, PathBuf::from("node.pem"));
+        assert_eq!(tls.key, PathBuf::from("node.key"));
+        assert_eq!(tls.ca, PathBuf::from("ca.pem"));
+        assert_eq!(tls.verify, DistTlsVerify::MutualAuth);
+    }
+
+    #[test]
+    fn dist_tls_verify_defaults_to_mutual_when_omitted() {
+        let toml = r#"
+            [dist]
+            tls_cert = "node.pem"
+            tls_key = "node.key"
+            tls_ca = "ca.pem"
+        "#;
+        let file = DreamToml::parse(toml).expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert_eq!(cfg.dist.tls.unwrap().verify, DistTlsVerify::MutualAuth);
+    }
+
+    #[test]
+    fn dist_tls_server_verify_parses() {
+        let toml = r#"
+            [dist]
+            tls_cert = "node.pem"
+            tls_key = "node.key"
+            tls_ca = "ca.pem"
+            tls_verify = "server"
+        "#;
+        let file = DreamToml::parse(toml).expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert_eq!(cfg.dist.tls.unwrap().verify, DistTlsVerify::ServerAuth);
+    }
+
+    #[test]
+    fn no_dist_section_means_plaintext_dist() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+        );
+        assert_eq!(cfg.dist.tls, None);
+    }
+
+    #[test]
+    fn half_specified_dist_tls_is_an_error() {
+        // cert without key/ca: a half-secured posture must fail loud, never
+        // silently fall back to plaintext.
+        let err = DreamToml::parse("[dist]\ntls_cert = \"node.pem\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::IncompleteTls));
+        // verify without any cert material is also a mistake worth flagging.
+        let err = DreamToml::parse("[dist]\ntls_verify = \"mutual\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::IncompleteTls));
+    }
+
+    #[test]
+    fn unknown_dist_tls_verify_is_an_error() {
+        let toml = r#"
+            [dist]
+            tls_cert = "node.pem"
+            tls_key = "node.key"
+            tls_ca = "ca.pem"
+            tls_verify = "paranoid"
+        "#;
+        let err = DreamToml::parse(toml).unwrap_err();
+        assert!(matches!(err, ConfigError::BadTlsVerify(v) if v == "paranoid"));
     }
 
     // -- precedence: each field independent ----------------------------------

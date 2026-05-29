@@ -27,8 +27,30 @@ dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-term = { path = "../dreamvm-term" }
+# Daemon / node-runner (Z1). The scheduler is the VM substrate the daemon boots
+# (it owns the ProcessTable the node routes into, plus the ac_tab the B2 seeders
+# write); the node coordinator drives EPMD registration + the cluster pool; the
+# distribution crate supplies the C5 TLS-dist config the daemon builds from
+# `dream.toml [dist]`. sched/application/ets are layer 7, distribution layer 8,
+# node layer 9 (a same-layer cli->node DAG edge per ADR 0001), all downward or
+# same-layer from the CLI at layer 9.
+dreamvm-sched = { path = "../dreamvm-sched" }
+dreamvm-application = { path = "../dreamvm-application" }
+dreamvm-ets = { path = "../dreamvm-ets" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-node = { path = "../dreamvm-node" }
+dreamvm-distribution = { path = "../dreamvm-distribution" }
+# Reading sys.config / .app / vm.args files at boot: the sans-io parsers whose
+# parsed structs B2's seeders + CliOverrides::from_vm_args consume. The CLI only
+# reads bytes + calls B2; the mapping logic stays in dreamvm-config.
+erly-config = { workspace = true }
+erly-app-resource = { workspace = true }
 erly-symbols = { workspace = true }
 clap = { workspace = true }
+# The daemon needs a tokio runtime to drive the async node (listen / accept /
+# poll) plus SIGTERM/SIGINT handling, so it adds the `signal` feature on top of
+# the workspace set (additive; does not affect other crates).
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

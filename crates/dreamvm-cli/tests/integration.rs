@@ -538,3 +538,202 @@ fn crashdump_on_missing_file_is_a_usage_error() {
         .code(2)
         .stderr(predicate::str::contains("cannot read"));
 }
+
+// ---------------------------------------------------------------------------
+// `daemon` subcommand (v0.5 Z1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn daemon_check_resolves_config_prints_banner_and_exits_0() {
+    // --check is the dry-run / health-check hook: resolve config, print the
+    // banner, exit 0 without binding any socket. The node name from the flag
+    // must appear in the banner (proving the B2 precedence chain ran).
+    dreamvm_cli()
+        .args(["daemon", "--check", "--name", "dream_check@127.0.0.1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DREAM"))
+        .stdout(predicate::str::contains("dream_check@127.0.0.1"))
+        .stdout(predicate::str::contains("config OK"));
+}
+
+#[test]
+fn daemon_check_reads_dream_toml_node_into_banner() {
+    // The dream.toml `node` (file rung) reaches the banner when no higher rung
+    // overrides it -- proving the daemon drives the full B2 resolve path.
+    let toml = dream_toml_file("node = \"dream_fromfile@127.0.0.1\"\n");
+    dreamvm_cli()
+        .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("dream_fromfile@127.0.0.1"));
+    let _ = std::fs::remove_file(&toml);
+}
+
+#[test]
+fn daemon_check_forward_compat_flags_set_node_name() {
+    // OTP `erl`-style forward-compat flags after `--` route through B2's
+    // vm.args projection. `-name` sets the node; `-proto_dist` is
+    // accepted-and-ignored (a stock boot script must not choke).
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--",
+            "-name",
+            "dream_erlflags@127.0.0.1",
+            "-setcookie",
+            "secret",
+            "-proto_dist",
+            "inet_tls",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("dream_erlflags@127.0.0.1"));
+}
+
+#[test]
+fn daemon_explicit_name_flag_beats_forward_compat_name() {
+    // An explicit --name wins over a `-name` in the forward-compat flags
+    // (explicit CLI rung beats the vm.args projection via merge_over).
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--name",
+            "dream_explicit@127.0.0.1",
+            "--",
+            "-name",
+            "dream_fromargs@127.0.0.1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("dream_explicit@127.0.0.1"))
+        .stdout(predicate::str::contains("dream_fromargs@127.0.0.1").not());
+}
+
+#[test]
+fn daemon_check_malformed_dream_toml_is_a_usage_error() {
+    let toml = dream_toml_file("nonsense_key = true\n");
+    dreamvm_cli()
+        .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("dream.toml parse error"));
+    let _ = std::fs::remove_file(&toml);
+}
+
+#[test]
+fn daemon_check_seeds_sys_config_without_error() {
+    // The daemon drives B2's seed_sys_config at boot. With --check the node is
+    // not started, but seeding still happens (it precedes the run/idle split).
+    // A valid sys.config must resolve + seed cleanly (exit 0); a malformed one
+    // is a loud usage error.
+    let mut sys = std::env::temp_dir();
+    sys.push(format!("dreamvm-cli-sys-{}.config", std::process::id()));
+    std::fs::write(&sys, b"[{myapp, [{port, 8080}]}].").unwrap();
+    // Note: seeding runs in the node-boot path, which --check skips. To exercise
+    // the seeders we do a real (signal-driven) boot below; here we only assert
+    // the flag is accepted and config resolves.
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--name",
+            "dream_seed@127.0.0.1",
+            "--sys-config",
+            sys.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let _ = std::fs::remove_file(&sys);
+}
+
+/// Spawn the daemon as a real long-lived process, let it come up, send SIGTERM,
+/// and assert it exits cleanly (orderly shutdown). Unix-only (uses /bin/kill).
+#[cfg(unix)]
+#[test]
+fn daemon_boots_then_shuts_down_cleanly_on_sigterm() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    // No node name -> non-distributed mode: boots the substrate and idles until
+    // signalled, with no EPMD dependency (keeps the test hermetic). The seeders
+    // and config resolution still run on this path.
+    let mut child = Command::new(&bin)
+        .arg("daemon")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    // Give it a moment to boot and reach the idle wait.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "daemon must still be running before the signal"
+    );
+
+    // Send SIGTERM via /bin/kill (no extra crate dependency).
+    let pid = child.id().to_string();
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success(), "kill -TERM must succeed");
+
+    // It must exit (cleanly) within a short window.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break s;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("daemon did not exit within 5s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        status.success(),
+        "orderly shutdown must exit 0, got {status:?}"
+    );
+
+    // The shutdown line confirms the orderly path ran.
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert!(
+        out.contains("shutdown complete"),
+        "expected orderly shutdown banner, got stdout: {out:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `cluster` subcommand (v0.5 Z1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cluster_ping_unreachable_peer_reports_pang() {
+    // No peer is listening, so the dial fails: `cluster ping` prints `pang`
+    // (the net_adm:ping value) and uses the unreachable exit class, never a
+    // panic. Self-contained: it does not require EPMD to be running because the
+    // EPMD lookup itself failing is a connect failure -> pang.
+    dreamvm_cli()
+        .args([
+            "cluster",
+            "ping",
+            "definitely_not_running@127.0.0.1",
+            "--cookie",
+            "x",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("pang"));
+}

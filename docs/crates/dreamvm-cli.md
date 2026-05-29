@@ -6,14 +6,24 @@ Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem
 
 ## What this crate is
 
-The `dreamvm-cli` binary crate. Sits at the top of the v0.1 stack and
+The `dreamvm-cli` binary crate. Sits at the top of the stack and
 realizes the first-90-days success criterion: `dreamvm-cli run
-factorial.beam factorial:fact/1 20` prints `2432902008176640000`. Ships
-two subcommands at v0.1: `run` (load a `.beam` file and call an exported
-function) and `inspect` (debug aid for module structure and IR). Later
-milestones add `daemon` and `run-release` (v0.3), `crashdump` and
-`trace` (v0.4), `migrate` and `cluster` (v0.5). This crate is the CLI
-skin over the `dreamvm` library; it owns no VM logic itself.
+factorial.beam factorial:fact/1 20` prints `2432902008176640000`. The
+command surface as of v0.5:
+
+- `run` (v0.1) -- load a `.beam` file (or resolve a module on the code
+  path) and call an exported function.
+- `inspect` (v0.1) -- debug aid for module structure and IR.
+- `crashdump` (v0.5 Z2) -- read a DREAM CBOR crashdump, print as JSON.
+- `daemon` (v0.5 Z1) -- run as a long-lived distributed node: the
+  node-runner G1 spawns to form a cluster.
+- `cluster` (v0.5 Z1) -- operator probe: `ping` / `nodes` against a peer.
+
+This crate is the CLI skin over the `dreamvm` library and the runtime
+crates (`dreamvm-sched`, `dreamvm-node`, `dreamvm-config`); it owns the
+top-level command surface and the flag-definition + wiring layer, but no
+VM logic and no config-precedence logic itself (that lives in B2). A
+later `run-release` / `migrate` surface is still future work.
 
 ## Scope
 
@@ -53,7 +63,62 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   `dream.toml` loading, banner); Z2 wired only the one-variant + one-match-arm
   seam so the reader works today, and `crashdump_cmd` is structured to be
   absorbed into Z1's command reshape unchanged. See the Z2 subsection in
-  `docs/crates/dreamvm-logging.md`.
+  `docs/crates/dreamvm-logging.md`. Z1 absorbed the variant into the
+  reshaped enum unchanged (the `crashdump_cmd` module is untouched).
+
+- **`dreamvm-cli daemon [OPTIONS] [-- ERL_FLAGS...]` (v0.5 Z1).** The
+  long-lived node-runner mode -- the process G1 spawns x3 to form a
+  cluster. Lifecycle: resolve `VmConfig` via B2's precedence chain
+  (`CLI > env > dream.toml > defaults`); initialise logging from the
+  resolved level (`dreamvm_logging::configure` + `Threshold::from_atom_name`);
+  boot a `dreamvm-sched::Scheduler` (the VM substrate that owns the
+  `ProcessTable` the node routes into and the `ac_tab` the seeders write);
+  seed `.app` env then `sys.config` into that controller at boot order via
+  B2's `seed_app_env` / `seed_sys_config`; construct a `DreamNode` from the
+  resolved node name + cookie, enabling TLS distribution (the C5
+  `DreamNode::with_tls` seam) when `dream.toml [dist]` carries TLS material;
+  `listen` (bind dist listener + register with EPMD) when a node name is
+  set; print the banner; run the accept + poll loop until SIGTERM/SIGINT;
+  then shut down cleanly (`stop_listening` -> EPMD unregister, disconnect
+  peers). Options:
+  - `--config <FILE>` -- `dream.toml` path (default-discovers `./dream.toml`).
+  - `--name <NODE>` / `--cookie <COOKIE>` / `--log-level <LEVEL>` --
+    highest-precedence overrides (the explicit CLI rung).
+  - `--vm-args <FILE>` -- OTP `vm.args` file (`-args_file`), projected
+    through B2's `CliOverrides::from_vm_args`.
+  - `--sys-config <FILE>` / `--boot-app <FILE>` (repeatable) -- the env
+    seeders' inputs.
+  - `--listen-port <PORT>` -- dist listen port (else `dream.toml [dist]
+    port_min`, else ephemeral).
+  - `--check` -- resolve config + init logging + print banner, then exit 0
+    without binding any socket (the G1 health-check / config-validation
+    hook).
+  - Trailing `-- ERL_FLAGS...` -- OTP `erl`-style forward-compat flags a
+    release boot script may pass (`-name`, `-sname`, `-setcookie`, `-config`,
+    `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, ...). Recognised knobs
+    feed the precedence chain via B2's `vm.args` projection; the rest are
+    accepted-and-ignored so a stock boot script does not choke. An explicit
+    `--name`/`--cookie` flag wins over a `-name`/`-setcookie` in the trailing
+    flags (`CliOverrides::merge_over`).
+
+  What `daemon` does **not** do at v0.5: load + start OTP applications
+  (`.boot` execution, supervisor trees, `application:start`). Running real
+  BEAM apps on the booted scheduler -- and the full 3-node Phoenix-LiveView
+  assertion -- is G1's acceptance-harness work. Z1 delivers the node-runner
+  lifecycle, the B2 consumer path, TLS-dist wiring, and the cluster pool the
+  apps will run over. See "Deferred" below.
+
+- **`dreamvm-cli cluster <SUBCOMMAND>` (v0.5 Z1).** Operator probe surface.
+  DREAM has no node-local control-plane socket yet, so `cluster` cannot
+  attach to a *separately running* `daemon` and read its pool; instead it
+  brings up a transient hidden prober node and exercises the real EPMD
+  lookup + dist handshake (the `net_adm:ping` shape):
+  - `cluster ping <PEER> [--name <SELF>] [--cookie <C>]` -- dial `<PEER>`,
+    print `pong` (connected, exit 0) or `pang` (unreachable, exit 1).
+  - `cluster nodes <PEER> [--name <SELF>] [--cookie <C>]` -- dial `<PEER>`
+    and print the node names the connection enumerates.
+  Attaching to a live daemon for its full pool (a control-plane RPC) is a
+  deferred follow-on; it needs an IPC surface the daemon does not expose yet.
 
 - **`dreamvm-cli --version`** -- print the compiled-in package version
   and exit 0. Reports `dreamvm-cli 0.0.0` during development; becomes
@@ -89,19 +154,17 @@ skin over the `dreamvm` library; it owns no VM logic itself.
 
 - **Embeddable library API** (`Vm::new`, `Vm::call`, config structs) --
   that surface belongs to `dreamvm`. `dreamvm-cli` is a CLI skin only.
-- **Daemon mode** -- persistent long-lived node with dist connections;
-  requires distribution protocol support. v0.3 deliverable.
+- **Config precedence + the `dream.toml`/`sys.config`/`vm.args` schema**
+  -- owned by `dreamvm-config` (B2). The CLI fills B2's override structs
+  and calls `resolve` / the seeders; it does not reimplement the merge
+  order (thin-shell discipline). The `daemon` subcommand drives that path.
 - **Hot reload / migrate CLI** -- `dreamvm-cli reload` and `migrate`
-  require `dreamvm-code-server` (v0.3) and the 2PC cluster protocol
-  (v0.5).
-- **OTP release mode** -- `run-release` reads `.boot`, `sys.config`,
-  `vm.args` and bootstraps a supervisor tree. v0.3+ concern.
-- **Config file schema and deserialisation** -- the `dream.toml` schema
-  lives in a future `dreamvm-config` crate (v0.5); v0.1 reads env vars
-  and CLI flags only.
-- **`inspect daemon` / `inspect cluster`** -- inspect targets that
-  require a live running node (v0.3) or cluster protocol (v0.5)
-  belong to those milestones' CLI surfaces, not v0.1's.
+  require the 2PC cluster protocol; not yet a top-level subcommand.
+- **OTP release-app startup** -- executing a `.boot` script and starting a
+  supervisor tree (`application:start`) on the booted scheduler is G1's
+  acceptance-harness work, not the CLI's. `daemon` boots the substrate and
+  distribution + seeds the env table; G1 runs the apps on top. See the
+  `daemon` scope note and "Deferred" below.
 - **`compile` subcommand** -- compilation is `erlc` / `elixirc` /
   `gleam`'s job. DREAM consumes `.beam` files produced by the
   canonical toolchains; it is not a compiler. Per
@@ -113,17 +176,21 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   `Repr` variant in `dreamvm-term`. That variant is a placeholder at
   v0.1; full representation lands at v0.2 with `dreamvm-gc`. Coupling
   the CLI parser to an unstable layout is avoided.
-- **Forward-compat flags (`--pool`, `--reductions`, `--tenant`, `--jit`,
-  `--arg-format`, `--print-format`, `--format`,
-  `--no-banner`, `-v`/`-q`, `--log-format`, `--crashdump-path`)** --
-  the underlying features (multi-pool at v0.2, multi-tenancy at v0.5,
-  JIT at v0.4, structured JSON errors at v0.5, logging at v0.5) do not
-  exist yet. Parsing dead flags now would mislead users about current
-  capabilities. These flags land when the features they configure land.
-  (The code-path flags `--pa` / `--pz` -- BEAM's library-path lever -- landed
-  at v0.5 D1; see the `run` scope above.)
-- **Startup banner** -- banner output requires structured logging setup
-  (`tracing-subscriber`) which lands with `dreamvm-logging` at v0.5.
+- **Feature-bearing `run` flags (`--pool`, `--reductions`, `--tenant`,
+  `--jit`, `--arg-format`, `--print-format`, `--format`, `--log-format`,
+  `--crashdump-path`)** -- the underlying features (multi-pool, multi-
+  tenancy, JIT-selection, structured JSON errors) are not surfaced as
+  `run` knobs yet. Parsing dead flags would mislead users about current
+  capabilities; they land when the features they configure do. (The
+  code-path flags `--pa` / `--pz` landed at v0.5 D1; the *OTP `erl`-style*
+  forward-compat flags -- `-name`/`-setcookie`/`-pa`/`-proto_dist`/`-boot`/
+  ... -- landed at v0.5 Z1 on the `daemon` subcommand, accepted-and-routed
+  via B2's `vm.args` projection so a stock release boot script does not
+  choke. See the `daemon` scope above.)
+- **Startup banner (`run`)** -- the `daemon` subcommand prints a banner
+  (node name, version, OTP-compat line) at v0.5 Z1. A banner on the
+  single-shot `run` path is intentionally omitted (it would noise up the
+  factorial-style scripted invocations the success criterion targets).
 - **`--format json` for error output** -- structured error JSON requires
   a stable error schema; deferred until `dreamvm-config` at v0.5 lands
   the JSON-emission helpers.
@@ -145,8 +212,23 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   without a real internal bug. Exit codes 0-3 are exercised in
   integration tests; exit code 4 testing is deferred until a real
   internal-error path surfaces with a clean trigger.
-- **Full `dream.toml` loading** (`[vm]`, `[logging]`, `[crashdump]`
-  sections) -- implemented when `dreamvm-config` lands at v0.5.
+- **`dream.toml` loading** -- landed at v0.5: the `run` subcommand reads
+  the `[code]`/`[logging]` rungs (D1/B3), and the `daemon` subcommand drives
+  the full B2 path (node/cookie/dist/TLS + the `sys.config`/`.app`/`vm.args`
+  ingestion). The precedence + parse live in `dreamvm-config`; the CLI is the
+  consumer.
+- **OTP release-app startup from `daemon` (the G1 boundary).** `daemon`
+  boots the scheduler substrate + distribution and seeds the env table, but
+  does not execute a `.boot` script or `application:start` the release's app
+  tree. Engineering reason: running real BEAM applications (and the 3-node
+  Phoenix-LiveView acceptance assertion) is G1's harness work; it needs the
+  acceptance fixture + a boot-script executor that is G1's deliverable, not a
+  CLI concern. Z1 delivers the node-runner lifecycle the apps run inside.
+- **`cluster` attach-to-live-daemon (control-plane RPC).** `cluster ping` /
+  `nodes` probe a peer by bringing up a transient prober node (the real EPMD
+  + dist handshake). Reading a *running* `daemon`'s full pool needs a
+  node-local control socket the daemon does not expose yet; deferred until
+  that IPC surface exists.
 - **ring.beam end-to-end correctness (v0.3 D1).** `ring.beam` runs via
   `dreamvm-cli run` but returns a Pid instead of the integer hop count.
   Root cause is a register-convention or receive-resume issue in the
@@ -175,6 +257,35 @@ skin over the `dreamvm` library; it owns no VM logic itself.
 - Scope doc bumped to `Status: ready` after release-readiness walk per
   ADR 0005.
 
+## Definition of done (v0.5 Z1: CLI growth)
+
+- `daemon --check` resolves `VmConfig` via B2's precedence chain, inits
+  logging, prints the banner (node name + version + OTP-compat line), and
+  exits 0 without binding a socket. Integration-tested via the real binary,
+  including the `dream.toml node` file rung, the explicit `--name` flag, and
+  the trailing OTP `-name`/`-proto_dist` forward-compat flags (with
+  explicit-flag-wins precedence).
+- `daemon` (no node name) boots the scheduler substrate, seeds the env
+  table, idles, and on SIGTERM exits 0 with an orderly-shutdown banner --
+  spawn-then-signal-then-assert-clean-exit integration test.
+- A malformed `dream.toml` is a loud exit-2 usage error (fail-fast on
+  operator config).
+- `daemon` drives B2's `seed_app_env` / `seed_sys_config` into the
+  scheduler's own `ac_tab` at boot order (the pending consumer B2 was
+  waiting on -- flips B2 to `Status: ready`).
+- TLS distribution: `dream.toml [dist]` cert/key/CA + `tls_verify` resolve
+  to a `DistTlsParams`, which the daemon turns into a
+  `dreamvm_distribution::DistTlsConfig` and threads into `DreamNode::with_tls`
+  (the C5 seam). Mapping unit-tested; half-specified TLS is a loud config
+  error (B2).
+- `cluster ping <peer>` reports `pang` + exit 1 for an unreachable peer
+  (no panic); `cluster nodes` lists the connection's enumerated nodes.
+- `#![forbid(unsafe_code)]` holds; `cargo xtask check-layers` clean (the
+  cli->node edge is a same-layer L9 DAG; sched/application/ets/distribution
+  are downward).
+- Thin-shell discipline: no config-precedence logic in the CLI; the mapping
+  lives in B2, the runtime in `dreamvm-sched` / `dreamvm-node`.
+
 ## Performance budget
 
 - **Cold startup:** < 50ms (process start to first output);
@@ -200,24 +311,54 @@ persistent VM process or prewarmed state).
   trips; edge cases: `[]`, nested tuples, negative integers.
 - **No differential testing at the CLI layer.** Correctness is
   validated in `dreamvm-interp`; CLI tests confirm binary wiring only.
+- **Daemon lifecycle (v0.5 Z1):** the real binary is driven for the
+  `--check` dry-run (config resolution + banner), for malformed-config
+  fail-fast, and -- via `std::process::Command` + `/bin/kill -TERM` -- for a
+  spawn-then-signal-then-assert-clean-exit shutdown test. No mocking of the
+  VM or the node: the daemon boots a real `Scheduler` + `DreamNode`. The full
+  3-node cluster assertion (real apps over the pool) is G1's, not here.
 
 ## Runtime stance
 
-Synchronous at v0.1. Per ADR 0002, the application tier is runtime-
-agnostic; v0.1 `run` is a synchronous `Vm::call` with no async
-boundary. v0.5+ daemon mode introduces an async runtime choice in this
-crate; that decision is deferred to a follow-on ADR when daemon mode is
-scoped.
+The `run` and `inspect` paths are synchronous (a `Vm::call` /
+`run_scheduled` with no async boundary). The `daemon` and `cluster`
+subcommands (v0.5 Z1) own a `tokio` multi-thread runtime: the node
+coordinator's listen / accept / poll surface is async, and the daemon's
+SIGTERM/SIGINT handling uses `tokio::signal`. The runtime is built inside
+the subcommand (not at `main`), so the synchronous `run` path stays free of
+any runtime cost. Per ADR 0002 the lower tiers remain runtime-agnostic; the
+async choice lives here at the binary (L9), the correct place for it.
 
 ## Dependencies
 
-- `dreamvm` (workspace dep) -- `Vm`, `Term`, `VmError`.
+- `dreamvm` (workspace dep) -- `Vm`, `Term`, `VmError` (the `run` path).
 - `clap` (workspace dep) -- arg parsing and subcommand dispatch.
+- `dreamvm-config` (path dep, v0.5 B2) -- `VmConfig` parse + precedence
+  (`resolve`, `CliOverrides`/`EnvOverrides`, `from_vm_args`) and the
+  `seed_app_env` / `seed_sys_config` env-ingestion seam. Layer 7, downward.
+- `dreamvm-logging` (path dep, v0.5 B3) -- `Threshold::from_atom_name` +
+  `configure` for the boot-time logging init. Layer, downward.
 - `dreamvm-code-server` (path dep, v0.5 D1) -- `CodePath` / `CodePathSources`
   for the `--pa` / `--pz` / `ERL_LIBS` code search path. Layer 7, downward.
+- `dreamvm-sched` (path dep, v0.5 Z1) -- `Scheduler`: the VM substrate the
+  `daemon` boots (owns the `ProcessTable` the node routes into + the `ac_tab`
+  the seeders write). Layer 7, downward.
+- `dreamvm-application`, `dreamvm-ets`, `dreamvm-process` (path deps, v0.5
+  Z1) -- `ApplicationController` / `EtsRegistry` / `ProcessTable` types the
+  daemon + cluster probes thread through. Layer 6-7, downward.
+- `dreamvm-node` (path dep, v0.5 Z1) -- `DreamNode`: EPMD registration +
+  the multi-peer cluster pool the daemon runs and `cluster` probes. Layer 9
+  (a same-layer cli->node DAG edge per ADR 0001).
+- `dreamvm-distribution` (path dep, v0.5 Z1/C5) -- `DistTlsConfig` /
+  `PeerVerifyMode`: the daemon builds these from `dream.toml [dist]` TLS
+  material and calls `DreamNode::with_tls`. Layer 8, downward.
+- `erly-config`, `erly-app-resource` (workspace deps, v0.5 Z1) -- the
+  sans-io `vm.args` / `sys.config` / `.app` parsers whose output feeds B2's
+  projection + seeders. The CLI reads bytes + calls B2; the mapping is B2's.
+- `tokio` (workspace dep + `signal` feature) -- the daemon/cluster runtime.
 - `dreamvm-atom-table`, `dreamvm-bif-erlang`, `dreamvm-interp`,
-  `dreamvm-ir`, `dreamvm-loader`, `dreamvm-term` -- accessed directly
-  by `inspect` subcommands (see Open questions).
+  `dreamvm-ir`, `dreamvm-loader`, `dreamvm-term` -- accessed directly by
+  `inspect` subcommands + the daemon's scheduler/node construction.
 - `assert_cmd` (dev-dep) -- integration test harness.
 
 ## Open questions
