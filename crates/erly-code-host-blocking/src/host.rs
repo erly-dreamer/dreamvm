@@ -23,12 +23,20 @@ use crate::module_table::ModuleEntry;
 /// - `{code_call, CallerPid, {get_object_code, Module}}` -- the internal
 ///   code_server protocol used by local processes. Reply:
 ///   `{code_server, {Module, Binary, Filename}}` or `{code_server, error}`.
-/// - `{code_call, CallerPid, {is_loaded, Module}}` -- local is_loaded query.
-///   Reply: `{code_server, {file, Filename}}` or `{code_server, false}`.
 /// - `MailboxEvent::GenCall { envelope }` where request is
-///   `{get_object_code, Module}` or `{is_loaded, Module}` -- gen_server:call
-///   style queries from peer nodes via `rpc:call` or direct gen_server:call.
+///   `{get_object_code, Module}` -- gen_server:call style queries from peer
+///   nodes via `rpc:call` or direct gen_server:call.
 ///   Reply via `Node::reply_gen_call`.
+///
+/// `code:is_loaded/1` is NOT served over the `{code_call, ...}` protocol or
+/// over gen_server:call. In OTP, `code:is_loaded/1` is a direct ETS lookup
+/// (`code.erl:755` -> `code_server:is_loaded/1` at `code_server.erl:75-79`),
+/// bypassing gen_server entirely. An inbound `{code_call, _, {is_loaded, M}}`
+/// or `{'$gen_call', _, {is_loaded, M}}` hits the catch-all in
+/// `code_server:handle_call/3` (code_server.erl:383-385) which logs and
+/// returns `{noreply, S}` with no reply. The host stays faithful: `is_loaded`
+/// over code_call or gen_call falls through to the no-reply path. Consumers
+/// query loaded status via the direct `CodeHost::is_loaded` method.
 ///
 /// # Module table
 ///
@@ -190,7 +198,12 @@ impl CodeHost {
             _ => return Ok(None),
         };
         let request = elements[2].clone();
-        let reply = self.dispatch_request(&request);
+        let Some(reply) = self.dispatch_request(&request) else {
+            // Unrecognised request: OTP's code_server returns {noreply, S}
+            // (handle_call(Other,_From,S) at code_server.erl:383-385).
+            // No reply is sent; the caller receives nothing.
+            return Ok(None);
+        };
 
         // Reply: {code_server, Reply}
         let reply_term = Term::Tuple(vec![Term::Atom(code_server_atom()), reply]);
@@ -206,41 +219,49 @@ impl CodeHost {
     /// Handle gen_server:call envelopes (from remote `rpc:call` or direct calls).
     ///
     /// The request field is the same shape as in `{code_call, Pid, Request}`.
+    /// Unrecognised requests (including `{is_loaded, Mod}`) produce no reply,
+    /// matching OTP's `code_server:handle_call/3` catch-all (code_server.erl:383-385).
     fn handle_gen_call(
         &mut self,
         envelope: GenCallEnvelope,
         node: &mut Node,
     ) -> Result<(), CodeHostError> {
-        let reply = self.dispatch_request(&envelope.request);
-        node.reply_gen_call(&envelope, reply)?;
+        if let Some(reply) = self.dispatch_request(&envelope.request) {
+            node.reply_gen_call(&envelope, reply)?;
+        }
         Ok(())
     }
 
     /// Dispatch a single code-server request to the module table.
     ///
-    /// Returns the reply term (success or error atom). No I/O; no side effects.
+    /// Returns `Some(reply)` for recognised requests; `None` for unrecognised
+    /// ones. OTP's `code_server:handle_call/3` returns `{noreply, S}` (no reply)
+    /// for unrecognised calls (code_server.erl:383-385), so callers must not
+    /// send when `None` is returned.
     ///
-    /// Handled request shapes:
-    /// - `{get_object_code, Module}` -- returns `{Module, Binary, Filename}` or `error`.
-    /// - `{is_loaded, Module}` -- returns `{file, Filename}` or `false`.
-    fn dispatch_request(&self, request: &Term) -> Term {
+    /// Only `get_object_code` is served here. `code:is_loaded/1` is NOT a
+    /// code_call op in OTP -- it is a direct ETS lookup
+    /// (`code.erl:755` -> `code_server.erl:75-79`), so `{is_loaded, Mod}`
+    /// has no `handle_call/3` clause and hits the catch-all. The host stays
+    /// faithful: `is_loaded` over code_call or gen_call falls through to the
+    /// no-reply path. Consumers query loaded status via `CodeHost::is_loaded`.
+    fn dispatch_request(&self, request: &Term) -> Option<Term> {
         let elements = match request {
             Term::Tuple(e) if e.len() == 2 => e,
-            _ => return error_atom(),
+            _ => return None,
         };
         let op = match &elements[0] {
             Term::Atom(a) => a.as_str().to_owned(),
-            _ => return error_atom(),
+            _ => return None,
         };
         let module = match &elements[1] {
             Term::Atom(a) => a.clone(),
-            _ => return error_atom(),
+            _ => return None,
         };
 
         match op.as_str() {
-            "get_object_code" => self.get_object_code(&module),
-            "is_loaded" => self.is_loaded(&module),
-            _ => error_atom(),
+            "get_object_code" => Some(self.get_object_code(&module)),
+            _ => None,
         }
     }
 

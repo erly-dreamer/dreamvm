@@ -6,10 +6,13 @@
 
 **Purpose:** Local `code_server` participant hosted by `erly-node-blocking`.
 A `CodeHost` registers a local pid as `code_server`, holds a consumer-supplied
-module table, and responds to peer `code:get_object_code/1` and
-`code:is_loaded/1` queries via both the internal `{code_call, Pid, Req}` path
-(local-process callers) and the `gen_server:call` envelope path (peer callers
-via `rpc:call` or direct `gen_server:call`).
+module table, and responds to peer `code:get_object_code/1` queries via both
+the internal `{code_call, Pid, Req}` path (local-process callers) and the
+`gen_server:call` envelope path (peer callers via `rpc:call` or direct
+`gen_server:call`). `code:is_loaded/1` is a direct ETS lookup in OTP
+(`code.erl:755` -> `code_server.erl:75-79`) and is NOT served over either
+protocol path; the host exposes it as a direct `CodeHost::is_loaded` method
+instead.
 
 **Peer-OTP range:** OTP 23+. The `code_server.erl` internal-call shape
 (`{code_call, Pid, Req}`) and the `code_server` registered name have been
@@ -34,24 +37,29 @@ contract.
 - `CodeHost::pid() -> &Pid` -- the `code_server` pid accessor.
 - `CodeHost::handle_mailbox_event(MailboxEvent, &mut Node) -> Result<Option<CodeHostEvent>, CodeHostError>`
   -- single-event dispatch. Handles `Message({code_call, Pid, Req})` and
-  `GenCall { envelope }`; all other event types are silently ignored
-  (per OTP code_server: unrecognised messages are dropped, not error-
-  surfaced).
+  `GenCall { envelope }`; all other event types are silently ignored.
+  Unrecognised requests (including `{is_loaded, Mod}`) produce no reply,
+  matching OTP's `code_server:handle_call/3` catch-all (code_server.erl:383-385).
 - `CodeHost::handle_node_events(&[NodeEvent], &mut Node) -> Result<(), CodeHostError>`
   -- no-op convenience wrapper; code-server signals flow through the
   mailbox.
-- Request handlers, all returning the OTP wire reply shape:
+- Request handlers returning the OTP wire reply shape:
   - `get_object_code(&Atom) -> Term` -- `{Module, Binary, Filename}` on hit,
-    `error` on miss. The filename is encoded as an OTP charlist
-    (`file:filename()` legacy shape).
+    `error` on miss. Served over both the `{code_call, ...}` protocol and
+    `GenCall`. Filename encoded as an OTP charlist (`file:filename()` legacy
+    shape).
   - `is_loaded(&Atom) -> Term` -- `{file, Filename}` on hit, `false` on
-    miss. Filename also charlist-encoded.
+    miss. Direct-API only: NOT served over the `{code_call, ...}` protocol
+    or `GenCall` (see design notes and OTP rationale in purpose section).
+    Filename also charlist-encoded.
 - Reply shape per protocol:
   - Internal `{code_call, Pid, Req}` -> the host sends
     `{code_server, Reply}` to the caller via `Node::send` (LocalPid or
-    RemotePid routing based on caller's node atom).
+    RemotePid routing based on caller's node atom). No reply sent for
+    unrecognised requests.
   - `GenCall { envelope }` -> the host replies via `Node::reply_gen_call`
-    (`gen_server:call` reply tagging).
+    (`gen_server:call` reply tagging). No reply sent for unrecognised
+    requests.
 - `ModuleEntry` (public struct): `module: Atom`, `object_code: Vec<u8>`,
   `source_path: PathBuf`. The consumer materialises one entry per module
   it wants to serve.
@@ -108,10 +116,20 @@ contract.
 
 Both the internal `{code_call, Pid, Req}` message path and the
 `MailboxEvent::GenCall { envelope }` path funnel through the same private
-`dispatch_request(&Term) -> Term` helper. The only difference is the
-wrapping: the internal path wraps `Reply` in `{code_server, Reply}` per
-`code_server.erl:162-171`; the gen_call path returns the bare reply term
-because `Node::reply_gen_call` handles the tag wrapping.
+`dispatch_request(&Term) -> Option<Term>` helper. `None` means no reply,
+matching OTP's `code_server:handle_call/3` catch-all (code_server.erl:383-385)
+which logs and returns `{noreply, S}` for unrecognised calls. When `Some(reply)`
+is returned, the internal path wraps it in `{code_server, Reply}` per
+`code_server.erl:162-171`; the gen_call path passes the bare reply term to
+`Node::reply_gen_call` for tag wrapping.
+
+Only `get_object_code` is dispatched by this helper. `code:is_loaded/1` is NOT
+a code_call op in OTP: it is a direct ETS lookup at `code.erl:755` calling
+`code_server:is_loaded/1` at `code_server.erl:75-79`, bypassing gen_server
+entirely. Therefore `{is_loaded, Mod}` has no `handle_call/3` clause and falls
+to the catch-all with no reply on both the code_call and gen_call paths. The
+host stays faithful: consumers query loaded status via the direct
+`CodeHost::is_loaded` method.
 
 ### Charlist filename encoding
 
@@ -155,7 +173,7 @@ Dev: `erly-epmd-blocking` -- `NodeConfig` construction for live-node tests.
 
 ## Test coverage
 
-`tests/queries.rs` -- 10 unit tests:
+`tests/queries.rs` -- 11 unit tests:
 
 - `with_node_registers_code_server_name` -- name registration succeeds.
 - `with_node_returns_already_registered_if_called_twice` -- second host on
@@ -166,7 +184,11 @@ Dev: `erly-epmd-blocking` -- `NodeConfig` construction for live-node tests.
 - `is_loaded_unknown_module_returns_false_atom` -- `false` on miss.
 - `handle_mailbox_event_get_object_code_dispatches` -- `{code_call, Pid, {get_object_code, M}}`
   routed and replied via `Node::send`.
-- `handle_mailbox_event_is_loaded_dispatches` -- same shape for `is_loaded`.
+- `handle_mailbox_event_is_loaded_over_code_call_sends_no_reply` --
+  `{code_call, Pid, {is_loaded, M}}` produces no reply (OTP faithful: ETS
+  lookup, not a code_call op; hits the catch-all in code_server.erl:383-385).
+- `handle_mailbox_event_unrecognised_request_sends_no_reply` -- unrecognised
+  `{code_call, Pid, Req}` produces no outbound send.
 - `handle_mailbox_event_ignores_unrecognised_message` -- non-code_call
   messages silently dropped.
 - `empty_module_table_returns_error_for_any_module` -- vacuous-table

@@ -12,7 +12,9 @@
 //! - `is_loaded` returns `{file, Filename}` for a known module.
 //! - `is_loaded` returns `false` for an unknown module.
 //! - `handle_mailbox_event` dispatches `{code_call, Pid, {get_object_code, Mod}}`.
-//! - `handle_mailbox_event` dispatches `{code_call, Pid, {is_loaded, Mod}}`.
+//! - `handle_mailbox_event` sends no reply for `is_loaded` over code_call
+//!   (OTP does not serve it over that protocol).
+//! - `handle_mailbox_event` sends no reply for unrecognised `{code_call, Pid, Req}`.
 //! - `handle_mailbox_event` silently ignores unrecognised message shapes.
 //! - `with_node` returns `AlreadyRegistered` when called twice.
 
@@ -22,8 +24,8 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxEvent, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig,
-    NodeMode,
+    GlobalStrategy, Mailbox, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
+    NetKernelStrategy, Node, NodeConfig, NodeMode,
 };
 use erly_symbols::{Atom, NodeName};
 
@@ -176,6 +178,21 @@ fn code_call_message(node: &mut Node, op: &str, module: Atom) -> MailboxEvent {
     MailboxEvent::Message(msg)
 }
 
+/// Spawn a local pid with an unbounded mailbox. Returns (pid, mailbox).
+fn spawn_caller(node: &mut Node) -> (erly_symbols::Pid, Mailbox) {
+    let pid = node.local_pid();
+    let mailbox = node
+        .subscribe_with_options(
+            pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+        .expect("fresh pid should not already have a mailbox");
+    (pid, mailbox)
+}
+
 #[test]
 fn handle_mailbox_event_get_object_code_dispatches() {
     let mut node = test_node();
@@ -189,14 +206,74 @@ fn handle_mailbox_event_get_object_code_dispatches() {
     assert!(result.is_ok(), "handle should not error: {result:?}");
 }
 
+/// `{code_call, Pid, {is_loaded, Mod}}` produces no outbound reply.
+///
+/// OTP's `code_server` never serves `is_loaded` over the `{code_call, ...}`
+/// protocol: `code:is_loaded/1` is a direct ETS lookup
+/// (`code.erl:755` -> `code_server:is_loaded/1` at `code_server.erl:75-79`),
+/// and `{is_loaded, Mod}` has no `handle_call/3` clause, so it falls to the
+/// catch-all that logs and returns `{noreply, S}` (code_server.erl:383-385).
+/// The host stays faithful: `is_loaded` over code_call falls through to the
+/// no-reply path. The direct `CodeHost::is_loaded` API remains the way to
+/// query loaded status.
 #[test]
-fn handle_mailbox_event_is_loaded_dispatches() {
+fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
     let mut node = test_node();
     let mut host = CodeHost::with_node(&mut node, vec![test_module()]).expect("creates ok");
 
-    let event = code_call_message(&mut node, "is_loaded", atom("mymod"));
-    let result = host.handle_mailbox_event(event, &mut node);
-    assert!(result.is_ok(), "handle should not error: {result:?}");
+    // Spawn a caller pid with a mailbox so we can observe whether a reply lands.
+    let (caller_pid, mut caller_mailbox) = spawn_caller(&mut node);
+
+    // {code_call, Pid, {is_loaded, mymod}} -- mymod IS in the table, so a
+    // first-classed is_loaded arm would reply {code_server, {file, _}}.
+    let request = Term::Tuple(vec![
+        Term::Atom(atom("is_loaded")),
+        Term::Atom(atom("mymod")),
+    ]);
+    let msg = Term::Tuple(vec![
+        Term::Atom(atom("code_call")),
+        Term::Pid(caller_pid),
+        request,
+    ]);
+    host.handle_mailbox_event(MailboxEvent::Message(msg), &mut node)
+        .expect("dispatch should not error");
+
+    // No reply should have been delivered to the caller's mailbox.
+    let received = caller_mailbox.try_recv().expect("mailbox channel open");
+    assert!(
+        received.is_none(),
+        "OTP code_server does not reply to is_loaded over code_call; got {received:?}"
+    );
+}
+
+/// Unrecognised `{code_call, Pid, Req}` messages produce no outbound send.
+///
+/// OTP's `code_server` returns `{noreply, S}` for unrecognised calls
+/// (code_server.erl:383-385). The host must not reply to the caller.
+#[test]
+fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
+    let mut node = test_node();
+    let mut host = CodeHost::with_node(&mut node, vec![]).expect("creates ok");
+
+    let (caller_pid, mut caller_mailbox) = spawn_caller(&mut node);
+
+    let request = Term::Tuple(vec![
+        Term::Atom(atom("unknown_op")),
+        Term::Atom(atom("mymod")),
+    ]);
+    let msg = Term::Tuple(vec![
+        Term::Atom(atom("code_call")),
+        Term::Pid(caller_pid),
+        request,
+    ]);
+    host.handle_mailbox_event(MailboxEvent::Message(msg), &mut node)
+        .expect("dispatch should not error");
+
+    let received = caller_mailbox.try_recv().expect("mailbox channel open");
+    assert!(
+        received.is_none(),
+        "expected no reply for unrecognised request; got {received:?}"
+    );
 }
 
 #[test]
