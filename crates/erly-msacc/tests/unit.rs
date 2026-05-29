@@ -457,3 +457,48 @@ fn gc_full_wire_atom_decodes_to_gc_fullsweep() {
         other => panic!("expected GcFullsweep for wire atom 'gc_full', got {other:?}"),
     }
 }
+
+// Exhaustive mapping: all 15 wire atoms -> expected MsaccState variants.
+//
+// Atom spellings are pinned to erts/emulator/beam/erl_msacc.h:111-125
+// (the definitive C-level source); the Erlang-side alias list at
+// lib/runtime_tools/src/msacc.erl:138 is included for cross-reference.
+//
+// The 7 non-extended states (aux, check_io, emulator, gc, other, port,
+// sleep) are covered by the differential oracle (a standard OTP build,
+// ERTS_ENABLE_MSACC=1).  The 8 extended states (alloc, bif, busy_wait,
+// ets, gc_full, nif, send, timers) require a custom ERTS_ENABLE_MSACC=2
+// build and are therefore validated here via constructed Terms only.
+// See the "Oracle posture" and "Deferred" sections in
+// docs/crates/erly-msacc.md for the full rationale.
+#[test]
+fn all_15_state_wire_atoms_decode_to_expected_variants() {
+    let cases: &[(&str, MsaccState)] = &[
+        ("alloc", MsaccState::Alloc),
+        ("aux", MsaccState::Aux),
+        ("bif", MsaccState::Bif),
+        ("busy_wait", MsaccState::BusyWait),
+        ("check_io", MsaccState::CheckIo),
+        ("emulator", MsaccState::Emulator),
+        ("ets", MsaccState::Ets),
+        ("gc", MsaccState::Gc),
+        // "gc_full" on the wire (erl_msacc.h:119); variant named GcFullsweep.
+        ("gc_full", MsaccState::GcFullsweep),
+        ("nif", MsaccState::Nif),
+        ("other", MsaccState::Other),
+        ("port", MsaccState::Port),
+        ("send", MsaccState::Send),
+        ("sleep", MsaccState::Sleep),
+        ("timers", MsaccState::Timers),
+    ];
+    for (wire_atom, expected) in cases {
+        let term = proper_list(vec![data_thread_term("scheduler", 0, vec![(wire_atom, 1)])]);
+        let data = erly_msacc::parse_term(term)
+            .unwrap_or_else(|e| panic!("parse_term failed for wire atom '{wire_atom}': {e}"));
+        let state = &data.threads()[0].counters[0].0;
+        assert_eq!(
+            state, expected,
+            "wire atom '{wire_atom}' should decode to {expected:?}"
+        );
+    }
+}

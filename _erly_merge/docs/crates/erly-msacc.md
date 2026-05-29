@@ -43,7 +43,15 @@ collapsed against. Comparison is exact-equal on integer counts
 (raw form is microseconds-since-reset; for a fixed workload the
 values are not bit-stable across runs, so the oracle compares
 *shape* -- thread count by type, state-key set, all-counters-
-non-negative -- rather than absolute counter values).
+non-negative -- rather than absolute counter values). The oracle
+exercises the 7 non-extended states only (`aux`, `check_io`,
+`emulator`, `gc`, `other`, `port`, `sleep`), because the
+mise.toml-pinned standard OTP build is compiled with
+`ERTS_ENABLE_MSACC=1` (7-state); the 8 extended states
+(`alloc`, `bif`, `busy_wait`, `ets`, `gc_full`, `nif`, `send`,
+`timers`) require a custom `ERTS_ENABLE_MSACC=2` build and are
+validated via constructed Terms in the exhaustive mapping test
+`all_15_state_wire_atoms_decode_to_expected_variants`.
 
 ## Scope
 
@@ -266,6 +274,15 @@ parser does not range-check them.
   *Engineering reason:* parse cost is dominated by ETF decode
   of small terms; sibling profiler crates establish the
   workload-described budget.
+- **Extended-state (15-state) differential oracle.** *Engineering
+  reason:* extended msacc states require a custom
+  `ERTS_ENABLE_MSACC=2` OTP build, which is outside the
+  mise.toml-pinned standard toolchain (`ERTS_ENABLE_MSACC=1`,
+  7-state); a custom-build fixture would also break
+  `gen-msacc-oracle` reproducibility against the pin. Atom
+  spellings are pinned to `erl_msacc.h` via the exhaustive
+  mapping test, so the fidelity risk is covered. *Unblock
+  trigger:* a custom-OTP fixture-generation path.
 
 ## Definition of done for v0.1
 
