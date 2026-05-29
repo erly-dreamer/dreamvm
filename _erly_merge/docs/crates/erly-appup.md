@@ -169,7 +169,7 @@ pub struct AddApplicationInstruction {
 pub enum ApplicationStartType { Permanent, Transient, Temporary, Load, None }
 
 pub enum ModType { Static, Dynamic }
-pub enum SuspendTimeout { Default, Infinity, Millis(u64) }
+pub enum SuspendTimeout { Default, Infinity, Millis(NonZeroU64) }
 pub enum Change { Soft, Advanced(erly_etf::Term) }  // {advanced, Extra}
 pub enum PurgeKind { SoftPurge, BrutalPurge }
 pub enum CodeChangeMode { Up, Down }
@@ -226,8 +226,9 @@ produces an equal `Appup`.
 pub enum AppupError {
     MalformedToplevel { detail: ToplevelDetail },
     MalformedVersionMatch { side: VersionSide, detail: String },
+    MalformedInstructionList { side: VersionSide, detail: String },
     UnknownInstructionTag { tag: String },
-    UnsupportedInstructionShape { tag: String, expected_arities: &'static [u8], actual_arity: u8 },
+    UnsupportedInstructionShape { tag: String, expected_arities: &'static [u8], actual_arity: usize },
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
     EtfShapeMismatch { expected: &'static str, found: &'static str },
     SourceParse { detail: String },     // from from_source_bytes only
@@ -237,7 +238,7 @@ pub enum VersionSide { Up, Down }
 
 pub enum ToplevelDetail {
     NotATuple,
-    BadArity { actual_arity: u8 },
+    BadArity { actual_arity: usize },
     CurrentVsnNotString,
     UpgradesNotList,
     DowngradesNotList,
