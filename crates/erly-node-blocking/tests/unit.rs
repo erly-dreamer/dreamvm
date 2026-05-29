@@ -2652,6 +2652,89 @@ fn disconnect_fires_monitor_down_for_remote_named_process() {
     node.shutdown().unwrap();
 }
 
+/// Demonitoring a named-remote monitor must send `DEMONITOR_P` to the peer.
+///
+/// `monitor_named(from, name, remote)` records a `MonitorTarget::Name` entry
+/// with the remote node in `named_target_node`. OTP's demonitor BIF sends a
+/// `DOP_DEMONITOR_P` regardless of whether the monitor targeted a pid or a
+/// registered name (`bif.c:520-585`, `ERTS_MON_TYPE_DIST_PROC` covers both
+/// `is_external_pid` and `is_node_name_atom`; when `ERTS_ML_FLG_NAME` is set
+/// the `watched` field carries the name atom). The wire shape is
+/// `{DOP_DEMONITOR_P, watcher, watched, ref}` (dist.c:1551-1567).
+///
+/// Before the fix: `NodeCore::demonitor` matched only on `MonitorTarget::Pid`,
+/// so a named-remote monitor sent no wire demonitor on teardown -- the peer
+/// kept a dangling monitor. The handle-drop cleanup reuses `demonitor`, so it
+/// inherited the gap.
+#[test]
+fn demonitor_named_remote_sends_demonitor_p_to_peer() {
+    use erly_erldist::MonitorTarget;
+
+    let cookie = "demon_named_cookie";
+    let node_name_str = "demonnamed@127.0.0.1";
+    let peer_name_str = "demonnamedpeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let local_pid = node.local_pid();
+    let peer_node = NodeName::parse(peer_name_str).unwrap();
+    let target_name = Atom::from_utf8(b"named_svc").expect("valid atom");
+
+    let monitor_ref = node
+        .monitor_named(local_pid.clone(), target_name.clone(), peer_node.clone())
+        .expect("monitor_named should succeed");
+
+    // Flush the outbound MONITOR_P so it does not get conflated with the
+    // DEMONITOR_P we are looking for.
+    let _ = drain_until_or_timeout(&mut node, &mut peer_conn, |_| false, 100);
+
+    // Demonitor: this must send a DEMONITOR_P carrying the name target.
+    node.demonitor(local_pid.clone(), monitor_ref.clone())
+        .expect("demonitor should succeed");
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut got_demonitor = false;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev
+                && let DistMessage::DemonitorP { from, to, ref_ } = *boxed
+            {
+                assert_eq!(from, local_pid, "DEMONITOR_P watcher must be the local pid");
+                assert_eq!(
+                    to,
+                    MonitorTarget::Name(target_name.clone()),
+                    "DEMONITOR_P watched must be the registered name for a named monitor"
+                );
+                assert_eq!(
+                    ref_, monitor_ref,
+                    "DEMONITOR_P ref must match the monitor ref"
+                );
+                got_demonitor = true;
+            }
+        }
+        if got_demonitor {
+            break;
+        }
+    }
+
+    assert!(
+        got_demonitor,
+        "demonitoring a named-remote monitor must send DEMONITOR_P to the peer"
+    );
+
+    node.shutdown().unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // accept_pending overwrite must clean up displaced peer
 // ---------------------------------------------------------------------------

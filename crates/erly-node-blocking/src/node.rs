@@ -1055,18 +1055,40 @@ impl NodeCore {
         Ok(ref_)
     }
 
+    /// Tear down the monitor `ref_` held by `from`.
+    ///
+    /// OTP sends `DOP_DEMONITOR_P` whether the monitor targeted a remote pid or
+    /// a registered name on a remote node (`bif.c:520-585` covers both
+    /// `is_external_pid` and `is_node_name_atom` under
+    /// `ERTS_MON_TYPE_DIST_PROC`; for a name target the `watched` field carries
+    /// the name atom -- `ERTS_ML_FLG_NAME`). The wire shape is
+    /// `{DOP_DEMONITOR_P, watcher, watched, ref}` (`dist.c:1551-1567`). Mirror
+    /// both cases:
+    ///
+    /// - `MonitorTarget::Pid`: the remote node is the pid's node.
+    /// - `MonitorTarget::Name`: the remote node is the one recorded by
+    ///   `monitor_named` in `named_target_node`; the name is the `watched`
+    ///   entity.
+    ///
+    /// The remote node must be read from `named_target_node` *before* the
+    /// `remove` call, which clears that side-map.
     pub(crate) fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
-        if let Some(entry) = self.monitor_registry.remove(&ref_)
-            && let MonitorTarget::Pid(ref to_pid) = entry.target
-            && let Some(node) = to_pid.node_as_node_name()
-            && let Some(peer_entry) = self.peer_registry.get_mut(&node)
-        {
-            let msg = DistMessage::DemonitorP {
-                from,
-                to: entry.target,
-                ref_,
+        let named_node = self.monitor_registry.named_target_node(&ref_).cloned();
+        if let Some(entry) = self.monitor_registry.remove(&ref_) {
+            let target_node = match &entry.target {
+                MonitorTarget::Pid(to_pid) => to_pid.node_as_node_name(),
+                MonitorTarget::Name(_) => named_node,
             };
-            let _ = peer_entry.connection.send(msg);
+            if let Some(node) = target_node
+                && let Some(peer_entry) = self.peer_registry.get_mut(&node)
+            {
+                let msg = DistMessage::DemonitorP {
+                    from,
+                    to: entry.target,
+                    ref_,
+                };
+                let _ = peer_entry.connection.send(msg);
+            }
         }
         Ok(())
     }
@@ -1390,7 +1412,8 @@ impl NodeCore {
     ///    to remote peers while the connection is still up), and removes the
     ///    link entries and the monitors targeting this pid.
     /// 2. Drop the outbound monitors this pid created, sending DEMONITOR_P to
-    ///    the remote target for pid-target monitors (per `demonitor`).
+    ///    the remote target for both pid-target and named-remote monitors
+    ///    (per `demonitor`).
     /// 3. Unsubscribe the mailbox slot.
     ///
     /// Without steps 1-2 the link and monitor registries accumulated stale
