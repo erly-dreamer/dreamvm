@@ -70,6 +70,40 @@ fn eq_int_and_float_different_value_returns_false() {
 }
 
 #[test]
+fn eq_large_int_vs_near_float_is_exact_not_lossy() {
+    // Regression: `9007199254740993 == 9007199254740992.0` must be `false`.
+    // 9007199254740993 == 2^53 + 1 is representable as i64 but NOT as f64;
+    // the nearest f64 is 9007199254740992.0 (2^53). A lossy `(x as f64) == y`
+    // comparison rounds the integer down to 2^53 and wrongly returns `true`.
+    // OTP 28.3 compares exactly (float -> bignum, big_comp) and returns
+    // `false`. Verified live: `9007199254740993 == 9007199254740992.0` is
+    // `false`. OTP source: utils.c `eq` SMALL_FLOAT path.
+    assert_eq!(
+        call(
+            "==",
+            2,
+            &[int(9_007_199_254_740_993), float(9_007_199_254_740_992.0)]
+        ),
+        false_term()
+    );
+}
+
+#[test]
+fn ne_large_int_vs_near_float_is_exact_not_lossy() {
+    // Inverse of the above: `9007199254740993 /= 9007199254740992.0` is
+    // `true` in OTP 28.3 (verified live). A lossy `==` would make `/=`
+    // wrongly return `false`.
+    assert_eq!(
+        call(
+            "/=",
+            2,
+            &[int(9_007_199_254_740_993), float(9_007_199_254_740_992.0)]
+        ),
+        true_term()
+    );
+}
+
+#[test]
 fn eq_cost_is_1() {
     assert_eq!(find_bif("==", 2).cost, 1);
 }

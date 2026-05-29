@@ -25,7 +25,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 /// Reduction cost for comparison BIFs.
 ///
@@ -44,32 +44,22 @@ pub const CMP_COST: u32 = 1;
 /// `true` under `==`, even though `BigInt(10) =:= Int(10)` is `false`.
 /// For all other type pairs it delegates to exact equality (`=:=`).
 ///
-/// Implementation notes:
-/// - `Int as f64`: lossy for `i64` values outside `[-2^53, 2^53]`. Same
-///   loss OTP accepts: `eq` in utils.c does `(double)small_val == float_val`.
-/// - `BigInt vs Float`: convert BigInt to f64 (may lose precision for very
-///   large BigInts), then compare. Matches OTP `eq` BIG_FLOAT path in utils.c.
-/// - `BigInt vs Int`: promote Int to BigInt for exact comparison (no f64 loss).
+/// Delegates to [`Term::cmp_equiv_eq`], the canonical OTP `==` helper in
+/// `dreamvm-term`. That helper does EXACT integer-vs-float comparison via
+/// `compare_i64_to_float` / `compare_bigint_to_float` -- no `as f64`
+/// precision loss. A prior hand-rolled version here used lossy `(*x as f64)`
+/// for the `Int`/`Float` arm, which made
+/// `9007199254740993 == 9007199254740992.0` return `true` (DREAM) where OTP
+/// 28.3 returns `false`. Routing through `cmp_equiv_eq` keeps `erlang:==/2`,
+/// `erlang:/=/2`, and the ETS `==` match-spec guard on a single OTP-exact
+/// comparator.
 ///
-/// OTP source: `erts/emulator/beam/utils.c`, `eq` function.
+/// OTP source: `erts/emulator/beam/utils.c`, `eq` -> `cmp_eq` -> `erts_cmp`,
+/// which converts the float to a bignum (`double_to_big` / `big_comp`) for
+/// the integer-vs-float cases rather than truncating the integer to a double.
 #[inline]
 fn beam_eq(a: &Term, b: &Term) -> bool {
-    use num_bigint::BigInt as NumBigInt;
-    use num_traits::ToPrimitive;
-    match (&a.0, &b.0) {
-        (Repr::Int(x), Repr::Float(y)) => (*x as f64) == *y,
-        (Repr::Float(x), Repr::Int(y)) => *x == (*y as f64),
-        // BigInt vs Int: promote Int to BigInt for an exact comparison.
-        // OTP source: utils.c `eq` BIG_SMALL path -- converts small to bignum.
-        (Repr::BigInt(bx), Repr::Int(y)) => *bx == NumBigInt::from(*y),
-        (Repr::Int(x), Repr::BigInt(by)) => NumBigInt::from(*x) == *by,
-        // BigInt vs Float: convert BigInt to f64, accepting the same precision
-        // loss OTP accepts.
-        // OTP source: utils.c `eq` BIG_FLOAT path -- `big_to_double` then `==`.
-        (Repr::BigInt(bx), Repr::Float(y)) => bx.to_f64().is_some_and(|fx| fx == *y),
-        (Repr::Float(x), Repr::BigInt(by)) => by.to_f64().is_some_and(|fy| *x == fy),
-        _ => a == b,
-    }
+    a.cmp_equiv_eq(b)
 }
 
 /// Return the atom `true` or `false` as a `Term`, without an interner.

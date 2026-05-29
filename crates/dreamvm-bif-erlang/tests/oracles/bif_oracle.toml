@@ -223,6 +223,18 @@ function = "=="
 args = ["0", "0"]
 expected_value = "true"
 
+# Large-integer-vs-float edge: 9007199254740993 = 2^53 + 1 is exact as an
+# i64 but NOT as an f64 (nearest f64 is 2^53 = 9007199254740992.0). OTP 28.3
+# compares exactly and returns false; verified live:
+#   9007199254740993 == 9007199254740992.0  -> false
+# This pins the fix that routes erlang:==/2 through Term::cmp_equiv_eq rather
+# than a lossy `(x as f64)` comparison. OTP source: utils.c `eq` SMALL_FLOAT.
+[[entries]]
+name = "eq_large_int_vs_near_float_exact"
+function = "=="
+args = ["9007199254740993", "9007199254740992.0"]
+expected_value = "false"
+
 # ---------------------------------------------------------------------------
 # erlang:=:=/2 -- exact equality (no numeric coercion)
 #
@@ -616,6 +628,15 @@ name = "ne_equal_is_false"
 function = "/="
 args = ["1", "1"]
 expected_value = "false"
+
+# Inverse of eq_large_int_vs_near_float_exact: /= shares beam_eq, so the same
+# i64-vs-f64 edge must report `true`. Verified live on OTP 28.3:
+#   9007199254740993 /= 9007199254740992.0  -> true
+[[entries]]
+name = "ne_large_int_vs_near_float_exact"
+function = "/="
+args = ["9007199254740993", "9007199254740992.0"]
+expected_value = "true"
 
 [[entries]]
 name = "exact_ne_unequal_is_true"

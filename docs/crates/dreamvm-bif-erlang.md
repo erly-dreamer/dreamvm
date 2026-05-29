@@ -571,6 +571,18 @@ maintainer):
   not differential-tested until v0.2 when `dreamvm-term` gains
   `Float`-vs-`Int` cross-tag tests and the term-notation parser
   expansion enables oracle entries for mixed-numeric inputs.
+- **`==/2` exact integer-vs-float comparison.** RESOLVED. `beam_eq`
+  previously did the `Int`/`Float` arm via lossy `(*x as f64) == *y`,
+  so `9007199254740993 == 9007199254740992.0` returned `true` (DREAM)
+  where OTP 28.3 returns `false`. `beam_eq` now delegates to
+  `Term::cmp_equiv_eq` (the canonical OTP `==` helper, exact via
+  `compare_i64_to_float` / `compare_bigint_to_float`), so `erlang:==/2`,
+  `erlang:/=/2`, and the ETS `==` match-spec guard share one OTP-exact
+  comparator. The ordering BIFs (`<`/`>`/`=<`/`>=`) already delegated to
+  `Term`'s `Ord`, which is exact, so they never shared the lossy bug.
+  Oracle entries `eq_large_int_vs_near_float_exact` /
+  `ne_large_int_vs_near_float_exact` pin the edge. OTP source: utils.c
+  `eq` SMALL_FLOAT (float -> bignum, `big_comp`).
 - **`#[bif(wants_process = true)]` macro extension** -- *resolved at E1*.
   The `#[bif]` macro gained `wants_process = true` in v0.3 chunk E1. The
   generated wrapper signature is `pub fn bif_foo_bif<P, Proc>(process, caller,
