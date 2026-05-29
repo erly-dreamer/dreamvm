@@ -318,7 +318,7 @@ identifies which proplist atom failed.
   Engineering reason: the absform-side diff in this crate is
   presence-only, so cross-version anno noise does not affect
   the diff; structural anno-ignoring comparison is for
-  `rizer-spec-diff` (in rizer-tools). Not a v0.1 concern here.
+  a higher-layer spec-diff consumer. Not a v0.1 concern here.
 - **Compiler-version-bump real-fixture pair.** Tool-builder test:
   the same module compiled across two OTP minor versions
   exercises `compile_info.compiler_version_changed`. Engineering

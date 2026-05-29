@@ -283,7 +283,7 @@ impl CompileInfoDiff {
 
 /// Absform-derived presence diff. Surfaces what's *present* on each
 /// side, not what changed in the body -- body-level work belongs in
-/// `rizer-spec-diff` (in rizer-tools; specs / types / callbacks) and a
+/// a higher-layer spec-diff consumer (specs / types / callbacks) and a
 /// future `erly-funbody-diff` (function clauses).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AbsformDiff {
@@ -343,7 +343,7 @@ pub struct RecordFieldsDiff {
 /// each side, by name + arity.
 ///
 /// Signature changes (`-callback f() -> ok.` -> `-callback f() ->
-/// {ok, term()}.`) belong to `rizer-spec-diff` (in rizer-tools), not this crate.
+/// {ok, term()}.`) belong to a higher-layer spec-diff consumer, not this crate.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CallbacksPresenceDiff {
     /// Callbacks declared on the right but not on the left.

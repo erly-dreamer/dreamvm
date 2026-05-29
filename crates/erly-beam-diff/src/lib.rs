@@ -7,8 +7,8 @@
 //! derived surface (when `Dbgi` is present on both sides).
 //!
 //! The crate decides nothing about whether a change is *safe* for hot
-//! code reload -- that is the HCR safety analyser's job at a higher tier
-//! (in rizer-tools); this crate only surfaces the *shape* of the change,
+//! code reload -- that is the HCR safety analyser's job at a higher tier;
+//! this crate only surfaces the *shape* of the change,
 //! deduplicated
 //! and normalised, so consumers do not redo per-chunk sifting work.
 //!
