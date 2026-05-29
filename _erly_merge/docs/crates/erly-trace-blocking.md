@@ -83,14 +83,14 @@ type, a recipe builder, and a typed error.
 ### Crate-wide shape
 
 ```text
-pub struct TraceLive { /* private */ }
+pub struct TraceClient<A: Adapter = DistConnection> { /* private */ }
 
-impl TraceLive {
+impl TraceClient {
     /// Connect to a remote BEAM node and prepare for tracing.
     /// Owns a `DistConnection` (control plane) and is ready to
     /// open trace sessions on demand. Multiple sequential
-    /// sessions per `TraceLive` are supported; concurrent
-    /// sessions are not (one tracer port per TraceLive in v0.1).
+    /// sessions per `TraceClient` are supported; concurrent
+    /// sessions are not (one tracer port per TraceClient in v0.1).
     /// Standalone constructor per ADR 0022 (fabricated self_pid).
     pub fn connect(
         local: &HandshakeIdentity,
@@ -103,8 +103,8 @@ impl TraceLive {
     /// see `Node::start_trace_blocking` in `erly-node-blocking`. It borrows a
     /// real local pid from the Node's ProcessRegistry, wires this
     /// client to the Node-owned adapter, and returns
-    /// `(TraceLive, Pid)`. The entry point cannot live on
-    /// `TraceLive` itself without violating the layer rule
+    /// `(TraceClient, Pid)`. The entry point cannot live on
+    /// `TraceClient` itself without violating the layer rule
     /// (erly-node-blocking is layer 7, this crate is layer 5).
 
     /// Start a trace session per the recipe. The returned
@@ -121,12 +121,16 @@ impl TraceLive {
     /// underlying `DistConnection` for diagnostic output.
     pub fn peer(&self) -> &PeerInfo;
 
-    /// Explicit close. Equivalent to letting `TraceLive` drop;
+    /// Probe the peer's node name via `erlang:node()`. Checks that
+    /// the dist connection is alive before opening a trace session.
+    pub fn probe(&mut self) -> Result<Atom, TraceClientError>;
+
+    /// Explicit close. Equivalent to letting `TraceClient` drop;
     /// surfaced for symmetry with `erly-erldist-blocking`.
     pub fn close(self);
 }
 
-pub struct TraceSession<'a> { /* private; borrows TraceLive */ }
+pub struct TraceSession<'a, A: Adapter = DistConnection> { /* private; borrows TraceClient */ }
 
 impl<'a> TraceSession<'a> {
     /// Pull the next typed event. Blocks on the trace stream
@@ -163,7 +167,7 @@ shape (no `erly-node-blocking` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `erly-node-blocking`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`TraceLive::connect`). Synthesises a
+- **Standalone** (`TraceClient::connect`). Synthesises a
   fabricated `self_pid` against the supplied `HandshakeIdentity`.
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
@@ -330,17 +334,22 @@ pub enum StopReason {
 ```text
 #[derive(Debug)]
 pub enum TraceClientError {
-    /// Connect / dist-handshake failure during `TraceLive::connect`.
+    /// Connect / dist-handshake failure during `TraceClient::connect`.
     Connect(DistBlockingError),
     /// Mid-session control-plane error from the underlying `Adapter`.
     /// For the default `DistConnection` adapter this wraps a
     /// `DistBlockingError`; tests may surface their mock's own error
     /// type through the same variant.
     Adapter(Box<dyn StdError + Send + Sync>),
+    /// Remote RPC error: `{badrpc, Reason}` envelope from `rpc:call/4`.
+    BadRpc { call: &'static str, reason: Box<Term> },
     /// RPC reply was an unexpected shape.
     UnexpectedReply { call: &'static str, term: Box<Term> },
     /// Remote `dbg:tp` / `dbg:p` / `dbg:tracer` returned `{error, _}`.
     RemoteRefused { call: &'static str, reason: Box<Term> },
+    /// A `{matched, Node, 0, Else}` 4-tuple inside the `{ok, [...]}` reply
+    /// from `dbg:tp` / `dbg:tpl` / `dbg:p` -- per-node pattern refusal.
+    TracePatternRefused { call: &'static str, node: Box<Term>, rpc_error: Box<Term> },
     /// Tracer-port TCP setup failed (could not connect to the listen
     /// port the remote node reported).
     TracerListen(io::Error),
@@ -359,13 +368,15 @@ pub enum TraceClientError {
     /// `Rpc::poll` returned `Status::Unknown` mid-session, indicating
     /// the dist channel went down between sending and receiving.
     NodeDown { call: &'static str },
+    /// Caller-supplied `HandshakeIdentity` carried `creation == 0` (ADR 0012).
+    ZeroCreation(ZeroCreation),
 }
 ```
 
 ### Match-spec defaults
 
 Whenever a recipe enables the `recv` (`'receive'`) flag,
-`TraceLive::trace` automatically installs a node-discriminator
+`TraceClient::trace` automatically installs a node-discriminator
 match spec on the remote node before issuing the `dbg:p` call:
 
 ```erlang
@@ -390,7 +401,7 @@ also originate from clock_service but carry a 5-tuple `'CHANGE'`
 payload, not a bare `timeout` atom.
 
 The match spec is global per node and idempotent; it is installed
-at most once per `TraceLive` regardless of how many sequential
+at most once per `TraceClient` regardless of how many sequential
 sessions enable the `recv` flag.
 
 The motivation and OTP-level verification are in
@@ -404,7 +415,7 @@ disambiguation).
    to a limit-hit, called `stop()`, panicked with the
    session live, or just let it fall out of scope -- the
    destructor issues `dbg:stop_clear()` over RPC and
-   closes the tracer-port TCP. On `Drop` of `TraceLive`,
+   closes the tracer-port TCP. On `Drop` of `TraceClient`,
    the dist socket closes. Naive RPC drives `dbg:tracer`
    / `dbg:tp` / `dbg:p` directly: the legacy `dbg:start/1`
    code path (`dbg.erl:1798`) does not install a monitor
@@ -420,7 +431,7 @@ disambiguation).
    driver-survives-kill-9 behaviour was verified empirically
    via xtask oracle experiments, not by a test in this
    crate.)*
-   If the Rust process running `TraceLive` is hard-killed
+   If the Rust process running `TraceClient` is hard-killed
    without Drop running, the dbg server, the trace-ip-drv
    port, and the active trace patterns all stay alive on
    the remote. The C driver's `close_client/1`
@@ -438,15 +449,15 @@ disambiguation).
    remote `dbg:stop_clear()` is queued (see *Out of scope
    - Deferred*); the reconnect-and-drain shape is queued
    separately as a recovery primitive.
-3. **`TraceLive` survives `TraceSession` errors.** A
+3. **`TraceClient` survives `TraceSession` errors.** A
    transient error mid-session (a malformed event in the
    stream, a remote `RemoteRefused` on a follow-up
    pattern call) ends the session and yields the error to
    the consumer, but does not invalidate the parent
-   `TraceLive`. The next `trace()` on the same `TraceLive`
+   `TraceClient`. The next `trace()` on the same `TraceClient`
    spawns a fresh anchor and starts cleanly. Errors at the
    dist control plane (`Adapter(_)`, `Connect(_)`) *do*
-   invalidate `TraceLive`; the consumer must reconnect.
+   invalidate `TraceClient`; the consumer must reconnect.
 4. **Limits are mandatory in spirit.** `Limits::default()`
    sets `read_timeout: Some(Duration::from_secs(5))` (not
    `None`); `max_events` and `max_duration` default to
@@ -471,7 +482,7 @@ disambiguation).
    we ship a separate `erly-match-spec` crate when a consumer
    demands it. v0.1's `PatternAction::Raw(Term)` is the
    escape valve.
-7. **One concurrent session per `TraceLive`.** The borrow on
+7. **One concurrent session per `TraceClient`.** The borrow on
    `TraceSession<'a>` makes this a compile-time constraint.
    Multiplexed sessions land if a consumer surfaces the need;
    single-session is the right starting shape (matches `dbg`
@@ -490,7 +501,7 @@ disambiguation).
   for anything bespoke.
 - **Multi-node fan-out.** "Trace this MFA across all nodes
   in the cluster" composes `erly-cluster` for membership
-  with one `TraceLive` per node. This crate stays
+  with one `TraceClient` per node. This crate stays
   single-node.
 - **Cooperative tracing across other operators.** If another
   shell on the same node is already running `dbg:tracer/0`,
@@ -547,7 +558,7 @@ disambiguation).
   close and queues subsequent events in a bounded ring;
   a future client can reconnect to the same port and
   drain. v0.1 does not surface a "reconnect to an
-  existing TraceLive session" API. *Engineering reason:*
+  existing TraceClient session" API. *Engineering reason:*
   the recovery shape is useful but its scope is wider
   than v0.1 -- a real reconnect API also needs to
   surface "did we miss events?" (drop-counter from the
@@ -569,7 +580,7 @@ disambiguation).
   long-running tracer consumer surfaces (e.g. CI soak harness),
   or alongside the OTP 27+ session-based path which provides a
   cleaner mechanism for the same property.
-- **Multiple concurrent sessions per `TraceLive`.** v0.1 is
+- **Multiple concurrent sessions per `TraceClient`.** v0.1 is
   one session at a time (compile-time enforced by the
   borrow). *Engineering reason:* multiplexing requires a
   tracer-process-per-session pattern that the OTP 27+
@@ -604,8 +615,8 @@ disambiguation).
 
 ## Definition of done for v0.1
 
-- `TraceLive::connect`, `TraceLive::trace`, `TraceLive::peer`,
-  `TraceLive::close` implemented as documented.
+- `TraceClient::connect`, `TraceClient::trace`, `TraceClient::peer`,
+  `TraceClient::close` implemented as documented.
 - `TraceSession` with `next_event`, `stop`, `Iterator`, and
   `Drop` impls; `Drop` issues best-effort cleanup RPC.
 - `Recipe`, `Pattern`, `PatternAction`, `ProcessSelector`,
@@ -920,7 +931,7 @@ Foundation primitives this live crate composes with:
   tier, next to `DistMessage` / `DistEvent`); concrete impls
   in `erly-erldist-blocking::DistConnection` (plaintext) and
   `erly-erldist-tls-blocking::TlsDistConnection` (TLS). The
-  `Adapter` generic on `TraceLive` accepts either transport
+  `Adapter` generic on `TraceClient` accepts either transport
   without code change at the call site.
 - **Cleanup on disconnect (high relevance).** `dbg`'s peer-side
   state -- tracer port, trace patterns, per-process flags --
@@ -933,7 +944,7 @@ Foundation primitives this live crate composes with:
   cleanup for kill -9 recovery"; the building block now
   exists, so the integration is no longer blocked on a
   foundation-side dependency.
-- **Multi-peer.** Drive multiple `TraceLive` instances from a
+- **Multi-peer.** Drive multiple `TraceClient` instances from a
   `erly-dist-pool-blocking::Pool` for cluster-wide tracing. The
   "multi-node fan-out" item that *Out of scope - Out of
   domain* defers to `erly-cluster` membership composes
