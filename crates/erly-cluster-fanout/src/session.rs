@@ -109,6 +109,12 @@ where
             self.pool.fan_out(|node, adapter| {
                 // `fan_out` only invokes the closure for `Up` peers, so the
                 // generation snapshot always has an entry for `node`.
+                // `failure_count` is a sanctioned per-connection generation
+                // signal: it advances on every teardown / failed reconnect and
+                // never while a peer stays Up (see the contract on
+                // `PeerSnapshot::failure_count`). A change therefore proves the
+                // established connection was replaced, which is exactly what the
+                // reconnect-reset below depends on.
                 let current_gen = generations.get(node).copied().unwrap_or(0);
                 let cached = rpcs.entry(node.clone()).or_insert_with(|| CachedRpc {
                     rpc: Rpc::new(local.clone(), false),
