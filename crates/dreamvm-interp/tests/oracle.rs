@@ -46,6 +46,12 @@ struct InterpOracleEntry {
     args: Vec<String>,
     expected_value: Option<String>,
     expected_exception: Option<String>,
+    /// Expected exception reason term in term-notation; asserted against the
+    /// raised exception's reason when present. Only meaningful alongside
+    /// `expected_exception`. Defaults to `None` so entries that only pin the
+    /// class parse unchanged.
+    #[serde(default)]
+    expected_reason: Option<String>,
     /// When `true`, drive this entry via `Harness::run_scheduled` instead of
     /// `Harness::call`. Required for functions that send messages to self and
     /// then receive them (e.g. `wait_timeout:poll/0`,
@@ -85,7 +91,7 @@ fn to_oracle_entry(e: &InterpOracleEntry) -> OracleEntry {
         args: e.args.clone(),
         expected_value: e.expected_value.clone(),
         expected_exception: e.expected_exception.clone(),
-        expected_reason: None,
+        expected_reason: e.expected_reason.clone(),
     }
 }
 
