@@ -25,7 +25,7 @@ This crate owns the wire encoders, the reply decoders, the
 closed `Item` enum (41 variants mirroring `pi_args[]`), the
 typed reply shapes (`ProcessInfo`, `Mfa`, `MfaLocation`,
 `StackFrame`, `LinkTarget`, `MonitorTarget`, `MonitorBy`,
-`MaxHeapSize`, `BinaryRef`, `LastCalls`, `Suspending`,
+`MaxHeapSize`, `BinaryRef`, `LastCall`, `LastCalls`, `Suspending`,
 `DictionaryEntry`, `GarbageCollection`), and the codec error
 type `ProcessInfoError`. Pure functions over
 `erly_etf::Term`; no I/O, no connection management.
@@ -135,8 +135,14 @@ integer arity from captured args via `StackFrameArity::Arity(u8)
 `Pid(Pid) | Port(Port)`; `MonitorTarget` covers
 `Process(Pid)`, `ProcessName { name, node }`, `Port(Port)`,
 `PortName { name, node }`; `MonitorBy` covers `Pid`, `Port`,
-`Other(Term)` for NIF-resource monitors. Full field-by-field
-documentation lives in the source (`src/types.rs`).
+`Other(Term)` for NIF-resource monitors; `LastCalls` is
+`Disabled | Enabled(Vec<LastCall>)` where `LastCall` is
+`Mfa(Mfa) | Send | Receive | Timeout` -- OTP emits bare atoms
+`send`, `receive`, `timeout` for built-in pseudo-operations
+alongside `{M,F,A}` tuples (the `erlang.erl` type spec is
+incomplete; see `erl_bif_info.c` lines 2216-2221). Full
+field-by-field documentation lives in the source
+(`src/types.rs`).
 
 ### Error type
 
