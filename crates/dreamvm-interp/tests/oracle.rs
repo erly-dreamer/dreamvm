@@ -85,6 +85,7 @@ fn to_oracle_entry(e: &InterpOracleEntry) -> OracleEntry {
         args: e.args.clone(),
         expected_value: e.expected_value.clone(),
         expected_exception: e.expected_exception.clone(),
+        expected_reason: None,
     }
 }
 

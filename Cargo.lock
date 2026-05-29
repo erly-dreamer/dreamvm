@@ -1198,6 +1198,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",
+ "num-bigint",
  "serde",
  "thiserror",
  "toml 0.8.23",

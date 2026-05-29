@@ -93,6 +93,7 @@ fn gc_stress_oracle_matches_dream() {
                 args: entry.args.clone(),
                 expected_value: entry.expected_value.clone(),
                 expected_exception: entry.expected_exception.clone(),
+                expected_reason: None,
             },
         );
     }

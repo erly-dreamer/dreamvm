@@ -71,16 +71,25 @@ dependencies]` only; ships no production code.
     term notation; `None` if the entry expects an exception.
   - `expected_exception: Option<String>` -- expected exception class
     name (`"error"` / `"exit"` / `"throw"`); `None` if the entry
-    expects a normal return. v0.1 asserts class only; structured
-    reason matching lands at v0.2 with the term-notation parser
-    expansion that lets oracles encode `{Reason, Trace}` tuples.
+    expects a normal return. The match arm asserts the class against
+    the raised exception's `Class::as_str()` and panics on a
+    non-exception interpreter fault (so an `InstructionPointerOutOfRange`
+    can no longer masquerade as an expected exception).
+  - `expected_reason: Option<String>` -- expected exception reason
+    term in term notation, asserted against the raised exception's
+    `Exception::value` when present; `None` pins the class only. The
+    field is `#[serde(default)]` so existing oracle TOML files that
+    omit it parse unchanged.
 
-  v0.1 kept `expected_exception` as a plain class string (not a
-  nested `OracleException` struct with a reason field) because v0.1's
-  term-notation parser handled integers only -- a structured reason
-  field had no way to encode the tuple reasons OTP produces. v0.2
-  lands the richer parser; structured exception-reason assertions
-  follow at C3 when the oracle generator emits tuples.
+  History note: through v0.3 the exception arm bound the class string
+  but asserted nothing -- any `CallError` (including interpreter
+  faults) silently matched any expected class. Class assertion was
+  wired as part of the same change that added `expected_reason`, once
+  the term-notation parser was rich enough to encode reason terms.
+  Structured `{Reason, Trace}`-tuple assertions remain a follow-on:
+  reason matching today covers the term shapes the parser handles
+  (integers, atoms, lists, tuples, bignums); full stack-trace shape
+  assertion is still deferred.
 
 - **`pub fn parse_term_notation(s: &str) -> Result<Term, ParseError>`**
   -- parse a term-notation string (v0.2 surface; previously

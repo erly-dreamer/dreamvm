@@ -327,6 +327,13 @@ pub struct OracleEntry {
     /// Expected exception class string (`"error"`, `"exit"`, `"throw"`) if
     /// the call should raise; `None` if a normal return is expected.
     pub expected_exception: Option<String>,
+    /// Expected exception reason term in term-notation; asserted against the
+    /// raised exception's reason (`Exception::value`) when present. Optional:
+    /// entries that only pin the class omit it. Only meaningful alongside
+    /// `expected_exception`. Defaults to `None` so existing oracle TOML files
+    /// (which carry no `expected_reason` key) parse unchanged.
+    #[serde(default)]
+    pub expected_reason: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -350,8 +357,12 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 /// Checks:
 /// - If `entry.expected_value` is `Some`, asserts `call_result` is `Ok` and
 ///   that the returned term matches the parsed integer value.
-/// - If `entry.expected_exception` is `Some`, asserts `call_result` is `Err`
-///   (a `CallError`).
+/// - If `entry.expected_exception` is `Some`, asserts `call_result` is a
+///   `CallError` carrying an `InterpError::Exception` whose class matches the
+///   expected class string. A non-exception interpreter fault (e.g.
+///   `InstructionPointerOutOfRange`) panics rather than passing.
+/// - If `entry.expected_reason` is also `Some`, asserts the raised
+///   exception's reason term (`Exception::value`) equals the parsed reason.
 ///
 /// # Panics
 ///
@@ -385,9 +396,41 @@ pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
         }
 
         // Exception expected.
-        (Err(VmError::CallError(_)), None, Some(_expected_class)) => {
-            // A CallError was raised -- the exception path was taken.
-            // Class-level assertion deferred to v0.2 (requires dreamvm-interp dep).
+        (Err(VmError::CallError(interp_err)), None, Some(expected_class)) => {
+            // Only InterpError::Exception is a user-visible BEAM exception.
+            // Other CallError variants (InstructionPointerOutOfRange,
+            // RegisterOutOfBounds, etc.) are interpreter faults, not the
+            // exception the oracle is asserting -- they must not pass.
+            let exc = match interp_err {
+                dreamvm_interp::InterpError::Exception(exc) => exc,
+                other => panic!(
+                    "oracle entry {:?}: expected BEAM exception of class \
+                     {expected_class:?}, got interpreter fault: {other}",
+                    entry.name
+                ),
+            };
+            assert_eq!(
+                exc.class.as_str(),
+                expected_class.as_str(),
+                "oracle entry {:?}: expected exception class {expected_class:?}, \
+                 got {:?}",
+                entry.name,
+                exc.class.as_str()
+            );
+            if let Some(reason_str) = &entry.expected_reason {
+                let expected_reason = parse_term_notation(reason_str).unwrap_or_else(|e| {
+                    panic!(
+                        "oracle entry {:?}: cannot parse expected_reason {reason_str:?} \
+                         as a term: {e}",
+                        entry.name
+                    )
+                });
+                assert_eq!(
+                    exc.value, expected_reason,
+                    "oracle entry {:?}: expected exception reason {reason_str:?}, got {:?}",
+                    entry.name, exc.value
+                );
+            }
         }
 
         // Mismatch: expected Ok but got Err.
@@ -626,9 +669,16 @@ impl<'a> Parser<'a> {
             )));
         }
         let s = &self.input[start..self.pos];
-        s.parse::<i64>()
-            .map(Term::from)
-            .map_err(|_| ParseError(format!("integer literal {s:?} out of i64 range")))
+        // Fast path: values that fit i64 stay packed as Repr::Int. Values
+        // outside i64 range parse as a bignum; Term::bigint keeps the
+        // demote-when-fits invariant, matching what an arithmetic BIF would
+        // produce for the same value.
+        if let Ok(i) = s.parse::<i64>() {
+            return Ok(Term::from(i));
+        }
+        s.parse::<num_bigint::BigInt>()
+            .map(Term::bigint)
+            .map_err(|_| ParseError(format!("malformed integer literal {s:?}")))
     }
 
     // -----------------------------------------------------------------------
@@ -1153,6 +1203,7 @@ expected_exception = "error"
             args: vec!["0".to_string()],
             expected_value: Some("1".to_string()),
             expected_exception: None,
+            expected_reason: None,
         };
         assert_matches_oracle(&result, &entry);
     }
@@ -1167,8 +1218,85 @@ expected_exception = "error"
             args: vec!["1".to_string()],
             expected_value: None,
             expected_exception: Some("error".to_string()),
+            expected_reason: None,
         };
         assert_matches_oracle(&result, &entry);
+    }
+
+    #[test]
+    fn assert_matches_oracle_reason_match_passes() {
+        // raise_error(42) raises an error-class exception with reason 42.
+        let mut h = Harness::new();
+        h.load_fixture("exceptions").unwrap();
+        let result = h.call("exceptions", "raise_error", &[Term::from(42i64)]);
+        let entry = OracleEntry {
+            name: "raises_error_42".to_string(),
+            args: vec!["42".to_string()],
+            expected_value: None,
+            expected_exception: Some("error".to_string()),
+            expected_reason: Some("42".to_string()),
+        };
+        assert_matches_oracle(&result, &entry);
+    }
+
+    // Failing-test-first guards for F-0001: before the fix the exception arm
+    // bound the class string but never asserted it, so a wrong class OR a
+    // wrong reason silently passed. These prove the assertions now fire.
+
+    #[test]
+    #[should_panic(expected = "expected exception class")]
+    fn assert_matches_oracle_wrong_class_panics() {
+        // raise_exit(1) raises an EXIT-class exception, but the oracle entry
+        // declares "error". Pre-fix this passed silently; it must now panic.
+        let mut h = Harness::new();
+        h.load_fixture("exceptions").unwrap();
+        let result = h.call("exceptions", "raise_exit", &[Term::from(1i64)]);
+        let entry = OracleEntry {
+            name: "wrong_class".to_string(),
+            args: vec!["1".to_string()],
+            expected_value: None,
+            expected_exception: Some("error".to_string()),
+            expected_reason: None,
+        };
+        assert_matches_oracle(&result, &entry);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected exception reason")]
+    fn assert_matches_oracle_wrong_reason_panics() {
+        // raise_error(42) raises reason 42, but the oracle declares reason 99.
+        let mut h = Harness::new();
+        h.load_fixture("exceptions").unwrap();
+        let result = h.call("exceptions", "raise_error", &[Term::from(42i64)]);
+        let entry = OracleEntry {
+            name: "wrong_reason".to_string(),
+            args: vec!["42".to_string()],
+            expected_value: None,
+            expected_exception: Some("error".to_string()),
+            expected_reason: Some("99".to_string()),
+        };
+        assert_matches_oracle(&result, &entry);
+    }
+
+    #[test]
+    fn oracle_entry_without_expected_reason_deserializes() {
+        // F-0001/F-0005: expected_reason is optional; existing oracle TOML
+        // files that omit it must continue to parse unchanged.
+        let toml_str = r#"
+[provenance]
+otp_version = "28.3"
+generated_at = "2026-05-26T00:00:00Z"
+xtask_command = "cargo xtask gen-test-oracle"
+
+[[entries]]
+name = "raises_error"
+args = ["-1"]
+expected_exception = "error"
+"#;
+        let oracle: OracleFile = toml::from_str(toml_str).unwrap();
+        let entry = &oracle.entries[0];
+        assert_eq!(entry.expected_exception.as_deref(), Some("error"));
+        assert!(entry.expected_reason.is_none());
     }
 
     #[test]
@@ -1181,6 +1309,7 @@ expected_exception = "error"
             args: vec!["20".to_string()],
             expected_value: Some("2432902008176640000".to_string()),
             expected_exception: None,
+            expected_reason: None,
         };
         assert_matches_oracle(&result, &entry);
     }
@@ -1242,6 +1371,35 @@ expected_exception = "error"
             parse_term_notation("-9223372036854775808"),
             Ok(Term::from(i64::MIN))
         );
+    }
+
+    // F-0002: values outside i64 range must parse as bignums, not error out.
+    // Pre-fix this returned ParseError("... out of i64 range").
+
+    #[test]
+    fn parse_term_notation_parses_positive_bignum() {
+        // i64::MAX + 1 = 9223372036854775808 -- one past the i64 ceiling.
+        let s = "9223372036854775808";
+        let expected = Term::bigint(s.parse::<num_bigint::BigInt>().unwrap());
+        assert_eq!(parse_term_notation(s), Ok(expected));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_negative_bignum() {
+        // i64::MIN - 1 = -9223372036854775809 -- one past the i64 floor.
+        let s = "-9223372036854775809";
+        let expected = Term::bigint(s.parse::<num_bigint::BigInt>().unwrap());
+        assert_eq!(parse_term_notation(s), Ok(expected));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_large_bignum() {
+        // 2^70 is a realistic bignum-returning arithmetic result.
+        let s = "1180591620717411303424";
+        let expected = Term::bigint(s.parse::<num_bigint::BigInt>().unwrap());
+        let parsed = parse_term_notation(s).unwrap();
+        assert_eq!(parsed, expected);
+        assert!(parsed.is_bigint(), "2^70 must be Repr::BigInt, not Int");
     }
 
     // -----------------------------------------------------------------------

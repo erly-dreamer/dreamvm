@@ -13,6 +13,7 @@ dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 erly-symbols = { workspace = true }
+num-bigint = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
