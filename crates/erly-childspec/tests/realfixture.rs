@@ -293,6 +293,52 @@ fn non_supervisor_returns_none() {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// sup_seq_body: supervisor init/1 with a side-effect expression before the
+// return -- the OTP compiler wraps the body in a c_seq node.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_seq_body_finds_child() {
+    let Some(module) = load_module("sup_seq_body") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    // The c_seq arm in analyse_with_env must recurse into the body so that
+    // the let-chain continuation (with the supervisor return) is reached.
+    let specs = extract_child_specs(&module)
+        .expect("expected Some(SupervisorChildSpecs) -- seq-wrapped body should be visible");
+    assert_eq!(
+        specs.children.len(),
+        1,
+        "expected 1 child, got {}: {:?}",
+        specs.children.len(),
+        specs.children
+    );
+    assert_eq!(specs.completeness, Completeness::Complete);
+}
+
+#[test]
+fn sup_seq_body_worker_a_fields() {
+    let Some(module) = load_module("sup_seq_body") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let child = &specs.children[0];
+
+    assert_eq!(child.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(child.start, start_mfa("my_worker", "start_link", 0));
+    assert_eq!(child.restart, Resolved::Known(RestartType::Permanent));
+    assert_eq!(child.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+    assert_eq!(child.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        child.modules,
+        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+    );
+    assert_eq!(child.significant, Resolved::Known(false));
+}
+
+// ---------------------------------------------------------------------------
 // Coverage gate: every supervisor fixture loads and extracts without panic
 // ---------------------------------------------------------------------------
 
@@ -305,6 +351,7 @@ fn all_supervisor_fixtures_load_without_panic() {
         "sup_partial",
         "sup_supervisor_child",
         "sup_mixed_literal_dynamic",
+        "sup_seq_body",
     ] {
         let Some(module) = load_module(name) else {
             continue;

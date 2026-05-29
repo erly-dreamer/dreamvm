@@ -34,7 +34,7 @@ use crate::types::{
     SupervisorChildSpecs,
 };
 use erly_core_erlang::{
-    CCase, CClause, CLet, CLiteral, CMap, CMapPair, CTuple, CVar, Cerl, FunctionName, Module,
+    CCase, CClause, CLet, CLiteral, CMap, CMapPair, CSeq, CTuple, CVar, Cerl, FunctionName, Module,
     VarName,
 };
 use erly_etf::Term;
@@ -210,6 +210,19 @@ impl ExtractCtx {
                     self.found_sup_shape = true;
                     self.extract_child_list_from_term(&inner[1]);
                 }
+            }
+
+            // do Arg, Body -- the OTP compiler emits c_seq when the first
+            // expression in a clause body is side-effect-only (no export
+            // variables). `v3_core.erl:cexprs` wraps the body as:
+            //   #c_seq{arg=Ce, body=Ces}
+            // where `arg` is the side-effecting call (e.g. process_flag/2)
+            // and `body` is the continuation where the supervisor return
+            // expression lives. We recurse into the body only; the arg is
+            // evaluated only for its side effect and never produces the
+            // `{ok, {SupFlags, ChildList}}` shape.
+            Cerl::Seq(CSeq { body, .. }) => {
+                self.analyse_with_env(body, env);
             }
 
             // Anything else is not a supervisor return shape.

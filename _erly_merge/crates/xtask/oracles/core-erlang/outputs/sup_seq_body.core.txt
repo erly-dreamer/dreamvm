@@ -1,0 +1,67 @@
+module 'sup_seq_body' ['init'/1,
+		       'module_info'/0,
+		       'module_info'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[115|[117|[112|[95|[115|[101|[113|[95|[98|[111|[100|[121|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}],
+		%% Line 9
+		'behaviour' =
+		    %% Line 9
+		    ['supervisor']]
+'init'/1 =
+    %% Line 12
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'init',1}}] ) of
+	      <_X_Args> when 'true' ->
+		  do  %% Line 13
+		      call 'erlang':'process_flag'
+			  ('trap_exit', 'true')
+		      let <SupFlags> = ~{'intensity'=>1,'period'=>5,'strategy'=>'one_for_one'}~
+		      in  let <ChildSpecs> =
+			      [~{'id'=>'worker_a','restart'=>'permanent','shutdown'=>5000,'start'=>{'my_worker','start_link',[]},'type'=>'worker','modules'=>['my_worker']}~]
+			  in  %% Line 23
+			      {'ok',{SupFlags,ChildSpecs}}
+	      ( <_3> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_3}
+			     -| [{'function',{'init',1}}] ))
+		      -| [{'function',{'init',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'init',1}}] )
+      -| [{'function',{'init',1}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('sup_seq_body')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('sup_seq_body', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end
