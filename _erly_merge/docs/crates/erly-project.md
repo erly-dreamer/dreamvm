@@ -246,6 +246,22 @@ pub enum ProjectError {
   multi-tool combination semantics are non-obvious (which tool
   owns the source roots? which the BEAM dirs?) and warrant
   their own design pass.
+- **Structural `mix.exs` parse via tree-sitter (supersedes substring
+  sniffing).** The app-name / umbrella sniffers scan for literal
+  substrings (`app: :name`, `apps_path:`). Substring scanning cannot
+  model Elixir structure, so `app:` appearing inside a dependency
+  tuple, a string literal, or a doc attribute is a false-match hazard
+  (mitigated in v0.1 with brace-depth + comment-strip guards, but not
+  eliminable). The principled fix is to parse `mix.exs` with
+  `erly-elixir-quoted` (which already builds Elixir quoted-expression
+  trees) and walk the AST for the top-level keyword list returned by
+  `project/0`. Engineering reason / not near-term: the heuristic
+  handles the common auto-generated `mix.exs`; the residual cases are
+  hand-edited edge files. Unblock trigger: a consumer needs faithful
+  `mix.exs` analysis AND a layer-rule check confirms `erly-project`
+  may depend on `erly-elixir-quoted`. This supersedes the shell-out
+  framing of "Full Mix `mix.exs` evaluation" above for the
+  static-keyword-list case.
 
 ## Definition of done for v0.1
 
