@@ -298,6 +298,17 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 7: BIF crates that compose layer-6 BIFs.
         ("dreamvm-rust-process", 7),
         ("dreamvm-bif-ssl", 7),
+        // v0.5 new crates (W0 stub burst; not workspace members until W0).
+        // Layer 7: boot/config/logging atop the runtime + process/scheduler tier.
+        // application_controller, config + env BIFs, and the logging backend all
+        // depend downward on layer-6/7 crates and are consumed by the CLI (9).
+        ("dreamvm-application", 7),
+        ("dreamvm-config", 7),
+        ("dreamvm-logging", 7),
+        // Layer 8: pg host adapter. Depends downward on dreamvm-rust-process /
+        // dreamvm-sched (7) + erly-pg-host-tokio; consumed same-layer by
+        // dreamvm-bif-pg (8). Layer 9 would force bif-pg(8) to depend upward.
+        ("dreamvm-host-runtime", 8),
     ];
     entries.iter().copied().collect()
 }

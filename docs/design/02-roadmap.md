@@ -55,8 +55,10 @@ microcontroller) are post-headline.
 | dreamvm-jit-cranelift  | 11    | --     | --     | --     | ready  | grow   |
 | dreamvm-rust-process   | 7     | --     | --     | --     | ready  | grow   |
 | dreamvm-types          | 6     | --     | --     | --     | ready  | stable |
+| dreamvm-application    | 7     | --     | --     | --     | --     | new    |
 | dreamvm-config         | 7     | --     | --     | --     | --     | new    |
 | dreamvm-logging        | 7     | --     | --     | --     | --     | new    |
+| dreamvm-host-runtime   | 8     | --     | --     | --     | --     | new    |
 
 Status legend: `new` = first ships this milestone (scope doc
 declares the deliverable, not yet implemented); `ready` = scope
@@ -65,6 +67,12 @@ readiness walk per ADR 0005 clean; `grow` = scope expands;
 `rewrite` = significant refactor against new substrate; `stable`
 = no change. Layer numbers are projections; the xtask
 `layer_map` is the authoritative source.
+
+Note on v0.5 `grow` scope: `dreamvm-jit-cranelift`'s v0.5 growth is
+Tier-1 (latency) only -- JIT Tier 2 (type-specialized dispatch) moves to
+v0.6. `dreamvm-sched`'s v0.5 growth is LatencyPolicy only -- the
+ThroughputPolicy second `SchedulingPolicy` moves to v0.6. See the v0.5
+and v0.6 sections below.
 
 ## v0.1 -- bootstrap (factorial runs)
 
@@ -183,10 +191,20 @@ PubSub + Presence across nodes, TLS, hot code reload, the major
 BEAM strengths intact.
 
 **Crates added**:
-- `dreamvm-config` (Phoenix-required configuration surface).
-- `dreamvm-logging` (Phoenix-required structured logging;
-  tracing-based, not OTel).
-- Cross-node host crates per the host-tier roadmap.
+- `dreamvm-application` (`application_controller` + `application:start/1`
+  boot path; owns the application-env table).
+- `dreamvm-config` (Phoenix-required configuration surface;
+  `dream.toml`/`VmConfig` + the `application:get_env/set_env/...` BIFs;
+  `sys.config` ingestion).
+- `dreamvm-logging` (Phoenix-required structured logging; tracing-based,
+  not OTel; replaces the `:logger`/`error_logger` stubs).
+- `dreamvm-host-runtime` (layer-8 adapter wrapping `erly-pg-host-tokio`
+  as a DREAM-supervised tokio task; pg host integration Option A).
+
+Scope reconciliation: JIT Tier 2 (type-specialized dispatch) and the
+ThroughputPolicy second `SchedulingPolicy` are deferred to v0.6 (see
+below). The v0.5 JIT growth is Tier-1/latency only; the scheduler stays
+LatencyPolicy-only, which matches the IO/latency-bound LiveView workload.
 
 **Phoenix readiness**: the headline. A `phoenix new myapp --live`
 application deploys, runs across 3 DREAM nodes, serves HTTPS,
@@ -195,7 +213,9 @@ hot-reloads, with cross-node Presence working.
 **Success criteria**:
 - The full Phoenix LiveView acceptance test passes.
 - Performance within 1.5x of C BEAM on the cluster benchmark.
-- Startup latency under 100ms cold.
+- Startup latency under 100ms cold. (The earlier benchmarking-design
+  draft cited a <200ms bar for an earlier milestone; <100ms is the v0.5
+  target.)
 
 This is the **first 1.0-eligible milestone**. The 1.0 sweep
 follows v0.5 once stability soaks (per ADR 0007).
@@ -213,7 +233,10 @@ Work beyond v0.5 follows the consumer-profile priorities:
 - **Observability stack**: structured logging, distributed
   tracing, metrics, profiling per
   `~/projects/dreamvm-docs/ops-story/`.
-- **Performance**: JIT Tier 2 (type-specialized dispatch),
+- **Performance**: JIT Tier 2 (type-specialized dispatch) and the
+  ThroughputPolicy second `SchedulingPolicy` (both reconciled out of
+  v0.5 -- the v0.5 headline is functional and its LiveView workload is
+  IO/latency-bound, so neither is on the acceptance critical path);
   per-pool GC strategies, allocator tuning.
 - **Embedded shapes**: WASM, microcontroller, unikernel.
 

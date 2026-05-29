@@ -92,8 +92,10 @@ distribution router. See "Design background".
   (`HashMap<String, DistClient>`) is shaped for easy extension.
 - **Visible-node mode (EPMD-server registration + inbound acceptor).** Engineering
   reason: v0.3 client-only. Inbound connection handling requires the acceptor
-  half of the dist handshake in `erly-erldist-tokio`, which has an open bug at
-  erly v0.1. Deferred to v0.5 with the multi-peer work.
+  half of the dist handshake, which is available: `erly-erldist-tokio` ships
+  `DistListener`/`bind`/`accept_handshake` and `erly-node-tokio` ships
+  EPMD-registered inbound accept. Scheduled for v0.5 with the multi-peer work
+  (chunks C1/C2/C3).
 - **Node-down signal fan-out (peer disconnect).** Engineering reason: when a
   remote peer disconnects, DREAM should deliver exit signals to all local
   processes that are linked to remote processes on that peer, and DOWN signals
@@ -101,7 +103,8 @@ distribution router. See "Design background".
   exit -> notify remote peers) is implemented in `exit_local_process` (marked
   done in the DoD above). The peer-disconnect direction requires the inbound
   acceptor work (visible-node mode) to introduce symmetric node lifecycle;
-  deferred to v0.5.
+  scheduled for v0.5 chunk C4 (peer-disconnect fan-out / nodedown), built on
+  the C1/C2/C3 acceptor + multi-peer work.
 - **Cross-node monitor `{alias, demonitor}` semantics.** Engineering reason:
   needs the alias table from F1's deferred `monitor/3 alias` work; lands
   together at v0.4.

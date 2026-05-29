@@ -15,6 +15,7 @@ supersede older ones.
 - [0007 -- Versioning and 1.0 stability](0007-versioning-and-stability.md)
 - [0008 -- Differential testing and committed oracles](0008-differential-testing.md)
 - [0009 -- Feature-gated unsafe performance paths](0009-feature-gated-unsafe-performance.md)
+- [0010 -- Runtime module loading from an on-disk code path](0010-runtime-code-path.md)
 
 ## How to add an ADR
 

@@ -19,16 +19,20 @@ common pitfalls.
 
 ## Current state
 
-The workspace is at the scaffolding-complete / pre-implementation
-state. Cargo workspace builds; 11 v0.1 crate stubs are present;
-the xtask layer rule is wired; the stewardship docs, ADRs 0001-
-0008, and design docs are in place. **No implementation code has
-landed yet.**
+v0.4.0 is tagged and the post-v0.4 cleanup (the Phase 1 tracker plus
+the independent Phase 2 audit, ~50 commits) is complete; `main` is
+green. v0.1 through v0.4 shipped: the loader/IR/interpreter path, the
+process model + GC + scheduler, distribution (initiator-client), ETS,
+code server, the Cranelift JIT (Tier 1), and the OTP behaviour modules
+(`gen_server`/`supervisor`) running end-to-end from real `.beam`
+fixtures.
 
-The v0.1 implementation work begins after this scaffolding lands.
-The plan for the next ~90 days is per
-`~/projects/dreamvm-docs/first-90-days/discussion.md`, but the
-canonical workspace-level *Now* item lives in `docs/process/plan.md`.
+**v0.5 (Phoenix LiveView clustered -- the headline acceptance test) is
+now in progress.** A 3-node DREAM cluster running Phoenix LiveView with
+PubSub + Presence cross-node, TLS, and hot code reload. The canonical
+*Now* item and the full v0.5 chunk list live in
+`docs/process/plan.md`; the milestone arc is in
+`docs/design/02-roadmap.md`.
 
 ## Environment setup
 

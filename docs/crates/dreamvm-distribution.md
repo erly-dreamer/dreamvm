@@ -119,10 +119,13 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 ### C2 wires (fix-pass complete)
 
 - [ ] EPMD registration: DREAM node visible to `erl -name` (visible-node mode).
-      Deferred to v0.5. Engineering reason: EPMD registration requires the
-      inbound-connection acceptor half of the dist handshake; erly v0.1 has
-      an open bug in the acceptor path. Visible-node mode is a v0.5 concern
-      per the Phoenix LiveView clustered acceptance target.
+      Scheduled for v0.5. Engineering reason: EPMD registration requires the
+      inbound-connection acceptor half of the dist handshake. The acceptor
+      ships in erly: `erly-erldist-tokio` provides `DistListener`/`bind`/
+      `accept_handshake` and `erly-node-tokio` provides EPMD-registered
+      inbound accept. Visible-node mode is the Phoenix LiveView clustered
+      acceptance target and lands as v0.5 chunks C1 (inbound acceptor +
+      handshake-as-receiver) and C2 (EPMD `ALIVE2_REQ` + `DFlag::Published`).
 - [x] REG_SEND name lookup via registered-name table (introduced by `dreamvm-node`
       C2; `DreamNode::route_reg_send` resolves names and delivers to mailboxes).
 - [x] Wakeup propagation for remote SEND to Waiting processes: SEND, SEND_SENDER,
