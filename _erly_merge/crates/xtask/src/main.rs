@@ -1087,7 +1087,7 @@ fn cmd_check_fixtures_compile() -> Result<(), String> {
 
 /// Mechanically verify scope-doc-vs-code coherence across `docs/crates/erly-*.md`.
 ///
-/// Four checks:
+/// Five checks:
 ///
 /// 1. **Variant-count claims.** Lines containing "N variants" (word or digit)
 ///    next to a `TypeName` are parsed; the type is grepped in the crate's
@@ -1108,6 +1108,19 @@ fn cmd_check_fixtures_compile() -> Result<(), String> {
 ///    Dev-dependencies are excluded from this check (they are only compiled
 ///    when tests run and may be unused in a test suite that delegates to a
 ///    child crate).
+///
+/// 5. **Error-enum variant over-claims.** For each fenced code block in the
+///    doc, find `pub enum <Name>Error { ... }` declarations that list explicit
+///    variants (placeholder bodies like `{ /* ... */ }` are skipped). The
+///    variant identifiers the doc *claims* are cross-checked against the actual
+///    `pub enum <Name>Error` variants in the crate's `src/`. A variant the doc
+///    names that does NOT exist in code is flagged -- the strongest drift
+///    signal (renamed / removed / typo'd variants). This check deliberately
+///    does NOT flag the reverse (a code variant absent from the doc block):
+///    the doc convention freely lists illustrative subsets of large error
+///    enums, so under-claim cannot be distinguished from intentional
+///    abbreviation without mandating a doc shape. See the
+///    `cross_check_error_variants` doc comment for the precise contract.
 ///
 /// False-positive mitigations:
 /// - Variant counts are only checked when the type name can be identified
@@ -1183,6 +1196,9 @@ fn cmd_check_scope_docs() -> Result<(), String> {
         if cargo_toml.is_file() {
             check_dead_deps(&cargo_toml, &src_dir, &mut findings);
         }
+
+        // -- Check 5: error-enum variant over-claims --
+        cross_check_error_variants(&doc_path, &content, &src_dir, &mut findings);
     }
 
     if findings.is_empty() {
@@ -1861,6 +1877,208 @@ fn extract_test_path(line: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Check 5: error-enum variant over-claims
+// ---------------------------------------------------------------------------
+
+/// Cross-check error-enum variants a scope doc *claims* against the variants
+/// the crate's code actually defines, flagging variants the doc names that do
+/// not exist in code.
+///
+/// **What this catches.** A `pub enum <Name>Error { ... }` block inside a
+/// fenced code section of the scope doc lists variant identifiers. Each one is
+/// looked up against the actual `pub enum <Name>Error` in the crate's `src/`.
+/// A doc-claimed variant absent from code is a contradiction (renamed, removed,
+/// or typo'd variant -- the bulk of the manual-sweep class) and is flagged.
+///
+/// **What this deliberately does NOT catch (low-false-positive posture).**
+/// - The reverse direction (a code variant missing from the doc block). The
+///   doc convention freely lists illustrative *subsets* of large error enums
+///   (e.g. a 33-variant `DistBlockingError` doc block names ~24), so a code
+///   variant absent from the block is usually intentional abbreviation, not
+///   drift. Flagging it would force every doc to exhaustively enumerate, which
+///   the project's scope-doc discipline does not require.
+/// - Placeholder blocks (`pub enum FooError { /* ... */ }` or an empty body).
+///   These make no per-variant claim; there is nothing to contradict.
+/// - Enums whose name is not found in `src/` (lives in a dep, re-exported, or
+///   the doc names a type the crate does not own). Skipped rather than flagged.
+/// - Non-`*Error` enums. Scoped to error enums because that is the highest-
+///   signal, lowest-ambiguity surface and where the manual sweep found drift.
+fn cross_check_error_variants(
+    doc_path: &Path,
+    content: &str,
+    src_dir: &Path,
+    findings: &mut Vec<String>,
+) {
+    for (name, claimed, line_no) in doc_error_enum_blocks(content) {
+        let Some(actual) = enum_variant_idents(src_dir, &name) else {
+            // Enum not found in this crate's src -- lives in a dep, is
+            // re-exported, or the doc names a type the crate doesn't own.
+            // Skip rather than false-flag.
+            continue;
+        };
+        let actual_set: HashSet<&str> = actual.iter().map(String::as_str).collect();
+        for variant in &claimed {
+            if !actual_set.contains(variant.as_str()) {
+                findings.push(format!(
+                    "{}:{}: scope doc claims `{}::{}` but code has no such variant \
+                     (code variants: {})",
+                    doc_path.display(),
+                    line_no,
+                    name,
+                    variant,
+                    {
+                        let mut v: Vec<&str> = actual.iter().map(String::as_str).collect();
+                        v.sort_unstable();
+                        v.join(", ")
+                    },
+                ));
+            }
+        }
+    }
+}
+
+/// Find every explicit-body `pub enum <Name>Error { ... }` declaration inside a
+/// fenced code block in `content`.
+///
+/// Returns `(enum_name, claimed_variant_idents, line_no)` per block. Placeholder
+/// bodies (`{ /* ... */ }`, `{}`, or a body with no variant lines) yield an
+/// empty variant list and are dropped, so they never produce findings.
+fn doc_error_enum_blocks(content: &str) -> Vec<(String, Vec<String>, usize)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        // Toggle on fence open/close (``` or ```rust / ```text etc.).
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            i += 1;
+            continue;
+        }
+        if in_fence && let Some(name) = parse_error_enum_header(trimmed) {
+            // Reuse the code-side variant extractor on the doc text starting
+            // at this header line: the doc block uses the same Rust enum
+            // syntax (variant idents at brace-depth 1).
+            let block_text = lines[i..].join("\n");
+            if let Some(variants) = enum_variant_idents_in_text(&block_text, &name)
+                && !variants.is_empty()
+            {
+                out.push((name, variants, i + 1));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// If `line` is a `pub enum <Name>Error {` header (variant body opens on the
+/// same line), return `<Name>Error`. The enum name must end in `Error` to stay
+/// scoped to the highest-signal surface; the opening `{` must be present so we
+/// only match block headers, not prose mentions.
+fn parse_error_enum_header(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("pub enum ")?;
+    // Name runs until a non-identifier char.
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if !name.ends_with("Error") || name == "Error" {
+        return None;
+    }
+    // After the name, the rest of the line (ignoring generics) must contain the
+    // opening brace -- this is a block header, not a prose sentence.
+    let after = &rest[name.len()..];
+    if after.contains('{') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Collect the variant identifiers of `pub enum <name>` from the crate's `src/`,
+/// or `None` if the enum is not defined there.
+fn enum_variant_idents(src_dir: &Path, name: &str) -> Option<Vec<String>> {
+    for path in collect_rs_files(src_dir) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(idents) = enum_variant_idents_in_text(&text, name) {
+            return Some(idents);
+        }
+    }
+    None
+}
+
+/// Extract the variant identifiers of `pub enum <name>` from `text`, or `None`
+/// if the enum is not found.
+///
+/// Uses the same brace-depth tracker as [`count_variants_in_text`]: a variant
+/// is a line whose entry brace-depth is 1 (directly inside the enum body, not
+/// inside a variant's struct fields), that starts with an uppercase letter and
+/// is not a doc comment or attribute. The leading identifier of such a line is
+/// the variant name.
+fn enum_variant_idents_in_text(text: &str, name: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        let is_target = trimmed.starts_with("pub enum ") && {
+            let rest = trimmed.strip_prefix("pub enum ").unwrap_or("");
+            rest.starts_with(name)
+                && rest[name.len()..]
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(true)
+        };
+        if is_target {
+            let mut depth = 0i32;
+            let mut in_body = false;
+            let mut idents = Vec::new();
+            let mut j = i;
+            while j < lines.len() {
+                let line = lines[j];
+                let trimmed_j = line.trim_start();
+                let indent = line.len() - trimmed_j.len();
+                let entry_depth = depth;
+                for ch in trimmed_j.chars() {
+                    match ch {
+                        '{' => {
+                            depth += 1;
+                            in_body = true;
+                        }
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if in_body && entry_depth == 1 && indent > 0 {
+                    let first_char = trimmed_j.chars().next().unwrap_or(' ');
+                    let is_doc = trimmed_j.starts_with("//");
+                    let is_attr = trimmed_j.starts_with('#');
+                    if first_char.is_uppercase() && !is_doc && !is_attr {
+                        let ident: String = trimmed_j
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        if !ident.is_empty() {
+                            idents.push(ident);
+                        }
+                    }
+                }
+                if in_body && depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            return Some(idents);
+        }
+        i += 1;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -4388,7 +4606,11 @@ mod tests {
 
 #[cfg(test)]
 mod gleam_eligibility_tests {
-    use super::{gleam_manifest_is_stdlib_only, gleam_toml_deps_stdlib_only};
+    use super::{
+        cross_check_error_variants, doc_error_enum_blocks, enum_variant_idents_in_text,
+        gleam_manifest_is_stdlib_only, gleam_toml_deps_stdlib_only, parse_error_enum_header,
+    };
+    use std::path::Path;
 
     #[test]
     fn manifest_stdlib_only_is_eligible() {
@@ -4450,5 +4672,143 @@ wisp = ">= 1.0.0 and < 2.0.0"
     #[test]
     fn gleam_toml_no_deps_is_eligible() {
         assert!(gleam_toml_deps_stdlib_only("name = \"x\"\n"));
+    }
+
+    // -- Check 5: error-enum variant over-claims --
+
+    #[test]
+    fn error_enum_header_matches_only_error_suffix_block_openers() {
+        // Block opener with the `Error` suffix and an opening brace.
+        assert_eq!(
+            parse_error_enum_header("pub enum FooError {"),
+            Some("FooError".to_string())
+        );
+        // Generic params before the brace are tolerated.
+        assert_eq!(
+            parse_error_enum_header("pub enum BarError<T> {"),
+            Some("BarError".to_string())
+        );
+        // Non-Error enums are out of scope.
+        assert_eq!(parse_error_enum_header("pub enum ChildState {"), None);
+        // Bare `Error` is the stdlib trait name; never a crate enum here.
+        assert_eq!(parse_error_enum_header("pub enum Error {"), None);
+        // A prose mention with no opening brace is not a block header.
+        assert_eq!(parse_error_enum_header("pub enum FooError"), None);
+    }
+
+    #[test]
+    fn variant_idents_extracted_at_brace_depth_one() {
+        let text = "\
+pub enum FooError {
+    /// doc comment, skipped
+    #[error(\"x\")]
+    Alpha { call: &'static str, reason: Box<Term> },
+    Beta(SomeInner),
+    Gamma,
+}
+";
+        let idents = enum_variant_idents_in_text(text, "FooError").unwrap();
+        assert_eq!(idents, vec!["Alpha", "Beta", "Gamma"]);
+    }
+
+    #[test]
+    fn variant_idents_ignore_nested_struct_fields() {
+        // The `peer`/`decision` fields live at brace-depth 2 and must NOT be
+        // counted as variants -- this mirrors the AcceptRefused shape.
+        let text = "\
+pub enum FooError {
+    AcceptRefused {
+        peer: Option<NodeName>,
+        decision: AcceptDecision,
+    },
+    Closed,
+}
+";
+        let idents = enum_variant_idents_in_text(text, "FooError").unwrap();
+        assert_eq!(idents, vec!["AcceptRefused", "Closed"]);
+    }
+
+    #[test]
+    fn variant_idents_none_when_enum_absent() {
+        assert_eq!(
+            enum_variant_idents_in_text("pub struct NotAnEnum;", "FooError"),
+            None
+        );
+    }
+
+    #[test]
+    fn doc_blocks_skip_placeholder_bodies() {
+        // A `/* ... */` placeholder makes no per-variant claim; it yields no
+        // block (empty variant lists are dropped).
+        let content = "\
+```rust
+pub enum FooError { /* ... */ }
+```
+";
+        assert!(doc_error_enum_blocks(content).is_empty());
+    }
+
+    #[test]
+    fn doc_blocks_ignore_enums_outside_fences() {
+        // A `pub enum FooError { ... }` in prose (not inside a fenced block)
+        // is not a claim block.
+        let content = "\
+Some prose mentioning pub enum FooError { Alpha, Beta } inline.
+";
+        assert!(doc_error_enum_blocks(content).is_empty());
+    }
+
+    #[test]
+    fn doc_blocks_extract_fenced_error_enum_claims() {
+        let content = "\
+intro text
+```rust
+pub enum FooError {
+    Alpha,
+    Beta,
+}
+```
+trailing text
+";
+        let blocks = doc_error_enum_blocks(content);
+        assert_eq!(blocks.len(), 1);
+        let (name, variants, _line) = &blocks[0];
+        assert_eq!(name, "FooError");
+        assert_eq!(variants, &vec!["Alpha".to_string(), "Beta".to_string()]);
+    }
+
+    #[test]
+    fn cross_check_flags_overclaim_and_spares_underclaim() {
+        // Build a throwaway crate src/ with a known error enum, then feed a doc
+        // that (a) names a nonexistent variant -- must flag -- and (b) omits a
+        // real variant -- must NOT flag (illustrative-subset tolerance).
+        let dir = std::env::temp_dir().join(format!("erly-xtask-check5-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("error.rs"),
+            "pub enum FooError {\n    Alpha,\n    Beta,\n    Gamma,\n}\n",
+        )
+        .unwrap();
+
+        let doc = "\
+```rust
+pub enum FooError {
+    Alpha,
+    Bogus,
+}
+```
+";
+        let mut findings: Vec<String> = Vec::new();
+        cross_check_error_variants(Path::new("scope.md"), doc, &src, &mut findings);
+
+        assert_eq!(findings.len(), 1, "exactly one over-claim expected");
+        assert!(findings[0].contains("FooError::Bogus"));
+        // Gamma is a real code variant absent from the doc -- under-claim, not
+        // flagged.
+        assert!(!findings[0].contains("Gamma") || findings[0].contains("code variants"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
