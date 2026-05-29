@@ -103,6 +103,17 @@ mod tests {
     use crate::level::Level;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    // These tests mutate the process-global handler registry, so they cannot
+    // run concurrently: one test's `dispatch()` would otherwise observe the
+    // other's half-applied add/replace. Serialize them on a shared guard
+    // (recovering from poisoning so one panicking test doesn't fail the rest).
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn serialize() -> MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     struct Counting {
         id: String,
@@ -120,6 +131,7 @@ mod tests {
 
     #[test]
     fn add_dispatch_remove() {
+        let _guard = serialize();
         let count = Arc::new(AtomicUsize::new(0));
         add_handler(Box::new(Counting {
             id: "test-handler-add-dispatch".to_string(),
@@ -136,6 +148,7 @@ mod tests {
 
     #[test]
     fn re_add_same_id_replaces() {
+        let _guard = serialize();
         let c1 = Arc::new(AtomicUsize::new(0));
         let c2 = Arc::new(AtomicUsize::new(0));
         add_handler(Box::new(Counting {

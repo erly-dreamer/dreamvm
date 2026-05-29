@@ -471,26 +471,22 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // 7 original + 4 G1 user + 1 G1b driver
-        // + 5 G1d (sup_driver, sup_smoke, sup_probe, sup_drv, statem)
-        // + 15 OTP + 8 A1a + 1 A1b (try_catch_test) + 1 A1c (fun_call_test)
-        // + 1 A1d (recv_marker_test) + 1 A5 (ets_basic_test)
-        // + 1 G3 (g3_code_change_test) + 3 C3 (g3_cc_{error,exception,undef}_test)
-        // + 2 C4 (g4_max_restart_{sup,driver})
-        // + 1 bignum_literal (BigInt ETF-literal loader coverage)
-        // + 1 bignum_inline (v0.5 A5 inline wide-integer operand coverage)
-        // + 2 arithmetic coverage (bignum_arith, float_arith)
-        // + 1 bin_match (v0.5 A1 binary pattern matching)
-        // + 1 bin_construct (v0.5 A2 binary construction)
-        // + 1 logger_calls (v0.5 B3 logger BIF dispatch) = 57.
-        assert_eq!(names.len(), 57, "expected 57 fixtures; got {names:?}");
-        // Verify sorted order.
+        // The registry grows every milestone; an exact count is pure churn (it
+        // only ever fails when a fixture is correctly added). Assert the real
+        // invariants instead: non-empty, no duplicate names, and sorted order.
+        assert!(!names.is_empty(), "fixture registry must not be empty");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(
             names,
             sorted.as_slice(),
             "fixture names must be in sorted order"
+        );
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            names.len(),
+            "fixture registry must not register a name twice; got {names:?}"
         );
         // Spot-check key names.
         assert!(names.contains(&"factorial"), "must include factorial");
