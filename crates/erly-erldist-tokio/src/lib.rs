@@ -29,7 +29,7 @@ mod transport;
 pub use erly_erldist::{
     AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,
     DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget,
-    PeerInfo,
+    NodeDownReason, PeerInfo,
 };
 
 // Re-export epmd types useful for configuration.
