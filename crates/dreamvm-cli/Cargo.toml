@@ -31,12 +31,11 @@ dreamvm-term = { path = "../dreamvm-term" }
 # (it owns the ProcessTable the node routes into, plus the ac_tab the B2 seeders
 # write); the node coordinator drives EPMD registration + the cluster pool; the
 # distribution crate supplies the C5 TLS-dist config the daemon builds from
-# `dream.toml [dist]`. sched/application/ets are layer 7, distribution layer 8,
-# node layer 9 (a same-layer cli->node DAG edge per ADR 0001), all downward or
-# same-layer from the CLI at layer 9.
+# `dream.toml [dist]`. sched/process are layer 7, distribution layer 8, node
+# layer 9 (a same-layer cli->node DAG edge per ADR 0001), all downward or
+# same-layer from the CLI at layer 9. (application/ets are reachable
+# transitively via sched; the CLI never names them directly.)
 dreamvm-sched = { path = "../dreamvm-sched" }
-dreamvm-application = { path = "../dreamvm-application" }
-dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }

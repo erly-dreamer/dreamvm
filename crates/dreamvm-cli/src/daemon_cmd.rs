@@ -395,6 +395,14 @@ fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), Da
 }
 
 /// Drive the node's accept + poll loop, returning when a shutdown signal fires.
+///
+/// This only covers the run phase: the SIGTERM/SIGINT handler is installed for
+/// the duration of the loop. Once it returns, the caller runs the disconnect
+/// drain (stop_listening + per-peer disconnect) with no signal handler armed,
+/// so a SECOND SIGTERM arriving during that drain reverts to the default
+/// disposition and hard-kills the process mid-drain. That is an accepted
+/// operator double-tap: a single signal drains cleanly; insisting twice means
+/// "stop now," which a hard kill honours.
 async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler) {
     use std::time::Duration;
     use tokio::time::interval;
