@@ -65,7 +65,7 @@ use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
-use dreamvm_resources::socket_delivery;
+use dreamvm_resources::{async_bif, socket_delivery};
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -415,6 +415,13 @@ impl Scheduler {
         // before the Drained check (same contract as the wakeup drains above).
         self.deliver_async_io_messages();
 
+        // Resume any process whose blocking-I/O BIF trap (K1) has completed: its
+        // driver task pushed the result, so write it into X[0] and unpark the
+        // process. Same contract as the drains above -- runs before pool.dequeue
+        // so a freshly-resumed process is on the run queue before the Drained
+        // check. This is the resume half of the BIF trapping convention.
+        self.resume_completed_traps();
+
         let erl_pid = match self.pool.dequeue() {
             Some(pid) => pid,
             None => {
@@ -463,12 +470,18 @@ impl Scheduler {
                 application: Some(&mut self.application_controller),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
+            // K1: publish the running pid so a blocking-I/O BIF that traps can
+            // recover its own pid to arm its trap under the correct owner. Set
+            // before the dispatch, cleared after, so a BIF reads exactly the pid
+            // of the process executing it.
+            async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
             let outcome = dispatcher.run(
                 &mut task.interp,
                 &task.module,
                 &self.bif_table,
                 Some(&mut proc_ctx),
             );
+            async_bif::clear_current_pid();
             let wakeups = proc_ctx.wakeups;
             let signal_wakeups = proc_ctx.signal_wakeups;
             (outcome, wakeups, signal_wakeups)
@@ -687,6 +700,30 @@ impl Scheduler {
                 self.pool.reenqueue(erl_pid.clone());
                 RunResult::Yielded(erl_pid)
             }
+            Err(InterpError::Trapped { resume_ip }) => {
+                // K1: the process called a blocking I/O BIF that trapped. The BIF
+                // already spawned its driver task and armed the result channel in
+                // `dreamvm_resources::async_bif`. Park the process in the DISTINCT
+                // `TrapWaiting` state (NOT `Waiting`): its IP is already advanced
+                // past the call and X[0] holds a placeholder, so a message /
+                // signal / monitor-DOWN arriving mid-trap must NOT wake it. Every
+                // Waiting -> Runnable wake path gates on `== Waiting`, so they
+                // skip TrapWaiting structurally (the message/DOWN is still
+                // delivered to the mailbox; only the premature wake is
+                // suppressed). The SOLE exit from trap-park is
+                // `resume_completed_traps`, which writes the real result into
+                // X[0] and transitions it Runnable when the driver task finishes.
+                // This is the no-block replacement for the v0.4 `block_on`
+                // stance: the scheduler thread stays free to run every process.
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::TrapWaiting;
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
+            }
             Err(InterpError::Exception(exc)) => {
                 // Uncaught exception: extract the reason term and determine exit kind.
                 //
@@ -757,6 +794,16 @@ impl Scheduler {
                 .close_ports_for_owner(pid.id() as u64, &handle);
         }
         // No tokio runtime: no ports can have been opened; nothing to close.
+
+        // K1: cancel any in-flight blocking-I/O BIF trap this process parked on.
+        // A process can exit while parked on a trap only via a signal (an
+        // exit/kill arriving while it waited on `accept`/`recv`); dropping the
+        // trap entry here means a late-completing driver task pushes its result
+        // onto a channel nobody reads (harmless) rather than the scheduler later
+        // trying to resume a dead (or pid-reused) process. Called from the same
+        // exit cleanup path as the port release, so it covers all three exit
+        // sub-branches.
+        async_bif::cancel(&dreamvm_term::Pid::new(pid.clone()));
     }
 
     /// Apply the application start-type exit policy when a process exits (B1b).
@@ -824,14 +871,16 @@ impl Scheduler {
     /// | `Runnable`   | no      | no           | already on the run queue (waking again double-enqueues) |
     /// | `Running`    | no      | no           | executing this slot; drains the signal at its next `LoopRec` |
     /// | `Waiting`    | yes     | YES          | parked on `receive`; handled here + in the per-slot drains |
+    /// | `TrapWaiting`| yes     | NO (K1)      | parked on a blocking-I/O BIF trap; a signal/DOWN must NOT wake it (its IP is past the call, X[0] is a placeholder). Only `resume_completed_traps` exits this state. The signal is still delivered to the mailbox; the wake is suppressed because every wake gates on `== Waiting`. An abnormal kill still sets `Exiting` (see below). |
     /// | `Hibernated` | yes     | (moot)       | unreachable at runtime: `erlang:hibernate/3` is not wired as a BIF and there is no resume path, so no process can be in this state when a signal lands. When hibernate lands, its resume path must wake on signal arrival here. |
     /// | `Exiting`    | n/a     | YES          | dying; rescheduled so the scheduler can drive its own `exit_process` cascade |
     /// | `Exited`     | n/a     | no           | already removed from the table |
     ///
     /// DREAM has no `Suspended` / `GcWaiting` / `Garbing` states (suspend is
     /// not implemented; GC is synchronous at the slot boundary), so those OTP
-    /// states have no analogue to wake. The only reachable parked state is
-    /// `Waiting`, which is covered.
+    /// states have no analogue to wake. The reachable parked states are
+    /// `Waiting` (woken here) and `TrapWaiting` (deliberately NOT woken here --
+    /// only `resume_completed_traps` exits it).
     fn drain_table_signal_wakeups(&mut self) {
         let pending = self.table.take_pending_wakeups();
         for pid in pending {
@@ -913,6 +962,75 @@ impl Scheduler {
             let port_term = Term(Repr::Port(dreamvm_term::Port::new(port)));
             let msg_term = self.port_message_term(&port_term, &msg);
             self.deliver_to_mailbox(&owner, msg_term);
+        }
+    }
+
+    /// Resume processes whose blocking-I/O BIF trap (K1) has completed.
+    ///
+    /// This is the scheduler-side resume half of the BIF trapping convention
+    /// (see `dreamvm_resources::async_bif`). When a process calls a blocking I/O
+    /// BIF (`gen_tcp:accept/recv/send`, `ssl:*`), the BIF spawns a tokio driver
+    /// task and parks its caller instead of `block_on`-ing the scheduler thread.
+    /// `async_bif::drain` returns every trap whose driver task has finished; for
+    /// each, we write the result term into the parked process's `X[0]` (the value
+    /// the BIF "returned") and unpark it: Waiting -> Runnable + re-enqueue, the
+    /// A4 park/unpark contract. A process that has since exited is skipped (its
+    /// trap was already cancelled on exit; the drained result is discarded).
+    ///
+    /// OTP analogue: a trapped BIF's continuation is scheduled when its async
+    /// dependency is ready (`erts_resume` / the I/O readiness path), placing the
+    /// result in the process's argument registers before it runs again.
+    fn resume_completed_traps(&mut self) {
+        // Reap traps whose owner is no longer trap-parked -- it exited via some
+        // path (signal kill, direct table exit, node sweep) and its driver task
+        // may never complete (a recv with no data + no close blocks forever).
+        // This is the robust single site for trap cleanup: it does not depend on
+        // every exit path calling `cancel`, and it stops `has_pending` lingering
+        // true (which would keep the node loop active-yielding indefinitely).
+        {
+            let table = &self.table;
+            async_bif::retain(|owner| {
+                table
+                    .get(owner.inner())
+                    .map(|p| p.status == ProcessStatus::TrapWaiting)
+                    .unwrap_or(false)
+            });
+        }
+        for completed in async_bif::drain() {
+            let pid: ErlPid = completed.owner.into_inner();
+
+            // The process must still be live and parked in `TrapWaiting` -- the
+            // distinct trap-park state. It was parked by the `Trapped` arm with
+            // its IP already advanced past the call, so writing X[0] and
+            // re-enqueueing resumes it exactly where a synchronous BIF return
+            // would have left it. Because no other path can transition a
+            // `TrapWaiting` process (message/signal/DOWN wakes all skip it), this
+            // is the SOLE exit from trap-park: if it is no longer `TrapWaiting`
+            // it can only be because it exited (an abnormal kill set `Exiting`
+            // and exit cleanup cancelled the trap), so the result is dropped.
+            let is_trap_parked = self
+                .table
+                .get(&pid)
+                .map(|p| p.status == ProcessStatus::TrapWaiting)
+                .unwrap_or(false);
+            if !is_trap_parked {
+                // Exited / killed mid-trap: drop the result (matches OTP -- a
+                // completed trap for a dead process produces nothing).
+                continue;
+            }
+
+            if let Some(task) = self.pool.get_task_mut(&pid) {
+                task.interp.x_regs[0] = completed.result;
+            } else {
+                // No task: the process exited between parking and resume.
+                continue;
+            }
+
+            if let Some(proc) = self.table.get_mut(&pid) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            self.sync_task_priority(&pid);
+            self.pool.wake(pid);
         }
     }
 
@@ -1249,6 +1367,16 @@ impl Scheduler {
                 }
             }
         }
+    }
+
+    /// Whether any process is parked on an in-flight blocking-I/O BIF trap (K1).
+    ///
+    /// The node drive loop consults this to distinguish a genuinely idle node
+    /// (all processes parked, nothing pending -> block on the next event) from
+    /// one merely awaiting async I/O (a trap in flight -> keep interleaving
+    /// reductions with the tokio reactor so the trap result is drained promptly).
+    pub fn has_pending_traps(&self) -> bool {
+        async_bif::has_pending()
     }
 
     /// Borrow the `ProcessTable`.

@@ -3,7 +3,9 @@
 Status: ready
 Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
   function_clause guard, buffered recv, oracle reason-checks); v0.5 A6
-  follow-ups (controlling_process/2 owner re-target, read/write half split)
+  follow-ups (controlling_process/2 owner re-target, read/write half split);
+  v0.5 K1 (transport_accept/accept/recv/send trap via the shared
+  `dreamvm_bif_inet::trap_io`; global TLS resource tables)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -68,11 +70,15 @@ built from these with the ring crypto backend and `with_no_client_auth`
   `dreamvm-bif-inet`.
 - **TLS session resumption**. Correctness-irrelevant at v0.4
   single-tenant; deferred to v0.5 as a performance concern.
-- **Trap-resume for blocking BIFs**. `accept`, `recv`, and `send` use
-  `Handle::block_on` synchronously at v0.4. This blocks the scheduler
-  thread for the duration of the I/O operation. Acceptable for v0.4
-  single-process Phoenix acceptance loop testing; must be replaced by
-  the trap-resume machinery before multi-process workloads land at v0.5.
+- **Trap-resume for blocking BIFs** -- **landed at v0.5 K1.**
+  `transport_accept/1`, `accept/1,2`, `recv/2,3`, and `send/2` now trap via the
+  shared `dreamvm_bif_inet::trap_io` (the TLS handshake + reads/writes are driven
+  on a tokio worker task; the scheduler parks the caller and resumes it with the
+  result) rather than `Handle::block_on`-ing the scheduler thread. `close`,
+  `peercert`, `setopts`, `getopts`, `handshake` stay synchronous (no peer wait).
+  The TLS resource tables moved thread-local -> `OnceLock<Mutex<HashMap>>` for
+  the same worker-thread reason as `dreamvm-bif-inet`. Convention:
+  `docs/design/03-concurrency-run-loop.md`.
 
 ## Out of scope
 
@@ -133,7 +139,8 @@ What the oracle deliberately does NOT cover, and why:
 
 I/O-bearing. TLS is inherently async. Per ADR 0002, the BIF surface is
 sans-io but the backing handshake uses async I/O via the inet layer.
-Blocking stance at v0.4 (`Handle::block_on`); trap-resume at v0.5.
+Blocking stance at v0.4 (`Handle::block_on`); trap-resume landed at v0.5 K1
+(wait-for-peer BIFs park + resume; non-waiting BIFs stay synchronous).
 
 ## Dependencies
 

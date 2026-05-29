@@ -36,10 +36,11 @@
 //! - `inet:sockname/1`:     `lib/kernel/src/inet.erl:sockname/1`
 //! - `inet:port/1`:         `lib/kernel/src/inet.erl:port/1`
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
 use dreamvm_resources::Resource;
@@ -57,6 +58,7 @@ use crate::resource::{
     ListenerState, SocketState, listener_accept, listener_close, socket_close, socket_local_addr,
     socket_peer_addr, socket_recv, socket_send, spawn_socket_reader,
 };
+use crate::trap::trap_io;
 
 // ---------------------------------------------------------------------------
 // Resource tables (v0.4 bridging pattern)
@@ -72,35 +74,64 @@ use crate::resource::{
 // all BIF calls on one thread. If v0.5 introduces multi-threaded scheduling,
 // this table must become an `Arc<Mutex<...>>` shared across threads.
 
-thread_local! {
-    static LISTENER_TABLE: RefCell<HashMap<usize, Resource<ListenerState>>> =
-        RefCell::new(HashMap::new());
-    static SOCKET_TABLE: RefCell<HashMap<usize, Resource<SocketState>>> =
-        RefCell::new(HashMap::new());
+// K1 made these process-global (`Mutex<HashMap>`) instead of thread-local.
+// Rationale: a blocking BIF that traps (`accept`/`recv`/`connect`) spawns a
+// tokio driver task that runs on a *worker* thread, not the scheduler thread.
+// That task must register the freshly-accepted socket and build the
+// `{ok, Socket}` result term itself (the scheduler resumes the process with a
+// ready Term and has no inet-specific resource knowledge). A thread-local table
+// is invisible to the worker thread, so the tables move to a shared `Mutex`. The
+// crate scope doc anticipated exactly this ("if v0.5 introduces multi-threaded
+// scheduling, this table must become an `Arc<Mutex<...>>`"). The single
+// scheduler thread plus tokio worker threads is precisely that condition.
+static LISTENER_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<ListenerState>>>> =
+    OnceLock::new();
+static SOCKET_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<SocketState>>>> = OnceLock::new();
+
+fn listener_table() -> &'static StdMutex<HashMap<usize, Resource<ListenerState>>> {
+    LISTENER_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn socket_table() -> &'static StdMutex<HashMap<usize, Resource<SocketState>>> {
+    SOCKET_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 fn register_listener(res: Resource<ListenerState>) -> (usize, dreamvm_term::ResourceRef) {
     let rref = res.as_resource_ref();
     let key = rref.as_ptr() as usize;
-    LISTENER_TABLE.with(|t| t.borrow_mut().insert(key, res));
+    listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .insert(key, res);
     (key, rref)
 }
 
 fn register_socket(res: Resource<SocketState>) -> (usize, dreamvm_term::ResourceRef) {
     let rref = res.as_resource_ref();
     let key = rref.as_ptr() as usize;
-    SOCKET_TABLE.with(|t| t.borrow_mut().insert(key, res));
+    socket_table()
+        .lock()
+        .expect("socket table poisoned")
+        .insert(key, res);
     (key, rref)
 }
 
 fn lookup_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<ListenerState>> {
     let key = rref.as_ptr() as usize;
-    LISTENER_TABLE.with(|t| t.borrow().get(&key).cloned())
+    listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .get(&key)
+        .cloned()
 }
 
 fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<SocketState>> {
     let key = rref.as_ptr() as usize;
-    SOCKET_TABLE.with(|t| t.borrow().get(&key).cloned())
+    socket_table()
+        .lock()
+        .expect("socket table poisoned")
+        .get(&key)
+        .cloned()
 }
 
 // ---------------------------------------------------------------------------
@@ -313,17 +344,20 @@ pub(crate) fn bif_accept_1_inner(listener_term: Term) -> Result<Term, Exception>
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = handle.block_on(listener_accept(&inner_arc));
-
-    match result {
-        Ok((stream, _peer)) => {
-            let state = Resource::new(SocketState::new(stream));
-            let (_key, rref) = register_socket(state);
-            Ok(ok_tuple(Term::resource(rref)))
+    // K1: trap instead of `block_on`. The driver task awaits the accept, and on
+    // completion registers the new socket resource (the tables are now global)
+    // and builds the `{ok, Socket}` / `{error, Reason}` term itself. The
+    // scheduler parks the caller and resumes it with this term.
+    trap_io(async move {
+        match listener_accept(&inner_arc).await {
+            Ok((stream, _peer)) => {
+                let state = Resource::new(SocketState::new(stream));
+                let (_key, rref) = register_socket(state);
+                ok_tuple(Term::resource(rref))
+            }
+            Err(e) => error_tuple(io_error_term(&e)),
         }
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    })
 }
 
 /// `gen_tcp:accept(ListenSocket, Timeout) -> {ok, Socket} | {error, Reason}`
@@ -351,31 +385,30 @@ pub(crate) fn bif_accept_2_inner(
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = match timeout_ms {
-        None => handle.block_on(listener_accept(&inner_arc)),
-        Some(ms) => {
-            let duration = std::time::Duration::from_millis(ms);
-            handle.block_on(async {
+    // K1: trap (with the optional timeout applied inside the driver future).
+    trap_io(async move {
+        let result = match timeout_ms {
+            None => listener_accept(&inner_arc).await,
+            Some(ms) => {
+                let duration = std::time::Duration::from_millis(ms);
                 match tokio::time::timeout(duration, listener_accept(&inner_arc)).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
-            })
+            }
+        };
+        match result {
+            Ok((stream, _peer)) => {
+                let state = Resource::new(SocketState::new(stream));
+                let (_key, rref) = register_socket(state);
+                ok_tuple(Term::resource(rref))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                error_tuple(Term::atom(atom_timeout()))
+            }
+            Err(e) => error_tuple(io_error_term(&e)),
         }
-    };
-
-    match result {
-        Ok((stream, _peer)) => {
-            let state = Resource::new(SocketState::new(stream));
-            let (_key, rref) = register_socket(state);
-            Ok(ok_tuple(Term::resource(rref)))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            Ok(error_tuple(Term::atom(atom_timeout())))
-        }
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -407,10 +440,10 @@ pub(crate) fn bif_connect_3_inner(
         _ => return Err(badarg()),
     };
 
-    let handle = tokio_handle()?;
-
-    let result = handle.block_on(async {
-        match host {
+    // K1: trap. The driver future resolves the host (DNS may block), connects,
+    // and on success registers the socket + builds `{ok, Socket}`.
+    trap_io(async move {
+        let result = match host {
             ConnectHost::Ip(ip) => {
                 // A literal address: a single connect attempt.
                 tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
@@ -425,37 +458,46 @@ pub(crate) fn bif_connect_3_inner(
                 // `nxdomain` (OTP `inet:format_error(nxdomain)`); `getaddrinfo`
                 // reports failures with an inconsistent `io::ErrorKind`, so a
                 // failed lookup is nxdomain regardless of kind.
-                let addrs: Vec<SocketAddr> =
-                    match tokio::net::lookup_host((name.as_str(), port)).await {
-                        Ok(it) => it.collect(),
-                        Err(_) => return Err(ConnectError::NxDomain),
-                    };
-                if addrs.is_empty() {
-                    return Err(ConnectError::NxDomain);
-                }
-                let mut last_err = None;
-                for addr in addrs {
-                    match tokio::net::TcpStream::connect(addr).await {
-                        Ok(s) => return Ok(s),
-                        Err(e) => last_err = Some(e),
+                match tokio::net::lookup_host((name.as_str(), port)).await {
+                    Ok(it) => {
+                        let addrs: Vec<SocketAddr> = it.collect();
+                        if addrs.is_empty() {
+                            Err(ConnectError::NxDomain)
+                        } else {
+                            let mut last_err = None;
+                            let mut connected = None;
+                            for addr in addrs {
+                                match tokio::net::TcpStream::connect(addr).await {
+                                    Ok(s) => {
+                                        connected = Some(s);
+                                        break;
+                                    }
+                                    Err(e) => last_err = Some(e),
+                                }
+                            }
+                            match connected {
+                                Some(s) => Ok(s),
+                                None => Err(ConnectError::Io(
+                                    last_err.expect("non-empty addr list had an error"),
+                                )),
+                            }
+                        }
                     }
+                    Err(_) => Err(ConnectError::NxDomain),
                 }
-                Err(ConnectError::Io(
-                    last_err.expect("non-empty addr list had an error"),
-                ))
             }
-        }
-    });
+        };
 
-    match result {
-        Ok(stream) => {
-            let state = Resource::new(SocketState::new(stream));
-            let (_key, rref) = register_socket(state);
-            Ok(ok_tuple(Term::resource(rref)))
+        match result {
+            Ok(stream) => {
+                let state = Resource::new(SocketState::new(stream));
+                let (_key, rref) = register_socket(state);
+                ok_tuple(Term::resource(rref))
+            }
+            Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
+            Err(ConnectError::Io(e)) => error_tuple(io_error_term(&e)),
         }
-        Err(ConnectError::NxDomain) => Ok(error_tuple(Term::atom(crate::atoms::atom_nxdomain()))),
-        Err(ConnectError::Io(e)) => Ok(error_tuple(io_error_term(&e))),
-    }
+    })
 }
 
 /// Outcome of a `connect/3` attempt: either an I/O error from the OS connect or
@@ -571,13 +613,14 @@ pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Ter
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = handle.block_on(socket_send(&inner_arc, data));
-
-    match result {
-        Ok(()) => Ok(Term::atom(atom_ok())),
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    // K1: trap. A send can block on socket write backpressure (a slow peer +
+    // full send buffer), so it parks like the other blocking BIFs.
+    trap_io(async move {
+        match socket_send(&inner_arc, data).await {
+            Ok(()) => Term::atom(atom_ok()),
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -613,13 +656,14 @@ pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<T
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = handle.block_on(socket_recv(&inner_arc, length));
-
-    match result {
-        Ok(data) => Ok(ok_tuple(Term(Repr::Binary(data)))),
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    // K1: trap. recv is the HTTP request leg -- it parks the process until the
+    // peer sends data instead of wedging the scheduler thread.
+    trap_io(async move {
+        match socket_recv(&inner_arc, length).await {
+            Ok(data) => ok_tuple(Term(Repr::Binary(data))),
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
 }
 
 /// `gen_tcp:recv(Socket, Length, Timeout) -> {ok, Data} | {error, Reason}`
@@ -653,27 +697,26 @@ pub(crate) fn bif_recv_3_inner(
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = match timeout_ms {
-        None => handle.block_on(socket_recv(&inner_arc, length)),
-        Some(ms) => {
-            let duration = std::time::Duration::from_millis(ms);
-            handle.block_on(async {
+    // K1: trap (timeout applied inside the driver future).
+    trap_io(async move {
+        let result = match timeout_ms {
+            None => socket_recv(&inner_arc, length).await,
+            Some(ms) => {
+                let duration = std::time::Duration::from_millis(ms);
                 match tokio::time::timeout(duration, socket_recv(&inner_arc, length)).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
-            })
+            }
+        };
+        match result {
+            Ok(data) => ok_tuple(Term(Repr::Binary(data))),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                error_tuple(Term::atom(atom_timeout()))
+            }
+            Err(e) => error_tuple(io_error_term(&e)),
         }
-    };
-
-    match result {
-        Ok(data) => Ok(ok_tuple(Term(Repr::Binary(data)))),
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            Ok(error_tuple(Term::atom(atom_timeout())))
-        }
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -696,13 +739,17 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     let key = rref.as_ptr() as usize;
     let handle = tokio_handle()?;
 
-    // Try as a socket first, then as a listener.
-    let socket_handles = SOCKET_TABLE.with(|t| {
-        t.borrow().get(&key).and_then(|res| {
+    // Try as a socket first, then as a listener. close/1 is non-blocking (it
+    // does not wait on a peer event), so it stays a synchronous `block_on` --
+    // only the wait-for-peer BIFs (accept/recv/send/connect) trap.
+    let socket_handles = socket_table()
+        .lock()
+        .expect("socket table poisoned")
+        .get(&key)
+        .and_then(|res| {
             res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
                 .ok()
-        })
-    });
+        });
 
     if let Some((arc, delivery_id)) = socket_handles {
         // Deregister active-mode delivery (drops the channel receiver, which
@@ -711,19 +758,25 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
             socket_delivery::deregister(id);
         }
         handle.block_on(socket_close(&arc));
-        SOCKET_TABLE.with(|t| t.borrow_mut().remove(&key));
+        socket_table()
+            .lock()
+            .expect("socket table poisoned")
+            .remove(&key);
         return Ok(Term::atom(atom_ok()));
     }
 
-    let listener_arc = LISTENER_TABLE.with(|t| {
-        t.borrow()
-            .get(&key)
-            .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok())
-    });
+    let listener_arc = listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .get(&key)
+        .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok());
 
     if let Some(arc) = listener_arc {
         handle.block_on(listener_close(&arc));
-        LISTENER_TABLE.with(|t| t.borrow_mut().remove(&key));
+        listener_table()
+            .lock()
+            .expect("listener table poisoned")
+            .remove(&key);
     }
 
     // OTP always returns ok, even for unknown/already-closed handles.
@@ -2147,11 +2200,12 @@ mod tests {
             Repr::Resource(r) => r.as_ptr() as usize,
             _ => unreachable!(),
         };
-        SOCKET_TABLE.with(|t| {
-            let removed = t.borrow_mut().remove(&server_key);
-            // Dropping `removed` here drops the last clone -> halves drop -> fd close.
-            drop(removed);
-        });
+        let removed = socket_table()
+            .lock()
+            .expect("socket table poisoned")
+            .remove(&server_key);
+        // Dropping `removed` here drops the last clone -> halves drop -> fd close.
+        drop(removed);
         drop(server);
 
         // The client now reads EOF (recv(0) maps EOF -> {error, closed}).

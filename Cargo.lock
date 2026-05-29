@@ -892,6 +892,7 @@ dependencies = [
 name = "dreamvm-bif-ssl"
 version = "0.4.0"
 dependencies = [
+ "dreamvm-bif-inet",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-resources",
@@ -1102,6 +1103,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
@@ -1286,6 +1288,7 @@ dependencies = [
  "dreamvm-application",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
+ "dreamvm-bif-inet",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
  "dreamvm-error",

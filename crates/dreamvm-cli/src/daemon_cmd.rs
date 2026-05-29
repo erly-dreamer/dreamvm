@@ -394,39 +394,101 @@ fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), Da
     Ok(())
 }
 
-/// Drive the node's accept + poll loop, returning when a shutdown signal fires.
+/// Drive the unified single-scheduler node loop until a shutdown signal fires
+/// (K1: the combined node drive loop).
 ///
-/// This only covers the run phase: the SIGTERM/SIGINT handler is installed for
-/// the duration of the loop. Once it returns, the caller runs the disconnect
-/// drain (stop_listening + per-peer disconnect) with no signal handler armed,
-/// so a SECOND SIGTERM arriving during that drain reverts to the default
-/// disposition and hard-kills the process mid-drain. That is an accepted
-/// operator double-tap: a single signal drains cleanly; insisting twice means
-/// "stop now," which a hard kill honours.
+/// This is the event-driven node loop, not a polled tick: it interleaves BEAM
+/// reductions (`scheduler.run_one`) with tokio dist accept/poll and the async-IO
+/// completion path (socket readers + blocking-BIF trap driver tasks), without
+/// busy-spinning when everything is idle.
+///
+/// Each iteration:
+///  1. Drives the scheduler for a bounded batch of slots so BEAM processes make
+///     progress (run reductions while runnable). `run_one` drains completed
+///     blocking-BIF traps (K1), socket deliveries (A7), and fires timers (A4)
+///     at the top of every slot, so async-IO completions are picked up here.
+///  2. Accepts pending inbound dist peers + polls every peer once, routing
+///     incoming dist traffic into the scheduler's `ProcessTable`.
+///  3. Chooses how long to wait before the next iteration: when BEAM work
+///     remains runnable (the batch did not drain) OR a blocking-BIF trap is
+///     in flight, it yields briefly so trap/socket completions and reductions
+///     interleave at low latency; when the node is genuinely idle (all
+///     processes parked, no traps pending) it waits a full dist-poll tick,
+///     which blocks the thread rather than spinning.
+///
+/// The SIGTERM/SIGINT handler is installed for the duration of the loop. Once it
+/// returns, the caller runs the disconnect drain with no signal handler armed,
+/// so a SECOND SIGTERM during that drain hard-kills the process mid-drain -- an
+/// accepted operator double-tap (a single signal drains cleanly; insisting twice
+/// means "stop now").
 async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    use dreamvm_sched::RunResult;
     use std::time::Duration;
-    use tokio::time::interval;
 
-    let mut tick = interval(Duration::from_millis(50));
+    // Bound the number of reduction slots driven per loop iteration so the dist
+    // poll + shutdown check stay responsive even under a busy BEAM workload. A
+    // batch this size is many reductions (each slot is a full LatencyPolicy
+    // budget) yet returns control to the I/O legs promptly.
+    const SLOT_BATCH: usize = 64;
+    // Idle wait: the dist-poll cadence. The loop blocks here only when the node
+    // is fully idle (no runnable BEAM work, no in-flight traps), so it is not a
+    // busy-spin -- it is the "block on next event" wait, bounded by the poll
+    // cadence so a new inbound peer is still picked up within one tick.
+    let idle_wait = Duration::from_millis(50);
+    // Active yield: a near-zero wait that lets the tokio reactor drive socket
+    // reader + trap driver tasks (and accept the shutdown future) between
+    // reduction batches when there is still BEAM work or a pending trap.
+    let active_wait = Duration::from_millis(1);
+
     loop {
+        // 1. Drive a bounded batch of BEAM reductions. Stop early on Drained
+        //    (nothing runnable) or NodeTerminated (a permanent/transient app's
+        //    master died -> the start-type policy takes the node down).
+        let mut drained = false;
+        let mut node_terminated = false;
+        for _ in 0..SLOT_BATCH {
+            match scheduler.run_one() {
+                RunResult::Drained => {
+                    drained = true;
+                    break;
+                }
+                RunResult::NodeTerminated(reason) => {
+                    eprintln!("dreamvm daemon: node terminated: {reason:?}");
+                    node_terminated = true;
+                    break;
+                }
+                // Exited / Exception / Yielded / Waiting: keep driving the batch.
+                _ => {}
+            }
+        }
+        if node_terminated {
+            break;
+        }
+
+        // 2. Interleave the dist I/O leg: accept pending inbound peers (short
+        //    idle timeout so the loop stays responsive) + poll every peer once.
+        //    Transport errors are logged, not fatal -- a single bad peer must
+        //    not down the node.
+        if node.is_listening() {
+            let _ = node
+                .accept_loop(Some(1), Some(Duration::from_millis(1)))
+                .await;
+        }
+        if let Err(e) = node.poll_all(scheduler.process_table_mut()).await {
+            eprintln!("warning: dist poll error: {e}");
+        }
+
+        // 3. Choose the wait. When BEAM still has runnable work or a blocking
+        //    BIF is parked awaiting its driver task, yield briefly so async-IO
+        //    completions and reductions interleave at low latency. Otherwise the
+        //    node is idle: block on the dist-poll tick (or the shutdown signal),
+        //    not a spin.
+        let busy = !drained || scheduler.has_pending_traps();
+        let wait = if busy { active_wait } else { idle_wait };
         tokio::select! {
             biased;
             _ = wait_for_shutdown() => break,
-            _ = tick.tick() => {
-                // Accept any pending inbound peers (short idle timeout so the
-                // loop stays responsive to the shutdown signal), then poll every
-                // peer once, routing incoming dist traffic into the scheduler's
-                // ProcessTable. Transport errors are logged, not fatal: a single
-                // bad peer must not down the node.
-                if node.is_listening() {
-                    let _ = node
-                        .accept_loop(Some(1), Some(Duration::from_millis(1)))
-                        .await;
-                }
-                if let Err(e) = node.poll_all(scheduler.process_table_mut()).await {
-                    eprintln!("warning: dist poll error: {e}");
-                }
-            }
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }

@@ -18,6 +18,11 @@ dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-process = { path = "../dreamvm-process" }
+# dreamvm-resources (layer 5) hosts the K1 async-BIF trap registry: the
+# dispatch loop reads the trap-intent flag (`async_bif::take_pending_trap`)
+# after each synchronous BIF to detect a blocking I/O BIF that parked its
+# caller. Downward edge (L7 -> L5).
+dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }

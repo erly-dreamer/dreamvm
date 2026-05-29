@@ -1,8 +1,38 @@
 # dreamvm-interp
 
 Status: ready
-Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith)
+Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith); v0.5 K1 (InterpError::Trapped blocking-BIF trap signal + per-BIF/ETS-scan reduction charging)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+
+## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
+
+- **`InterpError::Trapped { resume_ip }`.** A new dispatch outcome alongside
+  `Yielded` / `WaitingForMessage`. After every synchronous `BifTable::dispatch`
+  the dispatch loop checks `dreamvm_resources::async_bif::take_pending_trap()`;
+  when set, the blocking I/O BIF (`gen_tcp`/`ssl` accept/recv/send) spawned its
+  driver task + armed its result channel instead of `block_on`-ing, so the
+  placeholder result is discarded and the process parks via `Trapped` at the
+  post-call IP. Wired at the `CallExt`, `CallExtOnly`, `Apply`, and `ApplyLast`
+  BIF-dispatch sites. The process parks in the distinct
+  `ProcessStatus::TrapWaiting` state (not `Waiting`) -- the receive-wake paths
+  all gate on `== Waiting`, so a message/signal/DOWN arriving mid-trap is
+  delivered to the mailbox but does NOT prematurely wake the process; only the
+  scheduler's `resume_completed_traps` exits trap-park. Adds a downward dep on
+  `dreamvm-resources` (L7 -> L5). Convention:
+  `docs/design/03-concurrency-run-loop.md`.
+  - **Known fail-fast (not a wedge):** a trap from a top-level *bare* tail call
+    -- a process whose entire body is `gen_tcp:accept(L)` with no caller frame
+    to resume into -- returns `InterpError::UnsupportedInstruction { name:
+    "trap_from_top_level_tail_call" }`. This shape does not occur on any real
+    OTP-behaviour path (acceptor/handler loops call the blocking BIF from inside
+    a function body, the `CallExt`/`Apply` sites, never as a bare top-level tail
+    call), so per `resilience.md` it fails fast rather than fabricating a
+    synthetic continuation. A future need can add a top-level resume frame.
+- **Reduction charging (K3).** The BIF-dispatch sites now charge the BIF's
+  declared `cost` (policy-scaled, the `#[bif]`-macro formula) -- previously a
+  direct-dispatch BIF cost only its `CallExt` opcode's 1 reduction. The ETS
+  fallback arm charges the `select`/`match` scan family proportional to the
+  table's object count (`EtsRegistry::item_count_of`, B5).
 
 ## What this crate is
 

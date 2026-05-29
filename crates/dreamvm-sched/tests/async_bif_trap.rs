@@ -1,0 +1,898 @@
+//! K1: blocking-I/O BIF trap-and-resume + the no-wedge proof.
+//!
+//! These tests drive the *real* `gen_tcp:*` blocking BIFs through the scheduler
+//! against live localhost sockets -- no mocks. They prove the keystone property
+//! of the K1 chunk: a process that calls a blocking I/O BIF PARKS (it does not
+//! `block_on` and wedge the single scheduler thread), and the scheduler keeps
+//! running every other process while it waits. This is the property without
+//! which a DREAM node wedges on the first Thousand-Island acceptor looping
+//! `gen_tcp:accept` at `infinity`.
+//!
+//! They run in a dedicated test binary because they touch the process-global
+//! `dreamvm_resources::async_bif` + socket resource tables (the same isolation
+//! reasoning as `async_io_delivery.rs`), serialised behind one lock so a second
+//! draining scheduler cannot steal a trap result.
+//!
+//! A multi-thread tokio runtime backs every test: a trapping BIF spawns its I/O
+//! driver task onto a tokio worker thread (NOT the scheduler thread), which is
+//! exactly the production shape and the reason the scheduler thread stays free.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::TcpStream as StdTcpStream;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::{BifFn, BifTable};
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_process::{ProcessStatus, SpawnOpts};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::{AtomIndex, Repr, Term};
+
+/// Serialise the registry-touching trap tests in this binary.
+fn trap_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A `gen_tcp:*` + `inet:*` BIF table (the same wiring the top `dreamvm` crate
+/// does), so the scheduler can dispatch the real blocking BIFs.
+fn bif_table_with_inet() -> BifTable {
+    let mut table = BifTable::new();
+    table.extend(
+        dreamvm_bif_inet::BIF_REGISTRY
+            .iter()
+            .map(|e| (e.module, e.function, e.arity, e.cost, e.func as BifFn)),
+    );
+    table
+}
+
+/// Build a module with a single function `Name:Fun/Arity` whose body calls
+/// `Mod:Fun2(X0..Xn-1)` via `CallExt` and returns its result.
+///
+/// `call_arity` is how many leading X-registers the called BIF consumes (the
+/// process's entry args are already loaded into X[0..]).
+fn call_bif_module(
+    atom_table: &AtomTable,
+    mod_name: &str,
+    fun_name: &str,
+    arity: u32,
+    callee_mod: &str,
+    callee_fun: &str,
+    call_arity: u32,
+) -> (DreamModule, AtomIndex) {
+    let name_idx = atom_table.intern(mod_name).unwrap();
+    let fun_idx = atom_table.intern(fun_name).unwrap();
+    let callee_mod_idx = atom_table.intern(callee_mod).unwrap();
+    let callee_fun_idx = atom_table.intern(callee_fun).unwrap();
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::CallExt {
+            arity: call_arity,
+            dest: ExtFunc {
+                module: callee_mod_idx,
+                function: callee_fun_idx,
+                arity: call_arity,
+            },
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    let module = DreamModule {
+        name: name_idx,
+        functions: vec![FunctionIr {
+            name: fun_idx.clone(),
+            arity,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    };
+    (module, fun_idx)
+}
+
+/// Build a "return a constant" module: a runnable process that exits cleanly in
+/// one slot. Used as the concurrent worker that must keep running while another
+/// process is parked on a trapping BIF.
+fn worker_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
+    let name_idx = atom_table.intern(name).unwrap();
+    let fun_idx = atom_table.intern("run").unwrap();
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Move {
+            src: Operand::Literal(Term::from(99i64)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 0);
+    let module = DreamModule {
+        name: name_idx,
+        functions: vec![FunctionIr {
+            name: fun_idx.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    };
+    (module, fun_idx)
+}
+
+/// Listen on an ephemeral port via the real `gen_tcp:listen/2` BIF and return
+/// `(listener_resource_term, port)`. Runs inside the caller's tokio context.
+fn make_listener(bif_table: &BifTable) -> (Term, u16) {
+    let listen_ref = bif_table
+        .lookup("gen_tcp", "listen", 2)
+        .expect("gen_tcp:listen/2 registered");
+    let listen_args = vec![Term::from(0i64), Term(Repr::Nil)];
+    let listen_res = bif_table
+        .dispatch(listen_ref, &listen_args)
+        .expect("listen dispatch");
+    let listener = match &listen_res.0 {
+        Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+        other => panic!("listen returned non-ok tuple: {other:?}"),
+    };
+
+    let port_ref = bif_table
+        .lookup("inet", "port", 1)
+        .expect("inet:port/1 registered");
+    let port_res = bif_table
+        .dispatch(port_ref, std::slice::from_ref(&listener))
+        .expect("port dispatch");
+    let port = match &port_res.0 {
+        Repr::Tuple(t) if t.len() == 2 => match &t[1].0 {
+            Repr::Int(n) => *n as u16,
+            other => panic!("port not an int: {other:?}"),
+        },
+        other => panic!("inet:port returned non-ok tuple: {other:?}"),
+    };
+    (listener, port)
+}
+
+/// Drive `run_one` for up to `slots` slots; returns `Some(val)` if `pid` exited
+/// with that value, else `None`. Sleeps briefly on `Drained` so an in-flight
+/// trap driver task has time to complete.
+fn drive_until_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, slots: usize) -> Option<Term> {
+    for _ in 0..slots {
+        match sched.run_one() {
+            RunResult::Exited(p, _, val) if &p == pid => return Some(val),
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(5)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Assert a term is `{ok, <<bytes>>}`.
+fn assert_ok_bytes(result: &Term, expect: &[u8]) {
+    match &result.0 {
+        Repr::Tuple(t) if t.len() == 2 => {
+            assert!(
+                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                "expected {{ok, _}}, got {result:?}"
+            );
+            assert!(
+                matches!(&t[1].0, Repr::Binary(b) if b.as_slice() == expect),
+                "expected ok payload {expect:?}, got {result:?}"
+            );
+        }
+        other => panic!("expected {{ok, Data}} tuple, got {other:?}"),
+    }
+}
+
+/// Set up a scheduler with a process parked on `gen_tcp:recv(S, 0)` against a
+/// live connected socket. Returns the scheduler, the parked receiver pid, and
+/// the client end (so the test can send data / close to drive the resume).
+/// Asserts the receiver is `TrapWaiting` before returning.
+fn setup_recv_parked() -> (Scheduler, erly_symbols::Pid, StdTcpStream) {
+    let bif_table = bif_table_with_inet();
+    let (listener, port) = make_listener(&bif_table);
+    let client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
+    let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
+    let server_sock = match &bif_table
+        .dispatch(accept_ref, std::slice::from_ref(&listener))
+        .expect("accept dispatch")
+        .0
+    {
+        Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+        other => panic!("accept returned non-ok: {other:?}"),
+    };
+
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
+    let r_atoms = AtomTable::default();
+    let (r_mod, r_fun) = call_bif_module(&r_atoms, "recv_proc", "do_recv", 2, "gen_tcp", "recv", 2);
+    let receiver = sched.spawn(
+        r_mod,
+        EntryPoint {
+            function: r_fun,
+            args: vec![server_sock, Term::from(0i64)],
+        },
+        SpawnOpts::default(),
+    );
+
+    // One slot to reach + trap on the recv.
+    for _ in 0..5 {
+        if sched
+            .process_table()
+            .get(&receiver)
+            .map(|p| p.status.clone())
+            == Some(ProcessStatus::TrapWaiting)
+        {
+            break;
+        }
+        sched.run_one();
+    }
+    assert_eq!(
+        sched
+            .process_table()
+            .get(&receiver)
+            .map(|p| p.status.clone()),
+        Some(ProcessStatus::TrapWaiting),
+        "receiver must be parked on the trapping recv before the test proceeds"
+    );
+    (sched, receiver, client)
+}
+
+/// REGRESSION (the silent-corruption blocker): an UNRELATED message arriving for
+/// a recv-trap-parked process must NOT wake it. Before the `TrapWaiting` fix,
+/// the message-wakeup path flipped the process Runnable; it resumed at the
+/// post-call IP with `X[0]` = the placeholder `trap` atom (NOT `{ok, Data}`),
+/// and the real result was silently dropped. This asserts: the process stays
+/// parked through several slots, the unrelated message is buffered (not lost),
+/// and when data finally arrives it resumes with the REAL `{ok, Data}`.
+#[test]
+fn unrelated_message_does_not_wake_trap_parked_process() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let (mut sched, receiver, mut client) = setup_recv_parked();
+
+    // Send an UNRELATED message to the parked receiver (a Phoenix.PubSub
+    // broadcast / gen_server cast shape: an ordinary atom message).
+    let unrelated = Term::atom(erly_symbols::Atom::from_utf8(b"pubsub_broadcast").expect("atom"));
+    assert!(
+        sched.process_table_mut().send(&receiver, unrelated.clone()),
+        "send to a live parked process must succeed"
+    );
+
+    // Drive several slots WITHOUT data: the receiver must STAY trap-parked. The
+    // bug would have flipped it Runnable and resumed it with the `trap` atom.
+    for _ in 0..20 {
+        if let RunResult::Exited(p, _, val) = sched.run_one()
+            && p == receiver
+        {
+            panic!("receiver woke early on an unrelated message and resumed with {val:?}");
+        }
+        assert_eq!(
+            sched
+                .process_table()
+                .get(&receiver)
+                .map(|p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting),
+            "an unrelated message must NOT wake a trap-parked process"
+        );
+    }
+
+    // The unrelated message must be BUFFERED in the receiver's mailbox while it
+    // is parked -- suppressing the wake must not lose the message (a later
+    // `receive` would see it). Checked while still parked, before the process
+    // resumes + exits and leaves the table.
+    let buffered_while_parked = sched
+        .process_table()
+        .get(&receiver)
+        .map(|p| p.mailbox.peek_all().contains(&unrelated))
+        .unwrap_or(false);
+    assert!(
+        buffered_while_parked,
+        "the unrelated message must be buffered in the mailbox while parked, not lost"
+    );
+
+    // Now send real data: the recv driver completes and the receiver resumes
+    // with the REAL {ok, Data}, never the placeholder `trap` atom.
+    client.write_all(b"realdata").expect("client send");
+    client.flush().ok();
+    let result = drive_until_exit(&mut sched, &receiver, 200)
+        .expect("receiver must resume once data arrives");
+    assert_ok_bytes(&result, b"realdata");
+}
+
+/// REGRESSION (b): a monitor DOWN arriving for a trap-parked process must NOT
+/// wake it either (the DOWN-delivery path also flips Waiting -> Runnable). The
+/// process monitors a victim; the victim is killed mid-trap, delivering a DOWN
+/// into the receiver's mailbox. The receiver must stay parked and resume with
+/// the real `{ok, Data}`, with the DOWN buffered.
+#[test]
+fn monitor_down_does_not_wake_trap_parked_process() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let (mut sched, receiver, mut client) = setup_recv_parked();
+
+    // Spawn a victim and have the receiver monitor it (set up the monitor
+    // directly via the table -- the receiver is already parked).
+    let victim = sched.process_table_mut().spawn(SpawnOpts::default());
+    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+    let mref = erly_symbols::Ref::new(node, 0, &[42]).expect("valid ref");
+    sched
+        .process_table_mut()
+        .monitor(&receiver, &victim, mref)
+        .expect("monitor must register");
+
+    // Kill the victim: exit_process delivers a DOWN into the receiver's mailbox
+    // and (pre-fix) would have flipped the trap-parked receiver Runnable.
+    sched.process_table_mut().exit_process(
+        &victim,
+        dreamvm_process::ExitReason::Abnormal(Term::atom(
+            erly_symbols::Atom::from_utf8(b"boom").expect("atom"),
+        )),
+    );
+
+    // Drive several slots without data: the receiver stays trap-parked.
+    for _ in 0..20 {
+        if let RunResult::Exited(p, _, val) = sched.run_one()
+            && p == receiver
+        {
+            panic!("receiver woke early on a monitor DOWN and resumed with {val:?}");
+        }
+        assert_eq!(
+            sched
+                .process_table()
+                .get(&receiver)
+                .map(|p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting),
+            "a monitor DOWN must NOT wake a trap-parked process"
+        );
+    }
+
+    // The DOWN message must be BUFFERED in the mailbox while parked (a 5-tuple
+    // `{'DOWN', Ref, process, Pid, Reason}`), not lost -- checked before resume.
+    let down_buffered = sched
+        .process_table()
+        .get(&receiver)
+        .map(|p| {
+            p.mailbox.peek_all().iter().any(|m| {
+                matches!(&m.0, Repr::Tuple(t) if t.len() == 5
+                    && matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "DOWN"))
+            })
+        })
+        .unwrap_or(false);
+    assert!(
+        down_buffered,
+        "the monitor DOWN must be buffered in the mailbox while parked, not lost"
+    );
+
+    // Real data: the receiver resumes with {ok, Data}, never the `trap` atom.
+    client.write_all(b"afterdown").expect("client send");
+    client.flush().ok();
+    let result = drive_until_exit(&mut sched, &receiver, 200)
+        .expect("receiver must resume once data arrives");
+    assert_ok_bytes(&result, b"afterdown");
+}
+
+/// Failure-path: a `gen_tcp:send` traps and resumes with `ok` through the
+/// scheduler (the send trap path the happy-path accept/recv tests did not
+/// exercise).
+#[test]
+fn blocking_send_traps_and_resumes_ok() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let bif_table = bif_table_with_inet();
+    let (listener, port) = make_listener(&bif_table);
+    let _client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
+    let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
+    let server_sock = match &bif_table
+        .dispatch(accept_ref, std::slice::from_ref(&listener))
+        .expect("accept dispatch")
+        .0
+    {
+        Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+        other => panic!("accept returned non-ok: {other:?}"),
+    };
+
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
+    let s_atoms = AtomTable::default();
+    // do_send/2 receives (Socket, Data) and tail-calls gen_tcp:send/2.
+    let (s_mod, s_fun) = call_bif_module(&s_atoms, "send_proc", "do_send", 2, "gen_tcp", "send", 2);
+    let sender = sched.spawn(
+        s_mod,
+        EntryPoint {
+            function: s_fun,
+            args: vec![
+                server_sock,
+                Term(Repr::Binary(b"hello-from-server".to_vec())),
+            ],
+        },
+        SpawnOpts::default(),
+    );
+
+    let result = drive_until_exit(&mut sched, &sender, 200).expect("send must resume + exit");
+    assert!(
+        matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+        "gen_tcp:send resumes with `ok`, got {result:?}"
+    );
+}
+
+/// Failure-path: a `gen_tcp:connect` traps and resumes with `{ok, Socket}`
+/// through the scheduler (the connect trap path; the outbound leg).
+#[test]
+fn blocking_connect_traps_and_resumes_ok() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    // A real listener accepting in the background (std thread) so the connect
+    // completes.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let _ = listener.accept();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
+
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table_with_inet());
+    let c_atoms = AtomTable::default();
+    // do_connect/3 receives (Host, Port, Opts) and tail-calls gen_tcp:connect/3.
+    let (c_mod, c_fun) = call_bif_module(
+        &c_atoms,
+        "conn_proc",
+        "do_connect",
+        3,
+        "gen_tcp",
+        "connect",
+        3,
+    );
+    let connector = sched.spawn(
+        c_mod,
+        EntryPoint {
+            function: c_fun,
+            args: vec![
+                Term(Repr::Binary(b"127.0.0.1".to_vec())),
+                Term::from(port as i64),
+                Term(Repr::Nil),
+            ],
+        },
+        SpawnOpts::default(),
+    );
+
+    let result = drive_until_exit(&mut sched, &connector, 200).expect("connect must resume + exit");
+    match &result.0 {
+        Repr::Tuple(t) if t.len() == 2 => {
+            assert!(
+                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                "connect resumes with {{ok, Socket}}, got {result:?}"
+            );
+            assert!(
+                matches!(&t[1].0, Repr::Resource(_)),
+                "connect's ok payload is the socket resource"
+            );
+        }
+        other => panic!("connect resumed with an unexpected term: {other:?}"),
+    }
+}
+
+/// Failure-path: a trap that resolves to `{error, Reason}` (the peer closed
+/// mid-recv) resumes the process with that error term through the scheduler --
+/// the error leg, not just the happy `{ok, _}` path.
+#[test]
+fn recv_error_resumes_through_scheduler() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let (mut sched, receiver, client) = setup_recv_parked();
+
+    // Close the client end: the parked recv(S, 0) sees EOF -> {error, closed}.
+    drop(client);
+
+    let result = drive_until_exit(&mut sched, &receiver, 200)
+        .expect("receiver must resume with an error after the peer closes");
+    match &result.0 {
+        Repr::Tuple(t) if t.len() == 2 => {
+            assert!(
+                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                "a peer-close recv resumes with {{error, _}}, got {result:?}"
+            );
+        }
+        other => panic!("recv error resumed with an unexpected term: {other:?}"),
+    }
+}
+
+/// Failure-path: a process killed WHILE trap-parked is cleaned up correctly --
+/// the trap is cancelled, the process exits, and a late driver-task result is
+/// dropped (not mis-delivered to a dead/reused pid). Driven through `run_one`.
+#[test]
+fn exit_while_trap_parked_cancels_trap() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let (mut sched, receiver, _client) = setup_recv_parked();
+    assert!(
+        sched.has_pending_traps(),
+        "a trap must be in flight while the receiver is parked"
+    );
+
+    // Kill the trap-parked receiver. The abnormal exit sets Exiting (the kill
+    // path is unconditional), which the scheduler drives to termination; the
+    // exit cleanup cancels the dangling trap.
+    sched.process_table_mut().exit_process(
+        &receiver,
+        dreamvm_process::ExitReason::Abnormal(Term::atom(
+            erly_symbols::Atom::from_utf8(b"killed").expect("atom"),
+        )),
+    );
+
+    // Drive to Drained: the receiver terminates, the trap is cancelled, and the
+    // registry no longer reports a pending trap (so the daemon would not
+    // active-spin on a phantom trap).
+    for _ in 0..50 {
+        if let RunResult::Drained = sched.run_one() {
+            break;
+        }
+    }
+    assert!(
+        sched.process_table().get(&receiver).is_none()
+            || matches!(
+                sched
+                    .process_table()
+                    .get(&receiver)
+                    .map(|p| p.status.clone()),
+                Some(ProcessStatus::Exited)
+            ),
+        "the killed trap-parked receiver must be gone from the table"
+    );
+    assert!(
+        !sched.has_pending_traps(),
+        "the trap of an exited process must be cancelled (no phantom pending trap)"
+    );
+}
+
+/// THE no-wedge proof: a process parked on a trapping `gen_tcp:accept` does not
+/// block the scheduler; a second process runs to completion while it waits, and
+/// the parked process resumes with `{ok, Socket}` only once a client connects.
+#[test]
+fn blocking_accept_parks_and_concurrent_process_runs() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let bif_table = bif_table_with_inet();
+    let (listener, port) = make_listener(&bif_table);
+
+    let atom_table = AtomTable::default();
+    let mut sched = Scheduler::new(atom_table, bif_table_with_inet());
+
+    // The acceptor: `accept_loop:do_accept(L) -> gen_tcp:accept(L).`
+    let acc_atoms = AtomTable::default();
+    let (acc_mod, acc_fun) = call_bif_module(
+        &acc_atoms,
+        "accept_loop",
+        "do_accept",
+        1,
+        "gen_tcp",
+        "accept",
+        1,
+    );
+    let acceptor = sched.spawn(
+        acc_mod,
+        EntryPoint {
+            function: acc_fun,
+            args: vec![listener],
+        },
+        SpawnOpts::default(),
+    );
+
+    // The concurrent worker: exits cleanly in one slot.
+    let w_atoms = AtomTable::default();
+    let (w_mod, w_fun) = worker_module(&w_atoms, "worker");
+    let worker = sched.spawn(
+        w_mod,
+        EntryPoint {
+            function: w_fun,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Drive a bounded number of slots WITHOUT a client connected. The acceptor
+    // must trap+park; the worker must exit. If the blocking BIF had wedged the
+    // scheduler thread (the v0.4 `block_on` bug), this loop would hang forever
+    // inside the first accept slot and the worker would never run.
+    let mut worker_exited = false;
+    for _ in 0..50 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, val) if pid == worker => {
+                worker_exited = true;
+                assert_eq!(val, Term::from(99i64), "worker returns its constant");
+            }
+            RunResult::Drained => break,
+            _ => {}
+        }
+        // The acceptor is parked (Waiting) the whole time -- never wedging.
+        if let Some(p) = sched.process_table().get(&acceptor) {
+            assert_ne!(
+                p.status,
+                ProcessStatus::Running,
+                "acceptor must not be stuck Running (would mean a wedge)"
+            );
+        }
+    }
+
+    assert!(
+        worker_exited,
+        "the concurrent worker MUST run to completion while the acceptor is \
+         parked on accept -- this is the no-wedge proof"
+    );
+    assert_eq!(
+        sched
+            .process_table()
+            .get(&acceptor)
+            .map(|p| p.status.clone()),
+        Some(ProcessStatus::TrapWaiting),
+        "acceptor must be PARKED on the trapping accept, not running or exited"
+    );
+
+    // Now connect a client. The accept's driver task completes, the scheduler
+    // drains the trap, and the acceptor resumes with `{ok, Socket}`.
+    let mut client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
+    client.write_all(b"hi").ok();
+
+    let mut acceptor_result = None;
+    for _ in 0..200 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, val) if pid == acceptor => {
+                acceptor_result = Some(val);
+                break;
+            }
+            RunResult::Drained => {
+                // Parked on the trap; give the driver task a moment, then loop.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            _ => {}
+        }
+    }
+
+    let result = acceptor_result.expect("acceptor must resume + exit after a client connects");
+    match &result.0 {
+        Repr::Tuple(t) if t.len() == 2 => {
+            assert!(
+                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                "accept must resume with {{ok, Socket}}, got {result:?}"
+            );
+            assert!(
+                matches!(&t[1].0, Repr::Resource(_)),
+                "the resumed accept result's second element is the socket resource"
+            );
+        }
+        other => panic!("accept resumed with an unexpected term: {other:?}"),
+    }
+}
+
+/// A blocking `gen_tcp:recv` on a connected socket parks; the connected client
+/// only sends data later, and the process resumes with `{ok, Data}` -- proving
+/// the recv (HTTP request leg) trap path end-to-end, with a concurrent worker.
+#[test]
+fn blocking_recv_parks_until_data_arrives() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let bif_table = bif_table_with_inet();
+    let (listener, port) = make_listener(&bif_table);
+
+    // Accept a connection synchronously here (off-slot: current_pid is None, so
+    // the BIF runs synchronously) once a client connects, to get a server-side
+    // socket resource for the recv test.
+    let mut client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
+    let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
+    let server_sock = {
+        let res = bif_table
+            .dispatch(accept_ref, std::slice::from_ref(&listener))
+            .expect("accept dispatch");
+        match &res.0 {
+            Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
+            other => panic!("accept returned non-ok: {other:?}"),
+        }
+    };
+
+    let atom_table = AtomTable::default();
+    let mut sched = Scheduler::new(atom_table, bif_table_with_inet());
+
+    // Receiver process: `recv_proc:do_recv(S) -> gen_tcp:recv(S, 0).`
+    let r_atoms = AtomTable::default();
+    // do_recv/2 receives (Socket, Length) as entry args and tail-uses both for
+    // gen_tcp:recv/2; the function arity must match its 2 entry args.
+    let (r_mod, r_fun) = call_bif_module(&r_atoms, "recv_proc", "do_recv", 2, "gen_tcp", "recv", 2);
+    // recv/2 takes (Socket, Length); load both as entry args.
+    let receiver = sched.spawn(
+        r_mod,
+        EntryPoint {
+            function: r_fun,
+            args: vec![server_sock, Term::from(0i64)],
+        },
+        SpawnOpts::default(),
+    );
+
+    // The worker keeps the scheduler honest: it must run while recv is parked.
+    let w_atoms = AtomTable::default();
+    let (w_mod, w_fun) = worker_module(&w_atoms, "worker");
+    let worker = sched.spawn(
+        w_mod,
+        EntryPoint {
+            function: w_fun,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Drive without sending: recv parks, worker exits.
+    let mut worker_exited = false;
+    for _ in 0..50 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == worker => worker_exited = true,
+            RunResult::Drained => break,
+            _ => {}
+        }
+    }
+    assert!(worker_exited, "worker runs while recv is parked");
+    assert_eq!(
+        sched
+            .process_table()
+            .get(&receiver)
+            .map(|p| p.status.clone()),
+        Some(ProcessStatus::TrapWaiting),
+        "receiver must be parked on the trapping recv"
+    );
+
+    // Send data; the recv driver completes and the receiver resumes.
+    client.write_all(b"payload").expect("client send");
+    client.flush().ok();
+
+    let mut recv_result = None;
+    for _ in 0..200 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, val) if pid == receiver => {
+                recv_result = Some(val);
+                break;
+            }
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(5)),
+            _ => {}
+        }
+    }
+
+    let result = recv_result.expect("receiver must resume after data arrives");
+    match &result.0 {
+        Repr::Tuple(t) if t.len() == 2 => {
+            assert!(
+                matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                "recv resumes with {{ok, Data}}, got {result:?}"
+            );
+            assert!(
+                matches!(&t[1].0, Repr::Binary(b) if b == b"payload"),
+                "recv must deliver the bytes the client sent"
+            );
+        }
+        other => panic!("recv resumed with an unexpected term: {other:?}"),
+    }
+}
+
+/// Many acceptor processes (the Thousand-Island shape) all parked on
+/// `gen_tcp:accept` at once do NOT wedge the VM: a concurrent worker still runs
+/// to completion. This is the G1b-relevant proof in miniature -- 100 acceptors,
+/// none of which can complete (no client connects), yet the scheduler stays
+/// live and drains every other process.
+#[test]
+fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let bif_table = bif_table_with_inet();
+    let (listener, _port) = make_listener(&bif_table);
+
+    let atom_table = AtomTable::default();
+    let mut sched = Scheduler::new(atom_table, bif_table_with_inet());
+
+    // Spawn 100 acceptor processes, each looping a single blocking accept.
+    let mut acceptors = Vec::new();
+    for i in 0..100 {
+        let atoms = AtomTable::default();
+        let (m, f) = call_bif_module(
+            &atoms,
+            &format!("acc_{i}"),
+            "do_accept",
+            1,
+            "gen_tcp",
+            "accept",
+            1,
+        );
+        let pid = sched.spawn(
+            m,
+            EntryPoint {
+                function: f,
+                args: vec![listener.clone()],
+            },
+            SpawnOpts::default(),
+        );
+        acceptors.push(pid);
+    }
+
+    // A worker that must still complete despite 100 parked acceptors.
+    let w_atoms = AtomTable::default();
+    let (w_mod, w_fun) = worker_module(&w_atoms, "worker");
+    let worker = sched.spawn(
+        w_mod,
+        EntryPoint {
+            function: w_fun,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Drive to Drained (all acceptors parked, worker exited). A wedge would hang
+    // forever in the first accept slot; a bounded loop reaching Drained proves
+    // the scheduler stayed live.
+    let mut worker_exited = false;
+    let mut reached_drained = false;
+    for _ in 0..500 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == worker => worker_exited = true,
+            RunResult::Drained => {
+                reached_drained = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        worker_exited,
+        "the worker MUST complete with 100 acceptors parked on accept"
+    );
+    assert!(
+        reached_drained,
+        "the scheduler MUST reach Drained (all acceptors parked) -- not wedge"
+    );
+    // Every acceptor is parked, none Running or exited.
+    for pid in &acceptors {
+        assert_eq!(
+            sched.process_table().get(pid).map(|p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting),
+            "each acceptor must be parked on its trapping accept"
+        );
+    }
+}

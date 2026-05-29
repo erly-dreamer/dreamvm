@@ -486,6 +486,34 @@ pub enum InterpError {
         /// the absolute deadline as `now_ms() + timeout_ms`.
         timeout_ms: u64,
     },
+
+    /// The process called a blocking I/O BIF that trapped (K1): the BIF spawned
+    /// a tokio task to drive the async operation and registered its result
+    /// channel in `dreamvm_resources::async_bif`, then signalled this trap via
+    /// the trap-intent thread-local rather than blocking the scheduler thread.
+    ///
+    /// The scheduler parks the process in the DISTINCT `ProcessStatus::TrapWaiting`
+    /// state -- NOT `Waiting`. Unlike a `receive`-parked process (which must wake
+    /// on any message), a trap-parked process must wake ONLY when its async op
+    /// completes: its IP is already advanced past the call and `X[0]` holds a
+    /// placeholder, so a message/signal/monitor-DOWN arriving mid-trap must not
+    /// resume it (that would yield the placeholder instead of the real result).
+    /// When the op completes, `resume_completed_traps` writes the result into
+    /// `X[0]` and resumes at `resume_ip`. See `docs/design/03-concurrency-run-loop.md`.
+    ///
+    /// `resume_ip` is the instruction *after* the `CallExt`/`CallExtOnly` that
+    /// invoked the trapping BIF -- the same offset a synchronous BIF would
+    /// advance to, so on resume the process continues exactly as if the BIF had
+    /// returned its value directly.
+    ///
+    /// This is DREAM's analogue of OTP's `ERTS_BIF_YIELD` / trap convention
+    /// (`erts/emulator/beam/bif.h`): a BIF that cannot complete in one slice
+    /// sets up a continuation and yields the scheduler.
+    #[error("process trapped on async BIF (resume ip: {resume_ip})")]
+    Trapped {
+        /// Instruction pointer to resume at when the async operation completes.
+        resume_ip: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -2561,6 +2589,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         Some(bif_ref) => {
                             let args: Vec<Term> =
                                 (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                            // K3: charge the BIF's declared reduction cost,
+                            // scaled per policy (the same formula the `#[bif]`
+                            // macro applies). OTP's `BUMP_REDS` charges a BIF's
+                            // reductions whether it succeeds or raises, so the
+                            // charge precedes the result match. A direct
+                            // `BifTable::dispatch` BIF previously cost only the 1
+                            // reduction of the `CallExt` opcode regardless of its
+                            // declared cost; this makes a heavy BIF (e.g.
+                            // `ets:select/3`, whose cost is now proportional to
+                            // table size -- B5) actually pace the scheduler.
+                            let bif_cost =
+                                bif_table.entry_view(bif_ref).map(|v| v.cost).unwrap_or(0);
+                            let scaled_cost = bif_cost
+                                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                                .unwrap_or(0);
+                            process.charge_reductions(scaled_cost);
                             match bif_table.dispatch(bif_ref, &args) {
                                 Ok(result) => {
                                     process.x_regs[0] = result;
@@ -2568,6 +2613,21 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // pushed, so advance past the call_ext like any
                                     // other expression-yielding opcode.
                                     process.ip += 1;
+                                    // K1 trap check: a blocking I/O BIF (gen_tcp /
+                                    // ssl accept/recv/send) does NOT block the
+                                    // scheduler thread. It spawns a driver task,
+                                    // registers the result channel, and sets the
+                                    // trap-intent flag. If set, the `result` above
+                                    // is a placeholder; park the process here and
+                                    // resume at the post-call IP when the async op
+                                    // completes (the scheduler writes the real
+                                    // result into X[0] on resume). OTP analogue:
+                                    // `ERTS_BIF_YIELD` / trap (`bif.h`).
+                                    if dreamvm_resources::async_bif::take_pending_trap() {
+                                        return Err(InterpError::Trapped {
+                                            resume_ip: process.ip,
+                                        });
+                                    }
                                     // A.3 yield/0 hookup: `erlang:yield/0` is a pure
                                     // BIF that returns `true`; its scheduler effect
                                     // (force a reschedule) cannot be expressed inside
@@ -2680,6 +2740,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             let args: Vec<Term> = (0..arg_count)
                                                 .map(|i| process.x_regs[i].clone())
                                                 .collect();
+                                            // K3 (B5): the `select`/`match` scan
+                                            // family does O(n) work over the table
+                                            // ignoring `Limit` as a work bound, so
+                                            // charge reductions proportional to the
+                                            // table's object count. A `select` over
+                                            // a large Presence/Tracker table can no
+                                            // longer monopolise a slot silently.
+                                            // Captured before dispatch since some
+                                            // ops mutate the table (select_delete).
+                                            let scan_cost = if is_ets_scan_family(func_name) {
+                                                args.first()
+                                                    .and_then(|tid| ets.item_count_of(tid))
+                                                    .map(|n| n.min(u32::MAX as u64) as u32)
+                                                    .unwrap_or(0)
+                                            } else {
+                                                0
+                                            };
                                             let caller_erl = process.pid.inner().clone();
                                             match ctx.ets_bif_table.unwrap().dispatch(
                                                 ets_idx,
@@ -2689,6 +2766,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             ) {
                                                 Ok(result) => {
                                                     process.x_regs[0] = result;
+                                                    let scaled = scan_cost
+                                                        .saturating_mul(
+                                                            P::COST_MULTIPLIER_NUMERATOR,
+                                                        )
+                                                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                                                        .unwrap_or(0);
+                                                    process.charge_reductions(scaled);
                                                     process.ip += 1;
                                                 }
                                                 Err(exc) => {
@@ -3168,6 +3252,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         Some(bif_ref) => {
                             let args: Vec<Term> =
                                 (0..arg_count).map(|i| process.x_regs[i].clone()).collect();
+                            // K3: charge the BIF's declared reduction cost (see the
+                            // CallExt arm). OTP charges BIF reductions on both the
+                            // call and tail-call forms.
+                            let bif_cost =
+                                bif_table.entry_view(bif_ref).map(|v| v.cost).unwrap_or(0);
+                            let scaled_cost = bif_cost
+                                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                                .unwrap_or(0);
+                            process.charge_reductions(scaled_cost);
                             match bif_table.dispatch(bif_ref, &args) {
                                 Ok(result) => {
                                     process.x_regs[0] = result;
@@ -3181,16 +3275,49 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     {
                                         process.fcalls = 0;
                                     }
-                                    // Tail call: do not push a return frame; pop the
-                                    // current one (same as Return).
+                                    // K1 trap check (tail-call form). A trapping
+                                    // blocking BIF set the trap-intent flag; the
+                                    // `result` above is a placeholder. A tail call
+                                    // has no follow-on instruction in this frame --
+                                    // on resume it returns to the *caller*. So pop
+                                    // the return frame (as a normal tail-call would),
+                                    // then surface `Trapped` with the caller's resume
+                                    // IP. The scheduler writes the real BIF result
+                                    // into X[0] before resuming, so the caller
+                                    // observes the value the tail call produced.
+                                    let trap = dreamvm_resources::async_bif::take_pending_trap();
                                     match process.call_stack.pop() {
                                         Some(frame) => {
                                             process.ip = frame.return_ip;
                                             if let Some(cm) = frame.return_module {
                                                 cur_module = cm;
                                             }
+                                            if trap {
+                                                return Err(InterpError::Trapped {
+                                                    resume_ip: process.ip,
+                                                });
+                                            }
                                         }
-                                        None => return Ok(process.x_regs[0].clone()),
+                                        None => {
+                                            // Empty call stack: the trapping BIF is
+                                            // the process's entire body (a top-level
+                                            // `gen_tcp:accept(L)` with nothing after
+                                            // it). There is no caller frame to resume
+                                            // into. This shape does not occur on the
+                                            // acceptance path -- real acceptor loops
+                                            // call the blocking BIF from inside a
+                                            // function body (the CallExt arm), not as
+                                            // a bare top-level tail call -- so rather
+                                            // than fabricate a synthetic continuation,
+                                            // fail fast per resilience.md. A future
+                                            // need can add a top-level resume frame.
+                                            if trap {
+                                                return Err(InterpError::UnsupportedInstruction {
+                                                    name: "trap_from_top_level_tail_call",
+                                                });
+                                            }
+                                            return Ok(process.x_regs[0].clone());
+                                        }
                                     }
                                 }
                                 Err(exc) => {
@@ -5007,6 +5134,15 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             Ok(result) => {
                                 process.x_regs[0] = result;
                                 process.ip += 1;
+                                // K1 trap check: `apply/3` into a blocking I/O BIF
+                                // (e.g. a gen_server proxying gen_tcp:recv) parks
+                                // and resumes at the post-apply IP. See the CallExt
+                                // arm for the convention.
+                                if dreamvm_resources::async_bif::take_pending_trap() {
+                                    return Err(InterpError::Trapped {
+                                        resume_ip: process.ip,
+                                    });
+                                }
                             }
                             Err(exc) => raise_exc!(exc),
                         }
@@ -5116,6 +5252,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             Ok(result) => {
                                 process.x_regs[0] = result;
                                 process.ip += 1;
+                                // K1 trap check (apply_last form). BIFs return
+                                // inline (no frame popped here), so resume at the
+                                // post-apply IP exactly like the Apply arm.
+                                if dreamvm_resources::async_bif::take_pending_trap() {
+                                    return Err(InterpError::Trapped {
+                                        resume_ip: process.ip,
+                                    });
+                                }
                             }
                             Err(exc) => raise_exc!(exc),
                         }
@@ -5432,6 +5576,27 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
         }
     }
+}
+
+/// Whether an `ets:*` function is part of the full-table-scan family, whose
+/// reduction cost (K3 / B5) is charged proportional to the table's object count.
+///
+/// These are the `select`/`match` traversals that walk every object (DREAM does
+/// the whole match in one slice, ignoring `Limit` as a work bound), so without a
+/// size-proportional charge a scan over a large table monopolises its scheduler
+/// slot. OTP `db_select` bumps reductions per matched row and traps on a budget
+/// (`erl_db.c`); DREAM approximates with an up-front charge of the scan size.
+fn is_ets_scan_family(func_name: &str) -> bool {
+    matches!(
+        func_name,
+        "select"
+            | "select_count"
+            | "select_delete"
+            | "select_replace"
+            | "match"
+            | "match_object"
+            | "match_delete"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -10832,5 +10997,116 @@ mod tests {
         assert_eq!(float_of_term(&Term::from(7i64)), Some(7.0));
         assert_eq!(float_of_term(&Term::from(2.5f64)), Some(2.5));
         assert_eq!(float_of_term(&Term::nil()), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // K3: per-BIF reduction cost charging
+    // -----------------------------------------------------------------------
+
+    /// A BIF body returning a constant; used to register a known-cost ext BIF.
+    fn bif_returns_ok(_args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
+        Ok(Term::atom(
+            erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
+        ))
+    }
+
+    /// K3: a BIF's declared reduction cost is charged to `fcalls` on dispatch.
+    ///
+    /// Before K1/K3 a `BifTable::dispatch` BIF cost only the single reduction of
+    /// the `CallExt` opcode regardless of its declared cost, so a heavy BIF
+    /// (e.g. `ets:select` over a large table) never paced the scheduler. This
+    /// registers an ext BIF with a known cost, calls it through the dispatch
+    /// loop, and asserts `fcalls` dropped by the CallExt's own cost plus the
+    /// BIF's declared cost.
+    #[test]
+    fn bif_cost_is_charged_to_reductions() {
+        use dreamvm_ir::ExtFunc;
+
+        let atom_table = make_atom_table();
+        let mut bif_table = BifTable::new();
+        const HEAVY_COST: u32 = 137;
+        bif_table.extend(std::iter::once((
+            "costtest",
+            "heavy",
+            0u32,
+            HEAVY_COST,
+            bif_returns_ok as dreamvm_bif_erlang::BifFn,
+        )));
+
+        let mod_idx = atom_table.intern("k3mod").unwrap();
+        let fun_idx = atom_table.intern("go").unwrap();
+        let callee_mod = atom_table.intern("costtest").unwrap();
+        let callee_fun = atom_table.intern("heavy").unwrap();
+
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::CallExt {
+                arity: 0,
+                dest: ExtFunc {
+                    module: callee_mod,
+                    function: callee_fun,
+                    arity: 0,
+                },
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0);
+        let module = DreamModule {
+            name: mod_idx,
+            functions: vec![dreamvm_ir::FunctionIr {
+                name: fun_idx.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        };
+
+        let mut process = Process::new(test_pid());
+        process.ip = 0;
+        let budget = process.fcalls;
+        // preemptible = false: we want to observe the charge without the
+        // reduction-boundary yield interfering.
+        let result = dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, None, false)
+            .expect("heavy BIF call must succeed");
+        assert_eq!(
+            result,
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+        );
+
+        // Reductions consumed: the Label (cost 1), the CallExt opcode (cost 1),
+        // the BIF's declared cost, and the Return (cost 1). The exact opcode
+        // costs are uniform 1 under LatencyPolicy; assert the BIF cost dominates
+        // and the total charge is at least the BIF cost.
+        let consumed = budget - process.fcalls;
+        assert!(
+            consumed >= HEAVY_COST as i32,
+            "the BIF's declared cost ({HEAVY_COST}) must be charged: consumed {consumed}"
+        );
+        assert!(
+            consumed <= HEAVY_COST as i32 + 8,
+            "consumed ({consumed}) should be the BIF cost plus a few uniform-cost \
+             opcodes, not wildly more"
+        );
+    }
+
+    /// K3 (B5): the ETS scan family is classified for size-proportional charging.
+    #[test]
+    fn ets_scan_family_classification() {
+        for f in [
+            "select",
+            "select_count",
+            "select_delete",
+            "select_replace",
+            "match",
+            "match_object",
+            "match_delete",
+        ] {
+            assert!(is_ets_scan_family(f), "{f} is a scan-family op");
+        }
+        for f in ["new", "insert", "lookup", "delete", "first", "info"] {
+            assert!(!is_ets_scan_family(f), "{f} is NOT a scan-family op");
+        }
     }
 }

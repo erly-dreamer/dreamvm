@@ -178,6 +178,20 @@ impl EtsRegistry {
         Err(EtsError::NoSuchTable)
     }
 
+    /// Number of objects in the table identified by `tid_term`, or `None` if the
+    /// table does not exist.
+    ///
+    /// K3: the interpreter charges `ets:select`/`match`-family reductions
+    /// proportional to this count (the scan family does O(n) work over the
+    /// table). OTP's `db_select` traps and `BUMP_REDS` per matched row
+    /// (`erl_db.c` `ets_select_trap_1` / the `DB_BIF_*` reduction bumps); DREAM
+    /// charges the scan size up front since it does the full match in one slice.
+    pub fn item_count_of(&self, tid_term: &Term) -> Option<u64> {
+        let arc = self.resolve(tid_term).ok()?;
+        let table = arc.read().ok()?;
+        Some(table.item_count())
+    }
+
     // -----------------------------------------------------------------------
     // ets:delete/1 -- destroy a table
     // -----------------------------------------------------------------------

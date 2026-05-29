@@ -65,6 +65,9 @@ mod atoms;
 mod dispatch;
 mod resource;
 mod tcp;
+mod trap;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use resource::{ListenerState, SocketState};
+// The K1 blocking-I/O trap helper, shared with `dreamvm-bif-ssl`.
+pub use trap::trap_io;

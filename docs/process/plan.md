@@ -36,10 +36,11 @@ by that task list. This block is a periodic snapshot.
   review.
 - **Remaining:** B2 (config), C4 (nodedown + creation-word follow-up), C5
   (TLS dist), C6/C7 (host-runtime + pg host -- consume ERLY-1), D2/D3 (hot
-  reload 2PC + canary), K1 (reductions/trapping), B3b (logger boot MFAs +
+  reload 2PC + canary), B3b (logger boot MFAs +
   metadata read-path), A8 (async-IO idle-poll/leak hardening), H1 (hygiene),
   G1/G2 (3-node acceptance + smoke personas), Z1-Z6 (CLI, CBOR crashdump,
-  oracle pass, perf, readiness walks, tag).
+  oracle pass, perf, readiness walks, tag). K1 (run-loop + reductions/trapping)
+  landed.
 - **Discovered mid-flight:** A7 (active socket->mailbox delivery -- hard
   blocker, landed), A8/B3b (tracked above). The C2 creation-word follow-up
   landed as C4b (EPMD-assigned creation adopted into the handshake identity);
@@ -180,10 +181,36 @@ D-tier (code loading + reload):
   processes + a WebSocket). B1b merge seam: the single additive process field.
 
 K-tier:
-- **K1** -- reduction-accounting sub-project as one unit (per-BIF
-  costs, fcalls carry-forward, GC charge, BIF trapping convention,
-  JIT fcalls decrement; folds the long-HO-BIF/`apply_fun` trampoline
-  + closure-recursion cap).
+- **K1** -- the unified single-scheduler node run-loop + reduction-accounting
+  sub-project as one unit. [landed] Delivered as one design unit
+  (`docs/design/03-concurrency-run-loop.md`):
+  - **BIF trap-and-resume.** New L5 registry `dreamvm_resources::async_bif`: a
+    blocking I/O BIF (`gen_tcp`/`ssl` accept/recv/send/connect) spawns a tokio
+    driver task + arms a result channel + flags a trap instead of `block_on`-ing
+    the single scheduler thread. The interp surfaces `InterpError::Trapped`
+    (CallExt/CallExtOnly/Apply/ApplyLast sites); `run_one` parks the caller and
+    `resume_completed_traps` writes the result into `X[0]` + unparks it (the
+    A4/A7 substrate). The inet/ssl resource tables moved thread-local ->
+    `OnceLock<Mutex<HashMap>>` so the worker-thread driver can register sockets;
+    `trap_io` is shared from `dreamvm-bif-inet` to `dreamvm-bif-ssl`.
+  - **Combined node drive loop.** `daemon_cmd::run_until_signal` is now the
+    event-driven loop: interleaves a bounded batch of `scheduler.run_one()`
+    (reductions; drains traps/sockets/timers each slot) with dist accept/poll,
+    blocking on the next event when idle (no busy-spin) and yielding briefly
+    when BEAM work or a trap is in flight. Localized to the daemon (no
+    `node.rs` edits) -- the deep version of the C8/C9/#53 daemon-loop siblings.
+  - **Reduction accounting (K3).** Per-BIF declared-cost charging at the interp
+    dispatch sites (policy-scaled, `#[bif]`-macro formula) and ETS-scan-family
+    charging proportional to table size (B5). JIT `fcalls` decrement left to
+    Z4/perf (documented deferral -- the JIT crate already reserves the field and
+    documents the per-shim-overhead reason for not decrementing).
+  - **Proof (real fixtures, no mocks):** `dreamvm-sched/tests/async_bif_trap.rs`
+    -- a blocking accept parks while a worker runs; recv parks until data; 100
+    parked acceptors do not wedge the VM (the G1b-relevant proof).
+  - Long-HO-BIF / `apply_fun` trampoline: the `apply_fun` re-entry already
+    exists (A1c); the trap convention covers the blocking-yield case it could
+    not. A standalone closure-recursion-depth cap was not needed on the
+    acceptance path and is deferred with the JIT fcalls item.
 
 G-tier (headline):
 - **G1a** -- 3-OS-process acceptance harness + cluster-formation/crash-handling

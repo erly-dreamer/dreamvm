@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer)
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -465,6 +465,52 @@ process correctness fixture with C BEAM differential).
   exited owner is dropped (OTP semantics). The port-owner pid is resolved from
   the recorded numeric id by scanning `iter_pids` (no by-id index at v0.4).
   Covered by `dreamvm-sched/tests/async_io_delivery.rs`.
+
+- **Blocking-I/O BIF trap/resume (K1).** `run_one` gains an
+  `InterpError::Trapped { resume_ip }` arm: a process that called a blocking
+  I/O BIF (`gen_tcp:accept/recv/send`, `ssl:*`) is parked in the **distinct
+  `ProcessStatus::TrapWaiting` state** (NOT `Waiting`) with its IP set to
+  `resume_ip` -- it does NOT `block_on` and wedge the scheduler thread.
+  `TrapWaiting` is load-bearing: trap-park and receive-park have OPPOSITE wakeup
+  semantics. A receive-parked process must wake on any message; a trap-parked
+  process must NOT (its IP is past the call, X[0] is a placeholder, so a
+  message/signal/DOWN arriving mid-trap would resume it with the placeholder
+  `trap` atom instead of the real `{ok, _}` -- a silent corruption squarely on
+  the G1b path). Every Waiting -> Runnable wake (the message/signal-wakeup
+  drains, `drain_table_signal_wakeups`, `deliver_to_mailbox`, and the
+  `dreamvm-process` link/monitor/exit paths) gates on `== Waiting`, so
+  `TrapWaiting` is skipped structurally -- the message is still DELIVERED to the
+  mailbox, only the premature wake is suppressed. The SOLE exit is
+  `resume_completed_traps()`, run at the top of each slot (beside
+  `deliver_async_io_messages`): it first **reaps** traps whose owner is no
+  longer `TrapWaiting` (`async_bif::retain`) -- a process that exited via any
+  path (signal kill, table exit, node sweep) whose driver task may never
+  complete, so no phantom pending trap lingers (which would keep the node loop
+  active-yielding) -- then drains `async_bif::drain()` and, for every trap whose
+  driver task finished AND owner is still `TrapWaiting`, writes the result into
+  `X[0]` and transitions it Runnable (the A4 contract). `set_current_pid` /
+  `clear_current_pid` bracket the per-slot dispatch so a trapping BIF body can
+  recover its own pid to arm its trap. An abnormal kill still terminates a
+  trap-parked process (the kill path sets `Exiting`; the dispatch's reduction-
+  boundary signal drain fires the kill at resume before the placeholder matters)
+  and `close_owned_ports` cancels its trap; the `retain` reap is the robust
+  backstop for any exit path. `has_pending_traps()` lets the node drive loop
+  tell an idle node from one awaiting async I/O. Full convention:
+  `docs/design/03-concurrency-run-loop.md`. The `NodeTerminated` early returns +
+  `apply_app_master_exit_policy` calls (B1b) are preserved in every exit
+  sub-branch. Covered by `dreamvm-sched/tests/async_bif_trap.rs` (real localhost
+  sockets: accept/recv/send/connect trap + resume; an unrelated message and a
+  monitor DOWN do NOT wake a trap-parked recv -- it stays parked + resumes with
+  the real `{ok, Data}`, message buffered; `{error, closed}` resume; exit-while-
+  parked cancels the trap; 100 parked acceptors do not wedge).
+
+- **Reduction accounting (K3).** Per-instruction cost (uniform 1 under
+  `LatencyPolicy`) was already charged; K1 adds **per-BIF** charging at the
+  interp dispatch sites (the BIF's declared `cost`, policy-scaled via the same
+  `COST_MULTIPLIER` formula the `#[bif]` macro uses) and **ETS-scan** charging
+  proportional to table size for the `select`/`match` family (B5; the scan does
+  O(n) work ignoring `Limit`). See the design doc for the model and the JIT
+  `fcalls`-decrement deferral.
 
 - **Signal wakeup path** (E2, v0.3). `Scheduler::run_one` now drains
   `proc_ctx.signal_wakeups` after the message-wakeup drain. Any Waiting

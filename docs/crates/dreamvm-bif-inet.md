@@ -4,7 +4,8 @@ Status: ready
 Milestone: v0.4 (A6); post-v0.4 audit (iodata send, atom/tuple addresses,
   service-name port atoms, live peername/sockname, recv drain); v0.5 A6
   follow-ups (controlling_process/2, read/write half split, drop-on-drop close,
-  async DNS)
+  async DNS); v0.5 K1 (blocking BIFs trap instead of block_on; shared `trap_io`;
+  global resource tables)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -85,16 +86,30 @@ uses `tokio::net` or an erly adapter.
 
 ## Implementation notes (A6)
 
-- **Blocking stance.** All async I/O uses `Handle::current().block_on(...)`.
-  Full trap-resume (yielding back to the scheduler) is deferred to v0.5.
+- **Blocking stance (v0.5 K1: now trap, not block_on).** The wait-for-peer
+  BIFs -- `accept/1,2`, `recv/2,3`, `send/2`, `connect/3` -- now **trap** via
+  `trap::trap_io` (re-exported as `dreamvm_bif_inet::trap_io`, shared with
+  `dreamvm-bif-ssl`): the BIF spawns a tokio driver task for its I/O future,
+  registers the result channel in `dreamvm_resources::async_bif`, flags the
+  trap, and returns a placeholder. The scheduler parks the caller and resumes it
+  with the result. The non-waiting BIFs (`listen`, `close`, `peername`,
+  `sockname`, `port`) stay synchronous `block_on` -- they do not wait on a peer.
+  Off a scheduler slot (`async_bif::current_pid` is `None`: unit tests / HO-BIF
+  re-entry) `trap_io` falls back to `block_on`. Convention:
+  `docs/design/03-concurrency-run-loop.md`.
 - **Arc-clone bridging.** `Resource<T>::with_value` gives `&T` inside a
   closure. Futures borrowing `&T` cannot escape. `ListenerState` and
   `SocketState` expose `clone_inner()` which clones the inner
-  `Arc<Mutex<...>>`, allowing async I/O to be driven outside the closure.
-- **Thread-local resource tables.** `LISTENER_TABLE` and `SOCKET_TABLE`
-  are `thread_local!` `HashMap<usize, Resource<T>>` keyed by
-  `ResourceRef::as_ptr()`. At v0.5 these become a typed `ResourceTable`
-  API in `dreamvm-resources`.
+  `Arc<Mutex<...>>`, allowing async I/O to be driven outside the closure (now
+  inside the trap driver task).
+- **Process-global resource tables (v0.5 K1).** `LISTENER_TABLE` and
+  `SOCKET_TABLE` are now `OnceLock<Mutex<HashMap<usize, Resource<T>>>>` (were
+  `thread_local!`). The trap driver task runs on a tokio worker thread, not the
+  scheduler thread, and must register the accepted/connected socket + build the
+  `{ok, Socket}` result itself; a thread-local table is invisible to it. This is
+  the `Arc<Mutex<...>>` migration the prior note anticipated for multi-threaded
+  scheduling. A typed `ResourceTable` API in `dreamvm-resources` remains the
+  future cleanup.
 - **BIF dispatch.** `BIF_REGISTRY: &[BifEntry]` + `BifTable` +
   `BifResolver` trait in `dispatch.rs`. 13 shim functions, one per BIF.
 

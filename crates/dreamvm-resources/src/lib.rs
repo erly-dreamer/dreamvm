@@ -43,6 +43,7 @@
 //!
 //! `docs/crates/dreamvm-resources.md`.
 
+pub mod async_bif;
 mod erased;
 mod error;
 mod resource;

@@ -51,11 +51,12 @@
 //! - `ssl:setopts/2`:           `lib/ssl/src/ssl.erl:setopts/2`
 //! - `ssl:getopts/2`:           `lib/ssl/src/ssl.erl:getopts/2`
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
 use dreamvm_resources::Resource;
@@ -75,6 +76,8 @@ use crate::resource::{
     TlsListenerState, TlsSocketState, spawn_tls_socket_reader, tls_listener_accept,
     tls_listener_close, tls_socket_close, tls_socket_peercert, tls_socket_recv, tls_socket_send,
 };
+// K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
+use dreamvm_bif_inet::trap_io;
 
 // ---------------------------------------------------------------------------
 // Resource tables (v0.4 bridging pattern)
@@ -83,35 +86,60 @@ use crate::resource::{
 // Mirrors the thread-local table pattern from `dreamvm-bif-inet::tcp`.
 // At v0.5 a proper typed-downcast API in `dreamvm-resources` will replace this.
 
-thread_local! {
-    static TLS_LISTENER_TABLE: RefCell<HashMap<usize, Resource<TlsListenerState>>> =
-        RefCell::new(HashMap::new());
-    static TLS_SOCKET_TABLE: RefCell<HashMap<usize, Resource<TlsSocketState>>> =
-        RefCell::new(HashMap::new());
+// K1: process-global (`Mutex<HashMap>`) rather than thread-local, for the same
+// reason as `dreamvm-bif-inet::tcp` -- a trapping blocking BIF spawns a tokio
+// driver task on a worker thread that must register the accepted socket and
+// build the result term itself. See the inet table comment for the full
+// rationale.
+static TLS_LISTENER_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<TlsListenerState>>>> =
+    OnceLock::new();
+static TLS_SOCKET_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<TlsSocketState>>>> =
+    OnceLock::new();
+
+fn tls_listener_table() -> &'static StdMutex<HashMap<usize, Resource<TlsListenerState>>> {
+    TLS_LISTENER_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn tls_socket_table() -> &'static StdMutex<HashMap<usize, Resource<TlsSocketState>>> {
+    TLS_SOCKET_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 fn register_tls_listener(res: Resource<TlsListenerState>) -> (usize, dreamvm_term::ResourceRef) {
     let rref = res.as_resource_ref();
     let key = rref.as_ptr() as usize;
-    TLS_LISTENER_TABLE.with(|t| t.borrow_mut().insert(key, res));
+    tls_listener_table()
+        .lock()
+        .expect("tls listener table poisoned")
+        .insert(key, res);
     (key, rref)
 }
 
 fn register_tls_socket(res: Resource<TlsSocketState>) -> (usize, dreamvm_term::ResourceRef) {
     let rref = res.as_resource_ref();
     let key = rref.as_ptr() as usize;
-    TLS_SOCKET_TABLE.with(|t| t.borrow_mut().insert(key, res));
+    tls_socket_table()
+        .lock()
+        .expect("tls socket table poisoned")
+        .insert(key, res);
     (key, rref)
 }
 
 fn lookup_tls_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsListenerState>> {
     let key = rref.as_ptr() as usize;
-    TLS_LISTENER_TABLE.with(|t| t.borrow().get(&key).cloned())
+    tls_listener_table()
+        .lock()
+        .expect("tls listener table poisoned")
+        .get(&key)
+        .cloned()
 }
 
 fn lookup_tls_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSocketState>> {
     let key = rref.as_ptr() as usize;
-    TLS_SOCKET_TABLE.with(|t| t.borrow().get(&key).cloned())
+    tls_socket_table()
+        .lock()
+        .expect("tls socket table poisoned")
+        .get(&key)
+        .cloned()
 }
 
 // ---------------------------------------------------------------------------
@@ -426,25 +454,28 @@ pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, 
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = handle.block_on(tls_listener_accept(&inner_arc));
+    // K1: trap (the TCP accept + TLS handshake is the multi-round-trip wait that
+    // would otherwise wedge the scheduler). The driver task registers the new
+    // TLS socket + builds the result on completion. Shares the inet trap helper.
+    trap_io(async move {
+        match tls_listener_accept(&inner_arc).await {
+            Ok((tls_stream, peer_addr)) => {
+                // Extract the peer certificate DER bytes from the handshake state.
+                let peer_cert_der = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .map(|cert| cert.to_vec());
 
-    match result {
-        Ok((tls_stream, peer_addr)) => {
-            // Extract the peer certificate DER bytes from the handshake state.
-            let peer_cert_der = tls_stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|certs| certs.first())
-                .map(|cert| cert.to_vec());
-
-            let state = Resource::new(TlsSocketState::new(tls_stream, peer_addr, peer_cert_der));
-            let (_key, rref) = register_tls_socket(state);
-            Ok(ok_tuple(Term::resource(rref)))
+                let state =
+                    Resource::new(TlsSocketState::new(tls_stream, peer_addr, peer_cert_der));
+                let (_key, rref) = register_tls_socket(state);
+                ok_tuple(Term::resource(rref))
+            }
+            Err(e) => error_tuple(io_error_term(&e)),
         }
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -527,37 +558,37 @@ pub(crate) fn bif_accept_2_inner(
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = match timeout_ms {
-        None => handle.block_on(tls_listener_accept(&inner_arc)),
-        Some(ms) => {
-            let duration = std::time::Duration::from_millis(ms);
-            handle.block_on(async {
+    // K1: trap (timeout applied inside the driver future).
+    trap_io(async move {
+        let result = match timeout_ms {
+            None => tls_listener_accept(&inner_arc).await,
+            Some(ms) => {
+                let duration = std::time::Duration::from_millis(ms);
                 match tokio::time::timeout(duration, tls_listener_accept(&inner_arc)).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
-            })
+            }
+        };
+        match result {
+            Ok((tls_stream, peer_addr)) => {
+                let peer_cert_der = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .map(|cert| cert.to_vec());
+                let state =
+                    Resource::new(TlsSocketState::new(tls_stream, peer_addr, peer_cert_der));
+                let (_key, rref) = register_tls_socket(state);
+                ok_tuple(Term::resource(rref))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                error_tuple(Term::atom(atom_timeout()))
+            }
+            Err(e) => error_tuple(io_error_term(&e)),
         }
-    };
-
-    match result {
-        Ok((tls_stream, peer_addr)) => {
-            let peer_cert_der = tls_stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|certs| certs.first())
-                .map(|cert| cert.to_vec());
-            let state = Resource::new(TlsSocketState::new(tls_stream, peer_addr, peer_cert_der));
-            let (_key, rref) = register_tls_socket(state);
-            Ok(ok_tuple(Term::resource(rref)))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            Ok(error_tuple(Term::atom(atom_timeout())))
-        }
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -584,13 +615,13 @@ pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Ter
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = handle.block_on(tls_socket_send(&inner_arc, data));
-
-    match result {
-        Ok(()) => Ok(Term::atom(atom_ok())),
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    // K1: trap (TLS write can block on backpressure).
+    trap_io(async move {
+        match tls_socket_send(&inner_arc, data).await {
+            Ok(()) => Term::atom(atom_ok()),
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -621,13 +652,13 @@ pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<T
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = handle.block_on(tls_socket_recv(&inner_arc, length));
-
-    match result {
-        Ok(data) => Ok(ok_tuple(Term(Repr::Binary(data)))),
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    // K1: trap (the HTTPS request leg).
+    trap_io(async move {
+        match tls_socket_recv(&inner_arc, length).await {
+            Ok(data) => ok_tuple(Term(Repr::Binary(data))),
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
 }
 
 /// `ssl:recv(Socket, Length, Timeout) -> {ok, Data} | {error, Reason}`
@@ -661,27 +692,26 @@ pub(crate) fn bif_recv_3_inner(
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    let result = match timeout_ms {
-        None => handle.block_on(tls_socket_recv(&inner_arc, length)),
-        Some(ms) => {
-            let duration = std::time::Duration::from_millis(ms);
-            handle.block_on(async {
+    // K1: trap (timeout applied inside the driver future).
+    trap_io(async move {
+        let result = match timeout_ms {
+            None => tls_socket_recv(&inner_arc, length).await,
+            Some(ms) => {
+                let duration = std::time::Duration::from_millis(ms);
                 match tokio::time::timeout(duration, tls_socket_recv(&inner_arc, length)).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
-            })
+            }
+        };
+        match result {
+            Ok(data) => ok_tuple(Term(Repr::Binary(data))),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                error_tuple(Term::atom(atom_timeout()))
+            }
+            Err(e) => error_tuple(io_error_term(&e)),
         }
-    };
-
-    match result {
-        Ok(data) => Ok(ok_tuple(Term(Repr::Binary(data)))),
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            Ok(error_tuple(Term::atom(atom_timeout())))
-        }
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -709,32 +739,42 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     let key = rref.as_ptr() as usize;
     let handle = tokio_handle()?;
 
-    // Try as a TLS socket first, then as a TLS listener.
-    let socket_handles = TLS_SOCKET_TABLE.with(|t| {
-        t.borrow().get(&key).and_then(|res| {
+    // Try as a TLS socket first, then as a TLS listener. close/1 does not wait
+    // on a peer, so it stays a synchronous `block_on` (only accept/recv/send
+    // trap).
+    let socket_handles = tls_socket_table()
+        .lock()
+        .expect("tls socket table poisoned")
+        .get(&key)
+        .and_then(|res| {
             res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
                 .ok()
-        })
-    });
+        });
 
     if let Some((arc, delivery_id)) = socket_handles {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
         handle.block_on(tls_socket_close(&arc));
-        TLS_SOCKET_TABLE.with(|t| t.borrow_mut().remove(&key));
+        tls_socket_table()
+            .lock()
+            .expect("tls socket table poisoned")
+            .remove(&key);
         return Ok(Term::atom(atom_ok()));
     }
 
-    let listener_arc = TLS_LISTENER_TABLE.with(|t| {
-        t.borrow()
-            .get(&key)
-            .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok())
-    });
+    let listener_arc = tls_listener_table()
+        .lock()
+        .expect("tls listener table poisoned")
+        .get(&key)
+        .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok());
 
     if let Some(arc) = listener_arc {
         handle.block_on(tls_listener_close(&arc));
-        TLS_LISTENER_TABLE.with(|t| t.borrow_mut().remove(&key));
+        tls_listener_table()
+            .lock()
+            .expect("tls listener table poisoned")
+            .remove(&key);
     }
 
     // Unknown / already-closed handles return ok at v0.4 (best-effort close).
@@ -1398,13 +1438,12 @@ mod tests {
             Repr::Resource(r) => r.clone(),
             _ => panic!("expected Resource"),
         };
-        TLS_LISTENER_TABLE
-            .with(|t| {
-                t.borrow()
-                    .get(&(listener_rref.as_ptr() as usize))
-                    .and_then(|res| res.with_value(|ls| ls.local_addr()).ok())
-                    .map(|addr| addr.port())
-            })
+        tls_listener_table()
+            .lock()
+            .expect("tls listener table poisoned")
+            .get(&(listener_rref.as_ptr() as usize))
+            .and_then(|res| res.with_value(|ls| ls.local_addr()).ok())
+            .map(|addr| addr.port())
             .expect("port from listener")
     }
 

@@ -49,7 +49,25 @@ pub enum ProcessStatus {
     /// Currently executing on a scheduler thread.
     Running,
     /// Suspended in a `receive` expression awaiting a matching message.
+    ///
+    /// A message, signal, or monitor-DOWN arriving for a `Waiting` process
+    /// re-enqueues it (Waiting -> Runnable): it re-checks its mailbox at the
+    /// `LoopRec` boundary on resume.
     Waiting,
+    /// Suspended on a blocking-I/O BIF trap (K1): `gen_tcp`/`ssl`
+    /// accept/recv/send/connect spawned a tokio driver task and parked the
+    /// caller. Distinct from [`Self::Waiting`] because it has the OPPOSITE
+    /// wakeup semantics: the process's IP is already advanced past the BIF call
+    /// and `X[0]` holds a placeholder, so it must NOT be woken by a message,
+    /// signal, or monitor-DOWN -- only `Scheduler::resume_completed_traps` (when
+    /// the driver task finishes) writes the real result into `X[0]` and
+    /// transitions it Runnable. The wake paths all gate on `== Waiting`, so they
+    /// skip this state structurally; an arriving message/DOWN is still DELIVERED
+    /// to the mailbox (the process sees it at its next `receive` after resume),
+    /// only the premature wake is suppressed. An abnormal exit/kill still
+    /// terminates a trap-parked process (the kill path sets `Exiting`
+    /// unconditionally), and exit cleanup cancels the dangling trap.
+    TrapWaiting,
     /// Suspended via `erlang:hibernate/3`. Heap is at minimum footprint;
     /// process wakes when a message matching the MFA arrives.
     Hibernated,

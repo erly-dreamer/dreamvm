@@ -1,7 +1,7 @@
 # dreamvm-resources
 
 Status: ready
-Milestone: v0.2 (ErasedResource + ResourceRef relocated to dreamvm-term at v0.4 P1)
+Milestone: v0.2 (ErasedResource + ResourceRef relocated to dreamvm-term at v0.4 P1; socket_delivery added at v0.5 A7; async_bif added at v0.5 K1)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -64,6 +64,33 @@ becomes a priority.
 - `socket_delivery` module (A7, v0.5): a process-global registry that pumps
   active-mode socket messages from the socket BIF crates' reader tasks to the
   scheduler. See below.
+- `async_bif` module (K1, v0.5): the blocking-I/O BIF trap-and-resume registry.
+  See below.
+
+## `async_bif` -- blocking-I/O BIF trap registry (K1)
+
+The substrate for the BIF trapping convention. When a process calls a blocking
+I/O BIF (`gen_tcp:accept/recv/send`, `ssl:*`), the BIF must not `block_on` the
+single scheduler thread (that wedges the whole VM). It instead **traps**: spawns
+a tokio driver task for the I/O future, registers the result channel here under
+the caller pid (`arm`), and raises the trap-intent thread-local
+(`set_pending_trap`). The interpreter consumes the flag after dispatch
+(`take_pending_trap`) and parks the caller; the scheduler drains completed traps
+each slot (`drain`) and resumes the caller with the result term.
+
+Same layer-placement reasoning as `socket_delivery`: the producer (a BIF crate,
+L6/L7) and the consumer (the scheduler, L7) both reach down to this L5 registry,
+neither up to the other. Stays sans-IO -- holds a `std::sync::mpsc::Receiver`
+and two thread-locals (the trap-intent flag and the current-process pid the
+scheduler publishes via `set_current_pid` so a BIF can recover its own pid);
+the tokio driver task lives in the BIF crate. `TrapResult` is a plain `Term`
+(blocking socket BIFs return `{ok|error, _}`, never an async Erlang exception),
+so resume is a single `X[0]` write with no exception-injection path. A disconnected
+channel (driver task dropped without sending) resumes the process with
+`{error, closed}` rather than leaking a permanently-parked process. Full
+convention: `docs/design/03-concurrency-run-loop.md`. (This module adds the
+`dreamvm-error`-free `erly-symbols` dependency for the `{error, closed}` atom;
+it does not depend on `dreamvm-error`.)
 
 ## `socket_delivery` -- active-mode socket message registry (A7)
 
