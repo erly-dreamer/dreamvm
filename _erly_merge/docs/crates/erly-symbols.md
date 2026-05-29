@@ -121,6 +121,15 @@ Identity types and their construction / conversion helpers:
   cross-namespace lookups). Source-form rendering of type
   references (`module:name(Arg1, Arg2)`) is the pretty-printer's
   job in `erly-spec`; this layer carries the identity form.
+- **`Mfa`** -- a `{Module, Function, Arity}` identity triple with
+  public fields (`pub module: Atom`, `pub function: Atom`,
+  `pub arity: u32`; arity is `u32` for parser permissiveness --
+  OTP's enforced bound is 255 but text-log producers can emit
+  larger values). Derives `Debug + Clone + PartialEq + Eq + Hash +
+  PartialOrd + Ord`. `Display` renders as `module:function/arity`
+  with Erlang-convention atom quoting. Per ADR 0019: consolidates
+  `FprofMfa`, `EprofMfa`, `CprofMfa`, and the arity-only half of
+  `erly-trace-events::Mfa`.
 
 Public surface beyond the types: `Atom::as_str`, `Atom::as_bytes`,
 the typed `AtomError`, `NodeNameError`, and `ConstructionError`
