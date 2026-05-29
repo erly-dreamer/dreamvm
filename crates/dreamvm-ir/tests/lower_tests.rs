@@ -1741,6 +1741,81 @@ fn bignum_literal_fixture_lowers_with_correct_value() {
 }
 
 // ---------------------------------------------------------------------------
+// Real fixture: INLINE wide-integer operand lowers to Repr::BigInt (v0.5 A5).
+//
+// `bignum_inline:pos/0` returns `1 bsl 100`, which OTP constant-folds into an
+// inline `{integer, 2^100}` operand of a `move`. Pre-ERLY-2 erly-beam-disasm
+// rejected inline integers wider than i64 as IntegerTooWide; now it yields
+// `Operand::BigInteger`, which `lower_operand_val`/`lower_to_term` must promote
+// to a full-precision `Repr::BigInt`. `at_max/0` returns i64::MAX, which stays
+// an in-range `Operand::Integer(i64)` and a small `Repr::Int` -- guarding the
+// eager-demote boundary. `neg/0` covers the negative-sign conversion.
+//
+// OTP source: the `i` tag is arbitrary precision (beam_asm:encode/2 ->
+// to_bytes/negative_to_bytes; beam_disasm:decode_int -> build_arg).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
+    use num_bigint::BigInt as NumBigInt;
+
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("bignum_inline");
+    let module = parse_beam(bytes).expect("bignum_inline.beam must parse cleanly");
+    let dm = lower(&module, &lowerer, &make_bif_table())
+        .expect("bignum_inline.beam must lower (Operand::BigInteger path)");
+
+    // Every distinct integer literal moved into a register across all clauses.
+    let moved_ints: Vec<&Term> = dm
+        .instructions
+        .iter()
+        .filter_map(|i| match i {
+            Instruction::Move {
+                src: Operand::Literal(t),
+                ..
+            } if t.is_integer() => Some(t),
+            _ => None,
+        })
+        .collect();
+
+    let pos = Term::bigint(NumBigInt::from(1u8) << 100u32); // 2^100
+    let neg = Term::bigint(-(NumBigInt::from(1u8) << 100u32)); // -(2^100)
+
+    // pos/0 and neg/0 spilled to Operand::BigInteger -> full-precision BigInt.
+    assert!(
+        moved_ints.iter().any(|t| **t == pos),
+        "pos/0 inline literal must lower to 2^100 as Repr::BigInt; got {moved_ints:?}"
+    );
+    assert!(
+        moved_ints.iter().any(|t| **t == neg),
+        "neg/0 inline literal must lower to -(2^100) as Repr::BigInt; got {moved_ints:?}"
+    );
+    // The 2^100 literal must NOT have demoted to a small int.
+    assert!(
+        pos.is_bigint(),
+        "sanity: 2^100 does not fit i64, must be a BigInt term"
+    );
+
+    // at_max/0 = i64::MAX arrives as Operand::Integer(i64) -> small Int (eager
+    // demote boundary). over_max/0 = i64::MAX + 1 spills and stays BigInt.
+    let at_max = Term::from(i64::MAX);
+    assert!(
+        moved_ints.iter().any(|t| !t.is_bigint() && **t == at_max),
+        "i64::MAX must lower to a small Repr::Int, not BigInt; got {moved_ints:?}"
+    );
+    let over_max = Term::bigint(NumBigInt::from(i64::MAX) + NumBigInt::from(1u8));
+    assert!(
+        over_max.is_bigint(),
+        "sanity: i64::MAX + 1 does not fit i64, must be a BigInt term"
+    );
+    assert!(
+        moved_ints.iter().any(|t| **t == over_max),
+        "i64::MAX + 1 must lower to Repr::BigInt; got {moved_ints:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Float-arithmetic family lowering (v0.5 A3)
 //
 // fmove/2 (96), fconv/2 (97), fadd/4 (98), fsub/4 (99), fmul/4 (100),

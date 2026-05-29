@@ -152,6 +152,17 @@ directly.
   - `Operand::Label(n)` becomes `Label(n)`.
   - `Operand::XReg(n)` / `Operand::YReg(n)` become `Register::X(n)` /
     `Register::Y(n)`.
+  - `Operand::Integer(i64)` becomes a `Repr::Int` literal.
+    `Operand::BigInteger(erly_etf::BigInt)` -- the inline `i`-tag spill for
+    integer literals wider than `i64` (e.g. `1 bsl 100`, crypto/ns constants,
+    `X + 2^64`) -- becomes a full-precision `Repr::BigInt` literal via the
+    shared `bigint_to_term` bridge (`erly_etf::BigInt` sign + little-endian
+    base-256 digits -> `num_bigint::BigInt::from_bytes_le` -> `Term::bigint`,
+    which eager-demotes back to `Repr::Int` when the value fits `i64`). This
+    is the same bridge the `LitT` ETF-literal path (`E::BigInt`) uses, so the
+    inline and literal-table bignum paths normalise identically. (v0.5 A5;
+    the wide-inline path was unreachable until erly-beam-disasm grew the
+    `BigInteger` variant -- it previously raised `IntegerTooWide`.)
   - Unknown or mis-shaped operand combinations produce
     `IrError::OperandMismatch`.
 

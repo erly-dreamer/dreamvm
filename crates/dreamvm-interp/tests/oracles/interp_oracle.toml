@@ -635,6 +635,69 @@ args = ["5000000000", "3037000500"]
 expected_value = "15776627962999750000"
 
 # ---------------------------------------------------------------------------
+# bignum_inline fixture: INLINE wide-integer operands (v0.5 A5)
+#
+# Each function carries an integer constant the OTP compiler folds into an
+# inline `i`-tag operand wider than i64. Pre-ERLY-2 erly-beam-disasm rejected
+# these as IntegerTooWide; now it yields Operand::BigInteger and the IR lowerer
+# promotes to a full-precision Repr::BigInt (eager-demote: i64::MAX stays a
+# small Int). Verified against OTP 28.3 (disassembles to `{move,{integer,N},..}`
+# / `{gc_bif,'+',..,[..,{integer,N}],..}`):
+#   pos()           = 2^100         = 1267650600228229401496703205376
+#   neg()           = -(2^100)      = -1267650600228229401496703205376
+#   at_max()        = i64::MAX      = 9223372036854775807   (stays small Int)
+#   over_max()      = i64::MAX + 1  = 9223372036854775808   (stays BigInt)
+#   add_wide(1)     = 2^64 + 1      = 18446744073709551617
+#   add_wide(-5)    = 2^64 - 5      = 18446744073709551611
+#
+# OTP source: the `i` tag is arbitrary precision -- beam_asm:encode/2 emits any
+# integer inline; beam_disasm:decode_int reconstructs the exact value.
+# Arithmetic matches erl_arith.c / big.c bignum paths (exercised by v0.4 P2).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "bignum_inline_pos"
+fixture = "bignum_inline"
+function = "pos"
+args = []
+expected_value = "1267650600228229401496703205376"
+
+[[entries]]
+name = "bignum_inline_neg"
+fixture = "bignum_inline"
+function = "neg"
+args = []
+expected_value = "-1267650600228229401496703205376"
+
+[[entries]]
+name = "bignum_inline_at_i64_max"
+fixture = "bignum_inline"
+function = "at_max"
+args = []
+expected_value = "9223372036854775807"
+
+[[entries]]
+name = "bignum_inline_over_i64_max"
+fixture = "bignum_inline"
+function = "over_max"
+args = []
+expected_value = "9223372036854775808"
+
+[[entries]]
+name = "bignum_inline_add_wide_pos"
+fixture = "bignum_inline"
+function = "add_wide"
+args = ["1"]
+expected_value = "18446744073709551617"
+
+[[entries]]
+name = "bignum_inline_add_wide_neg_arg"
+fixture = "bignum_inline"
+function = "add_wide"
+args = ["-5"]
+expected_value = "18446744073709551611"
+
+# ---------------------------------------------------------------------------
 # float_arith fixture: the float-arithmetic opcode family (v0.5 A3)
 #
 # Two groups of functions:

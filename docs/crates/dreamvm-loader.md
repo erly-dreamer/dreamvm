@@ -258,7 +258,13 @@ and then pure in-memory transformation. No `tokio`, `async-std`,
   line table, attributes, MD5).
 - `erly-beam-disasm` (workspace path dep). Code chunk bytecode
   decode; produces the `Disassembly`, `Function`, `Instruction`,
-  `Operand` types that `ModuleRepr::functions` carries.
+  `Operand` types that `ModuleRepr::functions` carries. The loader
+  re-exports `Operand` verbatim and does not interpret its variants;
+  variant handling (including `Operand::BigInteger` -- the inline `i`-tag
+  spill for integer literals wider than `i64`, which the disassembler
+  yields instead of the historical `IntegerTooWide`) happens in
+  `dreamvm-ir` lowering, where it promotes to `Repr::BigInt`. See
+  `docs/crates/dreamvm-ir.md` (v0.5 A5).
 - `erly-symbols` (workspace path dep). `Atom` type used as module
   name and registry key.
 - `erly-etf` (workspace path dep). `Term` type used in

@@ -119,6 +119,17 @@ static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.b
 static BIGNUM_LITERAL_BEAM: &[u8] = include_bytes!("../fixtures/bignum_literal.beam");
 
 // ---------------------------------------------------------------------------
+// Inline wide-integer operand coverage fixture (v0.5 A5).
+// Each function returns or operates on an inline integer constant that the
+// OTP compiler folds into an `i`-tag operand wider than i64. erly-beam-disasm
+// (post ERLY-2) yields `Operand::BigInteger`, which the IR lowerer must
+// promote to a full-precision `Repr::BigInt` while honouring eager demote
+// (i64::MAX stays a small Int). Distinct from the LitT ETF path above.
+// ---------------------------------------------------------------------------
+
+static BIGNUM_INLINE_BEAM: &[u8] = include_bytes!("../fixtures/bignum_inline.beam");
+
+// ---------------------------------------------------------------------------
 // Arithmetic coverage fixtures.
 // `bignum_arith` exercises bignum promotion (small operands -> bignum result)
 // and bignum-to-bignum limb-level arithmetic. `float_arith` exercises the
@@ -258,6 +269,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.5 A2 binary construction.
         "bin_construct" => BIN_CONSTRUCT_BEAM,
         "bignum_literal" => BIGNUM_LITERAL_BEAM,
+        "bignum_inline" => BIGNUM_INLINE_BEAM,
         // Arithmetic coverage: bignum promotion + bignum-to-bignum, floats.
         "bignum_arith" => BIGNUM_ARITH_BEAM,
         "float_arith" => FLOAT_ARITH_BEAM,
@@ -329,6 +341,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
     &[
         "arith",
         "bignum_arith",
+        "bignum_inline",
         "bignum_literal",
         "bin_construct",
         "bin_match",
@@ -454,11 +467,12 @@ mod tests {
         // + 1 G3 (g3_code_change_test) + 3 C3 (g3_cc_{error,exception,undef}_test)
         // + 2 C4 (g4_max_restart_{sup,driver})
         // + 1 bignum_literal (BigInt ETF-literal loader coverage)
+        // + 1 bignum_inline (v0.5 A5 inline wide-integer operand coverage)
         // + 2 arithmetic coverage (bignum_arith, float_arith)
         // + 1 bin_match (v0.5 A1 binary pattern matching)
         // + 1 bin_construct (v0.5 A2 binary construction)
-        // + 1 logger_calls (v0.5 B3 logger BIF dispatch) = 56.
-        assert_eq!(names.len(), 56, "expected 56 fixtures; got {names:?}");
+        // + 1 logger_calls (v0.5 B3 logger BIF dispatch) = 57.
+        assert_eq!(names.len(), 57, "expected 57 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();

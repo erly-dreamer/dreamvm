@@ -2340,6 +2340,7 @@ fn lower_operand_val(
             Ok(Operand::Literal(term_nil()))
         }
         DisasmOperand::Integer(n) => Ok(Operand::Literal(Term::from(*n))),
+        DisasmOperand::BigInteger(b) => Ok(Operand::Literal(bigint_to_term(b))),
         DisasmOperand::Float(v) => Ok(Operand::Literal(Term::from(*v))),
         DisasmOperand::U(n) => {
             // Bare unsigned integer in operand position: treat as integer literal.
@@ -2743,6 +2744,7 @@ fn lower_to_term(
 ) -> Result<Term, IrError> {
     match raw {
         DisasmOperand::Integer(n) => Ok(Term::from(*n)),
+        DisasmOperand::BigInteger(b) => Ok(bigint_to_term(b)),
         DisasmOperand::U(n) => {
             let signed =
                 i64::try_from(*n).map_err(|_| mismatch(op, name, "U value overflows i64"))?;
@@ -2764,6 +2766,32 @@ fn lower_to_term(
             ),
         )),
     }
+}
+
+/// Convert the canonical `erly_etf::BigInt` wire shape (sign + little-endian
+/// base-256 digits) to a DREAM integer `Term`, eagerly demoting to a small
+/// `Int` when the value fits `i64`.
+///
+/// This is the single conversion point shared by every site that can produce
+/// an arbitrary-precision integer: the SMALL_BIG_EXT / LARGE_BIG_EXT literal
+/// table (`erly_etf::Term::BigInt`) and the inline `i`-tag operand spill
+/// (`erly_beam_disasm::Operand::BigInteger`). OTP's decoder normalises a
+/// bignum that fits a fixnum back to a small term (`bytes_to_big` returns a
+/// small when the value fits), and the inline path mirrors it
+/// (`beam_disasm:decode_int` reconstructs the exact value, then the loader
+/// stores it as a fixnum when it fits). `Term::bigint` enforces that
+/// demote-when-fits invariant -- load-bearing for `=:=` and `Ord` consistency.
+///
+/// OTP source: `erts/emulator/beam/external.c:4441-4480` (SMALL_BIG_EXT /
+/// LARGE_BIG_EXT decode -> `bytes_to_big`); inline `i`-tag is arbitrary
+/// precision per `beam_asm:encode/2` (`to_bytes` / `negative_to_bytes`) and
+/// `beam_disasm:decode_int` (`build_arg` / `decode_negative`).
+fn bigint_to_term(b: &erly_etf::BigInt) -> Term {
+    let sign = match b.sign {
+        erly_etf::Sign::Negative => num_bigint::Sign::Minus,
+        erly_etf::Sign::Positive => num_bigint::Sign::Plus,
+    };
+    Term::bigint(num_bigint::BigInt::from_bytes_le(sign, &b.digits))
 }
 
 /// Convert an `erly_etf::Term` to a DREAM `Term`.
@@ -2896,24 +2924,7 @@ fn erly_etf_term_to_dream_term(
                 creator: Some(dreamvm_term::Pid::new(new_fun.pid.clone())),
             }))
         }
-        E::BigInt(b) => {
-            // SMALL_BIG_EXT / LARGE_BIG_EXT literal: little-endian base-256
-            // digits plus a sign byte. OTP's decoder normalises a bignum that
-            // fits in a fixnum back to a small term (`bytes_to_big` returns a
-            // small when the value fits), so `Term::bigint` demotes to `Int`
-            // when the value fits in `i64` -- load-bearing for `=:=` and `Ord`
-            // consistency.
-            //
-            // OTP source: `erts/emulator/beam/external.c:4441-4480`
-            // (SMALL_BIG_EXT / LARGE_BIG_EXT decode -> `bytes_to_big`).
-            let sign = match b.sign {
-                erly_etf::Sign::Negative => num_bigint::Sign::Minus,
-                erly_etf::Sign::Positive => num_bigint::Sign::Plus,
-            };
-            Ok(Term::bigint(num_bigint::BigInt::from_bytes_le(
-                sign, &b.digits,
-            )))
-        }
+        E::BigInt(b) => Ok(bigint_to_term(b)),
         other => Err(mismatch(
             op,
             name,
