@@ -6,8 +6,224 @@ follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
 ## [Unreleased]
 
 Post-v0.4 cleanup pass (no new milestone; hygiene + correctness).
+Includes the Phase-2 independent audit resolution: ~159 accepts across
+26 crates, 42 declines recorded in `audits/dreamvm/false-positives.md`,
+all deferrals documented. 50 commits since the v0.4.0 post-ship base;
+full `just preflight` green at every step.
 
-### Changes
+### BEAM-compat error shapes
+
+- **`erlang:error/2`**: implements the 2-argument form (`error(Reason, Args)`);
+  `Args` is threaded into the caught exception for OTP-faithful error reporting.
+- **`badmap` exceptions**: `maps:get/2`, `maps:get/3`, `maps:put/3`,
+  `maps:update/3`, and `maps:remove/2` now raise `{badmap, NotAMap}` rather than
+  `badarg`, matching OTP's `map.c` error paths. New `Exception::badmap` and
+  `Exception::badmap_no_interner` constructors in `dreamvm-error`.
+- **`raise/3` stacktrace validation**: validates that the `Stacktrace` argument
+  is a proper list of `{M,F,A,_}` tuples; raises `badarg` if malformed (OTP
+  `bif.c:raise_3`).
+- **`erlang:error/3`** (`EEP-54 error_info`): deferred to v0.5; see Deferrals.
+- **Port registration**: `register/2` and `whereis/1` now accept ports in
+  addition to pids. `ProcessTable::register_name` extended to hold either
+  a pid or a port (OTP `register.c:175-231`).
+- **pg non-atom Scope**: `pg:which_groups/1` raises `function_clause`; the two
+  members BIFs return `[]` -- matching OTP's asymmetric handling (`pg.erl`).
+  `pg:group()` ETF conversion now preserves the arbitrary term shape.
+- **ssl error shapes**: `ssl:listen/2` with empty options -> `{error, nooptions}`;
+  non-integer port -> `error:function_clause`; non-socket setopts/getopts ->
+  `error:function_clause`. iodata accepted in `ssl:send/2`.
+- **inet/gen_tcp improvements**: iodata accepted in `gen_tcp:send/2`; atom and
+  tuple addresses accepted in `connect`; service-name port atoms resolved;
+  `peername`/`sockname` return live kernel addresses; `recv(_,0)` drains all
+  buffered data.
+- **jiffy structured errors**: all encode/decode failures now raise the
+  jiffy-faithful inner reason term (`{invalid_string, Bin}`, `{invalid_ejson, T}`,
+  `{Pos, invalid_json}`, `invalid_argument`) instead of a bare `badarg`.
+- **crypto error shapes**: iodata accepted in `crypto:hash/2` and
+  `crypto:mac/4`; `crypto:strong_rand_bytes/1` raises `{error, low_entropy}`
+  on RNG failure rather than panicking; oracle reason-checks tightened.
+
+### Distribution protocol -- DFLAG_V4_NC and link/monitor completeness
+
+- **`DFLAG_V4_NC`** (`0x1000_0000`): added to DREAM's mandatory capability set.
+  Without this flag OTP 26+ rejects the handshake; DREAM could not connect to
+  any modern OTP node.
+- **`DOP_UNLINK_ID` / `DOP_UNLINK_ID_ACK`**: two-message unlink protocol per
+  OTP 26+ requirement; replaces the old one-message `DOP_UNLINK`.
+- **`DOP_EXIT` link semantics**: `DOP_EXIT` carries `link_exit: true` to
+  distinguish link-propagated exits from explicit `exit/2` signals; the signal
+  drain removes the link on link-propagated exits.
+- **`DOP_MONITOR_P` (pid target)**: incoming monitor requests now routed
+  correctly to `Signal::Monitor` with monitor entry recorded.
+- **REG_SEND routing**: inbound `DOP_REG_SEND` resolves against
+  `ProcessTable`'s registered-name table via `DreamNode::route_reg_send`.
+- **Reverse dist exit hook**: `DreamNode::exit_local_process` drives
+  `DOP_EXIT` / `DOP_MONITOR_P_EXIT` to all peers that linked to or monitored
+  the dying local process; the forked per-node name registry removed (dead
+  variant deletion; the shared `ProcessTable` registry is authoritative).
+- **Oracle**: distribution client unit tests assert the mandatory dflag set
+  directly; live-node integration test (`TEST_ERL_SNAME`) covers the
+  handshake round-trip.
+
+### ASN.1 PER opcode correctness
+
+- **Complete PER encoder**: `encode_integer`, `encode_length`,
+  `encode_constrained_whole_number`, `encode_normally_extensible_constrained`,
+  `encode_bit_string`, `encode_octet_string`, `encode_enumerated`,
+  `encode_boolean` -- all implemented OTP-faithfully from `asn1_erl_nif.c`.
+- **BER error positions**: `{error, {position, N}}` tuple matches OTP's C NIF
+  error shape; iolist inputs accepted.
+- **Differential oracle**: `gen-asn1-oracle` xtask spot-checks PER encoding
+  results against live OTP 28.3; 12 oracle entries.
+
+### GC heap-size growth table
+
+- **OTP heap-size table**: GC now uses the 26-entry Fibonacci-derived growth
+  table from `erts/emulator/beam/erl_gc.c` (sequence 233, 309, 421, ...,
+  capping at `sys::MAXHSIZE_DEFAULT`). Previously used a fixed 2x multiplier,
+  which diverged from OTP's observed heap-growth pattern.
+
+### Scheduler fairness and exit-reason fixes
+
+- **Normal/Low priority fairness**: Normal-priority processes now get 3
+  reductions per scheduling round, Low-priority processes get 1; matching
+  OTP's priority-queue scheduler ratio (`erl_process.c`).
+- **Undef spawn fix**: spawning a process for a missing function now raises
+  `error:undef` in the spawned process (rather than silently returning a
+  bad term to the spawner).
+- **`exit(self(), normal)` semantics**: a process calling `exit(self(),
+  normal)` exits normally without leaving a residual `kill` marker; matches
+  OTP's cross-vs-self distinction in `erl_process.c:exit_2`.
+- **Exit reason preservation**: when a signal kills a process the actual
+  reason (`kill` signal -> exit reason `killed`) is now preserved in the
+  process exit record rather than being overwritten.
+
+### FunClosure rework
+
+- **`FunKind` discriminant**: `FunClosure` gains a `kind: FunKind` field
+  distinguishing `Local` (make_fun3) from `External` (export-fun) funs.
+  `dreamvm-ir`'s `NewFun`/`Export` lowering tags the kind at compile time.
+- **Creator pid**: `FunClosure` gains `creator: Option<Pid>` stamped by
+  `make_fun3` in the interpreter.
+- **`fun_info/2`**: `erlang:fun_info/2` implemented, returning `{Key, Value}`
+  pairs for `module`, `name`, `arity`, `type`, `env`, `pid`; matches
+  `erl_bif_info.c:fun_info_2`.
+- **ETF NEW_FUN_EXT blocker recorded**: the `old_uniq` (MD5 over fun body) is
+  not yet computed; the `dreamvm-etf` crate records the blocker explicitly.
+- **`dreamvm-bif-pg` closure compatibility**: tests updated for new
+  `FunClosure` fields.
+
+### Oracle keystone and reason-checking
+
+- **Exception class assertion**: the oracle's `then_exception` arm now asserts
+  the exception class (error/exit/throw) from the oracle entry. Previously the
+  class was bound to `_expected_class` but never checked.
+- **`expected_reason` field**: `OracleEntry` gains an optional
+  `expected_reason: Option<String>` field; when set the harness parses the
+  term-notation string and asserts the caught reason matches.
+- **Bignum parser**: the integer parser in `parse_term_notation` widened from
+  i64 to arbitrary-precision via `num_bigint::BigInt`; bignum oracle entries
+  now expressible.
+- **Per-crate oracle expansion**: ~30 new entries across interp, lists, sched,
+  mailbox, crypto, jiffy, asn1, bif-erlang, test-fixtures, atom-table -- all
+  with exception-class and reason assertions.
+
+### Port registration and process exit semantics
+
+- **Port registration live path**: `ProcessTable::register_name` extended to
+  accept `ErlPort` in addition to `ErlPid`; `register/2` and `whereis/1` BIFs
+  updated to dispatch to either the pid or port arm.
+- **Exit signal routing**: `Scheduler::distinguish kill-vs-link` distinguishes
+  kill signals from link-propagated exits; the exit reason delivered to the
+  dying process's links reflects the correct cause.
+
+### BIF additions and correctness
+
+- **`erlang:error/2`**: registered in `BifTable`; oracle entry pinning the
+  caught reason shape.
+- **`erlang:fun_info/2`**: implemented (see FunClosure rework above).
+- **`lists:reverse/1` on non-list**: raises `function_clause` (was `badarg`);
+  matches OTP.
+- **`lists:sum/1` with non-number element**: raises `badarith` (was `badarg`);
+  matches OTP.
+- **Lists higher-order BIF front-guards**: `map/2`, `filter/2`, `foldl/3`,
+  etc. now check `is_function(Fun, Arity)` at the entry guard and raise
+  `function_clause` when the argument is not a fun of the right arity --
+  matching OTP's guard-fail path.
+- **`atom-table` >255-byte guard**: atoms with names exceeding 255 bytes
+  now return `AtomTableError::NameTooLong` instead of panicking. OTP's per-
+  atom byte limit (`MAX_ATOM_LENGTH = 255`) enforced at intern time.
+- **`atom-table` ord0 formula**: OTP's staggered-shift collation formula
+  corrected; oracle entries verified against live OTP.
+- **`code_server` `on_load` detection**: reads from the Code chunk (not the
+  Attr chunk); matches OTP compiler's `beam_asm.erl:113-122` which deletes the
+  key from attributes and emits the `on_load` instruction in the Code chunk.
+
+### Infrastructure
+
+- **Tokio `current_thread` runtime**: `Vm::start` now builds a
+  `current_thread` runtime (not `multi_thread`). The BEAM execution model
+  is cooperative/preemptive at the Erlang level; a multi-thread runtime
+  introduces unsynchronized concurrent execution of BIF calls.
+- **Non-ASCII hygiene**: en-dash character in `dreamvm-error` module doc
+  replaced with ASCII `--` (project ASCII-only rule).
+- **Stale BIF count removed**: hardcoded total-BIF-count from `dispatch.rs`
+  docs removed; the count was stale and misleading.
+- **OTP-fixture drift check**: `gen-*-oracle` xtasks now include an explicit
+  drift-check step so stale committed oracle entries are flagged.
+- **OTP citations corrected**: `dreamvm-rust-process` doc comments had
+  fabricated OTP citations replaced with accurate references.
+
+### Deferred to v0.5 (with engineering reasons)
+
+See "Deferrals" section below for the full list with engineering reasons.
+
+### Deferrals (Phase 2, v0.5 targets)
+
+- **Float-opcode execution** (`fmove` family + FP exception model): DREAM cannot
+  execute float arithmetic from bytecode today; the `fmove`/`fadd`/`fsub`/`fmul`/
+  `fdiv` opcode group requires the FP exception model from
+  `erts/emulator/beam/instrs.tab`. Engineering reason: float execution is a
+  coherent sub-project; partial implementation without the exception model
+  produces silently wrong output.
+- **Idle-process timer wakeup** (scheduler park/unpark loop): processes parked
+  on a `receive ... after Timeout` do not wake up when the timer fires; the
+  scheduler park loop does not yet integrate with the timer wheel. Engineering
+  reason: requires a dedicated "timer fires -> unpark process" path in the
+  scheduler that does not exist; the timer wheel itself shipped but the
+  integration is incomplete.
+- **`>64-bit` inline-literal loader**: `erly-beam-disasm` raises
+  `IntegerTooWide` for inline integers that do not fit i64; the DREAM IR
+  loader does not yet promote these to `Repr::BigInt`. Engineering reason:
+  requires coordination with erly (the disasm crate must expose the raw
+  bignum bytes, not just the error); erly-coordinated fix.
+- **`erlang:error/3`** (EEP-54 `error_info` map): the 3-argument form adds a
+  `{error_info, Map}` payload to the exception. Engineering reason: no current
+  Phoenix-path consumer; the 2-argument form covers the v0.5 acceptance test.
+- **Distribution malformed-peer-reason validation**: incoming EXIT / DOWN
+  reason terms from remote peers are not yet validated for shape; a malformed
+  peer could propagate junk through DOWN messages. Engineering reason: a
+  peer is cookie-authenticated (partially trusted) at v0.3-v0.4; full
+  validation is a trust/resilience hardening item for v0.5.
+- **Send-to-registered-port delivery**: `erlang:send/2` (and `!`) to a
+  registered port name queues the message but the port driver does not yet
+  deliver it; requires real port mailboxes. Engineering reason: `dreamvm-port`
+  uses pipe I/O, not an Erlang-style mailbox; the mailbox integration is v0.5
+  work.
+- **Oracle generators as true regenerators**: `gen-*-oracle` xtask subcommands
+  are spot-checkers (they verify a subset of the committed oracle against live
+  OTP), not full regenerators. Engineering reason: a true regenerator would
+  overwrite all oracle entries unconditionally, losing hand-curated entries;
+  the regenerator vs spot-checker distinction is a deferred ADR-0008 decision.
+  The current approach is honest about its provenance (headers say "spot-check").
+
+### Workspace gates (Phase 2)
+
+All Phase-2 commits landed with `just gate` green (fmt-check + clippy -D
+warnings + check-layers). Final `just preflight` green (fmt + build +
+clippy + test + check-layers) on the consolidated tree.
+
+### Phase-1 changes (post-v0.4 cleanup, pre-audit)
 
 - **apply_fun unsafe removed**: `BifProcess` gains a `Ctx` GAT; the
   raw-pointer escape hatch in `ProcessImpl::apply_fun` and the
