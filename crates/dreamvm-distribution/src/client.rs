@@ -37,6 +37,7 @@ use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 use crate::error::DistError;
+use crate::local_identity::LocalNodeIdentity;
 use crate::router::{RouteOutcome, route_message};
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
@@ -72,6 +73,59 @@ use crate::transport::DistTransport;
 /// / `DFLAG_DIST_MANDATORY`; `dist.c:5175` (mandatory-flag rejection);
 /// `DFLAG_MANDATORY_25_DIGEST` (bit `0x4000000`) and `DFLAG_BIG_CREATION`
 /// (bit `0x40000`).
+/// Resolve every locally-minted pid/port/ref in an outbound ETF payload to the
+/// registered node + creation, when the node has registered. A no-op when
+/// `local_id` is `None` (a non-distributed node, correctly `nonode@nohost`/0).
+fn resolve_local(term: EtfTerm, local_id: Option<&LocalNodeIdentity>) -> EtfTerm {
+    match local_id {
+        Some(id) => id.resolve(term),
+        None => term,
+    }
+}
+
+/// Resolve a bare local sender pid (a control-tuple `From`) to the registered
+/// node + creation, when the node has registered.
+fn resolve_local_pid(pid: ErlPid, local_id: Option<&LocalNodeIdentity>) -> ErlPid {
+    match local_id {
+        Some(id) => id.resolve_pid(pid),
+        None => pid,
+    }
+}
+
+/// Resolve the local `from` pid carried by a reverse `DOP_EXIT` /
+/// `DOP_MONITOR_P_EXIT` to the registered node + creation. Only the `from` is
+/// local-origin; `to` (the remote peer/watcher) and `reason` are left untouched.
+fn resolve_local_from(msg: DistMessage, local_id: Option<&LocalNodeIdentity>) -> DistMessage {
+    let Some(id) = local_id else {
+        return msg;
+    };
+    match msg {
+        DistMessage::Exit {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => DistMessage::Exit {
+            from: id.resolve_pid(from),
+            to,
+            reason,
+            trace_token,
+        },
+        DistMessage::MonitorPExit {
+            from: MonitorTarget::Pid(from),
+            to,
+            ref_,
+            reason,
+        } => DistMessage::MonitorPExit {
+            from: MonitorTarget::Pid(id.resolve_pid(from)),
+            to,
+            ref_,
+            reason,
+        },
+        other => other,
+    }
+}
+
 pub(crate) fn default_dflags(published: bool) -> DFlags {
     let mut bits = DFlag::BigCreation.bits()
         | DFlag::Mandatory25Digest.bits()
@@ -311,6 +365,15 @@ impl PeerConnection {
                             // E.g. UNLINK_ID_ACK, or a MONITOR_P_EXIT noproc
                             // reply: flush the reply back to the peer on the
                             // same connection.
+                            //
+                            // Exempt from C4c local-node resolution: this reply
+                            // echoes identity fields the *remote* peer addressed
+                            // (the UNLINK_ID `from`/`to`, the MONITOR_P_EXIT
+                            // `from` = the `to` the peer monitored), which already
+                            // carry DREAM's registered node as the peer observed
+                            // them on the inbound frame -- not freshly minted
+                            // `nonode@nohost` local pids, so there is nothing to
+                            // substitute.
                             self.conn.send(*reply).await?;
                             routed += 1;
                         }
@@ -372,25 +435,35 @@ impl PeerConnection {
     /// plain `DOP_SEND`. The single-peer outbound primitive the node pool routes
     /// through after resolving `to.node()` to this connection.
     ///
+    /// `local_id` is the registered local-node identity (DREAM's `erts_this_node`
+    /// stand-in). When present, every locally-minted pid/port/ref in the encoded
+    /// payload (and the `from` sender pid) is resolved to the registered node and
+    /// creation before the frame goes out (see [`LocalNodeIdentity`]). `None` (a
+    /// node that has not registered with EPMD) encodes local terms as
+    /// `nonode@nohost` / `0`, the correct shape for a non-distributed node.
+    ///
     /// # OTP citation
     ///
     /// `erts/emulator/beam/dist.c:1685-1710` (`erts_dsig_send_msg`): selects
     /// `DOP_SEND_SENDER` when `DFLAG_SEND_SENDER` is negotiated, `DOP_SEND`
-    /// otherwise.
+    /// otherwise. The pid/port/ref node + creation resolution mirrors
+    /// `external.c` `enc_internal_pid` writing `erts_this_node->sysname` /
+    /// `->creation` (`erl_term.h` `_unchecked_internal_pid_node` -> `erts_this_node`).
     pub async fn send_term(
         &mut self,
         to: &ErlPid,
         msg: &Term,
         from: Option<&DreamPid>,
+        local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
     ) -> Result<(), DistError> {
-        let etf_msg = dream_to_etf(msg, atom_table)?;
+        let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
 
         let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
             && let Some(from_pid) = from
         {
             DistMessage::SendSender {
-                from: from_pid.inner().clone(),
+                from: resolve_local_pid(from_pid.inner().clone(), local_id),
                 to: to.clone(),
                 message: etf_msg,
                 trace_token: None,
@@ -418,14 +491,19 @@ impl PeerConnection {
     ///
     /// `erts/emulator/beam/dist.c` `DOP_REG_SEND` (`erts_dsig_send_reg_msg`):
     /// `{DOP_REG_SEND, From, Cookie, ToName}` control tuple + the ETF payload.
+    ///
+    /// `local_id` resolves locally-minted pids/ports/refs (and the `from` sender)
+    /// to the registered node + creation -- the G1 PubSub/Presence path, where the
+    /// peer keys replies on the sender pid's node. See [`PeerConnection::send_term`].
     pub async fn send_reg(
         &mut self,
         to_name: &str,
         from: &DreamPid,
         msg: &Term,
+        local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
     ) -> Result<(), DistError> {
-        let etf_msg = dream_to_etf(msg, atom_table)?;
+        let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
         let name_atom: erly_symbols::Atom = to_name.parse().map_err(|_| {
             DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
                 name: to_name.to_string(),
@@ -434,7 +512,7 @@ impl PeerConnection {
 
         self.conn
             .send(DistMessage::RegSend {
-                from: from.inner().clone(),
+                from: resolve_local_pid(from.inner().clone(), local_id),
                 to_name: name_atom,
                 message: etf_msg,
                 trace_token: None,
@@ -454,10 +532,18 @@ impl PeerConnection {
     ///
     /// `erts_proc_sig_send_dist_link_exit` (reverse `DOP_EXIT`) and
     /// `erts_proc_sig_send_dist_monitor_down` (reverse `DOP_MONITOR_P_EXIT`).
+    ///
+    /// `local_id` resolves the dying process's `from` pid (which is local, hence
+    /// `nonode@nohost` from the `PidGenerator`) to the registered node + creation
+    /// in the outbound `DOP_EXIT` / `DOP_MONITOR_P_EXIT`, so a peer keys the
+    /// link/monitor teardown on the same node it saw the pid arrive from. The
+    /// table-lookup key stays `local_pid` (the locally-stored pid is what the
+    /// tables hold).
     pub async fn notify_local_exit(
         &mut self,
         local_pid: &ErlPid,
         reason: &EtfTerm,
+        local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
         let exits = self.dist_links.links_to_notify(local_pid, reason.clone());
         let downs = self
@@ -465,7 +551,7 @@ impl PeerConnection {
             .monitors_to_notify(local_pid, reason.clone());
 
         for msg in exits.into_iter().chain(downs) {
-            self.conn.send(msg).await?;
+            self.conn.send(resolve_local_from(msg, local_id)).await?;
         }
 
         self.dist_links.remove_local(local_pid);
@@ -716,6 +802,13 @@ impl DistClient {
     /// `erts/emulator/beam/dist.c:1685-1710` (`erts_dsig_send_msg`):
     /// selects `DOP_SEND_SENDER` when `DFLAG_SEND_SENDER` is negotiated,
     /// `DOP_SEND` otherwise.
+    ///
+    /// This standalone-dialer path passes no [`LocalNodeIdentity`]: a bare
+    /// `DistClient` (the C1-C4 single-peer tests) is not the EPMD-registered
+    /// node, so local terms encode as `nonode@nohost` / `0`. The registered
+    /// identity is threaded from the L9 `DreamNode` coordinator, which holds the
+    /// authoritative EPMD-assigned creation and calls the [`PeerConnection`]
+    /// send primitives directly with it.
     pub async fn send(
         &mut self,
         to: &ErlPid,
@@ -732,7 +825,7 @@ impl DistClient {
                 node: node_str.clone(),
             })?;
 
-        peer.send_term(to, msg, from, &atom_table).await
+        peer.send_term(to, msg, from, None, &atom_table).await
     }
 
     /// Poll all active connections for incoming messages and route them.
@@ -817,7 +910,8 @@ impl DistClient {
         reason: &EtfTerm,
     ) -> Result<(), DistError> {
         for peer in self.connections.values_mut() {
-            peer.notify_local_exit(local_pid, reason).await?;
+            // Standalone-dialer path: no registered identity (see `send`).
+            peer.notify_local_exit(local_pid, reason, None).await?;
         }
         Ok(())
     }

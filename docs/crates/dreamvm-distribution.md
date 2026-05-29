@@ -14,7 +14,10 @@ Milestone: v0.3; v0.4 (P2 bignum wire format; C3 RPC deferred); post-v0.4 audit
   mTLS node auth via erly-erldist-tls-tokio);
   v0.5 C4b (adopt EPMD-assigned creation into the node identity:
   DistListenerHandle::creation accessor; resolves the C2 placeholder boundary
-  via an erly bind-adoption fix)
+  via an erly bind-adoption fix);
+  v0.5 C4c (resolve a local pid/port/ref's node + creation from the registered
+  node identity at wire-encode time -- the OTP erts_this_node model: LocalNodeIdentity
+  + the Option<&LocalNodeIdentity> param on the PeerConnection send primitives)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
@@ -70,6 +73,12 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - Incoming control message decode: SEND, REG_SEND, MONITOR_P, DEMONITOR_P, EXIT2,
   LINK, UNLINK (the subset required for v0.3 RPC and PubSub).
 - Outgoing control message encode: SEND, REG_SEND.
+- Encode-time local-node resolution (v0.5 C4c): a locally-minted pid/port/ref
+  (node `nonode@nohost`, the `PidGenerator` boot sentinel) is rewritten to the
+  registered node atom + EPMD-assigned creation before erly serialises an
+  outbound frame -- DREAM's `erts_this_node` stand-in (`LocalNodeIdentity`,
+  threaded from `dreamvm-node`). A non-registered node leaves local terms at
+  `nonode@nohost` / `0`.
 - ETF-encoded term transport via `erly-etf` + `erly-erldist-tokio`.
 - RPC support: `rpc:call/4` encoding and reply decode via `erly-rpc-tokio` (C3).
 - v0.4 P2: bignum wire format. ETF `SMALL_BIG_EXT` (tag 110) +
@@ -344,30 +353,86 @@ verbatim. C4b is a dual-repo fix:
       the adopted creation as `peer().creation` on the wire. Self-skips without
       `epmd`. The erly accessor + bind-adoption are covered by erly's own
       `bind_adopts_epmd_assigned_creation` real-epmd test.
-- [x] Deferred (honest scope note) -- **G1-BLOCKING follow-up (chunk C4c)**:
-      DREAM's `PidGenerator` (`dreamvm-process`, L6) still mints locally-minted
-      pids with the `nonode@nohost` node atom and creation `0` -- it is
-      constructed at VM boot, before `listen`/EPMD registration. erly's ETF
-      encoder writes a pid's stored node+creation **verbatim** (no global-node
-      substitution at encode time), so after C4b a DREAM node's *handshake*
-      advertises the EPMD-assigned creation N, but every local pid it sends on
-      the wire still carries node `nonode@nohost` + creation `0`. A real OTP peer
-      keys replies/monitors/links on the sender pid's node, so a `From` pid that
-      says `nonode@nohost` mis-routes -- this is **wire-incorrect on the
-      fresh-node path** (cross-node PubSub/Presence), not merely the
-      restart-staleness case, so it blocks the G1 acceptance.
-      The OTP model to mirror: a modern internal pid stores **neither** node nor
-      creation in the term; both are resolved through the global `erts_this_node`
-      at encode time (`erts/emulator/beam/external.c` `enc_pid`,
-      `erl_term.h` `_unchecked_internal_pid_node`), so the instant
-      `erlang:setnode(Node, Creation)` runs, *every* local pid -- including those
-      minted while `nonode@nohost` -- encodes with the new node+creation. The fix
-      (C4c) is therefore "resolve a local pid's node+creation from the registered
-      node identity at encode/mint time," NOT "stamp creation N on new pids and
-      leave old ones at 0." C4b lands the authoritative *handshake-advertised* /
-      `local_creation` correctness and the `node_creation()` accessor that C4c
-      will consume.
+- [x] G1-BLOCKING follow-up (chunk C4c) -- **RESOLVED at v0.5 C4c** (see the
+      "v0.5 C4c" section below). C4b landed the authoritative
+      *handshake-advertised* / `local_creation` correctness and the
+      `node_creation()` accessor; C4c consumes that accessor to resolve a local
+      pid/port/ref's node + creation at wire-encode time (the OTP
+      `erts_this_node` model), closing the wire-incorrect `nonode@nohost` / `0`
+      `From` pid on the cross-node PubSub/Presence path.
 - [x] Stays at layer 8. `check-layers` green. All workspace gates green.
+
+### v0.5 C4c: resolve a local pid/port/ref's node + creation at encode time (done)
+
+The G1-blocking C4b follow-up. After C4b a DREAM node's *handshake* advertised
+the EPMD-assigned creation N, but `dreamvm-process::PidGenerator` mints
+locally-created pids with node `nonode@nohost` + creation `0` (it is constructed
+at VM boot, before `listen`/EPMD registration), and erly's ETF encoder writes a
+pid's stored node + creation **verbatim** (`erly-etf::encode`'s `NEW_PID_EXT` /
+`NEW_PORT_EXT` / `NEWER_REFERENCE_EXT` paths -- no global-node substitution). So
+a local pid DREAM sent on the wire (the `From` of a cross-node REG_SEND /
+SEND_SENDER -- the G1 PubSub/Presence path) still said `nonode@nohost` / `0`. A
+real OTP peer keys replies, monitors, and links on the sender pid's node, so the
+`From` mis-routed -- wire-incorrect on the *fresh-node* path, not merely the
+restart-staleness case, so it blocked the G1 acceptance.
+
+The fix mirrors OTP `erts_this_node`-faithfully, at the dream->etf encode
+boundary:
+
+- **Mechanism** (`src/local_identity.rs`): a new `LocalNodeIdentity { node,
+  creation }` carries the registered node-name atom + EPMD-assigned creation. Its
+  `resolve` walks an outbound `erly_etf::Term` and rewrites every pid/port/ref
+  whose node atom is the boot sentinel `nonode@nohost` (the only node
+  `PidGenerator` ever stamps -- a peer pid always carries the peer's real node,
+  so the sentinel is an unambiguous "local" discriminator) to carry the
+  registered (node, creation). `resolve_pid` does the focused substitution for a
+  bare `From` sender pid. All three external identity types that carry a 32-bit
+  creation are handled -- pids (`NEW_PID_EXT`), ports (`NEW_PORT_EXT`), refs
+  (`NEWER_REFERENCE_EXT`) -- and the walk descends into tuples, lists, and maps
+  so a local pid nested in the payload (not just the top-level `From`) resolves
+  too, matching OTP's per-term `enc_term` walk.
+- **Chokepoint**: the `PeerConnection::{send_term, send_reg, notify_local_exit}`
+  primitives gained an `Option<&LocalNodeIdentity>` parameter. They apply the
+  substitution to the encoded payload (post-`dream_to_etf`) and to the control
+  tuple's local `From` pid before erly serialises the frame. `notify_local_exit`
+  resolves the dying process's local `from` in the reverse `DOP_EXIT` /
+  `DOP_MONITOR_P_EXIT`.
+- **Identity thread (L9 -> L8)**: `DreamNode::local_identity()` builds the
+  `LocalNodeIdentity` from `local_name` + `node_creation()` once the node has
+  registered (`is_listening()`), `None` otherwise, and passes it down at each
+  send call (`send`, `send_reg`, `broadcast`, `send_pg_protocol`,
+  `exit_local_process`). A clean downward data flow -- the L9 coordinator owns
+  the registered identity, the L8 wire crate applies it. `dreamvm-process` is
+  **not** touched (avoids the in-flight B1b merge seam); the substitution is a
+  pure encode-time value rewrite, not a `PidGenerator` change.
+- **Why not in `dreamvm-etf`**: that shared codec (L5) also backs
+  `term_to_binary/1,2`, which must serialise a term faithfully (a local pid on a
+  non-distributed node legitimately encodes as `nonode@nohost`). The
+  node-substitution is specific to the *distribution* send path, so it lives in
+  `dreamvm-distribution` (L8) where the registered identity is known.
+- **Pre-registration**: a node that never `listen`s has no registered identity,
+  so the primitives receive `None` and local terms encode as `nonode@nohost` /
+  `0` -- correct for a non-distributed node (OTP's `erts_this_node` init to
+  `am_Noname` / creation `0`, `erl_node_tables.c`).
+- [x] BEAM-compat: mirrors `erts/emulator/beam/external.c` `enc_internal_pid`
+      writing `internal_pid_node_name(pid)` = `erts_this_node->sysname` with
+      `erts_this_node->creation`; `erl_term.h` `_unchecked_internal_pid_node` (and
+      the port / ref analogues) resolve to `erts_this_node`. The node is set by
+      `net_kernel:set_node(Node, Creation)` -> `erlang:setnode(Node, Creation)`
+      after `erl_epmd:register_node/3` (`lib/kernel/src/net_kernel.erl`).
+- [x] Real-epmd wire test in `dreamvm-node`
+      (`tests/local_pid_wire_identity.rs`): `registered_local_pid_resolves_on_wire`
+      -- DREAM listens (adopts creation N), an erly initiator connects in, DREAM
+      sends a REG_SEND whose `From` is a freshly minted local pid, and the erly
+      peer observes that `From` ON THE WIRE with node = DREAM's registered name +
+      creation = N (NOT `nonode@nohost` / `0`).
+      `pre_registration_local_pid_stays_nonode` -- an unregistered DREAM node
+      dials an erly acceptor and sends a REG_SEND; the peer observes the `From`
+      unchanged at `nonode@nohost` / `0`. Self-skips without `epmd`. Unit tests
+      in `local_identity.rs` cover the resolve walk (nested tuple/list, port, ref
+      with preserved id-word count) and the remote-pid-untouched invariant.
+- [x] Stays at layer 8 (`dreamvm-distribution`); the identity threads from
+      `dreamvm-node` L9. `check-layers` green. All workspace gates green.
 
 ### C1 ships (done)
 

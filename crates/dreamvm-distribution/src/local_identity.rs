@@ -1,0 +1,285 @@
+//! Encode-time resolution of a local pid/port/ref's node + creation from the
+//! registered node identity -- the OTP `erts_this_node` model (v0.5 C4c).
+//!
+//! # The problem
+//!
+//! DREAM's `dreamvm-process::PidGenerator` mints locally-created pids at VM boot,
+//! before the node has registered with EPMD, so every local pid carries the boot
+//! sentinel node atom `nonode@nohost` and creation `0`. erly's ETF encoder writes
+//! a pid's stored node + creation **verbatim** (`erly-etf::encode`'s
+//! `NEW_PID_EXT` / `NEW_PORT_EXT` / `NEWER_REFERENCE_EXT` paths -- no
+//! global-node substitution). So once the node has registered (handshake
+//! advertises the EPMD-assigned creation N), a local pid sent on the wire still
+//! says `nonode@nohost` / `0`. A real OTP peer keys replies, monitors, and links
+//! on the sender pid's node, so a `From` pid that says `nonode@nohost`
+//! mis-routes. This is wire-incorrect on the fresh-node path (the G1
+//! PubSub/Presence cross-node send), not merely the restart-staleness case.
+//!
+//! # The OTP model this mirrors
+//!
+//! A modern OTP *internal* pid stores **neither** node nor creation in the term;
+//! both are resolved through the global `erts_this_node` at encode time:
+//! `erts/emulator/beam/erl_term.h` `_unchecked_internal_pid_node(x)` is literally
+//! `erts_this_node` (and `_unchecked_internal_port_node` /
+//! `_unchecked_internal_ref_node` likewise), and `enc_internal_pid`
+//! (`external.c`) writes `internal_pid_node_name(pid)` = `erts_this_node->sysname`
+//! with `erts_this_node->creation`. So the instant `erlang:setnode(Node,
+//! Creation)` runs, *every* local pid -- including those minted while the node
+//! was `nonode@nohost` -- encodes with the new node + creation.
+//!
+//! DREAM mirrors this at the dream->etf encode boundary: a pid/port/ref whose
+//! node atom is the boot sentinel `nonode@nohost` is rewritten to carry the
+//! registered (node atom, creation) before erly serialises it. A non-distributed
+//! node (never registered) has no registered identity, so the substitution is a
+//! no-op and the term stays `nonode@nohost` / `0` -- which is exactly what OTP
+//! reports for a node with no distribution (`erts_this_node` initialised to
+//! `am_Noname` / creation `0`, `erl_node_tables.c`).
+//!
+//! # Why the substitution lives here and not in `dreamvm-etf`
+//!
+//! `dreamvm-etf::dream_to_etf` is the shared term<->ETF codec, also used by the
+//! `term_to_binary/1,2` BIF (`dreamvm-bif-erlang`). `term_to_binary` must NOT
+//! substitute: it serialises a term faithfully, and a local pid passed to
+//! `term_to_binary` on a non-distributed node legitimately encodes as
+//! `nonode@nohost`. The node substitution is specific to the *distribution* send
+//! path, where the registered node identity is known and the peer needs the
+//! resolved sender node. So it lives in `dreamvm-distribution` (L8) as a
+//! post-`dream_to_etf` rewrite, applied only on the wire-send primitives, with
+//! the identity threaded down from the L9 `DreamNode` coordinator that owns it.
+
+use erly_etf::Term as EtfTerm;
+use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+
+/// The registered local-node identity used to resolve local pids/ports/refs at
+/// wire-encode time (DREAM's stand-in for OTP's `erts_this_node`).
+///
+/// Constructed by the L9 `DreamNode` coordinator from its node name +
+/// EPMD-assigned creation (`DreamNode::node_creation`) and passed down to the L8
+/// send primitives. A node that has not registered (no `listen`) has no
+/// identity, so the send primitives receive `None` and encode local terms
+/// unchanged -- correct for a non-distributed node.
+#[derive(Debug, Clone)]
+pub struct LocalNodeIdentity {
+    /// The registered node-name atom (e.g. `dream@host`), substituted onto a
+    /// local term's `nonode@nohost` node slot.
+    node: Atom,
+    /// The EPMD-assigned creation, substituted onto a local term's `0` creation.
+    creation: u32,
+}
+
+impl LocalNodeIdentity {
+    /// Build the identity from the registered node-name string + creation.
+    ///
+    /// Returns `None` only if `node_name` exceeds the atom length cap -- it never
+    /// should, since it came from an already-validated `NodeName`. A `None` here
+    /// means the caller encodes without substitution rather than failing the
+    /// send. (`Atom::parse` is permissive about content -- atoms may contain
+    /// spaces and arbitrary UTF-8 -- so a syntactically odd name still builds an
+    /// identity; the `NodeName` parse upstream is the real name validator.)
+    pub fn new(node_name: &str, creation: u32) -> Option<Self> {
+        node_name
+            .parse::<Atom>()
+            .ok()
+            .map(|node| Self { node, creation })
+    }
+
+    /// Resolve every locally-minted pid/port/ref in `term` to the registered
+    /// node + creation, returning the rewritten term.
+    ///
+    /// A term whose node atom is the boot sentinel `nonode@nohost` is local
+    /// (that is the only node `PidGenerator` ever stamps; a peer pid always
+    /// carries the peer's real node), so it is rewritten. Any term already
+    /// carrying a concrete node -- a peer's pid being relayed, say -- is left
+    /// untouched. Walks tuples, lists, and maps so a local pid nested in the
+    /// message payload (not just the top-level `From`) is resolved too,
+    /// matching OTP, where `erts_this_node` resolution happens per-term during
+    /// the recursive `enc_term` walk.
+    pub fn resolve(&self, term: EtfTerm) -> EtfTerm {
+        match term {
+            EtfTerm::Pid(p) if is_local_node(p.node()) => EtfTerm::Pid(ErlPid::new(
+                self.node.clone(),
+                p.id(),
+                p.serial(),
+                self.creation,
+            )),
+            EtfTerm::Port(p) if is_local_node(p.node()) => {
+                EtfTerm::Port(ErlPort::new(self.node.clone(), p.id(), self.creation))
+            }
+            EtfTerm::Reference(r) if is_local_node(r.node()) => {
+                // `Ref::new` only errors on an out-of-range id-word count; the
+                // input `r` already satisfies it, so reusing its `ids()`
+                // preserves the exact word count (load-bearing for OTP
+                // alias-pid-refs) and cannot fail. Fall back to the original on
+                // the impossible error rather than panicking on the send path.
+                match ErlRef::new(self.node.clone(), self.creation, r.ids()) {
+                    Ok(new_ref) => EtfTerm::Reference(new_ref),
+                    Err(_) => EtfTerm::Reference(r),
+                }
+            }
+            EtfTerm::Tuple(elems) => {
+                EtfTerm::Tuple(elems.into_iter().map(|e| self.resolve(e)).collect())
+            }
+            EtfTerm::List { elements, tail } => EtfTerm::List {
+                elements: elements.into_iter().map(|e| self.resolve(e)).collect(),
+                tail: Box::new(self.resolve(*tail)),
+            },
+            EtfTerm::Map(pairs) => EtfTerm::Map(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (self.resolve(k), self.resolve(v)))
+                    .collect(),
+            ),
+            // Scalars and non-container shapes carry no nested node container.
+            //
+            // TRACKING (fun-over-dist): two shapes that *can* carry pids are NOT
+            // walked here because `dream_to_etf` cannot yet emit them --
+            // `EtfTerm::NewFun` (`NewFun.free_vars: Vec<Term>`, a closure's
+            // captured environment) and `EtfTerm::NativeRecord`
+            // (`NativeRecord.fields: Vec<Term>`). They are unreachable on DREAM's
+            // outbound path today (the encoder rejects `Repr::Fun` /
+            // resources -- see `dreamvm-etf`). But when NEW_FUN_EXT encoding
+            // lands, a closure capturing `self()` sent cross-node would leak a
+            // `nonode@nohost` pid through this fall-through unless the walk is
+            // extended to descend `free_vars` (and native record fields). The
+            // silent fall-through is the trap: extend this arm in lockstep with
+            // the encoder, with a wire test for a captured-pid closure.
+            other => other,
+        }
+    }
+
+    /// Resolve a bare local sender pid (the `From` of a SEND_SENDER / REG_SEND).
+    ///
+    /// The control-tuple `From` pid is built directly from the local pid rather
+    /// than going through [`resolve`](Self::resolve), so this is the focused
+    /// substitution for it: a local sender is rewritten to the registered node +
+    /// creation, a non-local one (should not occur for a `From`) is returned
+    /// unchanged.
+    pub fn resolve_pid(&self, pid: ErlPid) -> ErlPid {
+        if is_local_node(pid.node()) {
+            ErlPid::new(self.node.clone(), pid.id(), pid.serial(), self.creation)
+        } else {
+            pid
+        }
+    }
+}
+
+/// The boot sentinel node atom DREAM's `PidGenerator` stamps onto every
+/// locally-minted pid/port/ref before the node registers with EPMD.
+///
+/// This is the single discriminator for "local term" at encode time: a peer pid
+/// always carries the peer's real node name, never `nonode@nohost`, so a term
+/// bearing it is unambiguously local. OTP's `erl_node_tables.c` initialises
+/// `erts_this_node` to `am_Noname` (`nonode@nohost`) / creation `0` for a node
+/// with no distribution -- the same sentinel.
+///
+/// LATENT FOOTGUN (per-node pid generation): this matches *only* the
+/// `nonode@nohost` sentinel. `dreamvm-process::ProcessTable::with_pid_gen` ("for
+/// a named node") could mint pids stamped with the registered node NAME but
+/// creation `0` -- those would slip past this check and go out with creation `0`
+/// (wrong). `DreamNode` does not use that path today (its `PidGenerator` always
+/// mints `nonode@nohost`, and C4c resolves at encode time), so the discriminator
+/// is sound as built. Whoever wires per-node pid generation later must either
+/// also stamp the live creation at mint time or widen this check to "node ==
+/// local name AND creation == 0".
+const LOCAL_NODE_SENTINEL: &str = "nonode@nohost";
+
+/// Whether `node` is the boot sentinel (and thus the term is locally minted).
+fn is_local_node(node: &Atom) -> bool {
+    node.as_str() == LOCAL_NODE_SENTINEL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local_pid(id: u32) -> ErlPid {
+        ErlPid::new(
+            "nonode@nohost".parse().unwrap(),
+            id,
+            0,
+            0, // PidGenerator mints creation 0
+        )
+    }
+
+    fn identity() -> LocalNodeIdentity {
+        LocalNodeIdentity::new("dream@host", 42).unwrap()
+    }
+
+    #[test]
+    fn resolves_local_pid_node_and_creation() {
+        let resolved = identity().resolve_pid(local_pid(7));
+        assert_eq!(resolved.node().as_str(), "dream@host");
+        assert_eq!(resolved.creation(), 42);
+        // id/serial are preserved.
+        assert_eq!(resolved.id(), 7);
+        assert_eq!(resolved.serial(), 0);
+    }
+
+    #[test]
+    fn leaves_remote_pid_untouched() {
+        // A peer pid (real node, non-zero creation) must NOT be rewritten -- it
+        // is being relayed, not minted here.
+        let peer = ErlPid::new("peer@host".parse().unwrap(), 3, 1, 9);
+        let resolved = identity().resolve_pid(peer.clone());
+        assert_eq!(resolved, peer);
+    }
+
+    #[test]
+    fn resolves_local_pid_nested_in_tuple_and_list() {
+        let id = identity();
+        let term = EtfTerm::Tuple(vec![
+            EtfTerm::Atom("msg".parse().unwrap()),
+            EtfTerm::List {
+                elements: vec![EtfTerm::Pid(local_pid(11))],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ]);
+        let EtfTerm::Tuple(elems) = id.resolve(term) else {
+            panic!("expected tuple");
+        };
+        let EtfTerm::List { elements, .. } = &elems[1] else {
+            panic!("expected list");
+        };
+        let EtfTerm::Pid(p) = &elements[0] else {
+            panic!("expected pid");
+        };
+        assert_eq!(p.node().as_str(), "dream@host");
+        assert_eq!(p.creation(), 42);
+    }
+
+    #[test]
+    fn resolves_local_port_and_ref() {
+        let id = identity();
+        let port = EtfTerm::Port(ErlPort::new("nonode@nohost".parse().unwrap(), 5, 0));
+        let EtfTerm::Port(p) = id.resolve(port) else {
+            panic!("expected port");
+        };
+        assert_eq!(p.node().as_str(), "dream@host");
+        assert_eq!(p.creation(), 42);
+
+        let r = ErlRef::new("nonode@nohost".parse().unwrap(), 0, &[1, 2, 3]).unwrap();
+        let EtfTerm::Reference(rr) = id.resolve(EtfTerm::Reference(r)) else {
+            panic!("expected ref");
+        };
+        assert_eq!(rr.node().as_str(), "dream@host");
+        assert_eq!(rr.creation(), 42);
+        // id words preserved exactly (count is load-bearing for alias-pid-refs).
+        assert_eq!(rr.ids(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn new_builds_for_a_valid_node_name() {
+        // `Atom::parse` is content-permissive (the upstream NodeName parse is the
+        // real validator), so a well-formed node name always builds an identity.
+        assert!(LocalNodeIdentity::new("dream@host", 1).is_some());
+    }
+
+    #[test]
+    fn new_returns_none_when_name_exceeds_atom_cap() {
+        // The only failure mode: a name longer than the atom length cap. It
+        // cannot arise from a validated NodeName, but the None path must be
+        // exercised so the no-substitution fallback is covered.
+        let too_long = "a".repeat(1024);
+        assert!(LocalNodeIdentity::new(&too_long, 1).is_none());
+    }
+}
