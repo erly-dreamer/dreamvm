@@ -694,7 +694,14 @@ pub struct GcInfo {
     /// Threshold for triggering a major GC to reclaim old off-heap binary
     /// references (erl_gc.c:3643, `p->bin_old_vheap_sz`).
     pub bin_old_vheap_block_size: Option<u64>,
-    /// Word size in bytes (present in OTP 26+ GC traces).
+    /// Heap words needed (for `gc_minor_start` / `gc_major_start`) or
+    /// heap words reclaimed (for `gc_minor_end` / `gc_major_end`).
+    ///
+    /// OTP populates `am_wordsize` with the `trace_gc()` `size` parameter
+    /// (`erl_trace.c:1463`), which is `need` at GC-start call sites and
+    /// `reclaimed_now` at GC-end call sites (`erl_gc.c:802, 810, 827, 870`).
+    /// This is a heap-word count, NOT the machine word size in bytes.
+    /// Present since OTP 22.
     pub wordsize: Option<u32>,
     /// Property-list entries not lifted into typed fields. Order preserved.
     pub extra: Vec<(Atom, Term)>,

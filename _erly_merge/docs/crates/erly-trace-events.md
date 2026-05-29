@@ -498,16 +498,18 @@ pub struct GcInfo {
     /// `erl_gc.c:3631`). Together with `heap_block_size` and `mbuf_size`
     /// yields `total_heap_size` per `erl_gc.c:3676`.
     pub old_heap_block_size: Option<u64>,
-    /// Binary virtual heap used in words (`bin_vheap_size`, OTP 26+).
+    /// Binary virtual heap used in words (`bin_vheap_size`).
     pub bin_vheap_size: Option<u64>,
-    /// Binary virtual heap limit in words (`bin_vheap_block_size`, OTP 26+).
+    /// Binary virtual heap limit in words (`bin_vheap_block_size`).
     pub bin_vheap_block_size: Option<u64>,
-    /// Old-generation binary virtual heap used in words (`bin_old_vheap_size`,
-    /// OTP 26+).
+    /// Old-generation binary virtual heap used in words (`bin_old_vheap_size`).
     pub bin_old_vheap_size: Option<u64>,
     /// Old-generation binary virtual heap limit in words
-    /// (`bin_old_vheap_block_size`, OTP 26+).
+    /// (`bin_old_vheap_block_size`).
     pub bin_old_vheap_block_size: Option<u64>,
+    /// Heap words needed (gc-*-start) or reclaimed (gc-*-end).
+    /// Populated from `trace_gc()` `size` param (`erl_trace.c:1463`).
+    /// NOT the machine word size in bytes. Present since OTP 22.
     pub wordsize: Option<u32>,
     /// Any property-list entries not lifted into a typed field.
     /// Order is preserved.
