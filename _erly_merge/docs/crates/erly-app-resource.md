@@ -81,6 +81,10 @@ pub struct App {
     /// surface as `None`.
     pub description: Option<String>,
 
+    /// The application `id` property. OTP defines this as a
+    /// free-form charlist.
+    pub id: Option<String>,
+
     /// Application version. Mix-style `.app.src` files use a
     /// literal string (often `"%VSN%"` pre-substitution);
     /// rebar3 ecosystem files use directive shapes that rebar3
@@ -102,6 +106,10 @@ pub struct App {
     /// time. Order is preserved (start order matters for
     /// release_handler).
     pub applications: Vec<erly_symbols::Atom>,
+
+    /// Applications this application optionally depends on.
+    /// Started if available; no error if missing. OTP-26+.
+    pub optional_applications: Vec<erly_symbols::Atom>,
 
     /// Application environment as a key/value list. Values are
     /// arbitrary terms; the parser carries them through as
@@ -125,6 +133,14 @@ pub struct App {
     /// which are start-time dependencies.
     pub included_applications: Vec<erly_symbols::Atom>,
 
+    /// Maximum number of processes the application is allowed
+    /// to have. OTP spec: `pos_integer | infinity`.
+    pub max_p: Option<MaxLimit>,
+
+    /// Maximum restart intensity time window in seconds.
+    /// OTP spec: `pos_integer | infinity`.
+    pub max_t: Option<MaxLimit>,
+
     /// OTP-26+ `runtime_dependencies` property: a list of
     /// `"AppName-X.Y"` strings, each naming a runtime
     /// dependency at a minimum-version level. The strings are
@@ -137,6 +153,14 @@ pub struct App {
     /// Order is preserved from the source. Vendor-specific keys
     /// (e.g. `{licenses, [...]}`, `{links, [...]}`) flow here.
     pub other: Vec<(erly_symbols::Atom, erly_etf::Term)>,
+}
+
+/// OTP `pos_integer | infinity` shape used by `max_p` and `max_t`.
+pub enum MaxLimit {
+    /// A positive integer limit.
+    Limit(u64),
+    /// The atom `infinity`.
+    Infinity,
 }
 
 pub struct ModCallback {
