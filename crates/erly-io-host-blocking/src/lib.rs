@@ -1,9 +1,26 @@
 //! `io_protocol` group-leader host for `erly-node-blocking`.
 //!
-//! [`IoHost`] registers a local pid as the group leader and handles inbound
-//! `io_protocol` messages from peer processes (peer-side `io:format/1,2`,
-//! `io:write/1,2`, etc.). Each decoded request is dispatched to a
-//! consumer-supplied [`IoSink`] trait implementation.
+//! [`IoHost`] subscribes a local pid that decodes inbound `io_protocol`
+//! messages (peer-side `io:format/1,2`, `io:write/1,2`, etc.) and dispatches
+//! each decoded request to a consumer-supplied [`IoSink`] trait
+//! implementation.
+//!
+//! # Routing (the consumer's responsibility)
+//!
+//! OTP routes I/O via the per-process `group_leader()` BIF -- a PCB field read
+//! directly (`erts/emulator/beam/bif.c`, `BIF_RET(BIF_P->group_leader)`), used
+//! by `io:request/_` (`stdlib/src/io.erl`: `request(standard_io, ...) ->
+//! request(group_leader(), ...)`). It is NOT a registered-name lookup; no OTP
+//! code does `whereis(group_leader)`. So for a peer process's `io:format`
+//! output to reach this host, that process's group leader must BE this host's
+//! [`pid`](IoHost::pid). The consumer arranges that on the OTP side -- e.g.
+//! `erlang:group_leader(HostPid, TargetPid)`, or by spawning the target under
+//! a process tree whose group leader is already this pid.
+//!
+//! For discovery, `with_node` also registers the host pid under the
+//! `group_leader` atom so a peer can fetch it via `{group_leader, ErlyNode}` /
+//! `whereis`. The registration is a discovery convenience ONLY; it does not by
+//! itself route any process's I/O here.
 //!
 //! # Wire protocol
 //!

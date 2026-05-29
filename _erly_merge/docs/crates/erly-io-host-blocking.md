@@ -6,10 +6,12 @@
 `erly-io-lib` at layer 2 for OTP-faithful format/write rendering)
 
 **Purpose:** `io_protocol` group-leader host for `erly-node-blocking`. `IoHost`
-registers a local pid as `group_leader` and handles inbound `io_protocol`
-messages from peer processes (peer-side `io:format/1,2`, `io:write/1,2`,
-`io:put_chars/1,2`, `io:nl/0,1`). Each decoded request is dispatched to a
-consumer-supplied `IoSink` trait implementation.
+subscribes a local pid that decodes inbound `io_protocol` messages from peer
+processes (peer-side `io:format/1,2`, `io:write/1,2`, `io:put_chars/1,2`,
+`io:nl/0,1`) and dispatches each decoded request to a consumer-supplied
+`IoSink`. Routing peer I/O to this host is the consumer's responsibility (set
+the target processes' group leader to this pid, OTP-side); see the routing
+note below.
 
 Primary use case: logging redirect -- peer-side IO output dispatched to a
 consumer-chosen sink (stderr, a structured logger, a buffer for test
@@ -84,9 +86,18 @@ The `{io_request, From, MRef, Request}` wire shape is defined at
 `MRef` is used as the reply correlation tag in `{io_reply, MRef, Reply}`
 (`io.erl:1671`).
 
-The host registers as `group_leader` because OTP's `group.erl` drive loop uses
-that name to locate the current group leader. Processes whose `group_leader`
-resolves to our pid will send `io_request` messages here.
+OTP routes I/O through the per-process `group_leader()` BIF -- a PCB field
+read directly (`erts/emulator/beam/bif.c`: `BIF_RET(BIF_P->group_leader)`),
+consulted by `io:request/_` (`io.erl`: `request(standard_io, ...) ->
+request(group_leader(), ...)`). It is NOT a registered-name lookup; no OTP
+code does `whereis(group_leader)`. So a process sends `io_request` here only
+when its group leader IS this host's pid. The consumer arranges that on the
+OTP side -- `erlang:group_leader(HostPid, TargetPid)`, or spawning the target
+under a tree whose group leader is already this pid.
+
+The host registers its pid under the `group_leader` atom purely as a DISCOVERY
+convenience (a peer can fetch it via `{group_leader, ErlyNode}` / `whereis`);
+the registration does not by itself route any process's I/O here.
 
 `IoSink` is synchronous (`fn handle`, not `async fn`) to keep the blocking
 host free of executor concerns. The sink may block; io replies are delayed
