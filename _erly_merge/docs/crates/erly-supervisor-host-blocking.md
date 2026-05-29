@@ -82,6 +82,36 @@
   `InvalidChildSpec` (bad `significant` / `auto_shutdown` combination),
   `AutoShutdownTriggered` (a significant child terminated and the
   `auto_shutdown` condition was met -- consumer tears the tree down).
+- `SupervisorEvent` -- observability surface (see below); drained via
+  `take_events() -> Vec<SupervisorEvent>`.
+- `take_events(&mut self) -> Vec<SupervisorEvent>` -- drain and return all
+  events accumulated since the last call (or construction). Call after each
+  `handle_mailbox_event` / `drive_retries`. The crate does NOT log;
+  consumers observe lifecycle points via this event stream.
+
+### `SupervisorEvent` variants
+
+Mirrors OTP `supervisor.erl`'s `report_progress` / `?report_error` call
+sites. All variants carry `Atom` ids and `Pid` / `Term` payloads from
+canonical `erly-symbols` / `erly-etf` types.
+
+| Variant | OTP call site | Meaning |
+|---------|---------------|---------|
+| `ChildStarted { id, pid }` | `report_progress` (`supervisor.erl:1024,1028`) | Child started or restarted successfully from initial `start_child` / `start_dynamic_child`. |
+| `ChildTerminated { id, pid, reason }` | `?report_error(child_terminated, ...)` (`supervisor.erl:1427,1439,1442`) | Child exited and a restart will be attempted (permanent/transient abnormal). NOT emitted for normal/shutdown exits of transient or temporary children. |
+| `ChildRestarted { id, pid }` | `report_progress` on the restart path (`supervisor.erl:1531-1534`) | Child was successfully restarted after a prior `ChildTerminated` or deferred retry. |
+| `ChildStartError { id }` | `?report_error(start_error, ...)` (`supervisor.erl:1013,1524,1538`) | `start_fn` returned an error during a (re-)start attempt. Followed immediately by `RestartRetryScheduled` when the child enters the deferred-retry state. |
+| `RestartRetryScheduled { id }` | `{try_again_restart, Id}` cast (`supervisor.erl:1539`) | Child entered the `Restarting` state pending a deferred retry. Consumer should call `drive_retries` on subsequent loop ticks. |
+| `ShutdownError { id, pid, reason }` | `?report_error(shutdown_error, ...)` (`supervisor.erl:1593`) | Child's DOWN reason during synchronous shutdown was not in the clean-exit set (`killed`, `shutdown`, `{shutdown,_}`, `normal`). |
+| `AutoShutdownTriggered { trigger_id }` | `do_auto_shutdown` result (`supervisor.erl:1446-1470`) | `auto_shutdown` condition met; pushed immediately before `Err(AutoShutdownTriggered)`. |
+| `MaxRestartIntensityReached` | `?report_error(shutdown, reached_max_restart_intensity, ...)` (`supervisor.erl:1488`) | Intensity limit exceeded; pushed immediately before `Err(MaxRestartIntensityExceeded)`. |
+
+Ordering: events within a single `handle_mailbox_event` or `drive_retries`
+call are in causal order. A crash+successful-restart produces
+`ChildTerminated` then `ChildRestarted` in the same drain. Terminal events
+(`AutoShutdownTriggered`, `MaxRestartIntensityReached`) are pushed before
+the corresponding `Err` is returned so the consumer sees them even if they
+only match on `Ok(())`.
 
 ### Out of scope
 
@@ -117,7 +147,8 @@ buildout item, not a permanent omission; they gate the `ready` flip
   max-intensity reached, retry-pending) returned to / pollable by the
   consumer -- an event stream, NOT a logger. The consumer decides whether
   to log. *Trigger:* before `ready`; a tool builder cannot monitor a
-  crash-looping child without it.
+  crash-looping child without it. **Landed: `SupervisorEvent` +
+  `take_events()`. See the `SupervisorEvent` variants table above.**
 
 #### Landed (no longer gating)
 
@@ -264,7 +295,8 @@ Dev: `erly-epmd-blocking` (test `NodeConfig` construction),
 ## Test coverage
 
 `tests/strategies.rs` -- integration tests plus the `IntensityTracker`
-unit tests in `src/restart.rs`:
+unit tests in `src/restart.rs`. `tests/events.rs` -- `SupervisorEvent`
+observability surface:
 
 - `one_for_one` start/count, duplicate-id rejection, permanent restarts on
   abnormal/normal exit.
@@ -295,6 +327,23 @@ unit tests in `src/restart.rs`:
   `Permanent`, and `any/all_significant` on `simple_one_for_one`);
   `AnySignificant` triggers on the first significant down; `AllSignificant`
   triggers only on the last; `Never` never triggers.
+
+Events tests (`tests/events.rs`):
+
+- `start_child` and `start_dynamic_child` produce `ChildStarted`.
+- `take_events` drains and resets the accumulator.
+- A permanent child crash produces `ChildTerminated` then `ChildRestarted`.
+- Transient normal exit produces no `ChildTerminated`.
+- A start_fn failure during restart produces `ChildStartError` then
+  `RestartRetryScheduled`.
+- A successful `drive_retries` produces `ChildRestarted`.
+- An unexpected child exit reason during synchronous shutdown produces
+  `ShutdownError`.
+- `auto_shutdown = AnySignificant` with a significant child exit produces
+  `AutoShutdownTriggered` before returning `Err(AutoShutdownTriggered)`.
+- Intensity exceeded produces `MaxRestartIntensityReached` before the
+  `Err(MaxRestartIntensityExceeded)` (both from `handle_mailbox_event` and
+  `drive_retries`).
 
 These run against a real `erly-node-blocking` `Node` with real child pids
 (the `start_fn` subscribes a child mailbox so `Node::exit` fires genuine

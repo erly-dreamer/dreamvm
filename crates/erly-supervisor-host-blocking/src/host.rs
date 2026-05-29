@@ -11,6 +11,7 @@ use erly_node_blocking::{
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::error::SupervisorHostError;
+use crate::event::SupervisorEvent;
 use crate::restart::{AutoShutdown, IntensityTracker, RestartStrategy};
 use crate::spec::{ChildEntry, ChildSpec, ChildType, Modules, RestartType, Shutdown};
 
@@ -65,6 +66,8 @@ pub struct SupervisorHost {
     /// to [`AutoShutdown::Never`] (OTP's default), set via
     /// [`SupervisorHost::set_auto_shutdown`].
     auto_shutdown: AutoShutdown,
+    /// Observability event accumulator. Drained by [`SupervisorHost::take_events`].
+    events: Vec<SupervisorEvent>,
 }
 
 impl SupervisorHost {
@@ -105,6 +108,7 @@ impl SupervisorHost {
             monitor_map: HashMap::new(),
             pending_redispatch: Vec::new(),
             auto_shutdown: AutoShutdown::Never,
+            events: Vec::new(),
         }
     }
 
@@ -140,6 +144,23 @@ impl SupervisorHost {
         &mut self.mailbox
     }
 
+    /// Drain and return all [`SupervisorEvent`]s accumulated since the last
+    /// call (or since construction).
+    ///
+    /// Call this after each [`handle_mailbox_event`][Self::handle_mailbox_event]
+    /// or [`drive_retries`][Self::drive_retries] invocation to observe what
+    /// happened. Events are in causal order within a single drive step.
+    ///
+    /// The accumulator is cleared; a subsequent call returns an empty `Vec`
+    /// until the next drive step produces new events.
+    ///
+    /// This is the observability analogue of OTP's `report_progress` /
+    /// `?report_error` call sites in `supervisor.erl`. The crate itself does
+    /// not log; the consumer decides what to do with the events.
+    pub fn take_events(&mut self) -> Vec<SupervisorEvent> {
+        std::mem::take(&mut self.events)
+    }
+
     /// Add a child to the supervisor and start it immediately.
     ///
     /// Fails with [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] when
@@ -162,6 +183,7 @@ impl SupervisorHost {
             });
         }
         self.validate_significant(&spec)?;
+        let id = spec.id.clone();
         let pid = Self::do_start(&spec, node)?;
         let idx = self.children.len();
         self.children.push(ChildEntry {
@@ -170,6 +192,11 @@ impl SupervisorHost {
             restarting: false,
         });
         self.set_monitor(node, idx)?;
+        // OTP `report_progress` (`supervisor.erl:1024`).
+        self.events.push(SupervisorEvent::ChildStarted {
+            id,
+            pid: pid.clone(),
+        });
         Ok(pid)
     }
 
@@ -187,6 +214,7 @@ impl SupervisorHost {
             return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
         }
         self.validate_significant(&spec)?;
+        let id = spec.id.clone();
         let pid = Self::do_start(&spec, node)?;
         let idx = self.children.len();
         self.children.push(ChildEntry {
@@ -195,6 +223,11 @@ impl SupervisorHost {
             restarting: false,
         });
         self.set_monitor(node, idx)?;
+        // OTP `report_progress` (`supervisor.erl:1024`).
+        self.events.push(SupervisorEvent::ChildStarted {
+            id,
+            pid: pid.clone(),
+        });
         Ok(pid)
     }
 
@@ -399,6 +432,10 @@ impl SupervisorHost {
             return Ok(());
         }
         if self.intensity.record_restart() {
+            // OTP `?report_error(shutdown, reached_max_restart_intensity, ...)`
+            // (`supervisor.erl:1488`). Push before surfacing the error.
+            self.events
+                .push(SupervisorEvent::MaxRestartIntensityReached);
             return Err(SupervisorHostError::MaxRestartIntensityExceeded {
                 max_restarts: self.intensity.max_restarts(),
                 max_seconds: self.intensity.max_seconds(),
@@ -545,25 +582,55 @@ impl SupervisorHost {
             return Ok(());
         };
 
-        match self.children[idx].spec.shutdown {
+        let child_id = self.children[idx].spec.id.clone();
+
+        // The exit reason received from the child's DOWN. Collected so we can
+        // check for an unexpected reason and emit ShutdownError (OTP
+        // `?report_error(shutdown_error, OtherReason, ...)`,
+        // `supervisor.erl:1593`).
+        let down_reason: Term = match self.children[idx].spec.shutdown {
             Shutdown::BrutalKill => {
                 let _ = node.exit(pid.clone(), kill_term());
-                self.wait_for_target_down(&mon_ref, None)?;
+                // `kill` is untrappable; reason is always `killed`. The
+                // wait_for_target_down returns Some(reason) for BrutalKill.
+                self.wait_for_target_down(&mon_ref, None)?
+                    .unwrap_or_else(kill_term)
             }
             Shutdown::Infinity => {
                 let _ = node.exit(pid.clone(), shutdown_term());
-                self.wait_for_target_down(&mon_ref, None)?;
+                self.wait_for_target_down(&mon_ref, None)?
+                    .unwrap_or_else(shutdown_term)
             }
             Shutdown::Timeout(ms) => {
                 let _ = node.exit(pid.clone(), shutdown_term());
                 let deadline = Duration::from_millis(ms);
-                if !self.wait_for_target_down(&mon_ref, Some(deadline))? {
-                    // Grace period elapsed: escalate to an untrappable kill and
-                    // wait for the guaranteed DOWN.
-                    let _ = node.exit(pid.clone(), kill_term());
-                    self.wait_for_target_down(&mon_ref, None)?;
+                match self.wait_for_target_down(&mon_ref, Some(deadline))? {
+                    Some(r) => r,
+                    None => {
+                        // Grace period elapsed: escalate to an untrappable kill
+                        // and wait for the guaranteed DOWN.
+                        let _ = node.exit(pid.clone(), kill_term());
+                        self.wait_for_target_down(&mon_ref, None)?
+                            .unwrap_or_else(kill_term)
+                    }
                 }
             }
+        };
+
+        // OTP `shutdown/1` (`supervisor.erl:1625-1656`) returns `{error, Reason}`
+        // when the child's DOWN reason is not in the clean-exit set. The full
+        // OTP set varies by shutdown type and restart type; in the blocking host
+        // we accept `killed` (always clean: the kill path), `shutdown`,
+        // `{shutdown, _}`, and `normal` (OTP's standard clean reasons). Any
+        // other reason (e.g. the child crashed with `bang` during the wait) is
+        // unexpected and triggers `report_error(shutdown_error, ...)`.
+        let unexpected = !(is_killed(&down_reason) || is_normal_or_shutdown(&down_reason));
+        if unexpected {
+            self.events.push(SupervisorEvent::ShutdownError {
+                id: child_id,
+                pid: pid.clone(),
+                reason: down_reason,
+            });
         }
 
         // The child is confirmed dead. Drop its monitor and clear the pid.
@@ -583,9 +650,10 @@ impl SupervisorHost {
     /// Drain the supervisor mailbox until the `MonitorDown` matching
     /// `target_ref` arrives, or `deadline` (relative duration) elapses.
     ///
-    /// Returns `Ok(true)` when the target DOWN was consumed, `Ok(false)` when
-    /// the deadline elapsed first (caller escalates). With `deadline = None`
-    /// the wait is unbounded -- the kill path always produces a DOWN, so this
+    /// Returns `Ok(Some(reason))` when the target DOWN was consumed (carrying
+    /// the exit reason for `ShutdownError` detection), `Ok(None)` when the
+    /// deadline elapsed first (caller escalates). With `deadline = None` the
+    /// wait is unbounded -- the kill path always produces a DOWN, so this
     /// terminates.
     ///
     /// Every event that is NOT the target DOWN is pushed onto
@@ -597,7 +665,7 @@ impl SupervisorHost {
         &mut self,
         target_ref: &Ref,
         deadline: Option<Duration>,
-    ) -> Result<bool, SupervisorHostError> {
+    ) -> Result<Option<Term>, SupervisorHostError> {
         let started = Instant::now();
         loop {
             let event = match deadline {
@@ -605,14 +673,14 @@ impl SupervisorHost {
                 Some(d) => {
                     let elapsed = started.elapsed();
                     if elapsed >= d {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     self.mailbox.recv(d - elapsed)
                 }
             };
             match event {
-                Ok(Some(MailboxEvent::MonitorDown { ref_, .. })) if &ref_ == target_ref => {
-                    return Ok(true);
+                Ok(Some(MailboxEvent::MonitorDown { ref_, reason, .. })) if &ref_ == target_ref => {
+                    return Ok(Some(reason));
                 }
                 Ok(Some(other)) => self.pending_redispatch.push(other),
                 Ok(None) => {
@@ -627,7 +695,10 @@ impl SupervisorHost {
                     // The supervisor's own subscription was torn down; the
                     // child's DOWN can no longer arrive. Treat as confirmed
                     // dead so termination does not spin forever.
-                    return Ok(true);
+                    // Use a sentinel reason that is a valid clean exit.
+                    return Ok(Some(Term::Atom(
+                        erly_symbols::Atom::from_utf8(b"killed").expect("static atom"),
+                    )));
                 }
             }
         }
@@ -654,6 +725,11 @@ impl SupervisorHost {
         reason: Term,
         node: &mut Node,
     ) -> Result<(), SupervisorHostError> {
+        // Capture id and pid before clearing the pid slot; both are needed for
+        // the ChildTerminated event and for auto_shutdown trigger_id.
+        let child_id = self.children[idx].spec.id.clone();
+        let child_pid = self.children[idx].pid.clone();
+
         // Mark the child as not running and drop any lingering monitor ref. For
         // the `MonitorDown` path the ref was already removed in
         // `on_monitor_down`; for the `Exit` pid-scan path it is still present,
@@ -679,13 +755,37 @@ impl SupervisorHost {
                 self.remove_child_at(node, idx);
             }
             if shutdown {
+                // OTP does not emit a report_error for auto_shutdown; the
+                // supervisor simply returns {shutdown, State} from gen_server.
+                // Push the event before surfacing the error so the consumer
+                // sees it even if they match only on Ok(()).
+                self.events.push(SupervisorEvent::AutoShutdownTriggered {
+                    trigger_id: child_id,
+                });
                 return Err(SupervisorHostError::AutoShutdownTriggered);
             }
             return Ok(());
         }
 
+        // OTP `?report_error(child_terminated, Reason, Child, ...)` is emitted
+        // in `do_restart` for permanent / transient children that will be
+        // restarted (`supervisor.erl:1427,1439,1442`). OTP does NOT emit this
+        // for normal/shutdown exits of transient or temporary children; those
+        // take the `!should_restart` path above.
+        if let Some(pid) = child_pid {
+            self.events.push(SupervisorEvent::ChildTerminated {
+                id: child_id.clone(),
+                pid,
+                reason: reason.clone(),
+            });
+        }
+
         // Record the restart against the intensity tracker.
         if self.intensity.record_restart() {
+            // OTP `?report_error(shutdown, reached_max_restart_intensity, ...)`
+            // (`supervisor.erl:1488`). Push before surfacing the error.
+            self.events
+                .push(SupervisorEvent::MaxRestartIntensityReached);
             return Err(SupervisorHostError::MaxRestartIntensityExceeded {
                 max_restarts: self.intensity.max_restarts(),
                 max_seconds: self.intensity.max_seconds(),
@@ -725,15 +825,25 @@ impl SupervisorHost {
     /// supervisor down. `simple_one_for_one` (`supervisor.erl:1519-1525`) and
     /// `one_for_one` share this path.
     fn restart_one(&mut self, node: &mut Node, idx: usize) -> Result<(), SupervisorHostError> {
+        let id = self.children[idx].spec.id.clone();
         match self.do_start_at(node, idx) {
             Ok(pid) => {
                 self.children[idx].pid = Some(pid.clone());
                 self.children[idx].restarting = false;
-                let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;
+                let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))?;
                 self.monitor_map.insert(ref_, idx);
+                // OTP `report_progress` on the restart path (`supervisor.erl:1531-1534`).
+                self.events
+                    .push(SupervisorEvent::ChildRestarted { id, pid });
                 Ok(())
             }
             Err(_) => {
+                // OTP `?report_error(start_error, ...)` + `{try_again, Id}`
+                // (`supervisor.erl:1538-1539`).
+                self.events
+                    .push(SupervisorEvent::ChildStartError { id: id.clone() });
+                self.events
+                    .push(SupervisorEvent::RestartRetryScheduled { id });
                 self.children[idx].restarting = true;
                 Ok(())
             }
@@ -833,14 +943,25 @@ impl SupervisorHost {
             if self.children[i].pid.is_some() {
                 continue;
             }
+            let id = self.children[i].spec.id.clone();
             match self.do_start_at(node, i) {
                 Ok(pid) => {
                     self.children[i].pid = Some(pid.clone());
                     self.children[i].restarting = false;
-                    let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))?;
+                    let ref_ =
+                        node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))?;
                     self.monitor_map.insert(ref_, i);
+                    // OTP `report_progress` on the restart path.
+                    self.events
+                        .push(SupervisorEvent::ChildRestarted { id, pid });
                 }
                 Err(_) => {
+                    // OTP `?report_error(start_error, ...)` + `{try_again, ...}`
+                    // (`supervisor.erl:1550-1561`).
+                    self.events
+                        .push(SupervisorEvent::ChildStartError { id: id.clone() });
+                    self.events
+                        .push(SupervisorEvent::RestartRetryScheduled { id });
                     // Enter the restarting state and stop the start pass; the
                     // deferred retry (`drive_retries`) resumes from here.
                     self.children[i].restarting = true;
@@ -959,4 +1080,10 @@ fn is_normal_or_shutdown(reason: &Term) -> bool {
         }
         _ => false,
     }
+}
+
+/// Return `true` when the exit reason is `killed` (the result of an
+/// untrappable `exit(Pid, kill)`, `supervisor.erl:1613`).
+fn is_killed(reason: &Term) -> bool {
+    matches!(reason, Term::Atom(a) if a.as_str() == "killed")
 }

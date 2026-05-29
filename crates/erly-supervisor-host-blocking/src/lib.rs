@@ -72,11 +72,13 @@
 #![warn(missing_docs)]
 
 mod error;
+mod event;
 mod host;
 mod restart;
 mod spec;
 
 pub use error::SupervisorHostError;
+pub use event::SupervisorEvent;
 pub use host::{ChildCounts, ChildStatus, SupervisorHost, WhichChild};
 pub use restart::{AutoShutdown, RestartStrategy};
 pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown, StartFn};
