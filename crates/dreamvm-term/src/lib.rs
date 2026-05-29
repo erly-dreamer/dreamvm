@@ -46,6 +46,7 @@
 
 mod atom_index;
 mod bif_ref;
+pub mod binary_builder;
 mod float_fmt;
 mod identity;
 pub mod match_context;
@@ -54,6 +55,7 @@ mod term;
 
 pub use atom_index::AtomIndex;
 pub use bif_ref::{BifRef, BifResolver};
+pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags};
 pub use identity::{NodeName, Pid, Port, Ref};
 pub use match_context::{BinaryMatchContext, BitExtractError, FieldFlags};
 pub use resource::{ErasedResource, ResourceRef};

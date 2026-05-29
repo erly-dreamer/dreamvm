@@ -137,6 +137,14 @@ static FLOAT_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/float_arith.beam");
 static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 
 // ---------------------------------------------------------------------------
+// v0.5 A2: real binary construction.
+// Exercises the bs_create_bin combined opcode across integer (big/little),
+// binary/all, utf8, float, string-literal, append, and sub-byte WS-header
+// segments. OTP 28 emits only bs_create_bin for construction.
+// ---------------------------------------------------------------------------
+static BIN_CONSTRUCT_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct.beam");
+
+// ---------------------------------------------------------------------------
 // v0.4 G3: hot reload polish fixture.
 // Exercises code_change/3 callback via sys:suspend + sys:change_code +
 // sys:resume; validates the full gen_server system_code_change/4 chain.
@@ -246,6 +254,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
+        // v0.5 A2 binary construction.
+        "bin_construct" => BIN_CONSTRUCT_BEAM,
         "bignum_literal" => BIGNUM_LITERAL_BEAM,
         // Arithmetic coverage: bignum promotion + bignum-to-bignum, floats.
         "bignum_arith" => BIGNUM_ARITH_BEAM,
@@ -318,6 +328,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "arith",
         "bignum_arith",
         "bignum_literal",
+        "bin_construct",
         "bin_match",
         "compare",
         "cons_ops_test",
@@ -441,8 +452,9 @@ mod tests {
         // + 2 C4 (g4_max_restart_{sup,driver})
         // + 1 bignum_literal (BigInt ETF-literal loader coverage)
         // + 2 arithmetic coverage (bignum_arith, float_arith)
-        // + 1 bin_match (v0.5 A1 binary pattern matching) = 54.
-        assert_eq!(names.len(), 54, "expected 54 fixtures; got {names:?}");
+        // + 1 bin_match (v0.5 A1 binary pattern matching)
+        // + 1 bin_construct (v0.5 A2 binary construction) = 55.
+        assert_eq!(names.len(), 55, "expected 55 fixtures; got {names:?}");
         // Verify sorted order.
         let mut sorted = names.to_vec();
         sorted.sort_unstable();

@@ -1,11 +1,17 @@
-//! Binary pattern-matching opcode handlers (the consume/match side).
+//! Binary opcode handlers: the match/consume side and the construct/produce
+//! side.
 //!
-//! Implements `bs_start_match3` / `bs_start_match4`, the `bs_match` combined
+//! Match side: `bs_start_match3` / `bs_start_match4`, the `bs_match` combined
 //! command interpreter, `bs_get_tail`, and `bs_get_position` /
-//! `bs_set_position`. Binary *construction* (`bs_create_bin`) is a separate
-//! chunk and is not handled here.
+//! `bs_set_position`.
 //!
-//! # Model
+//! Construct side: `bs_create_bin` (the OTP 25+ combined construction opcode),
+//! which assembles a binary from a typed segment list via
+//! [`dreamvm_term::BinaryBuilder`]. OTP 28 emits *only* `bs_create_bin` for
+//! construction -- the legacy `bs_init*` / `bs_put_*` family does not appear
+//! in OTP 28 `.beam` output, so it is not implemented.
+//!
+//! # Match model
 //!
 //! A match context is `dreamvm_term::BinaryMatchContext`, carried in a
 //! register as `Term::match_context(..)`. `bs_start_match*` builds one from a
@@ -21,11 +27,17 @@
 //! writing it back (plus the extracted register values) on full success.
 //!
 //! OTP source: `erts/emulator/beam/erl_bits.c` (`erts_bs_start_match_3:81`,
-//! `erts_bs_get_integer_2:170`, `erts_bs_get_binary_2:401`) and
-//! `erts/emulator/beam/emu/ops.tab:1102` (`bs_match`).
+//! `erts_bs_get_integer_2:170`, `erts_bs_get_binary_2:401`),
+//! `erts/emulator/beam/emu/ops.tab:1102` (`bs_match`), and
+//! `erts/emulator/beam/erl_bits.c` (`erts_bs_put_integer:1019` et al.) for the
+//! construction side.
 
-use dreamvm_ir::{BsFieldFlags, BsMatchCommand, DreamModule, Label, Operand, Register};
-use dreamvm_term::{BinaryMatchContext, BitExtractError, FieldFlags, Term};
+use dreamvm_ir::{
+    BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, Label, Operand, Register,
+};
+use dreamvm_term::{
+    BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags, Term,
+};
 
 use crate::{
     InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register,
@@ -36,6 +48,15 @@ fn term_flags(f: BsFieldFlags) -> FieldFlags {
     FieldFlags {
         little: f.little,
         signed: f.signed,
+        native: f.native,
+    }
+}
+
+/// Map `dreamvm_ir::BsFieldFlags` onto the construction-side
+/// `dreamvm_term::BuildFlags` (drops `signed`, which does not affect layout).
+fn build_flags(f: BsFieldFlags) -> BuildFlags {
+    BuildFlags {
+        little: f.little,
         native: f.native,
     }
 }
@@ -333,4 +354,194 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
     store_register(ctx_reg, value, process)?;
     process.ip += 1;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Construction (bs_create_bin)
+// ---------------------------------------------------------------------------
+
+/// `bs_create_bin` -- build a binary by appending each segment, store in `dst`.
+///
+/// Segments are appended left-to-right into a [`BinaryBuilder`]. A bad segment
+/// value (`badarg`) or an over-large size (`system_limit`) branches to `fail`
+/// or, when `fail == Label::NO_FAIL`, raises the corresponding exception. A
+/// genuinely non-byte-aligned result (a sub-byte bitstring `Repr::Binary`
+/// cannot hold) surfaces as `UnsupportedInstruction` -- a documented deferral
+/// pending the bit-level bitstring representation (see [`BinaryBuilder`]).
+///
+/// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_integer:1019`,
+/// `erts_new_bs_put_binary`, `erts_bs_put_utf8:1330`, `erts_bs_put_utf16`,
+/// `erts_bs_put_float`.
+pub(crate) fn create_bin<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    dst: Register,
+    segments: &[BsConstructSegment],
+) -> Result<(), InterpError> {
+    let mut builder = BinaryBuilder::new();
+
+    for seg in segments {
+        // `Ok(None)` => segment appended; `Ok(Some(e))` => a BEAM-level build
+        // failure (badarg/system_limit/unaligned); `Err` => a true interpreter
+        // error (e.g. a register out of bounds).
+        if let Some(build_err) = apply_segment(process, &mut builder, seg)? {
+            return finish_build_error(process, module, fail, build_err);
+        }
+    }
+
+    match builder.finish() {
+        Ok(term) => {
+            store_register(dst, term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(build_err) => finish_build_error(process, module, fail, build_err),
+    }
+}
+
+/// Append one construction segment to `builder`.
+///
+/// Returns `Ok(None)` on success, `Ok(Some(err))` on a BEAM-level build
+/// failure, and `Err` only for a true interpreter error from operand
+/// evaluation.
+fn apply_segment<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    builder: &mut BinaryBuilder,
+    seg: &BsConstructSegment,
+) -> Result<Option<BuildError>, InterpError> {
+    let outcome = match seg {
+        BsConstructSegment::Integer {
+            flags,
+            size,
+            unit,
+            value,
+        } => {
+            let num_bits = match segment_bits(process, size, *unit)? {
+                Ok(n) => n,
+                Err(e) => return Ok(Some(e)),
+            };
+            let value = eval_operand(value, process)?;
+            builder.push_integer(&value, num_bits, build_flags(*flags))
+        }
+        BsConstructSegment::Binary { size, unit, value } => {
+            let size_bits = match size {
+                None => None,
+                Some(s) => match segment_bits(process, s, *unit)? {
+                    Ok(n) => Some(n),
+                    Err(e) => return Ok(Some(e)),
+                },
+            };
+            let value = eval_operand(value, process)?;
+            builder.push_binary(&value, size_bits)
+        }
+        BsConstructSegment::Utf8 { value } => {
+            let value = eval_operand(value, process)?;
+            builder.push_utf8(&value)
+        }
+        BsConstructSegment::Utf16 { flags, value } => {
+            let value = eval_operand(value, process)?;
+            builder.push_utf16(&value, build_flags(*flags))
+        }
+        BsConstructSegment::Utf32 { flags, value } => {
+            let value = eval_operand(value, process)?;
+            builder.push_utf32(&value, build_flags(*flags))
+        }
+        BsConstructSegment::Float {
+            flags,
+            size,
+            unit,
+            value,
+        } => {
+            let num_bits = match segment_bits(process, size, *unit)? {
+                Ok(n) => n,
+                Err(e) => return Ok(Some(e)),
+            };
+            let value = eval_operand(value, process)?;
+            builder.push_float(&value, num_bits, build_flags(*flags))
+        }
+        BsConstructSegment::String { bytes } => builder.push_string(bytes),
+        BsConstructSegment::Append { value } => {
+            let value = eval_operand(value, process)?;
+            match value.as_binary() {
+                Some(bytes) => {
+                    // `append` is always the first segment in OTP output, so
+                    // the builder is empty here; reseed with the prefix bytes.
+                    *builder = BinaryBuilder::from_prefix(bytes);
+                    Ok(())
+                }
+                None => Err(BuildError::Badarg),
+            }
+        }
+    };
+    Ok(outcome.err())
+}
+
+/// Resolve a segment's `size * unit` to a bit count.
+///
+/// `size` is a literal integer or a register holding one. A non-integer or
+/// negative size is `badarg` (OTP raises `badarg` for a bad size operand). The
+/// `size * unit` product is checked for overflow, mapping to `system_limit`.
+/// The outer `Result` carries a true interpreter error from operand eval; the
+/// inner `Result` carries the BEAM-level size validation.
+fn segment_bits<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    size: &Operand,
+    unit: u32,
+) -> Result<Result<usize, BuildError>, InterpError> {
+    let size_val = eval_operand(size, process)?;
+    let n = match i64::try_from(size_val) {
+        Ok(n) if n >= 0 => n,
+        _ => return Ok(Err(BuildError::Badarg)),
+    };
+    let bits = match (n as u64).checked_mul(u64::from(unit)) {
+        Some(b) => b,
+        None => return Ok(Err(BuildError::SystemLimit)),
+    };
+    Ok(usize::try_from(bits).map_err(|_| BuildError::SystemLimit))
+}
+
+/// Convert a [`BuildError`] into the right control-flow outcome.
+///
+/// `Badarg` / `SystemLimit` branch to `fail` or, when `fail == NO_FAIL`, raise
+/// the matching exception. `Unaligned` is the documented sub-byte-result
+/// deferral and surfaces as an `UnsupportedInstruction`.
+fn finish_build_error<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    err: BuildError,
+) -> Result<(), InterpError> {
+    match err {
+        BuildError::Unaligned => Err(InterpError::UnsupportedInstruction {
+            name: "bs_create_bin: non-byte-aligned bitstring result (bitstring Repr deferred)",
+        }),
+        BuildError::Badarg => raise_or_branch(
+            process,
+            module,
+            fail,
+            dreamvm_error::Exception::badarg_no_interner(),
+        ),
+        BuildError::SystemLimit => raise_or_branch(
+            process,
+            module,
+            fail,
+            dreamvm_error::Exception::system_limit_no_interner(),
+        ),
+    }
+}
+
+/// Branch to `fail`, or raise `exc` directly when `fail == Label::NO_FAIL`.
+fn raise_or_branch<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    exc: dreamvm_error::Exception,
+) -> Result<(), InterpError> {
+    if fail == Label::NO_FAIL {
+        Err(InterpError::Exception(exc))
+    } else {
+        process.ip = resolve_label(module, fail)?;
+        Ok(())
+    }
 }

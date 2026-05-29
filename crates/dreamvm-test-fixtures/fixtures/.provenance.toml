@@ -5,13 +5,14 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "28.3"
-generated_at = "2026-05-29T07:04:29Z"
-git_commit   = "11955e0baa5d61bfdc61fabb4d1de77cfd1043a2"
+generated_at = "2026-05-29T07:48:19Z"
+git_commit   = "3c8c52697e5b0751ab00c4d6fd80af909ec85945"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
 bignum_arith = "920a229614cbbff71c93569badf31b84aad521913db6714e60a029f5be9b07e6"
 bignum_literal = "79c50a79588ee073b762e3436b4f8366e998c6cae9fd9ada937b31dcc8f8fbfe"
+bin_construct = "8e07349b34f0d7116f539b99943c4a7d92434df1eb4735a5ea3b589599b245e9"
 bin_match = "7ba62ec40641e5805de27eaa7edc7d33ea510a5eae1879d20dd61643c0a3644e"
 compare = "af05f3ccf4222eefe1279f9201c7bd0797a762da5c7f84f75987ed57e44c4ada"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"

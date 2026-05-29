@@ -4524,6 +4524,19 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // bs_create_bin {fail, alloc, live, unit, dst, segments} --
+            // construct a binary from a typed segment list (OTP 25+ opcode).
+            // ------------------------------------------------------------------
+            Instruction::BsCreateBin {
+                fail,
+                dst,
+                segments,
+                ..
+            } => {
+                dispatch::binary::create_bin(process, &cur_module, *fail, *dst, segments)?;
+            }
+
+            // ------------------------------------------------------------------
             // G1 type-test extensions
             // ------------------------------------------------------------------
 

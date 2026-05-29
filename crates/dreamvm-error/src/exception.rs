@@ -368,6 +368,26 @@ impl Exception {
         Self::error_with_code(value, 3)
     }
 
+    /// `error:system_limit` -- a runtime resource limit was exceeded (e.g. a
+    /// binary larger than the maximum a binary can hold).
+    ///
+    /// Interner-free variant for callers without an `AtomInterner`.
+    ///
+    /// OTP: `EXC_SYSTEM_LIMIT` (index 15), `error_atom[15] = am_system_limit`.
+    /// `erts/emulator/beam/error.h:160`, `beam_common.c:398`.
+    pub fn system_limit_no_interner() -> Self {
+        use std::sync::OnceLock;
+        static SYSTEM_LIMIT_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = SYSTEM_LIMIT_ATOM
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"system_limit")
+                    .expect("system_limit is a valid ASCII atom")
+            })
+            .clone();
+        let value = dreamvm_term::Term::atom(atom);
+        Self::error_with_code(value, 15)
+    }
+
     /// `error:{badmatch, V}` -- interner-free variant.
     ///
     /// OTP: `EXC_BADMATCH` (index 5); `expand_error_value` wraps in

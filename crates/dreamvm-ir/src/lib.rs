@@ -1186,6 +1186,39 @@ pub enum Instruction {
         pos: Operand,
     },
 
+    /// `bs_create_bin {fail, alloc, live, unit, dst, segments}` -- the OTP 25+
+    /// combined binary-construction opcode.
+    ///
+    /// Builds a binary by appending each segment in [`BsConstructSegment`]
+    /// order into a fresh buffer, storing the result in `dst`. This replaced
+    /// the legacy `bs_init*` / `bs_put_*` family; OTP 28 emits *only*
+    /// `bs_create_bin` for binary construction (verified against the OTP 28.3
+    /// compiler -- no `bs_init`/`bs_put` appears in OTP 28 `.beam` output).
+    ///
+    /// `alloc` and `live` are heap/GC hints (unused by DREAM's interpreter);
+    /// `unit` is the overall bit-unit. `fail` is the failure label (a bad
+    /// segment value raises `badarg`/`system_limit`, branching there or, when
+    /// `Label::NO_FAIL`, raising directly).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab` `bs_create_bin`; segment
+    /// encoding per `lib/compiler/src/beam_ssa_codegen.erl:1908` (`bs_args`)
+    /// and `lib/compiler/src/beam_disasm.erl:1444`
+    /// (`resolve_bs_create_bin_list`).
+    BsCreateBin {
+        /// Failure label (or `Label::NO_FAIL`).
+        fail: Label,
+        /// Heap-allocation hint (unused).
+        alloc: u32,
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Overall bit-unit for the constructed binary.
+        unit: u32,
+        /// Destination register for the constructed binary.
+        dst: Register,
+        /// The construction segments, appended left-to-right.
+        segments: Vec<BsConstructSegment>,
+    },
+
     // -----------------------------------------------------------------------
     // v0.4 G1 opcodes: missing type-tests + error raises needed by OTP stdlib
     // -----------------------------------------------------------------------
@@ -1512,6 +1545,90 @@ impl BsFieldFlags {
             native: bits & 0x10 != 0,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// BsConstructSegment
+// ---------------------------------------------------------------------------
+
+/// One segment in a `bs_create_bin` construction list.
+///
+/// Each segment contributes a field of bits to the binary under
+/// construction. The decode mirrors `resolve_bs_create_bin_list`
+/// (`lib/compiler/src/beam_disasm.erl:1444`): the op-list is a flat sequence
+/// of 6-operand groups `[Type, Seg, Unit, Flags, Val, Size]`, where `Type` is
+/// an atom selecting the variant below. `Seg` (a segment index used by the
+/// JIT for type tracking) and `Unit`-vs-`Size` bookkeeping are folded into
+/// the typed fields here.
+///
+/// The `signed` flag is intentionally absent: it is meaningless for
+/// construction (two's-complement bit layout is identical) and the compiler
+/// drops it from `bs_create_bin` segments (`beam_ssa_codegen.erl` `bs_args`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BsConstructSegment {
+    /// `{integer, ...}` -- put `size * unit` bits of an integer value.
+    Integer {
+        /// Endianness flags.
+        flags: BsFieldFlags,
+        /// Field size operand (a literal count or a register holding one).
+        size: Operand,
+        /// Bits per unit.
+        unit: u32,
+        /// The integer value to encode.
+        value: Operand,
+    },
+    /// `{binary, ...}` -- put a whole binary, or a fixed `size * unit`-bit
+    /// prefix. `size` is `None` for the `all` case.
+    Binary {
+        /// Field size in units; `None` means "all of the source binary".
+        size: Option<Operand>,
+        /// Bits per unit.
+        unit: u32,
+        /// The source binary value.
+        value: Operand,
+    },
+    /// `{utf8, ...}` -- put a UTF-8 encoded codepoint.
+    Utf8 {
+        /// The codepoint value.
+        value: Operand,
+    },
+    /// `{utf16, ...}` -- put a UTF-16 encoded codepoint.
+    Utf16 {
+        /// Endianness flags.
+        flags: BsFieldFlags,
+        /// The codepoint value.
+        value: Operand,
+    },
+    /// `{utf32, ...}` -- put a UTF-32 encoded codepoint.
+    Utf32 {
+        /// Endianness flags.
+        flags: BsFieldFlags,
+        /// The codepoint value.
+        value: Operand,
+    },
+    /// `{float, ...}` -- put `size * unit` bits of an IEEE-754 float.
+    Float {
+        /// Endianness flags.
+        flags: BsFieldFlags,
+        /// Field size operand (typically the literal 16/32/64).
+        size: Operand,
+        /// Bits per unit.
+        unit: u32,
+        /// The float (or integer) value to encode.
+        value: Operand,
+    },
+    /// `{string, ...}` -- put a literal string's raw bytes.
+    String {
+        /// The literal bytes.
+        bytes: Vec<u8>,
+    },
+    /// `{append, ...}` / `{private_append, ...}` -- seed the buffer from an
+    /// existing binary (`<<Acc/binary, ...>>`). DREAM treats both the same:
+    /// the source binary's bytes become the construction prefix.
+    Append {
+        /// The source binary to prepend.
+        value: Operand,
+    },
 }
 
 // ---------------------------------------------------------------------------

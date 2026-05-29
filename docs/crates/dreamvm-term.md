@@ -1,7 +1,7 @@
 # dreamvm-term
 
 Status: ready
-Milestone: v0.4 (Repr::Resource + Repr::BigInt + ErasedResource + ResourceRef; P1+P2; Repr::Fun A1c; Display G2-prep); v0.5 (Repr::MatchContext + BinaryMatchContext for binary pattern matching, A1)
+Milestone: v0.4 (Repr::Resource + Repr::BigInt + ErasedResource + ResourceRef; P1+P2; Repr::Fun A1c; Display G2-prep); v0.5 (Repr::MatchContext + BinaryMatchContext for binary pattern matching, A1; BinaryBuilder for binary construction, A2)
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -119,6 +119,32 @@ canonical identity remains in erly.
   little-endian byte reversal, two's-complement sign extension, and
   promotion to `Repr::BigInt` for results outside `i64`.
 
+### Binary builder (v0.5 A2)
+
+- **`pub struct BinaryBuilder`** (module `binary_builder`) -- the
+  construct/produce side: a growable bit buffer that `bs_create_bin`
+  segments push into MSB-first. Methods: `new`, `from_prefix` (the
+  `<<Acc/binary, ...>>` append case), `push_integer`, `push_binary`,
+  `push_utf8`/`push_utf16`/`push_utf32`, `push_float`, `push_string`,
+  `bit_len`, and `finish`. Mirrors OTP's `erl_bits.c` put primitives
+  (`erts_bs_put_integer:1019`, `erts_new_bs_put_binary`,
+  `erts_bs_put_utf8:1330`, `erts_bs_put_utf16:1378`, `erts_bs_put_float`).
+- **`pub struct BuildFlags`** -- construction endianness
+  (`little`/`native`). `signed` is intentionally absent: it does not
+  affect the two's-complement bit layout and the compiler drops it from
+  `bs_create_bin` segments (`beam_ssa_codegen.erl` `bs_args`).
+- **`pub enum BuildError`** -- `Badarg` (bad segment value type, negative
+  size, bad UTF codepoint), `SystemLimit` (size exceeds the binary cap),
+  and `Unaligned` (a non-byte-aligned bitstring *result*; see Deferred).
+
+  The builder accumulates *bit-granularly* (sub-byte fields pack across
+  byte boundaries, so a WS-frame header `<<Fin:1, Op:4, Mask:1, Len:7>>`
+  builds correctly), but `finish` materialises a byte-granular
+  `Repr::Binary`, so a result that is not a whole number of bytes returns
+  `Unaligned`. Integer construction is bit-exact against
+  `erts_bs_put_integer` (`erl_bits.c:1019`): MSB-first layout, big/little
+  byte order, two's-complement truncation to the field width.
+
 ## Out of scope
 
 ### Out of domain
@@ -176,19 +202,23 @@ canonical identity remains in erly.
   layout that v0.2 ships; v0.1 factorial does not exercise maps
   or binaries.
 
-- **Bit-level binaries (bitstrings / non-byte-aligned sub-binaries).**
-  `Repr::Binary` is still byte-granular (`Vec<u8>`). Binary pattern
-  matching (v0.5 A1) tracks bit offsets *inside* `BinaryMatchContext` so
-  the extraction math is exact, but it can only materialise a sub-binary
-  result that is byte-aligned and a whole number of bytes; a
-  non-byte-aligned `binary`/`get_tail` result returns
-  `BitExtractError::Unaligned` (which the interpreter surfaces as
-  `UnsupportedInstruction` rather than wrong bytes). *Engineering reason:*
+- **Bit-level binaries (bitstrings / non-byte-aligned *results*).**
+  `Repr::Binary` is still byte-granular (`Vec<u8>`). Both the match side
+  (v0.5 A1, `BinaryMatchContext`) and the construct side (v0.5 A2,
+  `BinaryBuilder`) track bit offsets *internally* so the bit math is
+  exact -- a sub-byte construction like a WS-frame header packs correctly
+  across byte boundaries -- but they can only materialise a *result* that
+  is byte-aligned and a whole number of bytes. A non-byte-aligned
+  `binary`/`get_tail` match result returns `BitExtractError::Unaligned`,
+  and a non-byte-aligned construction result returns
+  `BuildError::Unaligned`; the interpreter surfaces both as
+  `UnsupportedInstruction` rather than wrong bytes. *Engineering reason:*
   the bit-level heap-binary / refc-binary / sub-binary representation is
-  owned by the GC binary rework (the same work as binary construction,
-  chunk A2). The common HTTP/header/proc_lib/logger match shape
-  (`<<Len:16, Type:8, Rest/binary>>`) is byte-aligned and fully supported;
-  bitstring matching is a deliberate, documented deferral.
+  owned by the GC binary rework. The common HTTP/header/proc_lib/logger
+  and HTTP-response/JSON/WS-encode shapes are byte-aligned and fully
+  supported; only a genuine sub-byte bitstring *value* (`<<1:1>>` as a
+  standalone term) is a deliberate, documented deferral, and it is not on
+  the v0.5 acceptance path.
 
 ## Definition of done (v0.1)
 

@@ -12,8 +12,8 @@ use erly_beam_disasm::{Opcode, Operand as DisasmOperand};
 use erly_symbols::Atom;
 
 use crate::{
-    AtomLowerer, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FunctionIr, Instruction,
-    IrError, Label, Operand, Register, term_nil,
+    AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc,
+    FunctionIr, Instruction, IrError, Label, Operand, Register, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -1623,6 +1623,51 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_create_bin/6 -- combined binary construction (OTP 25+ opcode).
+        //
+        // Raw operands: [Fail, U(alloc), U(live), U(unit), Dst, List(segs)].
+        // The segment op-list is a flat sequence of 6-operand groups
+        // [Type, Seg, Unit, Flags, Val, Size]; the erly resolve pass has
+        // already upgraded {string} segments' Val to Operand::String.
+        //
+        // OTP source: erts/emulator/beam/emu/ops.tab bs_create_bin; op-list
+        // shape per lib/compiler/src/beam_disasm.erl:1444
+        // (resolve_bs_create_bin_list) and beam_ssa_codegen.erl:1908
+        // (bs_args). Verified against OTP 28.3: binary construction emits
+        // ONLY bs_create_bin (no legacy bs_init/bs_put).
+        // ------------------------------------------------------------------
+        "bs_create_bin" => {
+            expect_arg_count(op, args, 6)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let alloc = require_u(op, args, 1, "alloc")?;
+            let live = require_u(op, args, 2, "live")?;
+            let unit = require_u(op, args, 3, "unit")?;
+            let dst = require_dst_reg(op, args, 4, "dst")?;
+            let seg_list = match get_arg(op, args, 5, "segments")? {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "segments",
+                        &format!(
+                            "expected List for bs_create_bin segments, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            let segments = lower_bs_create_bin_segments(op, seg_list, atom_table)?;
+            out.push(Instruction::BsCreateBin {
+                fail,
+                alloc,
+                live,
+                unit,
+                dst,
+                segments,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // G1 opcodes: type-test extensions needed by OTP stdlib modules.
         // ------------------------------------------------------------------
 
@@ -2066,6 +2111,121 @@ fn collect_flag_atoms(term: &erly_etf::Term) -> Vec<String> {
             })
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Decode the flat `bs_create_bin` op-list into typed [`BsConstructSegment`]s.
+///
+/// The list is a flat sequence of 6-operand segment groups
+/// `[Type, Seg, Unit, Flags, Val, Size]`. `Type` is an atom selecting the
+/// segment kind; `Seg` is a JIT-only segment index (ignored); `Unit` is the
+/// bits-per-unit; `Flags` is `nil` or a literal flag list; `Val` is the value
+/// operand (already upgraded to `Operand::String` for `string` segments by
+/// the erly resolve pass); `Size` is a unit count, a register, or the atom
+/// `all` / `undefined`.
+///
+/// OTP source: `lib/compiler/src/beam_disasm.erl:1444`
+/// (`resolve_bs_create_bin_list`).
+fn lower_bs_create_bin_segments(
+    op: Opcode,
+    items: &[DisasmOperand],
+    atom_table: &impl AtomLowerer,
+) -> Result<Vec<BsConstructSegment>, IrError> {
+    const GROUP: usize = 6;
+    let mut segments = Vec::new();
+    let mut base = 0;
+    while base < items.len() {
+        if base + GROUP > items.len() {
+            return Err(mismatch(
+                op,
+                "bs_create_bin segment",
+                "op-list not a multiple of 6 operands",
+            ));
+        }
+        let type_name = match &items[base] {
+            DisasmOperand::Atom(Some(a)) => a.to_string(),
+            other => {
+                return Err(mismatch(
+                    op,
+                    "bs_create_bin segment type",
+                    &format!("expected atom, got {:?}", std::mem::discriminant(other)),
+                ));
+            }
+        };
+        // items[base + 1] = Seg index (JIT-only, ignored).
+        let unit = bs_u32(op, items, base + 2, "segment unit")?;
+        let flags = bs_flags(op, items, base + 3, "segment flags")?;
+        let value = lower_operand_val(op, &items[base + 4], "segment value", atom_table)?;
+        // items[base + 5] = Size (a unit count, a register, or `all`/`undefined`).
+
+        let segment = match type_name.as_str() {
+            "integer" => BsConstructSegment::Integer {
+                flags,
+                size: lower_operand_val(op, &items[base + 5], "integer size", atom_table)?,
+                unit,
+                value,
+            },
+            "binary" | "bytes" => BsConstructSegment::Binary {
+                size: bs_construct_size_or_all(op, items, base + 5, atom_table)?,
+                unit,
+                value,
+            },
+            "utf8" => BsConstructSegment::Utf8 { value },
+            "utf16" => BsConstructSegment::Utf16 { flags, value },
+            "utf32" => BsConstructSegment::Utf32 { flags, value },
+            "float" => BsConstructSegment::Float {
+                flags,
+                size: lower_operand_val(op, &items[base + 5], "float size", atom_table)?,
+                unit,
+                value,
+            },
+            "string" => {
+                let bytes = match &items[base + 4] {
+                    DisasmOperand::String(b) => b.clone(),
+                    other => {
+                        return Err(mismatch(
+                            op,
+                            "string segment value",
+                            &format!(
+                                "expected resolved String, got {:?}",
+                                std::mem::discriminant(other)
+                            ),
+                        ));
+                    }
+                };
+                BsConstructSegment::String { bytes }
+            }
+            "append" | "private_append" => BsConstructSegment::Append { value },
+            other => {
+                return Err(mismatch(
+                    op,
+                    "bs_create_bin segment",
+                    &format!("unsupported segment type `{other}`"),
+                ));
+            }
+        };
+        segments.push(segment);
+        base += GROUP;
+    }
+    Ok(segments)
+}
+
+/// Read a `bs_create_bin` binary-segment size: a register/literal unit count,
+/// or the `all` atom (the whole source binary), which maps to `None`.
+fn bs_construct_size_or_all(
+    op: Opcode,
+    items: &[DisasmOperand],
+    idx: usize,
+    atom_table: &impl AtomLowerer,
+) -> Result<Option<Operand>, IrError> {
+    match &items[idx] {
+        DisasmOperand::Atom(Some(a)) if a.to_string() == "all" => Ok(None),
+        other => Ok(Some(lower_operand_val(
+            op,
+            other,
+            "binary size",
+            atom_table,
+        )?)),
     }
 }
 

@@ -462,8 +462,8 @@ in `dreamvm-ir::lower`, and a dispatch arm in the `dispatch_loop`.
 Binary pattern matching is implemented in `dispatch::binary`. The match
 context is `dreamvm_term::BinaryMatchContext` (`Repr::MatchContext`):
 shared base bytes (`Arc<[u8]>`) + current bit offset + total bit length.
-Construction (`bs_create_bin`) is a **separate** chunk and is not in scope
-here.
+Construction (`bs_create_bin`) lands alongside it in the same module as
+chunk A2 (see below).
 
 Opcodes implemented:
 - `bs_start_match3` / `bs_start_match4` -- build a match context from a
@@ -493,10 +493,9 @@ Opcodes implemented:
   work), but a `binary`/`get_tail` command that would produce a
   non-byte-aligned result raises `UnsupportedInstruction` rather than
   returning wrong bytes. *Engineering reason:* the bit-level
-  heap-binary/sub-binary representation is owned by the GC binary rework
-  (the same work as binary construction, chunk A2); the common
-  HTTP/header/proc_lib/logger shape (`<<Len:16, Type:8, Rest/binary>>`) is
-  byte-aligned and fully supported.
+  heap-binary/sub-binary representation is owned by the GC binary rework;
+  the common HTTP/header/proc_lib/logger shape
+  (`<<Len:16, Type:8, Rest/binary>>`) is byte-aligned and fully supported.
 - **`utf8`/`utf16`/`utf32` match segments.** These do *not* appear in the
   OTP 28 `bs_match` command set -- the compiler emits separate
   `bs_get_utf8`/`bs_get_utf16`/`bs_get_utf32` opcodes for them. Those
@@ -510,6 +509,48 @@ Opcodes implemented:
 - **Float-in-match (`bs_get_float2`).** Separate opcode, not a `bs_match`
   command; deferred with the UTF segments. *Engineering reason:* no current
   blocker path extracts a float from a binary match.
+
+### v0.5 A2: real binary construction (construct/produce side)
+
+Binary construction is implemented in `dispatch::binary` (`create_bin`),
+backed by `dreamvm_term::BinaryBuilder`. The single opcode is
+`bs_create_bin`, the OTP 25+ combined construction instruction; its
+segment list is decoded in `dreamvm-ir` into typed `BsConstructSegment`s
+and appended left-to-right into a `BinaryBuilder`, which is `finish`ed into
+a `Repr::Binary` written to the destination register.
+
+**Verified against OTP 28.3:** binary construction emits *only*
+`bs_create_bin`. The legacy `bs_init*` / `bs_put_integer` / `bs_put_binary`
+/ `bs_put_utf*` / `bs_put_float` / `bs_append` family does **not** appear in
+OTP 28 `.beam` output (checked via `erlc -S` across integer/binary/utf/
+float/string/append/sub-byte shapes), so those opcodes are intentionally
+not implemented -- implementing dead opcodes would be speculative.
+
+Segment types landed: `integer` (big/little/native, size, unit;
+two's-complement truncation per `erts_bs_put_integer`, `erl_bits.c:1019`),
+`binary`/`bytes` (`all` + fixed prefix), `utf8`/`utf16`/`utf32`, `float`
+(16/32/64-bit, big/little), `string` (literal bytes), and
+`append`/`private_append` (`<<Acc/binary, ...>>` -- seeds the builder from
+the source binary's bytes). A bad segment value raises `badarg`; an
+over-large size raises `system_limit`; both branch to the opcode's `fail`
+label or raise directly when `fail == NO_FAIL`.
+
+The builder accumulates **bit-granularly**, so a sub-byte WebSocket frame
+header (`<<Fin:1, 0:3, Op:4, 0:1, Len:7>>` = 16 bits) packs correctly across
+byte boundaries and yields a normal byte-aligned binary.
+
+**Deferred (with engineering reason):**
+- **Non-byte-aligned construction *result*.** When the accumulated segments
+  do not sum to a whole number of bytes (a genuine sub-byte bitstring like
+  `<<1:1>>` as a standalone value), `BinaryBuilder::finish` returns
+  `BuildError::Unaligned` and the handler raises `UnsupportedInstruction`
+  rather than fabricating bytes. *Engineering reason:* same as the match
+  side -- the bit-level bitstring `Repr` is owned by the GC binary rework.
+  The v0.5 acceptance path (HTTP responses, JSON via jason, WS frame
+  encoding) is byte-aligned: WS headers and full frames sum to byte
+  boundaries, so no acceptance-path build needs a sub-byte *result*.
+  Verified by `erlc -S`: a true sub-byte build (`<<A:1,B:1,C:1>>`) is the
+  only shape that hits this, and it is not on the acceptance path.
 
 | Opcode                | What it does                                                   | OTP module that needs it           |
 | --------------------- | -------------------------------------------------------------- | ---------------------------------- |

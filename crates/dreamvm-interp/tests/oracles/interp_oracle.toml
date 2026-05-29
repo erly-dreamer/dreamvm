@@ -943,3 +943,107 @@ fixture = "bin_match"
 function = "little_word"
 args = ["<<0,1>>"]
 expected_value = "256"
+
+# ---------------------------------------------------------------------------
+# bin_construct fixture: real binary construction (chunk A2).
+#
+# Exercises bs_create_bin across integer (big/little), binary/all, utf8,
+# float, string-literal, append, and sub-byte WS-header segments -- the
+# HTTP-response / JSON / WS-frame-encode shape. OTP 28 emits ONLY
+# bs_create_bin for construction (no legacy bs_init/bs_put).
+#
+# Verified against OTP 28.3 (erl -noshell, bin_construct.beam on the pinned
+# OTP):
+#   1> bin_construct:len_prefixed(258, <<1,2,3>>).
+#   <<1,2,1,2,3>>
+#   2> bin_construct:little_word(258).
+#   <<2,1>>
+#   3> bin_construct:signed_byte(-1).
+#   <<255>>
+#   4> bin_construct:signed_byte(127).
+#   <<127>>
+#   5> bin_construct:utf8_char(16#20AC).
+#   <<226,130,172>>
+#   6> bin_construct:utf8_char($A).
+#   <<65>>
+#   7> bin_construct:float64(1.0).
+#   <<63,240,0,0,0,0,0,0>>
+#   8> bin_construct:greeting(<<"world">>).
+#   <<104,101,108,108,111,44,32,119,111,114,108,100>>
+#   9> bin_construct:append_byte(<<1,2>>, 255).
+#   <<1,2,255>>
+#   10> bin_construct:ws_header(1, 1).
+#   <<129,5>>
+#
+# OTP source: erts/emulator/beam/erl_bits.c:1019 (erts_bs_put_integer),
+# lib/compiler/src/beam_ssa_codegen.erl:1908 (bs_args).
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "bin_construct_len_prefixed"
+fixture = "bin_construct"
+function = "len_prefixed"
+args = ["258", "<<1,2,3>>"]
+expected_value = "<<1,2,1,2,3>>"
+
+[[entries]]
+name = "bin_construct_little_word"
+fixture = "bin_construct"
+function = "little_word"
+args = ["258"]
+expected_value = "<<2,1>>"
+
+[[entries]]
+name = "bin_construct_signed_byte_negative"
+fixture = "bin_construct"
+function = "signed_byte"
+args = ["-1"]
+expected_value = "<<255>>"
+
+[[entries]]
+name = "bin_construct_signed_byte_positive"
+fixture = "bin_construct"
+function = "signed_byte"
+args = ["127"]
+expected_value = "<<127>>"
+
+[[entries]]
+name = "bin_construct_utf8_euro"
+fixture = "bin_construct"
+function = "utf8_char"
+args = ["8364"]
+expected_value = "<<226,130,172>>"
+
+[[entries]]
+name = "bin_construct_utf8_ascii"
+fixture = "bin_construct"
+function = "utf8_char"
+args = ["65"]
+expected_value = "<<65>>"
+
+[[entries]]
+name = "bin_construct_float64"
+fixture = "bin_construct"
+function = "float64"
+args = ["1.0"]
+expected_value = "<<63,240,0,0,0,0,0,0>>"
+
+[[entries]]
+name = "bin_construct_greeting"
+fixture = "bin_construct"
+function = "greeting"
+args = ["<<\"world\">>"]
+expected_value = "<<104,101,108,108,111,44,32,119,111,114,108,100>>"
+
+[[entries]]
+name = "bin_construct_append_byte"
+fixture = "bin_construct"
+function = "append_byte"
+args = ["<<1,2>>", "255"]
+expected_value = "<<1,2,255>>"
+
+[[entries]]
+name = "bin_construct_ws_header"
+fixture = "bin_construct"
+function = "ws_header"
+args = ["1", "1"]
+expected_value = "<<129,5>>"

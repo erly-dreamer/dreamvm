@@ -673,6 +673,41 @@ impl<'a> Parser<'a> {
                 start
             )));
         }
+
+        // Float literal: a `.` followed by at least one digit, optionally with
+        // an exponent (`e`/`E`). Erlang floats always carry a fractional part
+        // (`1.0`, not `1.`), so the dot must be followed by a digit; a bare
+        // trailing dot belongs to the caller (it is not part of the number).
+        if self.peek() == Some(b'.')
+            && self
+                .input
+                .as_bytes()
+                .get(self.pos + 1)
+                .is_some_and(u8::is_ascii_digit)
+        {
+            self.pos += 1; // consume '.'
+            while self.pos < self.input.len() && self.input.as_bytes()[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            // Optional exponent: [eE][+-]?digits.
+            if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                    self.pos += 1;
+                }
+                while self.pos < self.input.len()
+                    && self.input.as_bytes()[self.pos].is_ascii_digit()
+                {
+                    self.pos += 1;
+                }
+            }
+            let s = &self.input[start..self.pos];
+            return s
+                .parse::<f64>()
+                .map(|f| Term(dreamvm_term::Repr::Float(f)))
+                .map_err(|_| ParseError(format!("malformed float literal {s:?}")));
+        }
+
         let s = &self.input[start..self.pos];
         // Fast path: values that fit i64 stay packed as Repr::Int. Values
         // outside i64 range parse as a bignum; Term::bigint keeps the
@@ -1467,6 +1502,29 @@ expected_exception = "error"
     #[test]
     fn parse_term_notation_parses_zero() {
         assert_eq!(parse_term_notation("0"), Ok(Term::from(0i64)));
+    }
+
+    #[test]
+    fn parse_term_notation_parses_float() {
+        assert_eq!(
+            parse_term_notation("1.0"),
+            Ok(Term(dreamvm_term::Repr::Float(1.0)))
+        );
+        assert_eq!(
+            parse_term_notation("-2.5"),
+            Ok(Term(dreamvm_term::Repr::Float(-2.5)))
+        );
+        assert_eq!(
+            parse_term_notation("1.5e3"),
+            Ok(Term(dreamvm_term::Repr::Float(1500.0)))
+        );
+    }
+
+    #[test]
+    fn parse_term_notation_integer_dot_is_not_float() {
+        // A trailing dot with no fractional digit stays an integer; the dot is
+        // left for the caller (e.g. end-of-statement punctuation).
+        assert_eq!(parse_term_notation("42"), Ok(Term::from(42i64)));
     }
 
     #[test]

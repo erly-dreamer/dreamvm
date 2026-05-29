@@ -1,7 +1,7 @@
 # dreamvm-ir
 
 Status: ready
-Milestone: v0.2 (new opcodes for process model at C1); v0.4 (function_at_ip for stacktrace, G2-main); v0.5 (A1 binary-match lowering: BsMatch command list, BsStartMatch3, BsGetPosition/BsSetPosition, BsMatchCommand + BsFieldFlags)
+Milestone: v0.2 (new opcodes for process model at C1); v0.4 (function_at_ip for stacktrace, G2-main); v0.5 (A1 binary-match lowering: BsMatch command list, BsStartMatch3, BsGetPosition/BsSetPosition, BsMatchCommand + BsFieldFlags; A2 binary-construction lowering: BsCreateBin + BsConstructSegment)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -156,6 +156,27 @@ directly.
   `BsStartMatch3 { fail, src, live, dst }` (the form OTP 28 `.beam` files
   emit), `BsGetPosition { ctx, dst, live }`, `BsSetPosition { ctx, pos }`.
   `BsStartMatch4` and `BsGetTail` are unchanged in shape.
+
+### Binary-construction lowering (v0.5 A2)
+
+- **`pub enum BsConstructSegment`** -- one segment in a `bs_create_bin`
+  construction list, decoded from the flat 6-operand groups
+  `[Type, Seg, Unit, Flags, Val, Size]` per `resolve_bs_create_bin_list`
+  (`lib/compiler/src/beam_disasm.erl:1444`) and `bs_args`
+  (`beam_ssa_codegen.erl:1908`): `Integer`, `Binary` (size `Option<Operand>`;
+  `None` = `all`), `Utf8`, `Utf16`, `Utf32`, `Float`, `String` (literal
+  bytes, upgraded from the StrT chunk by the erly resolve pass), and
+  `Append` (covers both `append` and `private_append`). The `Seg` index is
+  JIT-only and dropped; `signed` is meaningless for construction and is not
+  carried (the compiler omits it from `bs_create_bin` segments).
+- New `Instruction` variant
+  `BsCreateBin { fail, alloc, live, unit, dst, segments }`. The size operand
+  in `Integer`/`Binary`/`Float` is kept as an `Operand` (a literal count or
+  a register holding one), so a runtime size like `<<Len:16, ...>>` lowers
+  cleanly.
+- **Verified against OTP 28.3:** binary construction emits *only*
+  `bs_create_bin`; the legacy `bs_init`/`bs_put*` family is absent, so no
+  lowering arms for it exist.
 
 ## Out of scope
 
