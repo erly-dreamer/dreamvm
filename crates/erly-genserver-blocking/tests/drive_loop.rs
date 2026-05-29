@@ -16,7 +16,8 @@ use erly_erldist_blocking::{
 };
 use erly_etf::Term;
 use erly_genserver_blocking::{
-    CallReply, CastReply, GenServer, InfoReply, SysReply, run_drive_loop,
+    CallReply, CastReply, GenServer, GenServerError, InfoReply, SysReply, run_drive_loop,
+    spawn_genserver,
 };
 use erly_node_blocking::{
     DistConnection, GlobalStrategy, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
@@ -393,4 +394,81 @@ fn sys_get_state_replies_single_ok_wrap() {
         Term::Tuple(vec![Term::Atom(atom("ok")), Term::Atom(atom("the_state"))]),
         "get_state must reply {{ok, State}} once, not doubly wrapped; got {reply:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// F-0001: failed init does not leak the mailbox slot
+// ---------------------------------------------------------------------------
+
+/// A gen_server whose `init` always fails with reason `no_config`.
+struct FailingInitServer;
+
+impl GenServer for FailingInitServer {
+    type State = ();
+
+    fn init(_args: Term) -> Result<Self::State, Term> {
+        Err(Term::Atom(atom("no_config")))
+    }
+
+    fn handle_call(
+        state: Self::State,
+        envelope: erly_node_blocking::GenCallEnvelope,
+    ) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request,
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+/// When `G::init` returns `Err`, `spawn_genserver` must tear down the mailbox
+/// slot it allocated via `spawn_local_named`, not just unregister the name.
+///
+/// OTP's `gen_server:init_it/6` (gen_server.erl:2249-2272) unregisters the name
+/// AND exits the process on every init-failure path, freeing the mailbox.
+/// Pre-fix the drive loop did a bare `unregister_name`, leaking one
+/// `MailboxSlot` per failed init -- unbounded growth under a supervisor restart
+/// loop. We observe the leak via the subscribed-pid count: it must return to
+/// the pre-spawn baseline, and the name must not stay registered.
+#[test]
+fn failed_init_frees_mailbox_slot() {
+    let mut node =
+        Node::start_no_epmd(make_config("init_fail@127.0.0.1", "init_fail_cookie")).expect("start");
+
+    let baseline = node._test_subscribed_pid_count();
+    let name = atom("doomed_server");
+
+    let result = spawn_genserver::<FailingInitServer>(
+        &mut node,
+        name.clone(),
+        Term::Atom(atom("ignored_args")),
+        |_mailbox, _state, _pid| {
+            panic!("thread_fn must not run when init fails");
+        },
+    );
+
+    assert!(
+        matches!(result, Err(GenServerError::InitFailed { .. })),
+        "init failure must surface as InitFailed; got {result:?}"
+    );
+    assert_eq!(
+        node._test_subscribed_pid_count(),
+        baseline,
+        "failed init must free the spawned mailbox slot, not leak it"
+    );
+    assert_eq!(
+        node.whereis(&name),
+        None,
+        "failed init must leave the name unregistered"
+    );
+
+    node.shutdown().unwrap();
 }

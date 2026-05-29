@@ -73,7 +73,11 @@ pub fn spawn_genserver<G: GenServer>(
     let state = match G::init(init_args) {
         Ok(s) => s,
         Err(reason) => {
-            let _ = node.unregister_name(name);
+            // OTP's gen_server:init_it/6 unregisters the name AND exits the
+            // process on init failure (gen_server.erl:2249-2272), freeing the
+            // mailbox. `terminate_local` does both: a bare `unregister_name`
+            // would leave the subscribed mailbox slot leaked in the Node.
+            node.terminate_local(&pid);
             return Err(GenServerError::InitFailed { reason });
         }
     };
