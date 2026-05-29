@@ -411,7 +411,18 @@ pub trait ServerCertVerifier: Send + Sync {
     ) -> Result<(), VerifyError>;
 }
 
-pub struct VerifyError { pub reason: String }
+pub struct VerifyError {
+    pub reason: String,
+    // source: private Arc field; use VerifyError::new(reason) or
+    // VerifyError::with_source(reason, source) to construct.
+}
+impl VerifyError {
+    pub fn new(reason: impl Into<String>) -> Self;
+    pub fn with_source(
+        reason: impl Into<String>,
+        source: impl Error + Send + Sync + 'static,
+    ) -> Self;
+}
 ```
 
 `TlsClientMode::MutualAuth` owns `client_cert_chain` and
@@ -597,6 +608,9 @@ pub enum TlsDistBlockingError {
     // matchable rather than collapsed into a rustls::Error::General.
     TlsHandshake { source: rustls::Error },
     TlsHandshakeIo { source: io::Error },
+    // SNI hostname derived from the peer node name is not a valid
+    // TLS server name (e.g. raw IP without server_name_override).
+    InvalidSni { hostname: String },
     TlsCertVerification { source: VerifyError },
     TlsConfiguration { source: ConfigError },
 
@@ -604,12 +618,16 @@ pub enum TlsDistBlockingError {
     Connect { addr: SocketAddr, source: io::Error },
     Bind { addr: SocketAddr, source: io::Error },
     Accept { source: io::Error },
+    // set_nodelay failed; not a connection-lifecycle error.
+    SocketOption { value: bool, source: io::Error },
 
     // Dist handshake + I/O, same shape as the plaintext sibling.
     Write { source: io::Error },
     Read { source: io::Error },
     Timeout { stage: TimeoutStage },
     ClosedDuringHandshake { reason: erly_erldist::CloseReason },
+    // Acceptor returned not_allowed (mirrors DistBlockingError::PeerStatusNotAllowed).
+    PeerStatusNotAllowed,
     AuthFailed { stage: erly_erldist::AuthStage },
     PeerVersionTooOld { peer_supports: Option<u16> },
     MissingMandatoryFlags { missing: erly_erldist::DFlags },
@@ -620,6 +638,13 @@ pub enum TlsDistBlockingError {
     InvalidTickConfig { reason: &'static str },
     HealthCheckMismatch,
     Closed,
+    // check_ip subnet filter rejected the peer (TlsAcceptOptions::check_ip = true).
+    PeerOutsideLocalSubnet { peer: IpAddr },
+    // Dynamic-name peer rejected: no dynamic_name_assigner configured,
+    // or assigner returned None. Mirrors DistBlockingError::PeerStatusNotAllowed.
+    DynamicPeerNameNotAllowed,
+    // Handshake wiring invariant violated; signals a bug in the adapter.
+    InternalInvariant { detail: &'static str },
 }
 ```
 
