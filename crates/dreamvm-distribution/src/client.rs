@@ -341,12 +341,15 @@ impl DistClient {
                             let outcome = route_message(msg, proc_table, &self.atom_table);
                             match outcome {
                                 RouteOutcome::Delivered { .. }
-                                | RouteOutcome::SignalPushed { .. } => {
+                                | RouteOutcome::SignalPushed { .. }
+                                | RouteOutcome::MonitorRemoved { .. } => {
                                     routed += 1;
                                 }
-                                RouteOutcome::SignalPushedWithReply { reply, .. } => {
-                                    // E.g. UNLINK_ID_ACK: flush the reply back
-                                    // to the peer on the same connection.
+                                RouteOutcome::SignalPushedWithReply { reply, .. }
+                                | RouteOutcome::ReplyOnly { reply } => {
+                                    // E.g. UNLINK_ID_ACK, or a MONITOR_P_EXIT
+                                    // noproc reply: flush the reply back to the
+                                    // peer on the same connection.
                                     peer.conn.send(*reply).await?;
                                     routed += 1;
                                 }

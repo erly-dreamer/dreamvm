@@ -21,7 +21,8 @@
 //! - `LINK` routing: `dist.c case DOP_LINK` (line 2223); `erts_proc_sig_send_link`.
 //! - `MONITOR_P` routing: `dist.c case DOP_MONITOR_P` (line 2340); `erts_proc_sig_send_monitor`.
 //! - `MONITOR_P_EXIT` routing: `dist.c case DOP_MONITOR_P_EXIT` (line 2688); `erts_proc_sig_send_monitor_down`.
-//! - `DEMONITOR_P` routing: `dist.c:2502-2518`; remove the monitor entry.
+//! - `DEMONITOR_P` routing: `dist.c:2414-2459` (case DOP_DEMONITOR_P); for a
+//!   pid target `erts_proc_sig_send_dist_demonitor` removes the monitor entry.
 //! - `UNLINK_ID` / `UNLINK_ID_ACK`: `dist.c:2476-2499`; OTP-23 unlink protocol.
 //! - `REG_SEND`: `dist.c:2453-2460`; lookup the registered name, queue the message.
 
@@ -67,6 +68,32 @@ pub enum RouteOutcome {
         to: ErlPid,
         /// The control message to send back to the peer.
         reply: Box<DistMessage>,
+    },
+    /// No local signal was pushed, but a control message must be sent back to
+    /// the peer on the same connection.
+    ///
+    /// Used by `MONITOR_P` against a dead/missing local pid: OTP does not
+    /// silently drop -- it immediately replies `DOP_MONITOR_P_EXIT` with reason
+    /// `noproc` so the remote `monitor/2` resolves to a `{'DOWN', Ref, process,
+    /// Pid, noproc}` instead of hanging.  The pure router cannot perform I/O,
+    /// so it returns the reply for the async caller to flush.
+    ///
+    /// OTP: `dist.c:2379-2412` (case DOP_MONITOR_P, target internal-but-not-
+    /// alive -> `erts_dsig_send_m_exit(..., am_noproc)`).
+    ReplyOnly {
+        /// The control message to send back to the peer.
+        reply: Box<DistMessage>,
+    },
+    /// A monitor recorded on a local process was removed (inbound DEMONITOR_P).
+    ///
+    /// No signal is enqueued and no wakeup is recorded -- removing a monitor
+    /// does not make the target runnable.  The caller counts it as routed.
+    ///
+    /// OTP: `dist.c:2432-2438` (case DOP_DEMONITOR_P, `is_internal_pid(watched)`
+    /// -> `erts_proc_sig_send_dist_demonitor`).
+    MonitorRemoved {
+        /// The local process whose `monitors_in` entry was removed.
+        to: ErlPid,
     },
     /// The target pid was not in the local process table (process already
     /// exited). The message is silently dropped per BEAM semantics.
@@ -289,10 +316,34 @@ pub fn route_message(
             match to {
                 MonitorTarget::Pid(target_pid) => {
                     let signal = Signal::Monitor {
-                        ref_id: ref_,
-                        by: DreamPid::new(from),
+                        ref_id: ref_.clone(),
+                        by: DreamPid::new(from.clone()),
                     };
-                    push_signal_to(table, &target_pid, signal)
+                    match push_signal_to(table, &target_pid, signal) {
+                        // Target already dead/missing: OTP does not drop -- it
+                        // replies DOP_MONITOR_P_EXIT with reason `noproc` so the
+                        // remote `monitor/2` resolves instead of hanging.
+                        //
+                        // OTP `dist.c:2379-2412`: internal-but-not-alive watched
+                        // pid -> `erts_dsig_send_m_exit(ctx, watcher, watched,
+                        // ref, am_noproc)`.  The reply tuple (`dist.c:1494-1513`)
+                        // is `{DOP_MONITOR_P_EXIT, watched, watcher, ref, noproc}`
+                        // -> `from = watched`, `to = watcher`.
+                        RouteOutcome::Dropped => {
+                            let noproc = erly_etf::Term::Atom(
+                                erly_symbols::Atom::from_utf8(b"noproc")
+                                    .expect("noproc is a valid atom"),
+                            );
+                            let reply = Box::new(DistMessage::MonitorPExit {
+                                from: MonitorTarget::Pid(target_pid),
+                                to: from,
+                                ref_,
+                                reason: noproc,
+                            });
+                            RouteOutcome::ReplyOnly { reply }
+                        }
+                        other => other,
+                    }
                 }
                 MonitorTarget::Name(_) => RouteOutcome::Skipped {
                     reason: "MONITOR_P with name target: registered-name resolution \
@@ -304,12 +355,33 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // DEMONITOR_P (op 20) -- remove a monitor.
         //
-        // OTP: `dist.c:2502-2518` -- remove the monitor entry from the target's
-        // `monitors_in` table.
-        // v0.3: deferred with the same registered-name lookup as MONITOR_P.
+        // OTP `dist.c:2433-2434`: for a pid target,
+        // `erts_proc_sig_send_dist_demonitor(watcher, watched, ref)` removes the
+        // monitor entry on the local watched process.  DREAM records inbound
+        // monitors in the watched process's `monitors_in` (keyed by ref), so the
+        // mirror is to drop that entry.
+        //
+        // In the single-scheduler v0.4 model `demonitor` is already applied
+        // synchronously rather than via a queued signal (see
+        // `dreamvm_process::signal_queue` module docs), so the removal runs
+        // inline here -- symmetric with the MONITOR_P record above.  Name
+        // targets stay deferred until the registered-name path lands.
         // -----------------------------------------------------------------------
-        DistMessage::DemonitorP { .. } => RouteOutcome::Skipped {
-            reason: "DEMONITOR_P deferred with registered-name table (C2)",
+        DistMessage::DemonitorP { to, ref_, .. } => match to {
+            MonitorTarget::Pid(watched) => {
+                if let Some(proc) = table.get_mut(&watched) {
+                    proc.monitors_in.remove(&ref_);
+                    RouteOutcome::MonitorRemoved { to: watched }
+                } else {
+                    // Target already gone: nothing to remove, nothing to reply
+                    // (OTP's demonitor signal to a dead pid is a no-op).
+                    RouteOutcome::Dropped
+                }
+            }
+            MonitorTarget::Name(_) => RouteOutcome::Skipped {
+                reason: "DEMONITOR_P with name target: registered-name resolution \
+                         handled by the node coordinator (REG_SEND path)",
+            },
         },
 
         // -----------------------------------------------------------------------
@@ -1010,6 +1082,56 @@ mod tests {
         }
     }
 
+    /// MONITOR_P against a local pid that is dead/missing must reply with a
+    /// `DOP_MONITOR_P_EXIT` carrying reason `noproc`, not silently drop.
+    ///
+    /// OTP `dist.c:2379-2412`: when the watched pid is internal but
+    /// `erts_proc_sig_send_monitor` fails (target not alive), OTP falls through
+    /// to `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)`.  The
+    /// reply tuple is `{DOP_MONITOR_P_EXIT, watched, watcher, ref, noproc}`
+    /// (`dist.c:1494-1513`), i.e. `from = watched`, `to = watcher`.
+    #[test]
+    fn monitor_p_dead_pid_replies_noproc() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        // Never spawned -> not in the table (mirrors an already-exited pid).
+        let dead = make_erl_pid("nonode@nohost");
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(91);
+
+        let msg = Box::new(DistMessage::MonitorP {
+            from: watcher.clone(),
+            to: MonitorTarget::Pid(dead.clone()),
+            ref_: ref_.clone(),
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        match outcome {
+            RouteOutcome::ReplyOnly { reply } => match *reply {
+                DistMessage::MonitorPExit {
+                    from,
+                    to,
+                    ref_: r,
+                    reason,
+                } => {
+                    assert_eq!(
+                        from,
+                        MonitorTarget::Pid(dead),
+                        "noproc reply `from` must be the watched (dead) pid"
+                    );
+                    assert_eq!(to, watcher, "noproc reply `to` must be the remote watcher");
+                    assert_eq!(r, ref_, "noproc reply must echo the monitor ref");
+                    assert!(
+                        matches!(reason, EtfTerm::Atom(a) if a.as_str() == "noproc"),
+                        "reason must be the atom noproc"
+                    );
+                }
+                other => panic!("expected MonitorPExit reply; got {other:?}"),
+            },
+            other => panic!("expected ReplyOnly with a noproc MONITOR_P_EXIT; got {other:?}"),
+        }
+    }
+
     /// MONITOR_P with a name target stays deferred (Skipped).
     #[test]
     fn monitor_p_name_target_is_skipped() {
@@ -1026,6 +1148,45 @@ mod tests {
 
         let outcome = route_message(msg, &mut table, &at);
         assert!(matches!(outcome, RouteOutcome::Skipped { .. }));
+    }
+
+    /// DEMONITOR_P with a pid target removes the monitor recorded on the local
+    /// watched process (`monitors_in`), mirroring the MONITOR_P path.
+    ///
+    /// OTP `dist.c:2433-2434`: `is_internal_pid(watched)` ->
+    /// `erts_proc_sig_send_dist_demonitor(watcher, watched, ref)`, which
+    /// removes the monitor entry on the local target.
+    #[test]
+    fn demonitor_p_pid_target_removes_local_monitor() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let watched = spawn_pid(&mut table);
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(64);
+
+        // Record the inbound monitor on the local target as the MONITOR_P
+        // drain would (`monitors_in[ref] = watcher`).
+        table
+            .get_mut(&watched)
+            .unwrap()
+            .monitors_in
+            .insert(ref_.clone(), watcher.clone());
+
+        let msg = Box::new(DistMessage::DemonitorP {
+            from: watcher,
+            to: MonitorTarget::Pid(watched.clone()),
+            ref_: ref_.clone(),
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::MonitorRemoved { .. }),
+            "DEMONITOR_P to a live local pid must act, not Skip; got {outcome:?}"
+        );
+        assert!(
+            !table.get(&watched).unwrap().monitors_in.contains_key(&ref_),
+            "DEMONITOR_P must remove the local monitors_in entry"
+        );
     }
 
     // -----------------------------------------------------------------------
