@@ -80,11 +80,19 @@ is deferred.
 - Match-spec compiler and evaluator for the `ets:select*`/`match*` family
   (wired; not a stub). Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`,
   `>`, `=<`, `>=`, `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`,
-  `is_binary`, `is_pid`, `is_number`, `not`, `and`, `or`. Head patterns:
-  wildcard `_`, variable `$N`, literal, tuple. Expression position (both guard
-  operands and result bodies) supports the OTP constant-tuple constructor
-  `{{ ... }}` -- an arity-1 tuple wrapping a tuple builds that tuple as a
-  value (`erl_db_util.c::dmc_expr` line 5625). This is what
+  `is_binary`, `is_pid`, `is_number`, `not`, `and`, `or`. Equality is split
+  per OTP: `==`/`/=` are ARITHMETIC (number-coercing, `1 == 1.0` is true) via
+  `Term::cmp_equiv_eq` (OTP `CMP_EQ`, `erl_db_util.h:47`); `=:=`/`=/=` are
+  EXACT (no coercion, `1 =:= 1.0` is false) via `Term`'s `PartialEq`. Ordering
+  guards (`<`/`>`/`=<`/`>=`) use BEAM total term order via `Term`'s `Ord`
+  (number < atom < reference < fun < port < pid < tuple < map < nil < list <
+  binary; arithmetic order within numbers). Head patterns: wildcard `_`,
+  variable `$N`, literal, tuple. Expression position (both guard operands and
+  result bodies) is STRICT, matching OTP's `dmc_expr`
+  (`erl_db_util.c`): only the constant-tuple constructor `{{ ... }}` (an
+  arity-1 tuple wrapping a tuple, building that tuple as a value) and the
+  `{element, N, E}` call construct tuples; a bare `{E1, E2, ...}` is rejected
+  with `badarg` ("tuples are written {{ ... }}"). The `{{ ... }}` ctor is what
   Phoenix.Tracker.State's `not_in/2` guard relies on: `{rep}` where `rep` is a
   `{name, vsn}` replica ref compiles to the constant `{name, vsn}`.
 - Owner-exit signaling: `EtsRegistry::handle_owner_exit` destroys or transfers
@@ -104,7 +112,12 @@ is deferred.
   `select/3` batching + `select/1` continuation, `select_delete/2` count +
   actual deletion (including the body-must-be-`true` rule), `match_delete/2`,
   and the `{rep}` constant-tuple-constructor guard, on ordered_set and
-  duplicate_bag, verified against pinned OTP 28.3.
+  duplicate_bag, verified against pinned OTP 28.3. A follow-on correctness
+  pass added vectors for guard `==` (arithmetic) vs `=:=` (exact)
+  (`1 == 1.0` matches, `1 =:= 1.0` does not), cross-type term order in guards
+  (number < atom, atom < tuple), and strict expr position (bare tuple body
+  rejected with `badarg`, `{{...}}` ctor accepted) -- all live-verified against
+  OTP 28.3 via `gen-ets-oracle` spot-checks 10-12.
 
 ## Out of scope
 
@@ -170,6 +183,14 @@ is deferred.
 - [x] `ets:match_delete/2` -- pattern delete returning `true` (B5 chunk).
 - [x] Constant-tuple constructor `{{ ... }}` in guard/body Expr position --
       handles Phoenix.Tracker `not_in/2` `{rep}` guards (B5 chunk).
+- [x] Guard `==`/`/=` are arithmetic (number-coercing) and `=:=`/`=/=` are
+      exact, split per OTP (previously collapsed). `==` reuses
+      `Term::cmp_equiv_eq`; `=:=` uses `Term`'s `PartialEq`. Ordering guards
+      use BEAM total term order (`Term`'s `Ord`), verified to match.
+- [x] Match-spec expr position is strict like OTP: a bare tuple is rejected
+      with `badarg`; only `{{ ... }}` and `{element, N, E}` construct tuples
+      (`erl_db_util.c::dmc_expr`).
+- [x] `#![forbid(unsafe_code)]` on the crate.
 - [x] Heir/give_away protocol and owner-exit signaling.
 - [x] Table-level RwLock.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
@@ -192,9 +213,12 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 44 entries in `tests/oracles/ets_oracle.toml` against
-  OTP 28.3 (26 v0.3 entries + 14 v0.4 entries for the new BIF surface +
-  4 A3 fix-pass entries for bigint counter arithmetic).
+- **Differential oracle**: 61 entries in `tests/oracles/ets_oracle.toml` against
+  OTP 28.3 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
+  Tracker `select`/`match` family + a match-spec correctness pass covering
+  guard `==`/`=:=` arithmetic-vs-exact, cross-type term order, and strict
+  expr position). The new correctness vectors are also live-verified by
+  `gen-ets-oracle` spot-checks 10-12.
   Coverage: all 26 shipped BIF operations have at least one oracle entry; bag,
   ordered_set, set table types covered; error shapes for `badarg` covered.
   v0.4 entries spot-check `lookup_element/4` default semantics,
@@ -207,8 +231,8 @@ is deferred.
   heir protocol state transitions; all four table types; match-spec guard forms;
   `update_element` keypos/bag restrictions; `update_counter` warp semantics;
   `foldl`/`foldr` ordering on `ordered_set`.
-  Unit tests in `src/table.rs` (21 tests) + `src/registry.rs` (47 tests) +
-  `src/match_spec.rs` (19 tests) + `src/owner_exit.rs` (3 tests) = 90 unit tests.
+  Unit tests in `src/table.rs` (21 tests) + `src/registry.rs` (48 tests) +
+  `src/match_spec.rs` (24 tests) + `src/owner_exit.rs` (3 tests) = 96 unit tests.
 - **Real fixtures**: OTP-behaviour and Phoenix.PubSub `.beam` files that use ETS
   (deferred to G1 acceptance chunk).
 

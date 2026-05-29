@@ -19,10 +19,11 @@
 //! - `db_prog_match` (line 1300+): runs a compiled match-spec program.
 //! - Guard language: `erts/emulator/beam/erl_db_util.h`, `DMC_*` opcodes.
 //!
-//! # v0.3 supported guard language
+//! # Supported match-spec language
 //!
-//! The v0.3 interpreter covers the subset used by gen_server / supervisor /
-//! Phoenix.PubSub:
+//! The interpreter covers the subset used by gen_server / supervisor /
+//! Phoenix.PubSub / Phoenix.Tracker, plus the `ets:match`/`match_object`/
+//! `match_delete` family and `ets:select/{1,2,3}` batched traversal (B5).
 //!
 //! ## Match head patterns
 //! - Atom `'_'` (wildcard): matches any term, no binding.
@@ -31,32 +32,42 @@
 //! - Tuple pattern `{P1, P2, ...}`: matches a tuple element-wise.
 //!
 //! ## Guards (the common subset used by Phoenix.PubSub and gen_server)
-//! - `{'==', Expr, Expr}` -- structural equality (BEAM `=:=`).
-//! - `{'/=', Expr, Expr}` -- structural inequality.
-//! - `{'=:=', Expr, Expr}` -- exact equality.
+//! - `{'==', Expr, Expr}` -- ARITHMETIC equality (number-coercing:
+//!   `1 == 1.0` is true). Uses `Term::cmp_equiv_eq` (OTP match-spec
+//!   `CMP_EQ`, `erl_db_util.h:47`).
+//! - `{'/=', Expr, Expr}` -- arithmetic inequality (inverse of `==`).
+//! - `{'=:=', Expr, Expr}` -- EXACT equality (no coercion: `1 =:= 1.0` is
+//!   false). Delegates to `Term`'s `PartialEq` (`=:=` semantics).
 //! - `{'=/=', Expr, Expr}` -- exact inequality.
-//! - `{'<', Expr, Expr}`, `{'>', Expr, Expr}`, `{'=<', Expr, Expr}`, `{'>=', Expr, Expr}`.
+//! - `{'<', Expr, Expr}`, `{'>', Expr, Expr}`, `{'=<', Expr, Expr}`, `{'>=', Expr, Expr}`
+//!   -- BEAM total term order via `Term`'s `Ord` (number < atom < reference
+//!   < fun < port < pid < tuple < map < nil < list < binary; arithmetic order
+//!   within numbers). OTP: `erts/emulator/beam/utils.c` `compare_terms`.
 //! - `{'is_integer', Expr}`, `{'is_atom', Expr}`, `{'is_float', Expr}`,
 //!   `{'is_list', Expr}`, `{'is_tuple', Expr}`, `{'is_binary', Expr}`,
 //!   `{'is_pid', Expr}`, `{'is_number', Expr}`.
 //! - `{'not', Guard}`, `{'and', Guard, Guard}`, `{'or', Guard, Guard}`.
 //!
-//! ## Result expressions
-//! - `'$_'` -- return the entire matched object.
-//! - `'$$'` -- return `[$1, $2, ...]` (the bound variables as a list).
-//! - `'$N'` (N >= 1) -- return the value of variable N.
-//! - Literal term -- return the literal.
-//! - `{Expr, Expr, ...}` -- construct a tuple from expressions.
+//! ## Result/guard expressions
+//! - `'$_'` -- the entire matched object.
+//! - `'$$'` -- `[$1, $2, ...]` (the bound variables as a list).
+//! - `'$N'` (N >= 1) -- the value of variable N.
+//! - Literal term -- the literal.
+//! - `{{E1, E2, ...}}` -- the OTP tuple CONSTRUCTOR: an arity-1 tuple whose
+//!   sole element is itself a tuple builds `{E1, E2, ...}`. A bare
+//!   `{E1, E2, ...}` is REJECTED (badarg), matching OTP's strict `dmc_expr`
+//!   ("tuples are written {{ ... }}").
+//! - `{element, N, E}` -- extract element N from the tuple produced by E.
 //!
-//! ## Deferred guard forms (v0.4)
+//! ## Deferred guard forms
 //!
 //! - `'orelse'`, `'andalso'` with side effects.
 //! - Arithmetic guard calls (`'+/2'` etc.).
-//! - BIF guard calls (`element/2`, `size/1`, etc. inside guards).
+//! - BIF guard calls beyond `element` (`size/1`, etc. inside guards).
 //!
 //! Engineering reason: these require re-entering the BEAM interpreter or
 //! implementing a mini-evaluator; the common subset above covers the
-//! gen_server / Phoenix.PubSub acceptance test load.
+//! gen_server / Phoenix.PubSub / Phoenix.Tracker acceptance test load.
 
 use dreamvm_term::{Repr, Term};
 
@@ -92,11 +103,11 @@ pub enum Pattern {
 /// A guard expression in the compiled match-spec.
 #[derive(Debug, Clone)]
 pub enum Guard {
-    /// `{'==', A, B}` -- structural equality (BEAM `=:=`).
+    /// `{'==', A, B}` -- arithmetic equality (number-coercing: `1 == 1.0`).
     Eq(Expr, Expr),
-    /// `{'/=', A, B}` -- structural inequality.
+    /// `{'/=', A, B}` -- arithmetic inequality (inverse of `==`).
     Ne(Expr, Expr),
-    /// `{'=:=', A, B}` -- exact equality (same as `==` in our `Term::Eq` impl).
+    /// `{'=:=', A, B}` -- exact equality (no coercion: `1 =:= 1.0` is false).
     ExactEq(Expr, Expr),
     /// `{'=/=', A, B}` -- exact inequality.
     ExactNe(Expr, Expr),
@@ -406,12 +417,12 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             ))
         }
         other => Err(format!(
-            "unsupported guard operator '{other}'; v0.3 supports: \
+            "unsupported guard operator '{other}'; supported: \
              ==, /=, =:=, =/=, <, >, =<, >=, is_integer, is_atom, \
              is_float, is_list, is_tuple, is_binary, is_pid, is_number, \
              not, and, or. Complex guard forms (orelse, andalso with side \
-             effects, BIF calls) deferred to v0.4 alongside the full \
-             DMC opcode set."
+             effects, arithmetic/BIF guard calls) are deferred alongside the \
+             full DMC opcode set."
         )),
     }
 }
@@ -435,21 +446,39 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
             }
         }
         Repr::Tuple(elems) => {
-            // OTP match-spec tuple construction (`erl_db_util.c::dmc_expr`,
-            // line 5625): an arity-1 tuple whose single element is itself a
-            // tuple is the *constant-tuple constructor* -- `{{E1, E2, ...}}`
-            // builds a tuple from `E1, E2, ...`.  This is the canonical OTP
-            // syntax (the error message in `dmc_expr` is literally "tuples are
-            // written {{ ... }}").  Phoenix.Tracker's `not_in/2` guard relies
-            // on it: `{rep}` where `rep` is a `{name, vsn}` tuple compiles to
-            // `{{name, vsn}}`, i.e. the constant tuple value.
+            // Match-spec EXPR position is strict, mirroring OTP's `dmc_expr`
+            // tuple branching (`erts/emulator/beam/erl_db_util.c`, the
+            // `TAG_PRIMARY_BOXED` / `is_tuple` arm). Exactly three shapes are
+            // legal; anything else is `badarg`:
+            //
+            //   1. `{{E1, E2, ...}}` -- an arity-1 tuple whose sole element is
+            //      itself a tuple: the constant/expression tuple CONSTRUCTOR.
+            //      OTP: `p[0] == make_arityval(1) && is_tuple(p[1])` ->
+            //      `dmc_tuple`. The error message is literally "tuples are
+            //      written {{ ... }}". Phoenix.Tracker's `not_in/2` relies on
+            //      it: `{rep}` (rep a `{name, vsn}` tuple) compiles to the
+            //      constant tuple value `{name, vsn}`.
+            //
+            //   2. `{Fun, Args...}` -- an arity >= 1 tuple led by an atom that
+            //      is NOT a `$N` variable: a function/BIF call. OTP:
+            //      `arityval(*p) >= 1 && is_atom(p[1]) && !db_is_variable(p[1])`
+            //      -> `dmc_fun`. DREAM supports the single guard/result BIF it
+            //      needs: `{element, N, E}`.
+            //
+            //   3. Anything else (a bare `{E1, E2}` with no double brace, a
+            //      tuple led by a `$N` variable, etc.) -> `badarg`. OTP:
+            //      "%T is neither a function call, nor a tuple (tuples are
+            //      written {{ ... }})." Accepting it (the old lenient
+            //      element-wise path) silently returned a different shape than
+            //      OTP for a spec missing its double brace -- the
+            //      "passes while reality is broken" anti-pattern.
             if elems.len() == 1
                 && let Repr::Tuple(inner) = &elems[0].0
             {
                 let sub: Result<Vec<_>, _> = inner.iter().map(compile_expr).collect();
                 return Ok(Expr::Tuple(sub?));
             }
-            // Check for special `{element, N, E}` form.
+            // `{element, N, E}` -- the one supported function call.
             if elems.len() == 3
                 && let Some(op) = atom_name(&elems[0])
                 && op == "element"
@@ -459,14 +488,12 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
                 let inner = compile_expr(&elems[2])?;
                 return Ok(Expr::Element(n, Box::new(inner)));
             }
-            // Lenient extension: a bare (non-wrapped) tuple `{E1, E2, ...}` is
-            // treated as element-wise construction.  OTP rejects this form
-            // (requiring `{{ ... }}`), but DREAM's internal match-spec builders
-            // and earlier callers emit it; accepting it is additive and never
-            // changes the result for the OTP-canonical `{{ ... }}` form, which
-            // is handled above.
-            let sub: Result<Vec<_>, _> = elems.iter().map(compile_expr).collect();
-            Ok(Expr::Tuple(sub?))
+            Err(format!(
+                "{:?} is neither a function call nor a tuple in expr position \
+                 (tuples are written {{{{ ... }}}}); OTP erl_db_util.c::dmc_expr \
+                 rejects a bare tuple here",
+                t
+            ))
         }
         _ => Ok(Expr::Literal(t.clone())),
     }
@@ -562,16 +589,26 @@ fn max_var_in_pattern(pat: &Pattern) -> u32 {
 
 fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> {
     match g {
+        // `==` / `/=` are ARITHMETIC (number-coercing): `1 == 1.0` is true.
+        // Reuse `Term::cmp_equiv_eq`, the canonical OTP `==` helper in
+        // `dreamvm-term` (exact integer-vs-float comparison via
+        // `compare_i64_to_float`, no f64 precision loss). This mirrors OTP's
+        // match-spec `CMP_EQ` -- `erl_db_util.h:47`
+        // (`(erts_cmp_proc(P, A, B, 0) == 0)`), the loose `==` with numeric
+        // coercion used by `matchEq` / `matchEqualEq`.
         Guard::Eq(a, b) => {
             let av = eval_expr(a, obj, bindings);
             let bv = eval_expr(b, obj, bindings);
-            Some(av == bv)
+            Some(av.cmp_equiv_eq(&bv))
         }
         Guard::Ne(a, b) => {
             let av = eval_expr(a, obj, bindings);
             let bv = eval_expr(b, obj, bindings);
-            Some(av != bv)
+            Some(!av.cmp_equiv_eq(&bv))
         }
+        // `=:=` / `=/=` are EXACT (no coercion): `1 =:= 1.0` is false. These
+        // delegate to `Term`'s `PartialEq`, which implements `=:=` semantics.
+        // OTP: match-spec `matchEqual` uses `eq` (exact), `utils.c`.
         Guard::ExactEq(a, b) => {
             let av = eval_expr(a, obj, bindings);
             let bv = eval_expr(b, obj, bindings);
@@ -985,14 +1022,57 @@ mod tests {
 
     #[test]
     fn result_tuple_constructs_result() {
+        // OTP-canonical tuple constructor: `{{'$2','$1'}}` (double brace).
+        // A bare `{'$2','$1'}` is rejected in expr position (see
+        // bare_tuple_in_expr_position_is_rejected).
         let head = tuple(vec![atom("$1"), atom("$2")]);
-        let body = tuple(vec![atom("$2"), atom("$1")]); // swap
+        let body = tuple(vec![tuple(vec![atom("$2"), atom("$1")])]); // {{$2,$1}} swap
         let spec_term = build_spec(head, vec![], body);
         let spec = compile_match_spec(&spec_term).unwrap();
 
         let obj = tuple(vec![int(1), int(2)]);
         let result = spec.run(&obj).unwrap();
         assert_eq!(result, tuple(vec![int(2), int(1)]));
+    }
+
+    // -----------------------------------------------------------------------
+    // Strict expr position: bare tuple rejected (OTP dmc_expr semantics)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bare_tuple_in_expr_position_is_rejected() {
+        // OTP rejects a bare `{'$2','$1'}` in expr position with badarg
+        // ("tuples are written {{ ... }}"). DREAM must too -- silently
+        // element-constructing it returns a different shape than OTP.
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let body = tuple(vec![atom("$2"), atom("$1")]); // bare, no double brace
+        let spec_term = build_spec(head, vec![], body);
+        let result = compile_match_spec(&spec_term);
+        assert!(
+            result.is_err(),
+            "bare tuple in expr position must be rejected"
+        );
+    }
+
+    #[test]
+    fn arithmetic_eq_coerces_int_and_float() {
+        // `{'==', '$1', 1.0}` matches int 1 (arithmetic: 1 == 1.0 is true).
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("=="), atom("$1"), Term(Repr::Float(1.0))]);
+        let spec = compile_match_spec(&build_spec(head, vec![guard], atom("$1"))).unwrap();
+        assert!(spec.run(&tuple(vec![int(1)])).is_some());
+        assert!(spec.run(&tuple(vec![int(2)])).is_none());
+    }
+
+    #[test]
+    fn exact_eq_does_not_coerce_int_and_float() {
+        // `{'=:=', '$1', 1.0}` does NOT match int 1 (exact: 1 =:= 1.0 is false).
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("=:="), atom("$1"), Term(Repr::Float(1.0))]);
+        let spec = compile_match_spec(&build_spec(head, vec![guard], atom("$1"))).unwrap();
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+        // But it does match an exact float 1.0.
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_some());
     }
 
     // -----------------------------------------------------------------------

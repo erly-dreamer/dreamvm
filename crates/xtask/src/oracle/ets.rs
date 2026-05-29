@@ -11,11 +11,15 @@
 //!
 //! # Spot-checks
 //!
-//! Runs representative ETS operations against `erl -noshell -eval` to verify:
-//! 1. `ets:new/2` creates a table and `ets:member/2` returns `false` on a
-//!    fresh table.
-//! 2. `ets:insert/2` + `ets:lookup/2` roundtrip for a `set` table.
-//! 3. `ets:first/1` on an `ordered_set` returns the smallest key.
+//! Runs representative ETS operations against `erl -noshell -eval`:
+//!
+//! - new/member, insert/lookup, ordered_set first, bag multi-entry.
+//! - select/2 guard filter, select/3 batched fold + select/1 continuation.
+//! - select_delete/2 + match_delete/2, the Tracker `{rep}` ctor guard.
+//! - guard `==` (arithmetic) vs `=:=` (exact): `1 == 1.0` matches while
+//!   `1 =:= 1.0` does not.
+//! - cross-type term order in guards (number < atom < tuple).
+//! - a bare tuple in expr position is rejected; the `{{...}}` ctor is accepted.
 //!
 //! These correspond to the oracle entries in `ets_oracle.toml`.
 
@@ -109,6 +113,38 @@ pub fn gen_ets_oracle() -> Result<(), String> {
                   io:format(\"ok~n\"), halt(0).";
     run_spot_check(9, spot9, "ok", &otp_version)?;
 
+    // Spot-check 10: guard `==` is ARITHMETIC (1 == 1.0 -> match) while `=:=`
+    // is EXACT (1 =:= 1.0 -> no match). Catches the latent bug where DREAM
+    // collapsed the two operators. OTP: erl_db_util.h CMP_EQ vs eq.
+    let spot10 = "T = ets:new(t,[set,public]), \
+                  ets:insert(T, {1, a}), \
+                  [matched] = ets:select(T, [{{'$1','_'}, [{'==', '$1', 1.0}], [matched]}]), \
+                  [] = ets:select(T, [{{'$1','_'}, [{'=:=', '$1', 1.0}], [matched]}]), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(10, spot10, "ok", &otp_version)?;
+
+    // Spot-check 11: cross-type term order in a guard. BEAM order is
+    // number < atom < ... < tuple, so `1 < a` and `a < {x}` are both true.
+    // Verifies the guard `<` uses BEAM total term order (Term's Ord), not a
+    // same-type-only comparison. OTP: utils.c compare_terms.
+    let spot11 = "T = ets:new(t,[set,public]), \
+                  ets:insert(T, {1, a}), \
+                  [matched] = ets:select(T, [{{'$1','$2'}, [{'<', '$1', '$2'}], [matched]}]), \
+                  [matched] = ets:select(T, [{{'_','$2'}, [{'<', '$2', {{x}}}], [matched]}]), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(11, spot11, "ok", &otp_version)?;
+
+    // Spot-check 12: a bare tuple in EXPR position is rejected with badarg
+    // (\"tuples are written {{ ... }}\"); the OTP-canonical `{{...}}` ctor is
+    // accepted. OTP: erl_db_util.c dmc_expr. Catches the old lenient
+    // element-wise path (\"passes while reality is broken\").
+    let spot12 = "T = ets:new(t,[set,public]), \
+                  ets:insert(T, {1, 2}), \
+                  {'EXIT', {badarg, _}} = (catch ets:select(T, [{{'$1','$2'}, [], [{'$1','$2'}]}])), \
+                  [{2,1}] = ets:select(T, [{{'$1','$2'}, [], [{{'$2','$1'}}]}]), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(12, spot12, "ok", &otp_version)?;
+
     eprintln!(
         "gen-ets-oracle: all spot-checks passed against OTP {otp_version}:\n\
          - member/2 returns false on fresh table\n\
@@ -119,7 +155,10 @@ pub fn gen_ets_oracle() -> Result<(), String> {
          - select/3 batched fold + select/1 continuation\n\
          - select_delete/2 count + deletion (body=true rule)\n\
          - match_delete/2 on duplicate_bag\n\
-         - {{rep}} constant-tuple constructor in not_in/2 guard"
+         - {{rep}} constant-tuple constructor in not_in/2 guard\n\
+         - guard == (arithmetic) vs =:= (exact): 1 == 1.0 / 1 =:= 1.0\n\
+         - cross-type term order in guards (number < atom < tuple)\n\
+         - bare tuple in expr position rejected; {{...}} ctor accepted"
     );
     eprintln!("gen-ets-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(

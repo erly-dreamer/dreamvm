@@ -589,7 +589,11 @@ impl EtsRegistry {
         }
         let all: Vec<Term> = t.tab2list().iter().filter_map(|obj| ms.run(obj)).collect();
         drop(t);
-        Ok(batch_results(all, limit as usize))
+        // `limit >= 1` is guaranteed above; `try_from` is infallible on 64-bit.
+        // Cap (rather than truncate via `as usize`) on the theoretical 32-bit
+        // overflow -- `batch_results` clamps with `.min(len)` regardless.
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(batch_results(all, limit))
     }
 
     /// Resume a batched `select/3` traversal from a continuation produced by

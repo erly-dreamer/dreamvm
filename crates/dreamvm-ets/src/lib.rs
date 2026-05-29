@@ -42,6 +42,8 @@
 //!
 //! `docs/crates/dreamvm-ets.md`.
 
+#![forbid(unsafe_code)]
+
 mod error;
 mod ets_bif_table;
 mod match_spec;

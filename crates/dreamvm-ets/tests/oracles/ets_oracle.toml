@@ -19,7 +19,7 @@
 
 [provenance]
 otp_version = "28.3"
-generated_at = "2026-05-26T00:00:00Z"
+generated_at = "2026-05-29T00:00:00Z"
 xtask_command = "cargo xtask gen-ets-oracle"
 
 # ---------------------------------------------------------------------------
@@ -514,6 +514,120 @@ true = ets:match_delete(T, {pidA, '_', '_'}),
 [{pidB, t3, k3}] = ets:tab2list(T).
 """
 expected_value = "true"
+
+# ---------------------------------------------------------------------------
+# Guard equality operators: == is ARITHMETIC (number-coercing), =:= is EXACT.
+#
+# DREAM previously collapsed both to exact equality -- a latent correctness
+# bug for any match-spec/guard mixing int/float. == coerces (1 == 1.0 -> true);
+# =:= does not (1 =:= 1.0 -> false).
+#
+# OTP source: erts/emulator/beam/erl_db_util.h CMP_EQ (loose ==) vs eq (exact);
+# the match-spec interpreter uses matchEqualEq / matchEq DMC opcodes.
+#
+# Verified against OTP 28.3:
+#   eq_arith=[matched]   eq_exact=[]
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "guard_arith_eq_coerces_int_float"
+bif = "select"
+description = "guard {'==', '$1', 1.0} matches int 1 (arithmetic equality coerces int/float)"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[matched] = ets:select(T, [{{'$1','_'}, [{'==', '$1', 1.0}], [matched]}]).
+"""
+expected_value = "[matched]"
+
+[[entries]]
+name = "guard_exact_eq_does_not_coerce_int_float"
+bif = "select"
+description = "guard {'=:=', '$1', 1.0} does NOT match int 1 (exact equality, no coercion)"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[] = ets:select(T, [{{'$1','_'}, [{'=:=', '$1', 1.0}], [matched]}]).
+"""
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
+# Cross-type term ordering in guards.
+#
+# Guard ordering operators (<, >, =<, >=) use BEAM's total term order:
+#   number < atom < reference < fun < port < pid < tuple < map < nil
+#   < list < binary
+# (and arithmetic order within numbers, mixing int/float). So `1 < a` (number
+# < atom) and `a < {x}` (atom < tuple) are both true.
+#
+# OTP source: erts/emulator/beam/utils.c compare_terms (the type-rank table).
+#
+# Verified against OTP 28.3:
+#   num_lt_atom=[matched]   atom_lt_tuple=[matched]
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "guard_cross_type_number_lt_atom"
+bif = "select"
+description = "guard {'<', '$1', '$2'} with $1=1 (number), $2=a (atom): number < atom is true"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[matched] = ets:select(T, [{{'$1','$2'}, [{'<', '$1', '$2'}], [matched]}]).
+"""
+expected_value = "[matched]"
+
+[[entries]]
+name = "guard_cross_type_atom_lt_tuple"
+bif = "select"
+description = "guard {'<', '$2', {{x}}} with $2=a (atom): atom < tuple is true"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+[matched] = ets:select(T, [{{'_','$2'}, [{'<', '$2', {{x}}}], [matched]}]).
+"""
+expected_value = "[matched]"
+
+# ---------------------------------------------------------------------------
+# Strict expr position: a bare tuple is rejected; only the {{...}} constructor
+# builds a tuple.
+#
+# OTP rejects a bare {E1, E2} in expr position with badarg ("tuples are
+# written {{ ... }}"). The OTP-canonical {{E1, E2}} (an arity-1 tuple whose
+# sole element is itself a tuple) is the constructor. DREAM previously accepted
+# the bare form and built element-wise -- a spec missing the double brace
+# silently returned a different shape (the "passes while reality is broken"
+# anti-pattern).
+#
+# OTP source: erts/emulator/beam/erl_db_util.c dmc_expr (the is_tuple arm).
+#
+# Verified against OTP 28.3:
+#   bare {'$1','$2'} -> {'EXIT', {badarg, _}};  {{'$2','$1'}} -> [{2,1}]
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "bare_tuple_in_expr_position_raises_badarg"
+bif = "select_badarg"
+description = "select/2 with a bare {'$1','$2'} body raises badarg (tuples are written {{ ... }})"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, 2}),
+try ets:select(T, [{{'$1','$2'}, [], [{'$1','$2'}]}])
+catch error:badarg -> ok
+end.
+"""
+expected_exception = "error:badarg"
+
+[[entries]]
+name = "double_brace_tuple_ctor_in_expr_position_builds_tuple"
+bif = "select"
+description = "select/2 with the {{'$2','$1'}} ctor body builds the swap tuple {$2,$1}"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, 2}),
+[{2,1}] = ets:select(T, [{{'$1','$2'}, [], [{{'$2','$1'}}]}]).
+"""
+expected_value = "[{2,1}]"
 
 # ---------------------------------------------------------------------------
 # ets:match/2

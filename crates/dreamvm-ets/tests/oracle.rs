@@ -1388,6 +1388,144 @@ fn oracle_match_delete_whole_pid_pattern() {
     assert!(reg.tab2list(&tid, &owner).map(|t| t == nil()).unwrap());
 }
 
+// ---------------------------------------------------------------------------
+// Guard equality: == arithmetic vs =:= exact; cross-type term order; strict
+// expr position (bare tuple rejected, {{...}} ctor accepted).
+//
+// All verified against OTP 28.3 via `cargo xtask gen-ets-oracle` spot-checks
+// 10-12 and the matching ets_oracle.toml entries.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_guard_arith_eq_coerces_int_float() {
+    // OTP: [matched] = ets:select(T, [{{'$1','_'}, [{'==','$1',1.0}], [matched]}])
+    //      after insert {1, a}. `==` is arithmetic: 1 == 1.0 is true.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "t");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("_")]);
+    let guard = tuple(vec![
+        atom_term("=="),
+        atom_term("$1"),
+        Term(Repr::Float(1.0)),
+    ]);
+    let ms = list(vec![tuple(vec![
+        head,
+        list(vec![guard]),
+        list(vec![atom_term("matched")]),
+    ])]);
+    let r = reg.select(&tid, &owner, &ms).unwrap();
+    assert_eq!(term_to_list_vec(&r), vec![atom_term("matched")]);
+}
+
+#[test]
+fn oracle_guard_exact_eq_does_not_coerce_int_float() {
+    // OTP: [] = ets:select(T, [{{'$1','_'}, [{'=:=','$1',1.0}], [matched]}])
+    //      after insert {1, a}. `=:=` is exact: 1 =:= 1.0 is false.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "t");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("_")]);
+    let guard = tuple(vec![
+        atom_term("=:="),
+        atom_term("$1"),
+        Term(Repr::Float(1.0)),
+    ]);
+    let ms = list(vec![tuple(vec![
+        head,
+        list(vec![guard]),
+        list(vec![atom_term("matched")]),
+    ])]);
+    let r = reg.select(&tid, &owner, &ms).unwrap();
+    assert_eq!(r, nil(), "1 =:= 1.0 is false -> no match");
+}
+
+#[test]
+fn oracle_guard_cross_type_number_lt_atom() {
+    // OTP: number < atom in BEAM term order. {'<','$1','$2'} with $1=1, $2=a
+    //      is true. Verifies the guard `<` uses BEAM total term order.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "t");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let guard = tuple(vec![atom_term("<"), atom_term("$1"), atom_term("$2")]);
+    let ms = list(vec![tuple(vec![
+        head,
+        list(vec![guard]),
+        list(vec![atom_term("matched")]),
+    ])]);
+    let r = reg.select(&tid, &owner, &ms).unwrap();
+    assert_eq!(term_to_list_vec(&r), vec![atom_term("matched")]);
+}
+
+#[test]
+fn oracle_guard_cross_type_atom_lt_tuple() {
+    // OTP: atom < tuple in BEAM term order. {'<','$2',{{x}}} with $2=a is true.
+    // `{{x}}` is the constant-tuple ctor for the 1-tuple {x}.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "t");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("_"), atom_term("$2")]);
+    // {{x}} -- arity-1 tuple wrapping the 1-tuple {x}: the ctor for {x}.
+    let const_tuple_x = tuple(vec![tuple(vec![atom_term("x")])]);
+    let guard = tuple(vec![atom_term("<"), atom_term("$2"), const_tuple_x]);
+    let ms = list(vec![tuple(vec![
+        head,
+        list(vec![guard]),
+        list(vec![atom_term("matched")]),
+    ])]);
+    let r = reg.select(&tid, &owner, &ms).unwrap();
+    assert_eq!(term_to_list_vec(&r), vec![atom_term("matched")]);
+}
+
+#[test]
+fn oracle_bare_tuple_in_expr_position_raises_badarg() {
+    // OTP: a bare {'$1','$2'} body raises badarg ("tuples are written
+    // {{ ... }}"). DREAM must reject it -- compile fails -> select BadArg.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "t");
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(2)]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    let bare_body = list(vec![tuple(vec![atom_term("$1"), atom_term("$2")])]);
+    let ms = list(vec![tuple(vec![head, nil(), bare_body])]);
+    let r = reg.select(&tid, &owner, &ms);
+    assert_eq!(
+        r,
+        Err(EtsError::BadArg),
+        "bare tuple in expr position must raise badarg"
+    );
+}
+
+#[test]
+fn oracle_double_brace_tuple_ctor_in_expr_position_builds_tuple() {
+    // OTP: [{2,1}] = ets:select(T, [{{'$1','$2'}, [], [{{'$2','$1'}}]}])
+    //      after insert {1, 2}. The {{'$2','$1'}} ctor builds the swap tuple.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = ordered_set_table(&mut reg, &owner, "t");
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(2)]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    // [{{'$2','$1'}}] -- arity-1 tuple wrapping {'$2','$1'}: builds {$2,$1}.
+    let ctor_body = list(vec![tuple(vec![tuple(vec![
+        atom_term("$2"),
+        atom_term("$1"),
+    ])])]);
+    let ms = list(vec![tuple(vec![head, nil(), ctor_body])]);
+    let r = reg.select(&tid, &owner, &ms).unwrap();
+    assert_eq!(term_to_list_vec(&r), vec![tuple(vec![int(2), int(1)])]);
+}
+
 #[test]
 fn oracle_select3_empty_table_returns_end_of_table() {
     // OTP: ets:select(EmptyTable, MS, 10) = '$end_of_table'.
