@@ -72,6 +72,24 @@ canonical identity remains in erly.
 - **`Pid`, `Ref`, `Port`, `NodeName`** -- in-VM wrappers over
   `erly_symbols` canonical types. Carry the data layout DREAM
   needs internally; identity semantics delegate to `erly-symbols`.
+- **`next_ref_counter()` / `ref_counter_words()`** -- the single
+  node-wide unique-reference source. Every ref minted anywhere in a
+  DREAM node draws from one `AtomicU64`: `make_ref/0`
+  (`dreamvm-bif-erlang`), process monitor / `spawn_monitor`
+  (`dreamvm-bif-erlang::fresh_ref`), and timer refs (`dreamvm-timer`).
+  This crate is the common downward dependency of all three callers
+  (the layer DAG allows it -- `bif-erlang` and `timer` both depend on
+  `term`), so it is the natural home for the shared counter. `nonode@nohost`
+  refs share node and creation 0, so their identity reduces to the id-word
+  triple alone; when each space ran its own counter starting at 1 they
+  minted byte-identical refs early in a node's life. That is silent
+  corruption on the `gen_server` path -- a `make_ref/0` call tag and a
+  monitor ref flow through the same mailbox and are matched against each
+  other in `receive`, so a colliding pair mis-routes a `{'DOWN', Ref, ...}`
+  as a call reply. One counter dissolves the hazard. `ref_counter_words`
+  splits the `u64` into the `(lo, hi)` id words OTP's `NEWER_REFERENCE_EXT`
+  wire format expects; the split is injective across the `u32::MAX`
+  boundary, so distinct counters always map to distinct refs.
 - **`BifRef`** -- the BIF reference type used in IR operands.
   `pub struct BifRef(u32)` -- index into the BIF registry built
   at VM startup (a static array at v0.1; the `inventory`-driven

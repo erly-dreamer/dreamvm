@@ -56,7 +56,7 @@ mod term;
 pub use atom_index::AtomIndex;
 pub use bif_ref::{BifRef, BifResolver};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags};
-pub use identity::{NodeName, Pid, Port, Ref};
+pub use identity::{NodeName, Pid, Port, Ref, next_ref_counter, ref_counter_words};
 pub use match_context::{BinaryMatchContext, BitExtractError, FieldFlags};
 pub use resource::{ErasedResource, ResourceRef};
 pub use term::{FunClosure, FunKind, Repr, Term};
