@@ -926,22 +926,36 @@ Events emerging from `Connection::feed_bytes`:
 `nodedown_reason` (post-handshake subset); it is distinct from
 the handshake-phase `CloseReason`.
 
-### `Adapter` trait
+### `Adapter` / `AdapterWaker` / `AsyncAdapter` traits
 
 The contract every transport implementation honours. Lives
 here (sans-io tier) so consumers like `erly-cluster` and the
 8 phase-9.5 live wrappers can name it without coupling to any
 specific I/O runtime. `erly-erldist-blocking` provides the
 canonical `impl Adapter for DistConnection` over
-`std::net::TcpStream`; a hypothetical async sibling would
-implement the same trait against `tokio::net::TcpStream` etc.
+`std::net::TcpStream`; `erly-erldist-tokio` implements
+`AsyncAdapter`.
 
 ```text
+pub trait AdapterWaker: Send + Sync {
+    fn wake(&self);
+}
+
 pub trait Adapter {
     type Error: std::error::Error + Send + Sync + 'static;
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error>;
 }
+
+// AsyncAdapter is the Send-bounded form generated from LocalAsyncAdapter
+// via #[trait_variant::make]. Both live here so tokio adapter crates
+// can impl against them without pulling in a runtime.
+pub trait LocalAsyncAdapter {
+    type Error: std::error::Error + Send + Sync + 'static;
+    async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+    async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error>;
+}
+pub trait AsyncAdapter: LocalAsyncAdapter + Send { /* generated */ }
 ```
 
 **Closure contract.** When the underlying transport closes
