@@ -292,13 +292,23 @@ fn simple_has_require_calls() {
 }
 
 // ---------------------------------------------------------------------------
-// quoted_atom_modules.ex -- `:"my-module"` quoted-atom module references
+// quoted-atom module references (`:"my-module"`)
 // ---------------------------------------------------------------------------
+// Inline source rather than a committed `tests/fixtures/*.ex`: these forms
+// reference non-existent modules (`use`/`import`/`require :"my-X"`), so the
+// text is valid Elixir *syntax* but does not compile -- a committed fixture
+// would fail the `check-fixtures-compile` gate. The scanner parses source via
+// tree-sitter, so an inline string exercises the `quoted_atom` path faithfully.
 
 #[test]
 fn quoted_atom_use_import_alias_require_all_captured() {
-    let src = fixture("quoted_atom_modules.ex");
-    let m = &extract(&src).modules[0];
+    let src = r#"defmodule QuotedAtomModules do
+  use :"my-use-module"
+  import :"my-import-module"
+  alias :"my-alias-module"
+  require :"my-require-module"
+end"#;
+    let m = &extract(src).modules[0];
     assert_eq!(m.use_calls[0].module.parts, ["my-use-module"]);
     assert_eq!(m.import_calls[0].module.parts, ["my-import-module"]);
     assert_eq!(m.alias_calls[0].module.parts, ["my-alias-module"]);
