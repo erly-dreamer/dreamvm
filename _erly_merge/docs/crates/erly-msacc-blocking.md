@@ -121,6 +121,19 @@ impl MsaccClient<DistConnection> {
 }
 
 impl<A: Adapter> MsaccClient<A> {
+    /// Build a client from caller-supplied parts. Test-only
+    /// entry point for `MockAdapter`-backed unit tests;
+    /// production code calls `connect`.
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+
+    /// The per-call RPC timeout. Default: 5s. For `sample(duration)`
+    /// the effective deadline is this value plus `duration`.
+    pub fn rpc_timeout(&self) -> Duration;
+
+    /// Set the per-call RPC timeout.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
     /// Probe `msacc:available/0`. Useful before `sample` /
     /// `stats` to avoid a stats call against a node where
     /// microstate accounting was disabled at boot.
@@ -181,8 +194,9 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   buildout).
 
 Both constructors share the rest of the public surface
-(available, sample, stats, peer, close); state-machine logic
-does not branch on which constructor was used.
+(with_adapter, rpc_timeout, set_rpc_timeout, available, sample,
+stats, peer, close); state-machine logic does not branch on which
+constructor was used.
 
 ### Error type
 
@@ -193,6 +207,8 @@ pub enum MsaccClientError {
     Connect(DistBlockingError),
     /// Mid-call control-plane error from the underlying adapter.
     Adapter(Box<dyn StdError + Send + Sync>),
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    BadRpc { call: &'static str, reason: Box<Term> },
     /// RPC reply was an unexpected shape.
     UnexpectedReply { call: &'static str, term: Box<Term> },
     /// Reply could not be decoded by `erly-msacc`.
@@ -210,6 +226,8 @@ pub enum MsaccClientError {
     RpcTimeout { call: &'static str },
     /// Dist channel closed before the reply arrived.
     NodeDown { call: &'static str },
+    /// The caller-supplied `HandshakeIdentity` carried `creation == 0`.
+    ZeroCreation(ZeroCreation),
 }
 ```
 
