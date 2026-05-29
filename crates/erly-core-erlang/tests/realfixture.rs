@@ -100,6 +100,11 @@ static FIXTURES: &[FixtureMeta] = &[
         min_exports: 1,
         min_defs: 1,
     },
+    FixtureMeta {
+        name: "sup_significant",
+        min_exports: 1,
+        min_defs: 1,
+    },
 ];
 
 fn workspace_root() -> std::path::PathBuf {

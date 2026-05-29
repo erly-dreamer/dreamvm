@@ -1254,4 +1254,438 @@ mod tests {
         let s = render_literal(&Term::Binary(vec![]));
         assert_eq!(s, "#{}#");
     }
+
+    // -----------------------------------------------------------------------
+    // Smoke tests for format_cerl across all Cerl variants (F-0003).
+    //
+    // These tests confirm:
+    //   - format_cerl does not panic on any variant.
+    //   - The output is non-empty for non-trivial nodes.
+    //   - Key structural delimiters appear in the output.
+    //
+    // They do NOT assert byte-for-byte identity with core_pp.erl output.
+    // The scope doc (render is best-effort human-inspection at v0.1) makes
+    // a golden comparison inappropriate here; add it when the text parser
+    // lands and round-trip is contractual.
+    // -----------------------------------------------------------------------
+
+    fn atom_lit(name: &str) -> Cerl {
+        let a = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom in test");
+        Cerl::Literal(CLiteral {
+            anno: vec![],
+            val: Term::Atom(a),
+        })
+    }
+
+    fn int_lit(n: i32) -> Cerl {
+        Cerl::Literal(CLiteral {
+            anno: vec![],
+            val: Term::Integer(n),
+        })
+    }
+
+    fn var(name: &str) -> Cerl {
+        let a = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom in test");
+        Cerl::Var(CVar {
+            anno: vec![],
+            name: VarName::Atom(a),
+        })
+    }
+
+    fn fmt(node: &Cerl) -> String {
+        let mut out = String::new();
+        format_cerl(node, &mut out, Ctxt::new());
+        out
+    }
+
+    #[test]
+    fn smoke_var_renders_name() {
+        let s = fmt(&var("X"));
+        assert!(!s.is_empty(), "c_var must render non-empty");
+        assert!(s.contains('X'), "c_var 'X' must appear in output: {s}");
+    }
+
+    #[test]
+    fn smoke_literal_atom_renders_quoted() {
+        let s = fmt(&atom_lit("ok"));
+        assert!(!s.is_empty(), "c_literal atom must render non-empty");
+        assert!(
+            s.contains("ok"),
+            "c_literal 'ok' must appear in output: {s}"
+        );
+    }
+
+    #[test]
+    fn smoke_literal_integer_renders() {
+        let s = fmt(&int_lit(42));
+        assert!(!s.is_empty(), "c_literal integer must render non-empty");
+        assert!(s.contains("42"), "c_literal 42 must appear in output: {s}");
+    }
+
+    #[test]
+    fn smoke_tuple_renders_braces() {
+        let node = Cerl::Tuple(CTuple {
+            anno: vec![],
+            es: vec![atom_lit("ok"), int_lit(1)],
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_tuple must render non-empty");
+        assert!(s.contains('{'), "c_tuple must contain '{{': {s}");
+        assert!(s.contains('}'), "c_tuple must contain '}}': {s}");
+    }
+
+    #[test]
+    fn smoke_cons_renders_list_brackets() {
+        let node = Cerl::Cons(CCons {
+            anno: vec![],
+            hd: Box::new(int_lit(1)),
+            tl: Box::new(Cerl::Literal(CLiteral {
+                anno: vec![],
+                val: Term::Nil,
+            })),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_cons must render non-empty");
+        assert!(s.contains('['), "c_cons must contain '[': {s}");
+    }
+
+    #[test]
+    fn smoke_values_renders_angle_brackets() {
+        let node = Cerl::Values(CValues {
+            anno: vec![],
+            es: vec![var("X"), var("Y")],
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_values must render non-empty");
+        assert!(s.contains('<'), "c_values must contain '<': {s}");
+        assert!(s.contains('>'), "c_values must contain '>': {s}");
+    }
+
+    #[test]
+    fn smoke_apply_renders_apply_keyword() {
+        let fname = VarName::FunctionName(FunctionName {
+            name: erly_symbols::Atom::from_utf8(b"foo").expect("valid atom"),
+            arity: 1,
+        });
+        let node = Cerl::Apply(CApply {
+            anno: vec![],
+            op: Box::new(Cerl::Var(CVar {
+                anno: vec![],
+                name: fname,
+            })),
+            args: vec![var("X")],
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_apply must render non-empty");
+        assert!(s.contains("apply"), "c_apply must contain 'apply': {s}");
+    }
+
+    #[test]
+    fn smoke_call_renders_call_keyword_and_colon() {
+        let node = Cerl::Call(CCall {
+            anno: vec![],
+            module: Box::new(atom_lit("erlang")),
+            name: Box::new(atom_lit("+")),
+            args: vec![var("X"), var("Y")],
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_call must render non-empty");
+        assert!(s.contains("call"), "c_call must contain 'call': {s}");
+        assert!(s.contains("erlang"), "c_call must contain module name: {s}");
+    }
+
+    #[test]
+    fn smoke_case_renders_case_and_of() {
+        let clause = Cerl::Clause(CClause {
+            anno: vec![],
+            pats: vec![var("X")],
+            guard: Box::new(atom_lit("true")),
+            body: Box::new(var("X")),
+        });
+        let node = Cerl::Case(CCase {
+            anno: vec![],
+            arg: Box::new(var("V")),
+            clauses: vec![clause],
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_case must render non-empty");
+        assert!(s.contains("case"), "c_case must contain 'case': {s}");
+        assert!(s.contains("of"), "c_case must contain 'of': {s}");
+    }
+
+    #[test]
+    fn smoke_clause_renders_when_arrow() {
+        let node = Cerl::Clause(CClause {
+            anno: vec![],
+            pats: vec![var("X")],
+            guard: Box::new(atom_lit("true")),
+            body: Box::new(var("X")),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_clause must render non-empty");
+        assert!(s.contains("when"), "c_clause must contain 'when': {s}");
+        assert!(s.contains("->"), "c_clause must contain '->': {s}");
+    }
+
+    #[test]
+    fn smoke_let_renders_let_in_keywords() {
+        let node = Cerl::Let(CLet {
+            anno: vec![],
+            vars: vec![var("X")],
+            arg: Box::new(int_lit(1)),
+            body: Box::new(var("X")),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_let must render non-empty");
+        assert!(s.contains("let"), "c_let must contain 'let': {s}");
+        assert!(s.contains("in"), "c_let must contain 'in': {s}");
+    }
+
+    #[test]
+    fn smoke_letrec_renders_letrec_keyword() {
+        let fname_var = Cerl::Var(CVar {
+            anno: vec![],
+            name: VarName::FunctionName(FunctionName {
+                name: erly_symbols::Atom::from_utf8(b"loop").expect("valid atom"),
+                arity: 0,
+            }),
+        });
+        let body_fun = Cerl::Fun(CFun {
+            anno: vec![],
+            vars: vec![],
+            body: Box::new(atom_lit("ok")),
+        });
+        let node = Cerl::Letrec(CLetrec {
+            anno: vec![],
+            defs: vec![(fname_var, body_fun)],
+            body: Box::new(atom_lit("ok")),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_letrec must render non-empty");
+        assert!(s.contains("letrec"), "c_letrec must contain 'letrec': {s}");
+    }
+
+    #[test]
+    fn smoke_fun_renders_fun_keyword() {
+        let node = Cerl::Fun(CFun {
+            anno: vec![],
+            vars: vec![var("X")],
+            body: Box::new(var("X")),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_fun must render non-empty");
+        assert!(s.contains("fun"), "c_fun must contain 'fun': {s}");
+    }
+
+    #[test]
+    fn smoke_seq_renders_do_keyword() {
+        let node = Cerl::Seq(CSeq {
+            anno: vec![],
+            arg: Box::new(atom_lit("ok")),
+            body: Box::new(int_lit(1)),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_seq must render non-empty");
+        assert!(s.contains("do"), "c_seq must contain 'do': {s}");
+    }
+
+    #[test]
+    fn smoke_try_renders_try_and_catch_keywords() {
+        let node = Cerl::Try(CTry {
+            anno: vec![],
+            arg: Box::new(atom_lit("ok")),
+            vars: vec![var("X")],
+            body: Box::new(var("X")),
+            evars: vec![var("C"), var("R"), var("S")],
+            handler: Box::new(atom_lit("error")),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_try must render non-empty");
+        assert!(s.contains("try"), "c_try must contain 'try': {s}");
+        assert!(s.contains("catch"), "c_try must contain 'catch': {s}");
+    }
+
+    #[test]
+    fn smoke_catch_renders_catch_keyword() {
+        let node = Cerl::Catch(CCatch {
+            anno: vec![],
+            body: Box::new(atom_lit("ok")),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_catch must render non-empty");
+        assert!(s.contains("catch"), "c_catch must contain 'catch': {s}");
+    }
+
+    #[test]
+    fn smoke_alias_renders_equals() {
+        let node = Cerl::Alias(CAlias {
+            anno: vec![],
+            var: Box::new(var("X")),
+            pat: Box::new(int_lit(1)),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_alias must render non-empty");
+        assert!(s.contains('='), "c_alias must contain '=': {s}");
+    }
+
+    #[test]
+    fn smoke_primop_renders_primop_keyword() {
+        let node = Cerl::Primop(CPrimop {
+            anno: vec![],
+            name: Box::new(atom_lit("match_fail")),
+            args: vec![atom_lit("function_clause")],
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_primop must render non-empty");
+        assert!(s.contains("primop"), "c_primop must contain 'primop': {s}");
+        assert!(
+            s.contains("match_fail"),
+            "c_primop must contain primop name: {s}"
+        );
+    }
+
+    #[test]
+    fn smoke_map_renders_map_delimiters() {
+        let pair = Cerl::MapPair(CMapPair {
+            anno: vec![],
+            op: Box::new(atom_lit("assoc")),
+            key: Box::new(atom_lit("key")),
+            val: Box::new(int_lit(1)),
+        });
+        let node = Cerl::Map(CMap {
+            anno: vec![],
+            arg: Box::new(Cerl::Literal(CLiteral {
+                anno: vec![],
+                val: Term::Map(vec![]),
+            })),
+            es: vec![pair],
+            is_pat: false,
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_map must render non-empty");
+        assert!(s.contains('~'), "c_map must contain '~' delimiters: {s}");
+    }
+
+    #[test]
+    fn smoke_map_pair_renders_arrow() {
+        let node = Cerl::MapPair(CMapPair {
+            anno: vec![],
+            op: Box::new(atom_lit("assoc")),
+            key: Box::new(atom_lit("key")),
+            val: Box::new(int_lit(42)),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_map_pair must render non-empty");
+        assert!(s.contains("=>"), "c_map_pair assoc must contain '=>': {s}");
+    }
+
+    #[test]
+    fn smoke_binary_renders_hash_delimiters() {
+        let seg = CBitstr {
+            anno: vec![],
+            val: Box::new(int_lit(65)),
+            size: Box::new(int_lit(8)),
+            unit: Box::new(int_lit(1)),
+            type_: Box::new(atom_lit("integer")),
+            flags: Box::new(Cerl::Literal(CLiteral {
+                anno: vec![],
+                val: Term::Nil,
+            })),
+        };
+        let node = Cerl::Binary(CBinary {
+            anno: vec![],
+            segments: vec![seg],
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_binary must render non-empty");
+        assert!(s.contains("#{"), "c_binary must contain '#{{': {s}");
+        assert!(s.contains("}#"), "c_binary must contain '}}#': {s}");
+    }
+
+    #[test]
+    fn smoke_bitstr_renders_angle_val() {
+        let node = Cerl::Bitstr(CBitstr {
+            anno: vec![],
+            val: Box::new(int_lit(255)),
+            size: Box::new(int_lit(8)),
+            unit: Box::new(int_lit(1)),
+            type_: Box::new(atom_lit("integer")),
+            flags: Box::new(Cerl::Literal(CLiteral {
+                anno: vec![],
+                val: Term::Nil,
+            })),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_bitstr must render non-empty");
+        assert!(s.contains("#<"), "c_bitstr must contain '#<': {s}");
+    }
+
+    // Receive: smoke only -- no real-fixture path for c_receive in oracle
+    // tests (OTP compiles receive blocks to letrec+primop with no_copt).
+    // Constructing one inline exercises the formatter path.
+    #[test]
+    fn smoke_receive_renders_receive_and_after() {
+        let clause = Cerl::Clause(CClause {
+            anno: vec![],
+            pats: vec![var("Msg")],
+            guard: Box::new(atom_lit("true")),
+            body: Box::new(var("Msg")),
+        });
+        let node = Cerl::Receive(CReceive {
+            anno: vec![],
+            clauses: vec![clause],
+            timeout: Box::new(atom_lit("infinity")),
+            action: Box::new(atom_lit("timeout")),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_receive must render non-empty");
+        assert!(
+            s.contains("receive"),
+            "c_receive must contain 'receive': {s}"
+        );
+        assert!(s.contains("after"), "c_receive must contain 'after': {s}");
+    }
+
+    // Opaque: the formatter delegates to format_term_as_literal for the val.
+    #[test]
+    fn smoke_opaque_renders_non_empty() {
+        let node = Cerl::Opaque(COpaque {
+            anno: vec![],
+            val: Term::Atom(erly_symbols::Atom::from_utf8(b"opaque_val").expect("valid atom")),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_opaque must render non-empty");
+    }
+
+    // Record / RecordPair: compiler-internal nodes; exercise the formatter
+    // path even though they don't appear in the oracle fixtures (no_copt
+    // lowers records to tuples before Core Erlang).
+    #[test]
+    fn smoke_record_renders_record_delimiters() {
+        let id_lit = atom_lit("my_rec");
+        let pair = Cerl::RecordPair(CRecordPair {
+            anno: vec![],
+            key: Box::new(atom_lit("field")),
+            val: Box::new(int_lit(0)),
+        });
+        let node = Cerl::Record(CRecord {
+            anno: vec![],
+            arg: Box::new(atom_lit("ok")),
+            id: Box::new(id_lit),
+            es: vec![pair],
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_record must render non-empty");
+    }
+
+    #[test]
+    fn smoke_record_pair_renders_non_empty() {
+        let node = Cerl::RecordPair(CRecordPair {
+            anno: vec![],
+            key: Box::new(atom_lit("field")),
+            val: Box::new(int_lit(0)),
+        });
+        let s = fmt(&node);
+        assert!(!s.is_empty(), "c_record_pair must render non-empty");
+    }
 }
