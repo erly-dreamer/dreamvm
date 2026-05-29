@@ -256,16 +256,28 @@ pub enum PeerDownReason {
     ///
     /// Matches OTP `net_kernel`'s `nodedown_reason => disconnect`, which is
     /// surfaced via `monitor_nodes/2` when the local node initiated the
-    /// disconnect (see `kernel/src/net_kernel.erl` `do_disconnect/3` and
-    /// the `nodedown_reasons` documentation block). Consumers maintaining
-    /// a mirror of peer state see the same lifecycle shape for every peer
-    /// departure (crash, transport failure, or local removal) and
-    /// distinguish causes via this `reason` rather than by tracking which
-    /// API call caused the change.
+    /// disconnect (see `kernel/src/net_kernel.erl` `do_disconnect/3`:
+    /// `exit(Ctrlr, disconnect)`, and the `nodedown_reasons` documentation
+    /// block). Consumers maintaining a mirror of peer state see the same
+    /// lifecycle shape for every peer departure (crash, transport failure,
+    /// or local removal) and distinguish causes via this `reason` rather
+    /// than by tracking which API call caused the change.
     ///
-    /// No reconnect is scheduled when the reason is `Shutdown`; the entry
+    /// Named `Disconnect`, not `Shutdown`: OTP carries a *separate*
+    /// `nodedown_reason => shutdown` ("unspecified connection shutdown"), so
+    /// the name `Shutdown` would collide with a distinct OTP reason. erly
+    /// does not produce that `shutdown` reason; this variant is precisely the
+    /// local-initiated `disconnect`.
+    ///
+    /// Whole-pool shutdown (`Pool::shutdown`) is structurally a *series* of
+    /// per-peer disconnects, so `Disconnect` is the right per-peer reason
+    /// there too. OTP's whole-node `net_kernel_terminated` reason (the local
+    /// `net_kernel` process itself going down) has no direct erly pool
+    /// analog and is not modeled as a separate variant.
+    ///
+    /// No reconnect is scheduled when the reason is `Disconnect`; the entry
     /// was removed by the originator before the event was emitted.
-    Shutdown,
+    Disconnect,
 }
 
 impl fmt::Display for PeerDownReason {
@@ -278,7 +290,7 @@ impl fmt::Display for PeerDownReason {
             Self::SendNetTickFailed => write!(f, "failed to send keepalive tick to peer"),
             Self::ConnectionSetupFailed => write!(f, "connection setup failed"),
             Self::Panicked(payload) => write!(f, "actor panicked: {payload}"),
-            Self::Shutdown => write!(f, "local pool initiated shutdown"),
+            Self::Disconnect => write!(f, "local pool initiated disconnect"),
         }
     }
 }

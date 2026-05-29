@@ -688,15 +688,15 @@ async fn pool_drop_aborts_pending_reconnect_timer() {
 }
 
 // ---------------------------------------------------------------------------
-// PeerDown { Shutdown } emitted on graceful peer removal
+// PeerDown { Disconnect } emitted on graceful peer removal
 // ---------------------------------------------------------------------------
 
 /// `Pool::remove_peer` on an `Up` peer emits a `PoolEvent::PeerDown` with
-/// `PeerDownReason::Shutdown`. Mirrors OTP `net_kernel:monitor_nodes`,
+/// `PeerDownReason::Disconnect`. Mirrors OTP `net_kernel:monitor_nodes`,
 /// which delivers `nodedown` with reason `disconnect` when the local
 /// node calls `net_kernel:disconnect/1`.
 #[tokio::test]
-async fn remove_peer_emits_shutdown_event() {
+async fn remove_peer_emits_disconnect_event() {
     let pool = mock_pool();
     let node = test_node("bye@localhost");
     pool.add_peer(node.clone()).await;
@@ -714,27 +714,27 @@ async fn remove_peer_emits_shutdown_event() {
     // remove_peer awaits the host's completion but not the supervisor's
     // event push, so we drain with a short timeout.
     let events = pool.poll_events(Duration::from_millis(100)).await;
-    let saw_shutdown = events.iter().any(|e| {
+    let saw_disconnect = events.iter().any(|e| {
         matches!(
             e,
             PoolEvent::PeerDown {
-                reason: PeerDownReason::Shutdown,
+                reason: PeerDownReason::Disconnect,
                 ..
             }
         )
     });
     assert!(
-        saw_shutdown,
-        "expected PeerDown with reason Shutdown after remove_peer; got: {events:?}"
+        saw_disconnect,
+        "expected PeerDown with reason Disconnect after remove_peer; got: {events:?}"
     );
 }
 
-/// `Pool::shutdown` emits a `PoolEvent::PeerDown { reason: Shutdown }`
+/// `Pool::shutdown` emits a `PoolEvent::PeerDown { reason: Disconnect }`
 /// for every peer that was `Up` at shutdown time. Subscribed via the
 /// broadcast stream so events survive `Pool::shutdown(self)` consuming
 /// the `events_rx` half.
 #[tokio::test]
-async fn shutdown_emits_shutdown_event_for_each_up_peer() {
+async fn shutdown_emits_disconnect_event_for_each_up_peer() {
     use futures_util::StreamExt;
 
     let pool = mock_pool();
@@ -751,18 +751,18 @@ async fn shutdown_emits_shutdown_event_for_each_up_peer() {
     pool.shutdown().await;
 
     // Collect events from the broadcast stream with a short bound.
-    let mut shutdown_events = Vec::new();
+    let mut disconnect_events = Vec::new();
     let collect = tokio::time::timeout(Duration::from_millis(200), async {
         while let Some(ev) = events.next().await {
             if matches!(
                 ev,
                 PoolEvent::PeerDown {
-                    reason: PeerDownReason::Shutdown,
+                    reason: PeerDownReason::Disconnect,
                     ..
                 }
             ) {
-                shutdown_events.push(ev);
-                if shutdown_events.len() == 2 {
+                disconnect_events.push(ev);
+                if disconnect_events.len() == 2 {
                     break;
                 }
             }
@@ -772,8 +772,8 @@ async fn shutdown_emits_shutdown_event_for_each_up_peer() {
     let _ = collect;
 
     assert_eq!(
-        shutdown_events.len(),
+        disconnect_events.len(),
         2,
-        "expected 2 PeerDown(Shutdown) events from shutdown; got: {shutdown_events:?}"
+        "expected 2 PeerDown(Disconnect) events from shutdown; got: {disconnect_events:?}"
     );
 }

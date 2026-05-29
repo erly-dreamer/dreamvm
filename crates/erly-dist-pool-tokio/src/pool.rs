@@ -458,7 +458,7 @@ where
     /// and awaited (semantics are identical across both layouts).
     ///
     /// Emits a [`PoolEvent::PeerDown`] with
-    /// [`PeerDownReason::Shutdown`](erly_dist_pool_types::PeerDownReason::Shutdown)
+    /// [`PeerDownReason::Disconnect`](erly_dist_pool_types::PeerDownReason::Disconnect)
     /// if the peer was `Up` at removal time. Mirrors OTP `net_kernel`'s
     /// `nodedown_reason => disconnect` behaviour: `monitor_nodes/2`
     /// delivers a `nodedown` even when the local node initiates the
@@ -735,13 +735,17 @@ where
     /// coordinator tasks (under `Multiplexed`), and the supervisor task.
     ///
     /// Emits a [`PoolEvent::PeerDown`] with
-    /// [`PeerDownReason::Shutdown`](erly_dist_pool_types::PeerDownReason::Shutdown)
-    /// for every peer that was `Up` at shutdown time. This matches OTP
-    /// `net_kernel`'s `nodedown_reason => disconnect` semantic
+    /// [`PeerDownReason::Disconnect`](erly_dist_pool_types::PeerDownReason::Disconnect)
+    /// for every peer that was `Up` at shutdown time. Whole-pool shutdown is
+    /// structurally a *series* of per-peer disconnects, so the per-peer
+    /// reason is OTP `net_kernel`'s `nodedown_reason => disconnect`
     /// (`monitor_nodes/2` delivers a `nodedown` even when the local node
-    /// initiated the teardown; the reason field distinguishes cause).
-    /// Consumers maintaining a mirror of peer state see the same lifecycle
-    /// shape for every peer departure regardless of who initiated it.
+    /// initiated the teardown; the reason field distinguishes cause). OTP's
+    /// whole-node `net_kernel_terminated` reason (the local `net_kernel`
+    /// process itself going down) has no direct erly pool analog and is not
+    /// emitted here. Consumers maintaining a mirror of peer state see the
+    /// same lifecycle shape for every peer departure regardless of who
+    /// initiated it.
     pub async fn shutdown(self) {
         // Step 1: drain peer entries, signal Shutdown to every Up peer, and
         // collect their host handles + the coordinator handles + the
@@ -1264,7 +1268,7 @@ async fn run_supervisor<A>(
             // Clean shutdown (peer received `ActorRequest::Shutdown`). The
             // `remove_peer` / pool-shutdown path has already removed the
             // entry, so no state transition is needed -- but we still emit
-            // a `PoolEvent::PeerDown { reason: Shutdown }` so consumers
+            // a `PoolEvent::PeerDown { reason: Disconnect }` so consumers
             // mirroring peer state see the same lifecycle shape for every
             // peer departure regardless of who initiated it. Matches OTP
             // `net_kernel:monitor_nodes`, which delivers `nodedown` with
@@ -1273,7 +1277,7 @@ async fn run_supervisor<A>(
             let now = Instant::now();
             inner_arc.lock().unwrap().push_event(PoolEvent::PeerDown {
                 node,
-                reason: PeerDownReason::Shutdown,
+                reason: PeerDownReason::Disconnect,
                 at: now,
             });
             continue;
