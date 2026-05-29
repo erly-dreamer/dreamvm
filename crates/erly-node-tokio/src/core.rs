@@ -724,6 +724,71 @@ impl NodeCore {
         Ok(())
     }
 
+    /// Deliver an inbound exit signal (from a peer) to a local pid.
+    ///
+    /// Unlike [`NodeCore::exit`], which synthesises the local node pid as the
+    /// sender, this carries the wire `from` -- the remote process that sent
+    /// the exit. Used by the inbound `AltactSigSend`/`Exit2` routing path.
+    ///
+    /// Mirrors OTP's signal-queue exit handling
+    /// (`erl_proc_sig_queue.c:4738-4769`):
+    ///
+    /// - A trapping process receives `{'EXIT', From, Reason}` as a message
+    ///   (delivered here as [`MailboxEvent::Exit`]), for any reason.
+    /// - `kill` bypasses `trap_exit` unconditionally and terminates the
+    ///   process; the reason is rewritten to `killed` before propagation.
+    /// - `normal` sent to a non-trapping process is ignored (no
+    ///   `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag on a plain exit signal).
+    /// - Any other reason terminates a non-trapping process, delivered as
+    ///   [`MailboxEvent::Killed`].
+    ///
+    /// Silently drops if `to` is not a subscribed local pid (OTP delivers a
+    /// signal to a non-existent process as a no-op).
+    pub(crate) fn deliver_inbound_exit(&mut self, to: &Pid, from: Pid, reason: Term) {
+        if !self.is_local_pid(to) || !self.mailbox_manager.contains(to) {
+            return;
+        }
+
+        let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
+        let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
+        let traps = self.mailbox_manager.trap_exit_for(to);
+
+        // `kill` bypasses trap_exit (erl_proc_sig_queue.c:4740).
+        if traps && !is_kill {
+            self.mailbox_manager.enqueue(
+                to,
+                crate::mailbox::MailboxEvent::Exit {
+                    from,
+                    reason: reason.clone(),
+                },
+            );
+            return;
+        }
+
+        // Non-trapping (or kill): `normal` is ignored (no NORMAL_KILLS flag on
+        // a plain exit signal, erl_proc_sig_queue.c:4758-4762).
+        if is_normal {
+            return;
+        }
+
+        // Translate `kill` -> `killed` before propagating
+        // (erl_proc_sig_queue.c:4767-4768).
+        let kill_reason = if is_kill {
+            Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+        } else {
+            reason
+        };
+        self.mailbox_manager.enqueue(
+            to,
+            crate::mailbox::MailboxEvent::Killed {
+                from,
+                reason: kill_reason.clone(),
+            },
+        );
+        // Fire MonitorDown to all watchers of the terminated pid.
+        self.fire_monitor_down_for_pid(to, kill_reason);
+    }
+
     /// Fire monitor-down signals to all pids that were watching `exited_pid`.
     fn fire_monitor_down_for_pid(&mut self, exited_pid: &Pid, reason: Term) {
         let firing: Vec<Ref> = self

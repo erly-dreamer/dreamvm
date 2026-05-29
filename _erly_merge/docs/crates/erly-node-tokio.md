@@ -119,9 +119,38 @@ intake and `AsyncAdapter::poll().await`.
   DropNewest` is present; TCP-level backpressure analogous to the
   blocking node's `Backpressure` variant requires a per-task
   flow-control signal back to the drive loop).
-- **Alias registry**: `AliasSend` routing to local pids when the
-  alias was minted by this node. At v0.1 (no alias-minting API),
-  inbound `AliasSend` is silently dropped.
+- **Alias-targeted signal delivery** (alias registry / RPC-reply
+  correlation): routing an alias-targeted signal to the local pid
+  that minted the alias. node-tokio has no alias-minting API and no
+  alias registry, so an inbound signal whose target is an alias
+  reference is dropped. This covers both wire shapes:
+  - `AliasSend` (op 33), the OTP-24+ alias path.
+  - `AltactSigSend` (op 37) with `AltactTarget::Alias`, the
+    OTP-28+ path negotiated by default via `DFLAG_ALTACT_SIG`.
+
+  Pid- and registered-name-targeted `AltactSigSend` (message and
+  exit) **are** routed (mirroring `Send` / `RegSend` / `Exit2`);
+  only the *alias* target is deferred. This deferral is what blocks
+  OTP-28+ alias-targeted `rpc:call` / `gen_server:call` reply
+  delivery **on the node-hosted mailbox path** -- a reply addressed
+  to a local pid's alias arrives as `AltactSigSend(Alias, ..)` and
+  is dropped, so a consumer awaiting it on a `Node` mailbox never
+  sees it.
+
+  This does **not** affect the `erly-rpc-tokio` client path: that
+  client's sans-io driver (`erly_rpc::Rpc::on_event`) correlates
+  alias replies for both op 33 and op 37 against its own pending
+  table, independently of the node mailbox (see
+  `erly-rpc/src/state.rs` `correlate_alias_reply` and the op-37
+  arm of `on_event`). The hang applies only when a consumer hosts
+  the reply target as a `Node` mailbox pid, not when it issues the
+  call through `erly-rpc-tokio`.
+
+  **Trigger**: build the alias registry (alias-minting API +
+  alias -> pid index + RPC-reply correlation), mirroring
+  `erly-node-blocking`'s alias-correlation (`is_rpc_reply` +
+  `alias_outstanding`), then route `AliasSend` / `AltactSigSend`
+  alias targets through it.
 - **Mailbox-slot cleanup on peer/handle teardown**: `NodeCore::
   unsubscribe_pid` and `MailboxManager::unsubscribe` exist but are
   unwired (`#[allow(dead_code)]`). There is no automatic

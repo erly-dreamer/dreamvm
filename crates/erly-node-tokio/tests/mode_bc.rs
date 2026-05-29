@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use erly_erldist::MonitorTarget;
-use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole, SpawnOption};
+use erly_erldist::{
+    AltactTarget, DFlags, DistMessage, HandshakeIdentity, HandshakeRole, SpawnOption,
+};
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_node_tokio::{
     MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeEvent, NodeMode,
@@ -384,6 +386,113 @@ async fn mode_b_fires_named_remote_down_with_name_node_tuple_on_disconnect() {
             );
         }
         other => panic!("expected MonitorDown, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mode_b_routes_altact_sig_send_message_to_local_pid() {
+    // OTP 28+ peers deliver alias-targeted message signals via DOP_ALTACT_SIG_SEND
+    // (op 37) when DFLAG_ALTACT_SIG is negotiated (the modern default). A
+    // pid-targeted, non-exit AltactSigSend must be delivered to the local pid's
+    // mailbox exactly like a Send. Pre-fix the catch-all in route_message
+    // silently dropped it. Reference: dist.c:2649-2683.
+    let server = Node::start_no_epmd(test_config("erly-altact-msg-server@127.0.0.1"))
+        .await
+        .expect("server start_no_epmd");
+    let client = Node::new(test_config("erly-altact-msg-client@127.0.0.1")).expect("client new");
+
+    let (target_pid, mut mailbox) = server
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    let server_name = server.name().clone();
+    let handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+
+    handle
+        .send_raw(DistMessage::AltactSigSend {
+            from: test_pid("erly-altact-msg-client@127.0.0.1", 1),
+            to: AltactTarget::Pid(target_pid),
+            is_exit: false,
+            prio: false,
+            payload: erly_etf::Term::Atom(atom("pong")),
+            trace_token: None,
+        })
+        .expect("send altact_sig_send");
+
+    let event = tokio::time::timeout(Duration::from_secs(2), mailbox.recv())
+        .await
+        .expect("mailbox recv timeout")
+        .expect("mailbox recv");
+    match event {
+        MailboxEvent::Message(erly_etf::Term::Atom(a)) => assert_eq!(a.as_str(), "pong"),
+        other => panic!("expected pong message, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mode_b_routes_altact_sig_send_exit_to_local_pid() {
+    // A pid-targeted exit AltactSigSend (FLG_EXIT) must be delivered as an
+    // exit signal to the local pid, carrying the wire `from`. For a
+    // non-trapping mailbox with a non-normal/non-kill reason this surfaces as
+    // MailboxEvent::Killed { from, reason }. Pre-fix it was silently dropped.
+    // Reference: dist.c:2676 -> erts_proc_sig_send_dist_exit.
+    let server = Node::start_no_epmd(test_config("erly-altact-exit-server@127.0.0.1"))
+        .await
+        .expect("server start_no_epmd");
+    let client = Node::new(test_config("erly-altact-exit-client@127.0.0.1")).expect("client new");
+
+    let (target_pid, mut mailbox) = server
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    let server_name = server.name().clone();
+    let handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+
+    let wire_from = test_pid("erly-altact-exit-client@127.0.0.1", 7);
+    handle
+        .send_raw(DistMessage::AltactSigSend {
+            from: wire_from.clone(),
+            to: AltactTarget::Pid(target_pid),
+            is_exit: true,
+            prio: false,
+            payload: erly_etf::Term::Atom(atom("crashed")),
+            trace_token: None,
+        })
+        .expect("send altact_sig_send exit");
+
+    let event = tokio::time::timeout(Duration::from_secs(2), mailbox.recv())
+        .await
+        .expect("mailbox recv timeout")
+        .expect("mailbox recv");
+    match event {
+        MailboxEvent::Killed { from, reason } => {
+            assert_eq!(from, wire_from, "Killed must carry the wire sender pid");
+            assert!(
+                matches!(&reason, erly_etf::Term::Atom(a) if a.as_str() == "crashed"),
+                "exit reason must round-trip; got {reason:?}"
+            );
+        }
+        other => panic!("expected Killed exit, got {other:?}"),
     }
 }
 
