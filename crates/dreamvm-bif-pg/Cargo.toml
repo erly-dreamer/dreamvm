@@ -14,6 +14,10 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
+# v0.5 C7: the host-side pg scope server. The local pg BIFs (join/leave/
+# monitor*/demonitor + the merged get_members overlay) drive the C6 PgHostHandle.
+# Same layer (8); the same-layer DAG is allowed per ADR 0001.
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 erly-pg-tokio = { workspace = true }
@@ -25,7 +29,9 @@ num-bigint = { workspace = true }
 [dev-dependencies]
 erly-otp-harness = { workspace = true, features = ["mock-tokio"] }
 erly-pg-tokio = { workspace = true }
-tokio = { workspace = true }
+# Multi-thread runtime so the host BIF tests' block_on (inside the handle query
+# path) does not deadlock the worker that also runs the host task.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

@@ -293,6 +293,154 @@ fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
 }
 
 // ---------------------------------------------------------------------------
+// Inbound peer-broadcast over DREAM's wire (C7)
+// ---------------------------------------------------------------------------
+
+/// A fabricated peer scope pid on another node (the sender of an inbound
+/// discover / local_data, exactly as DREAM's router decodes the `from` of a
+/// REG_SEND to our scope name).
+fn peer_pid(node: &str, id: u32) -> ErlPid {
+    ErlPid::new(atom(node), id, 0, 1)
+}
+
+/// Poll a query until it satisfies `done` or `tries` short sleeps elapse. The
+/// inbound `peer_message` is fire-and-forget (applied by the async task), so a
+/// bounded retry is the deterministic way to observe it from a sync test.
+fn await_until<T>(
+    mut query: impl FnMut() -> Result<T, HostRuntimeError>,
+    done: impl Fn(&T) -> bool,
+    tries: usize,
+) -> T {
+    let mut last = query().expect("query ok");
+    for _ in 0..tries {
+        if done(&last) {
+            return last;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        last = query().expect("query ok");
+    }
+    last
+}
+
+/// `enable_peer_broadcast` then an inbound discover + local_data delivered via
+/// `peer_message` (the inbound REG_SEND path) populate the remote overlay, so a
+/// remote member shows up in `get_members` while `get_local_members` stays
+/// empty. This is the inbound half of the C7 cross-node wire: the discover /
+/// local_data terms ride over DREAM's distribution (a REG_SEND to the scope
+/// name), are routed to the host process, and feed `handle_peer_message`.
+#[test]
+fn inbound_peer_message_populates_remote_overlay() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    handle
+        .enable_peer_broadcast()
+        .expect("enable_peer_broadcast accepted");
+
+    let peer = peer_pid("dream2@127.0.0.1", 10);
+    let member = peer_pid("dream2@127.0.0.1", 11);
+
+    // {discover, Peer, 1}
+    handle
+        .peer_message(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(atom("discover")),
+            EtfTerm::Pid(peer.clone()),
+            EtfTerm::SmallInteger(1),
+        ]))
+        .expect("inbound discover accepted");
+
+    // {local_data, Peer, 1, #{g => [Member]}}
+    handle
+        .peer_message(EtfTerm::Tuple(vec![
+            EtfTerm::Atom(atom("local_data")),
+            EtfTerm::Pid(peer),
+            EtfTerm::SmallInteger(1),
+            EtfTerm::Map(vec![(
+                group("g"),
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Pid(member.clone())],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            )]),
+        ]))
+        .expect("inbound local_data accepted");
+
+    let members = await_until(|| handle.get_members(group("g")), |m| !m.is_empty(), 50);
+    assert_eq!(members, vec![member], "remote member in the overlay");
+    assert!(
+        handle.get_local_members(group("g")).unwrap().is_empty(),
+        "remote member is not local"
+    );
+
+    handle.shutdown();
+}
+
+/// The `SupervisedPgHost::handle_message` inbound seam: a REG_SEND to the scope
+/// name arrives at the host process's mailbox as a DREAM `Term`; the process
+/// converts it to ETF and forwards it into the host. Driving `handle_message`
+/// directly (the scheduler's `RustProcessHost::drive` calls it the same way)
+/// must reach the host and populate the overlay -- proving the
+/// router -> process-mailbox -> handle_peer_message path end to end (minus the
+/// socket, which G1 exercises with two live nodes).
+#[test]
+fn handle_message_forwards_inbound_term_into_host() {
+    use dreamvm_rust_process::RustProcess;
+
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+    handle.enable_peer_broadcast().expect("enable");
+
+    let atom_table = Arc::new(AtomTable::new(256));
+    // Intern the atoms the inbound term carries so ETF<->DREAM round-trips
+    // through the shared table (the router interns these on the real path).
+    let bif_handle = handle.clone();
+    let mut process = SupervisedPgHost::new(handle, Arc::clone(&atom_table));
+
+    let peer = peer_pid("dream2@127.0.0.1", 20);
+    let member = peer_pid("dream2@127.0.0.1", 21);
+
+    // Build the inbound discover / local_data as DREAM terms (what the router
+    // hands the process mailbox), then drive them through handle_message.
+    let discover_etf = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("discover")),
+        EtfTerm::Pid(peer.clone()),
+        EtfTerm::SmallInteger(1),
+    ]);
+    let local_data_etf = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("local_data")),
+        EtfTerm::Pid(peer),
+        EtfTerm::SmallInteger(1),
+        EtfTerm::Map(vec![(
+            group("g"),
+            EtfTerm::List {
+                elements: vec![EtfTerm::Pid(member.clone())],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        )]),
+    ]);
+    let discover_dream = dreamvm_distribution::term_conv::etf_to_dream(&discover_etf, &atom_table)
+        .expect("discover converts to DREAM");
+    let local_data_dream =
+        dreamvm_distribution::term_conv::etf_to_dream(&local_data_etf, &atom_table)
+            .expect("local_data converts to DREAM");
+
+    assert!(
+        process.handle_message(discover_dream).is_empty(),
+        "handle_message returns no reply terms"
+    );
+    process.handle_message(local_data_dream);
+
+    let members = await_until(|| bif_handle.get_members(group("g")), |m| !m.is_empty(), 50);
+    assert_eq!(
+        members,
+        vec![member],
+        "inbound term reached the host overlay"
+    );
+
+    bif_handle.shutdown();
+}
+
+// ---------------------------------------------------------------------------
 // Supervision: the host task lives exactly as long as the DREAM process
 // ---------------------------------------------------------------------------
 
@@ -309,7 +457,7 @@ fn supervised_host_lifecycle_owns_the_task() {
     let atom_table = Arc::new(AtomTable::new(64));
     let mut table = ProcessTable::new(Arc::clone(&atom_table));
 
-    let supervised = SupervisedPgHost::new(handle);
+    let supervised = SupervisedPgHost::new(handle, Arc::clone(&atom_table));
     // The handle a BIF (C7) would hold, kept alive past the process exit so the
     // test can observe the task winding down. The Shutdown is what stops the
     // task; an outstanding handle clone does not keep it running.

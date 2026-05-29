@@ -96,6 +96,7 @@ use dreamvm_distribution::client::DistClient;
 use dreamvm_distribution::server::DistServer;
 use dreamvm_distribution::term_conv::dream_to_etf;
 use dreamvm_distribution::{DistError, NodeDownCause, PeerConnection};
+use dreamvm_host_runtime::PgHostHandle;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_term::{Pid as DreamPid, Repr, Term};
@@ -276,6 +277,15 @@ pub struct DreamNode {
     /// DREAM has no `net_kernel` process, so this set is the coordinator's --
     /// the L9 object that observes peer lifecycle. See [`NodeMonitor`].
     node_monitors: Vec<NodeMonitor>,
+    /// The supervised pg host handle, if this node hosts a pg scope (v0.5 C7).
+    ///
+    /// When set (via [`DreamNode::attach_pg_host`]), the coordinator drives the
+    /// L9 -> L8 peer-lifecycle wiring: a peer joining the pool fires
+    /// `peer_connected` (the host probes it with `discover`), and a peer's
+    /// nodedown (in [`DreamNode::poll_all`]) fires `peer_disconnected` (the host
+    /// removes that peer's overlay contribution). `None` for a node with no pg
+    /// host -- the hooks are then no-ops.
+    pg_host: Option<PgHostHandle>,
 }
 
 impl DreamNode {
@@ -338,6 +348,7 @@ impl DreamNode {
             acceptor: None,
             listener: None,
             node_monitors: Vec::new(),
+            pg_host: None,
         })
     }
 
@@ -363,6 +374,76 @@ impl DreamNode {
         // it dialed.
         self.dialer.set_visibility(published);
         self
+    }
+
+    /// Attach a supervised pg host so the coordinator drives its cross-node
+    /// peer lifecycle (v0.5 C7).
+    ///
+    /// After this, every peer that joins the pool fires `peer_connected` on the
+    /// host (the host probes the peer with `discover`), and a peer's nodedown
+    /// fires `peer_disconnected` (the host drops that peer's overlay
+    /// contribution). The caller is responsible for having already registered
+    /// the scope name -> the host process's pid in the `ProcessTable`, so
+    /// inbound REG_SEND to the scope name reaches the host
+    /// (`dreamvm_distribution::router`), and for calling
+    /// `PgHostHandle::enable_peer_broadcast` once at start.
+    ///
+    /// The host runs at layer 8; the coordinator (layer 9) owning this handle is
+    /// a downward dependency, the same direction as the C4 nodedown seam note
+    /// in `docs/crates/dreamvm-host-runtime.md`.
+    pub fn attach_pg_host(&mut self, handle: PgHostHandle) {
+        self.pg_host = Some(handle);
+    }
+
+    /// Whether a pg host is attached (tests / diagnostics).
+    pub fn has_pg_host(&self) -> bool {
+        self.pg_host.is_some()
+    }
+
+    /// Send a pg protocol term to the scope's registered name on one peer
+    /// (v0.5 C7 outbound leg).
+    ///
+    /// This is the DREAM-distribution transport for the host's cross-node sync:
+    /// a `discover` / `local_data` / `update` term addressed to the scope name
+    /// on `peer_node`, delivered as a REG_SEND over the pool's connection to
+    /// that peer. The peer's `dreamvm_distribution::router` resolves the scope
+    /// name against its `ProcessTable` and delivers the term to its pg host
+    /// process (which forwards it into `PgHost::handle_peer_message`).
+    ///
+    /// `from` is the local sender pid recorded in the REG_SEND (OTP's
+    /// `data_publisher` sends from the scope process's own pid). Returns
+    /// `Err(NoConnection)` if `peer_node` is not in the pool.
+    ///
+    /// # Why this exists separately from `broadcast`
+    ///
+    /// `broadcast` fans a term to *every* peer; the pg discover/local_data
+    /// exchange is often a directed reply to *one* peer (the one that probed
+    /// us), so the host needs a single-peer REG_SEND too. Both ride the same
+    /// `PeerConnection::send_reg` primitive.
+    ///
+    /// # OTP citation
+    ///
+    /// `data_publisher.erl` sends `discover` / `local_data` / `update` to
+    /// `{Scope, Node}` via `erlang:send/2`, which the runtime encodes as
+    /// `DOP_REG_SEND` (`dist.c case DOP_REG_SEND`).
+    pub async fn send_pg_protocol(
+        &mut self,
+        peer_node: &str,
+        scope_name: &str,
+        msg: &Term,
+        from: &DreamPid,
+    ) -> Result<(), NodeCoordError> {
+        let atom_table = Arc::clone(&self.atom_table);
+        let peer = self
+            .pool
+            .get_mut(peer_node)
+            .ok_or_else(|| NodeCoordError::NoConnection {
+                peer: peer_node.to_owned(),
+            })?;
+        peer.conn
+            .send_reg(scope_name, from, msg, &atom_table)
+            .await
+            .map_err(Into::into)
     }
 
     /// The local node name.
@@ -460,6 +541,9 @@ impl DreamNode {
                 direction: PeerDirection::Inbound,
             },
         );
+        // The acceptor/listener &mut borrows end here; the pg-host hook borrows
+        // `&self`, so it must run after the match-bound borrows are released.
+        self.notify_pg_peer_connected(&node);
         Ok(node)
     }
 
@@ -523,6 +607,7 @@ impl DreamNode {
                             direction: PeerDirection::Inbound,
                         },
                     );
+                    self.notify_pg_peer_connected(&node);
                     accepted.push(node);
                 }
                 // idle_timeout elapsed with no peer: stop this loop invocation.
@@ -584,7 +669,18 @@ impl DreamNode {
                 direction: PeerDirection::Outbound,
             },
         );
+        self.notify_pg_peer_connected(peer_node);
         Ok(())
+    }
+
+    /// Tell the attached pg host (if any) that `peer_node` joined the pool, so
+    /// it probes the peer with `discover` (the cross-node overlay sync, C7).
+    /// No-op when no pg host is attached. Fire-and-forget: a closed host channel
+    /// (the host shut down) is ignored, exactly like the C4 nodedown seam.
+    fn notify_pg_peer_connected(&self, peer_node: &str) {
+        if let Some(host) = &self.pg_host {
+            let _ = host.peer_connected(peer_node);
+        }
     }
 
     /// Returns `true` if the pool holds a connection to the given peer.
@@ -981,6 +1077,12 @@ impl DreamNode {
         // --- Phase 3: nodedown fan-out, then remove the dead peers. ---
         for (node, cause) in closed {
             self.nodedown_fanout(&node, cause, proc_table);
+            // C7: tell the pg host the peer is gone so it drops that peer's
+            // overlay contribution (the symmetric twin of the peer_connected
+            // discover probe). Fire-and-forget; a shut-down host is ignored.
+            if let Some(host) = &self.pg_host {
+                let _ = host.peer_disconnected(&node);
+            }
             self.pool.remove(&node);
         }
 

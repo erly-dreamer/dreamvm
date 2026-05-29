@@ -11,6 +11,12 @@ description = "Supervised erly-pg-host-tokio adapter for DREAM (pg integration O
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 # Term: the RustProcess::handle_message signature surface.
 dreamvm-term = { path = "../dreamvm-term" }
+# Atom table + DREAM<->ETF term conversion: SupervisedPgHost::handle_message
+# converts an inbound REG_SEND DREAM term to an erly_etf::Term before feeding
+# it into the host's peer-broadcast state machine (C7 inbound path). Both at
+# layer 8 / 5 -- downward / same-layer, no cycle.
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-distribution = { path = "../dreamvm-distribution" }
 # The host scope server being adapted, plus the erly types its API speaks
 # (Node, AsyncMailbox, MailboxEvent / etf::Term / symbols::Pid|Ref|Atom).
 erly-pg-host-tokio = { workspace = true }
@@ -27,7 +33,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # Supervision lifecycle test: spawn the SupervisedPgHost into a real
 # ProcessTable and exercise the exit -> shutdown tie.
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-process = { path = "../dreamvm-process" }
 
 [lints]

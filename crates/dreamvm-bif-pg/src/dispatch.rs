@@ -14,20 +14,17 @@
 //! | 1 | `pg:get_members/2` | 2 |
 //! | 2 | `pg:get_local_members/2` | 2 |
 //!
-//! ## Deferred (v0.5 host-side pg)
+//! ## Host-side BIFs (v0.5 C7) -- in [`crate::host_dispatch`]
 //!
-//! `pg:join/3`, `pg:leave/3`, `pg:monitor/2`, `pg:demonitor/2` require a
-//! local pg scope process (`data_publisher` server) on the DREAM node.
-//! OTP's `join/3` calls `ensure_local(PidOrPids)` -- it only accepts pids
-//! local to the calling node -- and then dispatches to the local scope server
-//! via `data_publisher:update/2` (`pg.erl` lines 236-238). This is a local
-//! operation, not an RPC to the remote host. Implementing it requires DREAM
-//! to host a pg scope process, which is the v0.5 host-side scope work.
-//!
-//! The `monitor_scope/1` and `monitor/2` BIFs subscribe the calling process
-//! to the local `data_publisher`'s subscription mechanism and receive async
-//! `{Ref, join|leave, Group, Pids}` messages via the local mailbox. Same
-//! dependency on the local scope process.
+//! `pg:join/3`, `pg:leave/3`, `pg:monitor_scope/1`, `pg:monitor/2`,
+//! `pg:demonitor/2` require a *local* pg scope process (`data_publisher`
+//! server) on the DREAM node -- OTP's `join/3` calls `ensure_local(PidOrPids)`
+//! (local pids only) and dispatches to the local scope server
+//! (`pg.erl` lines 235-241). That local scope is exactly what
+//! `dreamvm-host-runtime` provides at v0.5 C6, so these BIFs ship at C7 in
+//! [`crate::host_dispatch::PgHostBifDispatch`] (host-backed, kept separate from
+//! this client dispatch). This module remains the v0.4 *client* surface
+//! (read-only RPC to a remote C BEAM pg host).
 //!
 //! ## Sync<->async bridge
 //!

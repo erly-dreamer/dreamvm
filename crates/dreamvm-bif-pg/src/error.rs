@@ -29,6 +29,26 @@ pub enum PgBifError {
     #[error("atom table capacity exceeded during pg BIF result conversion")]
     AtomTableFull,
 
+    /// A `pid()` argument (to `join/3` / `leave/3` / `monitor*`) was not a pid.
+    ///
+    /// OTP `pg:join/3` / `leave/3` validate the `PidOrPids` argument via
+    /// `ensure_local/1`, which filters on `is_pid`; a non-pid raises
+    /// `error:badarg` (`pg.erl::ensure_local/1`).
+    #[error("pg BIF pid argument must be a pid (or list of pids)")]
+    NotAPid,
+
+    /// A `reference()` argument (to `demonitor/2`) was not a reference.
+    ///
+    /// OTP `pg:demonitor(Scope, Ref)` expects a monitor ref; a non-ref raises
+    /// `error:badarg`.
+    #[error("pg BIF reference argument must be a reference")]
+    NotARef,
+
+    /// The host-side pg scope server reported an error (e.g. a non-local pid)
+    /// or is gone. Carries the host's message.
+    #[error("pg host error: {0}")]
+    Host(String),
+
     /// The underlying pg client returned an error.
     #[error("pg client error: {0}")]
     Client(#[from] PgClientError),
@@ -52,13 +72,24 @@ impl PgBifError {
     ///   atom; it is a DREAM extension for genuine connection failures
     ///   (node-down, timeout) that have no OTP counterpart.
     pub fn into_exception(self) -> Exception {
-        use dreamvm_term::{Repr, Term};
-        use std::sync::OnceLock;
-
         match self {
             Self::ScopeNotAtom | Self::UnsupportedGroupShape(_) => Exception::badarg_no_interner(),
             Self::ScopeNotAtomFunctionClause => Exception::function_clause_no_interner(),
             Self::AtomTableFull => Exception::badarg_no_interner(),
+            // A non-pid / non-ref argument fails OTP's `is_pid` / ref guards
+            // and raises `error:badarg` (`pg.erl::ensure_local/1`,
+            // `pg:demonitor/2`).
+            Self::NotAPid | Self::NotARef => Exception::badarg_no_interner(),
+            // A non-local pid handed to `join/3` / `leave/3` is `error:badarg`
+            // in OTP (`ensure_local/1` rejects it); any other host failure
+            // (host gone, etc.) is an infra fault with no OTP counterpart, so it
+            // surfaces as the DREAM-extension `{pg_error, <<msg>>}` tuple.
+            Self::Host(msg) => {
+                if msg.contains("local") {
+                    return Exception::badarg_no_interner();
+                }
+                pg_error_exception(&msg)
+            }
             Self::Client(e) => {
                 // A stopped/unknown scope surfaces as
                 // `{badrpc, {'EXIT', {badarg, _}}}` from the C BEAM sidecar
@@ -75,20 +106,28 @@ impl PgBifError {
                 // build `{pg_error, <<"message">>}` and raise `error:`. This is
                 // a documented DREAM extension; OTP's local-only `pg` has no
                 // network error path.
-                static PG_ERROR_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-                let tag_atom = PG_ERROR_ATOM
-                    .get_or_init(|| {
-                        erly_symbols::Atom::from_utf8(b"pg_error")
-                            .expect("pg_error is a valid ASCII atom")
-                    })
-                    .clone();
-                let tag = Term::atom(tag_atom);
-                let msg = Term(Repr::Binary(e.to_string().into_bytes()));
-                let reason = Term(Repr::Tuple(vec![tag, msg]));
-                Exception::error(reason)
+                pg_error_exception(&e.to_string())
             }
         }
     }
+}
+
+/// Build the DREAM-extension `error:{pg_error, <<msg>>}` exception for a
+/// genuine infra failure that has no OTP `pg` counterpart (node-down, timeout,
+/// host gone). `pg_error` is not an OTP atom.
+fn pg_error_exception(msg: &str) -> Exception {
+    use dreamvm_term::{Repr, Term};
+    use std::sync::OnceLock;
+
+    static PG_ERROR_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let tag_atom = PG_ERROR_ATOM
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"pg_error").expect("pg_error is a valid ASCII atom")
+        })
+        .clone();
+    let tag = Term::atom(tag_atom);
+    let msg = Term(Repr::Binary(msg.as_bytes().to_vec()));
+    Exception::error(Term(Repr::Tuple(vec![tag, msg])))
 }
 
 /// True if a `{badrpc, Reason}` reason term is the `{'EXIT', {badarg, _}}`

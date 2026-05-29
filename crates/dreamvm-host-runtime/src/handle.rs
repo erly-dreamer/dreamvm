@@ -194,6 +194,29 @@ impl PgHostHandle {
         self.recv(rx)
     }
 
+    /// Register the scope under its name and enter peer-broadcast mode
+    /// (`PgHost::enable_peer_broadcast`).
+    ///
+    /// Call once at host start, *after* the DREAM-side scope name is registered
+    /// in the `ProcessTable` so inbound REG_SEND to the scope name reaches this
+    /// host. Fire-and-forget: the discover/local_data exchange completes
+    /// asynchronously over DREAM's distribution (inbound terms arrive via
+    /// [`PgHostHandle::peer_message`]).
+    pub fn enable_peer_broadcast(&self) -> Result<(), HostRuntimeError> {
+        self.send(HostCommand::EnablePeerBroadcast)
+    }
+
+    /// Feed an inbound pg protocol term (a REG_SEND to the scope name that
+    /// arrived over DREAM's distribution) into the host's peer-broadcast state
+    /// machine (`PgHost::handle_peer_message`).
+    ///
+    /// Fire-and-forget. Driven by `SupervisedPgHost::handle_message` (the DREAM
+    /// process registered under the scope name converts the inbound DREAM term
+    /// to ETF and calls this) -- or by C7's node-coordinator inbound router.
+    pub fn peer_message(&self, term: EtfTerm) -> Result<(), HostRuntimeError> {
+        self.send(HostCommand::PeerMessage { term })
+    }
+
     /// Tell the host a cluster peer connected: probe it so the overlay syncs.
     ///
     /// Fire-and-forget (the discover/local_data exchange completes
@@ -285,6 +308,9 @@ impl PgHostEvents {
 /// which is C7's `drain` + enqueue.
 pub struct SupervisedPgHost {
     handle: PgHostHandle,
+    /// Atom table for converting an inbound REG_SEND DREAM term to ETF before
+    /// feeding it into the host's peer-broadcast state machine.
+    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
 }
 
 impl SupervisedPgHost {
@@ -292,9 +318,19 @@ impl SupervisedPgHost {
     ///
     /// The returned value is passed to
     /// `dreamvm_rust_process::spawn_rust_process` to register it in the
-    /// `ProcessTable` and obtain its supervising `RustProcessHost`.
-    pub fn new(handle: PgHostHandle) -> Self {
-        Self { handle }
+    /// `ProcessTable` and obtain its supervising `RustProcessHost`. C7 then
+    /// registers the scope name -> this process's pid in the `ProcessTable`, so
+    /// an inbound REG_SEND to the scope name lands in this process's mailbox and
+    /// is forwarded into the host via [`Self::handle_message`].
+    ///
+    /// `atom_table` must be the VM's shared atom table (the same one the node
+    /// coordinator's router converts inbound terms against), so the inbound
+    /// DREAM term -> ETF conversion sees the same interned atoms.
+    pub fn new(
+        handle: PgHostHandle,
+        atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
+    ) -> Self {
+        Self { handle, atom_table }
     }
 
     /// A clone of the driving handle, for the BIF surface (C7) to hold.
@@ -315,12 +351,27 @@ impl Drop for SupervisedPgHost {
 }
 
 impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
-    /// The host process consumes no DREAM mailbox messages at C6: the command
-    /// surface is the synchronous [`PgHostHandle`], not the mailbox. Any
-    /// message delivered here is ignored (no reply). C7 may extend this to
-    /// accept control messages if a use surfaces; today the handle is the
-    /// whole command path.
-    fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+    /// Forward an inbound pg protocol message into the host (C7 inbound path).
+    ///
+    /// The scope name is registered in the `ProcessTable` -> this process's pid,
+    /// so `dreamvm_distribution::router` delivers an inbound REG_SEND to the
+    /// scope name as a `MailboxEvent::Message` here. We convert the DREAM term
+    /// to an `erly_etf::Term` and hand it to the host via the handle, which
+    /// drives `PgHost::handle_peer_message` (the discover / local_data / update
+    /// state machine). A non-protocol term is dropped inside the host
+    /// (`handle_peer_message` returns `false`); a term that does not convert to
+    /// ETF is dropped here. Returns no reply terms: the host's own
+    /// notifications flow out via `PgHostEvents`, not as `handle_message`
+    /// replies.
+    ///
+    /// OTP mapping: the scope gen_server's `handle_info/2` for inbound
+    /// discover / local_data / update messages (`data_publisher.erl`).
+    fn handle_message(&mut self, msg: Term) -> Vec<Term> {
+        // A term the converter cannot represent is not a pg protocol message;
+        // dropping it is correct (the host would reject it anyway).
+        if let Ok(etf) = dreamvm_distribution::term_conv::dream_to_etf(&msg, &self.atom_table) {
+            let _ = self.handle.peer_message(etf);
+        }
         Vec::new()
     }
 }

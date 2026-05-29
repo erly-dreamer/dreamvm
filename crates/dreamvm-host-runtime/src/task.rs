@@ -162,6 +162,28 @@ async fn service_command(
         HostCommand::WhichGroups { reply } => {
             let _ = reply.send(pg.which_groups());
         }
+        HostCommand::EnablePeerBroadcast => {
+            // Register the scope name on the host's own erly node and probe
+            // currently-connected peers. On the Mode-A host node the registration
+            // is local bookkeeping and the discover probes target the host node's
+            // (empty) peer set; the cross-node wire is DREAM's distribution, which
+            // delivers inbound discover/local_data/update via `PeerMessage`. This
+            // call still flips the host into peer-broadcast mode so subsequent
+            // joins/leaves are eligible for `broadcast_update` once a peer is
+            // learned via the inbound path. Errors are dropped: a failed register
+            // (e.g. a duplicate name) leaves the host local-only, which is the
+            // safe degraded mode.
+            let _ = pg.enable_peer_broadcast(node).await;
+        }
+        HostCommand::PeerMessage { term } => {
+            // An inbound scope message from DREAM's wire (REG_SEND -> scope name
+            // -> host process mailbox -> here). Drive it through the peer-broadcast
+            // state machine exactly as a message delivered to the host's own
+            // mailbox would be. A non-protocol term returns Ok(false); a decode
+            // failure on one message is dropped (OTP's data_publisher drops
+            // unrecognised info), keeping the host alive.
+            let _ = pg.handle_peer_message(&term, node).await;
+        }
         HostCommand::PeerConnected { peer_node } => {
             if let Ok(peer) = NodeName::parse(&peer_node) {
                 let _ = pg.handle_peer_connected(node, &peer).await;

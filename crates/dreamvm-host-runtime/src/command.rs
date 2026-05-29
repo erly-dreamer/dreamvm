@@ -109,6 +109,36 @@ pub enum HostCommand {
         /// Reply with the deduplicated group key list.
         reply: oneshot::Sender<Vec<EtfTerm>>,
     },
+    /// Register the scope under its name and probe connected peers
+    /// (`PgHost::enable_peer_broadcast`).
+    ///
+    /// Driven once at host start by C7's wiring, *after* the DREAM-side scope
+    /// name is registered in the `ProcessTable` (so inbound REG_SEND to the
+    /// scope name reaches this host). Maps to `PgHost::enable_peer_broadcast`.
+    /// Fire-and-forget: the discover/local_data exchange completes
+    /// asynchronously as peers reply.
+    ///
+    /// OTP mapping: `data_publisher:start_link/3` registers the scope gen_server
+    /// under the scope name and, on init, broadcasts `discover` to every node
+    /// (`data_publisher.erl::init/1`).
+    EnablePeerBroadcast,
+    /// An inbound pg protocol term arrived for this scope over DREAM's
+    /// distribution (a REG_SEND to the scope name, routed by
+    /// `dreamvm_distribution::router` to the host process's mailbox and
+    /// forwarded here by `SupervisedPgHost::handle_message`).
+    ///
+    /// Maps to `PgHost::handle_peer_message`, driving the discover / local_data
+    /// / update peer-broadcast state machine. The cross-node wire is DREAM's
+    /// distribution, not the host's Mode-A erly node; this command is how an
+    /// inbound scope message reaches the host. Fire-and-forget (the host applies
+    /// it and may emit notifications drained via [`HostEvent`]).
+    ///
+    /// OTP mapping: `data_publisher:handle_info({discover|local_data|update,
+    /// ...})` -- inbound protocol messages delivered to the scope process.
+    PeerMessage {
+        /// The decoded protocol term (`{discover, Peer, Version}` etc.).
+        term: EtfTerm,
+    },
     /// A cluster peer connected: probe it so the overlay syncs.
     ///
     /// Driven by the node coordinator's peer-connect path (C3 pool /

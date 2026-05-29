@@ -42,9 +42,9 @@
 //! the pid-list result from `get_members` / `get_local_members`.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Ref as ErlRef};
 
 use crate::error::PgBifError;
 
@@ -378,4 +378,72 @@ pub fn scope_atom_opt(scope: &Term) -> Option<ErlAtom> {
         Repr::Atom(idx) => Some(idx.atom().clone()),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Host-side BIF helpers (v0.5 C7): pid / pid-list / ref extraction
+// ---------------------------------------------------------------------------
+
+/// Extract a single `erly_symbols::Pid` from a DREAM `Term` expected to be a
+/// pid (the `Pid` argument to `pg:join/3` / `leave/3` / `monitor*`).
+///
+/// Returns `Err(PgBifError::NotAPid)` for any non-pid term. OTP `pg:join/3`
+/// accepts `pid() | [pid()]`; a non-pid scalar fails `ensure_local`'s
+/// `is_pid` filter and raises `badarg` (`pg.erl::ensure_local/1`).
+pub fn extract_pid(term: &Term) -> Result<ErlPid, PgBifError> {
+    match &term.0 {
+        Repr::Pid(p) => Ok(p.inner().clone()),
+        _ => Err(PgBifError::NotAPid),
+    }
+}
+
+/// Extract the `pid() | [pid()]` argument of `pg:join/3` / `pg:leave/3` into a
+/// `Vec<ErlPid>`. A bare pid widens to a one-element vector; a proper list of
+/// pids maps element-wise. Any non-pid element (or an improper list) is
+/// `PgBifError::NotAPid`.
+///
+/// OTP `pg:join(Scope, Group, PidOrPids)` accepts a single pid or a list and
+/// validates each is local (`pg.erl::join/3` lines 235-241, `ensure_local/1`
+/// lines 660-672); the host enforces locality, so this helper only shapes the
+/// argument into the pid list the host's `join`/`leave` consume.
+pub fn extract_pids(term: &Term) -> Result<Vec<ErlPid>, PgBifError> {
+    match &term.0 {
+        Repr::Pid(p) => Ok(vec![p.inner().clone()]),
+        Repr::Nil => Ok(vec![]),
+        Repr::Cons(_) => {
+            let mut out = Vec::new();
+            let mut cursor: &Term = term;
+            loop {
+                match &cursor.0 {
+                    Repr::Cons(c) => {
+                        out.push(extract_pid(&c.0)?);
+                        cursor = &c.1;
+                    }
+                    Repr::Nil => return Ok(out),
+                    // Improper list tail: not a valid pid list.
+                    _ => return Err(PgBifError::NotAPid),
+                }
+            }
+        }
+        _ => Err(PgBifError::NotAPid),
+    }
+}
+
+/// Extract an `erly_symbols::Ref` from a DREAM `Term` expected to be a
+/// reference (the `Ref` argument to `pg:demonitor/2`).
+///
+/// Returns `Err(PgBifError::NotARef)` for any non-reference term. OTP
+/// `pg:demonitor(Scope, Ref)` requires a monitor ref previously returned by
+/// `monitor_scope/1` or `monitor/2` (`pg.erl::demonitor/2`).
+pub fn extract_ref(term: &Term) -> Result<ErlRef, PgBifError> {
+    match &term.0 {
+        Repr::Ref(r) => Ok(r.inner().clone()),
+        _ => Err(PgBifError::NotARef),
+    }
+}
+
+/// Wrap an `erly_symbols::Ref` as a DREAM reference `Term` (the result of
+/// `pg:monitor_scope/1` / `pg:monitor/2`).
+pub fn erl_ref_to_dream(ref_: ErlRef) -> Term {
+    Term(Repr::Ref(DreamRef::new(ref_)))
 }

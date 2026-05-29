@@ -27,13 +27,26 @@
 //! - `pg:get_members/2` -- list all pids in a group (cluster-wide).
 //! - `pg:get_local_members/2` -- list pids on the peer node in a group.
 //!
-//! ## BIFs deferred to v0.5 (host-side pg)
+//! ## BIFs shipped at v0.5 C7 (host-side pg)
 //!
-//! - `pg:join/3` -- requires local pg scope process.
-//! - `pg:leave/3` -- requires local pg scope process.
-//! - `pg:monitor_scope/1` -- requires local data_publisher subscription.
-//! - `pg:monitor/2` -- requires local data_publisher subscription.
-//! - `pg:demonitor/2` -- requires local data_publisher subscription.
+//! Backed by `dreamvm-host-runtime`'s supervised pg scope server
+//! ([`PgHostBifDispatch`]); the v0.4 deferral is lifted now that DREAM hosts a
+//! local scope process:
+//!
+//! - `pg:join/3` -- add local pid(s) to a group (host `ensure_local` enforces
+//!   locality, matching OTP `ensure_local/1`).
+//! - `pg:leave/3` -- remove local pid(s) from a group.
+//! - `pg:monitor_scope/1` -- subscribe to every group; returns `{Ref, #{Group
+//!   => [Pid]}}`.
+//! - `pg:monitor/2` -- subscribe to one group; returns `{Ref, [Pid]}`.
+//! - `pg:demonitor/2` -- cancel a subscription; returns `ok | false`.
+//!
+//! The host-backed read BIFs (`get_members/2`, `get_local_members/2`,
+//! `which_groups/1`) return the merged overlay (local + every connected peer's
+//! contribution), which is what OTP's `get_members` reflects. The cross-node
+//! sync rides over DREAM's distribution (the scope is a registered process;
+//! discover/local_data/update cross via REG_SEND) -- see
+//! `docs/crates/dreamvm-host-runtime.md` and `dreamvm-node`.
 //!
 //! ## Layer
 //!
@@ -65,9 +78,11 @@
 
 pub mod dispatch;
 pub mod error;
+pub mod host_dispatch;
 pub mod scope;
 pub mod term_conv;
 
 pub use dispatch::{PgBifDispatch, PgBifDispatchProd, PgBifId};
 pub use error::PgBifError;
+pub use host_dispatch::{PgHostBifDispatch, PgHostBifId};
 pub use scope::{PgScope, PgScopeProd};

@@ -1,7 +1,7 @@
 # dreamvm-host-runtime
 
 Status: ready
-Milestone: v0.5 (C6)
+Milestone: v0.5 (C6; C7 wires enable_peer_broadcast + the REG_SEND bridge)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -147,19 +147,29 @@ that the handle/task surfaces speak, so they are direct, not transitive-only.
       `join` / `leave` / `monitor_scope` / `monitor` / `demonitor` /
       `get_members` / `which_groups` / `get_local_members`; peer-broadcast via
       `peer_connected` / `peer_disconnected`).
-- [~] Peer connect/disconnect *receive-end wiring* only: `peer_connected` ->
+- [x] Peer connect/disconnect receive-end wiring: `peer_connected` ->
       `PgHost::handle_peer_connected`, `peer_disconnected` ->
       `PgHost::handle_peer_disconnected`, as handle entry points the node
-      coordinator (C3 pool / C4 nodedown) calls. **NOT yet remote-view sync:**
-      C6 never calls `enable_peer_broadcast`, and the host's erly `Node` is
-      Mode-A (no listener / EPMD / transport), so the host has no wire of its
-      own. The actual cross-node sync rides over `dreamvm-distribution` (the pg
-      scope is a registered process; discover/local_data/update cross via
-      REG_SEND), which is **C7's job**: C7 calls `enable_peer_broadcast`,
-      registers the scope name, routes the host's outbound protocol messages
-      over the C3 broadcast/`send_reg` primitive, and feeds inbound scope
-      messages into `PgHost::handle_peer_message`. C6 ships only the adapter +
-      the local-membership receive end. See the C4 seam note below.
+      coordinator (C3 pool / C4 nodedown) calls. (C6 shipped this seam.)
+- [x] **Remote-view sync over REG_SEND wired (C7).** C7 adds
+      `PgHostHandle::enable_peer_broadcast` (flips the host into peer-broadcast
+      mode + registers the scope name on the host's erly node) and
+      `PgHostHandle::peer_message` (an inbound protocol term ->
+      `PgHost::handle_peer_message`). `SupervisedPgHost::handle_message`
+      converts an inbound REG_SEND DREAM term (delivered by
+      `dreamvm_distribution::router` to the scope-name-registered host process)
+      to ETF and forwards it via `peer_message`. The outbound leg is
+      `DreamNode::send_pg_protocol` / `broadcast` (REG_SEND to the scope name on
+      a peer); the L9 coordinator owns the optional `PgHostHandle` and drives
+      `peer_connected` on dial/accept + `peer_disconnected` on nodedown.
+      Caveat: the host's *self-initiated* sends (its `on_discover` reply,
+      `broadcast_update` fan-out) flow through the host's Mode-A erly
+      `node.send`, which has no transport, and `erly-pg-host-tokio`'s protocol
+      *encoders* are private, so DREAM cannot capture/re-encode those without an
+      upstream erly hook. The full two-live-node convergence over the socket is
+      G1; C7 proves both legs DREAM owns + the merged-overlay reads
+      (`dreamvm-node/tests/pg_host_wiring.rs`,
+      `dreamvm-bif-pg/tests/host_bif_dispatch.rs`).
 - [x] Depends on ERLY-1 (peer-broadcast in `erly-pg-host-tokio`) and C3
       (multi-peer pool); sequenced after both.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).

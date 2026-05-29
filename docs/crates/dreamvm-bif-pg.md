@@ -1,7 +1,8 @@
 # dreamvm-bif-pg
 
 Status: ready
-Milestone: v0.4 (C3); post-v0.4 audit (non-atom Scope error shapes, group() ETF term shape,
+Milestone: v0.4 (C3); v0.5 (C7: host-side pg BIFs + cross-node wiring);
+  post-v0.4 audit (non-atom Scope error shapes, group() ETF term shape,
   gen-pg-oracle live against OTP 28.3)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -78,21 +79,67 @@ reason: the `erly-pg-tokio` client is already tested against the real OTP
 wire in its own integration tests; `dreamvm-bif-pg`'s responsibility is
 the DREAM term-conversion and dispatch wiring.
 
-## Deferred from v0.4 scope
+## Host-side pg BIFs (v0.5 C7 -- shipped)
 
-- **`pg:join/3`, `pg:leave/3`**: require local pg scope process
-  (`data_publisher` server on the DREAM node). OTP's `pg:join/3` calls
-  `ensure_local(PidOrPids)` -- local pids only -- and dispatches to
-  `data_publisher:update/2` (`pg.erl` lines 236-238). Cannot be done
-  without v0.5 host-side pg. Engineering reason: local operation, not RPC.
-- **`pg:monitor_scope/1`, `pg:monitor/2`, `pg:demonitor/2`**: require local
-  `data_publisher` subscription. The `{Ref, join|leave, Group, Pids}`
-  notifications arrive via the local process mailbox -- no remote mechanism.
-  Engineering reason: same local scope dependency.
-- **pg host-side**: DREAM hosting pg groups for visible-node membership.
-  Defers to v0.5 alongside the `ThroughputPolicy` and full visible-node
-  distribution. Engineering reason: requires dist acceptor + EPMD
-  registration, not yet in scope.
+The v0.4 deferral of the mutating BIFs is **lifted at C7**: DREAM now hosts a
+local pg scope process (`dreamvm-host-runtime`'s supervised
+`erly-pg-host-tokio` task, C6), so the local operations OTP's `pg` keeps
+node-local are implementable. The host-side surface lives in
+`host_dispatch::PgHostBifDispatch`, backed by a `PgHostHandle` + the atom table
+(kept separate from the client `PgBifDispatch<A>` so the v0.4 client surface
+stays untouched and no adapter generic threads through the host path).
+
+### BIFs shipped at C7
+
+- `pg:join/3` (Scope, Group, Pid | [Pid]) -- add local pid(s); the host's
+  `ensure_local` rejects non-local pids as `badarg` (OTP `ensure_local/1`).
+- `pg:leave/3` -- remove local pid(s); returns `ok` or `not_joined` (OTP).
+- `pg:monitor_scope/1` -- subscribe to every group; returns `{Ref, #{Group =>
+  [Pid]}}`.
+- `pg:monitor/2` -- subscribe to one group; returns `{Ref, [Pid]}`.
+- `pg:demonitor/2` -- cancel a subscription; returns `ok | false`.
+- `pg:get_members/2` / `get_local_members/2` / `which_groups/1` (host-backed)
+  -- return the **merged overlay** (local + every connected peer's
+  contribution), which is what OTP's `get_members` reflects.
+
+### Cross-node wiring (C7)
+
+The pg scope is a registered process; cross-node sync rides over DREAM's
+distribution as a REG_SEND to the scope name on the peer (NOT the host's own
+Mode-A erly node, which has no transport):
+
+- **Scope registration + `enable_peer_broadcast`:** at host start, C7's wiring
+  registers the scope name -> the `SupervisedPgHost` process pid in the
+  `ProcessTable` and calls `PgHostHandle::enable_peer_broadcast`.
+- **Inbound:** an inbound REG_SEND to the scope name is resolved by
+  `dreamvm_distribution::router` to the host process and delivered to its
+  mailbox; `SupervisedPgHost::handle_message` converts the DREAM term to ETF
+  and feeds it into `PgHost::handle_peer_message` (the discover / local_data /
+  update state machine). Proven end to end in
+  `dreamvm-node/tests/pg_host_wiring.rs`.
+- **Outbound:** `DreamNode::send_pg_protocol` (single-peer) and `broadcast`
+  (fan-out) flush a REG_SEND to the scope name on a peer -- the leg the host's
+  protocol messages ride. The outbound test in `pg_host_wiring.rs` proves a
+  REG_SEND to the scope name reaches a real erly peer over the wire.
+- **Peer lifecycle:** `DreamNode` (L9) owns an optional `PgHostHandle` and
+  drives `peer_connected` on dial/accept and `peer_disconnected` on nodedown
+  (the C4 seam), downward L9 -> L8.
+
+### Deferred to G1 (engineering reason, not "later")
+
+- **Full two-live-DREAM-node convergence over the socket.** The host's
+  *self-initiated* outbound sends (its `on_discover` reply, `broadcast_update`
+  fan-out) are produced *inside* `PgHost` via its Mode-A erly `node.send`,
+  which has no transport, and `erly-pg-host-tokio`'s protocol *encoders* are
+  private to that crate (only `decode_peer_message` is exported). So DREAM
+  cannot capture or re-encode those self-initiated terms without an erly hook
+  (a peer-outbound seam on the host node). C7 proves both legs DREAM owns
+  (inbound REG_SEND -> `handle_peer_message`; outbound REG_SEND -> peer) and
+  the merged-overlay reads; the full 3-node acceptance (a join on node A
+  observed in `get_members` on node B over the socket) is G1's harness, which
+  also exercises the erly outbound seam once it lands. Engineering reason: the
+  missing piece is an upstream erly capability, not DREAM wiring, and the
+  acceptance harness is the right place to assert the live round-trip.
 - **Differential oracle**: committed at `tests/oracles/pg_oracle.toml`,
   spot-checked by `cargo xtask gen-pg-oracle` against a live single-node pg
   scope on the pinned OTP. OTP's `pg` is a local-ETS module, so one node fully
