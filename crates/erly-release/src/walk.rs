@@ -22,14 +22,30 @@
 //! lib/<App>-<Vsn>/ebin/<App>.app            -> app_file_bytes
 //! lib/<App>-<Vsn>/ebin/<App>.appup          -> appup_bytes
 //! lib/<App>-<Vsn>/<other>                   -> extras (per app)
+//! releases/<RelName>.rel                    -> extras (top-level .rel copy)
 //! releases/<RelVsn>/<Name>.rel              -> parsed .rel
-//! releases/<RelVsn>/<Name>.script           -> script_bytes
 //! releases/<RelVsn>/start.boot              -> boot_bytes
 //! releases/<RelVsn>/relup                   -> relup_bytes
 //! releases/<RelVsn>/sys.config              -> sys_config_bytes
+//! releases/<RelVsn>/sys.config.src          -> sys_config_bytes
 //! releases/<RelVsn>/vm.args                 -> vm_args_bytes
 //! (anything else)                           -> extras (release level)
 //! ```
+//!
+//! OTP's `systools_make.erl` writes the `.rel` file to two places:
+//! `releases/<RelName>.rel` (top level) and `releases/<RelVsn>/<RelName>.rel`
+//! (under the version directory).  The top-level copy goes to `extras` so the
+//! versioned copy is the canonical parsed `.rel`.
+//!
+//! `sys.config.src` is a first-class OTP concept: `systools_make.erl` checks
+//! for `sys.config.src` FIRST and ships it in the tarball when present; the
+//! crate treats both names as occupying the same `sys_config_bytes` slot
+//! (the runtime sees one or the other, never both).
+//!
+//! The `script_bytes` field accepts a `.script` entry if a non-OTP tool
+//! includes one, but `systools:make_tar` does NOT write `.script` files to the
+//! tarball -- only the binary `start.boot` is included.  Callers using the
+//! standard OTP toolchain should expect `script_bytes` to always be `None`.
 //!
 //! Path traversal (`..` segments or absolute paths) is always rejected.
 
@@ -340,11 +356,13 @@ impl TarWalker {
                 }
                 self.relup_entry = Some((full_path.to_owned(), offset, len));
             }
-            // `sys.config.src` is rebar3's compile-time-substitution variant of
-            // `sys.config`. Both occupy the same role in the release; treating
-            // them as the same slot matches what consumers expect (the runtime
-            // sees one or the other, never both -- shipping both is a build
-            // misconfiguration that surfaces here as DuplicatePath).
+            // `sys.config.src` is a first-class OTP concept: `systools_make.erl`
+            // checks for `sys.config.src` FIRST (see `add_system_files/4`,
+            // OTP's `lib/sasl/src/systools_make.erl`). Both names occupy the
+            // same role in the release; treating them as the same slot matches
+            // what consumers expect (the runtime sees one or the other, never
+            // both -- shipping both is a build misconfiguration that surfaces
+            // here as DuplicatePath).
             [filename] if *filename == "sys.config" || *filename == "sys.config.src" => {
                 if let Some((ref prev_path, _, _)) = self.sys_config_entry {
                     return Err(ReleaseError::DuplicatePath {

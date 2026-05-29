@@ -39,7 +39,12 @@ pub struct Release<'a> {
     pub applications: BTreeMap<Atom, ApplicationDir<'a>>,
     /// Raw bytes of the `relup` file, if present.
     pub relup_bytes: Option<&'a [u8]>,
-    /// Raw bytes of the boot script source (`.script`), if present.
+    /// Raw bytes of a `.script` file, if present.
+    ///
+    /// `systools:make_tar` does NOT include `.script` files in OTP release
+    /// tarballs -- only the binary `start.boot` is written.  This field is
+    /// populated when a non-OTP tool includes a `.script` entry; callers using
+    /// the standard OTP toolchain should expect this to always be `None`.
     pub script_bytes: Option<&'a [u8]>,
     /// Raw bytes of the compiled boot file (`.boot`), if present.
     pub boot_bytes: Option<&'a [u8]>,
