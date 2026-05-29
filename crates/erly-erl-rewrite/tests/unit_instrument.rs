@@ -1271,3 +1271,237 @@ fn every_branch_lc_filter_case_is_instrumented() {
         "expected branch bumps inside the filter case arms (>=2), got {inside_bumps}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// EveryLine line-0 (compiler-generated) expressions get a bump
+// ---------------------------------------------------------------------------
+
+/// OTP's munge_body (sys_coverage.erl:297-311) bumps every new line including
+/// line 0; line 0 marks compiler-generated expressions. EveryLine must not
+/// skip them.
+#[test]
+fn every_line_bumps_line_zero_expression() {
+    // f() -> <expr@0>, <expr@5>.
+    let stmts = vec![expr_at(0), expr_at(5)];
+    let module = single_body_module(1, stmts);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![(0, 0), (1, 5)],
+        "line-0 expression must receive a bump (no `line > 0` guard): {seen:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// EveryLine recurses into `catch` argument
+// ---------------------------------------------------------------------------
+
+/// OTP's munge_expr recurses into the catch argument (sys_coverage.erl:504-506).
+/// A `case` nested in a `catch` must get its arm bodies instrumented.
+#[test]
+fn every_line_descends_into_catch_argument() {
+    // f() -> catch case X of a -> b end.   (catch@2, case@2, arm body@3)
+    let inner_case = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }),
+        clauses: vec![Clause {
+            patterns: vec![Expr::Atom {
+                value: "a".parse::<Atom>().unwrap(),
+                anno: Anno::new(3),
+            }],
+            guards: vec![],
+            body: vec![Expr::Atom {
+                value: "b".parse::<Atom>().unwrap(),
+                anno: Anno::new(3),
+            }],
+            anno: Anno::new(3),
+        }],
+        anno: Anno::new(2),
+    };
+    let catch = Expr::Catch {
+        expr: Box::new(inner_case),
+        anno: Anno::new(2),
+    };
+    let module = single_body_module(1, vec![catch]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    let lines: Vec<u32> = seen.iter().map(|(_, l)| *l).collect();
+    assert!(
+        lines.contains(&3),
+        "the case arm body inside `catch` must get a line-3 bump: {seen:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// EveryLine recurses into `receive ... after` timeout expression
+// ---------------------------------------------------------------------------
+
+/// OTP's munge_expr for receive descends into the timeout expression
+/// (sys_coverage.erl:541-546). A `case` in the timeout expr must be
+/// instrumented.
+#[test]
+fn every_line_descends_into_receive_timeout_expr() {
+    // f() ->
+    //   receive
+    //     msg -> got
+    //   after (case X of a -> 1 end) ->   % case@4, arm body@5
+    //     timed_out
+    //   end.
+    let timeout_case = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(4),
+        }),
+        clauses: vec![Clause {
+            patterns: vec![Expr::Atom {
+                value: "a".parse::<Atom>().unwrap(),
+                anno: Anno::new(5),
+            }],
+            guards: vec![],
+            body: vec![Expr::Integer {
+                value: 1,
+                anno: Anno::new(5),
+            }],
+            anno: Anno::new(5),
+        }],
+        anno: Anno::new(4),
+    };
+    let recv = Expr::Receive {
+        clauses: vec![Clause {
+            patterns: vec![Expr::Atom {
+                value: "msg".parse::<Atom>().unwrap(),
+                anno: Anno::new(3),
+            }],
+            guards: vec![],
+            body: vec![Expr::Atom {
+                value: "got".parse::<Atom>().unwrap(),
+                anno: Anno::new(3),
+            }],
+            anno: Anno::new(3),
+        }],
+        after_clause: Some(erly_erl_ast::ReceiveAfter {
+            timeout: Box::new(timeout_case),
+            body: vec![Expr::Atom {
+                value: "timed_out".parse::<Atom>().unwrap(),
+                anno: Anno::new(6),
+            }],
+            anno: Anno::new(6),
+        }),
+        anno: Anno::new(2),
+    };
+    let module = single_body_module(1, vec![recv]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    let lines: Vec<u32> = seen.iter().map(|(_, l)| *l).collect();
+    assert!(
+        lines.contains(&5),
+        "the case arm body inside the receive timeout expr must get a line-5 bump: {seen:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// EveryLine wraps the comprehension head so its own line gets a bump
+// ---------------------------------------------------------------------------
+
+/// OTP wraps the comprehension head in `?BLOCK1` (sys_coverage.erl:624), which
+/// triggers a line bump for the head expression's own source line. erly must
+/// emit that head-line bump.
+#[test]
+fn every_line_comprehension_head_gets_line_bump() {
+    // f(L) -> [ X + 1     % head X+1 on line 7 (distinct from the Lc/generator
+    //           || X <- L ].   line 2) so the line-7 bump can ONLY come from
+    //                          the head-block wrap, not the outer Lc line bump.
+    let head = Expr::BinOp {
+        op: erly_erl_ast::BinOpKind::Add,
+        left: Box::new(Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(7),
+        }),
+        right: Box::new(Expr::Integer {
+            value: 1,
+            anno: Anno::new(7),
+        }),
+        anno: Anno::new(7),
+    };
+    let lc = Expr::Lc {
+        elements: vec![head],
+        qualifiers: vec![Qualifier::Generate {
+            strict: false,
+            pattern: Box::new(Expr::Var {
+                name: "X".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            expr: Box::new(Expr::Var {
+                name: "L".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            anno: Anno::new(2),
+        }],
+        anno: Anno::new(2),
+    };
+    let module = single_body_module(1, vec![lc]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let result = pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    let lines: Vec<u32> = seen.iter().map(|(_, l)| *l).collect();
+    assert!(
+        lines.contains(&7),
+        "the comprehension head's own line (7) must get a bump: {seen:?}"
+    );
+
+    // Structural: the head is now a block whose body starts with a bump.
+    // The outer clause body also gets a line bump prepended for the Lc
+    // expression, so locate the Lc rather than assuming an index.
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    let lc = body
+        .iter()
+        .find(|e| matches!(e, Expr::Lc { .. }))
+        .expect("an Lc must remain in the body");
+    match lc {
+        Expr::Lc { elements, .. } => match &elements[0] {
+            Expr::Block {
+                body: head_body, ..
+            } => {
+                assert!(
+                    is_remote_call(&head_body[0], "t", "bump"),
+                    "wrapped head block must start with a bump call"
+                );
+            }
+            other => panic!("comprehension head must be block-wrapped, got {other:?}"),
+        },
+        _ => unreachable!("matched Lc above"),
+    }
+}

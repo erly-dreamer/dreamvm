@@ -704,7 +704,11 @@ fn instrument_body_every_line(
     let mut out = Vec::with_capacity(exprs.len() * 2);
     for expr in exprs {
         let line = expr.anno().line;
-        if line > 0 && seen_lines.insert(line) {
+        // No `line > 0` guard: OTP's munge_body (sys_coverage.erl:297-311)
+        // bumps every new line including 0. Line 0 marks compiler-generated
+        // expressions (e.g. the ?BLOCK macro uses erl_anno:new(0)), and OTP
+        // gives them coverage too.
+        if seen_lines.insert(line) {
             // First occurrence of this line in the current sequence.
             let ctx = InstrumentContext {
                 module: module.clone(),
@@ -796,6 +800,19 @@ fn instrument_expr_every_line(
             )?;
             let after_clause = after_clause
                 .map(|ra| {
+                    // OTP's munge_expr for `{'receive',_,Clauses,Expr,Body}`
+                    // descends into the timeout expression `Expr` via munge_expr
+                    // (sys_coverage.erl:541-546), reaching any body-bearing
+                    // sub-construct on a different line, before munging the body.
+                    let timeout = Box::new(instrument_expr_every_line(
+                        *ra.timeout,
+                        bump,
+                        module,
+                        function,
+                        arity,
+                        clause_index,
+                        site_counter,
+                    )?);
                     let body = instrument_body_every_line(
                         ra.body,
                         bump,
@@ -806,7 +823,11 @@ fn instrument_expr_every_line(
                         site_counter,
                         &mut HashSet::new(),
                     )?;
-                    Ok::<ReceiveAfter, RewriteError>(ReceiveAfter { body, ..ra })
+                    Ok::<ReceiveAfter, RewriteError>(ReceiveAfter {
+                        timeout,
+                        body,
+                        ..ra
+                    })
                 })
                 .transpose()?;
             Ok(Expr::Receive {
@@ -950,15 +971,23 @@ fn instrument_expr_every_line(
             qualifiers,
             anno,
         } => {
-            let elements = instrument_exprs_every_line(
-                elements,
-                bump,
-                module,
-                function,
-                arity,
-                clause_index,
-                site_counter,
-            )?;
+            // OTP wraps the comprehension head in `?BLOCK1` so the head's own
+            // source line gets a bump (sys_coverage.erl:624). Each result
+            // element is a head expression.
+            let elements = elements
+                .into_iter()
+                .map(|e| {
+                    instrument_comprehension_head(
+                        e,
+                        bump,
+                        module,
+                        function,
+                        arity,
+                        clause_index,
+                        site_counter,
+                    )
+                })
+                .collect::<Result<Vec<_>, RewriteError>>()?;
             let qualifiers = instrument_qualifiers_every_line(
                 qualifiers,
                 bump,
@@ -979,7 +1008,9 @@ fn instrument_expr_every_line(
             qualifiers,
             anno,
         } => {
-            let element = Box::new(instrument_expr_every_line(
+            // Head wrapped in `?BLOCK1` for a head-line bump (see Lc above);
+            // OTP's munge_expr for `bc` calls `munge_expr(?BLOCK1(Expr))`.
+            let element = Box::new(instrument_comprehension_head(
                 *element,
                 bump,
                 module,
@@ -1008,11 +1039,14 @@ fn instrument_expr_every_line(
             qualifiers,
             anno,
         } => {
+            // OTP's munge_comprehension for a map head wraps BOTH the key and
+            // the value in `?BLOCK` so each gets a head-line bump
+            // (sys_coverage.erl: `munge_comprehension({map_field_assoc,...})`).
             let entries = entries
                 .into_iter()
                 .map(|e| {
                     Ok(MapEntry {
-                        key: instrument_expr_every_line(
+                        key: instrument_comprehension_head(
                             e.key,
                             bump,
                             module,
@@ -1021,7 +1055,7 @@ fn instrument_expr_every_line(
                             clause_index,
                             site_counter,
                         )?,
-                        value: instrument_expr_every_line(
+                        value: instrument_comprehension_head(
                             e.value,
                             bump,
                             module,
@@ -1049,6 +1083,22 @@ fn instrument_expr_every_line(
                 qualifiers,
                 anno,
             })
+        }
+        // `catch Expr`: OTP's munge_expr recurses into the caught expression
+        // (sys_coverage.erl:504-506: munge_expr({'catch',Anno,Expr}, ...) ->
+        // munge_expr(Expr, ...)), so any body-bearing construct nested inside
+        // the catch argument (a case, if, begin..end, try) gets instrumented.
+        Expr::Catch { expr: inner, anno } => {
+            let inner = Box::new(instrument_expr_every_line(
+                *inner,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            Ok(Expr::Catch { expr: inner, anno })
         }
         // All other expressions: pass through.
         other => Ok(other),
@@ -1200,25 +1250,44 @@ fn instrument_qualifiers_every_line(
         .collect()
 }
 
-/// Apply [`instrument_expr_every_line`] to each expression in `exprs`.
+/// Wrap a comprehension head expression in a block so its own source line
+/// receives a line bump, mirroring OTP's `?BLOCK1` wrapping in
+/// `munge_comprehension` (sys_coverage.erl:624, macro at 66-72).
 ///
-/// Unlike [`instrument_body_every_line`] this does NOT treat the slice as a
-/// statement sequence and does NOT emit per-line bumps at this level; it
-/// descends into the sub-expressions' body-bearing children only.
+/// `?BLOCK1(Expr)` leaves an existing block untouched and otherwise wraps the
+/// expression as `{block, erl_anno:new(0), [Expr]}`; the wrapped body is then
+/// run through `munge_body`, which prepends a bump for the head's line and
+/// recurses into nested body-bearing constructs. We do the same: feed a
+/// single-element body through [`instrument_body_every_line`] (fresh
+/// `seen_lines`), and re-use an existing block's body in place rather than
+/// double-wrapping. The block carries line 0 (the macro's `erl_anno:new(0)`);
+/// the bump line comes from the head expression itself, read inside
+/// `instrument_body_every_line`.
 #[allow(clippy::too_many_arguments)]
-fn instrument_exprs_every_line(
-    exprs: Vec<Expr>,
+fn instrument_comprehension_head(
+    head: Expr,
     bump: &BumpCall,
     module: &Atom,
     function: &Atom,
     arity: u32,
     clause_index: u32,
     site_counter: &mut u32,
-) -> Result<Vec<Expr>, RewriteError> {
-    exprs
-        .into_iter()
-        .map(|e| {
-            instrument_expr_every_line(e, bump, module, function, arity, clause_index, site_counter)
-        })
-        .collect()
+) -> Result<Expr, RewriteError> {
+    // `?BLOCK1`: an existing block is reused (its body munged); a non-block is
+    // wrapped in a fresh block at line 0.
+    let (body, anno) = match head {
+        Expr::Block { body, anno } => (body, anno),
+        other => (vec![other], Anno::new(0)),
+    };
+    let body = instrument_body_every_line(
+        body,
+        bump,
+        module,
+        function,
+        arity,
+        clause_index,
+        site_counter,
+        &mut HashSet::new(),
+    )?;
+    Ok(Expr::Block { body, anno })
 }

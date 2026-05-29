@@ -247,17 +247,23 @@ impl Uninstrument {
                 elements,
                 qualifiers,
                 anno,
-            } => Ok(Expr::Lc {
-                elements: self.uninstrument_exprs(elements, func)?,
-                qualifiers: self.uninstrument_qualifiers(qualifiers, func)?,
-                anno,
-            }),
+            } => {
+                let elements = elements
+                    .into_iter()
+                    .map(|e| self.uninstrument_comprehension_head(e, func))
+                    .collect::<Result<Vec<_>, RewriteError>>()?;
+                Ok(Expr::Lc {
+                    elements,
+                    qualifiers: self.uninstrument_qualifiers(qualifiers, func)?,
+                    anno,
+                })
+            }
             Expr::Bc {
                 element,
                 qualifiers,
                 anno,
             } => Ok(Expr::Bc {
-                element: Box::new(self.uninstrument_expr(*element, func)?),
+                element: Box::new(self.uninstrument_comprehension_head(*element, func)?),
                 qualifiers: self.uninstrument_qualifiers(qualifiers, func)?,
                 anno,
             }),
@@ -271,8 +277,8 @@ impl Uninstrument {
                     .map(|e| {
                         Ok(erly_erl_ast::MapEntry {
                             kind: e.kind,
-                            key: self.uninstrument_expr(e.key, func)?,
-                            value: self.uninstrument_expr(e.value, func)?,
+                            key: self.uninstrument_comprehension_head(e.key, func)?,
+                            value: self.uninstrument_comprehension_head(e.value, func)?,
                             anno: e.anno,
                         })
                     })
@@ -286,17 +292,6 @@ impl Uninstrument {
             // Pass through all other variants unchanged.
             other => Ok(other),
         }
-    }
-
-    fn uninstrument_exprs(
-        &self,
-        exprs: Vec<Expr>,
-        func: &FunctionRef,
-    ) -> Result<Vec<Expr>, RewriteError> {
-        exprs
-            .into_iter()
-            .map(|e| self.uninstrument_expr(e, func))
-            .collect()
     }
 
     fn uninstrument_qualifiers(
@@ -360,6 +355,37 @@ impl Uninstrument {
                 expr: Box::new(self.uninstrument_expr(*expr, func)?),
                 anno,
             }),
+        }
+    }
+
+    /// Invert [`instrument_comprehension_head`]: Instrument wraps a
+    /// comprehension head in a `?BLOCK1` block (line 0 for a non-block head)
+    /// so the head's line gets a bump. Strip the bumps and unwrap our synthetic
+    /// wrapper back to the bare head expression.
+    ///
+    /// A user-authored `begin ... end` head carries a real source line, so we
+    /// only unwrap the line-0 single-expr block that Instrument introduces; a
+    /// genuine block is left as a block (with bumps stripped) to preserve the
+    /// round-trip in both directions.
+    fn uninstrument_comprehension_head(
+        &self,
+        head: Expr,
+        func: &FunctionRef,
+    ) -> Result<Expr, RewriteError> {
+        match head {
+            Expr::Block { body, anno } => {
+                let body = self.remove_bumps(body, func, &anno)?;
+                // Our `?BLOCK1` wrapper for a non-block head is a line-0,
+                // single-expression block. Unwrap exactly that shape.
+                if anno.line == 0 && body.len() == 1 {
+                    Ok(body.into_iter().next().expect("len checked == 1"))
+                } else {
+                    Ok(Expr::Block { body, anno })
+                }
+            }
+            // Head was already a non-block expression that Instrument wrapped;
+            // but if for some reason it is not a block here, recurse normally.
+            other => self.uninstrument_expr(other, func),
         }
     }
 
