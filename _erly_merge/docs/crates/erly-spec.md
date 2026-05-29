@@ -137,6 +137,10 @@ spec database.
 ```text
 pub fn print_spec_db(db: &SpecDb) -> String;
 pub fn print_spec(spec: &Spec) -> String;
+/// Like `print_spec` but qualifies the function with `M:` when the
+/// spec's module differs from `home`. Produces `M:F/Arity` for remote
+/// specs, `F/Arity` for local specs.
+pub fn print_spec_in_module(spec: &Spec, home: &ModuleRef) -> String;
 pub fn print_type_decl(t: &TypeDecl) -> String;
 pub fn print_callback(c: &Callback) -> String;
 pub fn print_type_expr(t: &TypeExpr) -> String;
