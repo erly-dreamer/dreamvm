@@ -537,3 +537,71 @@ fn type_test_filter_is_not_touched() {
     let result = desugar_filter(filter);
     assert_eq!(result, expected, "type-test filter must pass through");
 }
+
+// ---------------------------------------------------------------------------
+// Generated case + sub-nodes carry the LEFT operand's annotation
+// ---------------------------------------------------------------------------
+
+/// OTP's bool_switch (sys_coverage.erl:198-210) sets `Anno = element(2, E)`
+/// where `E` is the expanded LEFT operand, then uses that `Anno` for the case
+/// node and every clause / sub-expression. The BinOp operator's own anno is
+/// explicitly unused (`{op,_Anno,...}`). When the left operand and the
+/// operator sit on different source lines, the generated nodes must point at
+/// the left operand's line, not the operator's.
+#[test]
+fn generated_nodes_carry_left_operand_anno() {
+    // Left operand on line 5; BinOp operator on line 9.
+    let left = Expr::Atom {
+        value: "true".parse::<Atom>().unwrap(),
+        anno: Anno::new(5),
+    };
+    let right = Expr::Atom {
+        value: "true".parse::<Atom>().unwrap(),
+        anno: Anno::new(7),
+    };
+    let op = Expr::BinOp {
+        op: BinOpKind::AndAlso,
+        left: Box::new(left),
+        right: Box::new(right),
+        anno: Anno::new(9),
+    };
+    let module = simple_module(vec![op]);
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    let body = first_body(&result);
+    match &body[0] {
+        Expr::Case { clauses, anno, .. } => {
+            assert_eq!(anno.line, 5, "case node carries the left operand's line");
+            // Clause 1 (true) and clause 2 (false) annotations.
+            assert_eq!(clauses[0].anno.line, 5, "true-clause anno is the left line");
+            assert_eq!(
+                clauses[1].anno.line, 5,
+                "false-clause anno is the left line"
+            );
+            // Clause 3 (badarg) anno: left line + generated.
+            assert_eq!(
+                clauses[2].anno.line, 5,
+                "badarg-clause anno is the left line"
+            );
+            assert!(
+                clauses[2].anno.generated,
+                "badarg clause is compiler-generated"
+            );
+            // Generated false-arm body atom.
+            assert_eq!(
+                expr_anno(&clauses[1].body[0]).line,
+                5,
+                "generated false atom carries the left line"
+            );
+            // erlang:error call sub-nodes carry the left line.
+            let mut annos = Vec::new();
+            all_sub_expr_annos(&clauses[2].body, &mut annos);
+            for a in &annos {
+                assert_eq!(
+                    a.line, 5,
+                    "every generated badarg sub-node carries the left line"
+                );
+            }
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}

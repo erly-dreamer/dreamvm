@@ -27,7 +27,7 @@
 
 use std::collections::HashSet;
 
-use erly_erl_ast::{Anno, BinOpKind, Clause, Expr, Form, Module, Qualifier};
+use erly_erl_ast::{BinOpKind, Clause, Expr, Form, Module, Qualifier};
 use erly_symbols::Atom;
 
 use crate::error::RewriteError;
@@ -82,7 +82,10 @@ impl DesugarBooleanOps {
                 op: op @ (BinOpKind::AndAlso | BinOpKind::OrElse),
                 left,
                 right,
-                anno,
+                // The operator's own anno is unused; OTP's bool_switch derives
+                // the annotation for the whole generated switch from the LEFT
+                // operand (`Anno = element(2, E)`, sys_coverage.erl:198).
+                anno: _,
             } => {
                 let var_name = fresh_var(all_vars, counter);
                 let var_atom: Atom = var_name.parse().expect("fresh var name is a valid atom");
@@ -90,7 +93,6 @@ impl DesugarBooleanOps {
                     op,
                     *left,
                     *right,
-                    anno,
                     var_atom,
                     self.error_on_non_boolean,
                 ))
@@ -108,12 +110,13 @@ fn desugar_bool_op(
     op: BinOpKind,
     left: Expr,
     right: Expr,
-    anno: Anno,
     var: Atom,
     error_on_non_boolean: bool,
 ) -> Expr {
-    // The anno for synthetic nodes inherits from the original operator anno.
-    let a = anno.clone();
+    // OTP's bool_switch uses `Anno = element(2, E)` -- the LEFT operand's
+    // annotation -- for the case node and every generated clause / sub-node
+    // (sys_coverage.erl:198-210). The operator's own anno is discarded.
+    let a = left.anno().clone();
 
     let true_atom = || Expr::Atom {
         value: "true".parse().expect("static atom"),
@@ -203,7 +206,7 @@ fn desugar_bool_op(
     Expr::Case {
         subject: Box::new(left),
         clauses,
-        anno,
+        anno: a,
     }
 }
 
