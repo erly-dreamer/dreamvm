@@ -4,6 +4,13 @@
 //! an exception. This matches OTP's contract: guard BIFs that perform type
 //! tests always return a boolean and cannot raise.
 //!
+//! ## Single source of truth
+//!
+//! The predicate logic lives in `Term::is_*` helpers on `dreamvm-term`.
+//! These BIF bodies delegate to those helpers so the ETS match-spec evaluator
+//! (`eval_guard`) and these BIFs always agree. Adding a new `Repr` variant
+//! requires updating only the `Term::is_*` helper, not both sites.
+//!
 //! ## OTP sources
 //!
 //! - `erts/emulator/beam/erl_bif_op.c` lines 133-155 (`is_atom_1`,
@@ -14,7 +21,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 /// Reduction cost for type-test BIFs.
 ///
@@ -79,5 +86,5 @@ pub fn bif_is_integer(term: Term) -> Result<Term, Exception> {
 /// OTP source: `erl_bif_op.c` line 133 (`is_atom_1`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_atom", arity = 1, cost = 1)]
 pub fn bif_is_atom(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(matches!(&term.0, Repr::Atom(_))))
+    Ok(bool_term(term.is_atom()))
 }

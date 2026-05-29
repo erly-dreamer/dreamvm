@@ -136,6 +136,30 @@ is deferred.
   effects) defers to v0.5 alongside the full DMC opcode set. Engineering reason:
   implement what the acceptance test exercises; validate the design before
   building out the full evaluator.
+- **`Guard::IsBinary` vs OTP bitstring semantics.** `IsBinary` currently tests
+  `Repr::Binary`, which is byte-granular. OTP's `is_binary/1` returns `false`
+  for non-byte-aligned bitstrings; `is_bitstring/1` is the superset. Both the
+  ETS guard and `Term::is_binary()` agree today because DREAM has no sub-byte
+  `Repr` for bitstrings yet. When the bitstring / sub-binary repr lands (v0.5+
+  GC binary rework), both `Guard::IsBinary` and `Guard::IsBitstring` (new) need
+  separate handling against the byte-alignment flag. Deferred -- no sub-byte
+  bitstring repr exists yet.
+- **`eval_expr` error model: Var and Element both default to Nil on miss.**
+  `eval_expr` defaults `Expr::Var(n)` to `Nil` when `n` is out of bounds
+  (unbound `$N`), and defaults `Expr::Element(n, _)` to `Nil` when the tuple
+  index is out of range or the inner value is not a tuple. Both paths silently
+  yield `Nil` instead of propagating a guard failure. Affected sites: `Var`,
+  `Element` (index out of range), and `Element` (inner not-a-tuple). The OTP
+  match-spec evaluator raises a guard exception at these sites
+  (`erl_db_util.c::db_prog_match` error handling). Deferred: the v0.4 guard
+  subset never produces out-of-bounds `$N` in correct specs, and the Phoenix.PubSub
+  acceptance test does not exercise this path. Fix when the full DMC opcode set
+  lands at v0.5.
+- **`eval_guard` ordering comparators (Lt/Gt/Le/Ge) clone per side per row.**
+  Each of `Lt`, `Gt`, `Le`, `Ge` calls `eval_expr` which returns an owned `Term`
+  clone for each operand. On a large `select` over a table with many rows this
+  is O(rows) allocations per comparator per row. Profile when select is
+  benchmarked at Z4 (the criterion perf chunk); optimise if hot.
 - **CATree backend**: requires per-key sharding + lock-free reads; v0.5
   optimisation once the concurrent scheduler and benchmarks surface contention.
   Decision at A3 chunk start: neither `crossbeam-skiplist` nor `parking_lot`
@@ -256,7 +280,11 @@ is deferred.
   `update_element` keypos/bag restrictions; `update_counter` warp semantics;
   `foldl`/`foldr` ordering on `ordered_set`.
   Unit tests in `src/table.rs` (21 tests) + `src/registry.rs` (48 tests) +
-  `src/match_spec.rs` (24 tests) + `src/owner_exit.rs` (3 tests) = 96 unit tests.
+  `src/match_spec.rs` (33 tests) + `src/owner_exit.rs` (3 tests) = 105 unit tests.
+  The match_spec suite grew at the type-test dedup pass (task #60): added
+  `is_integer`/`is_number` BigInt coverage tests (the #57 regression guards)
+  plus guard/BIF agreement tests for all type-test guard forms, on top of the
+  match-spec correctness vectors.
 - **Real fixtures**: OTP-behaviour and Phoenix.PubSub `.beam` files that use ETS
   (deferred to G1 acceptance chunk).
 

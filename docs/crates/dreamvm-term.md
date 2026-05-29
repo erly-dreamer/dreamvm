@@ -112,6 +112,25 @@ canonical identity remains in erly.
   `Term::as_match_context()`, and `Term::as_match_context_mut()`. These
   back binary pattern matching (`Term::binary` materialises extracted
   sub-binaries; `Term::int` builds extracted integers).
+- **Type-test predicates (single source of truth, task #60):** a full set of
+  `Term::is_*` helpers that mirror the `erlang:is_*/1` BIF semantics exactly.
+  Added at the task-60 type-test-dedup pass. Both the `erlang:is_*/1` BIF bodies
+  (`dreamvm-bif-erlang/src/type_tests.rs`) and the ETS match-spec `eval_guard`
+  (`dreamvm-ets/src/match_spec.rs`) delegate to these helpers. A new `Repr`
+  variant requires updating the helpers only, not both sites.
+
+  Full set: `is_integer()` (Int|BigInt), `is_number()` (Int|BigInt|Float),
+  `is_float()`, `is_atom()`, `is_binary()`, `is_list()` (Nil|Cons),
+  `is_tuple()`, `is_map()`, `is_pid()`, `is_reference()`, `is_port()`,
+  `is_function()`. Plus the pre-existing `is_bigint()` (internal), `is_fun()`
+  (alias for `is_function()`), `is_resource()` (internal/DREAM-additive),
+  `is_non_value()` (sentinel check).
+
+  `Term::bigint()` now carries a `debug_assert!` that the value is genuinely
+  outside i64 range, catching any caller that bypasses the eager-demote logic.
+  Without the invariant a non-normalised `BigInt(5)` would cmp-equal but not
+  eq-equal to `Int(5)`, silently breaking the `Ord` contract and all three
+  comparison paths (`=:=`, `==`, ETS guards).
 
 ### Binary match context (v0.5 A1)
 

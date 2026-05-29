@@ -623,37 +623,21 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         Guard::Gt(a, b) => Some(eval_expr(a, obj, bindings) > eval_expr(b, obj, bindings)),
         Guard::Le(a, b) => Some(eval_expr(a, obj, bindings) <= eval_expr(b, obj, bindings)),
         Guard::Ge(a, b) => Some(eval_expr(a, obj, bindings) >= eval_expr(b, obj, bindings)),
-        // `is_integer` is true for any integer, including bignums. DREAM's
-        // eager-demote invariant means `Repr::BigInt` only ever holds values
-        // outside i64 range, so both arms are required. OTP: match-spec
-        // `is_integer` (`erl_db_util.c` matchIsInteger -> `is_integer(term)`)
-        // is true for both small and big integers; verified live on OTP 28.3
-        // (`is_integer(1 bsl 65)` is `true`).
-        Guard::IsInteger(e) => Some(matches!(
-            eval_expr(e, obj, bindings).0,
-            Repr::Int(_) | Repr::BigInt(_)
-        )),
-        Guard::IsAtom(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Atom(_))),
-        Guard::IsFloat(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Float(_))),
-        Guard::IsList(e) => {
-            let v = eval_expr(e, obj, bindings);
-            Some(matches!(v.0, Repr::Nil | Repr::Cons(_)))
-        }
-        Guard::IsTuple(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Tuple(_))),
-        Guard::IsBinary(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Binary(_))),
-        Guard::IsPid(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Pid(_))),
-        // `is_number` is true for any integer (small or big) or float. Same
-        // eager-demote reasoning as `is_integer`: `Repr::BigInt` must be
-        // included or stored bignums diverge. OTP: match-spec `is_number`
-        // (`erl_db_util.c` matchIsNumber -> `is_number(term)`); verified live
-        // on OTP 28.3 (`is_number(1 bsl 65)` is `true`).
-        Guard::IsNumber(e) => {
-            let v = eval_expr(e, obj, bindings);
-            Some(matches!(
-                v.0,
-                Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_)
-            ))
-        }
+        // Type-test guards delegate to Term::is_* helpers -- the single source
+        // of truth for type predicates, shared with the erlang:is_*/1 BIFs
+        // (task #60). is_integer/is_number include Repr::BigInt (the #57
+        // regression fix): OTP match-spec is_integer/is_number are true for
+        // bignums; verified live on OTP 28.3 (`is_integer(1 bsl 65)` is `true`).
+        // A future Repr variant only needs handling in Term::is_*, not here
+        // AND in type_tests.rs.
+        Guard::IsInteger(e) => Some(eval_expr(e, obj, bindings).is_integer()),
+        Guard::IsAtom(e) => Some(eval_expr(e, obj, bindings).is_atom()),
+        Guard::IsFloat(e) => Some(eval_expr(e, obj, bindings).is_float()),
+        Guard::IsList(e) => Some(eval_expr(e, obj, bindings).is_list()),
+        Guard::IsTuple(e) => Some(eval_expr(e, obj, bindings).is_tuple()),
+        Guard::IsBinary(e) => Some(eval_expr(e, obj, bindings).is_binary()),
+        Guard::IsPid(e) => Some(eval_expr(e, obj, bindings).is_pid()),
+        Guard::IsNumber(e) => Some(eval_expr(e, obj, bindings).is_number()),
         Guard::Not(inner) => eval_guard(inner, obj, bindings).map(|b| !b),
         Guard::And(a, b) => {
             let av = eval_guard(a, obj, bindings)?;
@@ -1216,5 +1200,236 @@ mod tests {
         assert!(spec.run(&tuple(vec![int(5)])).is_some());
         assert!(spec.run(&tuple(vec![int(10)])).is_some());
         assert!(spec.run(&tuple(vec![int(4)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: is_integer -- BigInt coverage (regression guard for #57)
+    //
+    // OTP's is_integer/1 returns true for both small integers (is_small) and
+    // bignums (is_big). The ETS guard must agree with the BIF on all inputs.
+    // -----------------------------------------------------------------------
+
+    fn bigint(n: num_bigint::BigInt) -> Term {
+        Term::bigint(n)
+    }
+
+    #[test]
+    fn guard_is_integer_passes_for_bigint() {
+        // is_integer must return true for Repr::BigInt, not just Repr::Int.
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_integer"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // A value guaranteed outside i64 range -- Term::bigint cannot demote it.
+        let big = bigint(num_bigint::BigInt::from(i64::MAX) + 1u64);
+        let obj = tuple(vec![big.clone()]);
+        assert!(
+            spec.run(&obj).is_some(),
+            "is_integer guard must match BigInt terms (bignum integers)"
+        );
+    }
+
+    #[test]
+    fn guard_is_number_passes_for_bigint() {
+        // is_number must return true for Repr::BigInt as well as Int and Float.
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_number"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let big = bigint(num_bigint::BigInt::from(i64::MAX) + 1u64);
+        let obj = tuple(vec![big.clone()]);
+        assert!(
+            spec.run(&obj).is_some(),
+            "is_number guard must match BigInt terms"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard/BIF agreement: each Term::is_* helper must agree with its
+    // corresponding erlang:is_*/1 BIF on all term shapes.
+    //
+    // This test is the "single source of truth" regression net: if a helper
+    // diverges from the BIF, this catches it without needing a full VM run.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ets_guard_is_integer_agrees_with_term_is_integer_on_all_shapes() {
+        let cases: &[(Term, bool)] = &[
+            (int(0), true),
+            (int(i64::MAX), true),
+            (int(i64::MIN), true),
+            // BigInt: must be true per OTP is_integer/1
+            (bigint(num_bigint::BigInt::from(i64::MAX) + 1u64), true),
+            (atom("foo"), false),
+            (Term(Repr::Float(1.0)), false),
+            (nil(), false),
+            (tuple(vec![int(1)]), false),
+        ];
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_integer"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        for (term, expected) in cases {
+            let result = spec.run(&tuple(vec![term.clone()]));
+            assert_eq!(
+                result.is_some(),
+                *expected,
+                "is_integer guard result mismatch for {:?}: expected {}, got {}",
+                term,
+                expected,
+                result.is_some()
+            );
+            // The Term::is_integer() helper must agree with the guard.
+            assert_eq!(
+                term.is_integer(),
+                *expected,
+                "Term::is_integer() disagrees with ETS guard for {:?}",
+                term
+            );
+        }
+    }
+
+    #[test]
+    fn ets_guard_is_number_agrees_with_term_is_number_on_all_shapes() {
+        let cases: &[(Term, bool)] = &[
+            (int(0), true),
+            (int(i64::MAX), true),
+            (bigint(num_bigint::BigInt::from(i64::MAX) + 1u64), true),
+            (Term(Repr::Float(1.0)), true),
+            (atom("foo"), false),
+            (nil(), false),
+            (tuple(vec![int(1)]), false),
+        ];
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_number"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        for (term, expected) in cases {
+            let result = spec.run(&tuple(vec![term.clone()]));
+            assert_eq!(
+                result.is_some(),
+                *expected,
+                "is_number guard result mismatch for {:?}: expected {}, got {}",
+                term,
+                expected,
+                result.is_some()
+            );
+            assert_eq!(
+                term.is_number(),
+                *expected,
+                "Term::is_number() disagrees with ETS guard for {:?}",
+                term
+            );
+        }
+    }
+
+    #[test]
+    fn ets_guard_is_atom_agrees_with_term_is_atom_on_all_shapes() {
+        let cases: &[(Term, bool)] = &[
+            (atom("foo"), true),
+            (atom("true"), true),
+            (int(1), false),
+            (nil(), false),
+            (tuple(vec![atom("a")]), false),
+        ];
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_atom"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        for (term, expected) in cases {
+            let result = spec.run(&tuple(vec![term.clone()]));
+            assert_eq!(result.is_some(), *expected);
+            assert_eq!(term.is_atom(), *expected);
+        }
+    }
+
+    #[test]
+    fn ets_guard_is_float_agrees_with_term_is_float_on_all_shapes() {
+        let cases: &[(Term, bool)] = &[
+            (Term(Repr::Float(1.0)), true),
+            (Term(Repr::Float(0.0)), true),
+            (int(1), false),
+            (bigint(num_bigint::BigInt::from(i64::MAX) + 1u64), false),
+            (atom("foo"), false),
+        ];
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_float"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        for (term, expected) in cases {
+            let result = spec.run(&tuple(vec![term.clone()]));
+            assert_eq!(result.is_some(), *expected);
+            assert_eq!(term.is_float(), *expected);
+        }
+    }
+
+    #[test]
+    fn ets_guard_is_list_agrees_with_term_is_list_on_all_shapes() {
+        let cases: &[(Term, bool)] = &[
+            (nil(), true),
+            (list(vec![int(1)]), true),
+            (list(vec![int(1), int(2)]), true),
+            (int(1), false),
+            (tuple(vec![int(1)]), false),
+            (atom("foo"), false),
+        ];
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_list"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        for (term, expected) in cases {
+            let result = spec.run(&tuple(vec![term.clone()]));
+            assert_eq!(result.is_some(), *expected);
+            assert_eq!(term.is_list(), *expected);
+        }
+    }
+
+    #[test]
+    fn ets_guard_is_tuple_agrees_with_term_is_tuple_on_all_shapes() {
+        let cases: &[(Term, bool)] = &[
+            (tuple(vec![]), true),
+            (tuple(vec![int(1), int(2)]), true),
+            (int(1), false),
+            (nil(), false),
+            (atom("foo"), false),
+        ];
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_tuple"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        for (term, expected) in cases {
+            let result = spec.run(&tuple(vec![term.clone()]));
+            assert_eq!(result.is_some(), *expected);
+            assert_eq!(term.is_tuple(), *expected);
+        }
+    }
+
+    #[test]
+    fn ets_guard_is_binary_agrees_with_term_is_binary_on_all_shapes() {
+        let cases: &[(Term, bool)] = &[
+            (Term(Repr::Binary(b"hello".to_vec())), true),
+            (Term(Repr::Binary(vec![])), true),
+            (int(1), false),
+            (atom("foo"), false),
+            (nil(), false),
+        ];
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_binary"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        for (term, expected) in cases {
+            let result = spec.run(&tuple(vec![term.clone()]));
+            assert_eq!(result.is_some(), *expected);
+            assert_eq!(term.is_binary(), *expected);
+        }
     }
 }
