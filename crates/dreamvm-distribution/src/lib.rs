@@ -35,13 +35,20 @@
 //!
 //! # Deferred (with engineering reasons)
 //!
-//! - Node-side accept-loop / multi-peer pool: `DistServer::bind` now registers
-//!   with EPMD (v0.5 C2 `ALIVE2_REQ`) and returns a `DistListener` that *holds*
-//!   the registration for its lifetime; visible-node mode is
-//!   `DistServer::with_visibility(true)`. The loop that repeatedly accepts peers
-//!   and folds them into a cluster pool (C3, `dreamvm-node`) still lives in the
-//!   node coordinator -- a layer-8 wire crate gets no execution loop or upward
-//!   deps; this crate only produces the `DistListener` handle as data.
+//! - Node-side accept-loop / multi-peer pool: `DistServer::bind` registers with
+//!   EPMD (v0.5 C2 `ALIVE2_REQ`) and returns a `DistListener` that *holds* the
+//!   registration for its lifetime; visible-node mode is
+//!   `DistServer::with_visibility(true)`. The accept *loop* + unified pool live
+//!   in the node coordinator (v0.5 C3, `dreamvm-node`) -- a layer-8 wire crate
+//!   gets no execution loop or upward deps. C3 added the *primitives* this crate
+//!   exposes for the coordinator to compose into a unified pool:
+//!   `DistServer::accept_peer[_with_timeout]` and `DistClient::connect_peer`
+//!   return an established `PeerConnection` *without* storing it (the coordinator
+//!   owns the single pool); `PeerConnection::{poll, send_term, send_reg,
+//!   notify_local_exit}` are the per-peer drive/send primitives; and
+//!   `DistClient::set_visibility` flips the dialer's `DFLAG_PUBLISHED` so a
+//!   visible node dials out visible. `PeerConnection` is re-exported at the crate
+//!   root.
 //! - Auto-reconnect on net_tick timeout: v0.4; no production workload forces
 //!   this at v0.3.
 //! - `nodes/0` / `node()` BIFs: no stable local name in client-only mode;
@@ -75,7 +82,7 @@ pub mod router;
 pub mod server;
 pub mod term_conv;
 
-pub use client::DistClient;
+pub use client::{DistClient, PeerConnection};
 pub use dist_link_table::{DistLinkTable, DistMonitorTable};
 pub use error::DistError;
 pub use router::{RouteOutcome, route_message};

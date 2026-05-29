@@ -1109,6 +1109,7 @@ dependencies = [
  "dreamvm-term",
  "erly-epmd-tokio",
  "erly-erldist-tokio",
+ "erly-etf",
  "erly-node-tokio",
  "erly-symbols",
  "thiserror",

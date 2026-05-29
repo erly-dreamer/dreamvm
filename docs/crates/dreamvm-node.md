@@ -3,7 +3,8 @@
 Status: ready
 Milestone: v0.3; post-v0.4 audit (forked registry removed, reverse dist exit hook,
   REG_SEND via shared ProcessTable);
-  v0.5 C2 (visible-node mode: EPMD registration + inbound acceptor)
+  v0.5 C2 (visible-node mode: EPMD registration + inbound acceptor);
+  v0.5 C3 (unified multi-peer cluster pool + accept loop)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -44,8 +45,9 @@ that hook belongs here, where the exit lifecycle (`ProcessTable`) and the
 
 ### Shipped at v0.3 (C2)
 
-- `DreamNode` struct: node name, cookie, per-peer `DistClient` pool
-  (`HashMap<String, DistClient>`, one entry at v0.3).
+- `DreamNode` struct: node name, cookie, per-peer connection pool. (Originally a
+  `HashMap<String, DistClient>`, one entry at v0.3; C3 replaced this with the
+  unified `HashMap<String, PooledPeer>` pool -- see "Added at v0.5 C3".)
 - `DreamNode::start(local_name, cookie, atom_table)` -- construct the
   coordinator (no network I/O at construction time).
 - `DreamNode::with_epmd(local_name, cookie, atom_table, epmd_addr)` -- as
@@ -86,9 +88,10 @@ crate; the L9 coordinator owns the lifecycle):
   which *holds* the live `EpmdRegistration` -- is stored in the coordinator for
   the node's lifetime; `DreamNode` is the L9 lifecycle owner of that handle.
 - `DreamNode::accept_one() -> String` -- complete one inbound acceptor handshake
-  (the receiver side, cookie-authenticated), recording the accepted peer.
-- `DreamNode::poll_accepted(proc_table) -> usize` -- drive accepted inbound
-  peers through the same `router::route_message` path as outbound peers.
+  (the receiver side, cookie-authenticated), folding the accepted peer into the
+  pool (C3; at C2 it recorded into the acceptor's own map).
+  (C2 also shipped `poll_accepted`; C3 removed it -- `poll_all` now drives the
+  whole unified pool, inbound and outbound alike.)
 - `DreamNode::listen_port() / is_listening() / is_published()` -- accessors.
 - `DreamNode::stop_listening()` -- drop the held listener (and its EPMD
   registration); the node deregisters from EPMD.
@@ -96,6 +99,41 @@ crate; the L9 coordinator owns the lifecycle):
 The continuous accept *loop* (folding `accept_one` results into a unified
 multi-peer pool alongside outbound `DistClient` connections) is C3; C2 ships the
 single-accept primitive and the held registration.
+
+### Added at v0.5 C3 (unified multi-peer cluster pool + accept loop)
+
+The coordinator now holds ONE pool keyed by node name that merges
+inbound-accepted and outbound-dialed peers; C2's separate `accepted` (server)
+and `connections` (client) maps collapse into it. Direction is a per-peer
+attribute, not a routing distinction:
+
+- The pool is `HashMap<String, PooledPeer>` where `PooledPeer` wraps the
+  established `dreamvm-distribution::PeerConnection` plus a `PeerDirection`
+  (`Inbound` / `Outbound`). Routing is direction-blind (both drive the same
+  `router::route_message` path via `PeerConnection::poll`).
+- `DreamNode::accept_loop(max, idle_timeout)` -- the continuous accept loop:
+  repeatedly drives the L8 single-accept primitive
+  (`DistServer::accept_peer[_with_timeout]`) and folds each peer into the pool
+  tagged `Inbound`. Bounded by `max` accepts and/or an `idle_timeout` per accept.
+  The loop lives at L9 (the coordinator owns execution); `dreamvm-distribution`
+  (L8) stays a pure wire crate with no loop.
+- `DreamNode::connect` now folds the outbound peer into the same pool tagged
+  `Outbound` (via the coordinator's `DistClient` dialer's `connect_peer`).
+- `DreamNode::poll_all` drives EVERY pool peer in one step (collapsing C2's
+  `poll_all` + `poll_accepted`).
+- `DreamNode::nodes()` (visible: peers that negotiated `DFLAG_PUBLISHED`) /
+  `nodes_connected()` (visible + hidden) enumerate the pool;
+  `peer_direction(name)` exposes a peer's `PeerDirection`.
+- `DreamNode::broadcast(to_name, msg, from)` -- fan a term out to a registered
+  name on every pool peer (the thin "for each peer, route" surface D2's
+  cross-node hot-reload 2PC consumes; C3 ships the fan-out only, not the 2PC).
+- C4 nodedown seam: `poll_all` detects a closed/bad-frame peer (a `None` from
+  `PeerConnection::poll`) and collects it for removal -- the hook point where C4
+  will run per-peer link/monitor `DOWN`/exit fan-out before the entry leaves
+  the pool.
+- `with_visibility(true)` now also flips the dialer's `DFLAG_PUBLISHED` so an
+  outbound peer negotiates visible when both sides are visible (a visible node
+  advertises Published on initiator and acceptor handshakes alike).
 
 ## Out of scope
 
@@ -112,10 +150,12 @@ single-accept primitive and the held registration.
 
 ### Deferred (with engineering reason)
 
-- **Multi-peer connection pool.** Engineering reason: v0.3 single-peer
-  satisfies the v0.3 acceptance ("DREAM connects to a C BEAM node"). Multi-peer
-  fan-out unlocks v0.5 Phoenix LiveView clustered acceptance. The pool map API
-  (`HashMap<String, DistClient>`) is shaped for easy extension.
+- **Multi-peer connection pool** -- DONE at v0.5 C3. The coordinator owns a
+  unified `HashMap<String, PooledPeer>` merging inbound-accepted and
+  outbound-dialed peers (direction is a per-peer attribute); `accept_loop`
+  folds inbound peers in, `connect` folds outbound peers in, `poll_all` drives
+  them all, and `nodes` / `nodes_connected` / `broadcast` operate over the pool.
+  See "Added at v0.5 C3" above.
 - **Visible-node mode (EPMD-server registration + inbound acceptor)** -- DONE at
   v0.5 C2. `DreamNode::listen` binds an acceptor and registers with EPMD
   (`ALIVE2_REQ`); the held `DistListener` keeps the registration alive for node
@@ -130,7 +170,11 @@ single-accept primitive and the held registration.
   done in the DoD above). The peer-disconnect direction requires the inbound
   acceptor work (visible-node mode) to introduce symmetric node lifecycle;
   scheduled for v0.5 chunk C4 (peer-disconnect fan-out / nodedown), built on
-  the C1/C2/C3 acceptor + multi-peer work.
+  the C1/C2/C3 acceptor + multi-peer work. C3 leaves the seam: `poll_all`
+  detects a peer whose `PeerConnection::poll` returns `None`
+  (`DistEvent::Closed` / fatal `BadFrame`) or a transport error and collects it
+  for removal -- C4 hooks that collection to run per-peer link/monitor cleanup
+  before the entry leaves the pool.
 - **Cross-node monitor `{alias, demonitor}` semantics.** Engineering reason:
   needs the alias table from F1's deferred `monitor/3 alias` work; lands
   together at v0.4.
@@ -165,13 +209,32 @@ observable protocol consists of non-reproducible nonces and port assignments.
       coordinator owns the lifecycle, `dreamvm-distribution` stays a data-only L8
       wire crate.
 - [x] (v0.5 C2) `with_visibility(true)` advertises `DFLAG_PUBLISHED`;
-      `accept_one` completes one inbound acceptor handshake; `poll_accepted`
-      routes accepted-peer messages; `stop_listening` deregisters.
+      `accept_one` completes one inbound acceptor handshake; `stop_listening`
+      deregisters.
 - [x] (v0.5 C2) Real-EPMD round-trip test (`tests/epmd_visible_node.rs`):
       `listen` registers DREAM with a live private `epmd`, `port_please` resolves
       the registered port, `stop_listening` deregisters; a full
       peer-discovers-via-EPMD-then-connects round-trip drives the acceptor
       handshake to completion. Self-skips when `epmd` is absent.
+- [x] (v0.5 C3) Unified multi-peer pool: inbound-accepted + outbound-dialed
+      peers fold into one `HashMap<String, PooledPeer>` keyed by node name, each
+      tagged with `PeerDirection`; C2's separate `accepted`/`connections` maps
+      collapse into it.
+- [x] (v0.5 C3) `accept_loop(max, idle_timeout)` continuously accepts inbound
+      peers into the pool over the L8 single-accept primitive; the loop lives at
+      L9, `dreamvm-distribution` stays a loop-free L8 wire crate.
+- [x] (v0.5 C3) `poll_all` drives every pool peer in one step (collapsing C2's
+      `poll_all` + `poll_accepted`); `nodes()` / `nodes_connected()` enumerate
+      visible vs all; `peer_direction(name)` exposes direction.
+- [x] (v0.5 C3) `broadcast(to_name, msg, from)` fan-out over the pool (the D2
+      cross-node hot-reload seam; fan-out only, no 2PC).
+- [x] (v0.5 C3) C4 nodedown seam: `poll_all` collects closed/errored peers for
+      removal -- the hook point C4 extends with per-peer link/monitor fan-out.
+- [x] (v0.5 C3) Real-EPMD multi-peer test (`tests/multi_peer_pool.rs`): DREAM
+      accepts 2 inbound erly initiators AND dials 1 outbound erly peer, holds all
+      three in the unified pool simultaneously, asserts `nodes()` /
+      `nodes_connected()` membership + per-peer direction, and routes a message
+      to/from each via one `poll_all`. Self-skips when `epmd` is absent.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 
@@ -189,7 +252,9 @@ observable protocol consists of non-reproducible nonces and port assignments.
   Down), `exit_local_process` (process removed; local link receives the exit
   signal), `send` to an unconnected peer returns `NoConnection`, `disconnect`
   of an unknown peer is a no-op, connection state queries, `poll_all` with no
-  peers.
+  peers; (C3) empty-pool `nodes()`/`nodes_connected()`, `peer_direction` is
+  `None` when unconnected, `accept_one`/`accept_loop` before `listen` is
+  `NotListening`, `broadcast` over an empty pool sends to zero peers.
 - **Integration test**: `tests/live_node.rs` (gated behind `TEST_ERL_SNAME`
   env-var; self-skips headless). Exercises the coordinator wiring against a
   real OTP peer: connect through the pool, register a local `echo` name in the
@@ -202,6 +267,19 @@ observable protocol consists of non-reproducible nonces and port assignments.
   `stop_listening` deregisters, and a peer discovers DREAM via EPMD then connects
   with `accept_one` completing the handshake. Self-skips when `epmd` is absent on
   PATH (headless CI never fails on it).
+- **Multi-peer pool (v0.5 C3)**: `tests/multi_peer_pool.rs` runs a real private
+  `epmd` and has DREAM accept 2 inbound erly initiators via `accept_loop` AND
+  dial 1 outbound erly peer, holding all three in the unified pool at once. It
+  asserts pool membership (`connection_count` == 3), `nodes_connected()` lists
+  all three, `nodes()` lists exactly the peers that negotiated `DFLAG_PUBLISHED`,
+  per-peer `PeerDirection` is correct, and a message routes from each inbound
+  peer (one `poll_all` drives them all) plus out to the outbound peer. Self-skips
+  when `epmd` is absent.
+- **Shared EPMD harness**: the private-`epmd` daemon harness (`EpmdGuard`,
+  `free_port`, `otp_command`, `epmd_available`, `initiator_identity`) is factored
+  into `tests/common/mod.rs`, shared by `epmd_visible_node` and
+  `multi_peer_pool` (the C2 review flagged the per-file duplication). The
+  distribution crate has the parallel `tests/common/mod.rs`.
 - **Differential oracle**: N/A at v0.3 (protocol conformance tested via
   round-trip; documented in `lib.rs`).
 

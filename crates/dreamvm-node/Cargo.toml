@@ -22,6 +22,9 @@ thiserror = { workspace = true }
 [dev-dependencies]
 # EPMD client for the visible-node round-trip test (port_please assertions).
 erly-epmd-tokio = { workspace = true }
+# ETF terms for the multi-peer pool test: the erly initiators dialing DREAM
+# construct inbound SEND payloads as `erly_etf::Term`.
+erly-etf = { workspace = true }
 
 [lints]
 workspace = true

@@ -85,11 +85,12 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
 
 /// Poll one peer connection for incoming events and route them.
 ///
-/// Shared by [`DistClient::poll_all`] (outbound-initiated peers) and
-/// [`crate::server::DistServer::poll_all`] (inbound-accepted peers): an
-/// accepted connection yields the same [`DistConnection`] as a dialed one, so
-/// the inbound control-message path is identical regardless of which side
-/// opened the socket.
+/// Shared by [`DistClient::poll_all`] (outbound-initiated peers),
+/// [`crate::server::DistServer::poll_all`] (inbound-accepted peers), and the
+/// node coordinator's unified multi-peer pool (C3), which drives each
+/// [`PeerConnection`] directly via [`PeerConnection::poll`]. An accepted
+/// connection yields the same [`DistConnection`] as a dialed one, so the inbound
+/// control-message path is identical regardless of which side opened the socket.
 ///
 /// Returns `Ok(Some(routed))` for a live connection (number of messages
 /// routed), or `Ok(None)` if the connection closed or hit a fatal bad frame and
@@ -179,6 +180,137 @@ pub struct PeerConnection {
     /// remote_watcher)` for the reverse `DOP_MONITOR_P_EXIT` on local exit.
     /// Populated from inbound `MONITOR_P`; consumed by the node exit path.
     pub dist_monitors: DistMonitorTable,
+}
+
+impl PeerConnection {
+    /// Poll this connection for incoming events and route them.
+    ///
+    /// The single-peer drive primitive that the node coordinator's unified
+    /// multi-peer pool (C3) calls per peer. Returns `Ok(Some(routed))` for a
+    /// live connection (number of messages routed), or `Ok(None)` if the
+    /// connection closed or hit a fatal bad frame and should be dropped by the
+    /// caller -- the seam C4's nodedown fan-out hooks (a `None` here is the
+    /// `DistEvent::Closed`/`BadFrame` signal the pool acts on).
+    ///
+    /// Shares the exact inbound path with [`DistClient::poll_all`] and
+    /// [`crate::server::DistServer::poll_all`] (via the private `poll_peer`
+    /// helper), so direction (inbound-accepted vs outbound-dialed) is irrelevant
+    /// to routing.
+    pub async fn poll(
+        &mut self,
+        proc_table: &mut ProcessTable,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<Option<usize>, DistError> {
+        poll_peer(self, proc_table, atom_table).await
+    }
+
+    /// Send a DREAM `Term` message to `to` over this connection.
+    ///
+    /// Encodes `msg` to ETF and wraps it in a `DOP_SEND_SENDER` when the peer
+    /// negotiated `DFLAG_SEND_SENDER` and a `from` pid is supplied, otherwise a
+    /// plain `DOP_SEND`. The single-peer outbound primitive the node pool routes
+    /// through after resolving `to.node()` to this connection.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c:1685-1710` (`erts_dsig_send_msg`): selects
+    /// `DOP_SEND_SENDER` when `DFLAG_SEND_SENDER` is negotiated, `DOP_SEND`
+    /// otherwise.
+    pub async fn send_term(
+        &mut self,
+        to: &ErlPid,
+        msg: &Term,
+        from: Option<&DreamPid>,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<(), DistError> {
+        let etf_msg = dream_to_etf(msg, atom_table)?;
+
+        let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
+            && let Some(from_pid) = from
+        {
+            DistMessage::SendSender {
+                from: from_pid.inner().clone(),
+                to: to.clone(),
+                message: etf_msg,
+                trace_token: None,
+            }
+        } else {
+            DistMessage::Send {
+                to: to.clone(),
+                message: etf_msg,
+                trace_token: None,
+            }
+        };
+
+        self.conn.send(dist_msg).await?;
+        Ok(())
+    }
+
+    /// Send a DREAM `Term` to a *registered name* on the peer (`DOP_REG_SEND`).
+    ///
+    /// The named-destination counterpart of [`PeerConnection::send_term`]: the
+    /// message is addressed to the process registered as `to_name` on the peer
+    /// node, not to a concrete pid. The node coordinator's `broadcast` fan-out
+    /// (the D2 cross-node hot-reload seam) routes through this per peer.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c` `DOP_REG_SEND` (`erts_dsig_send_reg_msg`):
+    /// `{DOP_REG_SEND, From, Cookie, ToName}` control tuple + the ETF payload.
+    pub async fn send_reg(
+        &mut self,
+        to_name: &str,
+        from: &DreamPid,
+        msg: &Term,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<(), DistError> {
+        let etf_msg = dream_to_etf(msg, atom_table)?;
+        let name_atom: erly_symbols::Atom = to_name.parse().map_err(|_| {
+            DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
+                name: to_name.to_string(),
+            })
+        })?;
+
+        self.conn
+            .send(DistMessage::RegSend {
+                from: from.inner().clone(),
+                to_name: name_atom,
+                message: etf_msg,
+                trace_token: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Drive the reverse distribution signals to this peer on local process exit.
+    ///
+    /// Walks this connection's link/monitor tables for entries referencing
+    /// `local_pid`, flushes a `DOP_EXIT` per link and a `DOP_MONITOR_P_EXIT` per
+    /// monitor (carrying the already-ETF-encoded `reason`), then drops the
+    /// matching entries. The per-peer half of `DreamNode::exit_local_process`.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts_proc_sig_send_dist_link_exit` (reverse `DOP_EXIT`) and
+    /// `erts_proc_sig_send_dist_monitor_down` (reverse `DOP_MONITOR_P_EXIT`).
+    pub async fn notify_local_exit(
+        &mut self,
+        local_pid: &ErlPid,
+        reason: &EtfTerm,
+    ) -> Result<(), DistError> {
+        let exits = self.dist_links.links_to_notify(local_pid, reason.clone());
+        let downs = self
+            .dist_monitors
+            .monitors_to_notify(local_pid, reason.clone());
+
+        for msg in exits.into_iter().chain(downs) {
+            self.conn.send(msg).await?;
+        }
+
+        self.dist_links.remove_local(local_pid);
+        self.dist_monitors.remove_local(local_pid);
+        Ok(())
+    }
 }
 
 /// DREAM's initiator-only Erlang distribution client (v0.3).
@@ -277,6 +409,31 @@ impl DistClient {
         })
     }
 
+    /// Set whether outbound handshakes advertise `DFLAG_PUBLISHED`.
+    ///
+    /// A *visible* node advertises Published on both its acceptor and its
+    /// initiator handshakes; the negotiated flag (the AND of both peers' bits) is
+    /// what `nodes/0` keys on. The node coordinator calls this so its outbound
+    /// dialer matches the node's configured visibility -- otherwise a visible
+    /// DREAM node would still dial out as hidden, and `nodes/0` would omit peers
+    /// it dialed even when both sides are visible.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/dist_util.erl:148` (`make_this_flags`): a node's publish
+    /// status is fixed for the node and applied to every handshake it runs,
+    /// initiator or acceptor.
+    pub fn set_visibility(&mut self, published: bool) {
+        let node_name = self.identity.node_name.clone();
+        let creation = self.identity.creation();
+        self.identity = HandshakeIdentity::new(
+            node_name,
+            creation,
+            HandshakeRole::Initiator,
+            default_dflags(published),
+        );
+    }
+
     /// Connect to the named remote node.
     ///
     /// Performs:
@@ -294,6 +451,23 @@ impl DistClient {
         peer_node: &str,
         _proc_table: &mut ProcessTable,
     ) -> Result<(), DistError> {
+        let peer = self.connect_peer(peer_node).await?;
+        self.connections.insert(peer_node.to_owned(), peer);
+        Ok(())
+    }
+
+    /// Dial the named remote node and return the established connection.
+    ///
+    /// The connection-producing half of [`DistClient::connect`]: it performs the
+    /// EPMD lookup + initiator handshake and hands back the [`PeerConnection`]
+    /// *without* storing it in this client's own map. The node coordinator (C3)
+    /// uses this to fold an outbound peer into its unified multi-peer pool
+    /// alongside inbound-accepted peers, so a single pool holds both directions.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/dist_util.erl:handshake_we_started/1`.
+    pub async fn connect_peer(&self, peer_node: &str) -> Result<PeerConnection, DistError> {
         let peer_name = NodeName::parse(peer_node).map_err(|_| {
             DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
                 name: peer_node.to_string(),
@@ -310,18 +484,13 @@ impl DistClient {
         let peer_creation = conn.peer().creation;
         let negotiated_flags = conn.negotiated_flags();
 
-        self.connections.insert(
-            peer_node.to_owned(),
-            PeerConnection {
-                conn,
-                peer_creation,
-                negotiated_flags,
-                dist_links: DistLinkTable::new(),
-                dist_monitors: DistMonitorTable::new(),
-            },
-        );
-
-        Ok(())
+        Ok(PeerConnection {
+            conn,
+            peer_creation,
+            negotiated_flags,
+            dist_links: DistLinkTable::new(),
+            dist_monitors: DistMonitorTable::new(),
+        })
     }
 
     /// Send a DREAM `Term` message to a remote pid.
@@ -345,7 +514,7 @@ impl DistClient {
         from: Option<&DreamPid>,
     ) -> Result<(), DistError> {
         let node_str = to.node().as_str().to_owned();
-        let etf_msg = dream_to_etf(msg, &self.atom_table)?;
+        let atom_table = Arc::clone(&self.atom_table);
 
         let peer = self
             .connections
@@ -354,25 +523,7 @@ impl DistClient {
                 node: node_str.clone(),
             })?;
 
-        let dist_msg = if peer.negotiated_flags.contains(DFlag::SendSender)
-            && let Some(from_pid) = from
-        {
-            DistMessage::SendSender {
-                from: from_pid.inner().clone(),
-                to: to.clone(),
-                message: etf_msg,
-                trace_token: None,
-            }
-        } else {
-            DistMessage::Send {
-                to: to.clone(),
-                message: etf_msg,
-                trace_token: None,
-            }
-        };
-
-        peer.conn.send(dist_msg).await?;
-        Ok(())
+        peer.send_term(to, msg, from, &atom_table).await
     }
 
     /// Poll all active connections for incoming messages and route them.
@@ -457,17 +608,7 @@ impl DistClient {
         reason: &EtfTerm,
     ) -> Result<(), DistError> {
         for peer in self.connections.values_mut() {
-            let exits = peer.dist_links.links_to_notify(local_pid, reason.clone());
-            let downs = peer
-                .dist_monitors
-                .monitors_to_notify(local_pid, reason.clone());
-
-            for msg in exits.into_iter().chain(downs) {
-                peer.conn.send(msg).await?;
-            }
-
-            peer.dist_links.remove_local(local_pid);
-            peer.dist_monitors.remove_local(local_pid);
+            peer.notify_local_exit(local_pid, reason).await?;
         }
         Ok(())
     }

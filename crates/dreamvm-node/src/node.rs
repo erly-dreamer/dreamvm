@@ -1,27 +1,49 @@
 //! `DreamNode` -- the per-node coordinator.
 //!
-//! Owns the per-peer connection pool (one `DistClient` per peer at v0.3) and
-//! the signal/message routing seam between the dist layer and the DREAM
-//! process model.
+//! Owns the unified multi-peer cluster pool (inbound-accepted + outbound-dialed
+//! peers, one entry per node name) and the signal/message routing seam between
+//! the dist layer and the DREAM process model.
 //!
 //! # Architecture
 //!
 //! ```text
-//!   erly-node-tokio::Node           -- peer lifecycle (connect/disconnect)
+//!   dreamvm-node::DreamNode               -- THIS CRATE (L9 coordinator)
+//!     - HashMap<String, PooledPeer>       -- the unified pool: inbound +
+//!                                            outbound peers, keyed by node name,
+//!                                            each tagged with its PeerDirection
+//!     - DistServer + DistListener         -- the accept side (EPMD-registered)
+//!     - DistClient (dialer)               -- the connect side (connect_peer)
+//!     - accept_loop / accept_pending      -- fold accepted peers into the pool
+//!     - poll_all                          -- drive ALL peers in one step
+//!     - broadcast                         -- fan-out a term to every peer (D2)
+//!     - push_signal / exit_local_process  -- signal seam + reverse DOP_EXIT
 //!          |
-//!   dreamvm-node::DreamNode         -- THIS CRATE (coordinator)
-//!     - HashMap<String, DistClient> -- one client per peer at v0.3
-//!     - push_signal                 -- typed signal -> SignalQueue
-//!     - exit_local_process          -- local exit -> reverse DOP_EXIT /
-//!                                       DOP_MONITOR_P_EXIT to remote peers
-//!     - poll_all                    -- drive receive loop across all peers
+//!   dreamvm-distribution::PeerConnection  -- per-peer handshake + codec + routing
 //!          |
-//!   dreamvm-distribution::DistClient -- per-peer handshake + codec + routing
-//!          |
-//!   dreamvm-process::ProcessTable   -- push_signal, send (mailbox), the
-//!                                      registered-name table that resolves
-//!                                      REG_SEND (shared with the BIF surface)
+//!   dreamvm-process::ProcessTable         -- push_signal, send (mailbox), the
+//!                                            registered-name table that resolves
+//!                                            REG_SEND (shared with the BIF surface)
 //! ```
+//!
+//! # The unified pool (v0.5 C3)
+//!
+//! C1 added the inbound acceptor (`DistServer`), C2 made the node
+//! EPMD-discoverable, and both kept *separate* maps -- `DistServer::accepted`
+//! for inbound peers and `DistClient::connections` for outbound ones, both
+//! already keyed by node-name `String`. C3 collapses them into ONE pool the
+//! coordinator owns: a `HashMap<String, PooledPeer>` where each entry holds the
+//! established [`PeerConnection`] plus a [`PeerDirection`] attribute recording
+//! whether DREAM dialed out or accepted the peer dialing in. Routing is
+//! direction-blind (an accepted `DistConnection` and a dialed one drive the same
+//! `router::route_message` path), so `poll_all` is one drive-all-peers step over
+//! the merged pool; direction matters only for `nodes/0` semantics, diagnostics,
+//! and the C4 nodedown seam.
+//!
+//! The accept *loop* lives here at L9, not in `dreamvm-distribution` (L8): the
+//! coordinator owns execution, the wire crate stays a pure data/primitive layer
+//! with no loop and no upward deps. `accept_loop` repeatedly calls the L8
+//! single-accept primitive (`DistServer::accept_peer[_with_timeout]`) and folds
+//! each result into the pool.
 //!
 //! # Registered names live in `dreamvm-process`
 //!
@@ -35,31 +57,30 @@
 //!
 //! # Design note: DistMessage not exposed here
 //!
-//! `DreamNode` does not expose `Box<DistMessage>` parameters in its public
-//! API. The `DistMessage` type comes from `erly-erldist-tokio`, which is a
-//! dep of `dreamvm-distribution` but not a direct dep of `dreamvm-node`.
-//! Routing of raw dist messages is handled internally by `DistClient::poll_all`
-//! (which calls `dreamvm_distribution::router::route_message` for each event).
-//! `DreamNode`'s own surface adds:
+//! `DreamNode` does not expose `Box<DistMessage>` parameters in its public API.
+//! The `DistMessage` type comes from `erly-erldist-tokio`; routing of raw dist
+//! messages is handled inside the L8 `PeerConnection::poll` (which calls
+//! `dreamvm_distribution::router::route_message` for each event). `DreamNode`'s
+//! own surface adds:
 //!
 //! - `push_signal`: push a typed `Signal` directly (used by the coordinator
 //!   when it synthesises signals, e.g., node-down signals for all linked local
-//!   processes when a peer disconnects -- deferred to v0.4).
+//!   processes when a peer disconnects -- C4).
 //! - `exit_local_process`: run the local exit sequence and drive the reverse
 //!   `DOP_EXIT` / `DOP_MONITOR_P_EXIT` to remote peers.
-//!
-//! v0.5 will add `route_signal` and `route_message` for multi-peer fan-out.
-//!
-//! # v0.3 single-peer constraint
-//!
-//! The pool stores at most one `DistClient` per peer (a `HashMap`). At v0.3
-//! DREAM connects to a single peer node. The pool API is designed so v0.5
-//! can replace the single-entry map with a real weighted pool without changing
-//! any call sites.
+//! - `broadcast`: fan a DREAM `Term` out to every peer in the pool. The thin
+//!   "for each peer, route" surface D2 (cross-node hot reload 2PC) consumes; C3
+//!   ships the fan-out, not the 2PC.
 //!
 //! # OTP citations
 //!
 //! - Node coordinate objects: `erts/emulator/beam/erl_node_tables.c`.
+//! - The connection set a node maintains + `nodes/0` / `nodes(connected)`
+//!   enumeration: `lib/kernel/src/net_kernel.erl` (the `connections` ETS table;
+//!   `nodes/1` filters by visible vs hidden `conn_type`).
+//! - Continuous accept loop (acceptor per listening proto, accepting
+//!   connections forever): `net_kernel` spawns the acceptor via
+//!   `inet_tcp_dist:accept/1`; `lib/kernel/src/inet_tcp_dist.erl` `accept_loop/2`.
 //! - REG_SEND routing: `erts/emulator/beam/dist.c case DOP_REG_SEND`.
 //! - SEND routing: `dist.c:2530-2545`.
 //! - Reverse exit on local death: `erts_proc_sig_send_dist_link_exit` /
@@ -68,12 +89,13 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_distribution::DistError;
 use dreamvm_distribution::client::DistClient;
 use dreamvm_distribution::server::DistServer;
 use dreamvm_distribution::term_conv::dream_to_etf;
+use dreamvm_distribution::{DistError, PeerConnection};
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_term::{Pid as DreamPid, Term};
@@ -82,12 +104,44 @@ use erly_symbols::{NodeName, Pid as ErlPid};
 
 use crate::error::NodeCoordError;
 
+/// How a peer entered the unified pool.
+///
+/// Direction is a per-peer attribute, not a routing distinction: an
+/// inbound-accepted connection and an outbound-dialed one drive the identical
+/// `router::route_message` inbound path, so `poll_all` / `broadcast` treat them
+/// the same. Direction is retained for `nodes/0` diagnostics, for the C4
+/// nodedown seam (a peer that *dialed us* vs one *we dialed* may want different
+/// reconnect policy), and to make the pool's provenance legible.
+///
+/// # OTP citation
+///
+/// OTP records an analogous distinction in `net_kernel`'s connection state
+/// (`lib/kernel/src/net_kernel.erl`: a connection's `type` is `normal`/`hidden`
+/// and its setup is tracked as accepted-vs-initiated through the
+/// `setup`/`accept` paths in `dist_util`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerDirection {
+    /// DREAM dialed out to this peer (`connect`).
+    Outbound,
+    /// This peer dialed in and DREAM accepted it (`accept_*`).
+    Inbound,
+}
+
+/// One peer in the unified cluster pool: its live connection + how it joined.
+struct PooledPeer {
+    /// The established distribution connection (handshake + codec + per-conn
+    /// link/monitor tables). Direction-blind for routing.
+    conn: PeerConnection,
+    /// Whether DREAM dialed this peer (`Outbound`) or accepted it (`Inbound`).
+    direction: PeerDirection,
+}
+
 /// The per-DREAM-node coordinator.
 ///
 /// `DreamNode` is the top-level object that owns the node identity (name,
-/// cookie) and the per-peer `DistClient` pool. It routes incoming distribution
-/// signals and messages to the appropriate local process and encodes outbound
-/// sends.
+/// cookie) and the unified multi-peer cluster pool. It routes incoming
+/// distribution signals and messages to the appropriate local process and
+/// encodes outbound sends.
 ///
 /// # Visible-node mode (v0.5 C2)
 ///
@@ -97,9 +151,18 @@ use crate::error::NodeCoordError;
 /// `DistListener`, which the coordinator stores for the node's lifetime -- so
 /// `DreamNode` (the L9 lifecycle owner) is what keeps DREAM registered.
 /// `with_visibility(true)` advertises `DFLAG_PUBLISHED`, so peers list DREAM in
-/// `nodes/0` and `net_adm:ping` succeeds. The accept *loop* (continuously
-/// accepting peers into the pool) is C3; C2 ships `accept_one` for driving a
-/// single inbound handshake.
+/// `nodes/0` and `net_adm:ping` succeeds.
+///
+/// # Unified multi-peer pool (v0.5 C3)
+///
+/// Inbound-accepted peers (`accept_one` / `accept_loop`) and outbound-dialed
+/// peers (`connect`) are folded into ONE pool keyed by node name, each tagged
+/// with its [`PeerDirection`]. `poll_all` drives every peer in one step;
+/// `nodes` / `nodes_connected` enumerate the pool (visible vs hidden per the
+/// peer's negotiated `DFLAG_PUBLISHED`); `broadcast` fans a term out to all
+/// peers (the D2 cross-node-hot-reload fan-out seam). The accept loop lives here
+/// at L9 (the coordinator owns execution); `dreamvm-distribution` stays a pure
+/// L8 wire crate exposing the single-accept primitive the loop iterates.
 ///
 /// # Usage
 ///
@@ -140,14 +203,23 @@ pub struct DreamNode {
     /// hidden node only in `nodes(connected)`. Either way `listen` registers
     /// with EPMD, so the node is discoverable by `port_please`.
     published: bool,
-    /// Per-peer connection pool.
+    /// The unified multi-peer cluster pool (v0.5 C3).
     ///
-    /// Keyed by the peer's node name string. At v0.3 there is at most one
-    /// entry (single-peer constraint; multi-peer pool is v0.5).
-    clients: HashMap<String, DistClient>,
+    /// Keyed by the peer's node-name string. Holds BOTH inbound-accepted and
+    /// outbound-dialed peers; each [`PooledPeer`] records its [`PeerDirection`].
+    /// `poll_all`, `broadcast`, and `nodes` all operate over this single map.
+    pool: HashMap<String, PooledPeer>,
+    /// The dialer used for outbound `connect`.
+    ///
+    /// A single `DistClient` carrying the local identity + EPMD address;
+    /// `connect_peer` produces an established [`PeerConnection`] that the
+    /// coordinator folds into [`DreamNode::pool`]. The client's own connection
+    /// map stays empty -- the pool is the single source of truth.
+    dialer: DistClient,
     /// The inbound acceptor, present once `listen` has bound a listener.
     ///
-    /// Holds the accepted-peer connections and runs the receiver-side handshake.
+    /// Runs the receiver-side handshake; `accept_peer` hands the established
+    /// connection to the coordinator, which folds it into [`DreamNode::pool`].
     acceptor: Option<DistServer>,
     /// The bound distribution listener, present once `listen` has been called.
     ///
@@ -199,9 +271,10 @@ impl DreamNode {
                 reason: e.to_string(),
             })?;
 
-        // Validate the identity by constructing a throwaway DistClient.
-        // This also confirms the cookie is a valid string and the name parses.
-        let _ = DistClient::with_epmd(local_name, cookie, Arc::clone(&atom_table), epmd_addr)
+        // The dialer carries the local identity for outbound `connect`; building
+        // it also validates the cookie/name (a syntactically bad name is caught
+        // here, not at first connect).
+        let dialer = DistClient::with_epmd(local_name, cookie, Arc::clone(&atom_table), epmd_addr)
             .map_err(|e| NodeCoordError::InvalidNodeName {
                 name: local_name.to_owned(),
                 reason: e.to_string(),
@@ -213,7 +286,8 @@ impl DreamNode {
             atom_table,
             epmd_addr,
             published: false,
-            clients: HashMap::new(),
+            pool: HashMap::new(),
+            dialer,
             acceptor: None,
             listener: None,
         })
@@ -233,6 +307,13 @@ impl DreamNode {
     /// `?DFLAG_PUBLISHED`.
     pub fn with_visibility(mut self, published: bool) -> Self {
         self.published = published;
+        // A visible node advertises Published on BOTH its acceptor handshake
+        // (via `listen`, which builds the `DistServer` with `self.published`) and
+        // its initiator handshake. Flip the dialer's flag here so an outbound
+        // peer negotiates Published when both sides are visible -- otherwise a
+        // visible DREAM would dial out as hidden and `nodes/0` would omit peers
+        // it dialed.
+        self.dialer.set_visibility(published);
         self
     }
 
@@ -247,7 +328,7 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
-    // Visible-node mode: EPMD registration + inbound acceptor (v0.5 C2)
+    // Visible-node mode: EPMD registration + accept loop (v0.5 C2 / C3)
     // -----------------------------------------------------------------------
 
     /// Bind a distribution listener on `listen_addr` and register with EPMD.
@@ -267,14 +348,21 @@ impl DreamNode {
     ///
     /// Returns the actual port registered with EPMD.
     ///
-    /// Calling `listen` again replaces any existing listener (the old EPMD
-    /// registration is dropped, deregistering it first).
+    /// Calling `listen` again replaces any existing listener: the old
+    /// `DistListener` (and its EPMD registration) is dropped *before* the new
+    /// bind, so the previous registration is torn down first rather than racing
+    /// the new one.
     ///
     /// # OTP citation
     ///
     /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
     /// Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl`.
     pub async fn listen(&mut self, listen_addr: SocketAddr) -> Result<u16, NodeCoordError> {
+        // Tear down any prior listener + its EPMD registration before binding the
+        // new one, so we never momentarily hold two registrations for the same
+        // name. Dropping the old `DistListener` closes its registration socket.
+        self.stop_listening();
+
         let server = DistServer::with_epmd(
             self.local_name.as_str(),
             &self.cookie,
@@ -284,8 +372,6 @@ impl DreamNode {
         )?;
         let listener = server.bind(listen_addr).await?;
         let port = listener.epmd_registered_port();
-        // Replace any prior listener: dropping the old `DistListener` closes its
-        // EPMD registration socket, deregistering the previous registration.
         self.acceptor = Some(server);
         self.listener = Some(listener);
         Ok(port)
@@ -301,48 +387,110 @@ impl DreamNode {
         self.listener.is_some()
     }
 
-    /// Accept and complete the handshake for one inbound connection.
+    /// Accept and complete the handshake for one inbound connection, folding the
+    /// accepted peer into the unified pool.
     ///
     /// Drives a single acceptor handshake to completion against the bound
-    /// listener, recording the accepted peer in the acceptor's connection set.
-    /// Returns the peer's node-name key on success.
+    /// listener (the L8 `DistServer::accept_peer` primitive), then inserts the
+    /// established [`PeerConnection`] into [`DreamNode::pool`] tagged
+    /// [`PeerDirection::Inbound`]. Returns the peer's node-name key on success.
     ///
-    /// The continuous accept *loop* (folding accepted peers into the unified
-    /// cluster pool alongside the outbound `DistClient` connections) is C3; C2
-    /// ships this single-accept primitive so the round-trip can be tested and so
-    /// C3 has a building block to loop over.
+    /// This is the per-connection building block; [`DreamNode::accept_loop`]
+    /// calls it in a loop to maintain the cluster pool continuously.
     ///
-    /// Returns `Err(NoListener)` if `listen` has not been called.
+    /// Returns `Err(NotListening)` if `listen` has not been called.
     pub async fn accept_one(&mut self) -> Result<String, NodeCoordError> {
         let (acceptor, listener) = match (&mut self.acceptor, &mut self.listener) {
             (Some(a), Some(l)) => (a, l),
             _ => return Err(NodeCoordError::NotListening),
         };
-        acceptor.accept_one(listener).await.map_err(Into::into)
+        let (node, conn) = acceptor.accept_peer(listener).await?;
+        self.pool.insert(
+            node.clone(),
+            PooledPeer {
+                conn,
+                direction: PeerDirection::Inbound,
+            },
+        );
+        Ok(node)
     }
 
-    /// Poll all accepted inbound connections for incoming messages and route them.
+    /// Run the continuous accept loop, folding accepted peers into the pool.
     ///
-    /// Complements [`DreamNode::poll_all`] (which polls outbound `DistClient`
-    /// peers): this drives the acceptor's accepted peers through the same
-    /// `router::route_message` path. Returns the number of messages routed; `0`
-    /// if the node is not listening.
-    pub async fn poll_accepted(
+    /// Repeatedly accepts inbound peers (each tagged [`PeerDirection::Inbound`])
+    /// until either `max` peers have been accepted (`None` = run until the
+    /// listener errors) or no peer arrives within `idle_timeout` (`None` = block
+    /// indefinitely on each accept). Returns the node-name keys accepted on this
+    /// call, in arrival order.
+    ///
+    /// This is the C3 accept *loop*, and it lives at L9 by design: the
+    /// coordinator owns execution, while `dreamvm-distribution` (L8) stays a pure
+    /// wire crate that only exposes the single-accept primitive this loop
+    /// iterates. A caller typically spawns this on its own task (or drives it
+    /// interleaved with [`DreamNode::poll_all`] using a short `idle_timeout`) to
+    /// keep the pool populated for the cluster's lifetime.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/inet_tcp_dist.erl` `accept_loop/2`: the acceptor process
+    /// loops on `accept/1` and hands each accepted socket to the connection
+    /// supervisor, exactly the shape mirrored here (accept -> fold into the
+    /// connection set -> repeat).
+    ///
+    /// Returns `Err(NotListening)` if `listen` has not been called.
+    pub async fn accept_loop(
         &mut self,
-        proc_table: &mut ProcessTable,
-    ) -> Result<usize, NodeCoordError> {
-        match &mut self.acceptor {
-            Some(acceptor) => acceptor.poll_all(proc_table).await.map_err(Into::into),
-            None => Ok(0),
+        max: Option<usize>,
+        idle_timeout: Option<Duration>,
+    ) -> Result<Vec<String>, NodeCoordError> {
+        if !self.is_listening() {
+            return Err(NodeCoordError::NotListening);
         }
+
+        let mut accepted = Vec::new();
+        loop {
+            if let Some(limit) = max
+                && accepted.len() >= limit
+            {
+                break;
+            }
+
+            // Reborrow each iteration: the pool insert below needs `&mut self`.
+            let (acceptor, listener) = match (&mut self.acceptor, &mut self.listener) {
+                (Some(a), Some(l)) => (a, l),
+                _ => return Err(NodeCoordError::NotListening),
+            };
+
+            let next = match idle_timeout {
+                Some(t) => acceptor.accept_peer_with_timeout(listener, t).await?,
+                None => Some(acceptor.accept_peer(listener).await?),
+            };
+
+            match next {
+                Some((node, conn)) => {
+                    self.pool.insert(
+                        node.clone(),
+                        PooledPeer {
+                            conn,
+                            direction: PeerDirection::Inbound,
+                        },
+                    );
+                    accepted.push(node);
+                }
+                // idle_timeout elapsed with no peer: stop this loop invocation.
+                None => break,
+            }
+        }
+        Ok(accepted)
     }
 
     /// Stop listening: drop the bound listener and its EPMD registration.
     ///
     /// Dropping the held `DistListener` closes the registration socket, which
     /// EPMD treats as deregistration -- the node disappears from `port_please` /
-    /// `nodes/0`. Accepted inbound connections are dropped with the acceptor.
-    /// No-op if the node was not listening.
+    /// `nodes/0`. Peers already folded into the pool are unaffected (they live in
+    /// [`DreamNode::pool`], not the acceptor). No-op if the node was not
+    /// listening.
     pub fn stop_listening(&mut self) {
         self.listener = None;
         self.acceptor = None;
@@ -352,16 +500,18 @@ impl DreamNode {
     // Peer connection management
     // -----------------------------------------------------------------------
 
-    /// Connect to the named peer node.
+    /// Connect to the named peer node, folding it into the unified pool.
     ///
     /// Performs:
-    /// 1. EPMD `port_please` lookup via the `DistClient`.
-    /// 2. TCP connect + dist handshake.
-    /// 3. Stores the client in the pool for subsequent sends and polls.
+    /// 1. EPMD `port_please` lookup + TCP connect + dist handshake (via the
+    ///    coordinator's dialer, [`DistClient::connect_peer`]).
+    /// 2. Inserts the established [`PeerConnection`] into [`DreamNode::pool`]
+    ///    tagged [`PeerDirection::Outbound`] for subsequent sends and polls --
+    ///    the same pool that holds inbound-accepted peers.
     ///
-    /// If a connection to this peer already exists it is replaced (old socket
-    /// closed). This matches OTP's reconnect semantics: a new connection
-    /// supersedes a stale one.
+    /// If a connection to this peer already exists it is replaced (the old entry
+    /// is dropped, closing its socket). This matches OTP's reconnect semantics: a
+    /// new connection supersedes a stale one.
     ///
     /// # OTP citation
     ///
@@ -370,54 +520,88 @@ impl DreamNode {
     pub async fn connect(
         &mut self,
         peer_node: &str,
-        proc_table: &mut ProcessTable,
+        _proc_table: &mut ProcessTable,
     ) -> Result<(), NodeCoordError> {
-        // Build a fresh DistClient for this local identity.  Use the stored
-        // `epmd_addr` so a custom EPMD address supplied via `with_epmd` is
-        // honoured here (rather than silently falling back to the default).
-        let mut client = DistClient::with_epmd(
-            self.local_name.as_str(),
-            &self.cookie,
-            Arc::clone(&self.atom_table),
-            self.epmd_addr,
-        )
-        .map_err(|e| NodeCoordError::ConnectFailed {
-            peer: peer_node.to_owned(),
-            reason: e.to_string(),
-        })?;
-
-        client
-            .connect(peer_node, proc_table)
-            .await
-            .map_err(|e| NodeCoordError::ConnectFailed {
+        let conn = self.dialer.connect_peer(peer_node).await.map_err(|e| {
+            NodeCoordError::ConnectFailed {
                 peer: peer_node.to_owned(),
                 reason: e.to_string(),
-            })?;
+            }
+        })?;
 
-        self.clients.insert(peer_node.to_owned(), client);
+        self.pool.insert(
+            peer_node.to_owned(),
+            PooledPeer {
+                conn,
+                direction: PeerDirection::Outbound,
+            },
+        );
         Ok(())
     }
 
-    /// Returns `true` if there is an active connection to the given peer.
+    /// Returns `true` if the pool holds a connection to the given peer.
     pub fn is_connected(&self, peer_node: &str) -> bool {
-        self.clients
-            .get(peer_node)
-            .is_some_and(|c| c.is_connected(peer_node))
+        self.pool.contains_key(peer_node)
     }
 
-    /// Number of active peer connections.
+    /// How the named peer joined the pool, or `None` if it is not connected.
+    pub fn peer_direction(&self, peer_node: &str) -> Option<PeerDirection> {
+        self.pool.get(peer_node).map(|p| p.direction)
+    }
+
+    /// Number of peers in the pool (inbound + outbound).
     pub fn connection_count(&self) -> usize {
-        self.clients.len()
+        self.pool.len()
     }
 
-    /// Gracefully close the connection to the named peer.
+    /// Gracefully close the connection to the named peer and drop it from the
+    /// pool.
     ///
-    /// No-op if no connection to `peer_node` exists.
+    /// No-op if no connection to `peer_node` exists. Works regardless of the
+    /// peer's [`PeerDirection`] -- the pool is unified.
     pub async fn disconnect(&mut self, peer_node: &str) {
-        if let Some(client) = self.clients.get_mut(peer_node) {
-            client.disconnect(peer_node).await;
+        if let Some(peer) = self.pool.remove(peer_node) {
+            let _ = peer.conn.conn.close().await;
         }
-        self.clients.remove(peer_node);
+    }
+
+    // -----------------------------------------------------------------------
+    // Pool enumeration: nodes/0, nodes(connected) (v0.5 C3)
+    // -----------------------------------------------------------------------
+
+    /// All connected peer node names (`nodes/0` semantics): visible peers only.
+    ///
+    /// A peer counts as *visible* iff the handshake negotiated `DFLAG_PUBLISHED`
+    /// (the published flag both sides advertised). Hidden peers are excluded,
+    /// matching `erlang:nodes/0` / `erlang:nodes(visible)`.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl` (`nodes/1` filters the `connections` table
+    /// by `conn_type`); `dist_util.erl:915` (`publish_type/1`: a peer is `normal`
+    /// -- listed in `nodes/0` -- iff `?DFLAG_PUBLISHED` was negotiated, else
+    /// `hidden`).
+    pub fn nodes(&self) -> Vec<String> {
+        self.pool
+            .iter()
+            .filter(|(_, p)| {
+                p.conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// All connected peer node names regardless of visibility
+    /// (`nodes(connected)` semantics): visible + hidden.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl`: `nodes(connected)` returns every entry in
+    /// the `connections` table, visible and hidden alike.
+    pub fn nodes_connected(&self) -> Vec<String> {
+        self.pool.keys().cloned().collect()
     }
 
     // -----------------------------------------------------------------------
@@ -449,13 +633,58 @@ impl DreamNode {
         msg: &Term,
         from: Option<&DreamPid>,
     ) -> Result<(), NodeCoordError> {
-        let peer = to.node().as_str().to_owned();
-        let client = self
-            .clients
-            .get_mut(&peer)
-            .ok_or_else(|| NodeCoordError::NoConnection { peer: peer.clone() })?;
+        let peer_name = to.node().as_str().to_owned();
+        let atom_table = Arc::clone(&self.atom_table);
+        let peer = self
+            .pool
+            .get_mut(&peer_name)
+            .ok_or_else(|| NodeCoordError::NoConnection {
+                peer: peer_name.clone(),
+            })?;
 
-        client.send(to, msg, from).await.map_err(Into::into)
+        peer.conn
+            .send_term(to, msg, from, &atom_table)
+            .await
+            .map_err(Into::into)
+    }
+
+    // -----------------------------------------------------------------------
+    // Broadcast fan-out over the pool (v0.5 C3 -- D2 consumes this)
+    // -----------------------------------------------------------------------
+
+    /// Fan a DREAM `Term` out to a registered name on *every* peer in the pool.
+    ///
+    /// Sends `msg` as a REG_SEND-style message to the process registered as
+    /// `to_name` on each connected peer (inbound and outbound alike). This is the
+    /// thin "for each peer, route" surface the D2 cross-node hot-reload 2PC
+    /// consumes -- the broadcast leg that delivers a control term to every node's
+    /// coordinator. C3 ships the fan-out primitive only; the 2PC state machine
+    /// (prepare / commit / abort) is D2's job and is NOT built here.
+    ///
+    /// Returns the number of peers the message was flushed to. A per-peer send
+    /// failure aborts and surfaces the error (the caller decides whether a
+    /// partial fan-out is recoverable); peers whose socket has closed are dropped
+    /// from the pool first via the next [`DreamNode::poll_all`].
+    ///
+    /// # OTP citation
+    ///
+    /// Broadcast-to-all-connected is how `lib/kernel/src/net_kernel.erl` and
+    /// `global` propagate cluster-wide state changes: walk the `connections`
+    /// table and send to each. `pg` / `:erpc:multicall` are the higher-level
+    /// shapes built atop exactly this "for each connected node, send" leg.
+    pub async fn broadcast(
+        &mut self,
+        to_name: &str,
+        msg: &Term,
+        from: &DreamPid,
+    ) -> Result<usize, NodeCoordError> {
+        let atom_table = Arc::clone(&self.atom_table);
+        let mut sent = 0usize;
+        for peer in self.pool.values_mut() {
+            peer.conn.send_reg(to_name, from, msg, &atom_table).await?;
+            sent += 1;
+        }
+        Ok(sent)
     }
 
     // -----------------------------------------------------------------------
@@ -501,7 +730,7 @@ impl DreamNode {
     ///
     /// Layer-8 distribution has no visibility into the process exit lifecycle,
     /// so this reverse-send hook belongs in the node coordinator, which owns
-    /// both the exit path (via `ProcessTable`) and the `DistClient` pool.
+    /// both the exit path (via `ProcessTable`) and the unified peer pool.
     ///
     /// # OTP citation
     ///
@@ -524,10 +753,10 @@ impl DreamNode {
         // cleanup, removal from the table.
         proc_table.exit_process(pid, reason);
 
-        // Distribution half: notify each peer that linked to / monitored the
-        // dying process, then drop the per-connection entries.
-        for client in self.clients.values_mut() {
-            client.notify_local_exit(pid, &reason_etf).await?;
+        // Distribution half: notify each pool peer that linked to / monitored
+        // the dying process, then drop the per-connection entries.
+        for peer in self.pool.values_mut() {
+            peer.conn.notify_local_exit(pid, &reason_etf).await?;
         }
         Ok(())
     }
@@ -536,34 +765,56 @@ impl DreamNode {
     // Poll (drive receive loop)
     // -----------------------------------------------------------------------
 
-    /// Poll all peer connections for incoming distribution messages and route them.
+    /// Drive every peer in the unified pool: poll for incoming distribution
+    /// messages and route them.
     ///
-    /// Calls `DistClient::poll_all` on each active client and routes the
-    /// resulting events via `dreamvm_distribution::router::route_message`.
-    /// Returns the total number of messages/signals routed across all connections.
+    /// One drive-all-peers step over the merged pool -- this is the C3 collapse
+    /// of C2's separate `poll_all` (outbound) + `poll_accepted` (inbound) into a
+    /// single call. Each [`PeerConnection`] is polled via the shared L8
+    /// `PeerConnection::poll` (the same `router::route_message` path regardless
+    /// of [`PeerDirection`]). Returns the total number of messages/signals routed
+    /// across all peers.
     ///
-    /// Closed connections are removed from the pool. Auto-reconnect is
-    /// deferred to v0.4.
+    /// # C4 nodedown seam
+    ///
+    /// A peer whose `poll` returns `Ok(None)` (a `DistEvent::Closed` or fatal
+    /// `BadFrame`) or a transport `DistError::Connection` is dropped from the
+    /// pool here. That drop is exactly the hook C4 will extend: instead of
+    /// silently removing the entry, C4 will fan `DOWN` / link-exit signals out to
+    /// every local process linked to or monitoring a remote process on the
+    /// departed peer (`erts_do_net_exits`). The collection-then-remove shape
+    /// below is structured so C4 can intercept each `closed` node name and run
+    /// the per-peer link/monitor cleanup before the entry is gone. Auto-reconnect
+    /// is a separate later concern.
     pub async fn poll_all(
         &mut self,
         proc_table: &mut ProcessTable,
     ) -> Result<usize, NodeCoordError> {
+        let atom_table = Arc::clone(&self.atom_table);
         let mut total = 0usize;
-        let mut to_remove: Vec<String> = Vec::new();
+        // Node names whose connection closed this poll. C4 will consume this list
+        // (per-peer link/monitor fan-out) before the entries are removed.
+        let mut closed: Vec<String> = Vec::new();
 
-        for (peer, client) in &mut self.clients {
-            match client.poll_all(proc_table).await {
-                Ok(n) => total += n,
-                Err(DistError::Connection(_)) => {
-                    // Connection closed or errored -- remove and defer reconnect to v0.4.
-                    to_remove.push(peer.clone());
+        let node_names: Vec<String> = self.pool.keys().cloned().collect();
+        for node in node_names {
+            if let Some(peer) = self.pool.get_mut(&node) {
+                match peer.conn.poll(proc_table, &atom_table).await {
+                    Ok(Some(n)) => total += n,
+                    // Clean close or fatal bad frame -> drop the peer (C4 seam).
+                    Ok(None) => closed.push(node.clone()),
+                    // Transport-level connection error -> drop and defer
+                    // reconnect; any other error propagates.
+                    Err(DistError::Connection(_)) => closed.push(node.clone()),
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => return Err(e.into()),
             }
         }
 
-        for peer in to_remove {
-            self.clients.remove(&peer);
+        for node in closed {
+            // C4 hook point: per-peer link/monitor nodedown fan-out goes here,
+            // before the entry leaves the pool.
+            self.pool.remove(&node);
         }
 
         Ok(total)
@@ -853,5 +1104,71 @@ mod tests {
             .await
             .expect("poll_all must not error with no connections");
         assert_eq!(n, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified pool enumeration / accept loop (v0.5 C3) -- no live peers needed
+    // -----------------------------------------------------------------------
+
+    /// An empty pool enumerates as no nodes for both `nodes/0` (visible) and
+    /// `nodes(connected)` (visible + hidden).
+    #[test]
+    fn empty_pool_enumerates_no_nodes() {
+        let at = atom_table();
+        let node = dream_node(&at);
+        assert!(node.nodes().is_empty(), "nodes/0 over empty pool is empty");
+        assert!(
+            node.nodes_connected().is_empty(),
+            "nodes(connected) over empty pool is empty"
+        );
+    }
+
+    /// `peer_direction` returns `None` for a peer not in the pool.
+    #[test]
+    fn peer_direction_none_when_unconnected() {
+        let at = atom_table();
+        let node = dream_node(&at);
+        assert_eq!(node.peer_direction("ghost@nowhere"), None);
+    }
+
+    /// `accept_one` before `listen` is a typed `NotListening`, not a panic --
+    /// the accept side requires a bound listener.
+    #[tokio::test]
+    async fn accept_one_without_listen_returns_not_listening() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        assert!(matches!(
+            node.accept_one().await,
+            Err(NodeCoordError::NotListening)
+        ));
+    }
+
+    /// `accept_loop` before `listen` is `NotListening` too (the loop guards on a
+    /// bound listener up front).
+    #[tokio::test]
+    async fn accept_loop_without_listen_returns_not_listening() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let res = node.accept_loop(Some(1), None).await;
+        assert!(matches!(res, Err(NodeCoordError::NotListening)));
+    }
+
+    /// `broadcast` over an empty pool sends to zero peers and is not an error
+    /// (the fan-out leg D2 consumes degrades to a no-op with no peers).
+    #[tokio::test]
+    async fn broadcast_over_empty_pool_sends_to_zero_peers() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let from = spawn_dream_pid();
+        let msg = dreamvm_term::Term(Repr::Int(1));
+        let sent = node
+            .broadcast("some_name", &msg, &from)
+            .await
+            .expect("broadcast must not error over an empty pool");
+        assert_eq!(sent, 0);
+    }
+
+    fn spawn_dream_pid() -> dreamvm_term::Pid {
+        dream_pid("dream@localhost", 1)
     }
 }

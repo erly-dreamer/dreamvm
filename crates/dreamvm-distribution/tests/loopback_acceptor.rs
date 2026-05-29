@@ -25,121 +25,28 @@
 //! validate the reply digest against the cookie -> send_challenge_ack. A
 //! cookie mismatch fails the digest check (`gen_digest`, `dist_util.erl:546`).
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use erly_erldist_tokio::{
-    AsyncAdapter, ConnectOptions, DFlag, DistMessage, HandshakeIdentity, HandshakeRole, connect_at,
-};
+use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistMessage, connect_at};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
 
+mod common;
+use common::{EpmdGuard, epmd_available, free_port, initiator_identity};
+
 const COOKIE: &str = "loopbackcookie";
 
-// ---------------------------------------------------------------------------
-// Private-epmd harness
-// ---------------------------------------------------------------------------
-//
 // Since v0.5 C2, `DistServer::bind` registers with EPMD (the public erly
-// `bind`), so even an otherwise-local acceptor needs a daemon to bind. We run a
-// private `epmd` on an ephemeral port; the initiator still dials the acceptor
-// directly via `connect_at` (no EPMD lookup), so the handshake + SEND routing
-// assertions are unchanged from C1. The tests self-skip when `epmd` is absent
-// on PATH, matching the crate's `live_node.rs` headless convention.
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
-fn otp_command(program: &str) -> Command {
-    match std::env::var("ERLY_OTP_VERSION") {
-        Ok(version) if !version.trim().is_empty() => {
-            let mut cmd = Command::new("mise");
-            cmd.arg("exec")
-                .arg(format!("erlang@{}", version.trim()))
-                .arg("--")
-                .arg(program);
-            cmd
-        }
-        _ => Command::new(program),
-    }
-}
-
-struct EpmdGuard {
-    child: Child,
-    port: u16,
-}
-
-impl EpmdGuard {
-    fn start(port: u16) -> Option<Self> {
-        let child = otp_command("epmd")
-            .arg("-daemon")
-            .arg("-relaxed_command_check")
-            .arg("-port")
-            .arg(port.to_string())
-            .spawn()
-            .ok()?;
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Some(Self { child, port })
-    }
-
-    fn addr(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = otp_command("epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn epmd_available() -> bool {
-    match otp_command("epmd").arg("-version").output() {
-        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
-        Err(_) => false,
-    }
-}
-
-/// Build the initiator-side identity used by the erly client to dial DREAM.
-fn initiator_identity(node: &str) -> HandshakeIdentity {
-    let name = NodeName::parse(node).expect("valid initiator node name");
-    let dflags = erly_erldist_tokio::DFlags::from_bits(
-        DFlag::BigCreation.bits()
-            | DFlag::Mandatory25Digest.bits()
-            | DFlag::V4Nc.bits()
-            | DFlag::DistHdrAtomCache.bits()
-            | DFlag::ExitPayload.bits()
-            | DFlag::UnlinkId.bits()
-            | DFlag::SendSender.bits(),
-    );
-    HandshakeIdentity::new(name, 1, HandshakeRole::Initiator, dflags)
-}
+// `bind`), so even an otherwise-local acceptor needs a daemon to bind. The
+// shared `common` harness runs a private `epmd` on an ephemeral port; the
+// initiator still dials the acceptor directly via `connect_at` (no EPMD
+// lookup), so the handshake + SEND routing assertions are unchanged from C1.
+// The tests self-skip when `epmd` is absent on PATH (headless convention).
 
 /// Full loopback: DREAM accepts an inbound handshake, then routes a SEND.
 #[tokio::test]

@@ -303,15 +303,52 @@ impl DistServer {
         }
     }
 
-    /// Wrap an established connection in a `PeerConnection` and record it,
-    /// returning the peer's node-name key.
-    fn register(&mut self, conn: DistConnection) -> String {
+    /// Accept and complete the handshake for one inbound connection, returning
+    /// the established connection *without* storing it in this server's map.
+    ///
+    /// The connection-producing half of [`DistServer::accept_one`]: it runs the
+    /// receiver-side handshake and hands back the `(node_name, PeerConnection)`
+    /// pair. The node coordinator (C3) uses this to fold an inbound-accepted peer
+    /// into its unified multi-peer pool alongside outbound-dialed peers, so a
+    /// single pool holds both directions and one drive-all step polls them all.
+    ///
+    /// A bad-cookie peer fails the digest check inside erly and surfaces as
+    /// `DistError::Connection(DistTokioError::AuthFailed { .. })`; nothing is
+    /// returned and no peer is recorded anywhere.
+    pub async fn accept_peer(
+        &mut self,
+        listener: &mut DistListener,
+    ) -> Result<(String, PeerConnection), DistError> {
+        let conn = listener.accept().await?;
+        Ok(Self::build_peer(conn))
+    }
+
+    /// Accept one inbound connection (returning the established `PeerConnection`),
+    /// waiting at most `timeout`.
+    ///
+    /// Returns `Ok(None)` if no connection arrived before `timeout` elapsed. The
+    /// timeout-bounded variant of [`DistServer::accept_peer`] the node accept
+    /// loop uses so it can interleave accepting with polling existing peers.
+    pub async fn accept_peer_with_timeout(
+        &mut self,
+        listener: &mut DistListener,
+        timeout: Duration,
+    ) -> Result<Option<(String, PeerConnection)>, DistError> {
+        match listener.accept_with_timeout(timeout).await? {
+            Some(conn) => Ok(Some(Self::build_peer(conn))),
+            None => Ok(None),
+        }
+    }
+
+    /// Build a `PeerConnection` from an established `DistConnection`, returning
+    /// the peer's node-name key alongside it.
+    fn build_peer(conn: DistConnection) -> (String, PeerConnection) {
         let peer_creation = conn.peer().creation;
         let negotiated_flags = conn.negotiated_flags();
         let node_str = conn.peer().name.to_string();
 
-        self.accepted.insert(
-            node_str.clone(),
+        (
+            node_str,
             PeerConnection {
                 conn,
                 peer_creation,
@@ -319,7 +356,14 @@ impl DistServer {
                 dist_links: DistLinkTable::new(),
                 dist_monitors: DistMonitorTable::new(),
             },
-        );
+        )
+    }
+
+    /// Wrap an established connection in a `PeerConnection` and record it in this
+    /// server's own `accepted` map, returning the peer's node-name key.
+    fn register(&mut self, conn: DistConnection) -> String {
+        let (node_str, peer) = Self::build_peer(conn);
+        self.accepted.insert(node_str.clone(), peer);
         node_str
     }
 

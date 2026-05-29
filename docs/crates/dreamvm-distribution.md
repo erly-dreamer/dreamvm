@@ -4,7 +4,9 @@ Status: ready
 Milestone: v0.3; v0.4 (P2 bignum wire format; C3 RPC deferred); post-v0.4 audit
   (DFLAG_V4_NC, UNLINK_ID, DOP_EXIT link semantics, MONITOR_P, REG_SEND, oracle);
   v0.5 C1 (inbound acceptor + handshake-as-receiver);
-  v0.5 C2 (EPMD registration + visible-node mode)
+  v0.5 C2 (EPMD registration + visible-node mode);
+  v0.5 C3 (per-peer pool primitives: connect_peer / accept_peer +
+  PeerConnection drive/send surface for the node coordinator's unified pool)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
@@ -92,17 +94,19 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   for each `DistClient`/`PeerConnection`, call `links_to_notify(pid, reason)`
   and `monitors_to_notify(pid, reason)` and `conn.send(...)` each result, then
   drop the matching entries.
-- **Node-side accept-loop (C3).** The acceptor primitives (`DistServer::bind` /
-  `accept_one` / `poll_all`) ship in this crate, and v0.5 C2 wired EPMD
-  registration into `bind` (the public erly `bind` performs the `ALIVE2_REQ`;
-  the returned `DistListener` holds the registration for the node's lifetime).
-  What remains deferred to C3 is the *loop* that repeatedly accepts inbound
-  peers and folds them into a shared cluster pool alongside the outbound
-  `DistClient` connections. Engineering reason: `dreamvm-distribution` is a pure
-  layer-8 wire crate with no execution loop and no upward deps; an accept-loop
-  would invert the layer dependency. The loop lives in `dreamvm-node` (L9),
-  which already owns the held `DistListener` (via `DreamNode::listen`) and the
-  `accept_one` single-accept primitive C3 will loop over.
+- **Node-side accept-loop + unified pool (C3)** -- the LOOP itself stays
+  deferred to `dreamvm-node` (L9) by design; this crate ships the *primitives*
+  C3 needs. The acceptor primitives (`DistServer::bind` / `accept_one` /
+  `accept_peer[_with_timeout]` / `poll_all`) live here; v0.5 C2 wired EPMD
+  registration into `bind`. C3 added `DistServer::accept_peer[_with_timeout]`
+  and `DistClient::connect_peer`, which return an established `PeerConnection`
+  *without* storing it (so the coordinator owns the single unified pool rather
+  than two per-crate maps), plus the per-peer `PeerConnection::{poll, send_term,
+  send_reg, notify_local_exit}` drive/send surface and `DistClient::set_visibility`
+  (a visible node dials out visible). Engineering reason the loop stays out:
+  `dreamvm-distribution` is a pure layer-8 wire crate with no execution loop and
+  no upward deps; the accept *loop* lives in `dreamvm-node` (L9), which owns the
+  held `DistListener` and iterates these primitives. `check-layers` confirms L8.
 - **Distribution group leader and I/O routing.** The `user` process and remote
   I/O group leader are OTP infrastructure; required for Phoenix.PubSub's
   cross-node subscription routing, but the full I/O routing machinery defers to

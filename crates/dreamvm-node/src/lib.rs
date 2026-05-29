@@ -33,18 +33,29 @@
 //! DREAM by name (`port_please` / `net_adm:ping` / `nodes/0`). The coordinator
 //! holds the bound `DistListener` -- which owns the live EPMD registration --
 //! for the node's lifetime; it is the L9 lifecycle owner of that handle.
-//! `with_visibility(true)` advertises `DFLAG_PUBLISHED` (visible vs hidden). C2
-//! ships `accept_one` (one inbound handshake) + `poll_accepted`; the continuous
-//! accept loop folding peers into a unified multi-peer pool is C3.
+//! `with_visibility(true)` advertises `DFLAG_PUBLISHED` (visible vs hidden).
+//!
+//! # v0.5 C3: unified multi-peer cluster pool + accept loop
+//!
+//! Inbound-accepted and outbound-dialed peers fold into ONE pool
+//! (`HashMap<String, PooledPeer>`), each tagged with its [`PeerDirection`].
+//! `accept_loop` continuously accepts inbound peers (over the L8 single-accept
+//! primitive) into the pool; `connect` adds outbound peers to the same pool;
+//! `poll_all` drives every peer in one step (collapsing C2's separate
+//! `poll_all` + `poll_accepted`); `nodes` / `nodes_connected` enumerate the
+//! pool (visible vs hidden per negotiated `DFLAG_PUBLISHED`); `broadcast` fans a
+//! term out to all peers (the D2 cross-node hot-reload seam). The accept loop
+//! lives here at L9 (the coordinator owns execution); `dreamvm-distribution`
+//! (L8) stays a pure wire crate with no loop. The `poll_all` per-peer
+//! close-detection is the C4 nodedown seam.
 //!
 //! # Deferred
 //!
-//! - **Multi-peer connection pool**: Engineering reason: the v0.3 acceptance
-//!   criterion is single-peer; pool fan-out is needed for v0.5 Phoenix
-//!   LiveView clustering. `DreamNode` stores at most one `DistClient` per
-//!   peer node name in a `HashMap`; the API is pool-shaped so the v0.5
-//!   upgrade is additive. The accept-loop side (C3) folds `accept_one` results
-//!   into the same pool.
+//! - **Node-down signal fan-out (C4)**: Engineering reason: when a peer
+//!   disconnects, DREAM must deliver exit/DOWN signals to local processes
+//!   linked to or monitoring remote processes on that peer. C3 structures the
+//!   pool so `poll_all`'s per-peer close detection is the hook point; the
+//!   fan-out itself is C4.
 //! - **Cross-node monitor `{alias, demonitor}` semantics**: Engineering reason:
 //!   the alias table ships with F1's deferred `monitor/3 alias` work; they
 //!   land together at v0.4.
@@ -86,4 +97,4 @@ pub mod error;
 pub mod node;
 
 pub use error::NodeCoordError;
-pub use node::DreamNode;
+pub use node::{DreamNode, PeerDirection};
