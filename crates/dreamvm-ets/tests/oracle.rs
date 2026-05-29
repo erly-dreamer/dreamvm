@@ -402,6 +402,81 @@ fn oracle_select_with_guard_filters() {
 }
 
 #[test]
+fn oracle_select_is_integer_guard_matches_bignum() {
+    // OTP 28.3:
+    //   Big = 1 bsl 65,
+    //   ets:insert(T, {Big, big}),
+    //   [{Big, big}] = ets:select(T, [{{'$1','_'},[{is_integer,'$1'}],['$_']}]).
+    // `is_integer/1` is true for bignums; verified live: is_integer(1 bsl 65)
+    // is `true`. DREAM's eager-demote invariant means a value this large is
+    // stored as Repr::BigInt, so the guard must accept BigInt or the row is
+    // silently dropped (BEAM divergence). OTP source: erl_db_util.c
+    // matchIsInteger -> is_integer(term).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    let big = bigint(NumBigInt::from(1u8) << 65);
+    assert!(
+        matches!(big.0, Repr::BigInt(_)),
+        "1 bsl 65 must store as Repr::BigInt under the eager-demote invariant"
+    );
+    reg.insert(&tid, &owner, tuple(vec![big.clone(), atom_term("big")]))
+        .unwrap();
+    // Also insert an atom-keyed row to prove the guard discriminates.
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![atom_term("notint"), atom_term("nope")]),
+    )
+    .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("_")]);
+    let guard = tuple(vec![atom_term("is_integer"), atom_term("$1")]);
+    let clause = tuple(vec![head, list(vec![guard]), atom_term("$_")]);
+    let spec = list(vec![clause]);
+    let result = reg.select(&tid, &owner, &spec).unwrap();
+    let items = term_to_list_vec(&result);
+    assert_eq!(items.len(), 1, "only the bignum row matches is_integer");
+    assert_eq!(items[0], tuple(vec![big, atom_term("big")]));
+}
+
+#[test]
+fn oracle_select_is_number_guard_matches_bignum() {
+    // OTP 28.3: `is_number/1` is true for bignums; verified live:
+    // is_number(1 bsl 65) is `true`. Same eager-demote reasoning as
+    // is_integer. OTP source: erl_db_util.c matchIsNumber -> is_number(term).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    let big = bigint(NumBigInt::from(1u8) << 65);
+    reg.insert(&tid, &owner, tuple(vec![big.clone(), atom_term("big")]))
+        .unwrap();
+    reg.insert(
+        &tid,
+        &owner,
+        tuple(vec![atom_term("notnum"), atom_term("nope")]),
+    )
+    .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("_")]);
+    let guard = tuple(vec![atom_term("is_number"), atom_term("$1")]);
+    let clause = tuple(vec![head, list(vec![guard]), atom_term("$_")]);
+    let spec = list(vec![clause]);
+    let result = reg.select(&tid, &owner, &spec).unwrap();
+    let items = term_to_list_vec(&result);
+    assert_eq!(items.len(), 1, "only the bignum row matches is_number");
+    assert_eq!(items[0], tuple(vec![big, atom_term("big")]));
+}
+
+#[test]
 fn oracle_match_returns_bindings() {
     // OTP: [[mval]] = ets:match(T, {mkey, '$1'}).
     let mut reg = EtsRegistry::new();

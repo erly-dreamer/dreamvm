@@ -20,6 +20,8 @@
 //!   `1 =:= 1.0` does not.
 //! - cross-type term order in guards (number < atom < tuple).
 //! - a bare tuple in expr position is rejected; the `{{...}}` ctor is accepted.
+//! - `is_integer` / `is_number` guards match a stored bignum (`1 bsl 65`):
+//!   DREAM stores it as `Repr::BigInt`, so the guards must accept BigInt.
 //!
 //! These correspond to the oracle entries in `ets_oracle.toml`.
 
@@ -145,6 +147,22 @@ pub fn gen_ets_oracle() -> Result<(), String> {
                   io:format(\"ok~n\"), halt(0).";
     run_spot_check(12, spot12, "ok", &otp_version)?;
 
+    // Spot-check 13: is_integer/is_number guards match a stored bignum. DREAM's
+    // eager-demote invariant stores `1 bsl 65` as Repr::BigInt; the guards must
+    // accept BigInt or the row is silently dropped. OTP 28.3: is_integer(1 bsl
+    // 65) and is_number(1 bsl 65) are both true. OTP: erl_db_util.c
+    // matchIsInteger / matchIsNumber -> is_integer / is_number.
+    let spot13 = "T = ets:new(t,[set,public]), \
+                  Big = 1 bsl 65, \
+                  ets:insert(T, {Big, big}), \
+                  ets:insert(T, {notint, nope}), \
+                  [{Big2, big}] = ets:select(T, [{{'$1','_'}, [{is_integer, '$1'}], ['$_']}]), \
+                  true = (Big2 =:= Big), \
+                  [{Big3, big}] = ets:select(T, [{{'$1','_'}, [{is_number, '$1'}], ['$_']}]), \
+                  true = (Big3 =:= Big), \
+                  io:format(\"ok~n\"), halt(0).";
+    run_spot_check(13, spot13, "ok", &otp_version)?;
+
     eprintln!(
         "gen-ets-oracle: all spot-checks passed against OTP {otp_version}:\n\
          - member/2 returns false on fresh table\n\
@@ -158,7 +176,8 @@ pub fn gen_ets_oracle() -> Result<(), String> {
          - {{rep}} constant-tuple constructor in not_in/2 guard\n\
          - guard == (arithmetic) vs =:= (exact): 1 == 1.0 / 1 =:= 1.0\n\
          - cross-type term order in guards (number < atom < tuple)\n\
-         - bare tuple in expr position rejected; {{...}} ctor accepted"
+         - bare tuple in expr position rejected; {{...}} ctor accepted\n\
+         - is_integer/is_number guards match a stored bignum (1 bsl 65)"
     );
     eprintln!("gen-ets-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(

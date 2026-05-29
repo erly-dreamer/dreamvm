@@ -325,6 +325,37 @@ MS = [{{'$1','_'},[{'>','$1',3}],['$_']}],
 """
 expected_value = "2"
 
+# `is_integer`/`is_number` guards match a stored bignum. DREAM's eager-demote
+# invariant stores `1 bsl 65` as Repr::BigInt, so the guard arms must include
+# BigInt or the row is silently dropped (BEAM divergence). Verified live on
+# OTP 28.3: is_integer(1 bsl 65) and is_number(1 bsl 65) are both true.
+# OTP source: erl_db_util.c matchIsInteger / matchIsNumber.
+[[entries]]
+name = "select_is_integer_guard_matches_bignum"
+bif = "select_guard_bignum"
+description = "select/2 with is_integer guard matches a stored bignum (1 bsl 65)"
+otp_verification = """
+T = ets:new(t, [set, public]),
+Big = 1 bsl 65,
+ets:insert(T, {Big, big}),
+ets:insert(T, {notint, nope}),
+[{Big, big}] = ets:select(T, [{{'$1','_'}, [{is_integer, '$1'}], ['$_']}]).
+"""
+expected_value = "1"
+
+[[entries]]
+name = "select_is_number_guard_matches_bignum"
+bif = "select_guard_bignum"
+description = "select/2 with is_number guard matches a stored bignum (1 bsl 65)"
+otp_verification = """
+T = ets:new(t, [set, public]),
+Big = 1 bsl 65,
+ets:insert(T, {Big, big}),
+ets:insert(T, {notnum, nope}),
+[{Big, big}] = ets:select(T, [{{'$1','_'}, [{is_number, '$1'}], ['$_']}]).
+"""
+expected_value = "1"
+
 # ---------------------------------------------------------------------------
 # ets:select/3 + ets:select/1 -- batched match-spec query with continuation
 #

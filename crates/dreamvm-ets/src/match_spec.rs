@@ -623,7 +623,16 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         Guard::Gt(a, b) => Some(eval_expr(a, obj, bindings) > eval_expr(b, obj, bindings)),
         Guard::Le(a, b) => Some(eval_expr(a, obj, bindings) <= eval_expr(b, obj, bindings)),
         Guard::Ge(a, b) => Some(eval_expr(a, obj, bindings) >= eval_expr(b, obj, bindings)),
-        Guard::IsInteger(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Int(_))),
+        // `is_integer` is true for any integer, including bignums. DREAM's
+        // eager-demote invariant means `Repr::BigInt` only ever holds values
+        // outside i64 range, so both arms are required. OTP: match-spec
+        // `is_integer` (`erl_db_util.c` matchIsInteger -> `is_integer(term)`)
+        // is true for both small and big integers; verified live on OTP 28.3
+        // (`is_integer(1 bsl 65)` is `true`).
+        Guard::IsInteger(e) => Some(matches!(
+            eval_expr(e, obj, bindings).0,
+            Repr::Int(_) | Repr::BigInt(_)
+        )),
         Guard::IsAtom(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Atom(_))),
         Guard::IsFloat(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Float(_))),
         Guard::IsList(e) => {
@@ -633,9 +642,17 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         Guard::IsTuple(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Tuple(_))),
         Guard::IsBinary(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Binary(_))),
         Guard::IsPid(e) => Some(matches!(eval_expr(e, obj, bindings).0, Repr::Pid(_))),
+        // `is_number` is true for any integer (small or big) or float. Same
+        // eager-demote reasoning as `is_integer`: `Repr::BigInt` must be
+        // included or stored bignums diverge. OTP: match-spec `is_number`
+        // (`erl_db_util.c` matchIsNumber -> `is_number(term)`); verified live
+        // on OTP 28.3 (`is_number(1 bsl 65)` is `true`).
         Guard::IsNumber(e) => {
             let v = eval_expr(e, obj, bindings);
-            Some(matches!(v.0, Repr::Int(_) | Repr::Float(_)))
+            Some(matches!(
+                v.0,
+                Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_)
+            ))
         }
         Guard::Not(inner) => eval_guard(inner, obj, bindings).map(|b| !b),
         Guard::And(a, b) => {

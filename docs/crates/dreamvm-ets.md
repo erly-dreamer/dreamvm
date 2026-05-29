@@ -160,6 +160,26 @@ is deferred.
   the same way, for 26 regular + 2 HO. Full `#[bif]` macro rewrite deferred to
   v0.5 alongside the macro extension for context-bearing BIFs
   (`#[bif(wants_ets = true)]`). The wired dispatch is sufficient for acceptance.
+- **Guard expression error model (fail-the-clause vs nil-substitute).**
+  `eval_expr` returns `Repr::Nil` for an out-of-range or non-tuple `{element,
+  N, E}` instead of failing the guard clause. OTP fails the clause and so
+  excludes the row; DREAM substitutes nil, which usually -- but not always --
+  coincides with exclusion. Related: `{element, 0, _}` and negative indices
+  flow through `wrapping_sub(1)` into a huge `usize`, again yielding `Nil`
+  rather than OTP's `badarg`. The matching latent trap is in `eval_guard`: its
+  signature is `Option<bool>` but every arm returns `Some`, so the `None`
+  (clause-fails) path is dead today. Both gaps need real error propagation
+  (`Result` threaded through `eval_expr`/`eval_guard`) and land together with
+  the deferred full-guard-language work; they only bite once fallible guard
+  BIFs exist. Engineering reason: the Tracker/PubSub specs never hit these
+  edges, and adding speculative error plumbing before the guard evaluator is
+  built out is premature.
+- **`is_map`/`is_map_key`/`map_size` guards absent from the `Guard` IR.**
+  `ms_transform` allows them, but Phoenix.Tracker / Phoenix.PubSub do not emit
+  them, so they are not in the `Guard` enum. Land them with the full
+  guard-language buildout. Engineering reason: no current internal consumer
+  emits map guards; adding the IR variants ahead of a consumer is a
+  single-user-abstraction costume.
 - **`parse_dollar_var` accepts arbitrarily large `$N` variable indices
   (G1 de-risk).** OTP caps match-spec variable indices at `$255`; DREAM allocates
   a per-object `Vec` sized to the largest `$N` seen, so a pathological spec with
@@ -187,6 +207,10 @@ is deferred.
       exact, split per OTP (previously collapsed). `==` reuses
       `Term::cmp_equiv_eq`; `=:=` uses `Term`'s `PartialEq`. Ordering guards
       use BEAM total term order (`Term`'s `Ord`), verified to match.
+- [x] `is_integer`/`is_number` guards match stored bignums. Under DREAM's
+      eager-demote invariant `Repr::BigInt` only holds out-of-i64-range values,
+      so both guard arms include `Repr::BigInt`; previously a stored `1 bsl 65`
+      returned `false` (silent BEAM divergence). Verified live vs OTP 28.3.
 - [x] Match-spec expr position is strict like OTP: a bare tuple is rejected
       with `badarg`; only `{{ ... }}` and `{element, N, E}` construct tuples
       (`erl_db_util.c::dmc_expr`).
