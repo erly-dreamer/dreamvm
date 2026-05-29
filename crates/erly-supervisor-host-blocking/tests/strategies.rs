@@ -693,6 +693,38 @@ fn stale_monitor_down_ignored() {
 }
 
 // ---------------------------------------------------------------------------
+// terminate_child guard for simple_one_for_one
+// ---------------------------------------------------------------------------
+
+/// `terminate_child` by id is rejected on a `simple_one_for_one` supervisor
+/// (OTP returns `{error, simple_one_for_one}`, `supervisor.erl:1098-1101`).
+#[test]
+fn simple_one_for_one_terminate_child_by_id_rejected() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("dyn_worker"),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown: Shutdown::Timeout(0),
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+    };
+    sup.start_dynamic_child(&mut node, spec).unwrap();
+
+    let err = sup
+        .terminate_child(&mut node, &atom("dyn_worker"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::SimpleOneForOneTerminateByPid),
+        "expected SimpleOneForOneTerminateByPid, got {err:?}"
+    );
+    // Child untouched.
+    assert_eq!(sup.count_children().active, 1);
+}
+
+// ---------------------------------------------------------------------------
 // which_children data model (modules, simple_one_for_one undefined id)
 // ---------------------------------------------------------------------------
 

@@ -52,4 +52,13 @@ pub enum SupervisorHostError {
     /// `start_dynamic_child` entry point instead).
     #[error("SimpleOneForOne supervisor: use start_dynamic_child, not start_child")]
     SimpleOneForOneRequiresDynamic,
+
+    /// `terminate_child` was called by id on a `SimpleOneForOne` supervisor.
+    ///
+    /// OTP rejects a non-pid argument to `terminate_child/2` on a
+    /// `simple_one_for_one` supervisor with `{error, simple_one_for_one}`
+    /// (`supervisor.erl:1098-1101`); dynamic children must be terminated by
+    /// pid, not by spec id.
+    #[error("SimpleOneForOne supervisor: terminate_child requires a pid, not an id")]
+    SimpleOneForOneTerminateByPid,
 }

@@ -168,6 +168,11 @@ impl SupervisorHost {
         node: &mut Node,
         id: &Atom,
     ) -> Result<(), SupervisorHostError> {
+        // OTP rejects terminate_child by id on a simple_one_for_one supervisor
+        // (`supervisor.erl:1098-1101`); dynamic children are terminated by pid.
+        if self.strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::SimpleOneForOneTerminateByPid);
+        }
         let idx = self
             .children
             .iter()
