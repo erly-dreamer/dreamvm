@@ -14,6 +14,29 @@ pub enum DistError {
     #[error("distribution connection error: {0}")]
     Connection(#[from] erly_erldist_tokio::DistTokioError),
 
+    /// A TLS distribution connection or handshake failed (v0.5 C5).
+    ///
+    /// Wraps `erly_erldist_tls_tokio::TlsDistTokioError`. A peer presenting no
+    /// certificate, or one not chaining to the configured CA, surfaces here as
+    /// a TLS-handshake / cert-verification failure -- the mutual-TLS node-auth
+    /// rejection. OTP: `inet_tls_dist` aborts the connection in
+    /// `ssl:handshake/2` before the dist handshake begins.
+    #[error("TLS distribution connection error: {0}")]
+    Tls(#[from] erly_erldist_tls_tokio::TlsDistTokioError),
+
+    /// The TLS configuration (cert / key / CA PEM material) could not be loaded.
+    ///
+    /// Raised when a configured PEM file is missing, unreadable, or contains no
+    /// usable certificate / key. Surfaced at `connect`/`bind` time so a
+    /// misconfiguration fails loudly rather than at the first handshake.
+    #[error("TLS configuration error for {path}: {reason}")]
+    TlsConfig {
+        /// The PEM path that failed to load.
+        path: String,
+        /// Human-readable reason.
+        reason: String,
+    },
+
     /// EPMD lookup failed (node not found or daemon unreachable).
     #[error("EPMD error: {0}")]
     Epmd(#[from] erly_epmd_tokio::EpmdTokioError),

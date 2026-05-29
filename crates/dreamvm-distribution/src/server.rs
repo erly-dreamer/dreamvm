@@ -79,14 +79,15 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::ProcessTable;
-use erly_erldist_tokio::{
-    AcceptOptions, DistConnection, DistListener, HandshakeIdentity, HandshakeRole, bind,
-};
+use erly_erldist_tls_tokio::{TlsAcceptOptions, bind as tls_bind};
+use erly_erldist_tokio::{AcceptOptions, HandshakeIdentity, HandshakeRole, bind};
 use erly_symbols::NodeName;
 
 use crate::client::{PeerConnection, default_dflags, poll_peer};
 use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 use crate::error::DistError;
+use crate::tls_config::DistTlsConfig;
+use crate::transport::{DistListenerHandle, DistTransport};
 
 /// DREAM's distribution acceptor (v0.5 C2: EPMD-registered visible node).
 ///
@@ -152,6 +153,11 @@ pub struct DistServer {
     /// Keyed the same way as `DistClient::connections` so a future unified pool
     /// (C3) can merge the two without a key-type mismatch.
     accepted: std::collections::HashMap<String, PeerConnection>,
+    /// TLS material for the acceptor side (v0.5 C5). `None` = plaintext dist
+    /// (C1/C2 default); `Some` = `bind` produces a TLS listener that requires the
+    /// TLS handshake (mutual-TLS node auth) before the dist acceptor handshake.
+    /// Set via [`DistServer::with_tls`].
+    tls: Option<DistTlsConfig>,
 }
 
 impl DistServer {
@@ -236,7 +242,28 @@ impl DistServer {
             atom_table,
             epmd_addr,
             accepted: std::collections::HashMap::new(),
+            tls: None,
         })
+    }
+
+    /// Enable TLS for the acceptor side (v0.5 C5).
+    ///
+    /// After this, [`bind`](Self::bind) produces a TLS listener: each inbound
+    /// connection must complete the TLS handshake (presenting a CA-chaining
+    /// certificate under `MutualAuth`) before the dist acceptor handshake runs.
+    /// A peer with no / a wrong-CA cert is rejected at the TLS layer. The
+    /// transport selector is node-wide and config-driven, paralleling the dialer
+    /// (`DistClient::with_tls`). Builder-style; returns `self`.
+    ///
+    /// # OTP citation
+    ///
+    /// `-proto_dist inet_tls`: `lib/ssl/src/inet_tls_dist.erl` wraps the listen
+    /// socket with `ssl:transport_accept` + `ssl:handshake`, enforcing
+    /// `verify_peer` / `fail_if_no_peer_cert` before the `dist_util` acceptor
+    /// handshake.
+    pub fn with_tls(mut self, tls: DistTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
     }
 
     /// Bind a distribution listener on `listen_addr` and register with EPMD.
@@ -258,13 +285,29 @@ impl DistServer {
     ///
     /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
     /// The listen/accept driver mirrors `lib/kernel/src/inet_tcp_dist.erl`.
-    pub async fn bind(&self, listen_addr: SocketAddr) -> Result<DistListener, DistError> {
-        let options = AcceptOptions {
-            epmd_address: self.epmd_addr,
-            ..AcceptOptions::default()
-        };
-        let listener = bind(&self.identity, &self.cookie, listen_addr, options).await?;
-        Ok(listener)
+    /// When TLS is configured ([`with_tls`](Self::with_tls)) the listener accepts
+    /// TLS connections (mutual-TLS node auth); otherwise plaintext TCP. Both
+    /// register with EPMD identically and yield transport-blind peers.
+    pub async fn bind(&self, listen_addr: SocketAddr) -> Result<DistListenerHandle, DistError> {
+        match &self.tls {
+            None => {
+                let options = AcceptOptions {
+                    epmd_address: self.epmd_addr,
+                    ..AcceptOptions::default()
+                };
+                let listener = bind(&self.identity, &self.cookie, listen_addr, options).await?;
+                Ok(listener.into())
+            }
+            Some(tls) => {
+                let options = TlsAcceptOptions {
+                    epmd_address: self.epmd_addr,
+                    tls: tls.build_server()?,
+                    ..TlsAcceptOptions::default()
+                };
+                let listener = tls_bind(&self.identity, &self.cookie, listen_addr, options).await?;
+                Ok(listener.into())
+            }
+        }
     }
 
     /// Accept and complete the handshake for one inbound connection.
@@ -284,7 +327,10 @@ impl DistServer {
     /// This accepts exactly one connection and returns -- the loop that
     /// repeatedly accepts and folds peers into the cluster pool is the node
     /// coordinator's responsibility (C3), not this wire crate's.
-    pub async fn accept_one(&mut self, listener: &mut DistListener) -> Result<String, DistError> {
+    pub async fn accept_one(
+        &mut self,
+        listener: &mut DistListenerHandle,
+    ) -> Result<String, DistError> {
         let conn = listener.accept().await?;
         Ok(self.register(conn))
     }
@@ -294,7 +340,7 @@ impl DistServer {
     /// Returns `Ok(None)` if no connection arrived before `timeout` elapsed.
     pub async fn accept_one_with_timeout(
         &mut self,
-        listener: &mut DistListener,
+        listener: &mut DistListenerHandle,
         timeout: Duration,
     ) -> Result<Option<String>, DistError> {
         match listener.accept_with_timeout(timeout).await? {
@@ -317,7 +363,7 @@ impl DistServer {
     /// returned and no peer is recorded anywhere.
     pub async fn accept_peer(
         &mut self,
-        listener: &mut DistListener,
+        listener: &mut DistListenerHandle,
     ) -> Result<(String, PeerConnection), DistError> {
         let conn = listener.accept().await?;
         Ok(Self::build_peer(conn))
@@ -331,7 +377,7 @@ impl DistServer {
     /// loop uses so it can interleave accepting with polling existing peers.
     pub async fn accept_peer_with_timeout(
         &mut self,
-        listener: &mut DistListener,
+        listener: &mut DistListenerHandle,
         timeout: Duration,
     ) -> Result<Option<(String, PeerConnection)>, DistError> {
         match listener.accept_with_timeout(timeout).await? {
@@ -340,12 +386,13 @@ impl DistServer {
         }
     }
 
-    /// Build a `PeerConnection` from an established `DistConnection`, returning
-    /// the peer's node-name key alongside it.
-    fn build_peer(conn: DistConnection) -> (String, PeerConnection) {
-        let peer_creation = conn.peer().creation;
+    /// Build a `PeerConnection` from an established transport, returning the
+    /// peer's node-name key alongside it. Transport-blind: an accepted TLS
+    /// connection and a plaintext one produce the identical `PeerConnection`.
+    fn build_peer(conn: DistTransport) -> (String, PeerConnection) {
+        let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
-        let node_str = conn.peer().name.to_string();
+        let node_str = conn.peer_name();
 
         (
             node_str,
@@ -362,7 +409,7 @@ impl DistServer {
 
     /// Wrap an established connection in a `PeerConnection` and record it in this
     /// server's own `accepted` map, returning the peer's node-name key.
-    fn register(&mut self, conn: DistConnection) -> String {
+    fn register(&mut self, conn: DistTransport) -> String {
         let (node_str, peer) = Self::build_peer(conn);
         self.accepted.insert(node_str.clone(), peer);
         node_str

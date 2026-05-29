@@ -16,10 +16,20 @@ dreamvm-process     = { path = "../dreamvm-process" }
 erly-symbols        = { workspace = true }
 erly-etf            = { workspace = true }
 erly-erldist-tokio  = { workspace = true }
+# v0.5 C5: TLS distribution transport. The TLS sibling of erly-erldist-tokio;
+# DistClient/DistServer add a TLS variant of connect/bind/accept that consumes
+# this beside the plaintext path (same PeerConnection result).
+erly-erldist-tls-tokio = { workspace = true }
 # Base dist crate: the public `NodeDownReason` carried by `DistEvent::Closed`
 # (re-exported by the tokio facade only after erly's nodedown-reason-reexport).
 erly-erldist        = { workspace = true }
 erly-epmd-tokio     = { workspace = true }
+# v0.5 C5: building the mTLS rustls config from PEM material. erly exposes PEM
+# helpers for ServerAuth + client MutualAuth, but the server-side MutualAuth
+# (client_cert_store + verifier) has no helper, so we parse the CA / cert / key
+# PEM here. `ring` matches the provider erly-erldist-tls-tokio links.
+rustls              = { workspace = true }
+rustls-pemfile      = { workspace = true }
 thiserror           = { workspace = true }
 tokio               = { workspace = true }
 
@@ -28,6 +38,9 @@ tokio = { workspace = true, features = ["test-util"] }
 # Used by the etf_cross_version_roundtrip test to build bignum fixtures; the
 # crate's own source no longer touches num-bigint after the term_conv dedup.
 num-bigint = { workspace = true }
+# v0.5 C5: in-test self-signed cert/CA generation for the TLS dist round-trip
+# and bad-cert rejection tests (no committed cert bytes).
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

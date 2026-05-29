@@ -81,9 +81,13 @@ pub mod error;
 pub mod router;
 pub mod server;
 pub mod term_conv;
+pub mod tls_config;
+pub mod transport;
 
 pub use client::{DistClient, NodeDownCause, PeerConnection, PollOutcome};
 pub use dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 pub use error::DistError;
 pub use router::{RouteOutcome, route_message};
 pub use server::DistServer;
+pub use tls_config::{DistTlsConfig, PeerVerifyMode};
+pub use transport::{DistListenerHandle, DistTransport};

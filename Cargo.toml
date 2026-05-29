@@ -107,6 +107,10 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 # nodedown cause). erly PR `nodedown-reason-reexport` adds the facade re-export.
 erly-erldist = { path = "../erly/crates/erly-erldist" }
 erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
+# v0.5 C5: TLS distribution transport (-proto_dist inet_tls equivalent). The TLS
+# sibling of erly-erldist-tokio: same dist handshake + codec, run over a
+# tokio-rustls socket with mTLS + check_ip peer authentication.
+erly-erldist-tls-tokio = { path = "../erly/crates/erly-erldist-tls-tokio" }
 erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }

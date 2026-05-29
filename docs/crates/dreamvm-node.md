@@ -5,7 +5,10 @@ Milestone: v0.3; post-v0.4 audit (forked registry removed, reverse dist exit hoo
   REG_SEND via shared ProcessTable);
   v0.5 C2 (visible-node mode: EPMD registration + inbound acceptor);
   v0.5 C3 (unified multi-peer cluster pool + accept loop);
-  v0.5 C4 (concurrent multi-peer drive loop + peer-disconnect nodedown fan-out)
+  v0.5 C4 (concurrent multi-peer drive loop + peer-disconnect nodedown fan-out);
+  v0.5 C5 (TLS distribution: DreamNode::with_tls threads cert/key/CA so listen
+  binds a TLS acceptor + connect dials over TLS; the held listener is a
+  DistListenerHandle wrapping plaintext or TLS)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -184,6 +187,30 @@ Two cohesive reworks of the drive loop, both centred on `poll_all`:
   recording (which feeds `dist_monitors`, the remote-watches-local table that
   drives the reverse `DOP_MONITOR_P_EXIT`).
 
+### Added at v0.5 C5 (TLS distribution)
+
+The node becomes a TLS-distribution node (`-proto_dist inet_tls` equivalent)
+when configured with TLS material; routing, the pool, and the drive loop are
+unchanged (the transport is selected one layer down in `dreamvm-distribution`):
+
+- `DreamNode::with_tls(DistTlsConfig) -> Self` -- the plaintext-vs-TLS selector.
+  Threads the cert/key/CA + verify posture in: `listen` then binds a TLS
+  acceptor (`DistServer::with_tls`) and `connect` dials over TLS (it rebuilds the
+  dialer onto the TLS path via `DistClient::with_tls`, preserving visibility). A
+  peer presenting no / a wrong-CA certificate is rejected at the TLS handshake
+  (mutual-TLS node auth), before the dist handshake. This is the seam B2 wires
+  from `dream.toml`'s `[dist]` TLS section: B2 parses the paths + mode into a
+  `DistTlsConfig` and calls `with_tls`.
+- The held `listener` field is now a `DistListenerHandle` (the
+  `dreamvm-distribution` enum wrapping a plaintext `DistListener` or a
+  `TlsDistListener`), so `listen` / `listen_port` / `stop_listening` are
+  transport-blind. The L9 lifecycle ownership of the listener (+ its EPMD
+  registration) is unchanged from C2.
+- Routing is fully transport-blind: `poll_all`, `broadcast`, `accept_loop`,
+  `nodedown_fanout`, and `exit_local_process` drive a TLS peer and a plaintext
+  peer through the identical `PeerConnection` surface. C5 adds no new routing
+  code at L9 -- only the config + listener-handle threading.
+
 ## BEAM-compat
 
 - **Duplicate live connection to the same node.** When `connect` (or
@@ -315,6 +342,14 @@ observable protocol consists of non-reproducible nonces and port assignments.
       drop the peer (socket close); assert the link exit / DOWN carry
       `noconnection` and the subscriber gets `{nodedown, Node}`. Self-skips when
       `epmd` is absent.
+- [x] (v0.5 C5) `DreamNode::with_tls(DistTlsConfig)` threads the cert/key/CA +
+      verify mode so `listen` binds a TLS acceptor and `connect` dials over TLS
+      (mutual-TLS node auth); the held listener is a `DistListenerHandle`
+      (plaintext or TLS); routing/pool/drive are transport-blind. The TLS dist
+      round-trip + bad-cert rejection are covered by
+      `dreamvm-distribution`'s `tests/tls_dist.rs` (the transport-level tests);
+      the node-level threading is exercised by the build + the existing
+      coordinator tests (transport-blind, unchanged).
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 
@@ -393,12 +428,16 @@ Layer-9 crate (post-mortem #7 restructure; moved from 8); depends on
 - `dreamvm-term` (path dep) -- `Term`, `Pid`, `AtomIndex` for routing.
 - `dreamvm-mailbox` (path dep) -- message delivery to process mailboxes.
 - `dreamvm-process` (path dep) -- process registry; signal queue push.
-- `dreamvm-distribution` (path dep, same-layer DAG) -- per-peer dist client.
+- `dreamvm-distribution` (path dep, same-layer DAG) -- per-peer dist client +
+  server, the `DistTransport` / `DistListenerHandle` transport enums, and the
+  `DistTlsConfig` the node threads in for TLS dist (v0.5 C5).
 - `dreamvm-atom-table` (path dep) -- shared atom table.
 - `dreamvm-error` (path dep) -- workspace error utilities.
 - `erly-node-tokio` (workspace dep) -- peer-connection lifecycle types.
-- `erly-erldist-tokio` (workspace dep, v0.5 C2) -- the `DistListener` type the
-  coordinator holds for the EPMD registration (`DreamNode::listen`).
+- `erly-erldist-tokio` (workspace dep) -- the `DFlag` set the coordinator reads
+  for `nodes/0` visibility. (The held listener moved to
+  `dreamvm-distribution::DistListenerHandle` at v0.5 C5, so the coordinator no
+  longer names `DistListener` directly.)
 - `erly-symbols` (workspace dep) -- `NodeName`, `Atom`, `Pid`, `Ref`.
 - `tokio` (workspace dep) -- async runtime.
 - `thiserror` (workspace dep) -- `NodeCoordError` derive.

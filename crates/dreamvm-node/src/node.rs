@@ -95,12 +95,13 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::DistClient;
 use dreamvm_distribution::server::DistServer;
 use dreamvm_distribution::term_conv::dream_to_etf;
-use dreamvm_distribution::{DistError, NodeDownCause, PeerConnection};
+use dreamvm_distribution::{
+    DistError, DistListenerHandle, DistTlsConfig, NodeDownCause, PeerConnection,
+};
 use dreamvm_host_runtime::PgHostHandle;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_term::{Pid as DreamPid, Repr, Term};
-use erly_erldist_tokio::DistListener;
 use erly_symbols::{NodeName, Pid as ErlPid};
 use futures_util::future::join_all;
 
@@ -268,7 +269,19 @@ pub struct DreamNode {
     /// exactly what keeps DREAM registered with EPMD; dropping `DreamNode` (or
     /// calling `stop_listening`) deregisters the node. The coordinator is the L9
     /// lifecycle owner of this handle -- `dreamvm-distribution` only produces it.
-    listener: Option<DistListener>,
+    ///
+    /// A [`DistListenerHandle`] so the node can listen over plaintext TCP or TLS
+    /// (v0.5 C5) behind one type; the arm is chosen by [`DreamNode::tls`].
+    listener: Option<DistListenerHandle>,
+    /// TLS material for node-to-node dist (v0.5 C5).
+    ///
+    /// `None` = plaintext dist (the C1-C4 default). `Some` = the node both
+    /// listens (`listen` binds a TLS acceptor) and dials (`connect` runs the TLS
+    /// initiator handshake) over TLS with mutual-TLS node auth -- the
+    /// `-proto_dist inet_tls` equivalent. Set via [`DreamNode::with_tls`], which
+    /// also flips the dialer onto the TLS path. This is the seam B2 wires from
+    /// `dream.toml`'s `[dist]` TLS section.
+    tls: Option<DistTlsConfig>,
     /// `net_kernel:monitor_nodes` subscribers.
     ///
     /// Local processes that asked to be told when a node joins or leaves the
@@ -347,9 +360,52 @@ impl DreamNode {
             dialer,
             acceptor: None,
             listener: None,
+            tls: None,
             node_monitors: Vec::new(),
             pg_host: None,
         })
+    }
+
+    /// Enable TLS for node-to-node distribution (v0.5 C5).
+    ///
+    /// Makes the node a TLS-distribution node (`-proto_dist inet_tls`
+    /// equivalent): [`listen`](Self::listen) binds a TLS acceptor and
+    /// [`connect`](Self::connect) dials peers over TLS, both with mutual-TLS node
+    /// authentication per the `DistTlsConfig` posture. A peer presenting no
+    /// certificate or one not chaining to the configured CA is rejected at the
+    /// TLS handshake, before the dist handshake.
+    ///
+    /// Must be set before `listen` / `connect` to take effect. Builder-style;
+    /// returns `self`. This is the seam B2 wires from `dream.toml`'s `[dist]` TLS
+    /// section: B2 parses the cert/key/CA paths + verify mode into a
+    /// `DistTlsConfig` and calls this.
+    ///
+    /// # OTP citation
+    ///
+    /// `-proto_dist inet_tls` selects the TLS distribution module node-wide for
+    /// both the listen and connect directions (`lib/ssl/src/inet_tls_dist.erl`);
+    /// the cert/key/CA come from `ssl_dist_opts` (`certfile`/`keyfile`/
+    /// `cacertfile`).
+    pub fn with_tls(mut self, tls: DistTlsConfig) -> Self {
+        // Rebuild the dialer onto the TLS path, preserving the current
+        // visibility. `DistClient::with_tls` consumes the client, so reconstruct
+        // it from the node's identity rather than mutating in place. The
+        // local_name was already validated when this `DreamNode` was
+        // constructed, so a rebuild from the same identity cannot fail by
+        // construction -- fail fast rather than silently leaving the dialer on
+        // the plaintext path while the listener binds TLS (an asymmetric posture
+        // that would be far harder to diagnose). See resilience.md.
+        let mut dialer = DistClient::with_epmd(
+            self.local_name.as_str(),
+            &self.cookie,
+            Arc::clone(&self.atom_table),
+            self.epmd_addr,
+        )
+        .expect("local_name validated at DreamNode construction");
+        dialer.set_visibility(self.published);
+        self.dialer = dialer.with_tls(tls.clone());
+        self.tls = Some(tls);
+        self
     }
 
     /// Set whether this node advertises as visible (`DFLAG_PUBLISHED`).
@@ -492,13 +548,19 @@ impl DreamNode {
         // name. Dropping the old `DistListener` closes its registration socket.
         self.stop_listening();
 
-        let server = DistServer::with_epmd(
+        let mut server = DistServer::with_epmd(
             self.local_name.as_str(),
             &self.cookie,
             Arc::clone(&self.atom_table),
             self.published,
             self.epmd_addr,
         )?;
+        // TLS-distribution node: the acceptor binds a TLS listener so inbound
+        // peers must complete the TLS handshake (mutual-TLS node auth) before
+        // the dist acceptor handshake. Plaintext otherwise (the C1-C4 path).
+        if let Some(tls) = &self.tls {
+            server = server.with_tls(tls.clone());
+        }
         let listener = server.bind(listen_addr).await?;
         let port = listener.epmd_registered_port();
         self.acceptor = Some(server);

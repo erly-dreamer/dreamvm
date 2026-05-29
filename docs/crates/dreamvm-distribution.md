@@ -8,7 +8,10 @@ Milestone: v0.3; v0.4 (P2 bignum wire format; C3 RPC deferred); post-v0.4 audit
   v0.5 C3 (per-peer pool primitives: connect_peer / accept_peer +
   PeerConnection drive/send surface for the node coordinator's unified pool);
   v0.5 C4 (split poll into gather/route + per-connection local-origin monitor
-  table + NodeDownCause for the coordinator's concurrent drive + nodedown fan-out)
+  table + NodeDownCause for the coordinator's concurrent drive + nodedown fan-out);
+  v0.5 C5 (TLS distribution transport: DistTransport enum wrapping plaintext +
+  TLS connections, DistTlsConfig + plaintext-vs-TLS selector on client/server,
+  mTLS node auth via erly-erldist-tls-tokio)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`; stays at 8 -- pure wire-format, no execution loop)
 
 ## What this crate is
@@ -76,10 +79,20 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 
 ### Out of domain
 
-- **TLS distribution.** Erlang TLS-over-distribution (`-proto_dist inet_tls`) is
-  a v0.5 concern per the acceptance test; v0.3 uses plain TCP.
+- (none specific to this layer beyond the items below)
 
 ### Deferred (with engineering reason)
+
+- **TLS distribution -- DONE at v0.5 C5.** Erlang TLS-over-distribution
+  (`-proto_dist inet_tls`) was a v0.5 concern per the acceptance test; v0.3-v0.4
+  used plain TCP. C5 adds the TLS transport variant beside the plaintext path
+  (the `DistTransport` enum wraps `erly-erldist-tokio::DistConnection` plaintext
+  and `erly-erldist-tls-tokio::TlsDistConnection` TLS; `DistClient::with_tls` /
+  `DistServer::with_tls` select it; mutual-TLS node auth comes from erly).
+  `check_ip` peer-IP filtering is available in erly's `TlsAcceptOptions` but is
+  left default-off in C5 (no DREAM config knob wires it yet, matching OTP's
+  default); mTLS is the active gate. See "v0.5 C5: TLS distribution transport"
+  below.
 
 - **Node-side reverse-signal hook on local process exit.** When a local
   process that a remote peer linked to or monitored exits, the peer must be
@@ -237,6 +250,64 @@ nodedown fan-out; this L8 wire crate ships the primitives those consume:
       live in `dreamvm-node` (L9). `check-layers` green.
 - [x] All workspace gates green.
 
+### v0.5 C5: TLS distribution transport (done)
+
+The `-proto_dist inet_tls` equivalent: the inter-node handshake + dist frames
+run over a TLS-wrapped socket with mutual-TLS node auth. Built on the erly TLS
+sibling `erly-erldist-tls-tokio` (paralleling how C1/C2 consume
+`erly-erldist-tokio`); the L8 layer is unchanged (more transport wiring, no exec
+loop -- the listener lifecycle owner stays `dreamvm-node` L9).
+
+- [x] `DistTransport` enum (`transport.rs`): wraps either
+      `erly-erldist-tokio::DistConnection` (`Plain`) or
+      `erly-erldist-tls-tokio::TlsDistConnection` (`Tls`, boxed) and delegates the
+      drive surface (`send` / `poll` / `poll_with_timeout` / `negotiated_flags` /
+      `peer_creation` / `peer_name` / `close`). `PeerConnection.conn` is now a
+      `DistTransport`, so the router, the per-connection link/monitor tables, and
+      the node pool drive a TLS peer and a plaintext peer through the identical
+      `router::route_message` path -- the only difference is which arm a
+      `connect`/`accept` produced. `poll_with_timeout` is honoured by the
+      plaintext arm; the TLS arm falls back to the full-tick `poll` (erly's TLS
+      adapter has no timeout-bounded poll yet -- correctness preserved, the C4
+      short-window optimisation does not apply to a TLS peer; documented in
+      `transport.rs`, erly follow-up).
+- [x] `DistListenerHandle` enum: the acceptor-side analogue, wrapping
+      `DistListener` (plaintext) or `TlsDistListener` (TLS); `accept` /
+      `accept_with_timeout` / `epmd_registered_port` delegate, each `accept`
+      yielding a transport-blind `DistTransport`.
+- [x] `DistClient::with_tls` / `DistServer::with_tls`: the plaintext-vs-TLS
+      selector. `None` = plaintext (the C1-C4 default); `Some(DistTlsConfig)` =
+      dial / bind over TLS. `connect_peer` branches to erly's TLS `connect`;
+      `bind` branches to erly's TLS `bind` (same `PeerConnection` /
+      EPMD-registered listener result, so router/pool drive it unchanged).
+- [x] `DistTlsConfig` + `PeerVerifyMode` (`tls_config.rs`): the cert/key/CA PEM
+      paths + verify posture (`MutualAuth` = both ends present + verify against
+      the CA, `verify_peer` + `fail_if_no_peer_cert`; `ServerAuth` = one-way).
+      Builds the erly `TlsConfig` (initiator) / `TlsServerConfig` (acceptor) from
+      PEM. This is the **B2 seam**: B2 wires `dream.toml`'s `[dist]` TLS section
+      into a `DistTlsConfig`; at C5 the material arrives via this node-TLS-config
+      API. The ring `CryptoProvider` is installed at config-build time (mirrors
+      `dreamvm-bif-ssl`), so DREAM -- not ambient crate-feature resolution --
+      owns provider selection.
+- [x] mTLS / peer verification: a peer presenting no / a wrong-CA certificate is
+      rejected at the TLS handshake (rustls `WebPkiClientVerifier` enforces the
+      CA chain before the dist handshake), surfaced as `DistError::Tls`.
+      erly's `TlsAcceptOptions` also offers a `check_ip` peer-IP filter, left
+      default-off here (no DREAM knob wires it yet; OTP defaults it off too) --
+      mTLS is the active gate.
+- [x] Integration tests (`tests/tls_dist.rs`, real sockets + live private epmd,
+      `rcgen` certs generated in-test, self-skip without epmd): (1)
+      `tls_mutual_auth_roundtrip` -- a DREAM TLS acceptor + a DREAM TLS initiator
+      (both `MutualAuth`, same CA) complete the handshake and a `DOP_SEND` routes
+      into a local mailbox; (2) `tls_wrong_ca_peer_is_rejected` -- an initiator
+      with a different-CA cert is rejected at the TLS handshake (no peer
+      established). The shared cert harness (`TlsCertFiles`) lives in
+      `tests/common`. Multi-thread runtime so the two TLS handshakes progress
+      concurrently.
+- [x] Stays at layer 8: the TLS variant is transport wiring, no exec loop;
+      `check-layers` green. New erly dep `erly-erldist-tls-tokio`.
+- [x] All workspace gates green.
+
 ### C1 ships (done)
 
 - [x] Outbound EPMD client: resolve remote node port via `erly-epmd-tokio`.
@@ -337,13 +408,22 @@ the tokio runtime context. Per ADR 0002.
 - `dreamvm-term` (path dep) -- `Term`, `AtomIndex`, `Pid` for routing.
 - `dreamvm-mailbox` (path dep) -- deposit incoming messages.
 - `dreamvm-process` (path dep) -- process lookup by registered name / Pid.
-- `erly-erldist-tokio` (workspace dep) -- distribution channel.
+- `erly-erldist-tokio` (workspace dep) -- plaintext distribution channel.
+- `erly-erldist-tls-tokio` (workspace dep, v0.5 C5) -- TLS distribution channel
+  (the TLS sibling of `erly-erldist-tokio`): `TlsDistConnection`,
+  `TlsDistListener`, `connect`/`bind`, the `TlsConfig`/`TlsServerConfig` +
+  `TlsClientMode`/`TlsServerMode` enums, mTLS + `check_ip` peer auth.
 - `erly-erldist` (workspace dep, v0.5 C4) -- base dist crate, for the public
   `NodeDownReason` carried by `DistEvent::Closed` (the tokio facade re-exports
   `DistEvent` but, pre-`nodedown-reason-reexport`, not its reason type). Drop
   once the facade re-export merges to erly main.
 - `erly-epmd-tokio` (workspace dep) -- EPMD registration.
 - `erly-rpc-tokio` (workspace dep) -- RPC call/reply.
+- `rustls` + `rustls-pemfile` (workspace dep, v0.5 C5) -- build the mTLS rustls
+  config from PEM (the server-side `MutualAuth` shape erly has no PEM helper
+  for); install the `ring` `CryptoProvider`.
+- `rcgen` (dev-dep, v0.5 C5) -- in-test self-signed cert/CA generation for the
+  TLS dist round-trip + bad-cert rejection tests.
 
 ## Open questions
 

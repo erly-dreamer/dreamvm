@@ -27,9 +27,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::ProcessTable;
 use dreamvm_term::{Pid as DreamPid, Term};
+use erly_erldist_tls_tokio::{TlsConnectOptions, connect as tls_connect};
 use erly_erldist_tokio::{
-    AsyncAdapter, ConnectOptions, DFlag, DFlags, DistConnection, DistEvent, DistMessage,
-    HandshakeIdentity, HandshakeRole, MonitorTarget, connect,
+    ConnectOptions, DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole,
+    MonitorTarget, connect,
 };
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -38,6 +39,8 @@ use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTa
 use crate::error::DistError;
 use crate::router::{RouteOutcome, route_message};
 use crate::term_conv::dream_to_etf;
+use crate::tls_config::DistTlsConfig;
+use crate::transport::DistTransport;
 
 /// Default OTP-26 mandatory flags advertised in the dist handshake.
 ///
@@ -176,8 +179,11 @@ pub(crate) async fn poll_peer(
 
 /// A live distribution connection to one peer node.
 pub struct PeerConnection {
-    /// The underlying async distribution connection from `erly-erldist-tokio`.
-    pub conn: DistConnection,
+    /// The underlying async distribution transport: plaintext
+    /// (`erly-erldist-tokio`) or TLS (`erly-erldist-tls-tokio`). Both drive the
+    /// identical dist handshake + ETF codec, so every field/method below is
+    /// transport-blind (see [`DistTransport`]).
+    pub conn: DistTransport,
     /// The peer's creation number, negotiated in the handshake.
     pub peer_creation: u32,
     /// The capability flags negotiated during the handshake.
@@ -246,7 +252,7 @@ impl PeerConnection {
         &mut self,
         read_timeout: std::time::Duration,
     ) -> Result<Vec<DistEvent>, DistError> {
-        Ok(self.conn.poll_with_timeout(read_timeout).await?)
+        self.conn.poll_with_timeout(read_timeout).await
     }
 
     /// Route a batch of gathered events (the `ProcessTable` phase).
@@ -510,6 +516,11 @@ pub struct DistClient {
     atom_table: Arc<AtomTable>,
     /// EPMD daemon address (default: 127.0.0.1:4369).
     epmd_addr: SocketAddr,
+    /// TLS material for node-to-node dist (v0.5 C5). `None` = plaintext dist
+    /// (the C1/C2 default); `Some` = dial peers over TLS with mutual-TLS node
+    /// auth, the `-proto_dist inet_tls` equivalent. Set via
+    /// [`DistClient::with_tls`].
+    tls: Option<DistTlsConfig>,
 }
 
 impl DistClient {
@@ -561,7 +572,27 @@ impl DistClient {
             connections: HashMap::new(),
             atom_table,
             epmd_addr,
+            tls: None,
         })
+    }
+
+    /// Enable TLS for outbound dist connections (v0.5 C5).
+    ///
+    /// After this, [`connect`](Self::connect) / [`connect_peer`](Self::connect_peer)
+    /// dial the peer over a TLS-wrapped socket (mutual-TLS node auth per the
+    /// `DistTlsConfig` posture) instead of plaintext TCP. The transport selector
+    /// is config-driven: a node configured with dist-TLS material calls this on
+    /// its dialer so it dials out over TLS, paralleling the acceptor side
+    /// (`DistServer::with_tls`). Builder-style; returns `self`.
+    ///
+    /// # OTP citation
+    ///
+    /// `-proto_dist inet_tls`: a node selects the TLS distribution module for
+    /// *both* the listen and connect directions; the choice is node-wide, not
+    /// per-peer (`lib/ssl/src/inet_tls_dist.erl`).
+    pub fn with_tls(mut self, tls: DistTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
     }
 
     /// Set whether outbound handshakes advertise `DFLAG_PUBLISHED`.
@@ -619,9 +650,16 @@ impl DistClient {
     /// uses this to fold an outbound peer into its unified multi-peer pool
     /// alongside inbound-accepted peers, so a single pool holds both directions.
     ///
+    /// When TLS is configured ([`with_tls`](Self::with_tls)) the dial runs over
+    /// a TLS-wrapped socket (mutual-TLS node auth); otherwise plaintext TCP. The
+    /// returned [`PeerConnection`] is transport-blind -- the coordinator drives a
+    /// TLS peer and a plaintext peer identically.
+    ///
     /// # OTP citation
     ///
-    /// `lib/kernel/src/dist_util.erl:handshake_we_started/1`.
+    /// `lib/kernel/src/dist_util.erl:handshake_we_started/1` (plaintext);
+    /// `lib/ssl/src/inet_tls_dist.erl:do_setup/7` (the TLS variant: `ssl:connect`
+    /// then the same `dist_util` initiator handshake over the TLS socket).
     pub async fn connect_peer(&self, peer_node: &str) -> Result<PeerConnection, DistError> {
         let peer_name = NodeName::parse(peer_node).map_err(|_| {
             DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
@@ -629,14 +667,29 @@ impl DistClient {
             })
         })?;
 
-        let options = ConnectOptions {
-            epmd_address: self.epmd_addr,
-            ..ConnectOptions::default()
+        let conn: DistTransport = match &self.tls {
+            None => {
+                let options = ConnectOptions {
+                    epmd_address: self.epmd_addr,
+                    ..ConnectOptions::default()
+                };
+                connect(&self.identity, &peer_name, &self.cookie, &options)
+                    .await?
+                    .into()
+            }
+            Some(tls) => {
+                let options = TlsConnectOptions {
+                    epmd_address: self.epmd_addr,
+                    tls: tls.build_client()?,
+                    ..TlsConnectOptions::default()
+                };
+                tls_connect(&self.identity, &peer_name, &self.cookie, &options)
+                    .await?
+                    .into()
+            }
         };
 
-        let conn = connect(&self.identity, &peer_name, &self.cookie, &options).await?;
-
-        let peer_creation = conn.peer().creation;
+        let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
 
         Ok(PeerConnection {

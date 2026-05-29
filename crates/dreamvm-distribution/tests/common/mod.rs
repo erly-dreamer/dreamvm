@@ -137,3 +137,100 @@ pub fn initiator_identity(node: &str) -> HandshakeIdentity {
     let name = NodeName::parse(node).expect("valid initiator node name");
     HandshakeIdentity::new(name, 1, HandshakeRole::Initiator, initiator_dflags())
 }
+
+// ---------------------------------------------------------------------------
+// TLS cert harness (v0.5 C5)
+// ---------------------------------------------------------------------------
+
+use std::path::{Path, PathBuf};
+
+/// A self-signed CA plus one CA-signed node cert/key, written to PEM files in a
+/// throwaway temp dir (removed on drop). Used by the TLS-dist integration tests
+/// so no cert bytes are committed: every run generates a fresh trust root via
+/// `rcgen`.
+///
+/// The node cert carries `localhost` (SAN DNS) + `127.0.0.1` (SAN IP) so the
+/// initiator's server-cert verification passes regardless of whether the peer
+/// node name's host is `localhost` or `127.0.0.1` (the SNI is the host string
+/// extracted from the `name@host` node name).
+pub struct TlsCertFiles {
+    dir: PathBuf,
+    /// PEM path of the CA certificate (the trust anchor).
+    pub ca_pem: PathBuf,
+    /// PEM path of the node certificate (signed by the CA).
+    pub cert_pem: PathBuf,
+    /// PEM path of the node private key.
+    pub key_pem: PathBuf,
+}
+
+impl TlsCertFiles {
+    /// Generate a fresh CA + node cert/key and write them to a unique temp dir.
+    ///
+    /// `tag` disambiguates concurrent test temp dirs.
+    pub fn generate(tag: &str) -> Self {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
+            SanType,
+        };
+
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
+        let mut ca_params = CertificateParams::new(vec![]).expect("CA params");
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "DREAM Dist Test CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+
+        let node_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("node key");
+        let mut node_params =
+            CertificateParams::new(vec!["localhost".to_owned()]).expect("node params");
+        node_params
+            .distinguished_name
+            .push(DnType::CommonName, "localhost");
+        node_params
+            .subject_alt_names
+            .push(SanType::IpAddress("127.0.0.1".parse().expect("valid IP")));
+        let node_cert = node_params
+            .signed_by(&node_key, &ca_cert, &ca_key)
+            .expect("sign node cert");
+
+        let dir = unique_temp_dir(tag);
+        std::fs::create_dir_all(&dir).expect("create temp cert dir");
+        let ca_pem = dir.join("ca.pem");
+        let cert_pem = dir.join("cert.pem");
+        let key_pem = dir.join("key.pem");
+        std::fs::write(&ca_pem, ca_cert.pem()).expect("write ca pem");
+        std::fs::write(&cert_pem, node_cert.pem()).expect("write cert pem");
+        std::fs::write(&key_pem, node_key.serialize_pem()).expect("write key pem");
+
+        Self {
+            dir,
+            ca_pem,
+            cert_pem,
+            key_pem,
+        }
+    }
+}
+
+impl Drop for TlsCertFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A unique temp dir path for the current process + a tag + a nanosecond stamp.
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "dreamvm-dist-tls-{tag}-{}-{stamp}",
+        std::process::id()
+    ))
+}
+
+/// Path helper: borrow the three PEM paths as `&Path` for `DistTlsConfig`.
+pub fn pem_paths(c: &TlsCertFiles) -> (&Path, &Path, &Path) {
+    (&c.cert_pem, &c.key_pem, &c.ca_pem)
+}
