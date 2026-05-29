@@ -25,7 +25,7 @@ use erly_erldist::{
     AsyncAdapter, DistEvent, DistMessage, HandshakeIdentity, NodeDownReason, PeerInfo,
 };
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status};
+use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, is_badrpc};
 use erly_symbols::{Atom, NodeName, Pid};
 use tokio::sync::Mutex;
 
@@ -834,18 +834,4 @@ fn observe_close_reason(events: &[DistEvent]) -> Option<NodeDownReason> {
         DistEvent::Closed { reason } => Some(*reason),
         _ => None,
     })
-}
-
-/// Check whether `reply` is a `{badrpc, Reason}` tuple.
-///
-/// Returns `Some(reason)` on a `{badrpc, Reason}` shape, `None` otherwise.
-fn is_badrpc(reply: &Term) -> Option<&Term> {
-    if let Term::Tuple(elements) = reply
-        && elements.len() == 2
-        && let Term::Atom(tag) = &elements[0]
-        && tag.as_str() == "badrpc"
-    {
-        return Some(&elements[1]);
-    }
-    None
 }
