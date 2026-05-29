@@ -22,22 +22,26 @@ and points at the canonical detail rather than duplicating it.
 
 ## Now
 
-**S0 -- v0.5 scope-doc + reconciliation chunk (doc-only + one additive
-xtask edit).** Lay the v0.5 foundation: four new scope docs
-(`dreamvm-application`, `dreamvm-config`, `dreamvm-logging`,
-`dreamvm-host-runtime`), the runtime-code-path ADR (0010), layer-map
-entries for the new crates, a roadmap reconciliation (Tier 2 JIT +
-ThroughputPolicy -> v0.6; cold-start <100ms target), stale-doc fixes
-(bootstrap current-state; the distribution/node "erly acceptor bug"
-deferral reason -- the acceptor ships in erly), and this v0.5 chunk
-list ported into the plan.
+**v0.5 mid-execution -- parallel worktree chunks.** The milestone runs as
+multiple worktree-isolated agents in parallel (implement -> opus fresh-eyes
+review -> rebase onto LOCAL `main` -> ff-only merge). The live per-chunk
+status is the harness task list and `git log --oneline` is the canonical
+history; the single-stream Now/Last-completed model is superseded for v0.5
+by that task list. This block is a periodic snapshot.
 
-DoD: four scope docs at `Status: in progress` matching the template;
-ADR 0010 + README index entry; layer_map entries present and correct;
-roadmap reconciled (table + v0.5/v0.6 sections); stale docs corrected;
-plan ports the chunk list. Gates: `cargo fmt --check`, `cargo build -p
-xtask`, `cargo xtask check-layers` green. Doc-only otherwise; no
-preflight needed.
+- **Merged (11):** S0, W0, A1, A2, A3, A4, A6, A7, C1, C2, B3. Plus ERLY-2
+  on erly `main` (bignum disasm bytes).
+- **In flight:** B1 (application boot), D1 (runtime code path), A5 (bignum
+  loader), C3 (multi-peer pool); ERLY-1 (pg peer-broadcast) in fresh-eyes
+  review.
+- **Remaining:** B2 (config), C4 (nodedown + creation-word follow-up), C5
+  (TLS dist), C6/C7 (host-runtime + pg host -- consume ERLY-1), D2/D3 (hot
+  reload 2PC + canary), K1 (reductions/trapping), B3b (logger boot MFAs +
+  metadata read-path), A8 (async-IO idle-poll/leak hardening), H1 (hygiene),
+  G1/G2 (3-node acceptance + smoke personas), Z1-Z6 (CLI, CBOR crashdump,
+  oracle pass, perf, readiness walks, tag).
+- **Discovered mid-flight:** A7 (active socket->mailbox delivery -- hard
+  blocker, landed), A8/B3b/the C2 creation-word follow-up (tracked above).
 
 ## v0.5 chunk list
 
@@ -50,14 +54,14 @@ names the work and points at the doc, it does not inline scope detail.
 Dependency-ordered; up to 4 worktree-isolated agents where deps allow,
 sequential for chunks that cargo-build the workspace.
 
-- **S0** (Now) -- this chunk. Scope docs + ADR 0010 + reconciliation.
+- **S0** -- scope docs + ADR 0010 + reconciliation. [merged]
 - **W0** -- new-crate stubs + workspace deps (`tracing`,
-  `tracing-subscriber`, `ciborium`, `toml`) ahead of the A-burst.
-- **ERLY-1** (PAUSED) -- pg cross-node peer-broadcast in
-  `erly-pg-host-tokio`. Another agent is active in erly; awaiting user
-  go-ahead. Highest-risk dependency; do early once unpaused.
-- **ERLY-2** (PAUSED) -- bignum disasm: expose raw bignum bytes from
-  `erly-beam-disasm` for `Repr::BigInt` promotion. Awaiting go-ahead.
+  `tracing-subscriber`, `ciborium`, `toml`). [merged]
+- **ERLY-1** -- pg cross-node peer-broadcast in `erly-pg-host-tokio`.
+  [in review] erly is unblocked; landed via erly worktree + rebase-merge.
+  Unblocks C6/C7.
+- **ERLY-2** -- bignum disasm: surface inline `i`-tag bignums as
+  `Operand::BigInteger`. [merged to erly main] Unblocks A5.
 
 A-tier (substrate; load-bearing foundation):
 - **A1** -- binary pattern matching (`BinaryMatchContext` term +
