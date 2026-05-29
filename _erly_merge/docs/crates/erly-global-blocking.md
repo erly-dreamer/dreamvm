@@ -95,9 +95,10 @@ What this crate adds on top of the codec:
 - The `GlobalClient` type and its `connect` constructor.
 - The two blocking methods that drive each BIF round trip through
   an `Adapter`.
-- The four blocking-only `GlobalClientError` variants (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from
-  the codec for top-level visibility.
+- Five blocking-only `GlobalClientError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus
+  `BadRpc` and `UnexpectedReply` lifted from the codec for
+  top-level visibility.
 - `From<GlobalError> for GlobalClientError` so codec errors
   flatten naturally into the blocking error during `?`
   propagation.
@@ -207,11 +208,11 @@ of the phase-9.5 blocking family.
 - **Connection-owning, not borrowing.** Same call as the rest
   of the phase-9.5 blocking family. v0.1 keeps the connection-
   owning shape for symmetry.
-- **Error wrapping over flattening.** `GlobalClientError` has
-  its own variants (`UnexpectedReply`, `RpcEncode`) that
-  mirror the codec's `GlobalError` rather than carrying a
-  `Codec(GlobalError)` wrapper. `From<GlobalError>` flattens
-  at the boundary so call sites use `?` naturally.
+- **Error wrapping over flattening.** `GlobalClientError` mirrors
+  the codec's `GlobalError` variants (`BadRpc`, `UnexpectedReply`)
+  directly rather than carrying a `Codec(GlobalError)` wrapper.
+  `From<GlobalError>` flattens at the boundary so call sites use
+  `?` naturally.
 
 ## Cross-references
 
