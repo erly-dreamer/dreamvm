@@ -1445,7 +1445,7 @@ fn fp_branch_mode_snapshot_has_real_labels_and_node_lines() {
 //
 // Policy: branch mode COUNTS synthetic (`generated == true`) arms and flags
 // them via `BranchCoverage.generated`. Suppression is left to a downstream
-// reporter (`rizer-cover-report` in rizer-tools).
+// cover-report renderer.
 
 /// Elixir form-patch Branch mode:
 /// - Boot peer with Elixir ebin on code path.

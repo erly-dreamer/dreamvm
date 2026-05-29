@@ -2,7 +2,7 @@
 //!
 //! `CoverageSnapshot` and its sub-types are the typed output of a live
 //! coverage capture (`erly-cover-blocking`). They live here, at a low tier, so
-//! that renderers (`rizer-cover-report` in rizer-tools) and analyzers (`erly-cover-analyze`)
+//! that higher-layer renderers and analyzers (`erly-cover-analyze`)
 //! can consume the model without depending on the live client and its dist /
 //! RPC / anchor stack. `erly-cover-blocking` re-exports every type defined here,
 //! so its public surface is unchanged.

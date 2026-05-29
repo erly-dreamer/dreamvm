@@ -386,7 +386,7 @@ fn decode_coverage_list(
                 // `code:which/1` (or `module_info(compile)`) RPC per module,
                 // doubling the per-module RPC fan-out for marginal accuracy
                 // gain -- the convention `<module>.erl` covers the common
-                // case. `rizer-cover-report` (in rizer-tools) synthesises the
+                // case. A higher-layer cover-report renderer synthesises the
                 // `<module>.erl` path when `file` is `None`. A consumer that
                 // needs the actual loaded-BEAM path issues `code:which/1`
                 // themselves with the module list.
