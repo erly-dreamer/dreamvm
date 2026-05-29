@@ -460,11 +460,16 @@ impl<'a> CrashDump<'a> {
     /// according to per-section bloom-filter hints.
     ///
     /// Returns sections whose hint says the atom is *possibly*
-    /// present. False positives (atom not present despite the hint)
-    /// are possible by design; false negatives (atom present but not
-    /// reported) are not. Sections without a recorded hint are
-    /// always returned. Use this to skip sections during
-    /// search-by-atom-name workloads on large dumps.
+    /// present. Sections without a recorded hint are always returned.
+    /// Use this to skip sections during search-by-atom-name workloads
+    /// on large dumps.
+    ///
+    /// **Scope**: the index scans only bare `A<hex_len>:<name>` tokens.
+    /// False positives (reported, not present) are possible by design.
+    /// For atoms appearing as `A` tokens there are no false negatives;
+    /// atoms occurring only inside `E`/`D` encoded payloads or `S`
+    /// info-string fields are outside the index's scope and may not
+    /// be found via this method.
     pub fn sections_containing_atom(
         &self,
         name: &str,

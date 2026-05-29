@@ -9,8 +9,18 @@ use std::collections::HashMap;
 /// Built during [`build_index`] at near-zero cost (one byte-scan per
 /// section body for `A<hex_len>:<name>` tokens). Used by
 /// [`crate::CrashDump::sections_containing_atom`] to skip sections
-/// that provably do not contain a target atom: false positives are
-/// possible (any bloom filter), false negatives are not.
+/// that provably do not contain a target atom.
+///
+/// False positives (reported absent but actually present) are possible
+/// by design: any bloom filter trades accuracy for space.
+///
+/// The index has no false negatives **for atoms that appear as bare
+/// `A<hex_len>:<name>` tokens**. Atoms that occur only inside encoded
+/// payloads -- `E<size>:<b64>` (external-format), `D` (distributed
+/// external term), or `S` (info-string) fields -- are outside the
+/// scanner's scope and may not be found via `may_contain`.
+/// [`crate::CrashDump::sections_containing_atom`] documents this
+/// scope limit.
 ///
 /// The filter is fixed-width: 256 bits per section
 /// (4 x u64 = 32 bytes). For a dump with 10k term sections this is
