@@ -172,9 +172,10 @@ fn registry_has_expected_entry_count() {
     // B.6 phash2 BIFs (+2): erlang:phash2/1, erlang:phash2/2.
     // B.5 ETF codec BIFs (+4): erlang:term_to_binary/1,2,
     // erlang:binary_to_term/1,2.
+    // FunClosure rework (+1): erlang:fun_info/2.
     assert_eq!(
         BIF_REGISTRY.len(),
-        65,
+        66,
         "registry entry count changed; update this assertion if the change was intentional"
     );
 }

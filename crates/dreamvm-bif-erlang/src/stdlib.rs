@@ -632,6 +632,11 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
         env: Vec::new(),
         index: 0,
         old_uniq: 0,
+        // `erlang:make_fun/3` produces an external `fun M:F/A` reference
+        // (OTP `bif.c` `make_fun_3` builds an export fun). It dispatches by
+        // MFA, carries no env, and has no creator pid.
+        kind: dreamvm_term::FunKind::External,
+        creator: None,
     }))
 }
 
@@ -684,6 +689,100 @@ pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Intern a name into an atom `Term` via a temporary table.
+///
+/// Atoms are globally interned in `erly-symbols`, so a name resolved through a
+/// throwaway `AtomTable` carries the same canonical `AtomId` as the same name
+/// resolved anywhere else. This is the standard idiom for BIFs that need to
+/// produce a fixed result atom without an injected interner.
+fn atom_term(name: &str) -> Term {
+    let tmp = dreamvm_atom_table::AtomTable::default();
+    Term(Repr::Atom(tmp.intern(name).expect("static atom intern")))
+}
+
+/// `erlang:fun_info/2` -- introspect a single property of a fun.
+///
+/// Returns `{Item, Info}` for the requested `Item`. Matches OTP's
+/// `erl_bif_info.c` `fun_info_2`:
+///   - `type`      -> `local` | `external` (from `FunKind`).
+///   - `module`    -> the defining/target module atom.
+///   - `name`      -> the function-name atom (the compiler-generated
+///                    `-fun-N-` name for local funs; the target function for
+///                    external `fun M:F/A`).
+///   - `arity`     -> the callable arity (excludes captured free vars).
+///   - `env`       -> the captured free-variable list (`[]` for external funs).
+///   - `index`     -> `old_index` (small integer); `undefined` for external.
+///   - `uniq`      -> `old_uniq` (small integer); `undefined` for external.
+///   - `new_index` -> the chunk `fun_index`; `undefined` for external.
+///   - `pid`       -> the creating process pid; `undefined` for external.
+///
+/// `new_uniq` is the only key DREAM cannot answer faithfully: OTP returns the
+/// 16-byte MD5 of the compiled fun body (`ErlFunEntry.uniq`), which DREAM does
+/// not compute (it is not needed for Display or ordering). Requesting it
+/// raises `badarg` rather than fabricating a binary.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c` `fun_info_2` (line ~3912).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "fun_info", arity = 2, cost = 1)]
+pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
+    use dreamvm_term::FunKind;
+
+    let closure = match &fun_term.0 {
+        Repr::Fun(c) => c,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let key = match &item.0 {
+        Repr::Atom(idx) => idx.atom().as_str().to_owned(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let is_local = matches!(closure.kind, FunKind::Local);
+    let undefined = || atom_term("undefined");
+
+    let val = match key.as_str() {
+        "type" => atom_term(if is_local { "local" } else { "external" }),
+        "module" => Term(Repr::Atom(closure.module.clone())),
+        "name" => Term(Repr::Atom(closure.function.clone())),
+        "arity" => Term(Repr::Int(i64::from(closure.arity))),
+        "env" => {
+            // Build a proper list from the env vector (external funs have none).
+            let mut list = Term(Repr::Nil);
+            for v in closure.env.iter().rev() {
+                list = Term(Repr::Cons(Box::new((v.clone(), list))));
+            }
+            list
+        }
+        "index" => {
+            if is_local {
+                Term(Repr::Int(i64::from(closure.index)))
+            } else {
+                undefined()
+            }
+        }
+        "uniq" => {
+            if is_local {
+                Term(Repr::Int(i64::from(closure.old_uniq)))
+            } else {
+                undefined()
+            }
+        }
+        "new_index" => {
+            if is_local {
+                Term(Repr::Int(i64::from(closure.index)))
+            } else {
+                undefined()
+            }
+        }
+        "pid" => match (is_local, &closure.creator) {
+            (true, Some(pid)) => Term(Repr::Pid(pid.clone())),
+            _ => undefined(),
+        },
+        // `new_uniq` needs the 16-byte MD5 body digest, which DREAM does not
+        // compute. Refuse rather than fabricate.
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    Ok(Term(Repr::Tuple(vec![item, val])))
 }
 
 // ---------------------------------------------------------------------------

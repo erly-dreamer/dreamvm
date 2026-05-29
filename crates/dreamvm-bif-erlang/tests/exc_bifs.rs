@@ -271,6 +271,8 @@ fn raise_3_accepts_fun_args_entry() {
         env: vec![],
         index: 0,
         old_uniq: 0,
+        kind: dreamvm_term::FunKind::Local,
+        creator: None,
     });
     let st = list(vec![tuple(vec![fun, nil()])]);
     let ex = call_raise_3(atom_term("error"), atom_term("oops"), st);
@@ -281,4 +283,101 @@ fn raise_3_accepts_fun_args_entry() {
 #[test]
 fn exit_1_cost_is_1() {
     assert_eq!(find_bif("exit", 1).cost, 1);
+}
+
+// ---------------------------------------------------------------------------
+// erlang:fun_info/2
+// ---------------------------------------------------------------------------
+
+fn local_fun(env: Vec<Term>) -> Term {
+    Term::fun(dreamvm_term::FunClosure {
+        module: mfa_atom_idx("mymod"),
+        function: mfa_atom_idx("-fun-0-"),
+        arity: 2,
+        fun_label: 7,
+        env,
+        index: 3,
+        old_uniq: 99,
+        kind: dreamvm_term::FunKind::Local,
+        creator: None,
+    })
+}
+
+fn external_fun() -> Term {
+    Term::fun(dreamvm_term::FunClosure {
+        module: mfa_atom_idx("lists"),
+        function: mfa_atom_idx("map"),
+        arity: 2,
+        fun_label: u32::MAX,
+        env: vec![],
+        index: 0,
+        old_uniq: 0,
+        kind: dreamvm_term::FunKind::External,
+        creator: None,
+    })
+}
+
+fn fun_info(fun: &Term, key: &str) -> Term {
+    let res = (find_bif("fun_info", 2).func)(&[fun.clone(), atom_term(key)])
+        .expect("fun_info/2 must succeed for a fun + known key");
+    // Result is `{Key, Val}`; return Val.
+    match res.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term(key), "fun_info tuple tag must echo key");
+            elems[1].clone()
+        }
+        other => panic!("fun_info/2 must return a 2-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn fun_info_type_local_vs_external() {
+    assert_eq!(fun_info(&local_fun(vec![]), "type"), atom_term("local"));
+    assert_eq!(fun_info(&external_fun(), "type"), atom_term("external"));
+}
+
+#[test]
+fn fun_info_local_index_uniq_arity() {
+    let f = local_fun(vec![]);
+    assert_eq!(fun_info(&f, "index"), int(3));
+    assert_eq!(fun_info(&f, "uniq"), int(99));
+    assert_eq!(fun_info(&f, "new_index"), int(3));
+    assert_eq!(fun_info(&f, "arity"), int(2));
+    assert_eq!(fun_info(&f, "module"), atom_term("mymod"));
+}
+
+#[test]
+fn fun_info_external_index_and_uniq_are_undefined() {
+    let f = external_fun();
+    assert_eq!(fun_info(&f, "index"), atom_term("undefined"));
+    assert_eq!(fun_info(&f, "uniq"), atom_term("undefined"));
+    assert_eq!(fun_info(&f, "pid"), atom_term("undefined"));
+    // arity and module are defined for external funs too.
+    assert_eq!(fun_info(&f, "arity"), int(2));
+    assert_eq!(fun_info(&f, "module"), atom_term("lists"));
+}
+
+#[test]
+fn fun_info_env_returns_captured_vars() {
+    let f = local_fun(vec![int(10), int(20)]);
+    assert_eq!(fun_info(&f, "env"), list(vec![int(10), int(20)]));
+    // External funs carry no env.
+    assert_eq!(fun_info(&external_fun(), "env"), nil());
+}
+
+#[test]
+fn fun_info_new_uniq_is_badarg() {
+    // DREAM does not compute the 16-byte MD5; `new_uniq` is refused rather
+    // than fabricated.
+    let res = (find_bif("fun_info", 2).func)(&[local_fun(vec![]), atom_term("new_uniq")]);
+    assert!(
+        res.is_err(),
+        "new_uniq must raise badarg (no MD5 available)"
+    );
+}
+
+#[test]
+fn fun_info_non_fun_is_badarg() {
+    let res = (find_bif("fun_info", 2).func)(&[int(42), atom_term("type")]);
+    assert!(res.is_err(), "fun_info/2 on a non-fun must raise badarg");
 }
