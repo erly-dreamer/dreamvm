@@ -27,7 +27,7 @@ this crate owns the connection-driving wrapper:
   decodes the reply via the sibling's decoder.
 - `FileClientError` -- wraps `FileError` (the sans-io codec error) via
   `#[from]` plus the live-only variants: `Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`.
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`.
 
 Per ADR 0017, the sans-io codec is `erly-file`. Tool builders that want
 only the encoders / decoders without the I/O stack compose against that
