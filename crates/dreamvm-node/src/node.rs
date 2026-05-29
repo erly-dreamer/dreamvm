@@ -1089,20 +1089,23 @@ impl DreamNode {
                 .intern(node)
                 .expect("atom table cap exceeded interning peer node name"),
         ));
-        // OTP `nodedown_reason`: connection_closed / net_tick_timeout. (The
-        // link/monitor exit reason maps SendNetTickFailed -> noconnection; the
-        // monitor_nodes info reason keeps the wire-level cause.)
+        // OTP `nodedown_reason` keeps a distinct atom per cause
+        // (net_kernel.erl:583; dist.c). The link/monitor EXIT reason is always
+        // `noconnection` regardless of cause -- only this subscriber-facing
+        // `nodedown_reason` carries the wire-level cause.
         let reason_name = match cause {
             NodeDownCause::NetTickTimeout => "net_tick_timeout",
-            NodeDownCause::ConnectionClosed
-            | NodeDownCause::SendNetTickFailed
-            | NodeDownCause::BadFrame => "connection_closed",
+            NodeDownCause::SendNetTickFailed => "send_net_tick_failed",
+            NodeDownCause::ConnectionClosed | NodeDownCause::BadFrame => "connection_closed",
         };
 
         for mon in &self.node_monitors {
             let msg = if mon.with_info {
-                // {nodedown, Node, InfoList}: a proplist with node_type and,
-                // when requested, nodedown_reason.
+                // {nodedown, Node, InfoList}: a proplist carrying
+                // {nodedown_reason, Reason} when the subscription requested it.
+                // (OTP also offers node_type/connection_id and a map info form;
+                // not modelled here -- this proplist subset is what
+                // monitor_nodes consumers need.)
                 let mut info: Vec<Term> = Vec::new();
                 if mon.want_reason {
                     info.push(Term(Repr::Tuple(vec![
