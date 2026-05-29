@@ -1061,6 +1061,7 @@ dependencies = [
  "console-subscriber",
  "erly-dist-pool-types",
  "erly-erldist",
+ "erly-etf",
  "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
