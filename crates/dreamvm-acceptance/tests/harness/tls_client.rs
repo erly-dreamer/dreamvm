@@ -33,8 +33,6 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
-use super::EPMD_PORT;
-
 /// Dial `peer_node` (an EPMD-registered daemon) as a real DREAM TLS initiator,
 /// over mutual TLS configured against the shared CA. Returns `true` if the full
 /// TLS + dist handshake completed -- the proof the daemon serves TLS dist.
@@ -42,14 +40,17 @@ use super::EPMD_PORT;
 /// `cert_pem` / `key_pem` are this initiator's client identity (any leaf that
 /// chains to `ca_pem`; the harness reuses a node dist leaf). The initiator's
 /// own node name is `dream_tls_probe@127.0.0.1`, a transient hidden node.
+/// `epmd_port` is the harness's private EPMD port (#53), so the initiator's
+/// `port_please` lookup hits the same daemon the nodes registered with.
 pub async fn dist_tls_handshake_ok(
     peer_node: &str,
+    epmd_port: u16,
     ca_pem: &Path,
     cert_pem: &Path,
     key_pem: &Path,
 ) -> bool {
     let tls = DistTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem);
-    let epmd = std::net::SocketAddr::from(([127, 0, 0, 1], EPMD_PORT));
+    let epmd = std::net::SocketAddr::from(([127, 0, 0, 1], epmd_port));
     let client = match DistClient::with_epmd(
         "dream_tls_probe@127.0.0.1",
         super::COOKIE,

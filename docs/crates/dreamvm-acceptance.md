@@ -40,8 +40,13 @@ layer-graph node.
 
 Every process, socket, certificate, and handshake here is real: real `epmd`,
 three real daemon processes, real `rcgen` certs, a real DREAM TLS initiator for
-the dist handshake probe. There is no in-process "3 logical nodes" mock (that
-was rejected in the plan as a mock-the-VM anti-pattern). The harness self-skips
+the dist handshake probe. The OS-process suite has no "3 logical nodes" *mock*
+(rejected in the plan as a mock-the-VM anti-pattern). The companion in-process
+mesh oracle (`tests/tls_mesh.rs`) is NOT such a mock: it runs three real
+`DreamNode`s -- the actual runtime crate -- over real loopback mutual-TLS
+sockets against a real private EPMD, mocking nothing; it lives in-process only
+because reading a node's pool (`nodes/0`) needs direct access the spawned
+daemons do not yet expose over a control-plane RPC. The harness self-skips
 green -- printing why -- when `epmd` or the mise OTP toolchain is unavailable,
 matching the `dreamvm-distribution` dist tests.
 
@@ -58,21 +63,40 @@ matching the `dreamvm-distribution` dist tests.
   separately by `dreamvm-node`'s `nodedown_fanout` integration test; the daemon
   exposes no control-plane RPC to observe it from outside yet.
 
-## G1 finding: the daemon accept-loop budget blocks a TLS handshake
+## TLS dist handshake into the daemon (C8 fix -- now passing)
 
 The `tls_dist_handshake_into_daemon` test (a real DREAM TLS initiator dialing
-each daemon over mTLS) is `#[ignore]`d on a genuine finding, not a harness gap.
-The Z1 daemon's accept loop budgets a 1ms window per 50ms tick for the *entire*
-inbound handshake (`accept_loop(Some(1), Some(1ms))` in `daemon_cmd.rs`). A
-plaintext dist handshake squeaks through that window on loopback, but a
-multi-round-trip TLS handshake never completes inside 1ms, so the acceptor
-cancels it mid-handshake and the initiator sees a TLS EOF. The fix is a daemon
-change (drive each accepted handshake off the tick budget -- e.g. spawn it on
-its own task via the `erly-node-tokio` `accept_handshake`/`complete` split), out
-of scope for this chunk (`dreamvm-cli` is an in-flight crate G1 does not touch).
-The authoritative DREAM-over-mTLS handshake proof today is C5's in-crate
-`dreamvm-distribution::tls_dist::tls_mutual_auth_roundtrip` (DREAM-dials-DREAM,
-full round-trip). The 3-process variant flips on once the daemon fix lands.
+each daemon over mTLS) is un-`#[ignore]`d after the C8 daemon fix. The earlier
+Z1 daemon budgeted a 1ms window per 50ms tick for the *entire* inbound handshake
+(`accept_loop(Some(1), Some(1ms))`), so a multi-round-trip TLS handshake never
+completed inside it and the initiator saw a TLS EOF. The daemon now drives each
+inbound handshake OFF the tick budget on its own task
+(`DreamNode::detach_acceptor` + `InboundAcceptor::accept`, the
+single-scheduler-friendly take on `erly-node-tokio`'s
+`accept_handshake`/`complete` split), so the handshake runs to completion. This
+3-process variant now proves it end to end into the spawned daemon,
+complementing C5's in-crate `tls_mutual_auth_roundtrip`.
+
+## Cluster mesh + private EPMD (C8/C9/#53)
+
+The daemons now form a real dist mesh, not just three EPMD registrations: each
+per-node `dream.toml` carries `[cluster] seed_nodes = [the other two]`, so on
+boot each daemon dials its peers (`DreamNode::dial_seeds`) and reconnects to any
+dropped seed on a timer. The daemon stdout shows `connected to seed nX` /
+`accepted inbound peer nX` as the mesh forms.
+
+The full dist-link MESH assertion (each node's `nodes/0` listing the other two
+over the wire + `{nodedown, Node}` at the net_kernel level) is proven by the
+in-process `tests/tls_mesh.rs` oracle: three real `DreamNode`s over loopback
+mutual-TLS against a private EPMD. It lives in-process because the spawned
+daemons expose no control-plane RPC to read their pool from outside yet; it can
+read a `DreamNode`'s pool directly. This upgrades G1a's formation+crash
+assertions from registration-level to mesh-level.
+
+Every daemon is pointed at a PRIVATE EPMD on an ephemeral port via
+`--epmd-address` (#53), so this suite no longer seizes the well-known 4369 and
+no longer contends with sibling dist tests or a developer's system epmd. The
+`epmd -names` formation oracle targets the same private port.
 
 ## G1b seams (pending B1b application boot)
 
@@ -91,18 +115,24 @@ app sets `server: true` with the `https:` cert block filled, is a small change.
 - `src/lib.rs` -- crate doc + `pub mod pki`.
 - `src/pki.rs` -- `ClusterPki` (CA + per-node dist leaves + HTTPS leaf), with
   unit tests (generation, drop-cleanup, PEM shape).
-- `tests/cluster.rs` -- the `#![cfg(acceptance)]` integration test: formation,
-  crash, the plaintext-prober sanity, the `#[ignore]`d TLS-handshake finding,
-  and the four `#[ignore]`d G1b seams.
-- `tests/harness/` -- orchestration support: `mod.rs` (EPMD guard, daemon
-  spawn/teardown guards, the `Cluster`, `dream.toml` writer, toolchain
-  discovery + self-skip), `epmd_names.rs` (the `epmd -names` formation oracle),
+- `tests/cluster.rs` -- the `#![cfg(acceptance)]` OS-process integration test:
+  formation, crash, the now-passing TLS-handshake-into-daemon proof, the
+  plaintext-prober sanity, and the four `#[ignore]`d G1b seams.
+- `tests/tls_mesh.rs` -- the in-process dist-link MESH oracle (NOT cfg-gated;
+  runs under the default `cargo test`, self-skips without epmd): three real
+  `DreamNode`s over loopback mutual-TLS forming a full mesh, asserting `nodes/0`
+  convergence, a cross-node broadcast, and dist-link `{nodedown, Node}`.
+- `tests/harness/` -- orchestration support: `mod.rs` (private-EPMD guard on an
+  ephemeral port, daemon spawn/teardown guards, the `Cluster`, `dream.toml`
+  writer threading the seed list + `--epmd-address`, toolchain discovery +
+  self-skip), `epmd_names.rs` (the `epmd -names -port` formation oracle),
   `probe.rs` (`cluster ping`), `tls_client.rs` (the DREAM TLS-initiator dist
   probe + the G1b HTTPS client).
 
 ## Open questions
 
-- The dist-TLS-handshake-into-daemon assertion and the four G1b assertions are
-  blocked on, respectively, the daemon accept-loop fix and B1b. Both are
-  pre-wired and `#[ignore]`d; neither is a deferral-without-reason (ADR scope
-  discipline).
+- The four G1b assertions are blocked on B1b application boot; they are
+  pre-wired and `#[ignore]`d, not a deferral-without-reason (ADR scope
+  discipline). Reading a *spawned daemon's* `nodes/0` / `{nodedown}` from outside
+  the process (rather than the in-process `tls_mesh` oracle) needs a daemon
+  control-plane RPC surface, which does not exist yet.

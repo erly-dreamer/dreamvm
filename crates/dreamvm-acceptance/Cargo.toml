@@ -32,6 +32,15 @@ tokio = { workspace = true, features = ["process", "time", "rt-multi-thread", "m
 # stays test-infra and exempt from the layer map.
 dreamvm-distribution = { path = "../dreamvm-distribution" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+# The in-process TLS-mesh oracle (C9): three real `DreamNode`s dial each other
+# over loopback mutual-TLS against a private EPMD, so `nodes/0` convergence and
+# dist-link-level `{nodedown, Node}` are observable in-test (the spawned daemons
+# expose no control-plane RPC to read their pool from outside yet). Same
+# test-only dev-dep stance as the dist-TLS initiator probe above.
+dreamvm-node = { path = "../dreamvm-node" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
 # The HTTPS client-driver scaffolding (G1b seam): a raw TLS client that connects
 # to a node's client-facing port. Uses the same rustls provider the dist TLS
 # path links (ring) so the harness and the VM agree on crypto backends.

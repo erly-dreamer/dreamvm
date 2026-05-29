@@ -19,8 +19,14 @@ use super::otp_command;
 
 /// Parse the short node names EPMD currently lists. Each `-names` line looks
 /// like: `name n1 at port 38201`. We return the set of `name` tokens.
-pub fn registered_short_names() -> BTreeSet<String> {
+///
+/// `port` is the harness's private EPMD port (#53): the daemons register with a
+/// private epmd on an ephemeral port, so `-names` must target the same port
+/// rather than the well-known 4369.
+pub fn registered_short_names(port: u16) -> BTreeSet<String> {
     let out = otp_command("epmd")
+        .arg("-port")
+        .arg(port.to_string())
         .arg("-names")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -47,11 +53,11 @@ pub fn short_name(node: &str) -> &str {
 /// Poll until every short name in `expected` is registered, or the deadline
 /// elapses. Returns the final observed set (the caller asserts on it for a
 /// useful diff on failure).
-pub fn wait_all_registered(expected: &[&str], timeout: Duration) -> BTreeSet<String> {
+pub fn wait_all_registered(expected: &[&str], port: u16, timeout: Duration) -> BTreeSet<String> {
     let want: BTreeSet<String> = expected.iter().map(|n| short_name(n).to_string()).collect();
     let deadline = Instant::now() + timeout;
     loop {
-        let have = registered_short_names();
+        let have = registered_short_names(port);
         if want.is_subset(&have) {
             return have;
         }
@@ -64,11 +70,11 @@ pub fn wait_all_registered(expected: &[&str], timeout: Duration) -> BTreeSet<Str
 
 /// Poll until `gone` is no longer registered, or the deadline elapses. Returns
 /// the final observed set.
-pub fn wait_unregistered(gone: &str, timeout: Duration) -> BTreeSet<String> {
+pub fn wait_unregistered(gone: &str, port: u16, timeout: Duration) -> BTreeSet<String> {
     let target = short_name(gone).to_string();
     let deadline = Instant::now() + timeout;
     loop {
-        let have = registered_short_names();
+        let have = registered_short_names(port);
         if !have.contains(&target) {
             return have;
         }

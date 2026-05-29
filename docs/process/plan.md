@@ -150,6 +150,37 @@ C-tier (dist/cluster; C1->C2->C3 sequential; C4,C5 parallel):
   Mode-A transport). Two-live-DREAM-node convergence proven over the wire in
   `dreamvm-node/tests/pg_cross_node_convergence.rs` (both join-then-connect and
   connect-then-join). Unblocks G1 (Phoenix.PubSub + Presence cross-node).
+- **C8/C9/#53** -- daemon cluster node-runner (one cohesive chunk; three siblings
+  that all touch the daemon loop + node + dist, so bundled to avoid 3-way
+  `daemon_cmd.rs` conflicts; built ON K1's drive loop). [landed]
+  - **C9 (#49) cluster mesh.** `[cluster] seed_nodes` (B2 `VmConfig::cluster`);
+    `DreamNode::dial_seeds` dials each unconnected seed (skipping self/live) +
+    returns connected/failed; the daemon dials on boot + re-dials dropped seeds
+    on a periodic timer in the drive loop (the libcluster static-seed + reconnect
+    pattern; OTP `sync_nodes_optional`). Three seeded daemons now form a real
+    dist mesh, not just three EPMD registrations.
+  - **C8 (#45) off-tick TLS handshake.** `DreamNode::detach_acceptor` +
+    `InboundAcceptor::accept` move the listener onto the caller's own task and run
+    the full handshake (TLS included) to completion off the per-tick budget; the
+    daemon spawns it and folds the peer back via `reattach_acceptor` /
+    `register_inbound_peer`. Fixes the G1a finding that a multi-round-trip TLS
+    handshake could not complete inside the prior 1ms-per-tick `accept_loop`
+    budget (the peer saw a TLS EOF). The registered identity is cached on the
+    node so send paths keep working while the listener is detached. The net-tick
+    keeps firing on the loop's idle timer throughout, so an idle cluster stays
+    connected.
+  - **#53 EPMD knob.** `--epmd-address` / `[dist] epmd` (`VmConfig::dist.epmd`,
+    validated `host:port`); threaded into `DreamNode::with_epmd`. The acceptance
+    harness + the in-process mesh test now use a PRIVATE EPMD on an ephemeral
+    port, ending the well-known-4369 contention flake (the per-crate dist tests
+    already did this).
+  - **Proof.** The acceptance `tls_dist_handshake_into_daemon` test is
+    un-`#[ignore]`d and passing; a new in-process `tls_mesh` oracle stands up
+    three real TLS `DreamNode`s and asserts `nodes/0` convergence over the wire +
+    a cross-node broadcast + dist-link `{nodedown, Node}` -- the G1a
+    formation/crash upgrade from registration-level to mesh-level. See
+    `docs/crates/dreamvm-cli.md` / `dreamvm-node.md` / `dreamvm-distribution.md` /
+    `dreamvm-acceptance.md`. GATES G1b (the 3-node TLS Phoenix cluster).
 
 D-tier (code loading + reload):
 - **D1** -- runtime code search path + on-disk lazy loading +
@@ -224,12 +255,13 @@ G-tier (headline):
   EPMD + its dist port stops accepting; survivors stay registered + accepting --
   C4 nodedown end to end across real processes). Gated behind `--cfg acceptance`
   (a separate nightly/dispatch CI stage, never the per-push `cargo test`). **G1
-  finding:** the Z1 daemon accept loop budgets 1ms/tick for the *whole* inbound
-  handshake, which a multi-round-trip TLS handshake cannot complete (plaintext
-  squeaks through); the 3-process DREAM-over-mTLS *handshake into the daemon* is
-  `#[ignore]`d on that finding (authoritative TLS-dist proof stays C5's in-crate
-  `tls_mutual_auth_roundtrip`) pending a daemon fix (spawn each handshake off the
-  tick budget). See `docs/crates/dreamvm-acceptance.md`.
+  finding (now fixed by C8):** the Z1 daemon accept loop budgeted 1ms/tick for
+  the *whole* inbound handshake, which a multi-round-trip TLS handshake could not
+  complete (plaintext squeaked through); the C8/C9/#53 chunk drives each inbound
+  handshake off the tick budget (`detach_acceptor`/`InboundAcceptor::accept`), so
+  the 3-process DREAM-over-mTLS *handshake into the daemon* test is now
+  un-`#[ignore]`d and passing, and a new in-process `tls_mesh` oracle proves the
+  full dist-link mesh. See `docs/crates/dreamvm-acceptance.md`.
 - **#56** -- unified node-wide Ref counter + `erlang:monotonic_time/0`
   (pull-forward-before-G1b correctness). [landed] Three independent Ref
   allocators (`make_ref/0`'s `AtomicU64`, `fresh_ref`'s `AtomicU32`, the timer

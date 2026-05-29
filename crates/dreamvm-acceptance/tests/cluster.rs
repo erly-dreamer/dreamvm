@@ -5,11 +5,15 @@
 //! ## Gating
 //!
 //! The whole file is behind `#![cfg(acceptance)]`. The default `cargo test`
-//! sweep does NOT compile or run it -- it spawns OS processes and binds the
-//! standard EPMD port, which is unsuitable for the per-commit `cargo test`
-//! gate. The `just acceptance` recipe builds the release `dreamvm-cli` and runs
-//! this file with `RUSTFLAGS=--cfg acceptance` (a separate / nightly CI stage,
-//! per the plan: G1 is a gated stage, not the default test run).
+//! sweep does NOT compile or run it -- it spawns OS processes (a private `epmd`
+//! on an ephemeral port + three daemons), unsuitable for the per-commit `cargo
+//! test` gate. The `just acceptance` recipe builds the release `dreamvm-cli` and
+//! runs this file with `RUSTFLAGS=--cfg acceptance` (a separate / nightly CI
+//! stage, per the plan: G1 is a gated stage, not the default test run).
+//!
+//! Note: the daemons now register with a PRIVATE EPMD on an ephemeral port
+//! (passed via `--epmd-address`, #53), so this suite no longer contends for the
+//! well-known 4369 with sibling dist tests or a developer's system epmd.
 //!
 //! ## What is proven now (G1a)
 //!
@@ -25,12 +29,15 @@
 //!   Node}` signal delivery to a `monitor_nodes` subscriber is proven
 //!   separately by `dreamvm-node`'s `nodedown_fanout` integration test; the
 //!   daemon exposes no control-plane RPC to observe it from outside yet).
+//! - **TLS dist handshake into the daemon.** `tls_dist_handshake_into_daemon`
+//!   (un-ignored after the C8 off-tick-handshake fix) dials each daemon as a
+//!   real DREAM mTLS initiator and completes the full `port_please -> TLS ->
+//!   dist` handshake into the running process.
 //!
-//! The full DREAM-over-mTLS *handshake into the daemon* is a separate test
-//! (`tls_dist_handshake_into_daemon`), currently `#[ignore]`d on a G1 finding:
-//! the Z1 daemon's accept-loop tick budget cannot complete a TLS handshake (see
-//! that test's doc). The authoritative TLS-dist handshake proof today is C5's
-//! in-crate `tls_mutual_auth_roundtrip`.
+//! The full dist-link MESH (each node's `nodes/0` listing the other two over the
+//! wire + `{nodedown, Node}` at the net_kernel level) is proven by the
+//! in-process `tls_mesh` oracle, which can read a `DreamNode`'s pool directly --
+//! the spawned daemons here expose no control-plane RPC for that yet.
 //!
 //! ## What is pending (G1b -- blocked on B1b application boot)
 //!
@@ -63,10 +70,12 @@ fn formation_three_tls_nodes_register_and_serve() {
     // daemon booted with `[dist]` TLS material (the banner shows `+tls`), bound
     // a TLS-dist listener, and registered: three live `-proto_dist inet_tls`
     // nodes visible to the cluster. EPMD registration is the reliable
-    // formation evidence; the TLS *handshake* into a daemon is asserted
-    // separately (see `tls_dist_handshake_into_daemon`, currently blocked on
-    // the Z1 daemon accept-loop budget).
-    let observed = epmd_names::wait_all_registered(&NODE_NAMES, Duration::from_secs(15));
+    // formation evidence; the TLS *handshake* into a daemon is now asserted
+    // separately (see `tls_dist_handshake_into_daemon`, un-ignored after the C8
+    // off-tick-handshake fix), and the full dist-link MESH (nodes/0 + nodedown
+    // over the wire) by the in-process `tls_mesh` oracle.
+    let observed =
+        epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
     for node in NODE_NAMES {
         let sn = short_name(node);
         assert!(
@@ -90,25 +99,22 @@ fn formation_three_tls_nodes_register_and_serve() {
 /// daemon over mutual TLS and completes the full `port_please -> TLS -> dist`
 /// handshake into the running process.
 ///
-/// CURRENTLY BLOCKED -- a G1 finding, not a harness gap. The Z1 daemon's accept
-/// loop budgets a 1ms window per 50ms tick for the *entire* inbound handshake
-/// (`accept_loop(Some(1), Some(1ms))` in `daemon_cmd.rs`). A plaintext dist
-/// handshake squeaks through that window on loopback, but a multi-round-trip
-/// TLS handshake never completes inside 1ms, so the acceptor cancels it and the
-/// initiator sees a TLS EOF. The authoritative DREAM-over-mTLS handshake proof
-/// today is C5's in-crate `dreamvm-distribution::tls_dist::tls_mutual_auth_
-/// roundtrip` (DREAM-dials-DREAM over mTLS, full round-trip). This 3-process
-/// variant flips on once the daemon's accept loop drives handshakes off the tick
-/// budget (e.g. spawns each accepted handshake on its own task, the
-/// `erly-node-tokio` `accept_handshake`/`complete` split) -- a Z1/daemon fix,
-/// tracked for G1b/daemon hardening.
+/// Un-ignored after the C8 fix. The Z1 daemon previously budgeted a 1ms window
+/// per 50ms tick for the *entire* inbound handshake (`accept_loop(Some(1),
+/// Some(1ms))`), so a multi-round-trip TLS handshake never finished inside it
+/// and the initiator saw a TLS EOF. The daemon now drives each inbound
+/// handshake OFF the tick budget on its own task (`DreamNode::detach_acceptor` +
+/// `InboundAcceptor::accept`, the single-scheduler-friendly take on
+/// `erly-node-tokio`'s `accept_handshake`/`complete` split), so a TLS handshake
+/// runs to completion. This 3-process variant now proves it end to end into the
+/// spawned daemon, complementing C5's in-crate `tls_mutual_auth_roundtrip`.
 #[test]
-#[ignore = "G1 finding: Z1 daemon accept-loop 1ms/tick budget cannot complete a TLS handshake (plaintext only); proven in-crate by C5 tls_mutual_auth_roundtrip"]
 fn tls_dist_handshake_into_daemon() {
     let Some(cluster) = start_cluster() else {
         return;
     };
-    let _ = epmd_names::wait_all_registered(&NODE_NAMES, Duration::from_secs(15));
+    let _ =
+        epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -119,6 +125,7 @@ fn tls_dist_handshake_into_daemon() {
             let leaf = &cluster.pki.node_dist[idx];
             let ok = tls_client::dist_tls_handshake_ok(
                 &daemon.node,
+                cluster.epmd_port,
                 &cluster.pki.ca_pem,
                 &leaf.cert_pem,
                 &leaf.key_pem,
@@ -141,7 +148,8 @@ fn crash_kill9_drops_dead_node_survivors_stay_up() {
     };
 
     // Wait for the full cluster to form first.
-    let observed = epmd_names::wait_all_registered(&NODE_NAMES, Duration::from_secs(15));
+    let observed =
+        epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
     for node in NODE_NAMES {
         assert!(
             observed.contains(short_name(node)),
@@ -158,7 +166,7 @@ fn crash_kill9_drops_dead_node_survivors_stay_up() {
     // 1. The dead node drops out of EPMD (its abrupt death closes the EPMD
     //    connection; EPMD reaps the registration). This is the cluster's view
     //    of nodedown -- the dead node leaves the `nodes/0`-visible set.
-    let after = epmd_names::wait_unregistered(&victim, Duration::from_secs(15));
+    let after = epmd_names::wait_unregistered(&victim, cluster.epmd_port, Duration::from_secs(15));
     assert!(
         !after.contains(short_name(&victim)),
         "the kill -9'd node {victim} must drop out of EPMD; observed {after:?}"
@@ -205,16 +213,21 @@ fn plaintext_prober_against_tls_daemon_is_pang() {
     let Some(cluster) = start_cluster() else {
         return;
     };
-    let _ = epmd_names::wait_all_registered(&NODE_NAMES, Duration::from_secs(15));
+    let _ =
+        epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
     let bin = dream_cli_bin().expect("release binary present (start_cluster succeeded)");
 
-    // A plaintext prober cannot complete the TLS-only daemon's handshake.
+    // A plaintext `cluster ping` cannot reach a TLS-only daemon registered with a
+    // PRIVATE epmd: the prober uses `DreamNode::start` (plaintext, default epmd
+    // at 4369), so its `port_please` does not even find the node on the private
+    // port -- and even if it did, a plaintext dial cannot complete the TLS
+    // handshake. Either way the answer is a definite `pang` (not a hang). The
+    // real TLS-dist proof is `tls_dist_handshake_into_daemon`.
     let result = probe::ping(&bin, cluster.node(0), harness::COOKIE);
     assert_eq!(
         result,
         probe::Pong::Unreachable,
-        "a plaintext `cluster ping` against a TLS-only daemon is expected to be pang \
-         (the TLS handshake is proven by tls_handshake_ok, not by the plaintext prober)"
+        "a plaintext `cluster ping` against a private-epmd TLS-only daemon is expected to be pang"
     );
 }
 
@@ -237,7 +250,8 @@ fn g1b_liveview_mounts_over_https() {
     let Some(cluster) = start_cluster() else {
         return;
     };
-    let _ = epmd_names::wait_all_registered(&NODE_NAMES, Duration::from_secs(15));
+    let _ =
+        epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
 
     // Pre-wired seam: once B1b boots the endpoint with the https: block filled,
     // assert a TLS connection to the client-facing port succeeds and an HTTP

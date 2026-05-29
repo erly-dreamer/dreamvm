@@ -90,49 +90,39 @@ pub fn dream_cli_bin() -> Option<PathBuf> {
 // Private EPMD
 // ---------------------------------------------------------------------------
 
-/// The EPMD port the daemons and probers use.
+/// A private `epmd` daemon on an EPHEMERAL port, killed on drop.
 ///
-/// `dreamvm-cli daemon` hardcodes the standard EPMD address (`127.0.0.1:4369`)
-/// via `DreamNode::start`, and exposes no `--epmd-port` flag (dreamvm-cli is an
-/// in-flight crate this chunk does not touch). So the harness's private epmd
-/// must listen on the standard port. `EpmdGuard::start` `-kill`s on drop, so a
-/// developer's pre-existing system epmd is restored to "not running by us"; the
-/// harness owns the daemon for the run.
-pub const EPMD_PORT: u16 = 4369;
-
-/// A private `epmd` daemon, killed on drop.
+/// The daemon now takes a `--epmd-address` (#53), so the harness no longer has
+/// to seize the well-known port 4369 -- it runs a private epmd on an OS-assigned
+/// ephemeral port and points the three daemons at it via `--epmd-address`. This
+/// stops the EPMD-contention flake observed at G1a / C5 / the ERLY-4 merge gate:
+/// parallel dist clusters (sibling agents, the per-crate dist tests) each own a
+/// private port instead of fighting over 4369. The node/dist integration tests
+/// already do this; the daemon knob lets the acceptance harness join them.
 pub struct EpmdGuard {
-    child: Option<Child>,
+    child: Child,
     port: u16,
 }
 
 impl EpmdGuard {
-    /// Start a private `epmd` on the standard port, waiting until it accepts
+    /// Start a private `epmd` on an ephemeral port, waiting until it accepts
     /// connections. Returns `None` if it could not be spawned or did not come
     /// up in time.
-    ///
-    /// If an epmd is *already* listening on the port (a developer's system
-    /// daemon, or a leftover), we adopt it: `epmd -daemon` is a no-op in that
-    /// case and the wait-loop sees the open port immediately. We then do not
-    /// hold a `Child`, so drop only attempts a best-effort `-kill`.
     pub fn start() -> Option<Self> {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, EPMD_PORT));
-        let already_up = TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok();
+        // Grab an OS-assigned free port, then drop the listener so epmd can bind
+        // it. A small race window remains (another process could grab it first),
+        // but on a loopback test box it is negligible and the wait-loop below
+        // catches a failed bind by timing out (-> skip, not a false failure).
+        let port = free_port();
+        let child = otp_command("epmd")
+            .arg("-daemon")
+            .arg("-relaxed_command_check")
+            .arg("-port")
+            .arg(port.to_string())
+            .spawn()
+            .ok()?;
 
-        let child = if already_up {
-            None
-        } else {
-            Some(
-                otp_command("epmd")
-                    .arg("-daemon")
-                    .arg("-relaxed_command_check")
-                    .arg("-port")
-                    .arg(EPMD_PORT.to_string())
-                    .spawn()
-                    .ok()?,
-            )
-        };
-
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
@@ -143,25 +133,26 @@ impl EpmdGuard {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Some(Self {
-            child,
-            port: EPMD_PORT,
-        })
+        Some(Self { child, port })
+    }
+
+    /// The `host:port` address string to pass to `dreamvm-cli daemon
+    /// --epmd-address`.
+    pub fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
     }
 }
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        // Best-effort: ask epmd to stop, then reap our child if we spawned one.
+        // Best-effort: ask epmd to stop, then reap our child.
         let _ = otp_command("epmd")
             .arg("-port")
             .arg(self.port.to_string())
             .arg("-kill")
             .output();
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -173,6 +164,7 @@ impl Drop for EpmdGuard {
 /// the `[dist]` mutual-TLS material (this node's cert/key + the shared CA).
 /// Returns the file path. Lives in `dir`, which the caller (the PKI / cluster)
 /// keeps alive for the run.
+#[allow(clippy::too_many_arguments)]
 fn write_dream_toml(
     dir: &Path,
     idx: usize,
@@ -181,8 +173,18 @@ fn write_dream_toml(
     cert: &Path,
     key: &Path,
     ca: &Path,
+    epmd_addr: &str,
+    seeds: &[String],
 ) -> PathBuf {
     let path = dir.join(format!("dream-n{}.toml", idx + 1));
+    // The seed list: every OTHER node (a node does not seed itself; `dial_seeds`
+    // skips self anyway, but keeping it out of the file is clearer).
+    let seed_list = seeds
+        .iter()
+        .filter(|s| s.as_str() != node)
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let toml = format!(
         "node = \"{node}\"\n\
          cookie = \"{COOKIE}\"\n\
@@ -190,10 +192,14 @@ fn write_dream_toml(
          [dist]\n\
          port_min = {dist_port}\n\
          port_max = {dist_port}\n\
+         epmd = \"{epmd_addr}\"\n\
          tls_cert = \"{cert}\"\n\
          tls_key = \"{key}\"\n\
          tls_ca = \"{ca}\"\n\
-         tls_verify = \"mutual\"\n",
+         tls_verify = \"mutual\"\n\
+         \n\
+         [cluster]\n\
+         seed_nodes = [{seed_list}]\n",
         cert = cert.display(),
         key = key.display(),
         ca = ca.display(),
@@ -308,6 +314,8 @@ pub struct Cluster {
     pub daemons: Vec<DaemonGuard>,
     /// The generated PKI (CA + per-node dist certs + HTTPS cert).
     pub pki: ClusterPki,
+    /// The private EPMD's port (#53): the tests query `epmd -names -port <P>`.
+    pub epmd_port: u16,
     _epmd: EpmdGuard,
     _dir: TempDir,
 }
@@ -372,8 +380,14 @@ pub fn start_cluster() -> Option<Cluster> {
     };
 
     let epmd = EpmdGuard::start()?;
+    let epmd_addr = epmd.address();
+    let epmd_port = epmd.port;
     let pki = ClusterPki::generate("cluster", NODE_NAMES.len());
     let dir = TempDir::new("cluster");
+
+    // Every node seeds every other node: the three daemons dial each other on
+    // boot (and reconnect on drop) to form the TLS dist mesh (C9).
+    let seeds: Vec<String> = NODE_NAMES.iter().map(|n| n.to_string()).collect();
 
     // 1. Health-gate the binary itself: a `--check` on n1's config must exit 0
     //    before we commit to spawning long-lived daemons. This is the G1
@@ -386,6 +400,8 @@ pub fn start_cluster() -> Option<Cluster> {
         &pki.node_dist[0].cert_pem,
         &pki.node_dist[0].key_pem,
         &pki.ca_pem,
+        &epmd_addr,
+        &seeds,
     );
     let check = Command::new(&bin)
         .arg("daemon")
@@ -403,7 +419,8 @@ pub fn start_cluster() -> Option<Cluster> {
         }
     }
 
-    // 2. Spawn the three long-lived daemons.
+    // 2. Spawn the three long-lived daemons, each pointed at the private EPMD
+    //    and seeded with the other two nodes.
     let mut daemons = Vec::with_capacity(NODE_NAMES.len());
     for (idx, node) in NODE_NAMES.iter().enumerate() {
         let dist_port = free_port();
@@ -415,6 +432,8 @@ pub fn start_cluster() -> Option<Cluster> {
             &pki.node_dist[idx].cert_pem,
             &pki.node_dist[idx].key_pem,
             &pki.ca_pem,
+            &epmd_addr,
+            &seeds,
         );
         let child = Command::new(&bin)
             .arg("daemon")
@@ -437,6 +456,7 @@ pub fn start_cluster() -> Option<Cluster> {
     Some(Cluster {
         daemons,
         pki,
+        epmd_port,
         _epmd: epmd,
         _dir: dir,
     })
