@@ -462,3 +462,79 @@ fn malformed_dream_toml_is_a_usage_error() {
         .stderr(predicate::str::contains("dream.toml parse error"));
     let _ = std::fs::remove_file(&toml);
 }
+
+// ---------------------------------------------------------------------------
+// `crashdump` subcommand (v0.5 Z2)
+// ---------------------------------------------------------------------------
+
+/// Write a real CBOR crashdump (via the shared `dreamvm-logging` writer) to a
+/// fresh temp file and return its path. Using the production writer keeps the
+/// CLI test honest end-to-end: it reads exactly what the VM would write.
+fn write_temp_crashdump() -> std::path::PathBuf {
+    use dreamvm_logging::crashdump::{CrashDump, ProcessInfo, write_crashdump};
+    let mut dump = CrashDump::new(
+        "Received SIGUSR1",
+        "2026-05-29T12:34:56Z",
+        "DREAM 0.5.0 [erts-dream] [64-bit]",
+    );
+    dump.processes = vec![ProcessInfo {
+        pid: "<0.42.0>".to_string(),
+        registered_name: Some("acceptance_counter".to_string()),
+        state: "Running".to_string(),
+        spawned_as: Some("acceptance:init/1".to_string()),
+        current_function: Some("acceptance:loop/1".to_string()),
+        reductions: Some(987_654),
+        stack_heap_words: Some(2_584),
+        message_queue_len: Some(3),
+    }];
+
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "dreamvm-cli-crashdump-{}-{:?}.cbor",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let f = std::fs::File::create(&path).expect("create temp crashdump");
+    write_crashdump(&dump, f).expect("write crashdump");
+    path
+}
+
+#[test]
+fn crashdump_reads_real_cbor_and_prints_json() {
+    let path = write_temp_crashdump();
+    dreamvm_cli()
+        .args(["crashdump", path.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"magic\""))
+        .stdout(predicate::str::contains("DREAMVM_CRASHDUMP"))
+        .stdout(predicate::str::contains("Received SIGUSR1"))
+        .stdout(predicate::str::contains("acceptance_counter"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn crashdump_on_non_crashdump_file_is_a_bad_dump_error() {
+    // A file that is not a DREAM crashdump (plain text) exits 3, not a panic.
+    let mut path = std::env::temp_dir();
+    path.push(format!("dreamvm-cli-notdump-{}.bin", std::process::id()));
+    std::fs::write(&path, b"this is not cbor").expect("write");
+    dreamvm_cli()
+        .args(["crashdump", path.to_str().unwrap()])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("could not be decoded"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn crashdump_on_missing_file_is_a_usage_error() {
+    dreamvm_cli()
+        .args(["crashdump", "/nonexistent/path/to/dream.cbor"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot read"));
+}

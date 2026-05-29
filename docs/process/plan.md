@@ -137,7 +137,13 @@ Z/H-tier (cross-cutting + release):
   v0.5-pickup mechanicals + SASL report-shape audit).
 - **Z1** -- CLI growth (daemon/node-runner, `cluster`/`crashdump`
   subcommands, `dream.toml` loading, banner).
-- **Z2** -- CBOR crashdump writer (`dreamvm-logging`) + reader.
+- **Z2** -- CBOR crashdump writer (`dreamvm-logging`) + reader. [built]
+  Versioned/self-describing `CrashDump` serde model (OTP `erl_crash.dump`
+  section set), `ciborium` writer, and `dream crashdump` CBOR->JSON reader.
+  Ring-buffer section captured today; process/scheduler/ETS/module/dist sections
+  modelled-optional pending introspection accessors on the owning crates. Z1
+  absorbs the one-variant CLI seam (`crashdump_cmd`). See
+  `docs/crates/dreamvm-logging.md` Z2 subsection.
 - **Z3** -- differential oracle coverage pass (ADR 0008).
 - **Z4** -- perf chunk (gates the tag, not function): `<=1.5x` C BEAM
   + cold start; iterate on misses only.

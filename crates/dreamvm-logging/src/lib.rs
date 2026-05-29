@@ -25,6 +25,13 @@
 //! - [`subscriber`] -- `tracing-subscriber` init (text/JSON, `DREAM_LOG` >
 //!   `RUST_LOG` > default env filter). Idempotent.
 //! - [`report`] -- `error_logger` / SASL report shaping (titles + levels).
+//! - [`crashdump`] -- the CBOR crashdump data model ([`crashdump::CrashDump`]),
+//!   its versioned/self-describing writer ([`crashdump::write_crashdump`]), and
+//!   the reader ([`crashdump::read_crashdump`] + [`crashdump::crashdump_to_json`])
+//!   that `dreamvm-cli`'s `crashdump` subcommand renders (v0.5 Z2). The model
+//!   mirrors OTP's `erl_crash.dump` section set; the one section reachable from
+//!   this crate today is the ring buffer (see the module docs for what is
+//!   captured vs deferred).
 //! - [`bifs`] / [`dispatch`] -- the native `logger:*` / `error_logger:*` BIF
 //!   surface and its registry, aggregated by `dreamvm::build_bif_table`.
 //!
@@ -45,6 +52,7 @@
 
 pub mod backend;
 pub mod bifs;
+pub mod crashdump;
 pub mod dispatch;
 pub mod event;
 pub mod handler;
@@ -58,6 +66,11 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 
 // Re-export the operator-facing surface: subscriber init, ring read, config.
 pub use backend::{configure, recent_events, set_primary_level};
+// Re-export the crashdump surface (Z2): the model + writer/reader/JSON render
+// that `dreamvm-cli`'s `crashdump` subcommand consumes.
+pub use crashdump::{
+    CrashDump, CrashDumpError, crashdump_to_json, read_crashdump, write_crashdump,
+};
 pub use event::LogEvent;
 pub use handler::{LogHandler, add_handler, remove_handler};
 pub use level::{Level, Threshold};

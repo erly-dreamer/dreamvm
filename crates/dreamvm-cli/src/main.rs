@@ -11,6 +11,10 @@ use dreamvm_term::Repr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+// The `crashdump` subcommand (v0.5 Z2). Self-contained so the Z1 CLI-growth
+// chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
+mod crashdump_cmd;
+
 // ---------------------------------------------------------------------------
 // Exit codes
 // ---------------------------------------------------------------------------
@@ -85,6 +89,12 @@ enum Command {
         #[command(subcommand)]
         what: InspectWhat,
     },
+    /// Read a DREAM CBOR crashdump and print it as JSON (v0.5 Z2).
+    ///
+    /// Z1 (CLI growth) owns the top-level command surface; this variant is the
+    /// minimal Z2 seam (one variant + one match arm) so `dream crashdump <file>`
+    /// works today. The behaviour lives in `crashdump_cmd`.
+    Crashdump(crashdump_cmd::CrashdumpArgs),
 }
 
 #[derive(Subcommand)]
@@ -125,6 +135,7 @@ fn main() -> ExitCode {
             log_level,
         } => cmd_run(beam_file, &mfa, &args, pa, pz, config, log_level),
         Command::Inspect { what } => cmd_inspect(what),
+        Command::Crashdump(args) => crashdump_cmd::run(&args.file),
     }
 }
 

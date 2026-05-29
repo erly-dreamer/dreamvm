@@ -73,6 +73,13 @@ The original OTP severity is preserved as a `tracing` field
   `gen_event` behaviour the way B1 drives `application`).
 - Differential oracle entries for the level mapping and the report-formatting
   shapes that are BEAM-observable (ADR 0008).
+- **(Z2) CBOR crashdump writer + reader.** The `crashdump` module: a
+  serde-derived `CrashDump` data model (general info + schedulers + processes +
+  modules + ETS + distribution + recent-log sections, mirroring OTP's
+  `erl_crash.dump` section set), a versioned, self-describing `ciborium` writer
+  (`write_crashdump`), and the reader the `dream crashdump` CLI subcommand
+  consumes (`read_crashdump` -> `crashdump_to_json`). See the Z2 subsection
+  below for what is captured vs deferred-with-reason and the CLI wiring seam.
 
 ## Out of scope
 
@@ -89,13 +96,11 @@ The original OTP severity is preserved as a `tracing` field
 
 ### Deferred (with engineering reason)
 
-- **CBOR crashdump writer.** Engineering reason: the crashdump writer is a
-  distinct, self-contained sub-project (serialize VM state to CBOR on a fatal
-  fault) scheduled as v0.5 chunk Z2, paired with the `dreamvm-cli crashdump`
-  CBOR->JSON reader. Landing it here would couple the steady-state logging
-  backend to the fatal-fault serializer with no shared code path; the ring
-  buffer this crate provides is the only piece Z2 reads from. Tracked as a
-  follow-up chunk, not folded into B3.
+- **CBOR crashdump writer.** No longer deferred -- landed in Z2 (see the
+  `crashdump` module and the Z2 subsection below). It stayed out of B3 because
+  it is a distinct, self-contained sub-project (serialize VM state to CBOR on a
+  fatal fault) with no shared code path with the steady-state logging backend;
+  the ring buffer this crate provides is the only piece it reads from.
 - **Per-handler formatter customization API (`logger:set_handler_config/2`
   formatter swap).** Engineering reason: the acceptance run uses one default
   formatter; a user-pluggable formatter registry has no triggering consumer
@@ -158,6 +163,54 @@ still a W0 stub at B3 (B2 not landed), so the backend initialises with
 `ring::DEFAULT_CAPACITY` (1024) and exposes `backend::configure(capacity,
 primary)` as the seam B2 calls at VM start once `VmConfig` exists. This avoids
 a build-order coupling to an unbuilt crate.
+
+### CBOR crashdump (Z2): schema, captured-vs-deferred, CLI seam
+
+The `crashdump` module is the Z2 chunk: a versioned, self-describing CBOR dump
+of VM state plus its reader. Writer and reader share one `CrashDump` model so
+the write side (a fatal fault inside the VM) and the read side (`dream
+crashdump`) cannot drift.
+
+**Schema.** Top level: `magic` (`"DREAMVM_CRASHDUMP"`) + `version` (currently
+1) for format detection, then the OTP-mirrored general info (`slogan`,
+`created`, `system_version`, optional `atom_count`), optional `node`
+(distribution), and the section vectors `schedulers`, `processes`, `modules`,
+`ets_tables`, and `recent_log`. The model is complete; population is what is
+bounded today. Per-process fields mirror OTP's `=proc:<pid>` section
+(`erts/doc/guides/crash_dump.md` "Process Information"): `pid`,
+`registered_name`, `state`, `spawned_as`, `current_function`, `reductions`,
+`stack_heap_words`, `message_queue_len`. Other sections mirror OTP's
+`=scheduler`, `=mod`, `=ets`, and "Distribution Information" sections; the magic
++ version framing is DREAM's (OTP's text dump has no equivalent), and
+`recent_log` is DREAM's analogue of OTP's on-disk SASL log.
+
+**Captured vs deferred (engineering reason).** The writer lives at layer 7 and
+may not depend upward on the scheduler / process-table / ETS / `dreamvm-node`
+crates. The one section reachable from here without new plumbing is the log
+ring buffer (`CrashDump::capture_recent_log` -> `backend::recent_events`); it is
+populated. Every other section is modelled as optional/empty and is populated by
+whichever crate owns the state once it exposes a snapshot accessor: the
+VM-snapshot surface for processes/schedulers/ETS/modules/dist is not yet
+exposed, and capturing it needs an introspection accessor that belongs to the
+owning crate (process table, `dreamvm-sched`, `dreamvm-ets`, `dreamvm-node`) and
+a capture site that holds the live `Vm`. Fields are never fabricated: an
+unpopulated section serialises absent/empty and the reader renders it as
+`null`/`[]`, so the gap is explicit rather than invented. Wiring a live capture
+path is a follow-up once those accessors land (it does not belong in this
+fatal-fault serializer crate).
+
+**Reader / JSON surface.** `read_crashdump<R: Read>` validates the magic and
+rejects a newer schema version; `crashdump_to_json` renders pretty JSON for
+operators. Both are re-exported from the crate root.
+
+**Z1 CLI-wiring seam.** `dreamvm-cli` ships a self-contained `crashdump_cmd`
+module (a `clap::Args` `CrashdumpArgs` + `run(&Path) -> ExitCode`). Z2 wired the
+minimum to make `dream crashdump <file>` work: one `Crashdump(CrashdumpArgs)`
+variant on the top-level `Command` enum and one match arm
+`Command::Crashdump(a) => crashdump_cmd::run(&a.file)`. When Z1 reshapes the CLI
+command surface (daemon/node-runner, `cluster` subcommand, banner) it absorbs
+this variant and module unchanged; nothing else in `crashdump_cmd` needs to
+move. See `docs/crates/dreamvm-cli.md`.
 
 ## Definition of done
 
@@ -224,11 +277,23 @@ a build-order coupling to an unbuilt crate.
       fixture here since the observable output is the emitted-vs-dropped
       decision, which the fixture asserts directly against OTP's threshold
       semantics. Noted rather than forced.
-- [x] CBOR crashdump writer remains a Z2 follow-up (NOT in this chunk); the
-      ring buffer it reads is `backend::recent_events()`.
+- [x] **(Z2) CBOR crashdump writer + reader (`crashdump` module).** A
+      versioned, self-describing `CrashDump` serde model mirroring OTP's
+      `erl_crash.dump` section set (general info, schedulers, processes,
+      modules, ETS, distribution, recent-log), a `ciborium` writer
+      (`write_crashdump`), and a reader (`read_crashdump` with magic +
+      version validation) rendered to pretty JSON (`crashdump_to_json`) for the
+      `dream crashdump` CLI subcommand. Round-trip is the test spine (build ->
+      CBOR -> read -> structural equality -> JSON key-field assertions), plus
+      bad-magic / future-version / non-crashdump rejection and a real-binary CLI
+      integration test. The ring buffer (`backend::recent_events`) is the one
+      section captured today; the rest is modelled-optional with the
+      engineering reason in the Z2 subsection above. No live cross-crate capture
+      path wired (needs introspection accessors on the owning crates).
 - [x] All workspace gates green (fmt, clippy -D warnings, build, targeted
-      tests, check-layers). One pre-existing flaky TLS socket-timing test in
-      `dreamvm-bif-ssl` is unrelated and passes in isolation.
+      tests `-p dreamvm-logging` + `-p dreamvm-cli`, check-layers). One
+      pre-existing flaky TLS socket-timing test in `dreamvm-bif-ssl` is
+      unrelated and passes in isolation.
 - [x] Scope doc flipped to `Status: ready`.
 
 ## Resolved questions (B3)

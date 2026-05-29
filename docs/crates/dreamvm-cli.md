@@ -43,6 +43,18 @@ skin over the `dreamvm` library; it owns no VM logic itself.
   - `inspect atoms <FILE>` -- dump the atom table.
   - `inspect ir <FILE> <FUN>/<ARITY>` -- dump DREAM IR for a function.
 
+- **`dreamvm-cli crashdump <FILE>` (v0.5 Z2).** Read a DREAM CBOR crashdump
+  and print it as pretty JSON (CBOR -> JSON). The model + writer + reader live
+  in `dreamvm-logging::crashdump` (shared with the VM write side); the CLI side
+  is the self-contained `crashdump_cmd` module (a `clap::Args` + `run`). Exit 0
+  on success, 2 if the file is missing/unreadable, 3 if it is not a usable DREAM
+  crashdump (bad magic / unsupported schema version / undecodable). **Z1 owns
+  the broader CLI-growth surface** (daemon/node-runner, `cluster` subcommand,
+  `dream.toml` loading, banner); Z2 wired only the one-variant + one-match-arm
+  seam so the reader works today, and `crashdump_cmd` is structured to be
+  absorbed into Z1's command reshape unchanged. See the Z2 subsection in
+  `docs/crates/dreamvm-logging.md`.
+
 - **`dreamvm-cli --version`** -- print the compiled-in package version
   and exit 0. Reports `dreamvm-cli 0.0.0` during development; becomes
   `dreamvm-cli 0.1.0` after the v0.1.0 tag lands (chunk C5 per
@@ -118,9 +130,14 @@ skin over the `dreamvm` library; it owns no VM logic itself.
 - **Snapshot tests (`insta`)** -- snapshot tests pin stdout/stderr
   shape; deferred until the CLI output format stabilizes (post-v0.2
   when daemon/release modes settle the output conventions).
-- **Crashdump output** -- CBOR crashdump format requires a stable error
-  context schema; lands with v0.4 `dreamvm-rust-process` which surfaces
-  the full process state.
+- **Crashdump *reader*** -- landed in v0.5 Z2 (`crashdump` subcommand;
+  CBOR -> JSON). The reader, model, and writer are in
+  `dreamvm-logging::crashdump`. What remains deferred is the *live VM-state
+  capture write path*: populating the process / scheduler / ETS / module /
+  distribution sections needs introspection accessors on the owning crates and
+  a capture site holding the live `Vm`. The recent-log section is captured
+  today; the rest serialises absent/empty rather than fabricated. See the Z2
+  subsection in `docs/crates/dreamvm-logging.md`.
 - **Exit-code-4 integration test** -- exit 4 is reachable today only
   via an interpreter fault path that has no stable way to trigger from
   the CLI without a specially crafted corrupt `.beam`. At v0.1 there is
