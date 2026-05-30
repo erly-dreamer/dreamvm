@@ -560,6 +560,23 @@ counter now lives). `cargo xtask gen-counters-oracle` (wired into
 `gen-all-oracles`) re-verifies the deterministic cases live against the
 pinned OTP (ADR 0008).
 
+## v0.5 Phase 1: adopt `erly-io-lib` (planned -- io_lib, erly-first)
+
+`src/io_format.rs` is an explicit **subset** of `io_lib:format/2`. The erly-first
+policy (`docs/stewardship/erly-boundary.md`) plus the boot-substrate program
+(`docs/process/plan.md` Phase 1) call for switching DREAM to consume
+`erly-io-lib` -- the complete, oracle-tested OTP port (number / float / `~p` /
+`~w` / `~s` formatting) -- and **deleting the subset**. The motivation is
+load-bearing: `io_lib:format` is on the boot path (every crash report and error
+message renders through it), and the subset is a known gap (survey gap #10). The
+DREAM side keeps only the thin BIF registration / dispatch wrapper around the
+erly formatter; it owns none of the formatting semantics.
+
+This is bundled with Phase 1 (file I/O) because both are boot-path I/O
+primitives sourced from erly. It also retires the `dreamvm-term::float_fmt`
+float-formatting path on contact (erly-io-lib's `float` / `write` cover it). DoD
+detail and the cross-reference live in `docs/crates/dreamvm-bif-file.md`.
+
 ## Dependencies
 
 - `dreamvm-atom-table` (workspace dep, added F1). `AtomTable` used in

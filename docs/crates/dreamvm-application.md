@@ -13,12 +13,37 @@ up), supervises each started application's top supervisor through an
 application master, and owns the application-environment ETS table that
 `dreamvm-config`'s `application:get_env/set_env/...` BIFs read and write.
 
-At v0.5 this crate is the entry point that turns a parsed `.app`/`.boot`
-description plus the loaded modules into a running OTP application tree. A real
-Phoenix app cannot boot without it: `application:start(:phoenix)` and friends
-are how the supervision tree is established and how each app's environment
-(endpoint config, pubsub adapter, secret key base) becomes visible to the
-running code.
+At v0.5 this crate is one of two application-controller paths (ADR 0011). A real
+Phoenix app cannot boot without *an* application controller:
+`application:start(:phoenix)` and friends are how the supervision tree is
+established and how each app's environment (endpoint config, pubsub adapter,
+secret key base) becomes visible to the running code.
+
+### Dual-AC disposition (ADR 0011) -- this crate is the Rust-native path
+
+DREAM ships **two** application-controller paths that coexist:
+
+- The **OTP path** (the faithful v0.5 default) runs the *real* OTP
+  `application_controller.erl` / `init` in the interpreter, driven by the
+  `.boot`-script executor in `dreamvm-code-server::boot.rs` (ADR 0011). It is
+  what boots Phoenix exactly as C BEAM does.
+- **This crate is the Rust-native path** -- a selectable alternative chosen via
+  `dream.toml` `[boot] controller = "rust"` (the default is `"otp"`), and the
+  build that the pure-Rust single binary keeps (the OTP-interp boot path is
+  Cargo-feature-gated out of that build). Its role is benchmarking the
+  interpreted-OTP controller against the native one, and seeding the pure-Rust
+  single-binary DREAM.
+
+**Disposition: temporary-pending-convergence, not a permanent fork.** Per the
+north star (ADR 0011, `docs/design/02-roadmap.md`, and
+`docs/stewardship/erly-boundary.md`), the Rust OTP-service logic
+(supervisor / gen_server / `application_controller`) converges into erly over
+time, written generic over erly's `NodeSubstrate` seam, with DREAM's
+scheduler/process-table as the substrate impl (`dreamvm-node-substrate`). When
+that lands, the Rust path consumes erly's hosts and this crate's bespoke
+controller converges away. A future implementer should treat this crate as the
+*current* home of the Rust controller, not its permanent one -- do not entrench
+it (e.g. with a public API a 1.0 sweep would freeze) ahead of the convergence.
 
 ### Design background
 

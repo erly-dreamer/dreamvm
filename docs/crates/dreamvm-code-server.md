@@ -6,7 +6,9 @@ Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
   code search path + on-disk lazy loading + release-artifact ingestion;
   boot.rs migrated onto erly-boot-script -- ADR 0010); v0.5 D3 (`can_load`
   prepare-time purge-state probe + `rollback_to_old` reverse-swap for the
-  cluster-reload rollback)
+  cluster-reload rollback); v0.5 boot-substrate Phase 2 (PLANNED -- the `.boot`
+  *executor* that drives the OTP application-controller bootstrap + the dual-AC
+  Cargo-feature/runtime selector, ADR 0011)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -61,6 +63,30 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   interpreter (`BootContext`), no longer a hand-rolled ETF parser. The invented
   `Stop` variant (no `eval_script/2` clause in OTP) was dropped in the
   migration.
+- **Boot-script *executor* (the OTP application-controller path, ADR 0011;
+  planned -- Phase 2).** Beyond seeding the initial module set, the executor
+  drives the *full* OTP bootstrap the way `erl -boot` does: it walks the
+  release `.boot` instruction stream (`preLoaded` / `primLoad` /
+  `kernelProcess` / `apply` / `path` / `kernel_load_completed`), lazy-loads each
+  named module off the on-disk code path (above), spawns the kernel processes,
+  and runs the `apply` directives that start `init` and the real OTP
+  `application_controller`. Once those are the real OTP modules running in the
+  interpreter, `ensure_all_started(:kernel)` through
+  `application:start(:phoenix)` are ordinary interpreted calls -- DREAM hosts the
+  BEAM, it does not reimplement the controller. This is the **OTP path** of the
+  dual application-controller (ADR 0011) and the v0.5 headline boot driver. The
+  parser stays `erly-boot-script`; the *executor* (the side-effecting walk that
+  loads + spawns + applies) is owned here.
+- **Dual-AC runtime selector (ADR 0011; planned -- Phase 2).** The OTP-interp
+  boot path (this executor's load+spawn+apply of `init` /
+  `application_controller`) is behind a **Cargo feature gate**; the pure-Rust
+  single-binary build excludes it. When both controllers are compiled in, the
+  active path is chosen at boot from `dream.toml` `[boot] controller = "otp"`
+  (default) `| "rust"`, threaded from `dreamvm-config` / `dreamvm-cli` into the
+  scheduler. `"otp"` runs this executor; `"rust"` selects `dreamvm-application`'s
+  native controller and does not execute the OTP `.boot` apply directives. The
+  selector is a boot-time decision (the controller identity is fixed for the life
+  of the node), not a per-application toggle.
 - **Runtime code search path** (`code_path.rs`, v0.5 D1, ADR 0010): a real
   on-disk resolver. `CodePath` holds an ordered list of `ebin` dirs;
   `which(module)` returns the first `<dir>/<module>.beam` that exists

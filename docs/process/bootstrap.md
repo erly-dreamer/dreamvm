@@ -29,10 +29,18 @@ fixtures.
 
 **v0.5 (Phoenix LiveView clustered -- the headline acceptance test) is
 now in progress.** A 3-node DREAM cluster running Phoenix LiveView with
-PubSub + Presence cross-node, TLS, and hot code reload. The canonical
-*Now* item and the full v0.5 chunk list live in
-`docs/process/plan.md`; the milestone arc is in
-`docs/design/02-roadmap.md`.
+PubSub + Presence cross-node, TLS, and hot code reload. The BEAM-node
+half is built and green (the cluster, code loading, the run-loop, the
+controllers, pg convergence, the G1a cluster acceptance). What remains
+is the **boot-substrate program**: booting a real Elixir/Phoenix OTP
+application turned out to be "the rest of being a real BEAM node," so the
+plan was rebuilt around it -- prereqs-first Phases 0-7 (dispatch
+foundation -> file I/O -> dual-impl scaffolding -> the empirical
+OTP/Elixir/Phoenix boot loop -> the G1b assertions -> close-out). The
+canonical *Now* item, the phase detail, and the `#1-72` task-list
+reconciliation live in `docs/process/plan.md`; the milestone arc, the
+dual application-controller (ADR 0011), and the post-v0.5 north star are
+in `docs/design/02-roadmap.md`.
 
 ## Environment setup
 

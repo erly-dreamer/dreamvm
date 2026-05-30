@@ -50,6 +50,11 @@ when an axis is in play.
 - `ecosystem-citizenship.md` -- filing OTP issues upstream, citing
   OTP source as authority, staying compatible with what BEAM tools
   expect, no silent OTP-version drift.
+- `erly-boundary.md` -- where functionality lives (erly vs DREAM):
+  erly = composable BYO-runtime primitives, DREAM = one opinionated VM
+  assembly + first-class Rust processes. The "would a non-DREAM
+  consumer want it?" test, the leaf/substrate/OTP-service sorting, and
+  the erly-first "wrap erly, don't fork" policy.
 
 ## How to use these docs
 
