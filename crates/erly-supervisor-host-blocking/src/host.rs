@@ -714,19 +714,26 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// sequence (or runs the completion).
     fn advance_termination(&mut self, substrate: &mut S, reason: Term) -> Result<(), SubErr<S>> {
         // Extract the awaiting child's identity, then drop the borrow.
-        let (idx, pid, mon_ref, id) = {
+        let (idx, pid, mon_ref, id, shutdown) = {
             let aw = self
                 .pending_termination
                 .as_ref()
                 .and_then(|pt| pt.awaiting.as_ref())
                 .expect("advance_termination requires an awaiting child");
-            (aw.idx, aw.pid.clone(), aw.mon_ref.clone(), aw.id.clone())
+            (
+                aw.idx,
+                aw.pid.clone(),
+                aw.mon_ref.clone(),
+                aw.id.clone(),
+                aw.shutdown,
+            )
         };
 
-        // OTP `shutdown/1` (`supervisor.erl:1625-1656`) reports `{error, Reason}`
-        // when the child's DOWN reason is not in the clean-exit set. We accept
-        // `killed` (the kill path), `shutdown`, `{shutdown, _}`, and `normal`.
-        let unexpected = !(is_killed(&reason) || is_normal_or_shutdown(&reason));
+        // OTP `shutdown/1` (`supervisor.erl:1609-1657`) reports `{error, Reason}`
+        // when the child's DOWN reason is not in the clean-exit set, which is
+        // shutdown-type *and* restart-type dependent (see `is_clean_shutdown`).
+        let is_permanent = self.children[idx].spec.restart_type == RestartType::Permanent;
+        let unexpected = !is_clean_shutdown(&reason, shutdown, is_permanent);
         if unexpected {
             self.events.push(SupervisorEvent::ShutdownError {
                 id,
@@ -1320,4 +1327,106 @@ fn is_normal_or_shutdown(reason: &Term) -> bool {
 /// untrappable `exit(Pid, kill)`, `supervisor.erl:1613`).
 fn is_killed(reason: &Term) -> bool {
     matches!(reason, Term::Atom(a) if a.as_str() == "killed")
+}
+
+/// Return `true` when the exit reason is the bare atom `shutdown` (not the
+/// `{shutdown, _}` tuple).
+fn is_bare_shutdown(reason: &Term) -> bool {
+    matches!(reason, Term::Atom(a) if a.as_str() == "shutdown")
+}
+
+/// Whether a child's DOWN reason during synchronous shutdown is in OTP's
+/// clean-exit set, i.e. should NOT raise `shutdown_error`.
+///
+/// Faithful to OTP `shutdown/1` (`supervisor.erl:1609-1657`), whose clean set is
+/// both shutdown-type and restart-type dependent:
+///
+/// - `brutal_kill` (`exit(Pid, kill)`): `killed` is clean (the expected result);
+///   `shutdown` / `{shutdown, _}` / `normal` are clean only for a non-permanent
+///   child (`when not (?is_permanent(Child))`).
+/// - `timeout()` / `infinity` (`exit(Pid, shutdown)`, then `kill` after the
+///   grace window): the bare atom `shutdown` is clean unconditionally; `normal`
+///   and `{shutdown, _}` are clean only for a non-permanent child; **`killed` is
+///   NOT clean** -- a child that had to be force-killed after ignoring
+///   `shutdown` within its timeout is a reportable `shutdown_error`.
+fn is_clean_shutdown(reason: &Term, shutdown: Shutdown, is_permanent: bool) -> bool {
+    match shutdown {
+        Shutdown::BrutalKill => {
+            is_killed(reason) || (!is_permanent && is_normal_or_shutdown(reason))
+        }
+        Shutdown::Timeout(_) | Shutdown::Infinity => {
+            is_bare_shutdown(reason) || (!is_permanent && is_normal_or_shutdown(reason))
+        }
+    }
+}
+
+#[cfg(test)]
+mod clean_shutdown_tests {
+    use super::*;
+
+    fn atom(s: &str) -> Term {
+        Term::Atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+    }
+
+    fn shutdown_tuple() -> Term {
+        Term::Tuple(vec![atom("shutdown"), atom("graceful")])
+    }
+
+    /// `brutal_kill` clean set (OTP `supervisor.erl:1609-1622`): `killed` always
+    /// clean; `shutdown` / `{shutdown, _}` / `normal` clean only when not
+    /// permanent; anything else reportable.
+    #[test]
+    fn brutal_kill_clean_set() {
+        assert!(is_clean_shutdown(
+            &atom("killed"),
+            Shutdown::BrutalKill,
+            true
+        ));
+        assert!(is_clean_shutdown(
+            &atom("killed"),
+            Shutdown::BrutalKill,
+            false
+        ));
+        for reason in [atom("shutdown"), shutdown_tuple(), atom("normal")] {
+            assert!(
+                is_clean_shutdown(&reason, Shutdown::BrutalKill, false),
+                "{reason:?} clean for non-permanent"
+            );
+            assert!(
+                !is_clean_shutdown(&reason, Shutdown::BrutalKill, true),
+                "{reason:?} reportable for permanent"
+            );
+        }
+        assert!(!is_clean_shutdown(
+            &atom("bang"),
+            Shutdown::BrutalKill,
+            false
+        ));
+    }
+
+    /// `timeout()` / `infinity` clean set (OTP `supervisor.erl:1627-1656`): bare
+    /// `shutdown` clean unconditionally; `{shutdown, _}` / `normal` clean only
+    /// when not permanent; `killed` (force-kill after the grace window) is
+    /// reportable; anything else reportable.
+    #[test]
+    fn timeout_and_infinity_clean_set() {
+        for shutdown in [Shutdown::Timeout(1_000), Shutdown::Infinity] {
+            assert!(is_clean_shutdown(&atom("shutdown"), shutdown, true));
+            assert!(is_clean_shutdown(&atom("shutdown"), shutdown, false));
+            for reason in [shutdown_tuple(), atom("normal")] {
+                assert!(
+                    is_clean_shutdown(&reason, shutdown, false),
+                    "{reason:?} clean for non-permanent under {shutdown:?}"
+                );
+                assert!(
+                    !is_clean_shutdown(&reason, shutdown, true),
+                    "{reason:?} reportable for permanent under {shutdown:?}"
+                );
+            }
+            // A child force-killed after ignoring `shutdown` is a shutdown_error.
+            assert!(!is_clean_shutdown(&atom("killed"), shutdown, false));
+            assert!(!is_clean_shutdown(&atom("killed"), shutdown, true));
+            assert!(!is_clean_shutdown(&atom("bang"), shutdown, false));
+        }
+    }
 }

@@ -173,7 +173,7 @@ canonical `erly-symbols` / `erly-etf` types.
 | `ChildRestarted { id, pid }` | `report_progress` on the restart path (`supervisor.erl:1531-1534`) | Child was successfully restarted after a prior `ChildTerminated` or deferred retry. |
 | `ChildStartError { id }` | `?report_error(start_error, ...)` (`supervisor.erl:1013,1524,1538`) | `start_fn` returned an error during a (re-)start attempt. Followed immediately by `RestartRetryScheduled` when the child enters the deferred-retry state. |
 | `RestartRetryScheduled { id }` | `{try_again_restart, Id}` cast (`supervisor.erl:1539`) | Child entered the `Restarting` state pending a deferred retry. Consumer should call `drive_retries` on subsequent loop ticks. |
-| `ShutdownError { id, pid, reason }` | `?report_error(shutdown_error, ...)` (`supervisor.erl:1593`) | Child's DOWN reason during synchronous shutdown was not in the clean-exit set (`killed`, `shutdown`, `{shutdown,_}`, `normal`). |
+| `ShutdownError { id, pid, reason }` | `?report_error(shutdown_error, ...)` (`supervisor.erl:1593`) | Child's DOWN reason during synchronous shutdown was not in OTP's clean-exit set, which is shutdown-type *and* restart-type dependent (`is_clean_shutdown`, faithful to `shutdown/1`, `supervisor.erl:1609-1657`): for `brutal_kill`, `killed` is clean and `shutdown`/`{shutdown,_}`/`normal` are clean only when not permanent; for `timeout()`/`infinity`, bare `shutdown` is clean unconditionally, `{shutdown,_}`/`normal` only when not permanent, and `killed` (a force-kill after the grace window) is itself reportable. |
 | `AutoShutdownTriggered { trigger_id }` | `do_auto_shutdown` result (`supervisor.erl:1446-1470`) | `auto_shutdown` condition met; pushed immediately before `Err(AutoShutdownTriggered)`. |
 | `MaxRestartIntensityReached` | `?report_error(shutdown, reached_max_restart_intensity, ...)` (`supervisor.erl:1488`) | Intensity limit exceeded; pushed immediately before `Err(MaxRestartIntensityExceeded)`. |
 
@@ -473,8 +473,17 @@ exercises a full `one_for_all` group restart (multi-child sequential termination
 `buffered_sibling_down_does_not_strand_group_restart` is the regression test for
 the two-near-simultaneous-failures buffered-DOWN case (each real DOWN fed exactly
 once, asserting `pump_next` consumes the buffered one rather than stranding the
-sequence). This is the validation the trivial `EchoHost` spike could not give --
-the host logic runs byte-identical over `Node` and a foreign scheduler.
+sequence); `mutating_ops_rejected_mid_termination_over_foreign_substrate`
+asserts the idle-precondition guard. This is the validation the trivial
+`EchoHost` spike could not give -- the host logic runs byte-identical over `Node`
+and a foreign scheduler.
+
+The `is_clean_shutdown` OTP truth table (the `shutdown_error` clean set, by
+shutdown-type x restart-type) is pinned by table-driven unit tests
+(`clean_shutdown_tests` in `src/host.rs`). It is a hand-port from
+`supervisor.erl:1609-1657`; the ADR-0008 differential oracle (a
+must-build-before-ready item below) remains the authority that validates it
+against real OTP.
 
 Differential oracle against OTP `supervisor` is a must-build-before-ready
 item alongside the event-surface work (ADR 0008 applies to a

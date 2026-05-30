@@ -237,6 +237,19 @@ fn terminate_child_escalation_over_foreign_substrate() {
         sup.which_children().is_empty(),
         "terminate_child removed the entry over the foreign substrate"
     );
+
+    // The child ignored `shutdown` and had to be force-killed within its
+    // timeout, so OTP reports a shutdown_error (supervisor.erl:1646-1654:
+    // `killed` is NOT in the timeout-branch clean set).
+    let events = sup.take_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SupervisorEvent::ShutdownError { id, reason: Term::Atom(r), .. }
+            if *id == atom("w") && r.as_str() == "killed"
+        )),
+        "a force-killed Timeout child reports ShutdownError(killed); events: {events:?}"
+    );
 }
 
 /// Regression: a sibling that crashes during a group-restart termination window
