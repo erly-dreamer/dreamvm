@@ -795,10 +795,18 @@ impl NodeCore {
 
     /// Send an exit signal to `to`.
     ///
-    /// For a local subscribed pid:
+    /// For a local pid:
     /// - If `trap_exit = true` on the mailbox: deliver `MailboxEvent::Exit`.
-    /// - Otherwise: deliver `MailboxEvent::Killed` (the mailbox closes) and
-    ///   propagate link exits and monitor downs.
+    /// - Otherwise: deliver `MailboxEvent::Killed` (the mailbox closes), fire
+    ///   monitor downs, and propagate link exits.
+    ///
+    /// A local pid without a mailbox subscription (e.g. one allocated via
+    /// `local_pid()` but never subscribed -- the accepted-spawn case, where the
+    /// OTP caller monitors the pid and reads its result from the exit reason)
+    /// has no slot to kill, so the `Killed` enqueue is a no-op, but
+    /// `fire_monitor_down_for_pid` and `propagate_links_on_death` still run.
+    /// This matches OTP: such a pid is still a real process to the rest of the
+    /// cluster.
     ///
     /// Fires `MailboxEvent::MonitorDown` to any `from` pid that was monitoring
     /// the exiting pid.
@@ -1008,11 +1016,14 @@ impl NodeCore {
     /// without remote wire-send or monitor-remote halves (those are deferred).
     fn propagate_links_on_death(&mut self, dead: &Pid, reason: Term) {
         // Remove the dead pid's links before recursing so a cycle terminates.
+        let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
         let linked = self.links.remove_pid(dead);
         for other in linked {
             if self.is_local_pid(&other) {
                 let traps = self.mailbox_manager.trap_exit_for(&other);
                 if traps {
+                    // A trapping process receives `{'EXIT', From, Reason}` for
+                    // any reason, including `normal`.
                     self.mailbox_manager.enqueue(
                         &other,
                         MailboxEvent::Exit {
@@ -1020,6 +1031,15 @@ impl NodeCore {
                             reason: reason.clone(),
                         },
                     );
+                } else if is_normal {
+                    // `normal` from a link to a non-trapping process is silently
+                    // ignored: it does NOT kill the linked process
+                    // (erl_proc_sig_queue.c:4758-4762, ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS
+                    // is not set on a plain link-broken exit). Mirrors the
+                    // blocking node's `dispatch_exit_to_local` `from_link &&
+                    // is_normal` guard and the inbound-exit `normal` rule in
+                    // `deliver_inbound_exit`.
+                    continue;
                 } else {
                     self.mailbox_manager.enqueue(
                         &other,
@@ -1547,6 +1567,48 @@ mod tests {
         assert!(
             matches!(ev_b, MailboxEvent::Killed { .. }),
             "pid_b expected Killed via link propagation, got {ev_b:?}"
+        );
+    }
+
+    #[test]
+    fn link_normal_death_does_not_kill_non_trapping_linked_local() {
+        // A non-trapping process linked to one that exits with reason `normal`
+        // is NOT killed (erl_proc_sig_queue.c:4758-4762: a plain link-broken
+        // `normal` does not set ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS). This is the
+        // link counterpart of the inbound-exit `normal` rule.
+        let mut core = core();
+        let pid_a = core.local_pid();
+        let pid_b = core.local_pid();
+        let _mailbox_a = core.mailbox_manager.subscribe(
+            pid_a.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let mut mailbox_b = core.mailbox_manager.subscribe(
+            pid_b.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        core.link(
+            pid_a.clone(),
+            erly_node_substrate::LinkTarget::LocalPid(pid_b.clone()),
+        )
+        .expect("link");
+
+        // terminate_local exits pid_a with reason `normal` and propagates links.
+        core.terminate_local(&pid_a);
+
+        assert!(
+            mailbox_b.try_recv().expect("try_recv b").is_none(),
+            "a non-trapping linked process must survive the linked process's `normal` exit"
+        );
+        assert!(
+            core.mailbox_manager.contains(&pid_b),
+            "pid_b must still be subscribed after a linked `normal` exit"
         );
     }
 

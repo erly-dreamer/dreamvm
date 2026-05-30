@@ -215,15 +215,13 @@ async fn erpc_request_dispatches_and_drains() {
     let mut stub = StubSubstrate::new("erpchost@stub");
     let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Atom(atom("handler_ran")) });
 
-    let events = host
-        .handle_event(
-            &mut stub,
-            SubstrateEvent::SpawnRequest {
-                request: erpc_spawn_request(),
-            },
-        )
-        .expect("handle_event");
-    assert!(events.is_empty(), "no events at dispatch time");
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: erpc_spawn_request(),
+        },
+    )
+    .expect("handle_event");
     assert_eq!(
         find_reply(&stub),
         Some(true),
@@ -273,15 +271,13 @@ async fn handle_node_events_bridges_node_event() {
     let mut stub = StubSubstrate::new("erpchost@stub");
     let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Atom(atom("ok")) });
 
-    let events = host
-        .handle_node_events(
-            &[NodeEvent::SpawnRequest {
-                request: Box::new(erpc_spawn_request()),
-            }],
-            &mut stub,
-        )
-        .expect("handle_node_events");
-    assert!(events.is_empty());
+    host.handle_node_events(
+        &[NodeEvent::SpawnRequest {
+            request: Box::new(erpc_spawn_request()),
+        }],
+        &mut stub,
+    )
+    .expect("handle_node_events");
 
     for _ in 0..50 {
         let count = host.drain_results(&mut stub).expect("drain");

@@ -23,4 +23,4 @@ mod host;
 
 pub use call::ErpcCall;
 pub use error::ErpcHostError;
-pub use host::{ErpcEvent, ErpcHost};
+pub use host::ErpcHost;

@@ -122,11 +122,11 @@ impl ErpcHost {
         &mut self,
         substrate: &mut S,
         event: SubstrateEvent,
-    ) -> Result<Vec<ErpcEvent>, SubErr<S>> {
+    ) -> Result<(), SubErr<S>> {
         if let SubstrateEvent::SpawnRequest { request } = event {
             self.dispatch_spawn_request(substrate, request)?;
         }
-        Ok(Vec::new())
+        Ok(())
     }
 
     /// Process `NodeEvent`s from `Node::take_pending_events` (concrete tokio
@@ -141,20 +141,18 @@ impl ErpcHost {
         &mut self,
         events: &[erly_node_tokio::NodeEvent],
         substrate: &mut S,
-    ) -> Result<Vec<ErpcEvent>, SubErr<S>> {
-        let mut out = Vec::new();
+    ) -> Result<(), SubErr<S>> {
         for event in events {
             if let erly_node_tokio::NodeEvent::SpawnRequest { request } = event {
-                let mut evs = self.handle_event(
+                self.handle_event(
                     substrate,
                     SubstrateEvent::SpawnRequest {
                         request: request.as_ref().clone(),
                     },
                 )?;
-                out.append(&mut evs);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Drain completed erpc results and deliver exit signals via the substrate.
@@ -221,17 +219,6 @@ impl ErpcHost {
 
         Ok(())
     }
-}
-
-// ---------------------------------------------------------------------------
-// Public event type
-// ---------------------------------------------------------------------------
-
-/// An event surfaced to the consumer's drive loop by [`ErpcHost`].
-#[derive(Debug)]
-pub enum ErpcEvent {
-    /// The task runtime shut down; the pending request could not be dispatched.
-    RuntimeShutdown,
 }
 
 // ---------------------------------------------------------------------------
