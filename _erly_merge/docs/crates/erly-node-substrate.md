@@ -1,16 +1,21 @@
 # erly-node-substrate
 
 **Status:** anticipated (Wave-5 prerequisite of the concurrency
-buildout; ADR 0034). Lands -- with the de-risking spike -- *before*
-the first OTP-service host (`erly-supervisor-host-blocking` /
-`erly-genserver-blocking`).
+buildout; ADR 0034). The trait + lifted value types are built and
+`erly-node-blocking` implements them; the de-risking spike
+(`erly-node-substrate-spike`) proved the seam (one host, byte-identical,
+over both `Node` and a foreign-scheduler stub -- no operation resisted the
+non-blocking shape). It lands *before* the first OTP-service host
+(`erly-supervisor-host-blocking` / `erly-genserver-blocking`), which
+re-targets the trait. Held to the same release-readiness bar as any crate
+(ADR 0005) when flipped to `ready`.
 
 **Layer:** 6 (sans-io trait crate; below `erly-node-{blocking,tokio}`
 at layer 7 so both Node siblings *and* the layer-8 host crates can
 depend on it without an upward edge -- finalized against the real dep
 graph in `crates/xtask/src/main.rs::layer_map` at build time).
 
-**Dependencies:** `erly-symbols` (identity types: `Pid`, `Reference`,
+**Dependencies:** `erly-symbols` (identity types: `Pid`, `Ref`,
 `Atom`, `NodeName`, `MonitorTarget`), `erly-etf` (`Term` for message /
 reason payloads). No `erly-node-*`, no `erly-erldist`, no runtime
 (`tokio` / threads / `nix`). Sans-io per ADR 0002.
@@ -72,13 +77,19 @@ API in `docs/crates/erly-node-blocking.md`):
     into its own error enum via `#[from]`.
 
 - **Identity / allocation** (non-blocking):
-  - `self_pid(&self) -> Pid` -- the substrate-owner's own pid.
-  - `local_pid(&mut self) -> Pid`, `local_ref(&mut self) -> Reference`
+  - `local_pid(&mut self) -> Pid`, `local_ref(&mut self) -> Ref`
     -- fresh identity allocation.
+  - *No `self_pid`.* The Node has no single owner pid; a host allocates and
+    stores its own pid via `local_pid` (or via the pid `spawn_local_named`
+    returns), exactly as `EchoHost` does in the spike. Dropped from the
+    surface during the buildout.
 
 - **Spawn** (non-blocking):
-  - `spawn_local(&mut self, options) -> (Pid, Self::Mailbox)`.
-  - `spawn_local_named(&mut self, name: Atom, options)
+  - `spawn_local(&mut self, options: SpawnOptions)
+    -> Result<(Pid, Self::Mailbox), Self::Error>`. (Returns a `Result` for
+    a uniform trait surface even though the `Node` impl is infallible; a
+    foreign substrate may have a fallible unnamed spawn.)
+  - `spawn_local_named(&mut self, name: Atom, options: SpawnOptions)
     -> Result<(Pid, Self::Mailbox), Self::Error>` -- atomic
     allocate-and-register (the operation `erly-genserver-blocking`'s
     `spawn_genserver` already names).
@@ -90,8 +101,8 @@ API in `docs/crates/erly-node-blocking.md`):
 
 - **Monitor / link** (non-blocking):
   - `monitor(&mut self, from: Pid, target: MonitorTarget)
-    -> Result<Reference, Self::Error>`,
-    `demonitor(&mut self, from: Pid, ref_: Reference)
+    -> Result<Ref, Self::Error>`,
+    `demonitor(&mut self, from: Pid, ref_: Ref)
     -> Result<(), Self::Error>`.
   - `link(&mut self, from: Pid, to: LinkTarget)`,
     `unlink(&mut self, from: Pid, to: LinkTarget)`.
@@ -105,15 +116,12 @@ API in `docs/crates/erly-node-blocking.md`):
     `unregister(&mut self, name: Atom)`,
     `whereis(&self, name: &Atom) -> Option<Pid>`.
 
-- **Timers** (non-blocking; arm / disarm only, the firing is a
-  driver-supplied mailbox event):
-  - `start_timer(&mut self, after: Duration, dest: Pid, msg: Term)
-    -> Reference`,
-    `cancel_timer(&mut self, ref_: Reference) -> Option<Duration>`.
-  - These surface the gen_server-timeout and supervisor
-    `try_again_restart` back-off needs. (Not yet on the blocking Node
-    surface; lands as a Node API extension when the first host needs
-    it, per ADR 0031's "Required Node API extensions".)
+- **Timers** -- *deferred, not in the v1 trait* (Resolved question 3).
+  `start_timer` / `cancel_timer` surface the gen_server-timeout and
+  supervisor `try_again_restart` back-off needs, but are not on the
+  blocking Node surface yet and no host needs them at v1. They land
+  together (Node API extension + trait method) with the first host that
+  needs them; pre-1.0, adding a trait method is free.
 
 - **gen_call reply** (non-blocking):
   - `reply_gen_call(&mut self, envelope: &GenCallEnvelope, reply: Term)
@@ -122,26 +130,30 @@ API in `docs/crates/erly-node-blocking.md`):
     side-channel for deferred replies from a worker thread / task /
     follow-up process (ADR 0023).
 
-- **The `MailboxEvent` delivery model (as a contract, not a `recv`).**
+- **The `SubstrateEvent` delivery model (as a contract, not a `recv`).**
   The host consumes events the *driver feeds in*: `Message(Term)`,
   `Exit { from, reason }`, `MonitorDown { ref_, target, reason }`,
-  `NodeUp(NodeName)`, `NodeDown { node, reason }`, and the ADR-0031
-  gen_call / sys enrichments (`GenCall { envelope }`,
-  `SysCall { from_pid, message }`). The trait specifies the *event
-  type* the host handles; it does NOT own a blocking `recv` that
-  produces them. The consumer's loop produces events (by blocking,
-  awaiting, or yielding on its own substrate) and hands them to the
-  host's `handle_mailbox_event`. This is the load-bearing line: keeping
-  the wait in the driver is what lets one sync trait serve all three
-  runtimes.
+  `GenCall { envelope }`, `NodeUp(NodeName)`, and
+  `NodeDown { node, reason }`. `NodeDown`'s `reason` is a
+  substrate-neutral `Term`: the Node driver maps its typed
+  `NodeDownReason` onto a term so the host stays decoupled from any one
+  substrate's error model. The trait specifies the *event type* the host
+  handles; it does NOT own a blocking `recv` that produces them. The
+  consumer's loop produces events (by blocking, awaiting, or yielding on
+  its own substrate) and hands them to the host's `handle_event`. This is
+  the load-bearing line: keeping the wait in the driver is what lets one
+  sync trait serve all three runtimes. (A `SysCall` enrichment was not
+  needed at v1 and is not in the enum; it can join when a host that
+  handles sys messages lands, pre-1.0 cheaply.)
 
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
-  `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` (lifted
-  from / re-exported to match `erly-node-blocking`'s shapes so a
-  single canonical definition serves both). Where a type already lives
-  in `erly-node-blocking`, the canonical home is decided at build time
-  to avoid an identity fork (ADR 0004 spirit) -- most likely lifted
-  here and re-exported by the Node crates.
+  `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted
+  here as the canonical home and re-exported by `erly-node-blocking` so a
+  single definition serves the trait and every implementor without an
+  identity fork (ADR 0004; Resolved question 1). Plus `SpawnOptions`
+  (substrate-neutral spawn options; `trap_exit` is the universal OTP
+  concept a substrate maps to its native mailbox options) and
+  `SubstrateEvent` (the driver-fed inbound event above).
 
 ### Out of scope
 
@@ -238,15 +250,18 @@ This is a trait-definition crate; its correctness is exercised by its
 implementors and the de-risking spike (ADR 0034):
 
 - **The spike's minimal foreign-scheduler stub** -- an in-memory
-  `NodeSubstrate` impl with a process table and a fed-in event queue
-  (the DREAM shape in miniature) -- lives here (or in the spike's host
-  crate) as the canonical "BYO-runtime" reference impl. One trivial
-  gen_server host driven by both this stub and `erly-node-blocking`'s
-  real impl, unchanged, proves the abstraction.
-- **Compile-time guarantees**: doc-tests pin the trait shape (the
-  non-blocking signatures, the associated-type bounds) so a future
-  edit that sneaks a `recv` / `async` onto the trait fails the
-  doc-test, not just review.
+  `NodeSubstrate` impl with a process table and a recorded op log (the
+  DREAM shape in miniature) -- lives in `erly-node-substrate-spike` as the
+  canonical "BYO-runtime" reference impl. One trivial gen_server host
+  (`EchoHost`) driven by both that stub and `erly-node-blocking`'s real
+  impl, unchanged, proves the abstraction
+  (`erly-node-substrate-spike/tests/cross_substrate.rs`). The
+  `erly-node-blocking` side also has a direct contract test driving a real
+  `Node` through the trait (`erly-node-blocking/tests/substrate.rs`).
+- **Compile-time guarantees**: a doc-test on `NodeSubstrate` pins the trait
+  shape (the synchronous signatures, the `Send + Sync` reply-handle bound)
+  so a future edit that sneaks a `recv` / `async fn` onto the trait fails
+  the doc-test, not just review.
 - No ADR-0008 differential oracle: this crate has no wire or format
   surface to differentially test. The wire fidelity lives in the Node
   crates and the codec crates beneath them.
@@ -257,19 +272,39 @@ Sans-io. No threads, no async executor, no I/O handles. A pure
 abstraction boundary over `erly-symbols` identity types and `erly-etf`
 terms.
 
-## Open questions
+## Resolved questions
+
+The three ADR-0034 open questions are settled by the seam buildout and the
+de-risking spike (`erly-node-substrate-spike`):
 
 1. **Canonical home for `SendTarget` / `GenCallEnvelope` / `LinkTarget`.**
-   These exist in `erly-node-blocking` today. To avoid an identity fork
-   (ADR 0004 spirit), the obvious move is to lift them here and have the
-   Node crates `pub use` them; finalized at build time against the real
-   types.
-2. **`Mailbox` as an associated type vs an event-feed callback.** Two
-   viable shapes for the inbound side (matching ADR 0031's
-   "generic handler trait" vs "enriched mailbox" choice). The
-   enriched-mailbox / event-feed shape composes more naturally with the
-   consumer-drives pattern the hosts already use; decided in the spike.
-3. **Timer-op placement.** `start_timer` / `cancel_timer` are not yet on
-   the blocking Node surface. Whether they enter the trait at v1 or
-   arrive with the first host that needs them is a sequencing call the
-   spike settles.
+   *Resolved: lifted here, re-exported by the Node crates.* The value
+   types (`SendTarget`, `LinkTarget`, `GenCallEnvelope`, `GenCallTag`, plus
+   `GenCallEnvelope::try_from_term`) now live in
+   `erly-node-substrate::value_types`; `erly-node-blocking` `pub use`s them
+   so existing consumer import paths (`erly_node_blocking::SendTarget`,
+   etc.) keep working unchanged. One canonical definition, no identity fork
+   (ADR 0004). The node-internal `system`-message tag decoder and the
+   `alias`-atom helper stayed in `erly-node-blocking` -- they are node
+   implementation details, not part of the substrate contract.
+2. **`Mailbox` as an associated type vs an event-feed callback.**
+   *Resolved: both -- they are not exclusive.* `Mailbox` stays an
+   associated type the host treats opaquely (the handle a spawned local
+   pid owns), and the inbound side is the `SubstrateEvent` event-feed
+   contract: the consumer's drive loop reads its own substrate and feeds
+   `SubstrateEvent`s into the host's event handler. The trait owns no
+   `recv`. The spike's `EchoHost::handle_event(&mut S, SubstrateEvent)`
+   confirmed this composes naturally over both `Node` and the stub.
+3. **Timer-op placement.** *Resolved: deferred, not in the v1 trait.*
+   `start_timer` / `cancel_timer` are not on the blocking Node surface yet,
+   and no host in the spike needed them. They land with the first host that
+   does (gen_server `timeout` / supervisor `try_again_restart` back-off),
+   as a Node API extension and a trait addition at that point -- pre-1.0,
+   adding a trait method is free. Keeping them out of v1 keeps the trait to
+   the operations a real implementor exists for today.
+
+The spike additionally settled the one thing it was built to surface:
+**no host operation resisted the non-blocking-trait shape.** The
+`EchoHost` (init + one `handle_call` + reply) ran byte-identical over both
+the real `Node` and the foreign-scheduler stub, with all waiting left to
+the driver. The seam holds; the host fleet can commit to it.
