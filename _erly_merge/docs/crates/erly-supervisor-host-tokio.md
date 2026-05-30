@@ -22,6 +22,23 @@ sibling of `erly-supervisor-host-blocking`.
 
 ## Scope
 
+> **Provisional pre-ADR-0034 sketch.** The current concrete
+> implementation predates both the maturity of
+> `erly-supervisor-host-blocking` (the canonical OTP-faithful host) and
+> the `NodeSubstrate` seam (ADR 0034). It binds to a concrete
+> `erly-node-tokio` `Node` and mirrors an early cut of the blocking
+> host; it does **not** carry the blocking sibling's full OTP-fidelity
+> surface (see "Deferred to the ADR-0034 generic rebuild" below). Per
+> the substrate-seam note at the top of this doc, this host is rebuilt
+> generic over `NodeSubstrate`, at which point the OTP-service logic is
+> written **once** and the tokio host inherits the blocking sibling's
+> behaviour rather than maintaining a divergent concrete port. The
+> behaviours listed as deferred below are therefore not built into this
+> concrete crate: doing so would duplicate logic the generic rebuild
+> discards. The blocking sibling
+> (`docs/crates/erly-supervisor-host-blocking.md`) is the reference for
+> the target behaviour.
+
 ### In scope
 
 - `SupervisorHost::with_node(&Node, RestartStrategy, max_restarts, max_seconds)` --
@@ -59,16 +76,77 @@ sibling of `erly-supervisor-host-blocking`.
   need yet; `erly-node-tokio` would need a dedicated sys-message path).
 - **No distributed supervisor** (out-of-domain; `SupervisorHost` is local-node
   only).
-- **No structured shutdown timeout enforcement**: `terminate_child` sends an
-  exit and removes the entry; it does not await child acknowledgement within
-  `shutdown_timeout_ms` (deferred; requires a second monitor or a task+timer,
-  complicates the drive loop; OTP enforces timeouts in the supervisor process
-  itself, not at the data-structure level).
 - **No `which_children` pid liveness verification** (deferred; same trade-off
   as the blocking sibling: pid is last-known until a `MonitorDown` fires).
 - **Local children only**: `Node::monitor` fires `MonitorDown` for local-pid
   targets when `Node::exit` is called. Remote-pid monitor wire sends remain
   deferred, so the supervisor works correctly for local-pid children only.
+
+#### Deferred to the ADR-0034 generic rebuild
+
+These are in-domain OTP supervisor behaviours that the canonical
+blocking sibling (`erly-supervisor-host-blocking`) already implements
+and that a tool builder hosting a supervisor tree expects. They are
+**not** built into this concrete crate, and the reason is an engineering
+one, not "no consumer yet": the supervisor host logic is lifted to
+generic-over-`NodeSubstrate` per ADR 0034, written once with the
+blocking host as the reference. Implementing them in the concrete tokio
+port now produces a divergent second copy the generic rebuild discards.
+The gate to building them here is the ADR-0034 seam landing and the
+supervisor host being rebuilt generic; until then the concrete crate is
+not hardened toward `ready`.
+
+- **Structured shutdown enforcement (`do_terminate_one`).** OTP
+  `shutdown/1` (`supervisor.erl:1609-1657`) sets a monitor, sends the
+  configured exit reason, and blocks until the child's `DOWN` arrives,
+  escalating `shutdown -> kill` on timeout. This crate's
+  `do_terminate_one` sends `exit(pid, shutdown)` and clears `pid`
+  immediately -- fire-and-forget, no wait, no escalation, so a child
+  that ignores `shutdown` is leaked (its `pid` is cleared and monitor
+  dropped before it is confirmed dead). The blocking sibling's landed
+  synchronous shutdown (monitor-and-wait + `brutal_kill` / `Timeout` /
+  `Infinity` escalation, pid cleared only after the `DOWN` is consumed)
+  is the target shape.
+- **The `Shutdown` shape (`brutal_kill | timeout() | infinity`).** OTP's
+  per-child `shutdown` is `brutal_kill | non_neg_integer() | infinity`
+  with `worker => 5000` and `supervisor => infinity` defaults
+  (`supervisor.erl:2177-2180`). This crate carries a bare
+  `shutdown_timeout_ms: u64` field that no method reads and a
+  `ChildType` that termination ignores; the blocking sibling models the
+  full `Shutdown` enum and honours it. The dead `shutdown_timeout_ms`
+  field and decorative `ChildType` are replaced by that enum in the
+  rebuild, not patched in place here.
+- **`simple_one_for_one` shared-spec semantics.** OTP keys dynamic
+  children by pid against one shared `#child{}` record:
+  `which_children` reports `undefined` as the id
+  (`supervisor.erl:1162-1167`) and `terminate_child` requires a pid,
+  rejecting an atom id with `{error, simple_one_for_one}`
+  (`supervisor.erl:1099-1101`). This crate stores a per-child
+  `ChildEntry` and terminates / lists by `id`. The blocking sibling's
+  `undefined`-id reporting and `SimpleOneForOneTerminateByPid` are the
+  target shape.
+- **`try_again_restart` deferred retry.** On a (re-)start failure during
+  a group restart, OTP marks the child `{restarting, _}`, reports the
+  error, and casts `try_again_restart` to self
+  (`supervisor.erl:1550-1569`) rather than tearing the supervisor down.
+  This crate returns `Err(ChildStartFailed)` immediately. The blocking
+  sibling's consumer-driven `has_pending_retries()` / `drive_retries`
+  and `ChildStatus::Restarting` are the target shape.
+- **`auto_shutdown` / `significant` (OTP 24+).** OTP's
+  `do_auto_shutdown/2` (`supervisor.erl:1446-1470`) terminates the
+  supervisor when significant children exit under
+  `any_significant` / `all_significant`. This crate has neither the
+  `significant` child flag nor the `auto_shutdown` policy. The blocking
+  sibling's `AutoShutdown` + `ChildSpec::significant` +
+  `validSignificant` / `validAutoShutdownForStrategy` validation is the
+  target shape.
+- **Intensity off-by-one.** `IntensityTracker::record_restart` pushes
+  the new restart before checking the limit, so the exceeding restart is
+  recorded; OTP's `add_restart/1` (`supervisor.erl:2273-2281`) does not
+  prepend on the `{terminate, State}` branch. Zero observable impact
+  (the supervisor stops on exceed either way), but the blocking
+  sibling's check-then-push (`len() >= max_restarts` before `push_back`)
+  is the faithful form the rebuild adopts.
 
 ---
 
