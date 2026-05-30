@@ -2,12 +2,13 @@
 //! miniature.
 //!
 //! It does **no** real I/O. It keeps an in-memory process table (a pid
-//! allocator counter and a name -> pid map) and records every outbound
-//! operation (sends and gen_call replies) in a queue the test can assert on.
-//! That is enough to prove the host called the substrate's ops; faithful
+//! allocator counter, a live-pid set, and a name -> pid map) and records every
+//! outbound operation (sends, gen_call replies, terminations) in a queue the
+//! test can assert on. That is enough to prove the host called the substrate's
+//! ops and that `terminate_local` actually frees the process slot; faithful
 //! delivery is `erly-node-blocking`'s job, exercised elsewhere.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -51,6 +52,11 @@ pub enum StubSubstrateOp {
         /// The reply term.
         reply: Term,
     },
+    /// A `terminate_local` call.
+    Terminate {
+        /// The pid that was torn down.
+        pid: Pid,
+    },
 }
 
 /// The shared, `Send + Sync` op log. Cloning shares the same queue, which is
@@ -74,10 +80,17 @@ impl StubReplyHandle {
 /// An in-memory foreign-scheduler substrate. Spawned pids have no real
 /// mailbox; the unit type stands in for the opaque `Mailbox` handle since the
 /// spike feeds synthetic events directly.
+///
+/// `live` is the toy process table: a pid joins it on spawn and leaves it on
+/// `terminate_local`. It is what lets a test prove `terminate_local` actually
+/// frees the process slot (the DREAM-shaped analogue of `erly-node-blocking`'s
+/// mailbox-slot bookkeeping), rather than the trait method being a silent
+/// no-op.
 pub struct StubSubstrate {
     node: Atom,
     next_id: u32,
     names: HashMap<Atom, Pid>,
+    live: HashSet<Pid>,
     log: StubReplyHandle,
 }
 
@@ -88,6 +101,7 @@ impl StubSubstrate {
             node: Atom::from_utf8(node.as_bytes()).expect("valid node atom"),
             next_id: 1,
             names: HashMap::new(),
+            live: HashSet::new(),
             log: StubReplyHandle::default(),
         }
     }
@@ -95,6 +109,17 @@ impl StubSubstrate {
     /// The recorded outbound operations, for test assertions.
     pub fn ops(&self) -> Vec<StubSubstrateOp> {
         self.log.ops()
+    }
+
+    /// Whether `pid` is still in the toy process table (spawned, not yet
+    /// terminated).
+    pub fn is_live(&self, pid: &Pid) -> bool {
+        self.live.contains(pid)
+    }
+
+    /// The number of live processes in the toy process table.
+    pub fn live_count(&self) -> usize {
+        self.live.len()
     }
 
     fn alloc_pid(&mut self) -> Pid {
@@ -135,7 +160,9 @@ impl NodeSubstrate for StubSubstrate {
     }
 
     fn spawn_local(&mut self, _options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error> {
-        Ok((self.alloc_pid(), ()))
+        let pid = self.alloc_pid();
+        self.live.insert(pid.clone());
+        Ok((pid, ()))
     }
 
     fn spawn_local_named(
@@ -148,7 +175,17 @@ impl NodeSubstrate for StubSubstrate {
         }
         let pid = self.alloc_pid();
         self.names.insert(name, pid.clone());
+        self.live.insert(pid.clone());
         Ok((pid, ()))
+    }
+
+    fn terminate_local(&mut self, pid: &Pid) {
+        // Free the process slot: drop it from the process table and unbind any
+        // name it held. Idempotent -- terminating an unknown pid is a no-op.
+        self.live.remove(pid);
+        self.names.retain(|_, registered| registered != pid);
+        self.log
+            .record(StubSubstrateOp::Terminate { pid: pid.clone() });
     }
 
     fn send(&mut self, target: SendTarget, message: Term) -> Result<(), Self::Error> {

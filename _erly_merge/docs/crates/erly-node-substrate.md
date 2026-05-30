@@ -93,6 +93,14 @@ API in `docs/crates/erly-node-blocking.md`):
     -> Result<(Pid, Self::Mailbox), Self::Error>` -- atomic
     allocate-and-register (the operation `erly-genserver-blocking`'s
     `spawn_genserver` already names).
+  - `terminate_local(&mut self, pid: &Pid)` -- the teardown counterpart:
+    terminate a locally-spawned process, freeing its per-process resources
+    (unregister name, fire EXIT to links / DOWN to monitors, unsubscribe
+    mailbox). Distinct from `exit` (which only sends a signal); infallible
+    and idempotent (no-op for an unknown pid). The op
+    `erly-genserver-blocking`'s `spawn_genserver` needs for the OTP-faithful
+    `gen_server:init_it/6` init-failure teardown (gen_server.erl:2249-2272);
+    without it a host leaks one process slot per failed init.
 
 - **Send** (non-blocking, fire-and-forget per OTP `!`):
   - `send(&mut self, target: SendTarget, message: Term)
@@ -144,14 +152,20 @@ API in `docs/crates/erly-node-blocking.md`):
   the load-bearing line: keeping the wait in the driver is what lets one
   sync trait serve all three runtimes.
 
-  *Extension log (each addition recorded with the host that drove it):*
-  `SysCall` joined the enum, and `SystemMessage` (the decoded
-  sys-protocol message it carries) was lifted here from
-  `erly-node-blocking`, both **driven by the `erly-genserver-blocking`
-  retrofit** (ADR 0034 pilot): the gen_server host answers `sys:get_state`
-  / `sys:get_status` etc., so it needs the sys inbound on the
-  substrate-neutral event. `SystemMessageHandler` / `SystemMessageKind`
-  (Node config / event-classifier types) stayed in `erly-node-blocking`.
+  *Extension log (each addition recorded with the host that drove it),
+  all **driven by the `erly-genserver-blocking` retrofit** (ADR 0034
+  pilot):*
+  - `SubstrateEvent::SysCall` joined the enum, and `SystemMessage` (the
+    decoded sys-protocol message it carries) was lifted here from
+    `erly-node-blocking`: the gen_server host answers `sys:get_state` /
+    `sys:get_status` etc., so it needs the sys inbound on the
+    substrate-neutral event. `SystemMessageHandler` / `SystemMessageKind`
+    (Node config / event-classifier types) stayed in `erly-node-blocking`.
+  - `terminate_local` joined the trait (the spawn-op group above): the
+    gen_server host's OTP-faithful `gen_server:init_it/6` init-failure
+    path frees the spawned process slot, which the substrate-neutral trait
+    was missing. The seam ADDs the coarse per-lifecycle op a real host
+    forces rather than dropping the behavior onto callers.
 
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
   `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted

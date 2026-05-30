@@ -78,6 +78,25 @@ pub trait NodeSubstrate {
         options: SpawnOptions,
     ) -> Result<(Pid, Self::Mailbox), Self::Error>;
 
+    /// Terminate a locally-spawned process, freeing its per-process resources.
+    ///
+    /// The teardown counterpart of [`spawn_local`](Self::spawn_local) /
+    /// [`spawn_local_named`](Self::spawn_local_named): it unregisters any name
+    /// the pid held, fires EXIT to its links and DOWN to its monitors, and
+    /// unsubscribes its mailbox. This is distinct from [`exit`](Self::exit),
+    /// which only *sends* an exit signal; `terminate_local` reclaims the
+    /// process slot itself.
+    ///
+    /// Hosts call this on the OTP-faithful failure paths a real `gen_server`
+    /// would take -- e.g. `gen_server:init_it/6` (gen_server.erl:2249-2272)
+    /// unregisters the name AND exits the process on `init` failure, freeing
+    /// the mailbox; without a substrate teardown op a host would leak one
+    /// process slot per failed init.
+    ///
+    /// Infallible and idempotent: terminating an unknown or already-terminated
+    /// pid is a no-op (it carries no signal to deliver and no slot to reclaim).
+    fn terminate_local(&mut self, pid: &Pid);
+
     /// Send `message` to `target` (fire-and-forget, matching OTP `!`).
     fn send(&mut self, target: SendTarget, message: Term) -> Result<(), Self::Error>;
 

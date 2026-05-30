@@ -55,6 +55,10 @@ impl NodeSubstrate for Node {
         Node::spawn_local_named(self, name, mailbox_options(options))
     }
 
+    fn terminate_local(&mut self, pid: &Pid) {
+        Node::terminate_local(self, pid)
+    }
+
     fn send(&mut self, target: SendTarget, message: Term) -> Result<(), Self::Error> {
         Node::send(self, target, message)
     }
