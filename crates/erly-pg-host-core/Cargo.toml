@@ -1,0 +1,22 @@
+[package]
+name = "erly-pg-host-core"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Substrate-generic pg scope host: tracks local process-group memberships, monitors member pids, and runs the full OTP data_publisher peer-broadcast protocol over any NodeSubstrate. The runtime-neutral core shared by erly-pg-host-{blocking,tokio} and consumed directly by BYO-substrate runtimes (DREAM)."
+
+# Layer 8 (host tier, ADR 0031). Generic over NodeSubstrate (ADR 0034):
+# depends on erly-node-substrate (layer 6) + erly-symbols + erly-etf, never
+# on a concrete Node. See docs/crates/erly-pg-host-core.md.
+
+[dependencies]
+erly-node-substrate = { path = "../erly-node-substrate" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }

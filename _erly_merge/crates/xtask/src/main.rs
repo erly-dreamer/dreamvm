@@ -2369,6 +2369,13 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-supervisor-host-blocking", 8),
         ("erly-genserver-tokio", 8),
         ("erly-supervisor-host-tokio", 8),
+        // erly-pg-host: -core holds the substrate-generic + full peer-broadcast
+        // host logic (ADR 0031 -host-core; extracted from erly-pg-host-tokio by
+        // the ADR-0034 generic-host extraction). -core depends only on
+        // erly-node-substrate (6); the runtime bridges depend on -core
+        // (same-layer DAG, ADR 0009) + their node (7). DREAM consumes -core
+        // directly as a BYO substrate.
+        ("erly-pg-host-core", 8),
         ("erly-pg-host-blocking", 8),
         ("erly-pg-host-tokio", 8),
         ("erly-erpc-host-blocking", 8),

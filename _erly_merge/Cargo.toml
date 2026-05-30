@@ -67,6 +67,7 @@ members = [
     "crates/erly-supervisor-host-blocking",
     "crates/erly-genserver-tokio",
     "crates/erly-supervisor-host-tokio",
+    "crates/erly-pg-host-core",
     "crates/erly-pg-host-blocking",
     "crates/erly-pg-host-tokio",
     "crates/erly-erpc-host-blocking",
