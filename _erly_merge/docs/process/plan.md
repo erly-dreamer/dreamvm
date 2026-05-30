@@ -257,19 +257,6 @@ Surfaced while reconsidering this batch's design decisions.
   return `Err(Closed)` where it previously returned `Err(PeerNotResponding)`
   for a dead-peer-mid-send; the precise cause rides on the next poll's
   `Closed` lifecycle event. Accepted trade-off; noted in by-design.md.
-- **Rustdoc is ungated -- ~153 workspace warnings, many broken intra-doc
-  links.** `cargo doc --workspace --no-deps` emits ~153 warnings; a large
-  share are `unresolved link to ...` (e.g. `Handshake`, `MsaccKind::Data`,
-  `ChildType::Permanent`, `Node`, `decode_term`) -- public-API rustdoc that
-  renders plain text where a clickable link was intended -- plus a few
-  `[0]`/`[1]` bracket-literal false-positives needing backtick-escaping.
-  Preflight gates fmt/clippy/layers/tests but NOT rustdoc, so these rotted
-  silently (two were just fixed in `erly-code-server-model`). Recommend: a
-  cleanup sweep (qualify links with `crate::` / escape bracket-literals),
-  THEN add a `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
-  preflight gate to stop the bleed. Sweep is mechanical but sizable
-  (per-crate triage of real-link vs false-positive); gate cannot land until
-  the existing warnings are cleared.
 
 ### Deferred to a future session (real remaining features)
 
