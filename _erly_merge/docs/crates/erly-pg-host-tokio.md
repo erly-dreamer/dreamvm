@@ -35,12 +35,13 @@ release-readiness pass -- not here.
 - Re-exports of `PgHostError`, `GroupDelta`, `PeerMessage`, `PeerVersion`, and
   `decode_peer_message` from `erly-pg-host-core`.
 
-## Tokio delivery asymmetry
+## Two delivery channels (mailbox + NodeEvent)
 
-`erly-node-blocking`'s `MailboxEvent` carries peer lifecycle variants
-(`NodeUp`, `NodeDown`) alongside protocol messages and monitor-downs, so one
-`handle_mailbox_event` call covers everything. **`erly-node-tokio` splits
-these across two independent streams:**
+Inbound arrives on two independent streams, so the bridge has two helpers.
+This is NOT a per-runtime quirk: both nodes deliver peer lifecycle on a
+node-level event stream, not the per-process mailbox. (The blocking node has
+`MailboxEvent::NodeUp` / `NodeDown` variants but never emits them; the tokio
+`MailboxEvent` has no such variants at all.)
 
 - **Mailbox** (`host.mailbox().recv().await`) -- delivers `MailboxEvent::Message`
   (inbound protocol terms) and `MailboxEvent::MonitorDown` (local member
@@ -48,6 +49,17 @@ these across two independent streams:**
 - **NodeEvent stream** (`node.take_pending_events().await`) -- delivers
   `NodeEvent::PeerConnected` and `NodeEvent::PeerDisconnected`. Feed into
   `handle_node_event`.
+
+**Drive-loop hazard.** `take_pending_events` is a non-blocking drain and the
+node exposes no awaitable "node event ready" signal, so a loop that `await`s
+`host.mailbox().recv()` between drains starves `NodeEvent` processing whenever
+the mailbox is quiet -- a stable-membership scope exchanges no protocol
+traffic, so a `PeerDisconnected` then goes unprocessed indefinitely (stale
+overlay members). Bound the mailbox wait with a tick
+(`tokio::time::timeout(tick, host.mailbox().recv())`) so the `NodeEvent` drain
+runs on every iteration; see the crate-doc drive-loop sketch. The `tick`
+workaround disappears once the node grows an awaitable node-event primitive
+(backlog).
 
 `erly-node-tokio`'s `MailboxEvent` has **no** peer-lifecycle variants, so a
 dedicated `handle_node_event` is required. It maps:

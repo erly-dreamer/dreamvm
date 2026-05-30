@@ -211,19 +211,41 @@ this doc becomes a graveyard.
   peer-disconnect overlay cleanup never fired on a real node; fixed by adding a
   `handle_node_event` helper (symmetric to the tokio bridge) that maps
   `NodeEvent::PeerConnected`/`PeerDisconnected` -> `SubstrateEvent::NodeUp`/
-  `NodeDown`. **Fleet audit owed:** any other substrate-generic host that
-  consumes `SubstrateEvent::NodeUp`/`NodeDown` via the blocking `From<MailboxEvent>`
-  is mis-wired the same way -- `erly-genserver-blocking`'s `drive.rs` handles
-  both variants and its `run_drive_loop` reads the mailbox; verify it (and any
-  sibling) actually pumps `node.poll()`'s `NodeEvent`s, not just the mailbox, or
-  it silently never sees node up/down. **Decision owed:** either delete the
-  vestigial `MailboxEvent::NodeUp`/`NodeDown` variants + their `From` arms (and
-  move all consumers to a node-event helper), or make the blocking node actually
-  emit them to `monitor_nodes`-subscribed mailboxes (OTP-faithful, but needs a
-  subscription op the `NodeSubstrate` seam deliberately lacks). Deleting is the
-  simpler, more honest pre-1.0 move given the node-event stream already carries
-  the truth. **Trigger:** the genserver / supervisor-host tokio retrofits (which
-  also touch this path), or the readiness fleet pass.
+  `NodeDown`. **Fleet audit -- one site VERIFIED mis-wired:**
+  `erly-genserver-blocking`'s `run_drive_loop(node, mailbox, state)` loops on
+  `mailbox.recv()` only and **never calls `node.poll()`**, so its `dispatch_event`
+  arms for `SubstrateEvent::NodeUp` / `NodeDown` are unreachable -- a generic
+  genserver that relies on node up/down never sees it. (The blocking node has no
+  background I/O thread: `mailbox.recv` polls a shared slot with a 1ms sleep;
+  `node.poll()` is the sole I/O pump, driven on a separate thread in the test
+  harness whose returned `NodeEvent`s are discarded.) Fix: the same
+  `handle_node_event`-style channel pg-host now uses, threaded through the drive
+  loop. `erly-supervisor-host-blocking` likely shares the shape -- audit both.
+  **Decision owed:** either delete the vestigial `MailboxEvent::NodeUp`/`NodeDown`
+  variants + their `From` arms (and move all consumers to a node-event helper),
+  or make the blocking node actually emit them to `monitor_nodes`-subscribed
+  mailboxes (OTP-faithful, but needs a subscription op the `NodeSubstrate` seam
+  deliberately lacks). Deleting is the simpler, more honest pre-1.0 move given
+  the node-event stream already carries the truth. **Trigger:** the genserver /
+  supervisor-host tokio retrofits (which also touch this path), or the readiness
+  fleet pass.
+
+- **`erly-node-tokio` has no awaitable node-event signal, so a tokio host that
+  needs BOTH mailbox messages and node events promptly must poll on a tick.**
+  `Node::take_pending_events()` is a non-blocking drain; there is no `Notify` /
+  channel / `select!`-able primitive that wakes a consumer when a `NodeEvent`
+  (`PeerConnected` / `PeerDisconnected` / `SpawnRequest` / `NetKernelQuery`)
+  becomes ready. A drive loop that `await`s `mailbox.recv()` between drains
+  therefore starves node-event processing whenever the mailbox is quiet -- for
+  pg-host-tokio that delays peer-disconnect overlay cleanup indefinitely on a
+  stable-membership scope; for **`erly-erpc-host-tokio`** it delays inbound
+  `SpawnRequest` handling (its whole purpose), a sharper case. Current workaround
+  (now documented in the pg-host-tokio drive-loop sketch): bound the mailbox wait
+  with `tokio::time::timeout(tick, recv)`. **Proper fix:** give `erly-node-tokio`
+  an awaitable node-event primitive (a `tokio::sync::Notify` woken on enqueue, or
+  an mpsc `NodeEvent` receiver) so consumers `select!` over mailbox + node events
+  with no polling and no latency floor. Affects every tokio host. **Trigger:**
+  the tokio host retrofits, or any consumer needing sub-tick node-event latency.
 
 - **Blocking `is_process_alive` reports `true` for a killed-but-undrained slot.**
   The exit-signal kill/normal rules themselves are now FIXED (the unified
