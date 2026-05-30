@@ -65,31 +65,25 @@ recipe.** The retrofit pattern the remaining hosts follow:
 
 Remaining (blocking hosts; only `erly-node-blocking` implements the trait
 today -- tokio waits on `erly-node-tokio`'s impl):
-- `erly-supervisor-host-blocking` -- NEXT, and the hard one. Mechanically
-  it calls `local_pid` / `monitor` / `demonitor` / `exit` (all on the
-  trait already) and consumes `MailboxEvent::{MonitorDown,Exit}` (the
-  `From` bridge covers both). **The non-mechanical part:** synchronous
-  shutdown (`do_terminate_one` / the `wait_for_down` loop, host.rs ~682)
-  does a *blocking `recv`* on a mailbox to wait for the child's
-  `MonitorDown`, then escalates to kill on timeout. That blocking wait
-  cannot go through `NodeSubstrate` (no `recv` -- by design). Factor it:
-  "request termination" (generic -- `substrate.exit`) + record a
-  shutting-down-child-X-awaiting-DOWN state + complete it in the generic
-  `handle_mailbox_event` when the DOWN arrives; keep the blocking
-  recv-until-shutdown-complete loop in a concrete blocking driver method
-  (the supervisor's `-blocking` analogue of genserver's `run_drive_loop`),
-  so a foreign substrate drives shutdown by feeding DOWN events instead.
-  This needs a design pass before implementation; do NOT mechanically swap
-  `&mut Node` -> `&mut impl S` and leave the inline blocking wait (it will
-  not compile generically, and papering over it defeats the seam).
-- Then `erly-pg-host-blocking`, `erly-global-host-blocking`,
+- `erly-supervisor-host-blocking` -- **DONE** (the hard one; see *Last
+  completed*). The synchronous shutdown was factored into a resumable
+  `PendingTermination` state machine (generic "send exit + record awaited child
+  + complete on the fed-in `MonitorDown`") plus a concrete `drive_pending`
+  blocking driver that owns the `Mailbox::recv` wait + the `Timeout` deadline
+  clock. It forced NO new trait / `SubstrateEvent` extension -- the hardest
+  blocking-wait host composes only the existing seam (recorded in the
+  `erly-node-substrate` scope-doc extension log as a positive signal). Cross-
+  substrate proof landed (`tests/cross_substrate.rs`: a `one_for_all` group
+  restart + a `terminate_child` escalation over the spike's `StubSubstrate`).
+- `erly-pg-host-blocking` -- NEXT, then `erly-global-host-blocking`,
   `erly-erpc-host-blocking` -- each takes the trait bound;
   `with_node(&mut Node, ...)` -> `with_substrate(&mut impl NodeSubstrate,
   ...)`, using the settled recipe. Sequence (not parallel): each may force
   a fresh trait / `SubstrateEvent` extension (`monitor_named` is a likely
   one), and extensions to the shared seam must land before the next host
   builds on them. Record each in the `erly-node-substrate` scope doc with
-  the host that drove it.
+  the host that drove it. NB: the supervisor needing none suggests these may
+  also compose the existing seam -- but verify per host, do not assume.
 
 The tokio hosts wait on `erly-node-tokio` implementing `NodeSubstrate`
 (its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the
@@ -187,6 +181,14 @@ roadmap (the carried-forward follow-ups + the wave buildout).
 ### Discovered follow-ups (investigate; pursue if they improve the design)
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
 Per-crate detail lands in the relevant scope doc when each is picked up.
+- **`erly-supervisor-host-blocking` buffered-then-re-terminated hang
+  (pre-existing).** Surfaced by the ADR-0034 retrofit's fresh-eyes review: a
+  sibling self-crashing inside a group-restart termination window can hang the
+  blocking driver (its DOWN buffers, then `pump_next` awaits a DOWN that never
+  re-delivers). Pre-existing (the old `restart_all` had it); narrow trigger;
+  fix direction + reasoning in the scope doc's "Known latent issue". Bundle with
+  the differential-oracle must-build (the oracle would also expose the
+  `ShutdownError` clean-reason simplification noted there).
 - **`erly-erpc-host-blocking` pool-death observability.** If all worker
   threads die, the host accepts + refuses forever with no signal;
   `JoinHandle`s are never observed. Investigate a health / closed signal.
@@ -296,12 +298,14 @@ Surfaced while reconsidering this batch's design decisions.
 Substantial, bounded work items that did not land this session. Each has
 a concrete scope-doc home; pull it when picking the item up.
 
-- **`erly-supervisor-host-blocking` buildout to `ready`.** Six
-  must-build-before-ready items: synchronous shutdown + escalation,
-  observable `SupervisorEvent` surface, `auto_shutdown`, `try_again_restart`
-  deferred-retry, the restarting sentinel, and the ADR-0008 differential
-  oracle against OTP `supervisor`. Home: `docs/crates/erly-supervisor-host-blocking.md`
-  "Must build before ready" section.
+- **`erly-supervisor-host-blocking` buildout to `ready`.** The behaviour
+  must-build items have all landed (synchronous shutdown + escalation, the
+  `SupervisorEvent` surface, `auto_shutdown`, `try_again_restart` deferred-retry,
+  the restarting sentinel; see the scope doc's "Landed (no longer gating)"). The
+  one remaining gate is the **ADR-0008 differential oracle against OTP
+  `supervisor`**, then the full ADR-0005 readiness walk for the `ready` flip.
+  The seam retrofit is done and does not change this. Home:
+  `docs/crates/erly-supervisor-host-blocking.md` "Must build before ready".
 - **`erly-node-tokio` alias registry + cluster alias path.** Alias minting,
   alias -> pid routing, and `AltactSigSend`/`AliasSend` delivery through the
   registry; unblocks OTP-28+ alias-targeted replies on the node-hosted mailbox
@@ -350,24 +354,29 @@ sweep above).
 
 ## Last completed
 
-**`erly-genserver-blocking` retrofit onto `NodeSubstrate` (ADR 0034
-pilot).** The first real host re-targeted from concrete `&mut Node` to
-`S: NodeSubstrate`: `spawn_genserver` / `dispatch_event` / `apply_outcome`
-are generic; `run_drive_loop` stays the concrete blocking driver (waits
-on the concrete `Mailbox`, maps `MailboxEvent -> SubstrateEvent`).
-`GenServerError<E>` is generic over the substrate error (typed source
-preserved via `#[source]`). The pilot forced three seam additions, all
-landed and recorded in the `erly-node-substrate` scope doc:
-`SubstrateEvent::SysCall`, the lifted `SystemMessage`, and
-`NodeSubstrate::terminate_local` (the OTP-faithful `gen_server:init_it`
-init-failure teardown counterpart of `spawn_local`). A cross-substrate
-test runs a `Counter` gen_server through the generic dispatch over the
-spike's `StubSubstrate` (foreign substrate, no `Node`, leak-free). The
-seam itself + de-risking spike landed in the prior chunk (ADR 0034
-Accepted). `just preflight` green (108.9s). Merged ff-only to main
-(linear history). One first-pass design fork (dropping init+teardown
-because the trait lacked `terminate_local`) was caught in review and
-corrected by adding the op rather than dropping the behaviour.
+**`erly-supervisor-host-blocking` retrofit onto `NodeSubstrate` (ADR 0034
+follow-on, the hard host).** Re-targeted from concrete `&mut Node` to
+`SupervisorHost<S: NodeSubstrate>` (struct, `ChildSpec<S>`, `StartFn<S>`,
+`SupervisorHostError<E>` all generic). The non-mechanical part -- the
+synchronous shutdown's blocking `Mailbox::recv`, which the no-`recv` trait
+cannot express -- was factored into a resumable `PendingTermination` state
+machine: the generic logic sends the exit via `substrate.exit`, records the
+awaited child + remaining terminations + a deferred completion, then returns;
+the awaited `MonitorDown` fed through the generic `handle_event` advances it
+(report `ShutdownError`, clear the child, terminate the next or run the
+drop-temporaries-then-restart completion). The concrete `drive_pending`
+(`impl SupervisorHost<Node>`, the `run_drive_loop` analogue) owns the
+`Mailbox::recv` wait + the `Timeout` deadline clock; `escalate_in_flight` is the
+generic kill-escalation op the driver calls when the grace window elapses.
+**Forced NO new trait / `SubstrateEvent` extension** -- the hardest blocking-wait
+host composes only the existing seam, recorded as a positive signal in the
+`erly-node-substrate` extension log. All 54 existing tests pass unchanged
+(blocking ergonomics preserved); new `tests/cross_substrate.rs` drives a
+`one_for_all` group restart + a `terminate_child` escalation over the spike's
+foreign `StubSubstrate` (no `Node`, no mailbox, no clock) -- the validation the
+trivial `EchoHost` spike could not give. `just preflight` green (110.4s).
+Caught the `feedback_preflight_gates_rustdoc` pitfall (public docs linking
+private items / unscoped intra-doc links) before merge.
 
 ### Other active threads (parked behind the buildout)
 
@@ -432,6 +441,12 @@ runs.
 
 ## Open questions
 
+- **Stale workspace MSRV pin.** `Cargo.toml` declares `rust-version = "1.85"`
+  (ADR 0033, set for edition 2024 / async-fn-in-traits), but the workspace uses
+  `if let ... && let ...` let-chains pervasively (stable since Rust 1.88) across
+  dozens of crates. The real MSRV is >= 1.88; there is no MSRV CI gate to catch
+  the gap. Bump the pin (and reconcile ADR 0033) to match reality, or add a let-
+  chain lint if 1.85 is to be honoured. Surfaced during the supervisor retrofit.
 - **First foundation crate to hit 1.0.** `erly-etf` is the
   confirmed leading candidate (exercised without surface gaps
   across phases 3, 6, and 7). Trigger: a consumer that wants

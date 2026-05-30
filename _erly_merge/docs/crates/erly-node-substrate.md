@@ -167,6 +167,19 @@ API in `docs/crates/erly-node-blocking.md`):
     was missing. The seam ADDs the coarse per-lifecycle op a real host
     forces rather than dropping the behavior onto callers.
 
+  *The `erly-supervisor-host-blocking` retrofit (ADR 0034, second host) forced
+  NO new trait or `SubstrateEvent` extension.* Despite being "the hard one"
+  (its synchronous shutdown blocked on a `Mailbox::recv`), the resolution was a
+  consumer-side state-machine inversion -- send the exit via the existing
+  `exit` op, record the awaited child, complete on the fed-in
+  `SubstrateEvent::MonitorDown` -- composing only ops already on the seam
+  (`exit` / `monitor` / `demonitor` / `spawn_local`) and events already in the
+  enum (`MonitorDown` / `Exit`). This is a positive signal for the seam: the
+  hardest blocking-wait host needed no new substrate surface, only a different
+  *shape* of the host's own logic. The deadline/clock the `Timeout` escalation
+  needs lives in the driver, not the trait (consistent with timers being
+  deferred, Resolved question 3).
+
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
   `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted
   here as the canonical home and re-exported by `erly-node-blocking` so a

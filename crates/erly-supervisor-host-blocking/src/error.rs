@@ -2,15 +2,21 @@
 
 use thiserror::Error;
 
-use erly_node_blocking::NodeError;
 use erly_symbols::Atom;
 
 /// Errors returned by [`SupervisorHost`][crate::SupervisorHost] operations.
+///
+/// Generic over the substrate's error `E` (`NodeSubstrate::Error`, ADR 0034):
+/// the blocking driver (`S = Node`) gets `SupervisorHostError<NodeError>`; a
+/// foreign substrate gets `SupervisorHostError<its own error>`. The typed
+/// substrate error is preserved as the source, not stringified (resilience:
+/// keep the typed source chain).
 #[derive(Debug, Error)]
-pub enum SupervisorHostError {
-    /// The underlying Node operation failed.
-    #[error("node error: {0}")]
-    Node(#[from] NodeError),
+pub enum SupervisorHostError<E> {
+    /// The underlying substrate operation failed (spawn / monitor / exit /
+    /// register). The typed substrate error is the source.
+    #[error("substrate error")]
+    Substrate(#[source] E),
 
     /// A child with the given id is already registered.
     #[error("child already registered: {id}")]
@@ -33,7 +39,7 @@ pub enum SupervisorHostError {
         id: Atom,
         /// The wrapped error from the `start_fn`.
         #[source]
-        source: Box<SupervisorHostError>,
+        source: Box<SupervisorHostError<E>>,
     },
 
     /// Restart intensity exceeded: too many restarts in the configured window.

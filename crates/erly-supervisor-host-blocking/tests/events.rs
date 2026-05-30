@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeMode,
+    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeError, NodeMode,
 };
 use erly_supervisor_host_blocking::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
@@ -52,8 +52,20 @@ fn test_node() -> Node {
     Node::start_no_epmd(test_node_config()).expect("node starts")
 }
 
+/// Construct a `SupervisorHost<Node>` (test-only convenience over the generic
+/// `with_substrate`, whose `Node` spawn is infallible).
+fn with_node(
+    node: &mut Node,
+    strategy: RestartStrategy,
+    max_restarts: u32,
+    max_seconds: u64,
+) -> SupervisorHost<Node> {
+    SupervisorHost::with_substrate(node, strategy, max_restarts, max_seconds)
+        .expect("Node spawn is infallible")
+}
+
 /// Start fn that allocates a subscribed pid (dies on exit signal).
-fn subscribed_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError> {
+fn subscribed_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
     let pid = node.local_pid();
     let _mb = node
         .subscribe(pid.clone())
@@ -65,7 +77,7 @@ fn test_modules() -> Modules {
     Modules::List(vec![atom("test_worker")])
 }
 
-fn permanent_subscribed_spec(id: &str) -> ChildSpec {
+fn permanent_subscribed_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
         id: atom(id),
         start_fn: Arc::new(subscribed_start_fn),
@@ -77,7 +89,7 @@ fn permanent_subscribed_spec(id: &str) -> ChildSpec {
     }
 }
 
-fn transient_subscribed_spec(id: &str) -> ChildSpec {
+fn transient_subscribed_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
         id: atom(id),
         start_fn: Arc::new(subscribed_start_fn),
@@ -89,7 +101,7 @@ fn transient_subscribed_spec(id: &str) -> ChildSpec {
     }
 }
 
-fn significant_transient_spec(id: &str) -> ChildSpec {
+fn significant_transient_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
         id: atom(id),
         start_fn: Arc::new(subscribed_start_fn),
@@ -102,7 +114,10 @@ fn significant_transient_spec(id: &str) -> ChildSpec {
 }
 
 /// Drain the supervisor mailbox for one event and pass it through handle_mailbox_event.
-fn drain_one(sup: &mut SupervisorHost, node: &mut Node) -> Result<(), SupervisorHostError> {
+fn drain_one(
+    sup: &mut SupervisorHost<Node>,
+    node: &mut Node,
+) -> Result<(), SupervisorHostError<NodeError>> {
     let event = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(event, node)
 }
@@ -118,7 +133,7 @@ fn drain_one(sup: &mut SupervisorHost, node: &mut Node) -> Result<(), Supervisor
 #[test]
 fn start_child_produces_child_started_event() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let pid = sup
         .start_child(&mut node, permanent_subscribed_spec("worker"))
@@ -143,7 +158,7 @@ fn start_child_produces_child_started_event() {
 #[test]
 fn start_dynamic_child_produces_child_started_event() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("dyn"),
@@ -171,7 +186,7 @@ fn start_dynamic_child_produces_child_started_event() {
 #[test]
 fn take_events_drains_accumulator() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
     sup.start_child(&mut node, permanent_subscribed_spec("w"))
         .unwrap();
 
@@ -194,7 +209,7 @@ fn take_events_drains_accumulator() {
 #[test]
 fn child_crash_produces_terminated_then_restarted() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
 
     let pid = sup
         .start_child(&mut node, permanent_subscribed_spec("worker"))
@@ -241,7 +256,7 @@ fn child_crash_produces_terminated_then_restarted() {
 #[test]
 fn transient_normal_exit_produces_no_terminated_event() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let pid = sup
         .start_child(&mut node, transient_subscribed_spec("worker"))
@@ -265,7 +280,7 @@ fn transient_normal_exit_produces_no_terminated_event() {
 // ---------------------------------------------------------------------------
 
 /// A start_fn that fails on the first RESTART (not the initial start).
-fn once_failing_start_fn() -> StartFn {
+fn once_failing_start_fn() -> StartFn<Node> {
     let calls = Arc::new(Mutex::new(0u32));
     Arc::new(move |node: &mut Node| {
         let mut n = calls.lock().unwrap();
@@ -296,7 +311,7 @@ fn once_failing_start_fn() -> StartFn {
 #[test]
 fn start_failure_during_restart_produces_start_error_and_retry_scheduled() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
 
     let spec = ChildSpec {
         id: atom("flaky"),
@@ -338,7 +353,7 @@ fn start_failure_during_restart_produces_start_error_and_retry_scheduled() {
 #[test]
 fn successful_drive_retries_produces_child_restarted() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
 
     let spec = ChildSpec {
         id: atom("flaky"),
@@ -393,7 +408,7 @@ fn successful_drive_retries_produces_child_restarted() {
 #[test]
 fn do_terminate_one_unexpected_exit_reason_produces_shutdown_error() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("worker"),
@@ -449,7 +464,7 @@ fn do_terminate_one_unexpected_exit_reason_produces_shutdown_error() {
 #[test]
 fn any_significant_exit_produces_auto_shutdown_triggered_event() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
     sup.set_auto_shutdown(AutoShutdown::AnySignificant).unwrap();
 
     let sig_pid = sup
@@ -487,7 +502,7 @@ fn any_significant_exit_produces_auto_shutdown_triggered_event() {
 fn intensity_exceeded_produces_max_restart_intensity_reached_event() {
     let mut node = test_node();
     // max_restarts=1: 1 allowed restart; the 2nd restart trips intensity.
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
 
     let spec = ChildSpec {
         id: atom("crashy"),
@@ -537,7 +552,7 @@ fn drive_retries_intensity_exceeded_produces_event() {
     let calls = Arc::new(Mutex::new(0u32));
     let calls2 = Arc::clone(&calls);
     // Always fail after the first call.
-    let start_fn: StartFn = Arc::new(move |node: &mut Node| {
+    let start_fn: StartFn<Node> = Arc::new(move |node: &mut Node| {
         let mut n = calls2.lock().unwrap();
         *n += 1;
         let nth = *n;
@@ -554,7 +569,7 @@ fn drive_retries_intensity_exceeded_produces_event() {
     });
 
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
 
     let spec = ChildSpec {
         id: atom("always_fails"),

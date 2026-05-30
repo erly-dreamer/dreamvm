@@ -2,16 +2,23 @@
 
 use std::sync::Arc;
 
-use erly_node_blocking::Node;
+use erly_node_substrate::NodeSubstrate;
 use erly_symbols::{Atom, Pid};
 
 use crate::error::SupervisorHostError;
 
 /// The function type used in [`ChildSpec::start_fn`].
 ///
-/// Aliased to satisfy `clippy::type_complexity`.
-pub type StartFn =
-    Arc<dyn Fn(&mut Node) -> Result<Pid, SupervisorHostError> + Send + Sync + 'static>;
+/// Generic over the substrate `S` (`NodeSubstrate`, ADR 0034): the closure
+/// spawns the child on whatever substrate hosts the supervisor (the blocking
+/// `Node`, the tokio node, or a foreign cooperative scheduler). Aliased to
+/// satisfy `clippy::type_complexity`.
+pub type StartFn<S> = Arc<
+    dyn Fn(&mut S) -> Result<Pid, SupervisorHostError<<S as NodeSubstrate>::Error>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// The restart type for a child process.
 ///
@@ -108,22 +115,23 @@ pub enum Modules {
 
 /// Specification for a child process managed by [`SupervisorHost`][crate::SupervisorHost].
 ///
-/// Mirrors OTP `supervisor:child_spec()`.
-pub struct ChildSpec {
+/// Mirrors OTP `supervisor:child_spec()`. Generic over the substrate `S`
+/// (`NodeSubstrate`, ADR 0034) because [`ChildSpec::start_fn`] spawns the child
+/// on it.
+pub struct ChildSpec<S: NodeSubstrate> {
     /// Unique identifier for this child within the supervisor.
     pub id: Atom,
 
     /// Function that starts (or re-starts) the child process.
     ///
-    /// The closure receives `&mut Node` and must allocate + subscribe a local
-    /// pid (typically via `Node::spawn_local_named` or `Node::local_pid` +
-    /// `Node::subscribe`) and return it. The supervisor calls this on every
-    /// start and restart.
+    /// The closure receives `&mut S` (the substrate) and must allocate +
+    /// subscribe a local pid (typically via `spawn_local_named`) and return it.
+    /// The supervisor calls this on every start and restart.
     ///
     /// Using `Arc<dyn Fn>` rather than `Box<dyn Fn>` means the spec can be
     /// cheaply cloned for re-starts (the supervisor clones the `Arc` before
     /// calling it so the borrow on `self.children` is released first).
-    pub start_fn: StartFn,
+    pub start_fn: StartFn<S>,
 
     /// When the child should be restarted.
     pub restart_type: RestartType,
@@ -160,7 +168,7 @@ pub struct ChildSpec {
     pub significant: bool,
 }
 
-impl std::fmt::Debug for ChildSpec {
+impl<S: NodeSubstrate> std::fmt::Debug for ChildSpec<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChildSpec")
             .field("id", &self.id)
@@ -176,9 +184,9 @@ impl std::fmt::Debug for ChildSpec {
 
 /// Live state for a running child managed by the supervisor.
 #[derive(Debug)]
-pub(crate) struct ChildEntry {
+pub(crate) struct ChildEntry<S: NodeSubstrate> {
     /// The child spec (defines restart behaviour, start_fn, etc.).
-    pub spec: ChildSpec,
+    pub spec: ChildSpec<S>,
     /// The currently running pid, if the child is alive.
     pub pid: Option<Pid>,
     /// `true` when a (re-)start failed and a deferred `try_again_restart` is

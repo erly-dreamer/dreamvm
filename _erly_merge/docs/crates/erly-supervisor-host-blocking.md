@@ -15,15 +15,26 @@
 > concrete type. Pre-1.0 there is no backcompat cost to doing this right
 > now. See ADR 0034.
 >
-> **Retrofit (already-built crate).** This host already landed bound to a
-> concrete Node. It is one of the already-built hosts ADR 0034 names for
-> re-targeting onto `NodeSubstrate` as part of the Wave-5-prerequisite
-> seam work; the re-target is mechanical (lift the `&Node` calls onto
-> `&mut impl NodeSubstrate`) and must land before the `ready` flip.
+> **Retrofit (LANDED).** This host now binds to `S: NodeSubstrate`, not a
+> concrete `Node` (ADR 0034). The re-target was **not** mechanical: the
+> synchronous shutdown blocked on a `Mailbox::recv` inside the host logic, which
+> the no-`recv` trait cannot express. It was factored into a resumable
+> state machine (generic "send exit + record awaited child + complete on the
+> fed-in DOWN") plus a concrete blocking driver (`drive_pending`, the
+> `run_drive_loop` analogue). See *Synchronous shutdown* below. The retrofit
+> forced **no** new trait or `SubstrateEvent` extension -- the supervisor
+> composes `exit` / `monitor` / `demonitor` / `spawn_local` and
+> `MonitorDown` / `Exit`, all already on the seam. Cross-substrate proof:
+> `tests/cross_substrate.rs` drives a `one_for_all` group restart and a
+> `terminate_child` escalation over the spike's `StubSubstrate` (no `Node`, no
+> mailbox, no clock).
 
-**Purpose:** Local supervisor tree hosted by `erly-node-blocking`. A
-`SupervisorHost` tracks a set of child processes, monitors them via
-`Node::monitor`, and applies a restart strategy when any child exits.
+**Purpose:** Local supervisor tree, generic over the `NodeSubstrate` it runs on
+(the blocking `Node`, the tokio node, or a BYO cooperative scheduler). A
+`SupervisorHost<S>` tracks a set of child processes, monitors them via the
+substrate's `monitor` op, and applies a restart strategy when any child exits.
+The blocking convenience driver (synchronous `terminate_child` /
+`handle_mailbox_event`) is provided for the concrete `Node`.
 
 ---
 
@@ -31,8 +42,11 @@
 
 ### In scope
 
-- `SupervisorHost::with_node(&mut Node, RestartStrategy, max_restarts, max_seconds)`
-  -- constructs the host, allocating a local pid and a trap-exit mailbox.
+- `SupervisorHost::with_substrate(&mut impl NodeSubstrate, RestartStrategy, max_restarts, max_seconds)`
+  -- constructs the host, spawning a local pid with a trap-exit mailbox via the
+  substrate's `spawn_local`. Generic over `S: NodeSubstrate` (ADR 0034); returns
+  `Result<Self, S::Error>` (infallible for `Node`, fallible for foreign
+  substrates). No concrete `&mut Node` constructor remains.
 - `RestartStrategy`: `OneForOne`, `OneForAll`, `RestForOne`,
   `SimpleOneForOne`.
 - `ChildSpec` -- `id: Atom`, `start_fn: StartFn` (Arc'd closure returning
@@ -61,9 +75,16 @@
   children.
 - `start_child` -- named child start; rejected for `SimpleOneForOne`.
 - `start_dynamic_child` -- dynamic child start for `SimpleOneForOne`.
-- `terminate_child` -- send exit + remove; demonitor before removal.
-  Rejected by id on `SimpleOneForOne` with `SimpleOneForOneTerminateByPid`
-  (OTP `{error, simple_one_for_one}`, `supervisor.erl:1098-1101`).
+- `request_terminate_child(&mut impl NodeSubstrate, &Atom)` -- the
+  substrate-neutral half: send the child's exit signal and record a pending
+  termination, then return. The entry is removed once the child's DOWN is fed
+  back through `handle_event`. Rejected by id on `SimpleOneForOne` with
+  `SimpleOneForOneTerminateByPid` (OTP `{error, simple_one_for_one}`,
+  `supervisor.erl:1098-1101`).
+- `terminate_child(&mut Node, &Atom)` (concrete blocking driver) -- the
+  synchronous convenience over `request_terminate_child`: requests termination,
+  then pumps the supervisor's own mailbox until the child is confirmed dead and
+  its entry removed.
 - `which_children` -- snapshot of `(id, status, child_type, modules)`
   matching OTP's `{Id, Pid, Type, Modules}` 4-tuple
   (`supervisor.erl:1169-1180`); `id` is the atom `undefined` for
@@ -78,7 +99,7 @@
   `start_child` / `start_dynamic_child` reject a significant child under
   `AutoShutdown::Never` or with a `Permanent` restart type
   (`supervisor.erl:2207-2210`).
-- `has_pending_retries()` / `drive_retries(&mut Node)` -- the
+- `has_pending_retries()` / `drive_retries(&mut impl NodeSubstrate)` -- the
   consumer-driven `try_again_restart` (`supervisor.erl:1519-1569`). A
   `start_fn` failure during a restart marks the child `Restarting` and keeps
   the supervisor alive rather than collapsing; the consumer calls
@@ -89,11 +110,26 @@
 - Restart intensity: sliding-window tracker, `IntensityTracker`, over
   `(max_restarts, max_seconds)`; returns
   `Err(SupervisorHostError::MaxRestartIntensityExceeded)` when exceeded.
-- `handle_mailbox_event(MailboxEvent, &mut Node)` -- consumer drives the
-  host from their poll loop; handles `MonitorDown` and `Exit` variants.
-- `handle_node_events(&[NodeEvent], &mut Node)` -- convenience no-op
-  wrapper for `NodeEvent`s (supervisor signals flow through mailbox).
-- `SupervisorHostError`: `Node`, `ChildAlreadyRegistered`, `ChildNotFound`,
+- `handle_event(&mut impl NodeSubstrate, SubstrateEvent)` -- the
+  substrate-neutral event entry. When idle, dispatches `MonitorDown` / `Exit`
+  (and may begin a group-restart termination). When a termination is in flight,
+  only the awaited `MonitorDown` advances the state machine; every other event
+  is buffered and replayed once the sequence completes (OTP selective receive).
+- `has_pending_termination()` / `pending_await() -> Option<PendingAwait>` --
+  whether a child-termination sequence is in flight, and a view of the awaited
+  child (`pid`, `mon_ref`, `shutdown`, `escalated`) so a foreign driver knows
+  which DOWN to feed and when to escalate.
+- `escalate_in_flight(&mut impl NodeSubstrate)` -- send the untrappable `kill`
+  for an in-flight `Timeout` child whose grace window has elapsed (OTP
+  `shutdown/1` escalation, `supervisor.erl:1635-1656`). The driver owns the
+  clock; this op is the substrate-neutral escalation action. No-op unless a
+  not-yet-escalated `Timeout` child is awaited.
+- `handle_mailbox_event(MailboxEvent, &mut Node)` (concrete blocking driver) --
+  blocking consumers drive the host from their poll loop; converts the
+  `MailboxEvent` to a `SubstrateEvent`, dispatches it, then pumps any triggered
+  termination to completion so the call returns settled.
+- `SupervisorHostError<E>` (generic over the substrate error `E`, ADR 0034):
+  `Substrate(#[source] E)`, `ChildAlreadyRegistered`, `ChildNotFound`,
   `ChildStartFailed`, `MaxRestartIntensityExceeded`,
   `SimpleOneForOneRequiresDynamic`, `SimpleOneForOneTerminateByPid`,
   `InvalidChildSpec` (bad `significant` / `auto_shutdown` combination),
@@ -145,6 +181,26 @@ only match on `Ok(())`.
   fires is shown as running until the event is processed -- same trade-off
   OTP makes).
 
+### Known latent issue (deferred, pre-existing)
+
+- **Buffered-then-re-terminated child can hang the blocking driver.** If a
+  child *later* in a group-restart termination sequence self-crashes (its real
+  `MonitorDown` arrives and is buffered to `pending_redispatch`) *before*
+  `pump_next` reaches it, then when `pump_next` sets it as the awaited child it
+  sends a fresh `exit` (a no-op against the already-dead pid) and `drive_pending`
+  blocks waiting for a second `MonitorDown` the node will never re-deliver --
+  the DOWN is sitting in `pending_redispatch`, not the mailbox. Narrow trigger
+  (a sibling self-crashing inside the group-restart window) and **pre-existing**
+  (the pre-ADR-0034 `restart_all` / `wait_for_target_down` had the identical
+  structure and the identical latent hang); the retrofit preserved it
+  faithfully rather than introducing it. *Fix direction (substrate-neutral):* in
+  `pump_next`, after setting the awaited child, first consume a matching
+  `MonitorDown` already in `pending_redispatch` (advance immediately) instead of
+  unconditionally waiting on the substrate. Deferred with a real engineering
+  reason: a correct fix needs a focused failing test that reproduces the precise
+  buffer-then-advance interleaving, which is its own work-unit, not part of the
+  seam retrofit's DoD. Surfaced by the retrofit's fresh-eyes review.
+
 ### Must build before ready
 
 These are in-domain OTP supervisor behaviours that a tool builder
@@ -169,17 +225,19 @@ buildout item, not a permanent omission; they gate the `ready` flip
 
 #### Landed (no longer gating)
 
-- **Synchronous child shutdown (wait for DOWN + escalation).**
-  `do_terminate_one` implements OTP `shutdown/1`
-  (`supervisor.erl:1609-1657`): monitor-and-wait with `brutal_kill` /
-  `timeout()` / `infinity` escalation, driving the supervisor's own
-  mailbox for the child's `MonitorDown`. The pid is cleared only after
-  the DOWN is consumed (no zombie/leak). Group restarts terminate-and-
-  confirm each child before restarting; the premature `monitor_map.clear`
-  is gone. Events for OTHER children arriving during a wait are buffered
-  on `pending_redispatch` and replayed once the top-level event finishes
-  (selective-receive ordering; deferred so `children` indices stay stable
-  across an in-progress group restart).
+- **Synchronous child shutdown (wait for DOWN + escalation).** Implements OTP
+  `shutdown/1` (`supervisor.erl:1609-1657`): `brutal_kill` / `timeout()` /
+  `infinity` with `Timeout` -> `kill` escalation. Since the ADR-0034 retrofit
+  this is a resumable `PendingTermination` state machine over the substrate
+  (the generic logic sends the exit + records the awaited child; the awaited
+  `MonitorDown` fed through `handle_event` advances it) plus the concrete
+  `drive_pending` driver that owns the `Mailbox::recv` wait + deadline clock for
+  blocking consumers. The pid is cleared only after the DOWN is consumed (no
+  zombie/leak). Group restarts terminate-and-confirm each child before
+  restarting. Events for OTHER children arriving during a wait are buffered on
+  `pending_redispatch` and replayed once the sequence completes
+  (selective-receive ordering; deferred so `children` indices stay stable across
+  an in-progress group restart).
 
 - **`try_again_restart` deferred retry.** A `start_fn` failure during a
   restart marks the child `Restarting` (no collapse) and the consumer
@@ -199,22 +257,37 @@ buildout item, not a permanent omission; they gate the `ready` flip
 
 ## Design notes
 
+### Substrate seam: generic logic + concrete blocking driver
+
+The host is generic over `S: NodeSubstrate` (ADR 0034). Every substrate
+operation (`spawn_local`, `monitor`, `demonitor`, `exit`, `register`) goes
+through the trait. Three runtimes implement it: `erly-node-blocking`,
+`erly-node-tokio`, and a BYO cooperative scheduler (DREAM). The split mirrors
+`erly-genserver-blocking`'s `dispatch_event` / `apply_outcome` (generic) +
+`run_drive_loop` (concrete): here the **generic** surface is `handle_event` /
+`request_terminate_child` / `escalate_in_flight` / the restart strategies, and
+the **concrete** blocking driver (`impl SupervisorHost<Node>`) is
+`drive_pending` plus the synchronous `terminate_child` / `handle_mailbox_event`
+wrappers that own the `Mailbox::recv` wait + the shutdown deadline clock.
+
 ### `start_fn` type
 
-`ChildSpec::start_fn` is `Arc<dyn Fn(&mut Node) -> Result<Pid,
-SupervisorHostError> + Send + Sync + 'static>` (aliased as `StartFn`).
+`ChildSpec::start_fn` is `Arc<dyn Fn(&mut S) -> Result<Pid,
+SupervisorHostError<S::Error>> + Send + Sync + 'static>` (aliased as
+`StartFn<S>`), so the child spawns on whatever substrate hosts the supervisor.
 `Arc` rather than `Box` so the supervisor can clone the arc before calling
 it, releasing the borrow on `self.children` first. This is the only safe
 way to call a stored `Fn` while also mutating other fields of `self`.
 
-Storing child specs in a `Vec<ChildEntry>` means `ChildSpec` must be
-object-safe. An `Arc<dyn Fn>` is; a generic parameter on `ChildSpec` would
-not be storable in a homogeneous `Vec`.
+Storing child specs in a `Vec<ChildEntry<S>>` means `ChildSpec<S>` must be
+object-safe in its `start_fn`. An `Arc<dyn Fn(&mut S) -> ...>` is; `S` is a
+concrete type once chosen, so the closure stays storable in a homogeneous
+`Vec`.
 
 ### Drive loop integration
 
-`SupervisorHost` is `!Send` (it holds a `Node`-issued `Mailbox`, which is
-`!Send` because the underlying `NodeCore` is `Rc<RefCell<...>>`). The
+`SupervisorHost<Node>` is `!Send` (it holds a `Node`-issued `Mailbox`, which is
+`!Send` because the underlying `NodeCore` is `Rc<RefCell<...>>`). The blocking
 consumer drives the host in the same thread as the `Node`:
 
 ```rust
@@ -229,28 +302,42 @@ loop {
 }
 ```
 
-### Synchronous shutdown and selective-receive buffering
+A foreign substrate instead feeds `SubstrateEvent`s into `handle_event` and,
+when `pending_await()` reports an in-flight shutdown, feeds the awaited DOWN
+from its own scheduler (arming its own timer for the `Timeout` escalation).
 
-`do_terminate_one` is synchronous: after sending the exit signal it drains
-the supervisor's own mailbox (`Mailbox::recv`) until the target child's
-`MonitorDown` (matched by the child's monitor ref) arrives, or the
-`Timeout` deadline elapses and it escalates to `kill`. Because the blocking
-`Node` enqueues a local pid's DOWN before `Node::exit` returns, the wait for
-a `kill`ed child completes immediately; the `Timeout` grace window is the
-only place it actually blocks (when a `trap_exit` child ignores `shutdown`).
+### Synchronous shutdown as a resumable state machine
 
-While waiting for the target's DOWN, other children's DOWNs / `Exit`s /
-stray messages are buffered onto `pending_redispatch` rather than dropped
-(a different child dying mid-shutdown is a real event -- OTP's `shutdown/1`
-selectively receives only the target's DOWN and leaves the rest in the
-mailbox). They are replayed through `handle_mailbox_event` AFTER the
-top-level event finishes, not inline, so `children` indices stay stable
-across an in-progress group-restart loop. A replayed DOWN may itself drive a
-restart; the replay loops until the queue drains.
+`NodeSubstrate` carries no `recv` (waiting is the driver's job), so the host
+cannot block inside its generic logic the way OTP's `supervisor` blocks in a
+selective receive (`shutdown/1`, `supervisor.erl:1609-1657`). A termination
+that must wait for a child's DOWN is therefore a resumable `PendingTermination`:
+the generic logic *sends the exit* (`substrate.exit`) and records the awaited
+child + the remaining children to terminate + a deferred completion, then
+returns. When the awaited `MonitorDown` is fed back through `handle_event`, the
+machine advances -- reporting `ShutdownError` for an unexpected reason, clearing
+the dead child, then terminating the next child or running the completion (drop
+temporaries + restart survivors, all non-blocking).
+
+The `Timeout` -> `kill` escalation keeps the *policy* (`Shutdown`) in the
+generic state and the *clock* in the driver: the driver waits up to the grace
+window, then calls `escalate_in_flight` (a generic `substrate.exit(child,
+kill)`). For the blocking node this rarely blocks at all -- `Node::exit`
+synchronously enqueues a local pid's DOWN, so a `kill`ed child's DOWN is already
+in the mailbox when `drive_pending` next `recv`s; the `Timeout` grace window is
+the only real block (a `trap_exit` child ignoring `shutdown`).
+
+While a termination is in flight, every event that is NOT the awaited DOWN is
+buffered onto `pending_redispatch` rather than dropped (a different child dying
+mid-shutdown is a real event -- OTP's `shutdown/1` selectively receives only the
+target's DOWN). The buffer is replayed (by the driver, between sequences) AFTER
+the sequence completes, not inline, so `children` indices stay stable across an
+in-progress group restart. A replayed DOWN may itself begin a new termination;
+the driver loops until the queue drains.
 
 ### Monitor vs link for child tracking
 
-The supervisor uses `Node::monitor` (not `Node::link`) to detect child
+The supervisor uses the substrate's `monitor` (not `link`) to detect child
 exits. Monitors are cleaner for supervisor semantics: the `MonitorDown`
 event carries the exit reason without the link-propagation side effects.
 The supervisor's own mailbox has `trap_exit: true` so that an `Exit` signal
@@ -299,13 +386,15 @@ is acceptable at this scale.
 
 | Crate | Layer | Role |
 |-------|-------|------|
-| `erly-node-blocking` | 7 | Node substrate: pid allocation, mailbox, monitor, exit, reply |
+| `erly-node-substrate` | 6 | The `NodeSubstrate` trait + `SubstrateEvent` / `SpawnOptions` (the seam the host is generic over) |
+| `erly-node-blocking` | 7 | Concrete blocking driver only: `Mailbox` / `MailboxEvent` / `Node` for `drive_pending` + the synchronous wrappers |
 | `erly-symbols` | 1 | `Atom`, `Pid`, `Ref`, `MonitorTarget` |
 | `erly-etf` | 2 | `Term` (exit reasons) |
 | `thiserror` | -- | error derive |
 
-Dev: `erly-epmd-blocking` (test `NodeConfig` construction),
-`erly-otp-harness` (available for future live tests).
+Dev: `erly-node-substrate-spike` (the foreign-substrate cross-substrate test),
+`erly-epmd-blocking` (test `NodeConfig` construction), `erly-otp-harness`
+(available for future live tests).
 
 ---
 
@@ -365,6 +454,24 @@ Events tests (`tests/events.rs`):
 These run against a real `erly-node-blocking` `Node` with real child pids
 (the `start_fn` subscribes a child mailbox so `Node::exit` fires genuine
 DOWN signals).
+
+`tests/cross_substrate.rs` -- the ADR-0034 seam proof: the restart logic +
+synchronous-shutdown state machine driven over the spike's foreign
+`StubSubstrate` (no `Node`, no mailbox, no clock). `group_restart_runs_over_foreign_substrate`
+exercises a full `one_for_all` group restart (multi-child sequential termination
++ deferred restart) by feeding each awaited DOWN from `pending_await()`;
+`terminate_child_escalation_over_foreign_substrate` exercises
+`request_terminate_child` + `escalate_in_flight` + DOWN-driven completion. This
+is the validation the trivial `EchoHost` spike could not give -- the host logic
+runs byte-identical over `Node` and a foreign scheduler.
+
+When the differential oracle is built, two known simplifications need OTP
+cross-checking: (a) the `ShutdownError` clean-reason set
+(`killed | normal | shutdown | {shutdown,_}`) is accepted unconditionally,
+whereas OTP's `shutdown/1` (`supervisor.erl:1609-1657`) gates
+`normal`/`shutdown`/`{shutdown,_}` on `not is_permanent(Child)` and
+discriminates by shutdown-type; (b) the buffered-then-re-terminated latent hang
+above. Both predate the seam retrofit.
 
 Differential oracle against OTP `supervisor` is a must-build-before-ready
 item alongside the event-surface work (ADR 0008 applies to a

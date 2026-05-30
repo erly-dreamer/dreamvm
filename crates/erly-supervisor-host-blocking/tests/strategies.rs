@@ -26,7 +26,7 @@ use std::time::Duration;
 use erly_etf::Term;
 use erly_node_blocking::{
     GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
-    NodeConfig, NodeMode,
+    NodeConfig, NodeError, NodeMode,
 };
 use erly_supervisor_host_blocking::{
     AutoShutdown, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType,
@@ -67,14 +67,26 @@ fn test_node() -> Node {
     Node::start_no_epmd(test_node_config()).expect("node starts")
 }
 
+/// Construct a `SupervisorHost<Node>` (test-only convenience over the generic
+/// `with_substrate`, whose `Node` spawn is infallible).
+fn with_node(
+    node: &mut Node,
+    strategy: RestartStrategy,
+    max_restarts: u32,
+    max_seconds: u64,
+) -> SupervisorHost<Node> {
+    SupervisorHost::with_substrate(node, strategy, max_restarts, max_seconds)
+        .expect("Node spawn is infallible")
+}
+
 /// A `start_fn` that allocates a local pid and returns it.
-fn simple_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError> {
+fn simple_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
     let pid = node.local_pid();
     Ok(pid)
 }
 
 /// A `start_fn` that increments a shared counter, then allocates a local pid.
-fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
+fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn<Node> {
     Arc::new(move |node: &mut Node| {
         *counter.lock().unwrap() += 1;
         Ok(node.local_pid())
@@ -85,7 +97,7 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
 /// `Node::exit` delivers real DOWN signals. The mailbox handle is dropped (the
 /// node's manager keeps the subscription alive), so the child stays a live,
 /// non-trapping process that dies on `shutdown` or `kill`.
-fn subscribed_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError> {
+fn subscribed_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
     let pid = node.local_pid();
     let _mb = node
         .subscribe(pid.clone())
@@ -97,7 +109,7 @@ fn subscribed_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError> {
 /// SURVIVES `exit(pid, shutdown)` (delivered as a trappable `Exit`); only
 /// `exit(pid, kill)` terminates it. Used to exercise the timeout -> kill
 /// escalation path.
-fn trap_exit_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError> {
+fn trap_exit_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
     let pid = node.local_pid();
     let options = MailboxOptions {
         policy: MailboxOverflowPolicy::Unbounded,
@@ -115,7 +127,7 @@ fn test_modules() -> Modules {
 }
 
 /// Construct a basic `ChildSpec` with `Permanent` restart and a simple start_fn.
-fn permanent_spec(id: &str) -> ChildSpec {
+fn permanent_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
         id: atom(id),
         start_fn: Arc::new(simple_start_fn),
@@ -128,7 +140,7 @@ fn permanent_spec(id: &str) -> ChildSpec {
 }
 
 /// Construct a `ChildSpec` with `Temporary` restart.
-fn temporary_spec(id: &str) -> ChildSpec {
+fn temporary_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
         id: atom(id),
         start_fn: Arc::new(simple_start_fn),
@@ -169,7 +181,7 @@ fn shutdown_reason() -> Term {
 #[test]
 fn one_for_one_start_child_count() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
     sup.start_child(&mut node, permanent_spec("worker_a"))
         .unwrap();
     sup.start_child(&mut node, permanent_spec("worker_b"))
@@ -186,7 +198,7 @@ fn one_for_one_start_child_count() {
 #[test]
 fn one_for_one_duplicate_id_rejected() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
     sup.start_child(&mut node, permanent_spec("worker_a"))
         .unwrap();
     let err = sup
@@ -208,7 +220,7 @@ fn one_for_one_duplicate_id_rejected() {
 fn one_for_one_permanent_restarts_on_abnormal() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("worker"),
@@ -250,7 +262,7 @@ fn one_for_one_permanent_restarts_on_abnormal() {
 fn one_for_one_permanent_restarts_on_normal() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("worker"),
@@ -282,7 +294,7 @@ fn one_for_one_permanent_restarts_on_normal() {
 fn transient_restarts_on_abnormal() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("transient_worker"),
@@ -311,7 +323,7 @@ fn transient_restarts_on_abnormal() {
 fn transient_not_restarted_on_normal() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("transient_worker"),
@@ -343,7 +355,7 @@ fn transient_not_restarted_on_normal() {
 fn transient_not_restarted_on_shutdown() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("transient_worker"),
@@ -376,7 +388,7 @@ fn transient_not_restarted_on_shutdown() {
 fn temporary_never_restarted_spec_removed() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("temp_worker"),
@@ -412,7 +424,7 @@ fn one_for_all_restarts_all_on_failure() {
     let counter_a = Arc::new(Mutex::new(0u32));
     let counter_b = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForAll, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForAll, 5, 60);
 
     let spec_a = ChildSpec {
         id: atom("worker_a"),
@@ -470,7 +482,7 @@ fn rest_for_one_restarts_rest() {
     let counter_b = Arc::new(Mutex::new(0u32));
     let counter_c = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::RestForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::RestForOne, 5, 60);
 
     let make_spec = |id: &str, counter: Arc<Mutex<u32>>| ChildSpec {
         id: atom(id),
@@ -528,7 +540,7 @@ fn rest_for_one_restarts_rest() {
 #[test]
 fn simple_one_for_one_rejects_start_child() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
 
     let err = sup
         .start_child(&mut node, permanent_spec("worker"))
@@ -544,7 +556,7 @@ fn simple_one_for_one_rejects_start_child() {
 fn simple_one_for_one_dynamic_child_restarts() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("dyn_worker"),
@@ -579,7 +591,7 @@ fn simple_one_for_one_dynamic_child_restarts() {
 fn intensity_exceeded_stops_supervisor() {
     let mut node = test_node();
     // max_restarts=2, so 3rd restart exceeds.
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 2, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 2, 60);
 
     let spec = ChildSpec {
         id: atom("crashy"),
@@ -626,7 +638,7 @@ fn intensity_exceeded_stops_supervisor() {
 #[test]
 fn terminate_child_removes_entry() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
     sup.start_child(&mut node, permanent_spec("worker_a"))
         .unwrap();
     sup.start_child(&mut node, permanent_spec("worker_b"))
@@ -644,7 +656,7 @@ fn terminate_child_removes_entry() {
 #[test]
 fn terminate_child_not_found() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
     let err = sup.terminate_child(&mut node, &atom("ghost")).unwrap_err();
     assert!(
         matches!(err, SupervisorHostError::ChildNotFound { .. }),
@@ -660,7 +672,7 @@ fn terminate_child_not_found() {
 #[test]
 fn which_children_returns_full_snapshot() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
 
     let sup_spec = ChildSpec {
         id: atom("nested_sup"),
@@ -693,7 +705,7 @@ fn which_children_returns_full_snapshot() {
 #[test]
 fn count_children_distinguishes_types() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
 
     let sup_spec = ChildSpec {
         id: atom("nested_sup"),
@@ -723,7 +735,7 @@ fn count_children_distinguishes_types() {
 #[test]
 fn stale_monitor_down_ignored() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
     sup.start_child(&mut node, permanent_spec("worker"))
         .unwrap();
 
@@ -740,7 +752,7 @@ fn stale_monitor_down_ignored() {
 // ---------------------------------------------------------------------------
 
 /// Build a counting spec with a given restart type.
-fn counting_spec(id: &str, restart: RestartType, counter: Arc<Mutex<u32>>) -> ChildSpec {
+fn counting_spec(id: &str, restart: RestartType, counter: Arc<Mutex<u32>>) -> ChildSpec<Node> {
     ChildSpec {
         id: atom(id),
         start_fn: counting_start_fn(counter),
@@ -760,7 +772,7 @@ fn one_for_all_temporary_sibling_removed_not_restarted() {
     let counter_perm = Arc::new(Mutex::new(0u32));
     let counter_temp = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForAll, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForAll, 5, 60);
 
     sup.start_child(
         &mut node,
@@ -813,7 +825,7 @@ fn rest_for_one_temporary_after_failed_removed_not_restarted() {
     let counter_b = Arc::new(Mutex::new(0u32));
     let counter_c = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::RestForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::RestForOne, 5, 60);
 
     // [A(permanent), B(permanent), C(temporary)]
     sup.start_child(
@@ -872,7 +884,7 @@ fn rest_for_one_temporary_after_failed_removed_not_restarted() {
 #[test]
 fn simple_one_for_one_terminate_child_by_id_rejected() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("dyn_worker"),
@@ -904,7 +916,7 @@ fn simple_one_for_one_terminate_child_by_id_rejected() {
 #[test]
 fn which_children_reports_modules() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
 
     let dyn_mods_spec = ChildSpec {
         id: atom("evt_mgr"),
@@ -938,7 +950,7 @@ fn which_children_reports_modules() {
 #[test]
 fn closure_child_without_static_modules_reports_dynamic() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
 
     // Closure child: no MFA -> Dynamic is the OTP-faithful modules sentinel.
     let spec = ChildSpec {
@@ -969,7 +981,7 @@ fn closure_child_without_static_modules_reports_dynamic() {
 #[test]
 fn simple_one_for_one_which_children_id_is_undefined() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("dyn_worker"),
@@ -1003,7 +1015,7 @@ fn simple_one_for_one_which_children_id_is_undefined() {
 #[test]
 fn terminate_child_waits_for_down_and_consumes_it() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("worker"),
@@ -1035,7 +1047,7 @@ fn terminate_child_waits_for_down_and_consumes_it() {
 #[test]
 fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("trapper"),
@@ -1075,7 +1087,7 @@ fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
 #[test]
 fn brutal_kill_terminates_trapping_child() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
         id: atom("trapper"),
@@ -1111,14 +1123,14 @@ fn brutal_kill_terminates_trapping_child() {
 fn one_for_all_group_restart_waits_for_each_death() {
     let restart_count = Arc::new(Mutex::new(0u32));
     let counter = Arc::clone(&restart_count);
-    let start = move |node: &mut Node| -> Result<Pid, SupervisorHostError> {
+    let start = move |node: &mut Node| -> Result<Pid, SupervisorHostError<NodeError>> {
         *counter.lock().unwrap() += 1;
         subscribed_start_fn(node)
     };
-    let start: StartFn = Arc::new(start);
+    let start: StartFn<Node> = Arc::new(start);
 
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForAll, 10, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForAll, 10, 60);
 
     for id in ["a", "b", "c"] {
         sup.start_child(
@@ -1160,7 +1172,7 @@ fn one_for_all_group_restart_waits_for_each_death() {
 /// A `start_fn` whose first `fail_until` (re-)start attempts return an error;
 /// subsequent attempts subscribe a real child and succeed. The INITIAL start is
 /// always allowed to succeed so the supervisor can be populated.
-fn flaky_start_fn(fail_window: Arc<Mutex<u32>>) -> StartFn {
+fn flaky_start_fn(fail_window: Arc<Mutex<u32>>) -> StartFn<Node> {
     let calls = Arc::new(Mutex::new(0u32));
     Arc::new(move |node: &mut Node| {
         let mut n = calls.lock().unwrap();
@@ -1191,7 +1203,7 @@ fn flaky_start_fn(fail_window: Arc<Mutex<u32>>) -> StartFn {
 fn start_failure_defers_retry_instead_of_collapsing() {
     let fail_window = Arc::new(Mutex::new(1u32)); // fail the first RESTART once
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
 
     let spec = ChildSpec {
         id: atom("flaky"),
@@ -1239,7 +1251,7 @@ fn repeated_retry_failures_trip_intensity() {
     let fail_window = Arc::new(Mutex::new(100u32)); // effectively always fail
     let mut node = test_node();
     // Allow one restart in the window; the retries past that trip intensity.
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
 
     let spec = ChildSpec {
         id: atom("flaky"),
@@ -1273,7 +1285,7 @@ fn repeated_retry_failures_trip_intensity() {
 
 /// A significant child spec: `Transient` (significant cannot be `Permanent`),
 /// subscribed so `Node::exit` fires a real DOWN.
-fn significant_spec(id: &str) -> ChildSpec {
+fn significant_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
         id: atom(id),
         start_fn: Arc::new(subscribed_start_fn),
@@ -1286,7 +1298,10 @@ fn significant_spec(id: &str) -> ChildSpec {
 }
 
 /// Deliver the supervisor's DOWN for `child_pid` (already monitored).
-fn drain_one(sup: &mut SupervisorHost, node: &mut Node) -> Result<(), SupervisorHostError> {
+fn drain_one(
+    sup: &mut SupervisorHost<Node>,
+    node: &mut Node,
+) -> Result<(), SupervisorHostError<NodeError>> {
     let event = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(event, node)
 }
@@ -1296,7 +1311,7 @@ fn drain_one(sup: &mut SupervisorHost, node: &mut Node) -> Result<(), Supervisor
 #[test]
 fn significant_child_rejected_under_never() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
     let err = sup
         .start_child(&mut node, significant_spec("sig"))
         .unwrap_err();
@@ -1311,7 +1326,7 @@ fn significant_child_rejected_under_never() {
 #[test]
 fn significant_permanent_child_rejected() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
     sup.set_auto_shutdown(AutoShutdown::AnySignificant).unwrap();
     let spec = ChildSpec {
         restart_type: RestartType::Permanent,
@@ -1329,7 +1344,7 @@ fn significant_permanent_child_rejected() {
 #[test]
 fn auto_shutdown_rejected_for_simple_one_for_one() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
     assert!(matches!(
         sup.set_auto_shutdown(AutoShutdown::AnySignificant),
         Err(SupervisorHostError::InvalidChildSpec { .. })
@@ -1341,7 +1356,7 @@ fn auto_shutdown_rejected_for_simple_one_for_one() {
 #[test]
 fn never_policy_does_not_trigger_shutdown() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
     let spec = ChildSpec {
         id: atom("plain"),
         start_fn: Arc::new(subscribed_start_fn),
@@ -1361,7 +1376,7 @@ fn never_policy_does_not_trigger_shutdown() {
 #[test]
 fn any_significant_triggers_on_first_significant_down() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
     sup.set_auto_shutdown(AutoShutdown::AnySignificant).unwrap();
 
     // One non-significant and one significant child.
@@ -1390,7 +1405,7 @@ fn any_significant_triggers_on_first_significant_down() {
 #[test]
 fn all_significant_triggers_only_on_last_significant_down() {
     let mut node = test_node();
-    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
     sup.set_auto_shutdown(AutoShutdown::AllSignificant).unwrap();
 
     let sig_a = sup
