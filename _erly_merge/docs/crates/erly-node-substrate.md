@@ -1,11 +1,15 @@
 # erly-node-substrate
 
 **Status:** anticipated (Wave-5 prerequisite of the concurrency
-buildout; ADR 0034). The trait + lifted value types are built and
-`erly-node-blocking` implements them; the de-risking spike
+buildout; ADR 0034). The trait + lifted value types are built;
+`erly-node-blocking` and `erly-node-tokio` both implement it (the
+tokio node via `NodeSubstrateGuard<'a>`). The de-risking spike
 (`erly-node-substrate-spike`) proved the seam (one host, byte-identical,
-over both `Node` and a foreign-scheduler stub -- no operation resisted the
-non-blocking shape). It lands *before* the first OTP-service host
+over both `Node` and a foreign-scheduler stub -- no operation resisted
+the non-blocking shape). The `erly-node-tokio` retrofit confirmed the
+seam at production scale: the sync trait served the
+`Arc<Mutex<NodeCore>>` async node without any new method or
+`SubstrateEvent` variant. It lands *before* the first OTP-service host
 (`erly-supervisor-host-blocking` / `erly-genserver-blocking`), which
 re-targets the trait. Held to the same release-readiness bar as any crate
 (ADR 0005) when flipped to `ready`.
@@ -38,10 +42,12 @@ Three runtime shapes implement it from one synchronous definition:
 
 - `erly-node-blocking` -- the driver blocks on `node.poll(timeout)`;
   trait ops are direct `NodeCore` (`Rc<RefCell<…>>`) mutations.
-- `erly-node-tokio` -- the driver `await`s its async mailbox / accept
-  loop; trait ops mutate the actor / `Arc<Mutex<NodeCore>>` state. The
-  `await` lives in the consumer's loop, not behind a trait method, so
-  the sync trait suffices.
+- `erly-node-tokio` -- the trait is implemented on
+  `NodeSubstrateGuard<'a>` (wraps `tokio::sync::MutexGuard<'a, NodeCore>`),
+  returned by `Node::substrate().await`. The consumer awaits the lock in
+  its drive loop; trait ops are then sync mutations on the guard.
+  The `await` lives in `Node::substrate()`, never behind a trait method,
+  so the sync trait suffices unchanged.
 - A **bring-your-own cooperative scheduler** (DREAM) -- the VM's
   scheduler runs the host logic on the owning thread and yields at
   reduction boundaries; trait ops map onto the VM's process table, and
@@ -245,6 +251,18 @@ API in `docs/crates/erly-node-blocking.md`):
   small additions, this is a whole protocol direction the seam now models -- the
   inbound counterpart of `reply_gen_call`'s outbound reply.
 
+  *The `erly-node-tokio` retrofit forced NO new trait method or `SubstrateEvent`
+  variant.* `erly-node-tokio` now implements `NodeSubstrate` on
+  `NodeSubstrateGuard<'a>` (a `tokio::sync::MutexGuard<'a, NodeCore>` wrapper)
+  and adopts the event model (dropping its own `SpawnHandler` / `SpawnDecision` /
+  `NodeReplyHandle` / `NodeConfig::spawn_handler`). The sync trait served the
+  `Arc<Mutex<NodeCore>>` async node unchanged -- the consumer awaits the lock in
+  `Node::substrate()` and then calls sync ops on the guard. This closes the
+  temporary blocking/tokio asymmetry the ADR 0035 Consequences section flagged,
+  and is the strongest seam-validation signal to date: the sync trait predicted
+  by the de-risking spike held against a real async node, not just the blocking
+  node and the stub. Contract test: `crates/erly-node-tokio/tests/substrate.rs`.
+
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
   `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted
   here as the canonical home and re-exported by `erly-node-blocking` so a
@@ -368,6 +386,9 @@ implementors and the de-risking spike (ADR 0034):
   (`erly-node-substrate-spike/tests/cross_substrate.rs`). The
   `erly-node-blocking` side also has a direct contract test driving a real
   `Node` through the trait (`erly-node-blocking/tests/substrate.rs`).
+  The `erly-node-tokio` side has an equivalent contract test driving
+  `NodeSubstrateGuard` through the same surface
+  (`erly-node-tokio/tests/substrate.rs`).
 - **Compile-time guarantees**: a doc-test on `NodeSubstrate` pins the trait
   shape (the synchronous signatures, the `Send + Sync` reply-handle bound)
   so a future edit that sneaks a `recv` / `async fn` onto the trait fails

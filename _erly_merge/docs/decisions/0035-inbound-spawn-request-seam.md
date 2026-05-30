@@ -126,3 +126,29 @@ is removed from `erly-node-blocking`. ADR 0023's *principle* stands
 `NodeReplyHandle` *mechanism* is superseded by the event model. `erly-node-tokio`
 keeps its own `NodeReplyHandle` until its `NodeSubstrate` reconciliation, which
 will adopt the event model and drop it too.
+
+## Update: `erly-node-tokio` retrofit
+
+`erly-node-tokio` now implements `NodeSubstrate` and adopts the event model.
+The public `SpawnHandler` trait, `SpawnDecision` enum, `NodeReplyHandle` struct,
+`SpawnRequestHandle`, and `NodeConfig::spawn_handler` are deleted, as the
+Consequences section anticipated would happen "in a separate chunk."
+
+The implementation is on `NodeSubstrateGuard<'a>`, a thin wrapper over
+`tokio::sync::MutexGuard<'a, NodeCore>` returned by `Node::substrate().await`.
+The consumer awaits the lock once in its drive loop and then calls sync trait ops
+on the guard; the `await` lives in `Node::substrate()`, never behind a trait
+method.
+
+Key outcome: the `erly-node-tokio` retrofit forced **no new trait method or
+`SubstrateEvent` variant**. The sync `NodeSubstrate` trait served the
+`Arc<Mutex<NodeCore>>` async node unchanged. This closes the temporary
+blocking/tokio asymmetry the original Consequences section flagged.
+
+- The seam's bet (one sync trait serves all runtimes) now has three confirmations:
+  the de-risking stub, the blocking node, and a real async node.
+- `erly-erpc-host-tokio` is retrofitted to the same event model: `build`
+  returns just the host; `handle_event` / `handle_node_events` / `drain_results`
+  are generic over `S: NodeSubstrate`; the `ErpcEvent` type is dropped (no
+  tokio-runtime shutdown-event analog of the blocking `PoolShutdown`).
+- Contract test: `crates/erly-node-tokio/tests/substrate.rs`.

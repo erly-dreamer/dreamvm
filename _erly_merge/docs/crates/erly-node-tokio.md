@@ -70,8 +70,17 @@ loop.
   `outbound_capture.rs`.
 - `Node::listen_addr()`: bound listener address for Mode B/C
   nodes.
-- `Node::reply_handle()`: cloneable side handle for deferred
-  `SPAWN_REQUEST` replies.
+- `Node::substrate()` (async) -- awaits the `Arc<Mutex<NodeCore>>`
+  lock and returns a `NodeSubstrateGuard<'_>`, the `NodeSubstrate`
+  entry point. The consumer awaits the lock once in its drive loop,
+  then calls the sync trait ops on the guard. All waiting stays in
+  the driver; no trait method is async.
+- `Node::reply_spawn_request(ref_, response)` -- answer a stashed
+  inbound `SPAWN_REQUEST` by ref; async wrapper over the guard method.
+- `Node::link(from, target)` / `Node::unlink(from, target)` --
+  register / deregister a local link. Async wrappers.
+- `Node::terminate_local(pid)` -- unregister name + fire EXIT to
+  links + DOWN to monitors + unsubscribe mailbox; async wrapper.
 - `NodePeerHandle` -- handle to a connected peer; `send_raw()`,
   `is_connected()`.
 - `AsyncMailbox` -- per-pid async receive handle; `recv().await`,
@@ -79,9 +88,11 @@ loop.
 - `NodeConfig`, `NodeMode`, `NodeError`, `NodeEvent`, `NodeDownReason`
   (planned rename to `NodeDownCause`; see plan.md NodeDownReason decision),
   `SendTarget`, `MailboxEvent`, `MailboxOptions`, `MailboxOverflowPolicy`,
-  `GenCallEnvelope`, `GenCallTag`, `decode_gen_call`, `SpawnHandler`,
-  `SpawnRequest`, `SpawnRequestHandle`, `NodeReplyHandle`,
-  `SpawnDecision`, `SpawnResponse`, `CapturedSend`, `CapturedMessage`.
+  `GenCallEnvelope`, `GenCallTag`, `decode_gen_call`,
+  `SpawnRequest`, `SpawnResponse`, `SpawnMfa`, `SpawnOpts`,
+  `CapturedSend`, `CapturedMessage`,
+  `NodeSubstrate` (re-export from `erly-node-substrate`),
+  `NodeSubstrateGuard`, `LinkTarget` (re-export).
 
 **Route from sans-io**: uses `erly_erldist_tokio::connect` /
 `connect_at` for outbound handshakes and
@@ -102,13 +113,18 @@ intake and `AsyncAdapter::poll().await`.
 
 **Deferred**:
 
-- **Link subsystem** (full OTP semantics): the async node has no
-  `LinkRegistry`, no `link` / `unlink` API, no EXIT propagation to
-  linked processes on a local exit, and no `{'EXIT', Pid, noconnection}`
-  delivery to local pids linked to a dropped peer. `erly-node-blocking`
-  has the complete subsystem (`links.rs` + `link` / `unlink` + EXIT
-  propagation + nodedown EXIT); the tokio port should mirror it. This is
-  the direct twin of the monitor nodedown work that is already wired.
+- **Link subsystem -- outbound wire-send and nodedown EXIT**: the
+  local link subsystem is **built** (`links.rs` `LinkRegistry`,
+  `Node::link` / `Node::unlink`, `terminate_local`, EXIT propagation
+  for local exits with the OTP `normal`-from-link rule -- a
+  non-trapping process linked to one exiting `normal` is NOT killed).
+  What remains deferred is the **outbound** half: `Link` / `UnlinkId`
+  wire-sends to peers are not emitted (mirroring the outbound
+  `MonitorP` deferral below), and nodedown link EXIT
+  (`{'EXIT', Pid, noconnection}` to local pids linked to a dropped peer)
+  is not yet delivered. `erly-node-blocking` has both halves complete;
+  the tokio node should mirror the outbound half when the outbound
+  `MonitorP` wire-send lands.
 - **Monitor / link wire-send (outbound)**: `Node::monitor` /
   `Node::monitor_named` record the monitor locally but do not emit
   `MonitorP` / `DemonitorP` to the peer (`erly-node-blocking` sends
@@ -172,8 +188,8 @@ intake and `AsyncAdapter::poll().await`.
   pids are minted through the *consumer-facing* surface (`Node::
   spawn_local`, `spawn_local_named`, `subscribe`) and owned by the
   consumer, not by a peer connection; a peer-driven `SpawnRequest` is
-  answered with a pid the consumer's `SpawnHandler` supplies, so the
-  node never subscribes a mailbox of its own to leak. `NodePeerHandle`
+  accepted with a consumer-allocated pid (via `Node::reply_spawn_request`),
+  so the node never subscribes a mailbox of its own to leak. `NodePeerHandle`
   holds only a peer name and an mpsc sender -- it does not track which
   pids (if any) a future Mode B/C hosted client would want torn down
   with the connection. Wiring `unsubscribe_pid` into handle `Drop` /
@@ -181,6 +197,11 @@ intake and `AsyncAdapter::poll().await`.
   the handle has to first track the pid set a teardown should reclaim.
   The unsubscribe primitives stay so the cleanup path is a wiring
   step, not a new method, once that design lands.
+- **`MaxHeapSize` fold truncation**: `SpawnOption::MaxHeapSize(n: u64)`
+  folds into `SpawnOpts::other` as `Term::Integer(n as i32)`, which
+  truncates heap sizes greater than `i32::MAX`. This mirrors
+  `erly-node-blocking`'s handling. No consumer reads `SpawnOpts::other`
+  today; revisit when process-options passthrough is wired end-to-end.
 
 ## Design notes
 
@@ -230,20 +251,42 @@ core registry, which aborts established peer tasks. Replacing a peer
 entry aborts the displaced task and stale tasks verify their
 connection token before sending or routing messages.
 
-### `SpawnHandler` at v0.1
+### Inbound spawn-request model (ADR 0035)
 
-The `SpawnHandler` trait is present for API symmetry with
-`erly-node-blocking` so host-tier consumers can use the same shape.
-Mode B/C nodes route inbound `SPAWN_REQUEST` messages to the
-configured handler. `SpawnDecision::Reply` sends `SPAWN_REPLY`
-immediately. `SpawnDecision::Defer` emits
-`NodeEvent::SpawnRequestDeferred`; the consumer replies later with
-`NodeReplyHandle::reply_spawn_request`.
+Every inbound `SPAWN_REQUEST` auto-defers: the node stashes a reply
+slot keyed by `request.ref_` and surfaces
+`NodeEvent::SpawnRequest { request: Box<SpawnRequest> }`. The consumer
+decides accept / refuse / dispatch and replies via
+`Node::reply_spawn_request(&request.ref_, response)` (or the equivalent
+guard method from a `Node::substrate().await` drive loop). The public
+`SpawnHandler` trait, `SpawnDecision` enum, `NodeReplyHandle` struct,
+and `NodeConfig::spawn_handler` field are deleted (ADR 0035 completed;
+`erly-erpc-host-tokio` drives the event loop). This matches
+`erly-node-blocking`'s model exactly.
 
 Accepted spawn replies with the monitor flag set record the requesting
 remote pid as a monitor of the accepted local pid. `Node::exit` on that pid
 emits `MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT`, which is the result path
 used by OTP `erpc:call/4`.
+
+### `NodeSubstrate` implementation
+
+`NodeSubstrate` is implemented on `NodeSubstrateGuard<'a>`, which wraps
+`tokio::sync::MutexGuard<'a, NodeCore>`. The consumer's drive loop awaits
+`Node::substrate()` once to acquire the guard, then calls the sync trait ops
+on it directly. All waiting (the `await`) lives in `Node::substrate()`, never
+behind a trait method -- so the sync `NodeSubstrate` trait serves the
+`Arc<Mutex<NodeCore>>` async node unchanged, exactly as ADR 0034 predicted.
+
+Key validation: the `erly-node-tokio` retrofit forced **no new trait method
+or `SubstrateEvent` variant** on `erly-node-substrate`. The sync trait
+served the async node without modification. This is the strongest seam
+validation to date (the blocking node + the spike stub were the prior
+evidence; a real async node under the same trait is the definitive test).
+
+Contract test: `crates/erly-node-tokio/tests/substrate.rs` drives the
+guard through the full `NodeSubstrate` surface, parallel to the blocking
+node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 
 ## Performance
 

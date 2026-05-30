@@ -4,29 +4,12 @@
 
 **Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
 
-> **Substrate seam (ADR 0034) -- non-negotiable.** This host MUST be
-> generic over the `NodeSubstrate` trait (`erly-node-substrate`), never
-> bound to a concrete `erly-node-tokio` `Node`. The same host logic then serves
-> `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
-> cooperative scheduler (e.g. DREAM). The Node operations this host calls
-> (spawn / send / monitor / link / exit / register / `reply_gen_call`
-> and the driver-fed `MailboxEvent` stream) are exactly the coarse,
-> non-blocking `NodeSubstrate` surface; bind to the trait, not the
-> concrete type. Pre-1.0 there is no backcompat cost to doing this right
-> now. See ADR 0034.
->
-> **Retrofit (already-built crate).** This host already landed bound to a
-> concrete Node. It is one of the already-built hosts ADR 0034 names for
-> re-targeting onto `NodeSubstrate` as part of the Wave-5-prerequisite
-> seam work; the re-target is mechanical (lift the `&Node` calls onto
-> `&mut impl NodeSubstrate`) and must land before the `ready` flip.
-
 **Purpose:** Local `erpc` participant hosted by `erly-node-tokio`. Async
 sibling of `erly-erpc-host-blocking`. An `ErpcHost` intercepts inbound
 `SPAWN_REQUEST` messages whose MFA is `erpc:execute_call/4`, dispatches the
 call to a consumer-supplied async handler on a tokio task, allocates a local
 pid for the spawned process, replies with `SPAWN_REPLY` carrying that pid,
-and delivers the result via `Node::exit(pid, {Ref, return, Result})`.
+and delivers the result via `substrate.exit(pid, result_term)`.
 
 **Peer-OTP range:** OTP 23+. See `docs/crates/erly-erpc-host-blocking.md`
 for the protocol contract.
@@ -35,38 +18,48 @@ for the protocol contract.
 
 ### In scope
 
-- `ErpcHost::build(handler_fn) -> (Box<dyn SpawnHandler>, Self)`:
-  constructs the host and the `SpawnHandler` to install in
-  `NodeConfig::spawn_handler`. The handler closure has signature
-  `Fn(ErpcCall) -> Future<Output = Term> + Send + Sync + 'static`; the
-  future itself must be `Send + 'static` so it can run on a tokio task.
-- `ErpcSpawnHandler` (internal):
-  - Accepts only `erpc:execute_call/4`; non-erpc MFAs refused via
-    `SpawnDecision::Reply(SpawnResponse::default_refused())`.
-  - Decodes `[Ref, M, F, ArgList]`; malformed args refused.
-  - Populates `SharedState::pending` keyed by the spawn request ref emitted
-    on `NodeEvent::SpawnRequestDeferred`.
-  - Returns `SpawnDecision::Defer` with a sentinel handle, matching the
-    blocking sibling's drive-loop pattern.
-- `ErpcHost::handle_node_events(&[NodeEvent], &Node) -> Result<Vec<ErpcEvent>, ErpcHostError>`
-  (async): for each matching `SpawnRequestDeferred`, allocates a local pid,
-  sends `SpawnResponse::Accepted { pid }` through `NodeReplyHandle`, and
-  spawns the handler future on a tokio task.
-- `ErpcHost::drain_results(&Node) -> Result<usize, ErpcHostError>` (async):
-  drains completed `(pid, result_term)` pairs and delivers each through
-  `Node::exit`.
-- Panic translation: handler closure and future panics are caught and
-  translated to the OTP `{Ref, error, erpc_panic, []}` exit shape, matching
-  the blocking sibling's contract.
-- `ErpcCall` (public struct): identical shape to the blocking sibling's
-  type: `ref_`, `module`, `function`, `args`, `from`.
-- `ErpcEvent::RuntimeShutdown`: equivalent of the blocking sibling's
-  `PoolShutdown`, sized for tokio's runtime-shutdown failure mode.
-- `ErpcHostError`: `Node(NodeError)`, `RuntimeShutdown`.
+- `ErpcHost::build(handler_fn) -> Self`
+  -- constructs the host. There is **no** `SpawnHandler` to install: the host
+  is driven entirely by `SubstrateEvent::SpawnRequest` events (ADR 0035 event
+  model). Returns just the host.
+- `handler_fn: Fn(ErpcCall) -> Fut + Send + Sync + 'static` with
+  `Fut: Future<Output = Term> + Send + 'static` -- the consumer's async call
+  handler. Panics inside the handler are caught and translated to the OTP
+  `{Ref, error, erpc_panic, [{M, F, A, []}]}` exit shape (the single synthetic
+  stack frame OTP's `trim_stack/4` guarantees; never an empty stack).
+- `ErpcHost::handle_event<S: NodeSubstrate>(&mut self, substrate: &mut S, event: SubstrateEvent) -> Result<(), ErpcHostError<S::Error>>`
+  -- the substrate-neutral entry point. On a `SubstrateEvent::SpawnRequest`:
+  - Accepts only `erpc:execute_call/4` (decoding `[Ref, M, F, ArgList]` from
+    the request args); a non-erpc MFA or malformed args is refused via
+    `substrate.reply_spawn_request(&request.ref_, SpawnResponse::default_refused())`.
+  - Else allocates `substrate.local_pid()`, replies `Accepted { pid }`, and
+    spawns the handler future on a tokio task.
+  - There is no shared pending map: decode + decide + reply all happen in one
+    place.
+- `ErpcHost::handle_node_events<S: NodeSubstrate>(&mut self, substrate: &mut S, events: &[NodeEvent]) -> Result<(), ErpcHostError<S::Error>>`
+  -- the concrete async convenience: bridges each `NodeEvent::SpawnRequest`
+  into a `SubstrateEvent::SpawnRequest` and threads it through `handle_event`.
+- `ErpcHost::drain_results<S: NodeSubstrate>(&mut self, substrate: &mut S) -> Result<usize, ErpcHostError<S::Error>>`
+  -- drains completed `(pid, result_term)` pairs from the results channel and
+  delivers each via `substrate.exit(pid, result_term)`. Returns the count.
+- Result envelope construction:
+  - Success: `{Ref, return, ReturnValue}` via `build_return_term`.
+  - Panic: `{Ref, error, erpc_panic, [{M, F, A, []}]}` via `build_error_term`,
+    matching the blocking sibling's wire shape.
+- `ErpcCall` (public struct): the decoded erpc payload. Identical shape to the
+  blocking sibling: `ref_`, `module`, `function`, `args`, `from`.
+- `ErpcHostError<E>`: `Substrate(#[source] E)`. Generic over the substrate
+  error (typed source preserved); `E = NodeError` on the concrete
+  `handle_node_events` path.
+  - Note: there is no `ErpcEvent::RuntimeShutdown` or `PoolShutdown` variant.
+    The tokio async handler spawns tasks via `tokio::spawn`; there is no worker
+    thread pool and no pool-death failure mode analogous to the blocking
+    sibling's crossbeam pool.
 
 ### Out of scope
 
 Same axes as `erly-erpc-host-blocking`:
+
 - **Alias-reply pattern (OTP 24+)** (deferred-with-engineering-reason; same
   as blocking sibling).
 - **Reply-mode flags (`no_reply`, `error_only`)** (deferred-with-engineering-
@@ -77,39 +70,55 @@ Same axes as `erly-erpc-host-blocking`:
   same as blocking sibling).
 - **Real Rust stack traces in the error envelope** (deferred-with-
   engineering-reason; same as blocking sibling).
-- **`throw` and `exit` exit shapes** (deferred-with-engineering-reason;
-  same as blocking sibling).
+- **`throw` and `exit` exit shapes** (deferred-with-engineering-reason; same
+  as blocking sibling).
 - **Built-in handler-registry / dispatch table** (out-of-domain; same as
   blocking sibling).
 - **OTP `erpc_server`-style supervised lifecycle** (out-of-domain; same as
   blocking sibling).
-- **Task ownership of the drive loop** (out-of-domain; consumers drive
-  from their async loop).
+- **Task ownership of the drive loop** (out-of-domain): consumers drive from
+  their async loop, calling `handle_node_events` / `drain_results` from their
+  own `tokio::select!` / `loop { node.substrate().await; ... }` structure.
 
 ## Design notes
 
-### Deferred-spawn flow
+### Event model, not a synchronous handler
 
-The handler walks the same decode path as the blocking sibling and
-populates the pending map keyed by the spawn request ref. It returns
-`SpawnDecision::Defer` with a sentinel handle. The node emits
-`SpawnRequestDeferred`; `handle_node_events` removes the matching pending
-entry, allocates a local pid, sends `Accepted`, and spawns the consumer
-future. Completed futures send `(pid, result_term)` to the results channel;
-`drain_results` turns those into `Node::exit(pid, result_term)`.
+The node auto-defers every inbound `SPAWN_REQUEST`, stashing a reply handle
+keyed by `request.ref_` and surfacing `NodeEvent::SpawnRequest` (bridged to
+`SubstrateEvent::SpawnRequest`). The host answers it in its own event loop and
+replies by ref via `substrate.reply_spawn_request`. There is no synchronous
+`SpawnHandler` callback. This matches the blocking sibling's model exactly and
+is what lets one `ErpcHost` type serve any `NodeSubstrate` implementor.
+
+### Drive loop uses `Node::substrate().await`
+
+The consumer awaits `node.substrate().await` once per iteration to acquire a
+`NodeSubstrateGuard`, then calls `handle_node_events` and `drain_results` on
+the guard. The `await` is in the consumer's loop; `handle_event` is sync.
+
+### Generic over `NodeSubstrate`
+
+`handle_event`, `handle_node_events`, and `drain_results` are all generic over
+`S: NodeSubstrate`. The async handler dispatches via `tokio::spawn`; results
+deliver via `substrate.exit`. There is no `ErpcEvent` type: the blocking
+sibling's `ErpcEvent::PoolShutdown` covered a crossbeam-pool collapse, which
+has no analog in the tokio task model.
 
 ### Public surface mirrors the blocking sibling
 
-`ErpcHost::build`, `handle_node_events`, `drain_results`, `ErpcCall`,
-`ErpcEvent`, `ErpcHostError` all match the blocking sibling's shape
-(adapted for `async fn`).
+`ErpcHost::build`, `handle_event`, `handle_node_events`, `drain_results`,
+`ErpcCall`, `ErpcHostError` all match the blocking sibling's shape (adapted for
+async). The absence of `ErpcEvent` is the one divergence: the blocking sibling
+surfaces `PoolShutdown` because it owns a fixed-size thread pool; the tokio
+host delegates task lifecycle to the tokio runtime.
 
 ### Async handler signature
 
 `F: Fn(ErpcCall) -> Fut + Send + Sync + 'static` with
 `Fut: Future<Output = Term> + Send + 'static`. This lets the consumer hold
-async state (e.g., a tokio mutex on a shared dispatch table, an async
-database client) without bouncing off a dispatch thread.
+async state (e.g., a tokio mutex on a shared dispatch table, an async database
+client) without bouncing off a dispatch thread.
 
 ## Performance budget
 
@@ -118,15 +127,17 @@ user code. Deferred benchmarks per ADR 0015.
 
 ## Dependencies
 
-- `erly-node-tokio` (layer 7): async node substrate, spawn handler,
-  deferred reply, exit signal.
+- `erly-node-substrate` (layer 6): `NodeSubstrate`, `SubstrateEvent::SpawnRequest`,
+  spawn value types.
+- `erly-node-tokio` (layer 7): `NodeEvent::SpawnRequest` bridge for
+  `handle_node_events`.
 - `erly-symbols` (layer 1): `Atom`, `Ref`, `Pid`.
-- `erly-etf` (layer 2): `Term` for args decoding and exit-reason
-  construction.
+- `erly-etf` (layer 2): `Term` for args decoding and exit-reason construction.
 - `thiserror`: error derive.
 - `tokio`: `sync`, `rt`, `macros`; `mpsc::unbounded_channel` for results.
 
-Dev: `tokio` (`rt-multi-thread`, `macros`) for `#[tokio::test]`.
+Dev: `tokio` (`rt-multi-thread`, `macros`) for `#[tokio::test]`;
+`erly-otp-harness` (realotp differential).
 
 ## Test coverage
 
@@ -134,8 +145,8 @@ Dev: `tokio` (`rt-multi-thread`, `macros`) for `#[tokio::test]`.
 draining, and panic translation:
 
 - `non_erpc_mfa_is_refused`: handler rejects non-erpc MFAs.
-- `erpc_execute_call_is_deferred`: valid `erpc:execute_call/4`
-  is decoded, populates the pending map, and returns `SpawnDecision::Defer`.
+- `erpc_execute_call_is_accepted`: valid `erpc:execute_call/4` is decoded,
+  replies `Accepted`, and spawns the handler future.
 - `wrong_arity_is_refused`: arity mismatch rejected.
 - `handle_node_events_dispatches_pending_erpc_request`: deferred event
   sends `Accepted`, spawns the handler future, and drains the result.
@@ -146,4 +157,7 @@ draining, and panic translation:
 - `drain_results_is_noop_when_empty`: empty result channel returns 0.
 
 `tests/realotp.rs` covers a real OTP `erpc:call/4` caller reaching a visible
-tokio node and receiving the async handler result.
+tokio node and receiving the async handler result. The drive loop uses
+`node.substrate().await` to obtain a `NodeSubstrateGuard` and calls
+`handle_node_events` / `drain_results` on it, exercising the full
+`NodeSubstrate`-generic path against live OTP.
