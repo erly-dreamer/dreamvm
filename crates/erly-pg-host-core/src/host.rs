@@ -246,9 +246,16 @@ impl<M> PgHost<M> {
     /// and return the current membership snapshot.
     ///
     /// Returns a fresh `Ref` and a snapshot of every non-empty group's
-    /// members, taken atomically with the subscription. After this call,
+    /// members -- the **global** view (local plus every connected peer's
+    /// contribution), taken atomically with the subscription. After this call,
     /// `subscriber` receives `{Ref, join, Group, Pids}` when pids join any
     /// group and `{Ref, leave, Group, Pids}` when pids leave.
+    ///
+    /// The snapshot is the global membership, not local-only: OTP's
+    /// `pg:new_subscription(scope, ...)` reads the all-members column of the
+    /// scope ETS table (`pg.erl:554-555`, the `'$2'` column = global view),
+    /// which includes remote peers' members. A subscriber must receive the
+    /// complete current membership up front, then incremental deltas.
     ///
     /// Reference: `pg.erl::monitor_scope/1` (OTP 25.1+); subscription kind
     /// `scope` in `data_publisher`.
@@ -259,9 +266,12 @@ impl<M> PgHost<M> {
     ) -> (Ref, Vec<(Term, Vec<Pid>)>) {
         let ref_ = substrate.local_ref();
         let snapshot: Vec<(Term, Vec<Pid>)> = self
-            .groups
-            .iter()
-            .map(|(g, entry)| (g.clone(), entry.members.clone()))
+            .which_groups()
+            .into_iter()
+            .map(|g| {
+                let members = self.get_members(&g);
+                (g, members)
+            })
             .collect();
         self.subscriptions.insert(
             ref_.clone(),
@@ -276,10 +286,15 @@ impl<M> PgHost<M> {
     /// Subscribe `subscriber` to membership changes for a single `group` and
     /// return that group's current members.
     ///
-    /// Returns a fresh `Ref` and the group's current member pids (empty for
-    /// an unknown group). After this call, `subscriber` receives
+    /// Returns a fresh `Ref` and the group's current member pids -- the
+    /// **global** view (local plus connected peers), empty for an unknown
+    /// group. After this call, `subscriber` receives
     /// `{Ref, join, Group, Pids}` / `{Ref, leave, Group, Pids}` for that
     /// group only.
+    ///
+    /// The snapshot is the global membership, not local-only: OTP's
+    /// `pg:new_subscription({group, Group}, ...)` returns
+    /// `get_members(Scope, Group)` (`pg.erl:556-557`), the merged overlay.
     ///
     /// Reference: `pg.erl::monitor/2` (OTP 25.1+); subscription kind
     /// `{group, Group}` in `data_publisher`.
@@ -290,7 +305,7 @@ impl<M> PgHost<M> {
         subscriber: Pid,
     ) -> (Ref, Vec<Pid>) {
         let ref_ = substrate.local_ref();
-        let members = self.get_local_members(&group);
+        let members = self.get_members(&group);
         self.subscriptions.insert(
             ref_.clone(),
             Subscription {
@@ -465,36 +480,11 @@ impl<M> PgHost<M> {
         pid: &Pid,
     ) -> Result<(), SubErr<S>> {
         self.ensure_local(substrate, pid)?;
-
-        let entry = self
-            .groups
-            .get_mut(group)
-            .ok_or_else(|| PgHostError::NotJoined {
+        if !self.remove_member(substrate, group, pid) {
+            return Err(PgHostError::NotJoined {
                 group: group.clone(),
-            })?;
-
-        let pos =
-            entry
-                .members
-                .iter()
-                .position(|p| p == pid)
-                .ok_or_else(|| PgHostError::NotJoined {
-                    group: group.clone(),
-                })?;
-        entry.members.remove(pos);
-
-        if entry.members.is_empty() {
-            self.groups.remove(group);
+            });
         }
-
-        let still_member = self
-            .groups
-            .values()
-            .any(|e| e.members.iter().any(|p| p == pid));
-        if !still_member {
-            self.remove_monitor(substrate, pid);
-        }
-
         self.notify(substrate, group, &[], std::slice::from_ref(pid))?;
         self.broadcast_update(
             substrate,
@@ -504,8 +494,43 @@ impl<M> PgHost<M> {
                 remove: vec![pid.clone()],
             }],
         )?;
-
         Ok(())
+    }
+
+    /// Remove one occurrence of `pid` from `group`, pruning an emptied group
+    /// and dropping the pid's monitor once it has no remaining membership.
+    /// Returns `true` if an occurrence was removed, `false` if `pid` was not a
+    /// member of `group`.
+    ///
+    /// Performs **no** `notify` / `broadcast_update`: the caller batches those.
+    /// A single `leave` issues one update for its one pid; a list `leave_many`
+    /// issues one update carrying the full removed set, mirroring OTP
+    /// `pg:leave/3`'s list path, which calls one `data_publisher:update(Scope,
+    /// [{Group, [], Pids}])` (`pg.erl:262-267`).
+    fn remove_member<S: NodeSubstrate<Mailbox = M>>(
+        &mut self,
+        substrate: &mut S,
+        group: &Term,
+        pid: &Pid,
+    ) -> bool {
+        let Some(entry) = self.groups.get_mut(group) else {
+            return false;
+        };
+        let Some(pos) = entry.members.iter().position(|p| p == pid) else {
+            return false;
+        };
+        entry.members.remove(pos);
+        if entry.members.is_empty() {
+            self.groups.remove(group);
+        }
+        let still_member = self
+            .groups
+            .values()
+            .any(|e| e.members.iter().any(|p| p == pid));
+        if !still_member {
+            self.remove_monitor(substrate, pid);
+        }
+        true
     }
 
     /// Remove multiple pids from `group` in a single call.
@@ -531,17 +556,29 @@ impl<M> PgHost<M> {
         for pid in pids {
             self.ensure_local(substrate, pid)?;
         }
-        let mut any_removed = false;
+        let mut removed: Vec<Pid> = Vec::new();
         for pid in pids {
-            if self.leave(substrate, group, pid).is_ok() {
-                any_removed = true;
+            if self.remove_member(substrate, group, pid) {
+                removed.push(pid.clone());
             }
         }
-        if !any_removed {
+        if removed.is_empty() {
             return Err(PgHostError::NotJoined {
                 group: group.clone(),
             });
         }
+        // OTP's pg:leave/3 list path issues a single data_publisher:update with
+        // the removed set (pg.erl:262-267), so notify once and broadcast one
+        // delta rather than one per pid.
+        self.notify(substrate, group, &[], &removed)?;
+        self.broadcast_update(
+            substrate,
+            &[GroupDelta {
+                group: group.clone(),
+                add: vec![],
+                remove: removed,
+            }],
+        )?;
         Ok(())
     }
 
@@ -725,8 +762,10 @@ impl<M> PgHost<M> {
         substrate: &mut S,
         peer_node: &NodeName,
     ) -> Result<(), SubErr<S>> {
-        let peer_pid = match self.peer_node_to_pid.remove(peer_node) {
-            Some(p) => p,
+        // Look up (do not remove) the peer pid; `drop_peer` is the sole owner
+        // of peer-index teardown and clears `peer_node_to_pid` itself.
+        let peer_pid = match self.peer_node_to_pid.get(peer_node) {
+            Some(p) => p.clone(),
             None => return Ok(()),
         };
         self.drop_peer(substrate, &peer_pid)?;
@@ -847,28 +886,21 @@ impl<M> PgHost<M> {
         if add.is_empty() && remove.is_empty() {
             return Ok(());
         }
-        // Collect subscriber info first to avoid borrowing issues with `self`.
-        let matching: Vec<(Ref, Pid)> = self
-            .subscriptions
-            .iter()
-            .filter_map(|(ref_, sub)| {
-                let matches = match &sub.kind {
-                    SubscriptionKind::Scope => true,
-                    SubscriptionKind::Group(g) => g == group,
-                };
-                if matches {
-                    Some((ref_.clone(), sub.subscriber.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (ref_, subscriber) in matching {
+        // `substrate` is a separate parameter, so iterating `self.subscriptions`
+        // while sending through it does not conflict -- no need to collect first.
+        for (ref_, sub) in &self.subscriptions {
+            let matches = match &sub.kind {
+                SubscriptionKind::Scope => true,
+                SubscriptionKind::Group(g) => g == group,
+            };
+            if !matches {
+                continue;
+            }
             if !add.is_empty() {
                 let msg = notification(ref_.clone(), "join", group.clone(), add);
                 // Best-effort: OTP uses noconnect; ignore send failure.
                 let _ = substrate.send(
-                    erly_node_substrate::SendTarget::LocalPid(subscriber.clone()),
+                    erly_node_substrate::SendTarget::LocalPid(sub.subscriber.clone()),
                     msg,
                 );
             }
@@ -876,7 +908,7 @@ impl<M> PgHost<M> {
                 let msg = notification(ref_.clone(), "leave", group.clone(), remove);
                 // Best-effort: OTP uses noconnect; ignore send failure.
                 let _ = substrate.send(
-                    erly_node_substrate::SendTarget::LocalPid(subscriber.clone()),
+                    erly_node_substrate::SendTarget::LocalPid(sub.subscriber.clone()),
                     msg,
                 );
             }
