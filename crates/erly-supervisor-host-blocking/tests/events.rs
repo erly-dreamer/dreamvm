@@ -262,15 +262,12 @@ fn transient_normal_exit_produces_no_terminated_event() {
         .unwrap();
     sup.take_events(); // clear ChildStarted
 
-    // NOTE: this simulates the child *completing normally* via
-    // `node.exit(pid, normal)`, which relies on the latent `Node::exit` bug
-    // (OTP IGNORES `exit(pid, normal)` to a non-trapping process; a process
-    // exits `normal` by returning). When that bug is fixed, this and the other
-    // normal-exit tests must move onto a real process-normal-completion
-    // primitive -- see docs/process/backlog.md (Known bugs: "Node::exit ...
-    // missing normal-completion primitive") and this crate's scope-doc
-    // "Known coupling" note.
-    node.exit(pid, Term::Atom(atom("normal"))).unwrap();
+    // Simulate the child *completing normally* via `node.terminate_local` --
+    // the OTP-faithful normal-completion mechanism: a process that returns /
+    // completes fires `DOWN(normal)` to its monitors (here the supervisor),
+    // exactly as `terminate_local` does. (An external `exit(pid, normal)` is a
+    // no-op against a non-trapping process and is the wrong mechanism.)
+    node.terminate_local(&pid);
     drain_one(&mut sup, &mut node).unwrap();
 
     let events = sup.take_events();
@@ -479,7 +476,9 @@ fn any_significant_exit_produces_auto_shutdown_triggered_event() {
         .unwrap();
     sup.take_events();
 
-    node.exit(sig_pid, Term::Atom(atom("normal"))).unwrap();
+    // Normal completion via the OTP-faithful mechanism (see the note in
+    // `transient_normal_exit_produces_no_terminated_event`).
+    node.terminate_local(&sig_pid);
     let result = drain_one(&mut sup, &mut node);
     assert!(
         matches!(result, Err(SupervisorHostError::AutoShutdownTriggered)),

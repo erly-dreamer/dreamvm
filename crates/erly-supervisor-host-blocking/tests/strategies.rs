@@ -1366,7 +1366,7 @@ fn never_policy_does_not_trigger_shutdown() {
         significant: false,
     };
     let pid = sup.start_child(&mut node, spec).unwrap();
-    node.exit(pid, Term::Atom(atom("normal"))).unwrap();
+    node.terminate_local(&pid); // child completes normally (fires DOWN(normal))
     drain_one(&mut sup, &mut node).expect("never policy must not auto-shut-down");
 }
 
@@ -1389,8 +1389,8 @@ fn any_significant_triggers_on_first_significant_down() {
     .unwrap();
     let sig_pid = sup.start_child(&mut node, significant_spec("sig")).unwrap();
 
-    // Significant child exits normally (transient -> not restarted).
-    node.exit(sig_pid, Term::Atom(atom("normal"))).unwrap();
+    // Significant child completes normally (transient -> not restarted).
+    node.terminate_local(&sig_pid);
     let err = drain_one(&mut sup, &mut node).unwrap_err();
     assert!(
         matches!(err, SupervisorHostError::AutoShutdownTriggered),
@@ -1415,12 +1415,12 @@ fn all_significant_triggers_only_on_last_significant_down() {
         .unwrap();
 
     // First significant down: sig_b is still alive, so NO shutdown.
-    node.exit(sig_a, Term::Atom(atom("normal"))).unwrap();
+    node.terminate_local(&sig_a);
     drain_one(&mut sup, &mut node)
         .expect("all_significant must not shut down while a significant child is alive");
 
     // Last significant down: triggers shutdown.
-    node.exit(sig_b, Term::Atom(atom("normal"))).unwrap();
+    node.terminate_local(&sig_b);
     let err = drain_one(&mut sup, &mut node).unwrap_err();
     assert!(
         matches!(err, SupervisorHostError::AutoShutdownTriggered),

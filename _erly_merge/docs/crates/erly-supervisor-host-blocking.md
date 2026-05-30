@@ -408,18 +408,16 @@ Dev: `erly-node-substrate-conformance` (the foreign-substrate cross-substrate te
 
 ## Test coverage
 
-> **Known coupling (latent node bug).** The normal-exit tests drive a child's
-> *normal completion* via `node.exit(pid, normal)`. That is an OTP-incorrect
-> stand-in -- a process exits `normal` by RETURNING (firing `DOWN(normal)` to
-> monitors), not by an external `exit/2` -- and it only works because
-> `erly-node`'s `Node::exit` currently (buggily) kills on `exit(pid, normal)`.
-> erly-node has no real "local process completed with reason R -> `DOWN(R)`"
-> primitive yet (`terminate_local` only unregisters names). When the
-> `Node::exit` signal-rule bug is fixed (which makes `exit(pid, normal)` a
-> no-op per OTP), these tests AND this host's whole normal-exit path must move
-> onto a new process-normal-completion primitive. Tracked together in
-> `docs/process/backlog.md` (Known bugs -- "`Node::exit` exit-signal kill/normal
-> rules + the missing normal-completion primitive").
+> **Normal completion drives through `terminate_local`.** The normal-exit
+> tests simulate a child *completing normally* via `node.terminate_local(&pid)`,
+> the OTP-faithful mechanism: a process that returns / completes fires
+> `DOWN(normal)` to its monitors (here the supervisor), exactly as
+> `terminate_local` does. They previously used `node.exit(pid, normal)`, which
+> relied on a node bug -- per OTP an external `exit(pid, normal)` to a
+> non-trapping process is a no-op; that bug is now fixed (the exit-signal-rules
+> fix), so the tests moved onto `terminate_local`. The host itself observes child
+> death through monitor `DOWN`, so it is unaffected by the `exit(normal)`
+> no-op.
 
 `tests/strategies.rs` -- integration tests plus the `IntensityTracker`
 unit tests in `src/restart.rs`. `tests/events.rs` -- `SupervisorEvent`
