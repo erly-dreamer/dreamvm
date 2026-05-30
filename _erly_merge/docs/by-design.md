@@ -859,13 +859,17 @@ the starkest representational gap -- a non-trapping kill is a
 slot-death `Err(Killed)` on `erly-node-blocking` but an in-band
 `Killed` event on `erly-node-tokio` -- so the same spec runs over
 both nodes and, post-v0.5, DREAM's own impl. The forcing-function
-`normal`-from-link rule is one of its scenarios. The exit-signal
-rules that *both* nodes currently get wrong the same way (the
-untrappable `kill` rewrite; the `exit(Pid, normal)`-to-non-trapping
-no-op) are deliberately not pinned yet -- a sibling differential
-cannot catch a shared bug, so those wait for the OTP-oracle-backed
-exit-signal-rules fix (see `backlog.md` "Known bugs"), which adds
-them failing-first.
+`normal`-from-link rule is one of its scenarios. Because each
+scenario pins the OTP-correct value rather than merely asserting the
+two nodes agree, the battery also catches *shared* bugs the nodes
+get wrong the same way: it drove the exit-signal-rules fix by
+failing on both nodes at once (both wrongly killed on `exit(Pid,
+normal)` and mishandled the untrappable `kill`), then went green
+once the unified exit-signal helper landed. All three rules
+(`normal` ignored, `kill` -> `killed`, `kill` bypasses trap) are now
+pinned. (This is why pinning the spec is worth more than a pure
+sibling differential, which by construction passes when both
+siblings share a bug.)
 
 The pure leaf data structures with no behaviour (`LinkRegistry`,
 `NamedProcessRegistry`, `NodeDownReason`, `decode_spawn_opts`) are

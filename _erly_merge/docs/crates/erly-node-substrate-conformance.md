@@ -109,7 +109,7 @@ the same battery against its own `NodeSubstrate` impl.
 
 ### What the signal tier asserts
 
-The eight signal scenarios, each pinned to the OTP-faithful
+The eleven signal scenarios, each pinned to the OTP-faithful
 outcome:
 
 - a monitor `DOWN` fires `DOWN(normal)` when the target completes
@@ -117,6 +117,12 @@ outcome:
 - a monitor `DOWN` on a non-`kill` exit carries the exit reason;
 - a trapping process receives a non-`kill` exit as an
   `{'EXIT', From, Reason}` message and survives;
+- `exit(Pid, normal)` to a non-trapping process is a no-op (the
+  target survives, its monitors fire no `DOWN`);
+- `exit(Pid, kill)` rewrites the down reason to `killed`;
+- `kill` is untrappable -- it terminates even a trapping process
+  (with the rewritten `killed` reason) rather than delivering an
+  `{'EXIT', From, kill}` message;
 - the forcing-function rule: a non-trapping process linked to one
   that exits `normal` *survives* (`normal` does not propagate
   through a link to a non-trapping process -- the exact drift
@@ -169,18 +175,6 @@ made executable.
 
 ### Deferred (with engineering reason)
 
-- **The untrappable `kill` rule and the `exit(Pid, normal)`
-  no-op.** Two exit-signal scenarios are *not* pinned yet: the
-  untrappable `kill` (and its `kill` -> `killed` reason rewrite),
-  and `exit(Pid, normal)` to a non-trapping process being a
-  no-op. *Engineering reason:* both erly nodes currently share an
-  OTP-source-verified *wrong* answer on these paths, so a sibling
-  differential cannot catch them (the ADR 0008 OTP oracle is the
-  guard for shared bugs). Pinning them now would ship a red
-  battery. They land with the exit-signal-rules fix chunk (see
-  `docs/process/backlog.md` "Known bugs"), which adds them here
-  failing-first, gated on a normal-completion substrate
-  primitive that does not exist yet.
 - **Message-tier and monitor-by-name scenarios.** `send` /
   `reply_gen_call` / `reply_spawn_request` round-trip scenarios
   and monitor-by-name (`MonitorTarget::Name`) are not yet
@@ -261,13 +255,7 @@ a plain in-memory table.
 
 ## Open questions
 
-1. **Where do the deferred exit-signal scenarios land?** They are
-   scheduled with the exit-signal-rules fix chunk in
-   `docs/process/backlog.md` "Known bugs", added failing-first
-   once the normal-completion substrate primitive exists. The
-   open question is purely sequencing -- the design is settled
-   (pin the OTP-correct value, same as every other scenario).
-2. **Does a message-tier need a richer `observe`?** Adding `send`
+1. **Does a message-tier need a richer `observe`?** Adding `send`
    / `reply_gen_call` round-trip scenarios requires narrowing the
    per-node `observe` catch-all that currently ignores the
    GenCall / SysCall / NodeUp / NodeDown events. Whether that is

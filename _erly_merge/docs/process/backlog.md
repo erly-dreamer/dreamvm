@@ -26,19 +26,16 @@ this doc becomes a graveyard.
 
 - **Cross-substrate behavioural differential -- DONE (battery landed).** Built
   as `erly-node-substrate-conformance`'s conformance battery (`run_all` over a
-  `ConformanceSubject`): identity/registry + exit/link/monitor/terminate
-  scenarios, run against both `erly-node-blocking` and `erly-node-tokio` (and,
-  post-v0.5, DREAM's own impl). Each scenario *pins* the OTP-correct value, so a
-  shared regression fails too, not only a divergence. The forcing-function
-  `normal`-from-link rule is a covered scenario. Residual (carried into the
-  exit-signal-rules chunk below, not lost): the untrappable `kill` rewrite and
-  `exit(Pid, normal)` no-op are not yet pinned because both nodes share the wrong
-  answer (a sibling differential cannot catch a shared bug -- the ADR-0008 OTP
-  oracle is still required there); the battery's `run_signals` doc marks the
-  boundary and the exit-signal-rules fix adds those scenarios failing-first.
-  Coverage not yet exercised (follow-up, in the scope doc's deferred list):
-  `send` / `reply_gen_call` / `reply_spawn_request` round-trips and
-  monitor-by-name.
+  `ConformanceSubject`): identity/registry + the full exit/link/monitor/terminate
+  signal rule set, run against both `erly-node-blocking` and `erly-node-tokio`
+  (and, post-v0.5, DREAM's own impl). Each scenario *pins* the OTP-correct value,
+  so a shared regression fails too, not only a divergence -- which is exactly how
+  the battery drove the exit-signal-rules fix (it caught both nodes sharing the
+  wrong `exit(Pid, normal)` / `kill` answer; failing-first, then green). All
+  three exit-signal rules (`normal` ignored, `kill` -> `killed`, `kill` bypasses
+  trap) are now covered. Coverage not yet exercised (follow-up, in the scope
+  doc's deferred list): `send` / `reply_gen_call` / `reply_spawn_request`
+  round-trips and monitor-by-name.
 
 - **Status-accuracy + readiness fleet pass.** Three facets of one
   workspace-wide concern: (a) several crates carry `Status: anticipated`
@@ -160,57 +157,24 @@ this doc becomes a graveyard.
 
 ## Known bugs (latent)
 
-- **`Node::exit` exit-signal kill/normal rules + the missing normal-completion
-  primitive (BOTH nodes; one focused chunk).** Two coupled problems,
-  OTP-source-verified, surfaced by an attempted fix that was REVERTED because
-  it exposed the second:
-  - **The signal-rule bug.** `Node::exit`'s local-pid branch switches only on
-    `trap_exit`: tokio does not bypass `trap_exit` for `kill` (untrappable) nor
-    rewrite `kill` -> `killed` (a DRIFT vs its own `deliver_inbound_exit`);
-    BOTH nodes wrongly KILL on `exit(Pid, normal)` to a non-trapping process,
-    which OTP IGNORES (`erlang.erl exit_signal/2` docs lines 2530-2532: "has no
-    effect if P is not trapping"; `erl_proc_sig_queue.c:4738-4769`). Both
-    siblings agree on the wrong answer, so a sibling differential PASSES -- only
-    the OTP rule/oracle catches it.
-  - **The prerequisite that blocks the fix.** Making `exit(Pid, normal)` a
-    no-op (correct) breaks `erly-supervisor-host-blocking`'s tests, which used
-    `node.exit(child, normal)` to simulate a child *completing normally*. That
-    is the wrong mechanism: in OTP a process exits `normal` by RETURNING (which
-    fires `DOWN(normal)` to monitors), not by being sent `exit/2`. The *normal*
-    path already exists and is correct: `terminate_local(&Pid)` fires
-    `DOWN(normal)` to monitors AND propagates links (normal-aware) -- verified,
-    blocking via `unregister_client_pid` -> `propagate_exit_from_kill(pid,
-    normal)`, tokio via `propagate_links_on_death` + `fire_monitor_down_for_pid`;
-    the conformance battery's `monitor_down_on_terminate` /
-    `link_normal_does_not_propagate` pin exactly this. So once the supervisor
-    stops abusing `exit(child, normal)` it can drive normal completion through
-    `terminate_local(child)`. What is genuinely missing is a *reason-carrying*
-    variant for NON-normal completion: `terminate_local` hardcodes `normal` and
-    cannot fire `DOWN(R)` for an arbitrary `R`. (Earlier this bullet claimed
-    `terminate_local` "fires no `DOWN`, no link propagation" -- stale; it has
-    fired both for some time.)
-  **Fix (do together):** (1) add the normal-completion primitive -- a substrate
-  op for "process P terminated with reason R" that fires `DOWN(R)` to monitors
-  (for ANY R, including `normal`) + link propagation (normal-aware) + slot
-  teardown. Design choice: a new op vs widening `terminate_local(&Pid)` ->
-  `terminate_local(&Pid, reason)` (15 call sites incl. `erly-genserver-blocking`;
-  the spawn-counterpart semantics must stay coherent). (2) apply the unified
-  exit-signal helper (tokio's `deliver_inbound_exit` logic, `normal` ignored,
-  `kill` -> `killed`, parameterised by `from`; collapses blocking's redundant
-  `dispatch_exit2_to_local`). (3) migrate `erly-supervisor-host-*` (+ any other
-  host that drives child exits) and their tests onto the new primitive. The
-  reverted attempt (one commit) has the working unified helper + failing-first
-  tests to lift from. **Latent** today (erpc sends only tuple reasons; the
-  supervisor host is `anticipated`, not shipped). Failing realotp/unit probe
-  first. Was attempted + reverted this cycle; the substrate-design prerequisite
-  makes it a focused chunk, not a drop-in. **Also reconcile here:** the
-  post-kill `is_process_alive` semantics. The blocking node lets a killed mailbox
-  slot linger (so the kill reason stays readable), so `is_process_alive` reports
-  `true` for a just-killed non-trapping pid until the slot is drained / reaped;
-  whether that should report `false` immediately (OTP processes a kill signal
-  synchronously) is the same exit-signal-rules question. The conformance battery
-  sidesteps it (asserts the kill through the mailbox, not via liveness); the fix
-  chunk should decide the reap timing and let the battery pin liveness too.
+- **Blocking `is_process_alive` reports `true` for a killed-but-undrained slot.**
+  The exit-signal kill/normal rules themselves are now FIXED (the unified
+  exit-signal helper -- `normal` ignored, `kill` -> `killed`, `kill` bypasses
+  trap -- landed on both nodes, the supervisor host's normal-completion tests
+  moved onto `terminate_local`, and the conformance battery pins all three rules;
+  the `reason`-carrying `terminate_local` the earlier framing fretted about was
+  unnecessary -- for non-normal `R`, `exit(P, R)` and "completed with R" are
+  observationally identical). The one residual: the blocking node lets a killed
+  mailbox slot linger (so the kill reason stays readable as a slot-death error),
+  so `is_process_alive` returns `true` for a just-killed non-trapping pid until
+  the slot is drained / reaped. Whether that should read `false` immediately
+  (erly processes the kill synchronously, so the process is gone) is a mailbox
+  -lifecycle question, not a signal-rule one. The conformance battery sidesteps
+  it (asserts the kill through the mailbox, not via liveness). **Latent** and
+  low-stakes (`is_process_alive` is racy in OTP too); revisit if a consumer needs
+  promptly-correct post-kill liveness. When addressing the reap timing, re-check
+  `erly-node-blocking/tests/unit.rs::exit_kill_to_trapping_bypasses_trap`, whose
+  liveness gate is implicitly coupled to the current lingering-slot behaviour.
 
 ## Wave buildout (concurrency waves, remaining)
 

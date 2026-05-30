@@ -132,22 +132,20 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
 ///
 /// # Coverage boundary
 ///
-/// The scenarios here are the ones every real substrate currently honours.
-/// Three exit-signal rules are deliberately **not yet** covered: the untrappable
-/// `kill` (and its `kill` -> `killed` reason rewrite), and the
-/// `exit(Pid, normal)`-to-a-non-trapping-process no-op. Both erly nodes have
-/// known, OTP-source-verified divergences on those paths (the substrate `exit`
-/// path drifts from each node's own inbound exit handling), and the fix is a
-/// separate focused chunk gated on a normal-completion substrate primitive (see
-/// `docs/process/backlog.md` "Known bugs"). Pinning those scenarios now would
-/// ship a red battery; they land with the exit-signal-rules fix, which adds them
-/// here failing-first. What IS covered is the rule whose drift forced this
-/// battery into existence: a non-trapping process linked to one exiting `normal`
-/// must survive (the `link_normal_does_not_propagate` scenario).
+/// The signal tier covers the full OTP exit-signal rule set -- `normal`
+/// (ignored by a non-trapping target), `kill` (untrappable, rewritten to
+/// `killed`), and arbitrary reasons -- across both direct `exit` and link
+/// propagation, plus monitor `DOWN` and the trap-exit message path. Not yet
+/// exercised (engineering-bounded follow-up, see the scope doc): `send` /
+/// `reply_gen_call` / `reply_spawn_request` round-trips and monitor-by-name
+/// (`MonitorTarget::Name`).
 pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_down_on_terminate(subject);
     monitor_down_on_exit(subject);
     trap_exit_delivers_signal(subject);
+    exit_normal_to_non_trapping_is_ignored(subject);
+    exit_kill_rewrites_reason_to_killed(subject);
+    kill_is_untrappable(subject);
     link_normal_does_not_propagate(subject);
     link_nonnormal_kills(subject);
     link_to_trapping_delivers_exit(subject);
@@ -224,6 +222,75 @@ fn trap_exit_delivers_signal<C: ConformanceSubject>(subject: &mut C) {
             reason: reason("shutdown")
         }],
         "a trapping process must receive the exit as a message"
+    );
+}
+
+/// `exit(Pid, normal)` to a NON-trapping process is a no-op: the target
+/// survives and its monitors fire no `DOWN`. The substrate `exit` op is always a
+/// signal to *another* process (self-termination is `terminate_local`), so the
+/// OTP `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag is never set -- `normal` has no
+/// effect on a non-trapping target (`erlang.erl exit_signal/2` docs 2520-2534;
+/// `erl_proc_sig_queue.c:4758-4762`).
+fn exit_normal_to_non_trapping_is_ignored<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, _tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    s.monitor(watcher, MonitorTarget::Pid(target.clone()))
+        .expect("monitor target");
+    s.exit(target.clone(), reason("normal"))
+        .expect("exit target normal");
+    assert!(
+        s.is_process_alive(&target),
+        "exit(Pid, normal) to a non-trapping process must be a no-op (target survives)"
+    );
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![],
+        "exit(Pid, normal) to a non-trapping process must fire no DOWN"
+    );
+}
+
+/// `exit(Pid, kill)` rewrites the reason to `killed` before it reaches the
+/// target's monitors (`erl_proc_sig_queue.c:4767-4768`). A monitoring process
+/// observes `DOWN(killed)`, never `DOWN(kill)`.
+fn exit_kill_rewrites_reason_to_killed<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, _tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    s.monitor(watcher, MonitorTarget::Pid(target.clone()))
+        .expect("monitor target");
+    s.exit(target, reason("kill")).expect("exit target kill");
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![Observed::Down {
+            reason: reason("killed")
+        }],
+        "exit(Pid, kill) must rewrite the DOWN reason to `killed`"
+    );
+}
+
+/// `kill` is untrappable: it terminates even a trapping process, which is
+/// killed (with the rewritten `killed` reason) rather than receiving an
+/// `{'EXIT', From, kill}` message (`erl_proc_sig_queue.c:4740`).
+fn kill_is_untrappable<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, mut tb) = s.spawn_local(trapping()).expect("spawn trapping target");
+    s.exit(target.clone(), reason("kill"))
+        .expect("exit trapping target kill");
+    assert_eq!(
+        C::observe(&mut tb),
+        vec![Observed::Killed {
+            reason: reason("killed")
+        }],
+        "kill must bypass trap_exit and terminate the process with reason `killed`"
     );
 }
 

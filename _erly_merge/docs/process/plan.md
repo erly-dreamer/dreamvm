@@ -61,15 +61,6 @@ chunk boundary.)
 
 Items behind *Now*, all in `backlog.md`:
 
-- **Exit-signal-rules fix (BOTH nodes; Known bugs).** The conformance battery
-  deliberately does not yet pin the untrappable `kill` rewrite or the
-  `exit(Pid, normal)`-to-non-trapping no-op: both nodes share the wrong answer,
-  so a sibling differential cannot catch it. The fix applies the unified
-  exit-signal helper (`normal` ignored, `kill` -> `killed`) and adds a
-  reason-carrying completion primitive for non-normal child completion, then
-  migrates the supervisor host off its `exit(child, normal)` abuse. Lands the
-  deferred battery scenarios failing-first. Prerequisite-gated; detail in
-  `backlog.md` Known bugs.
 - **Status-accuracy + readiness fleet pass** (existing top-of-backlog item),
   still including the three `erly-file-host-{core,blocking,tokio}` crates
   (`Status: anticipated`, awaiting the ADR-0005 readiness walk + deferred-oracle
@@ -107,16 +98,23 @@ battery via a `tests/conformance.rs` whose only substrate-specific code is
 in-band `Killed` event into one shape. Post-v0.5 DREAM runs the same battery
 against its own impl.
 
-Coverage boundary (documented in `run_signals` + the scope doc, not silent): the
-untrappable `kill` rewrite and the `exit(Pid, normal)` no-op are **not** pinned
-yet -- both nodes share the wrong answer there, which a sibling differential
-cannot catch, so they wait for the OTP-oracle-backed exit-signal-rules fix (now
-top of *Up next*), which adds them failing-first. Not yet exercised (scope-doc
-deferred list): `send` / `reply_gen_call` / `reply_spawn_request` round-trips and
-monitor-by-name. Fresh-eyes review confirmed OTP fidelity of every pinned
-scenario and surfaced a stale `terminate_local` premise in the backlog Known-bugs
-entry (corrected: `terminate_local` already fires `DOWN(normal)` + normal-aware
-link propagation; the gap is its hardcoded `normal` reason).
+**...and the exit-signal-rules fix it immediately drove.** The pinned battery
+caught both nodes sharing a wrong answer (`exit(Pid, normal)` to a non-trapping
+process wrongly killed; the untrappable `kill` mishandled -- tokio neither
+rewrote `kill` -> `killed` nor bypassed `trap_exit`), failing-first on both. Fix:
+re-applied the previously-reverted unified exit-signal helper to both nodes
+(`normal` ignored, `kill` -> `killed`, `kill` bypasses trap; one
+`dispatch_exit_to_local` for all callers, redundant `dispatch_exit2_to_local`
+gone), and -- the piece the reverted attempt lacked -- migrated the
+`erly-supervisor-host-blocking` tests off their `exit(child, normal)` abuse onto
+`terminate_local(child)`, the OTP-faithful normal-completion mechanism (the host
+observes children via monitor `DOWN`, so it was never coupled to the bug). The
+"missing reason-carrying primitive" the revert feared was unnecessary: for
+non-normal `R`, `exit(P, R)` and "completed with R" are observationally
+identical. The battery now pins all three exit-signal rules. One residual in
+`backlog.md` Known bugs: blocking's `is_process_alive` reports `true` for a
+killed-but-undrained slot (a mailbox-lifecycle question, not a signal-rule one;
+low-stakes).
 
 ## Recent discoveries
 
