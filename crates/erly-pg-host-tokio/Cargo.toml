@@ -4,21 +4,19 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Local pg scope participant hosted by erly-node-tokio: async join/leave/members with local-node state. Peer-broadcast path deferred."
+description = "Thin tokio-runtime bridge over erly-pg-host-core: wires PgHost<AsyncMailbox> into the erly-node-tokio drive loop with async handle_mailbox_event / handle_node_event / enable_peer_broadcast helpers."
 
-# Layer 8: depends on erly-node-tokio (layer 7). Provides PgHost with
-# local-node join/leave/members/which_groups surface per OTP pg semantics.
-# Mode A only (erly-node-tokio is Mode A at v0.1; Mode B/C deferred per ADR 0028).
-# Peer-broadcast (CRDT-style sync with remote pg scope processes) is deferred;
-# see docs/crates/erly-pg-host-tokio.md Out-of-scope section.
-# Surface declared in `docs/crates/erly-pg-host-tokio.md`.
+# Layer 8: same-layer DAG (ADR 0009) -- depends on erly-pg-host-core (8),
+# erly-node-tokio (7), and erly-node-substrate (6). See
+# docs/crates/erly-pg-host-tokio.md.
 
 [dependencies]
+erly-pg-host-core = { path = "../erly-pg-host-core" }
 erly-node-tokio = { path = "../erly-node-tokio" }
-erly-symbols = { path = "../erly-symbols" }
+erly-node-substrate = { path = "../erly-node-substrate" }
 erly-etf = { path = "../erly-etf" }
-thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+erly-symbols = { path = "../erly-symbols" }
 
 [dev-dependencies]
+erly-symbols = { path = "../erly-symbols" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

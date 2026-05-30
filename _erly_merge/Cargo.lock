@@ -1964,9 +1964,10 @@ name = "erly-pg-host-tokio"
 version = "0.0.0"
 dependencies = [
  "erly-etf",
+ "erly-node-substrate",
  "erly-node-tokio",
+ "erly-pg-host-core",
  "erly-symbols",
- "thiserror",
  "tokio",
 ]
 
