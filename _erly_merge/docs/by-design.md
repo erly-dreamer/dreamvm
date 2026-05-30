@@ -913,6 +913,27 @@ delivery-to-host, never observe a reply locally -- reply
 correctness is pinned at `erly-file-host-core` via the
 `StubSubstrate` capture + `erly-file` codec round-trip.
 
+**This dist-peer-only boundary is deliberate, confirmed against the
+primary consumer.** `erly-node-{blocking,tokio}` are the *peer-
+connection* layer (inbound dist connections, distributed spawn
+requests). They are not a local OTP runtime where Rust processes
+`gen_server:call` each other -- that is the VM's job. DREAM
+(`~/projects/dreamvm`) consumes `erly-node-tokio` strictly for the
+peer-connection lifecycle and runs **all** local gen_server traffic
+through its own scheduler / process table / mailboxes (stock
+`gen_server.erl` bytecode over its own message passing); when a
+local DREAM process calls `file_server_2`, DREAM's own
+`NodeSubstrate` impl delivers the reply locally. The substrate-
+generic host *logic* (`erly-file-host-core`) is unchanged across
+both: it just calls `reply_gen_call`, and each substrate routes it
+(erly-node to a dist peer, DREAM locally). So local gen_call
+hosting belongs in the *substrate impl*, never in `erly-node`;
+giving `erly-node` a local-delivery path would blur the
+peer-connection boundary it is meant to be. A consumer that wants
+local OTP-process-to-OTP-process hosting on plain `erly-node`
+implements that delivery in its own `NodeSubstrate`, exactly as
+DREAM does.
+
 ## Why is `erly-cluster-fanout::partition_view` snapshot-based, not subscription-based?
 
 OTP exposes `net_kernel:monitor_nodes/1` for live partition
