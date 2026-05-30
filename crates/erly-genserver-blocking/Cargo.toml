@@ -20,6 +20,7 @@ erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
 
 [dev-dependencies]
+erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-erldist = { path = "../erly-erldist" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }

@@ -133,18 +133,25 @@ API in `docs/crates/erly-node-blocking.md`):
 - **The `SubstrateEvent` delivery model (as a contract, not a `recv`).**
   The host consumes events the *driver feeds in*: `Message(Term)`,
   `Exit { from, reason }`, `MonitorDown { ref_, target, reason }`,
-  `GenCall { envelope }`, `NodeUp(NodeName)`, and
-  `NodeDown { node, reason }`. `NodeDown`'s `reason` is a
-  substrate-neutral `Term`: the Node driver maps its typed
+  `GenCall { envelope }`, `SysCall { from_pid, tag, message }`,
+  `NodeUp(NodeName)`, and `NodeDown { node, reason }`. `NodeDown`'s
+  `reason` is a substrate-neutral `Term`: the Node driver maps its typed
   `NodeDownReason` onto a term so the host stays decoupled from any one
   substrate's error model. The trait specifies the *event type* the host
   handles; it does NOT own a blocking `recv` that produces them. The
   consumer's loop produces events (by blocking, awaiting, or yielding on
   its own substrate) and hands them to the host's `handle_event`. This is
   the load-bearing line: keeping the wait in the driver is what lets one
-  sync trait serve all three runtimes. (A `SysCall` enrichment was not
-  needed at v1 and is not in the enum; it can join when a host that
-  handles sys messages lands, pre-1.0 cheaply.)
+  sync trait serve all three runtimes.
+
+  *Extension log (each addition recorded with the host that drove it):*
+  `SysCall` joined the enum, and `SystemMessage` (the decoded
+  sys-protocol message it carries) was lifted here from
+  `erly-node-blocking`, both **driven by the `erly-genserver-blocking`
+  retrofit** (ADR 0034 pilot): the gen_server host answers `sys:get_state`
+  / `sys:get_status` etc., so it needs the sys inbound on the
+  substrate-neutral event. `SystemMessageHandler` / `SystemMessageKind`
+  (Node config / event-classifier types) stayed in `erly-node-blocking`.
 
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
   `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted
@@ -152,8 +159,10 @@ API in `docs/crates/erly-node-blocking.md`):
   single definition serves the trait and every implementor without an
   identity fork (ADR 0004; Resolved question 1). Plus `SpawnOptions`
   (substrate-neutral spawn options; `trap_exit` is the universal OTP
-  concept a substrate maps to its native mailbox options) and
-  `SubstrateEvent` (the driver-fed inbound event above).
+  concept a substrate maps to its native mailbox options), `SubstrateEvent`
+  (the driver-fed inbound event above), and `SystemMessage` (the decoded
+  sys-protocol message `SubstrateEvent::SysCall` carries, lifted from
+  `erly-node-blocking` for the genserver retrofit).
 
 ### Out of scope
 
