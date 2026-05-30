@@ -27,7 +27,7 @@ mod observe;
 mod stub;
 mod subject;
 
-pub use battery::run_identity;
+pub use battery::{run_all, run_identity, run_signals};
 pub use host::EchoHost;
 pub use observe::Observed;
 pub use stub::{StubError, StubOpLog, StubSubstrate, StubSubstrateOp};

@@ -18,13 +18,25 @@
 //! - the signal tier (exit / link / monitor / terminate), observed through
 //!   mailbox delivery -- real substrates only.
 
-use erly_node_substrate::{NodeSubstrate, SpawnOptions};
-use erly_symbols::{Atom, Pid};
+use erly_etf::Term;
+use erly_node_substrate::{LinkTarget, NodeSubstrate, SpawnOptions};
+use erly_symbols::{Atom, MonitorTarget, Pid};
 
-use crate::ConformanceSubject;
+use crate::{ConformanceSubject, Observed};
 
 pub(crate) fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+/// An atom reason term, the common exit / down reason shape.
+fn reason(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+/// `SpawnOptions` for a process that traps exits (`process_flag(trap_exit,
+/// true)`): exit signals arrive as messages instead of terminating it.
+fn trapping() -> SpawnOptions {
+    SpawnOptions { trap_exit: true }
 }
 
 /// Identity / liveness / registry conformance.
@@ -107,5 +119,229 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
         s.whereis(&named),
         Some(named_pid),
         "spawn_local_named must atomically register the name"
+    );
+}
+
+/// Exit / link / monitor / terminate conformance, observed through mailbox
+/// delivery.
+///
+/// Each scenario asserts the OTP-faithful observation a watching / linked /
+/// trapping process makes when another process terminates. Subjects must deliver
+/// real signals (the [`StubSubstrate`](crate::StubSubstrate)'s signal ops are
+/// recorded no-ops, so it does **not** run this tier).
+///
+/// # Coverage boundary
+///
+/// The scenarios here are the ones every real substrate currently honours.
+/// Three exit-signal rules are deliberately **not yet** covered: the untrappable
+/// `kill` (and its `kill` -> `killed` reason rewrite), and the
+/// `exit(Pid, normal)`-to-a-non-trapping-process no-op. Both erly nodes have
+/// known, OTP-source-verified divergences on those paths (the substrate `exit`
+/// path drifts from each node's own inbound exit handling), and the fix is a
+/// separate focused chunk gated on a normal-completion substrate primitive (see
+/// `docs/process/backlog.md` "Known bugs"). Pinning those scenarios now would
+/// ship a red battery; they land with the exit-signal-rules fix, which adds them
+/// here failing-first. What IS covered is the rule whose drift forced this
+/// battery into existence: a non-trapping process linked to one exiting `normal`
+/// must survive ([`link_normal_does_not_propagate`]).
+pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
+    monitor_down_on_terminate(subject);
+    monitor_down_on_exit(subject);
+    trap_exit_delivers_signal(subject);
+    link_normal_does_not_propagate(subject);
+    link_nonnormal_kills(subject);
+    link_to_trapping_delivers_exit(subject);
+    unlink_stops_propagation(subject);
+    demonitor_stops_down(subject);
+}
+
+/// The full battery: identity tier then signal tier. The entry point a real
+/// substrate's `tests/conformance.rs` calls.
+pub fn run_all<C: ConformanceSubject>(subject: &mut C) {
+    run_identity(subject);
+    run_signals(subject);
+}
+
+/// `terminate_local` fires `DOWN(normal)` to a monitoring process: a process
+/// that returns / completes normally still notifies its monitors
+/// (`erl_proc_sig_queue.c` monitor down on exit).
+fn monitor_down_on_terminate<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, _tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    s.monitor(watcher, MonitorTarget::Pid(target.clone()))
+        .expect("monitor target");
+    s.terminate_local(&target);
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![Observed::Down {
+            reason: reason("normal")
+        }],
+        "terminate_local must fire DOWN(normal) to a monitoring process"
+    );
+}
+
+/// A non-`kill` exit to a non-trapping monitored process fires `DOWN(Reason)`
+/// carrying the exit reason.
+fn monitor_down_on_exit<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, _tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    s.monitor(watcher, MonitorTarget::Pid(target.clone()))
+        .expect("monitor target");
+    s.exit(target, reason("shutdown")).expect("exit target");
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![Observed::Down {
+            reason: reason("shutdown")
+        }],
+        "an exit to a monitored process must fire DOWN carrying the reason"
+    );
+}
+
+/// A trapping process receives a non-`kill` exit signal as an `{'EXIT', From,
+/// Reason}` message and survives.
+fn trap_exit_delivers_signal<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, mut tb) = s.spawn_local(trapping()).expect("spawn trapping target");
+    s.exit(target.clone(), reason("shutdown"))
+        .expect("exit trapping target");
+    assert!(
+        s.is_process_alive(&target),
+        "a trapping process must survive a non-kill exit signal"
+    );
+    assert_eq!(
+        C::observe(&mut tb),
+        vec![Observed::Exit {
+            reason: reason("shutdown")
+        }],
+        "a trapping process must receive the exit as a message"
+    );
+}
+
+/// The forcing-function scenario. A non-trapping process linked to one that
+/// exits `normal` must **survive** -- `normal` does not propagate through a link
+/// to a non-trapping process (`erl_proc_sig_queue.c`: no `NORMAL_KILLS` flag).
+/// The drift on this exact rule shipped and was caught only by review.
+fn link_normal_does_not_propagate<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (linked, mut lb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn linked");
+    let (dying, _db) = s.spawn_local(SpawnOptions::default()).expect("spawn dying");
+    s.link(linked.clone(), LinkTarget::LocalPid(dying.clone()))
+        .expect("link");
+    s.terminate_local(&dying); // exits `dying` with reason normal
+    assert!(
+        s.is_process_alive(&linked),
+        "a non-trapping process linked to one exiting normal must survive"
+    );
+    assert_eq!(
+        C::observe(&mut lb),
+        vec![],
+        "a normal exit must deliver nothing to a non-trapping linked process"
+    );
+}
+
+/// A non-trapping process linked to one that exits with a non-`normal` reason is
+/// itself killed with that reason (the exit cascades through the link).
+fn link_nonnormal_kills<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (linked, mut lb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn linked");
+    let (dying, _db) = s.spawn_local(SpawnOptions::default()).expect("spawn dying");
+    s.link(linked.clone(), LinkTarget::LocalPid(dying.clone()))
+        .expect("link");
+    s.exit(dying, reason("shutdown")).expect("exit dying");
+    // The kill is asserted through the mailbox, not `is_process_alive`: a
+    // process killed by an (in-OTP asynchronous) exit signal is racy to probe
+    // for liveness, and the substrates legitimately differ on when the killed
+    // slot is reaped (blocking lets it linger so the kill reason stays readable;
+    // see `docs/process/plan.md` Recent discoveries). The OTP-observable fact is
+    // the cascading kill the linked process receives.
+    assert_eq!(
+        C::observe(&mut lb),
+        vec![Observed::Killed {
+            reason: reason("shutdown")
+        }],
+        "the cascading exit must surface as a kill carrying the reason"
+    );
+}
+
+/// A trapping process linked to one that exits with a non-`normal` reason
+/// receives the cascading exit as an `{'EXIT', From, Reason}` message and
+/// survives.
+fn link_to_trapping_delivers_exit<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (linked, mut lb) = s.spawn_local(trapping()).expect("spawn trapping linked");
+    let (dying, _db) = s.spawn_local(SpawnOptions::default()).expect("spawn dying");
+    s.link(linked.clone(), LinkTarget::LocalPid(dying.clone()))
+        .expect("link");
+    s.exit(dying, reason("shutdown")).expect("exit dying");
+    assert!(
+        s.is_process_alive(&linked),
+        "a trapping linked process must survive the cascading exit"
+    );
+    assert_eq!(
+        C::observe(&mut lb),
+        vec![Observed::Exit {
+            reason: reason("shutdown")
+        }],
+        "a trapping linked process must receive the cascading exit as a message"
+    );
+}
+
+/// `unlink` stops exit propagation: an unlinked process is unaffected by the
+/// other's death.
+fn unlink_stops_propagation<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (unlinked, mut ub) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn unlinked");
+    let (dying, _db) = s.spawn_local(SpawnOptions::default()).expect("spawn dying");
+    s.link(unlinked.clone(), LinkTarget::LocalPid(dying.clone()))
+        .expect("link");
+    s.unlink(unlinked.clone(), LinkTarget::LocalPid(dying.clone()))
+        .expect("unlink");
+    s.exit(dying, reason("shutdown")).expect("exit dying");
+    assert!(
+        s.is_process_alive(&unlinked),
+        "an unlinked process must be unaffected by the other's exit"
+    );
+    assert_eq!(
+        C::observe(&mut ub),
+        vec![],
+        "an unlinked process must observe nothing"
+    );
+}
+
+/// `demonitor` stops the `DOWN`: a process that dropped its monitor receives no
+/// `DOWN` when the target dies.
+fn demonitor_stops_down<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, _tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    let mref = s
+        .monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
+        .expect("monitor target");
+    s.demonitor(watcher, mref).expect("demonitor");
+    s.terminate_local(&target);
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![],
+        "a demonitored watcher must receive no DOWN"
     );
 }
