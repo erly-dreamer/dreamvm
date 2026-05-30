@@ -554,6 +554,26 @@ impl Node {
         self.core.borrow_mut().subscribe_with_options(pid, options)
     }
 
+    /// Allocate a local pid and subscribe its mailbox with `options`.
+    ///
+    /// The unnamed counterpart of [`spawn_local_named`](Self::spawn_local_named):
+    /// it allocates a fresh local pid (always local by construction) and
+    /// subscribes a mailbox for it, but does not register a name. It therefore
+    /// cannot fail -- `NodeError::NameAlreadyRegistered` is the only failure
+    /// `spawn_local_named` adds -- and returns the `(Pid, Mailbox)` tuple
+    /// directly. This is the operation the `NodeSubstrate::spawn_local` trait
+    /// method maps onto (ADR 0034).
+    pub fn spawn_local(&mut self, options: MailboxOptions) -> (Pid, Mailbox) {
+        let pid = self.local_pid();
+        // The pid was just allocated by this node, so it is local by
+        // construction: `subscribe_with_options` only returns `None` for a
+        // foreign pid, which cannot occur here.
+        let mailbox = self
+            .subscribe_with_options(pid.clone(), options)
+            .expect("freshly allocated local pid is always subscribable");
+        (pid, mailbox)
+    }
+
     /// Allocate a local pid, subscribe its mailbox, and register it under
     /// `name` -- atomically from the caller's perspective.
     ///

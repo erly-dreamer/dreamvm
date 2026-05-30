@@ -1,0 +1,105 @@
+//! `impl NodeSubstrate for Node` (ADR 0034).
+//!
+//! Maps each [`NodeSubstrate`] trait method onto the existing `Node` method.
+//! The impl is thin because the operation surface is a near-mechanical lift of
+//! today's `impl Node { … }`: the only new Node surface this seam required was
+//! the unnamed [`Node::spawn_local`] counterpart of `spawn_local_named`.
+//!
+//! The substrate-neutral [`SpawnOptions`] maps onto the Node's `MailboxOptions`
+//! with the unbounded overflow policy (matching OTP's unbounded mailbox
+//! semantics); `trap_exit` threads through directly.
+
+use erly_etf::Term;
+use erly_node_substrate::{GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions};
+use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+
+use crate::error::NodeError;
+use crate::mailbox::{Mailbox, MailboxOptions, MailboxOverflowPolicy};
+use crate::node::Node;
+use crate::spawn::NodeReplyHandle;
+
+/// Translate substrate-neutral spawn options into the Node's mailbox options.
+///
+/// `SpawnOptions` carries only the universal `trap_exit` flag; the overflow
+/// policy is the Node's concern, and `Unbounded` matches OTP's mailbox
+/// semantics (no bounds check on enqueue).
+fn mailbox_options(options: SpawnOptions) -> MailboxOptions {
+    MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: options.trap_exit,
+    }
+}
+
+impl NodeSubstrate for Node {
+    type Mailbox = Mailbox;
+    type ReplyHandle = NodeReplyHandle;
+    type Error = NodeError;
+
+    fn local_pid(&mut self) -> Pid {
+        Node::local_pid(self)
+    }
+
+    fn local_ref(&mut self) -> Ref {
+        Node::local_ref(self)
+    }
+
+    fn spawn_local(&mut self, options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error> {
+        Ok(Node::spawn_local(self, mailbox_options(options)))
+    }
+
+    fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        options: SpawnOptions,
+    ) -> Result<(Pid, Self::Mailbox), Self::Error> {
+        Node::spawn_local_named(self, name, mailbox_options(options))
+    }
+
+    fn send(&mut self, target: SendTarget, message: Term) -> Result<(), Self::Error> {
+        Node::send(self, target, message)
+    }
+
+    fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
+        Node::monitor(self, from, target)
+    }
+
+    fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), Self::Error> {
+        Node::demonitor(self, from, ref_)
+    }
+
+    fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
+        Node::link(self, from, to)
+    }
+
+    fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
+        Node::unlink(self, from, to)
+    }
+
+    fn exit(&mut self, to: Pid, reason: Term) -> Result<(), Self::Error> {
+        Node::exit(self, to, reason)
+    }
+
+    fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
+        Node::register_name(self, name, pid)
+    }
+
+    fn unregister(&mut self, name: Atom) -> Result<(), Self::Error> {
+        Node::unregister_name(self, name)
+    }
+
+    fn whereis(&self, name: &Atom) -> Option<Pid> {
+        Node::whereis(self, name)
+    }
+
+    fn reply_gen_call(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: Term,
+    ) -> Result<(), Self::Error> {
+        Node::reply_gen_call(self, envelope, reply)
+    }
+
+    fn reply_handle(&self) -> Self::ReplyHandle {
+        Node::reply_handle(self)
+    }
+}
