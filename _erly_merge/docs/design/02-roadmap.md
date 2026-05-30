@@ -469,12 +469,22 @@ when the crate actually lands. Scope docs at
 | `erly_companion` (Erlang lib) | --   | 5     | anticipated |
 | `erly-cluster-blocking`       | 7    | 5     | ready (v0.1) |
 | `erly-cluster-fanout`         | 7    | 5     | ready (v0.1) |
+| `erly-node-substrate`         | 6    | 4.7   | anticipated (NodeSubstrate seam; Wave-5 prerequisite, ADR 0034) |
 | `erly-node-blocking`          | 7    | 5     | ready (v0.1) |
 | `erly-node-tokio`             | 7    | 6     | anticipated (Mode A/B/C substrate live; release-readiness pending) |
-| `erly-genserver-tokio`        | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
-| `erly-supervisor-host-tokio`  | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
-| `erly-pg-host-blocking`       | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; local-node surface; peer-broadcast deferred) |
-| `erly-pg-host-tokio`          | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; Mode A; local-node surface; peer-broadcast deferred) |
+| `erly-file-host-{blocking,tokio}` | 8 | 4.8   | anticipated (near-term DREAM unblocker; `prim_file`/`file_server_2`) |
+| `erly-app-control-{blocking,tokio}` | 8 | 8   | anticipated (application:load/start/stop host; sibling of erly-app-runtime codec) |
+| `erly-genserver-blocking`     | 8    | 5     | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
+| `erly-genserver-tokio`        | 8    | 7     | anticipated (Wave 7 of the concurrency buildout; generic over NodeSubstrate) |
+| `erly-supervisor-host-blocking` | 8  | 5     | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
+| `erly-supervisor-host-tokio`  | 8    | 7     | anticipated (Wave 7 of the concurrency buildout; generic over NodeSubstrate) |
+| `erly-pg-host-blocking`       | 8    | 8     | anticipated (local membership + peer-broadcast built; retrofit onto NodeSubstrate pending; DREAM-consumed -- reconcile Status) |
+| `erly-pg-host-tokio`          | 8    | 8     | in progress (local membership + peer-broadcast landed; first consumer DREAM v0.5; retrofit onto NodeSubstrate pending; ADR-0005 walk pending) |
+| `erly-erpc-host-{blocking,tokio}` | 8 | 8    | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
+| `erly-global-host-{blocking,tokio}` | 8 | 9 | anticipated (built; retrofit onto NodeSubstrate pending; DREAM-consumed -- reconcile Status) |
+| `erly-code-host-{blocking,tokio}` | 8 | 8    | anticipated (generic over NodeSubstrate) |
+| `erly-io-host-{blocking,tokio}` | 8  | 9     | anticipated (generic over NodeSubstrate) |
+| `erly-net-kernel-host-{blocking,tokio}` | 8 | 9 | anticipated (generic over NodeSubstrate) |
 | `erly-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `erly-cover-types`            | 4    | 9     | ready (v0.1) |
 | `erly-erl-rewrite`            | 3    | 6     | ready (v0.1) |
@@ -707,11 +717,31 @@ commitment when the relevant work begins.
 
 ## Concurrency buildout (next major effort)
 
-Per ADR 0028-0032. Foundation buildout is largely complete;
-the concurrency direction is the next major effort. Master
-strategy: `06-concurrency-direction.md`. Sequencing rationale
-and detailed wave descriptions: `roadmap/new-crates-and-tiers.md`
-(in the draft directory) and below.
+Per ADR 0028-0032 (+ ADR 0034). Foundation buildout is largely
+complete; the concurrency direction is the next major effort. Master
+strategy: `06-concurrency-direction.md`. Sequencing rationale and
+detailed wave descriptions: `docs/process/concurrency-buildout-plan.md`
+and below.
+
+**DREAM-prerequisite ordering (ADR 0034).** The host tier (Waves 5 / 7 /
+8 / 9) is generic over a `NodeSubstrate` trait, not bound to concrete
+`erly-node`, so a bring-your-own-runtime consumer (DREAM, a Rust BEAM VM)
+can consume the OTP-service host logic. Two items are pulled forward
+ahead of the host fleet because they are on DREAM's critical path:
+
+- **Wave 4.7 (Wave-5 prerequisite) -- the `NodeSubstrate` seam.** New
+  sans-io trait crate `erly-node-substrate` + `impl` for
+  `erly-node-blocking` + a de-risking spike, landing *before* the first
+  OTP-service host. See ADR 0034.
+- **Wave 4.8 -- `erly-file-host` (near-term DREAM unblocker).** The local
+  `prim_file` / `file_server_2` host that `application:load` ->
+  `file:consult` needs; `erly-file` today is codec + `-blocking` client
+  only. Depends only on the shipped `erly-file` codec + the seam.
+
+Every host crate in Waves 5 / 7 / 8 / 9 below MUST be generic over
+`NodeSubstrate` (anti-relapse obligation, ADR 0034; pre-1.0 / no
+backcompat). Already-built hosts are retrofit onto the trait as part of
+Wave 4.7.
 
 | Wave | New crates | Renames | Notes |
 |---|---|---|---|
@@ -720,11 +750,13 @@ and detailed wave descriptions: `roadmap/new-crates-and-tiers.md`
 | 2 | 4 | 0 | Async adapter + EPMD + RPC |
 | 3 | 1-2 | 0 | Async pool |
 | 4 | ~17 | 0 | Async clients |
-| 5 | 2 | 0 | Host tier 1 (blocking) |
+| 4.7 | 1 | 0 | **NodeSubstrate seam** (`erly-node-substrate` + Node impl + spike); Wave-5 prerequisite, ADR 0034 |
+| 4.8 | 1 (pair) | 0 | **`erly-file-host-{blocking,tokio}`** -- near-term DREAM unblocker (`prim_file`/`file_server_2`) |
+| 5 | 2 | 0 | Host tier 1 (blocking) -- **generic over `NodeSubstrate`** |
 | 6 | 1 | 0 | Async node rewrite |
-| 7 | 2 | 0 | Host tier 1 (tokio) |
-| 8 | 6 | 0 | Host tier 2 (both runtimes) |
-| 9 | 6 | 0 | Host tier 3 (both runtimes) |
+| 7 | 2 | 0 | Host tier 1 (tokio) -- **generic over `NodeSubstrate`** |
+| 8 | 6+ | 0 | Host tier 2 (both runtimes) -- generic over `NodeSubstrate`; `erly-app-control` sequenced here |
+| 9 | 6 | 0 | Host tier 3 (both runtimes) -- generic over `NodeSubstrate` |
 | 10 | 0-3 | 0 | Deferred opportunistic |
 
 ### Wave 0 -- docs (complete)
@@ -796,11 +828,45 @@ Remaining: `erly-trace-tokio`, `erly-statistics-tokio`,
 `erly-cover-tokio`, `erly-cprof-tokio`, `erly-eprof-tokio`,
 `erly-fprof-tokio`.
 
+### Wave 4.7 -- NodeSubstrate seam (Wave-5 prerequisite, ADR 0034)
+
+Lands before any OTP-service host. ADR 0034 amends ADR 0031: host logic
+is generic over a `NodeSubstrate` trait (sans-io applied to the process
+substrate -- non-blocking ops only, all waiting driver-supplied), so one
+host serves `erly-node-blocking`, `erly-node-tokio`, and a BYO
+cooperative scheduler (DREAM).
+
+- **`erly-node-substrate`** (new, sans-io trait crate, layer 6). The
+  `NodeSubstrate` trait + associated types + the `SendTarget` /
+  `GenCallEnvelope` value types. Scope doc:
+  `docs/crates/erly-node-substrate.md`.
+- `impl NodeSubstrate for Node` in `erly-node-blocking` (thin).
+- A de-risking spike: one trivial gen_server host driven by both
+  `erly-node-blocking` and a minimal foreign-scheduler stub, unchanged.
+
+### Wave 4.8 -- erly-file-host (near-term DREAM unblocker)
+
+The local `prim_file` / `file_server_2` host that `application:load` ->
+`file:consult` of a `.app` needs; `erly-file` today is codec +
+`-blocking` *client* only. Generic over `NodeSubstrate`; depends only on
+the shipped `erly-file` codec + the Wave-4.7 seam.
+
+- **`erly-file-host-{blocking,tokio}`** -- scope doc
+  `docs/crates/erly-file-host.md`.
+
+The mutating application-lifecycle host **`erly-app-control`**
+(`application:load/start/stop`, `ensure_all_started`; the sibling of the
+query-only `erly-app-runtime` codec) is sequenced later in the host tier;
+scope doc `docs/crates/erly-app-control.md`.
+
 ### Wave 5 -- host tier 1 (blocking)
 
-Builds on `erly-node-blocking`. Surfaces Node API extensions
-(handler registration, sys-message routing); the API surface
-stabilises here before the tokio node rewrite.
+Generic over `NodeSubstrate` (Wave 4.7 / ADR 0034); `erly-node-blocking`
+is one `impl NodeSubstrate` they target -- NOT a concrete `&mut Node`
+bound. Surfaces Node API extensions (handler registration, sys-message
+routing, `spawn_local_named`, timers) onto both `erly-node-blocking` and
+the trait; the API surface stabilises here before the tokio node
+rewrite.
 
 - **`erly-genserver-blocking`** -- gen_server callback model.
   Trait `init` / `handle_call` / `handle_cast` / `handle_info`

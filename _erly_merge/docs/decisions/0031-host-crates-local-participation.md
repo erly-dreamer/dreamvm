@@ -1,7 +1,17 @@
 # 0031: Host crates for local protocol participation
 
-Status: Proposed
+Status: Proposed (amended by ADR 0034)
 Date: 2026-05-24
+
+> **Amended by ADR 0034.** The host crates described below are **not**
+> bound to a concrete `&mut Node`; they are generic over the
+> `NodeSubstrate` trait (ADR 0034), so the same host logic serves
+> `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
+> cooperative scheduler (e.g. DREAM). Read this ADR for the host-crate
+> family shape and naming; read ADR 0034 for the substrate seam every
+> host targets. Where this ADR says "compose on top of a Node" or
+> `with_node(&Node, …)`, substitute "compose on top of a
+> `NodeSubstrate`" / `with_substrate(&mut impl NodeSubstrate, …)`.
 
 ## Context
 

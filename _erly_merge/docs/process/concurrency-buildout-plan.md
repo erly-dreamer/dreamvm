@@ -238,6 +238,45 @@ case most needs first):
 10. Remaining (msacc, trace, statistics, persistent-term,
     cover, cprof, eprof, fprof) as needed.
 
+## Phase 4.7 -- NodeSubstrate seam (Wave-5 prerequisite, ADR 0034)
+
+**Lands before Phase 5.** ADR 0034 amends ADR 0031: the OTP-service
+host crates become generic over a `NodeSubstrate` trait, not bound to a
+concrete `&mut Node`. Sans-io applied to the process substrate -- the
+trait exposes only non-blocking operations; all *waiting* is
+driver-supplied (the consumer polls / awaits / yields on its own
+substrate and feeds `MailboxEvent`s in). One sync trait serves
+`erly-node-blocking` (driver blocks), `erly-node-tokio` (driver awaits),
+and a bring-your-own cooperative scheduler such as DREAM (driver yields).
+
+Crates / work:
+- **`erly-node-substrate`** (new, sans-io trait crate; layer 6, below
+  Node so both Node siblings and the layer-8 hosts depend on it without
+  an upward edge). Holds the `NodeSubstrate` trait + associated-type
+  bounds + the `SendTarget` / `GenCallEnvelope` value types. Scope doc:
+  `docs/crates/erly-node-substrate.md`.
+- **`impl NodeSubstrate for Node`** in `erly-node-blocking` (thin -- it
+  already has every operation).
+- **De-risking spike**: define the trait, impl for `erly-node-blocking`,
+  write one trivial gen_server host against the trait, and drive that
+  *same, unmodified* host loop from (a) `erly-node-blocking` and (b) a
+  minimal foreign-scheduler stub (in-memory process table + fed-in event
+  queue -- the DREAM shape in miniature). One host loop on both
+  substrates = abstraction proven. If the spike surfaces an op that
+  resists the non-blocking shape, revisit the seam **before** the host
+  fleet commits to it.
+
+**Anti-relapse (ADR 0034, pre-1.0 / no-backcompat):** every host crate
+in Phases 5 / 7 / 8 / 9 below MUST be generic over `NodeSubstrate`,
+never bound to a concrete `erly-node`. There is no compat cost to doing
+this now and the failure mode is a silent relapse-to-concrete-Node that
+re-creates the situation ADR 0034 fixes. The already-built hosts
+(`erly-genserver-blocking`, `erly-supervisor-host-blocking`,
+`erly-pg-host-{blocking,tokio}`, `erly-global-host-*`,
+`erly-erpc-host-*`) are *retrofit* onto the trait as part of this phase
+-- the lift of `&Node` calls onto `&mut impl NodeSubstrate` is
+mechanical. Each host scope doc carries the obligation inline.
+
 ## Phase 5 -- host tier 1 (blocking)
 
 `erly-node-blocking` already exists. Add the host crates on
@@ -249,10 +288,12 @@ Crates to add:
 - `erly-genserver-blocking`
 - `erly-supervisor-host-blocking`
 
-Required `erly-node-blocking` API extensions surface during
-this phase (handler registration, sys-message routing, etc.);
-land them in `erly-node-blocking` as the host crates surface
-the need.
+Both crates are **generic over `NodeSubstrate`** (ADR 0034), not bound
+to concrete `erly-node-blocking`; `erly-node-blocking` is one
+`impl NodeSubstrate` they target. Required Node API extensions surface
+during this phase (handler registration, sys-message routing,
+`spawn_local_named`, timers); land them in `erly-node-blocking` *and* on
+the `NodeSubstrate` trait as the host crates surface the need.
 
 ## Phase 6 -- `erly-node-tokio`
 
@@ -277,18 +318,38 @@ Subphases:
 ## Phase 7 -- host tier 1 (tokio)
 
 Build `erly-genserver-tokio` and `erly-supervisor-host-tokio`
-against the async node from Phase 6.
+against the async node from Phase 6. Both **generic over
+`NodeSubstrate`** (ADR 0034); `erly-node-tokio` is one
+`impl NodeSubstrate`.
+
+## Phase 4.8 -- erly-file-host (near-term DREAM unblocker)
+
+Sequenced right after the seam (Phase 4.7), ahead of the broader host
+tiers, because it is on the critical path for booting a real OTP
+application: `application:load/1` reads the `.app` via `file:consult`,
+which needs a local file-server host that does not exist yet (`erly-file`
+is codec + `-blocking` *client* only). `erly-file-host-{blocking,tokio}`
+pairs `erly-file`'s codec with a local `prim_file` / `file_server_2`
+host backed by `std::fs`, generic over `NodeSubstrate`. Depends only on
+the shipped `erly-file` codec + the Phase-4.7 seam, so it can land as
+soon as the seam does. Scope doc: `docs/crates/erly-file-host.md`. The
+related `erly-app-control` (the `application:load/start/stop` lifecycle
+host, mutating sibling of the `erly-app-runtime` query codec) is sequenced
+later in the host tier; scope doc `docs/crates/erly-app-control.md`.
 
 ## Phase 8 -- host tier 2
 
 Blocking and tokio variants together (the API surface is now
-stable across both Nodes):
+stable across both Nodes). **All generic over `NodeSubstrate`**
+(ADR 0034):
 
 - `erly-pg-host-{blocking,tokio}`
 - `erly-erpc-host-{blocking,tokio}`
 - `erly-code-host-{blocking,tokio}`
 
 ## Phase 9 -- host tier 3
+
+**All generic over `NodeSubstrate`** (ADR 0034):
 
 - `erly-global-host-{blocking,tokio}`
 - `erly-io-host-{blocking,tokio}`

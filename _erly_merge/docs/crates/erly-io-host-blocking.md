@@ -5,6 +5,17 @@
 **Layer:** 8 (depends on `erly-node-blocking` at layer 7, ADR 0031; and on
 `erly-io-lib` at layer 2 for OTP-faithful format/write rendering)
 
+> **Substrate seam (ADR 0034) -- non-negotiable.** This host MUST be
+> generic over the `NodeSubstrate` trait (`erly-node-substrate`), never
+> bound to a concrete `erly-node-blocking` `Node`. The same host logic then serves
+> `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
+> cooperative scheduler (e.g. DREAM). The Node operations this host calls
+> (spawn / send / monitor / link / exit / register / `reply_gen_call`
+> and the driver-fed `MailboxEvent` stream) are exactly the coarse,
+> non-blocking `NodeSubstrate` surface; bind to the trait, not the
+> concrete type. Pre-1.0 there is no backcompat cost to doing this right
+> now. See ADR 0034.
+
 **Purpose:** `io_protocol` group-leader host for `erly-node-blocking`. `IoHost`
 subscribes a local pid that decodes inbound `io_protocol` messages from peer
 processes (peer-side `io:format/1,2`, `io:write/1,2`, `io:put_chars/1,2`,

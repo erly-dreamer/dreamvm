@@ -50,6 +50,33 @@ Definition of done for this chunk:
 - `just preflight` is green. Run `just preflight-matrix` before
   release, since it is the release-readiness gate.
 
+## Up next
+
+The next active work once OTP-29 validation lands. This is the
+erly-side prep that unblocks DREAM resuming against settled assumptions.
+
+- **`NodeSubstrate` seam + de-risking spike (ADR 0034; first DREAM-prep
+  item).** Land the seam BEFORE the first OTP-service host: (1) the new
+  sans-io trait crate `erly-node-substrate` (layer 6) holding
+  `NodeSubstrate` + associated types + the `SendTarget` /
+  `GenCallEnvelope` value types; (2) `impl NodeSubstrate for Node` on
+  `erly-node-blocking` (thin -- most operations already exist;
+  `spawn_local`/`spawn_local_named` and `start_timer`/`cancel_timer` are
+  the new/promoted Node-API additions); (3) the spike -- one trivial
+  gen_server host driven, unchanged, by both `erly-node-blocking` and a
+  minimal foreign-scheduler stub (in-memory process table + fed-in event
+  queue). One host loop on both substrates = abstraction proven; if the
+  spike surfaces an op that resists the non-blocking shape, revisit the
+  seam before the host fleet commits. Then retrofit the already-built
+  hosts onto the trait, and (separately) `erly-file-host` as the
+  near-term `application:load`->`file:consult` unblocker. Docs primed:
+  `docs/decisions/0034-node-substrate-seam.md`,
+  `docs/crates/erly-node-substrate.md`, `erly-file-host.md`,
+  `erly-app-control.md`; anti-relapse threaded into every host scope doc
+  + `concurrency-buildout-plan.md` (Waves 4.7 / 4.8) +
+  `02-roadmap.md`. Also reconcile DREAM-consumed crates' Status (see the
+  status-drift discovery below).
+
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   per ADR 0030: adapter `waker()` + per-peer thread + remove
@@ -107,6 +134,11 @@ Definition of done for this chunk:
   fire `DOWN`.
 
 ### Discovered follow-ups (2026-05-29 sweep -- investigate; pursue if they improve the design)
+- **plan.md prune owed (doc-hygiene).** This file is ~450 lines vs its
+  self-declared <=250 budget (loop.md anti-rot). The 2026-05-29
+  discovered-follow-ups block below is the prune target -- resolved /
+  routed items should move to their scope-doc homes. Not done on the
+  NodeSubstrate-priming branch; tracked here for a dedicated prune pass.
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
 Work them alongside the next findings batch. Per-crate detail lands in the
 relevant scope doc when each is picked up.
@@ -177,7 +209,13 @@ relevant scope doc when each is picked up.
   per crate (DoD, oracle, scope-doc accuracy, performance framing). Track as a
   per-crate readiness pass; do not bulk-flip. A `check-roadmap-status`
   enhancement that cross-checks `Status: anticipated` against the crate having a
-  non-stub `src/` would catch the class going forward.
+  non-stub `src/` would catch the class going forward. **DREAM-consumed
+  crates are the sharp edge of this:** crates DREAM actually links
+  (`erly-erldist-tokio` reads `anticipated (Wave 2)` but DREAM consumes it;
+  likewise `erly-pg-host-{blocking,tokio}`, `erly-global-host-*`,
+  `erly-genserver-blocking`, `erly-erpc-host-*`) must have a Status that
+  reflects reality. Reconcile each DREAM-consumed crate's documented Status
+  against what DREAM links as part of this pass.
 Surfaced while reconsidering this batch's design decisions.
 - **`erly-erldist-tokio` `SendNetTickFailed` gap.** The tokio dist transport
   emits only `NetTickTimeout` + `ConnectionClosed`; it never emits

@@ -192,6 +192,14 @@ one that links the old.
   the edition-2024 floor; the previous 1.75 was inconsistent
   with `edition = "2024"`. ADR 0028's RPITIT motivation is
   still satisfied (1.85 >> 1.75).
+- [0034](0034-node-substrate-seam.md) -- Amends ADR 0031. The
+  OTP-service host logic becomes generic over a `NodeSubstrate`
+  trait (sans-io applied to the process substrate: non-blocking
+  ops only, all waiting driver-supplied) rather than bound to
+  concrete `erly-node`. One sync trait serves
+  `erly-node-blocking`, `erly-node-tokio`, and a BYO cooperative
+  scheduler (DREAM). New trait crate `erly-node-substrate`;
+  Wave-5 prerequisite + de-risking spike.
 
 ### Concurrency direction (2026-05)
 

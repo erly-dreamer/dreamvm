@@ -4,6 +4,24 @@
 
 **Layer:** 8 (depends on `erly-node-blocking` at layer 7; ADR 0031)
 
+> **Substrate seam (ADR 0034) -- non-negotiable.** This host MUST be
+> generic over the `NodeSubstrate` trait (`erly-node-substrate`), never
+> bound to a concrete `erly-node-blocking` `Node`. The same host logic then serves
+> `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
+> cooperative scheduler (e.g. DREAM). The Node operations this host calls
+> (spawn / send / monitor / link / exit / register / `reply_gen_call`
+> and the driver-fed `MailboxEvent` stream) are exactly the coarse,
+> non-blocking `NodeSubstrate` surface; bind to the trait, not the
+> concrete type. Pre-1.0 there is no backcompat cost to doing this right
+> now. See ADR 0034.
+>
+> **Retrofit (already-built crate).** This host already landed bound to a
+> concrete Node (first consumer: DREAM v0.5). It is one of the
+> already-built hosts ADR 0034 names for re-targeting onto
+> `NodeSubstrate` as part of the Wave-5-prerequisite seam work; the
+> re-target is mechanical (lift the `&Node` calls onto
+> `&mut impl NodeSubstrate`) and must land before the `ready` flip.
+
 **Purpose:** Local pg scope participant hosted by `erly-node-blocking`. A
 `PgHost` tracks process-group memberships on the local node, monitors member
 pids via `Node::monitor`, and automatically removes a pid from all its groups

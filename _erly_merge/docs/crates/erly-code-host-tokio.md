@@ -4,6 +4,17 @@
 
 **Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
 
+> **Substrate seam (ADR 0034) -- non-negotiable.** This host MUST be
+> generic over the `NodeSubstrate` trait (`erly-node-substrate`), never
+> bound to a concrete `erly-node-tokio` `Node`. The same host logic then serves
+> `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
+> cooperative scheduler (e.g. DREAM). The Node operations this host calls
+> (spawn / send / monitor / link / exit / register / `reply_gen_call`
+> and the driver-fed `MailboxEvent` stream) are exactly the coarse,
+> non-blocking `NodeSubstrate` surface; bind to the trait, not the
+> concrete type. Pre-1.0 there is no backcompat cost to doing this right
+> now. See ADR 0034.
+
 **Purpose:** Local `code_server` participant hosted by `erly-node-tokio`.
 Async sibling of `erly-code-host-blocking`. A `CodeHost` registers a local
 pid as `code_server`, holds a consumer-supplied module table, and responds
