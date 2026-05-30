@@ -489,6 +489,91 @@ async fn mode_b_routes_altact_sig_send_exit_to_local_pid() {
     }
 }
 
+/// Inbound gen_call decode: the server registers a named pid; the client sends
+/// a `'$gen_call'` term addressed to that name via `RegSend`; the server's
+/// mailbox receives a structured `MailboxEvent::GenCall` (not a raw Message).
+///
+/// This is a Mode-B two-node test, no OTP required. Matches the blocking
+/// `inbound_gen_call_decode_and_reply` test shape but driven over the tokio
+/// peer-to-peer path.
+#[tokio::test]
+async fn mode_b_inbound_gen_call_decodes_to_structured_variant() {
+    use erly_etf::Term;
+    use erly_node_substrate::GenCallTag;
+    use erly_symbols::Ref;
+
+    let server = Node::start_no_epmd(test_config("erly-gc-server@127.0.0.1"))
+        .await
+        .expect("server start");
+    let client = Node::new(test_config("erly-gc-client@127.0.0.1")).expect("client new");
+
+    let service_name = atom("erly_gc_svc");
+    let (service_pid, mut mailbox) = server
+        .spawn_local_named(
+            service_name.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+        .await
+        .expect("spawn service");
+    let _ = service_pid;
+
+    let server_addr = server.listen_addr().expect("server listen addr");
+    client
+        .connect_to_addr(server.name().clone(), server_addr)
+        .await
+        .expect("connect to server");
+    wait_for_peer(&server, client.name()).await;
+
+    // Build a '$gen_call' term from the client's perspective.
+    // Tag: bare Mref (local gen_call path).
+    let tag_ref = Ref::new(
+        client.name().as_str().parse().expect("valid atom"),
+        1,
+        &[1, 0, 0],
+    )
+    .expect("valid ref");
+    let from_pid = test_pid(client.name().as_str(), 1);
+    let gen_call_term = Term::Tuple(vec![
+        Term::Atom(atom("$gen_call")),
+        Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag_ref.clone())]),
+        Term::Atom(atom("ping")),
+    ]);
+
+    client
+        .send(
+            SendTarget::RemoteName {
+                node: server.name().clone(),
+                name: service_name,
+            },
+            gen_call_term,
+        )
+        .await
+        .expect("send gen_call");
+
+    let event = tokio::time::timeout(Duration::from_secs(2), mailbox.recv())
+        .await
+        .expect("recv timeout")
+        .expect("mailbox recv");
+
+    match event {
+        MailboxEvent::GenCall { envelope } => {
+            assert_eq!(
+                envelope.request,
+                Term::Atom(atom("ping")),
+                "gen_call request should be 'ping'"
+            );
+            assert!(
+                matches!(envelope.tag, GenCallTag::Mref(_)),
+                "tag should be Mref"
+            );
+        }
+        other => panic!("expected GenCall, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn mode_c_registers_with_epmd_and_accepts_lookup_connect() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("node_tokio_mode_c")) {
