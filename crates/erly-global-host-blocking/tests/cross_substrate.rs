@@ -1,0 +1,145 @@
+//! The global registry logic runs on a FOREIGN substrate (ADR 0034).
+//!
+//! The payoff of the seam for the global host: the same register / whereis /
+//! send / liveness logic the blocking driver runs over a concrete
+//! `erly-node-blocking` `Node` runs unchanged over the spike's in-memory
+//! `StubSubstrate` -- the DREAM shape in miniature. No `Node`.
+//!
+//! This host is the first to drive a seam extension: it queries the substrate
+//! for pid liveness (`is_process_alive`, the OTP `global:where/1` gate) and
+//! local/remote classification (`is_local_pid`, the `send` routing). These
+//! tests prove both queries behave correctly over a foreign substrate.
+
+use erly_etf::Term;
+use erly_global_host_blocking::{GlobalHost, GlobalHostError};
+use erly_node_substrate::{NodeSubstrate, SpawnOptions};
+use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
+use erly_symbols::{Atom, Pid};
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn name(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+fn spawn_live(stub: &mut StubSubstrate) -> Pid {
+    let (pid, ()) = stub
+        .spawn_local(SpawnOptions { trap_exit: false })
+        .expect("stub spawn is infallible for an unnamed pid");
+    pid
+}
+
+/// Register a live local pid, look it up, and send to it -- all over the foreign
+/// substrate. The send routes through the substrate's `send`, recorded in the
+/// stub op log.
+#[test]
+fn register_whereis_send_over_foreign_substrate() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let mut global = GlobalHost::new();
+
+    let pid = spawn_live(&mut stub);
+    global
+        .register_name(name("svc"), pid.clone(), &stub)
+        .expect("register over the foreign substrate");
+
+    assert_eq!(
+        global.whereis_name(&stub, &name("svc")),
+        Some(pid.clone()),
+        "a live local pid is returned by whereis over the foreign substrate"
+    );
+
+    global
+        .send(&mut stub, &name("svc"), name("ping"))
+        .expect("send to the registered local pid");
+
+    assert!(
+        stub.ops().iter().any(|op| matches!(
+            op,
+            StubSubstrateOp::Send { target, .. } if target.starts_with("local_pid:")
+        )),
+        "send routed the local pid via SendTarget::LocalPid over the substrate"
+    );
+}
+
+/// The OTP `where/1` liveness gate holds over the foreign substrate: a name
+/// whose local pid has died reads as free -- whereis returns `None`, and a fresh
+/// registration overwrites the stale entry.
+#[test]
+fn dead_local_pid_is_free_over_foreign_substrate() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let mut global = GlobalHost::new();
+
+    let pid = spawn_live(&mut stub);
+    global
+        .register_name(name("svc"), pid.clone(), &stub)
+        .expect("register");
+
+    // The pid dies: terminate_local frees its slot, so is_process_alive is false.
+    stub.terminate_local(&pid);
+    assert!(
+        global.whereis_name(&stub, &name("svc")).is_none(),
+        "a dead local pid is not returned by whereis"
+    );
+
+    // The name is free: a fresh live pid overwrites the stale entry rather than
+    // colliding with AlreadyRegistered.
+    let pid2 = spawn_live(&mut stub);
+    global
+        .register_name(name("svc"), pid2.clone(), &stub)
+        .expect("overwrite a name held by a dead local pid");
+    assert_eq!(global.whereis_name(&stub, &name("svc")), Some(pid2));
+}
+
+/// A non-local (remote) pid is returned by whereis WITHOUT a local liveness
+/// check -- proving the `is_local_pid` / `is_process_alive` interplay over the
+/// foreign substrate (the owning node is authoritative for remote liveness, so
+/// `is_process_alive` returns `true` for a pid the stub never spawned).
+#[test]
+fn remote_pid_skips_liveness_gate_over_foreign_substrate() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let mut global = GlobalHost::new();
+
+    // A pid on a different node -- never spawned in this stub's process table.
+    let remote = Pid::new(atom("other@stub"), 99, 0, 1);
+    global
+        .register_name(name("remote_svc"), remote.clone(), &stub)
+        .expect("register a remote pid");
+
+    assert_eq!(
+        global.whereis_name(&stub, &name("remote_svc")),
+        Some(remote.clone()),
+        "a remote pid is returned as-is (no local liveness check)"
+    );
+
+    // Send routes it as RemotePid (the `is_local_pid` branch): the stub records
+    // the distinct remote-target rendering, proving the routing, not merely that
+    // a send happened.
+    global
+        .send(&mut stub, &name("remote_svc"), name("ping"))
+        .expect("send to the remote-registered pid");
+    assert!(
+        stub.ops().iter().any(|op| matches!(
+            op,
+            StubSubstrateOp::Send { target, .. } if target.starts_with("remote_pid:")
+        )),
+        "send routed the remote pid via SendTarget::RemotePid over the substrate"
+    );
+}
+
+/// `send` to an unknown name surfaces `NotRegistered` over the foreign substrate,
+/// exactly as on the concrete `Node`.
+#[test]
+fn send_unknown_name_over_foreign_substrate() {
+    let mut stub = StubSubstrate::new("global@stub");
+    let global = GlobalHost::new();
+
+    assert!(
+        matches!(
+            global.send(&mut stub, &name("missing"), Term::Nil),
+            Err(GlobalHostError::NotRegistered { .. })
+        ),
+        "an absent name produces NotRegistered"
+    );
+}

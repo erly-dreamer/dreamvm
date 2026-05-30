@@ -124,6 +124,27 @@ pub trait NodeSubstrate {
     /// Look up the pid registered under `name`.
     fn whereis(&self, name: &Atom) -> Option<Pid>;
 
+    /// Whether `pid` refers to a live process from this substrate's perspective.
+    ///
+    /// A node-state query a host cannot compose from the other ops: it answers
+    /// the OTP `is_process_alive/1` BIF / `global:where/1` liveness gate. For a
+    /// **local** pid (see [`is_local_pid`](Self::is_local_pid)) it reports
+    /// whether the process is currently live (e.g. has a subscribed mailbox);
+    /// for a **non-local** pid it returns `true` -- the owning node is
+    /// authoritative for remote liveness, so the substrate does not claim a
+    /// remote process is dead (matching `global:where/1`, which returns remote
+    /// pids without a local liveness check). Read-only and non-blocking.
+    fn is_process_alive(&self, pid: &Pid) -> bool;
+
+    /// Whether `pid` belongs to this substrate's own node incarnation.
+    ///
+    /// The local/remote classification a host needs to route a `send` (a local
+    /// pid goes to its mailbox, a remote pid over the peer connection). OTP
+    /// decides this with `node(Pid) =:= node()`; an implementor may additionally
+    /// compare the creation counter to reject a stale incarnation. Read-only and
+    /// non-blocking.
+    fn is_local_pid(&self, pid: &Pid) -> bool;
+
     /// Reply to a decoded `'$gen_call'` envelope.
     fn reply_gen_call(
         &mut self,

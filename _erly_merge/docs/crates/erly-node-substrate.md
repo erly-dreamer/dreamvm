@@ -124,6 +124,16 @@ API in `docs/crates/erly-node-blocking.md`):
     `unregister(&mut self, name: Atom)`,
     `whereis(&self, name: &Atom) -> Option<Pid>`.
 
+- **Node-state queries** (read-only, non-blocking; added by the
+  `erly-global-host-blocking` retrofit):
+  - `is_process_alive(&self, pid: &Pid) -> bool` -- the OTP `is_process_alive/1`
+    / `global:where/1` liveness gate. A local pid reports its live state; a
+    non-local pid returns `true` (the owning node is authoritative for remote
+    liveness), matching `Node::is_process_alive`.
+  - `is_local_pid(&self, pid: &Pid) -> bool` -- the local/remote classification
+    a host needs to route a `send`; OTP's `node(Pid) =:= node()` (an implementor
+    may additionally compare creation to reject a stale incarnation).
+
 - **Timers** -- *deferred, not in the v1 trait* (Resolved question 3).
   `start_timer` / `cancel_timer` surface the gen_server-timeout and
   supervisor `try_again_restart` back-off needs, but are not on the
@@ -188,8 +198,27 @@ API in `docs/crates/erly-node-blocking.md`):
   accessor on the trait; (2) the `MonitorDown` departure handler performs no
   substrate op, because a fired monitor is already consumed at the substrate.
   The host composes only `spawn_local` / `monitor` / `demonitor` and the
-  `MonitorDown` event. Three hosts in, the only extensions the seam has taken
-  are the two the gen_server pilot drove (`SysCall` + `terminate_local`).
+  `MonitorDown` event.
+
+  *The `erly-global-host-blocking` retrofit (ADR 0034, fourth host) drove the
+  first post-pilot extension: two read-only node-state queries,
+  `is_process_alive` and `is_local_pid`.* The local `global` registry gates
+  registration / lookup / send on OTP `global:where/1` liveness
+  (`is_process_alive`) and routes a `send` by local/remote classification
+  (`is_local_pid`). Neither composes from the existing ops -- both are node-state
+  the host queries, not state-machine shape it can invert (unlike the
+  supervisor) and not derivable from its own pid (unlike pg, which has a
+  self_pid; the global host holds none -- it is a pure registry). They are
+  coarse, non-blocking, OTP-faithful, and trivially answerable by a foreign
+  substrate (DREAM checks its process table / node identity), so they fit the
+  trait's character. *(Alternative weighed and rejected for `is_local_pid`: a
+  bare `SendTarget::Pid(pid)` that lets the substrate route local-vs-remote
+  internally -- `Node::send` already recomputes that from the pid -- would dodge
+  the method. Rejected because `SendTarget` is shared verbatim by all four hosts
+  (Open Question 1); reshaping it to dodge one host's one query is the larger
+  change. Revisit if a second host wants substrate-side pid routing.)* The
+  seam's taken extensions are now: `SysCall` + `terminate_local` (gen_server
+  pilot), `is_process_alive` + `is_local_pid` (global host).
 
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
   `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted

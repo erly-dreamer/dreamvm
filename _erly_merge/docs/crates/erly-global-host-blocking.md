@@ -15,11 +15,19 @@
 > concrete type. Pre-1.0 there is no backcompat cost to doing this right
 > now. See ADR 0034.
 >
-> **Retrofit (already-built crate).** This host already landed bound to a
-> concrete Node. It is one of the already-built hosts ADR 0034 names for
-> re-targeting onto `NodeSubstrate` as part of the Wave-5-prerequisite
-> seam work; the re-target is mechanical (lift the `&Node` calls onto
-> `&mut impl NodeSubstrate`) and must land before the `ready` flip.
+> **Retrofit -- DONE.** This host was re-targeted onto `NodeSubstrate`. It is
+> the **first host to drive a seam extension**: the local registry gates
+> registration / lookup / send on OTP `global:where/1` liveness and routes a
+> `send` by local/remote classification, neither of which composes from the
+> existing trait ops nor (unlike pg) derives from a host-owned self pid -- the
+> global host holds none, it is a pure registry. The retrofit added two
+> read-only node-state queries to `NodeSubstrate`: `is_process_alive` and
+> `is_local_pid` (recorded in the `erly-node-substrate` extension log).
+> Construction needs no substrate, so `with_node` became `new` /
+> `new_allowing_multi_name`; the host now depends on `erly-node-blocking` only
+> in tests. Cross-substrate proof: `tests/cross_substrate.rs` runs register /
+> whereis / dead-pid-overwrite / remote-pid / send over the spike's foreign
+> `StubSubstrate`.
 
 **Purpose:** Local `global` name registry hosted by `erly-node-blocking`.
 `GlobalHost` maintains a local name-to-pid registry in the style of OTP's
@@ -40,44 +48,49 @@ and deferred.
   `erly_etf::Term`, so atoms, tuples (`{shard, 17}`), integers, binaries, and
   lists are all legal names, matching `global.erl:399-401`. Callers wrapping an
   atom write `Term::Atom(name)`.
-- `GlobalHost::with_node(&mut Node) -> Result<Self, GlobalHostError>`
+- `GlobalHost::new() -> Self`
   -- constructs the host with OTP-default duplicate-name behavior (reject a pid
   holding a second name; `global_multi_name_action = error`); the registry
-  starts empty; no node interaction at construction time.
-- `GlobalHost::with_node_allowing_multi_name(&mut Node) -> Result<Self, GlobalHostError>`
+  starts empty. No substrate needed -- the host is a pure registry, queried by
+  the per-operation liveness / routing calls.
+- `GlobalHost::new_allowing_multi_name() -> Self`
   -- constructs the host with the OTP `global_multi_name_action = allow` escape
   hatch: one pid may hold multiple names; `register_name` skips the dup-pid
   check (`global.erl:468-482`).
-- `register_name(name: Term, pid: Pid, node: &Node) -> Result<(), GlobalHostError>`
+- `register_name<S: NodeSubstrate>(name: Term, pid: Pid, substrate: &S) -> Result<(), GlobalHostError<S::Error>>`
   -- add name -> pid to the local registry. Returns `AlreadyRegistered` only if
   the name is taken by a *live* pid; a name whose registered LOCAL pid has died
   is treated as free and overwritten, mirroring OTP's `where(Name) =:= undefined`
-  gate (`global.erl:454-456`, `global.erl:2070-2082`). Takes `&Node` for the
-  liveness check.
-- `unregister_name(name: &Term) -> Result<(), GlobalHostError>`
-  -- remove a name. **Idempotent**: returns `Ok(())` whether or not the name was
+  gate (`global.erl:454-456`, `global.erl:2070-2082`). Takes `&S` for the
+  liveness check (`is_process_alive`).
+- `unregister_name(name: &Term)`
+  -- remove a name. **Idempotent**: a no-op whether or not the name was
   registered, matching OTP `global:unregister_name/1` (`global.erl:484-500`).
-  Callers needing to distinguish call `whereis_name` first.
-- `whereis_name(&self, node: &Node, name: &Term) -> Option<Pid>`
-  -- local lookup with liveness check: local pids are checked via
-  `Node::is_process_alive`; dead local pids return `None` even if still
+  Takes no substrate (pure registry mutation); callers needing to distinguish
+  "was it registered?" call `whereis_name` first.
+- `whereis_name<S: NodeSubstrate>(&self, substrate: &S, name: &Term) -> Option<Pid>`
+  -- local lookup with liveness check: local pids are checked via the
+  substrate's `is_process_alive`; dead local pids return `None` even if still
   in the registry. Remote pids are returned as-is. Returns `None` if the
   name is not registered.
-- `send(node: &mut Node, name: &Term, message: Term) -> Result<(), GlobalHostError>`
-  -- send a message to the pid registered under `name`. Returns `NotRegistered`
-  if the name is absent OR its registered local pid is dead, mirroring OTP
-  `send/2` exiting `{badarg, ...}` when `whereis_name/1` returns `undefined`
+- `send<S: NodeSubstrate>(substrate: &mut S, name: &Term, message: Term) -> Result<(), GlobalHostError<S::Error>>`
+  -- send a message to the pid registered under `name`. Routes local vs remote
+  via the substrate's `is_local_pid`. Returns `NotRegistered` if the name is
+  absent OR its registered local pid is dead, mirroring OTP `send/2` exiting
+  `{badarg, ...}` when `whereis_name/1` returns `undefined`
   (`global.erl:360-373`); we do not silently route to a dead pid.
 - `registered_names() -> Vec<Term>` -- all locally-registered names (raw keys,
   including any whose local pid has since died).
 - `registered_count() -> usize` -- number of registered names (raw count).
-- `handle_node_events(&[NodeEvent], &mut Node) -> Result<(), GlobalHostError>`
-  -- no-op at v0.1; the node's `GlobalStrategy::HonestStub` handles
-  `GlobalProtocol` handshake messages.
-- `GlobalHostError`: `Node`, `AlreadyRegistered`, `NotRegistered` (send to an
-  absent or dead name), `PidAlreadyRegistered` (returned when the pid is already
-  registered under a different name and multi-name is not allowed; mirrors OTP
-  `global:register_name/2`'s `check_dupname` at `global.erl:468-482`).
+- `GlobalHostError<E>`: `Substrate(#[source] E)`, `AlreadyRegistered`,
+  `NotRegistered` (send to an absent or dead name), `PidAlreadyRegistered`
+  (returned when the pid is already registered under a different name and
+  multi-name is not allowed; mirrors OTP `global:register_name/2`'s
+  `check_dupname` at `global.erl:468-482`).
+
+The earlier no-op `handle_node_events(&[NodeEvent], &mut Node)` was dropped in
+the seam retrofit: it took concrete `erly-node-blocking` types and did nothing
+(the node's own `GlobalStrategy` answers peer `global:sync`, not the host).
 
 ### Out of scope
 

@@ -14,10 +14,12 @@ description = "Local global name registry hosted by erly-node-blocking. Provides
 # Surface declared in `docs/crates/erly-global-host-blocking.md`.
 
 [dependencies]
-erly-node-blocking = { path = "../erly-node-blocking" }
+erly-node-substrate = { path = "../erly-node-substrate" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
 thiserror.workspace = true
 
 [dev-dependencies]
+erly-node-blocking = { path = "../erly-node-blocking" }
+erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }

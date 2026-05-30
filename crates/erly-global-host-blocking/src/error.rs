@@ -8,11 +8,18 @@ use erly_symbols::Pid;
 /// Names are arbitrary Erlang terms (`Name :: term()` in OTP), carried as
 /// [`erly_etf::Term`] -- atoms in the common case, but tuples, integers, and
 /// binaries are equally legal.
+///
+/// Generic over the substrate's error `E` (`NodeSubstrate::Error`, ADR 0034):
+/// the blocking driver (`S = Node`) gets `GlobalHostError<NodeError>`; a foreign
+/// substrate gets `GlobalHostError<its own error>`. The typed substrate error is
+/// preserved as the source, not stringified (resilience: keep the typed source
+/// chain).
 #[derive(Debug, thiserror::Error)]
-pub enum GlobalHostError {
-    /// A `Node` operation failed (pid allocation, send, etc.).
-    #[error("node error: {0}")]
-    Node(#[from] erly_node_blocking::NodeError),
+pub enum GlobalHostError<E> {
+    /// The underlying substrate operation failed (e.g. a `send`). The typed
+    /// substrate error is the source.
+    #[error("substrate error")]
+    Substrate(#[source] E),
 
     /// `register_name` was called for a name that is already registered to a
     /// live pid.
@@ -38,7 +45,7 @@ pub enum GlobalHostError {
     /// message to a dead or absent pid.
     ///
     /// Note: `unregister_name` is idempotent and never raises this error (it
-    /// returns `Ok(())` for unknown names, matching OTP).
+    /// is a no-op for unknown names, matching OTP).
     ///
     /// Reference: `global.erl:366-373` (`send/2`).
     #[error("global name not found or not alive: {name:?}")]
@@ -55,9 +62,9 @@ pub enum GlobalHostError {
     /// accepting a new registration (`global.erl:468-482`). The default
     /// `global_multi_name_action` is `error`, which causes registration to
     /// fail when the pid already owns a name. The `allow` escape hatch is
-    /// modelled via [`GlobalHost::with_node_allowing_multi_name`].
+    /// modelled via [`GlobalHost::new_allowing_multi_name`].
     ///
-    /// [`GlobalHost::with_node_allowing_multi_name`]: crate::GlobalHost::with_node_allowing_multi_name
+    /// [`GlobalHost::new_allowing_multi_name`]: crate::GlobalHost::new_allowing_multi_name
     ///
     /// Reference: `global.erl:468-482` (`check_dupname`).
     #[error("pid {pid:?} already registered under name {name:?}")]

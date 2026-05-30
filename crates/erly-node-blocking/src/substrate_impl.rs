@@ -95,6 +95,14 @@ impl NodeSubstrate for Node {
         Node::whereis(self, name)
     }
 
+    fn is_process_alive(&self, pid: &Pid) -> bool {
+        Node::is_process_alive(self, pid)
+    }
+
+    fn is_local_pid(&self, pid: &Pid) -> bool {
+        Node::is_local_pid(self, pid)
+    }
+
     fn reply_gen_call(
         &mut self,
         envelope: &GenCallEnvelope,

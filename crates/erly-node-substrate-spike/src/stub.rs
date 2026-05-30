@@ -150,8 +150,12 @@ impl StubSubstrate {
     }
 
     fn render_target(target: &SendTarget) -> String {
+        // Local and remote pid targets render distinctly so a foreign-driver
+        // test can assert which routing branch a host's `send` selected (the
+        // `is_local_pid` classification), not merely that a send happened.
         match target {
-            SendTarget::LocalPid(p) | SendTarget::RemotePid(p) => format!("pid:{p:?}"),
+            SendTarget::LocalPid(p) => format!("local_pid:{p:?}"),
+            SendTarget::RemotePid(p) => format!("remote_pid:{p:?}"),
             SendTarget::LocalName(n) => format!("name:{}", n.as_str()),
             SendTarget::RemoteName { node, name } => {
                 format!("name:{}@{:?}", name.as_str(), node)
@@ -250,6 +254,24 @@ impl NodeSubstrate for StubSubstrate {
 
     fn whereis(&self, name: &Atom) -> Option<Pid> {
         self.names.get(name).cloned()
+    }
+
+    fn is_process_alive(&self, pid: &Pid) -> bool {
+        // Matching the Node contract: a local pid is live iff it is still in the
+        // toy process table (spawned, not yet terminated); a non-local pid reads
+        // as alive (the owning node is authoritative for remote liveness, so we
+        // do not claim a remote process is dead).
+        if self.is_local_pid(pid) {
+            self.live.contains(pid)
+        } else {
+            true
+        }
+    }
+
+    fn is_local_pid(&self, pid: &Pid) -> bool {
+        // Local iff the pid carries this stub's node atom (the DREAM-shaped
+        // analogue of comparing against the node's own identity).
+        pid.node() == &self.node
     }
 
     fn reply_gen_call(

@@ -79,15 +79,17 @@ today -- tokio waits on `erly-node-tokio`'s impl):
   NO seam extension: local-pid enforcement compares against the host's own
   substrate-allocated pid's node (`self_pid.node()`), so no node-name accessor
   was added; the `MonitorDown` departure handler performs no substrate op.
-- `erly-global-host-blocking` -- NEXT, then `erly-erpc-host-blocking` -- each
-  takes the trait bound; `with_node(&mut Node, ...)` ->
-  `with_substrate(&mut impl NodeSubstrate, ...)`, using the settled recipe.
-  Sequence (not parallel): each may force a fresh trait / `SubstrateEvent`
-  extension (`monitor_named` is a likely one), and extensions to the shared
-  seam must land before the next host builds on them. Record each in the
-  `erly-node-substrate` scope doc with the host that drove it. NB: the
-  supervisor AND pg both needing none suggests these may also compose the
-  existing seam -- but verify per host, do not assume.
+- `erly-global-host-blocking` -- **DONE** (fourth host; see *Last completed*).
+  The first to drive a seam extension: two read-only node-state queries
+  (`is_process_alive` + `is_local_pid`) -- the OTP `global:where/1` liveness gate
+  and the `send` local/remote routing, neither composable from existing ops nor
+  derivable from a host-owned self pid (the global host holds none).
+- `erly-erpc-host-blocking` -- NEXT (last blocking host); takes the trait bound,
+  `with_node(&mut Node, ...)` -> `with_substrate(&mut impl NodeSubstrate, ...)`,
+  using the settled recipe. May force a fresh trait / `SubstrateEvent` extension
+  (it has a `SpawnHandler` + worker-pool drive loop -- watch for spawn / reply
+  surface gaps); record any in the `erly-node-substrate` scope doc with the host
+  that drove it.
 
 The tokio hosts wait on `erly-node-tokio` implementing `NodeSubstrate`
 (its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the
@@ -350,27 +352,33 @@ sweep above).
 
 ## Last completed
 
-**`erly-pg-host-blocking` retrofit onto `NodeSubstrate` (ADR 0034 follow-on,
-third host).** Re-targeted from concrete `&mut Node` to
-`PgHost<S: NodeSubstrate>` (`PgHostError<E>` generic with `Substrate(#[source]
-E)`, typed source preserved). `with_node` -> `with_substrate` (spawns the
-host's own pid + mailbox via `spawn_local`); join / leave / join_many /
-leave_many take `&mut S`; the generic `handle_event(SubstrateEvent)` replaces
-the old concrete handler, with a thin `impl PgHost<Node>` `handle_mailbox_event`
-convenience that bridges `MailboxEvent -> SubstrateEvent`. **Forced NO seam
-extension** (third host running): local-pid enforcement compares an incoming
-pid's node against the host's own substrate-allocated pid's node
-(`self_pid.node()`), so no node-name accessor was added to the trait; the
-`MonitorDown` departure handler performs no substrate op (a fired monitor is
-already consumed at the substrate). Recorded as a second positive signal in the
-`erly-node-substrate` extension log (three hosts in, the only extensions taken
-are the two the gen_server pilot drove). Dropped pg's no-op
-`handle_node_events` (concrete `&[NodeEvent]`, did nothing, no substrate-neutral
-analogue) and the dead `normal_term` helper found in review; `erly-etf`
-demoted to a dev-dep. All 16 membership tests pass unchanged; new
-`tests/cross_substrate.rs` (3 tests) drives join / monitor-down departure /
-local-pid enforcement over the spike's foreign `StubSubstrate`. Fresh-eyes
-review clean (no blocker/major/minor). `just preflight` green (109.5s).
+**`erly-global-host-blocking` retrofit onto `NodeSubstrate` (ADR 0034
+follow-on, fourth host; the first to drive a seam extension).** Re-targeted to a
+substrate-generic registry: `GlobalHostError<E>` (`Substrate(#[source] E)`,
+typed source preserved); `register_name` / `whereis_name` / `send` are generic
+over `S: NodeSubstrate`. The host holds no mailbox / self pid (it is a pure
+registry), so construction needs no substrate -- `with_node` became `new` /
+`new_allowing_multi_name` (infallible), and `unregister_name` returns `()` (a
+pure idempotent removal that, taking no substrate, cannot name a generic error).
+**Forced the first seam extension:** two read-only node-state queries,
+`is_process_alive` (the OTP `global:where/1` liveness gate) and `is_local_pid`
+(the `send` local/remote routing). Neither composes from existing ops nor
+derives from a self pid (the global host has none); both are coarse,
+non-blocking, OTP-faithful, and trivially answerable by a foreign substrate.
+Added to the trait + `Node` impl + the spike's `StubSubstrate`, recorded in the
+`erly-node-substrate` extension log (with the rejected `SendTarget::Pid`
+self-routing alternative). Faithfulness catch mid-build: `Node::is_process_alive`
+returns `true` for a *remote* pid (owning node authoritative); the stub's first
+impl returned `false`, fixed to match before the divergence could make
+`whereis_name` substrate-dependent. Dropped the no-op `handle_node_events`;
+demoted `erly-node-blocking` to a dev-dep (the src is now substrate-pure -- a
+DREAM-only consumer no longer pulls layer-7 node). All 22 registry tests pass;
+new `tests/cross_substrate.rs` (4 tests) drives register / whereis /
+dead-pid-overwrite / remote-pid-routing / send over the spike's foreign
+`StubSubstrate` (stub `render_target` now distinguishes Local/RemotePid so the
+routing branch is asserted, not just that a send happened). Fresh-eyes review
+clean (no blocker/major); its three findings (stale doc, weak send assertion,
+alternative-considered note) applied. `just preflight` green (110.1s).
 
 ### Other active threads (parked behind the buildout)
 
