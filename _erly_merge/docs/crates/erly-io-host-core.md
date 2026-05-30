@@ -113,6 +113,9 @@ the pattern every mailbox-owning substrate-generic host must use; see
 
 - **`get_chars` / `get_until` / `get_line`** (deferred): input-mode io requests.
   Trigger: a consumer needs interactive REPL-style IO redirect.
+- **Async IoSink** (deferred): `IoSink::handle` is synchronous to avoid
+  executor coupling. A future `AsyncIoSink` variant would be `async fn handle`.
+  Trigger: a consumer with a slow async sink that blocks the host task.
 - **Multiple group leaders per node** (deferred; architecture question).
 - **Structured format-argument access** (out-of-domain).
 - **Thread / task ownership** (out-of-domain): the host drives no threads.

@@ -28,6 +28,12 @@ use crate::protocol::{IoEnvelope, IoRequest, try_decode_envelope};
 /// replying to the sender. Unsupported request shapes are still observable by
 /// the sink as [`IoRequest::Other`] and receive `{error, request}`.
 /// The sink is synchronous; if it blocks, the io reply is delayed.
+///
+/// # Tokio runtime note
+///
+/// On an async runtime, `handle` runs on the calling task; a blocking sink
+/// starves other tasks on that executor thread, not just this host -- keep
+/// it non-blocking.
 pub trait IoSink: Send {
     /// Handle one decoded io request.
     ///
