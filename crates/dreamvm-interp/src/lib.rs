@@ -1560,6 +1560,21 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 None => Some(Ok(atom("non_existing"))),
             }
         }
+        // code:where_is_file(Filename) -> Absname | non_existing
+        // OTP: code.erl where_is_file/1 -- resolve an arbitrary filename (e.g.
+        // "foo.app") on the path, first match wins. This is the primitive
+        // `application:load/1` uses to locate an app's `.app` resource before
+        // `file:consult`ing it, so it is on the daemon release-boot path.
+        ("where_is_file", 1) => {
+            let Some(filename) = term_to_path_string(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let path = ctx.code_path.as_deref().unwrap();
+            match path.where_is_file(&filename) {
+                Some(p) => Some(Ok(charlist_from_str(&p.to_string_lossy()))),
+                None => Some(Ok(atom("non_existing"))),
+            }
+        }
         // code:is_loaded(Module) -> {file, Loaded} | false
         // OTP: code.erl is_loaded/1. DREAM has no recorded path string per
         // module, so a loaded module reports `{file, ModuleNameCharlist}` as a

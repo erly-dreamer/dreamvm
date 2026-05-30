@@ -210,6 +210,26 @@ impl CodePath {
         None
     }
 
+    /// Resolve an arbitrary filename on the code path, the `code:where_is_file/1`
+    /// primitive (as distinct from `which/1`, which only resolves `<module>.beam`).
+    ///
+    /// Walks the path front-to-back and returns the first `<dir>/<filename>` that
+    /// exists. The boot path uses this to locate an application's `.app` resource
+    /// (`code:where_is_file("foo.app")`), exactly as OTP's `application:load/1`
+    /// does before it `file:consult`s the resource.
+    ///
+    /// OTP: `code:where_is_file/1` (`code.erl:1817`) -- first match in path order
+    /// wins; the filename is taken verbatim (no extension appended).
+    pub fn where_is_file(&self, filename: &str) -> Option<PathBuf> {
+        for dir in &self.dirs {
+            let candidate = dir.join(filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// Number of directories on the path.
     pub fn len(&self) -> usize {
         self.dirs.len()
@@ -347,6 +367,29 @@ mod tests {
             Some(dir_a.join("mymod.beam")),
             "which must return the first directory on the path holding the file"
         );
+        cleanup(&tmp);
+    }
+
+    #[test]
+    fn where_is_file_resolves_arbitrary_filename_first_match_wins() {
+        let tmp = tempdir();
+        let dir_a = tmp.join("a");
+        let dir_b = tmp.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        // An app resource (not a .beam) in both dirs; first on the path wins.
+        fs::write(dir_a.join("foo.app"), b"a").unwrap();
+        fs::write(dir_b.join("foo.app"), b"b").unwrap();
+
+        let path = CodePath::from_dirs([dir_a.clone(), dir_b]);
+        assert_eq!(
+            path.where_is_file("foo.app"),
+            Some(dir_a.join("foo.app")),
+            "where_is_file must return the first dir on the path holding the file"
+        );
+        // The filename is taken verbatim -- no .beam extension is appended.
+        assert_eq!(path.where_is_file("foo"), None);
+        assert_eq!(path.where_is_file("ghost.app"), None);
         cleanup(&tmp);
     }
 

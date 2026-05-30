@@ -1,6 +1,11 @@
 # dreamvm-acceptance
 
-Status: ready (G1a; G1b assertions pending B1b)
+Status: ready (G1a -- GREEN end to end: formation + crash + TLS handshake into
+the daemon + dist-link mesh). G1b assertions BLOCKED on the OTP/Elixir
+application-runtime substrate (file I/O, OTP C-BIF stubs, Elixir/logger/Phoenix
+boot) -- a multi-chunk effort, escalated not stubbed. See "G1b seams" below. The
+earlier G1b blockers (B1b app boot; D1b interpreter lazy-load + daemon code
+path; TLS-mesh convergence) are all FIXED.
 Milestone: v0.5 (G1)
 Layer: test-infra (excluded from the xtask layer map -- see below)
 
@@ -98,17 +103,42 @@ Every daemon is pointed at a PRIVATE EPMD on an ephemeral port via
 no longer contends with sibling dist tests or a developer's system epmd. The
 `epmd -names` formation oracle targets the same private port.
 
-## G1b seams (pending B1b application boot)
+## G1b seams (BLOCKED on the OTP/Elixir application-runtime substrate)
 
 LiveView mount over HTTPS, cross-node PubSub broadcast, cross-node Presence
-diff, and rolling hot reload with no dropped session all require the Phoenix app
-to BOOT (`application:start/2` -> endpoint supervisor), which is the in-flight
-B1b chunk. The `g1b_*` tests are `#[ignore]`d with that reason, NOT faked. The
-harness is pre-wired: the PKI already mints a client-facing HTTPS cert, and
-`tests/harness/tls_client.rs::https_connect` is the ready TLS client (it returns
-the connect error today, since the acceptance app's endpoint runs `server:
-false`). Flipping a `g1b_*` test on, once B1b boots the app and the acceptance
-app sets `server: true` with the `https:` cert block filled, is a small change.
+diff, and rolling hot reload with no dropped session remain `#[ignore]`d (NOT
+faked). The earlier blockers are fixed: B1b (app-master boot), D1b/#67 (the
+interpreter `error_handler -> code:ensure_loaded` auto-load hook + the `code:*`
+BIFs + the daemon `CodePath`), and #68 (TLS-mesh convergence). G1a is now GREEN
+end to end.
+
+The remaining blocker, surfaced empirically by booting the REAL provisioned
+Phoenix tree (OTP 28.3 + Elixir 1.19.4 + Phoenix 1.8.7) on a Scheduler with the
+ebins on the code path and driving `application:ensure_all_started/1`, is the
+OS-interface + application-runtime substrate. It is a multi-chunk effort, NOT a
+fixture flip -- escalated per the stop-and-report discipline. The full record is
+in the bottom-of-file note in `tests/cluster.rs`. The reproduced gaps, in order:
+
+1. **File I/O is entirely unimplemented.** `file:read_file/1` -> undef in
+   `file:call/2` (the `file_server` gen_server path); `prim_file:read_file/1`
+   -> undef (prim_file NIFs absent). OTP's `application:load/1` `file:consult`s
+   the `.app`, so it returns `{error, {no_app_resource, App}}` and
+   `ensure_all_started` cannot determine dependency start order. The
+   file/prim_file/file_server subsystem is its own chunk. (Landed this pass:
+   `code:where_is_file/1` + `CodePath::where_is_file` resolve the `.app` PATH;
+   the gap is READING it.)
+2. **OTP C-BIF stubs undef.** Functions OTP implements in C ship as
+   `erlang:nif_error(undef)` bodies; DREAM auto-loads the bytecode but has no
+   native impl. Proven: `lists:member/2` -> undef while `lists:seq/2` (same
+   module) works. The boot touches a large set across lists/maps/binary/erlang/
+   ets/unicode/etc.; each needs a native `#[bif]`.
+3. **The Elixir + Phoenix runtime on top.** `:elixir` app start, `:logger`
+   (logger_server; the B3b `logger:add_handlers/1` watch lives here), and the
+   Phoenix/bandit HTTP+TLS listener stack -- none bootable past 1+2.
+
+The harness HTTPS seam (`tls_client::https_connect`) and the provisioning recipe
+(`just acceptance-fixtures`, builds cleanly) remain correct and ready for when
+the daemon actually serves.
 
 ## Layout
 
