@@ -6,18 +6,6 @@
 //! concrete [`FileHost`] type alias (hiding the mailbox type parameter) plus
 //! an async [`handle_mailbox_event`] helper.
 //!
-//! ## Asymmetry vs the blocking bridge
-//!
-//! `erly-node-blocking` decodes inbound `'$gen_call'` wire messages into
-//! structured `MailboxEvent::GenCall` variants before they reach the mailbox.
-//! **`erly-node-tokio` does NOT**: its [`MailboxEvent`] has no `GenCall`
-//! variant; inbound `'$gen_call'` messages arrive as raw
-//! [`MailboxEvent::Message`] terms.
-//!
-//! The bridge therefore decodes the term with [`decode_gen_call`] before
-//! driving the host. Non-gen_call messages (and unrecognised shapes) are
-//! silently ignored -- the host serves no other event kind.
-//!
 //! ## Drive-loop sketch
 //!
 //! ```ignore
@@ -57,18 +45,17 @@ pub use erly_file_host_core::{FileHostConfig, FileHostError, FileRoot};
 pub type FileHost = erly_file_host_core::FileHost<erly_node_tokio::AsyncMailbox>;
 
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{MailboxEvent, Node, NodeError, decode_gen_call};
+use erly_node_tokio::{MailboxEvent, Node, NodeError};
 
 /// Feed one [`MailboxEvent`] from the host's async mailbox into the host.
 ///
-/// The tokio node delivers inbound `'$gen_call'` as a raw
-/// [`MailboxEvent::Message`] (it has no structured `GenCall` variant, unlike
-/// `erly-node-blocking`). This bridge decodes the raw term with
-/// [`decode_gen_call`], acquires the node's [`NodeSubstrateGuard`], and
+/// The tokio node delivers inbound `'$gen_call'` messages as structured
+/// [`MailboxEvent::GenCall`] variants (mirroring `erly-node-blocking`), so
+/// this bridge lifts the event to [`SubstrateEvent`] via the
+/// `From<MailboxEvent>` impl in `erly-node-tokio::substrate_event` and
 /// dispatches to [`FileHost::handle_event`].
 ///
-/// Non-gen_call events (and terms that do not decode as `'$gen_call'`) are
-/// silently ignored -- the host only acts on gen_calls.
+/// Non-gen_call events are silently ignored by the host.
 ///
 /// # Errors
 ///
@@ -81,11 +68,6 @@ pub async fn handle_mailbox_event(
     node: &Node,
     event: MailboxEvent,
 ) -> Result<(), FileHostError<NodeError>> {
-    if let MailboxEvent::Message(term) = event
-        && let Some(envelope) = decode_gen_call(&term)
-    {
-        let mut sub = node.substrate().await;
-        return host.handle_event(&mut sub, SubstrateEvent::GenCall { envelope });
-    }
-    Ok(())
+    let mut sub = node.substrate().await;
+    host.handle_event(&mut sub, SubstrateEvent::from(event))
 }

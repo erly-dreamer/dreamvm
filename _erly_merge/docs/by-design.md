@@ -951,23 +951,18 @@ no per-host mailbox: it consumes node-level
 spike's stored-`S::Mailbox` shape was never validated against the
 tokio guard, so it is not a counter-example.
 
-## Why does `erly-file-host`'s tokio bridge decode gen_calls itself while the blocking bridge does not?
+## erly-node gen_call hosting is dist-peer-only by design
 
-`erly-node-blocking` decodes inbound `'$gen_call'` wire messages
-into a structured `MailboxEvent::GenCall { envelope }` before they
-reach the mailbox, and ships `From<MailboxEvent> for
-SubstrateEvent`. `erly-node-tokio` does **neither**: its
-`MailboxEvent` has no `GenCall` variant, and inbound `'$gen_call'`
-arrives as a raw `MailboxEvent::Message(term)`. So
-`erly-file-host-blocking` lifts events via `SubstrateEvent::from`,
-while `erly-file-host-tokio` calls `erly_node_tokio::decode_gen_call`
-on the raw term itself. The asymmetry is a tokio-node maturity
-gap (file-host-tokio is the first substrate-generic *gen_call*
-host on tokio; erpc-host-tokio only needed `SpawnRequest`), not a
-file-host choice -- a backlog item proposes giving the tokio node
-the structured `MailboxEvent::GenCall` + `From` impl so all tokio
-gen_call hosts stop re-decoding. Relatedly, **erly-node gen_call
-hosting is dist-peer-only by design**: `reply_gen_call` routes a
+*(Historical note: `erly-file-host-tokio` and `erly-code-host-tokio`
+previously decoded `'$gen_call'` in the bridge because the tokio node lacked a
+structured `MailboxEvent::GenCall` variant. That gap is closed: `erly-node-tokio`
+now decodes inbound `'$gen_call'` and `{system,...}` messages into structured
+`MailboxEvent::GenCall` / `MailboxEvent::SysCall` variants before mailbox
+delivery, and ships `From<MailboxEvent> for SubstrateEvent` in
+`erly-node-tokio::substrate_event` -- symmetric with `erly-node-blocking`.
+Both bridges now call `SubstrateEvent::from(event)` without re-decoding.)*
+
+**erly-node gen_call hosting is dist-peer-only by design**: `reply_gen_call` routes a
 reply solely through the peer registry (a local caller's reply
 drops), and a local `node.send` to a registered name delivers as
 `Message`, not `GenCall`. The host model is "remote peers call

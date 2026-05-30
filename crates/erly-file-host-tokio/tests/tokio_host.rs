@@ -6,16 +6,19 @@
 //!
 //! ## Inbound delivery path
 //!
-//! `erly-node-tokio` delivers ALL inbound messages -- including `'$gen_call'`
-//! shapes -- as raw [`MailboxEvent::Message`] terms; there is no structured
-//! `MailboxEvent::GenCall` variant (unlike `erly-node-blocking`). The bridge's
-//! [`handle_mailbox_event`] decodes the raw term with [`decode_gen_call`] before
-//! dispatching.
+//! `erly-node-tokio` decodes inbound `'$gen_call'` messages into structured
+//! [`MailboxEvent::GenCall`] variants before delivering to the mailbox (for
+//! subscribed pids), mirroring `erly-node-blocking`. The bridge's
+//! [`handle_mailbox_event`] lifts the event via `SubstrateEvent::from` and
+//! dispatches to the core.
 //!
-//! `node.send(LocalName, gen_call_msg)` delivers
-//! `MailboxEvent::Message(gen_call_msg)` to the host's async mailbox;
-//! the host's `try_recv` picks it up; `handle_mailbox_event` decodes and
-//! dispatches.
+//! ## Local-send caveat
+//!
+//! The gen_call decode hook only fires on inbound dist messages. A local
+//! `node.send(LocalName, term)` bypasses the dist layer and delivers as a raw
+//! `MailboxEvent::Message`. The file host ignores raw messages (it acts only
+//! on `SubstrateEvent::GenCall`), so local senders get no reply -- correct
+//! dist-peer-only semantics (see `docs/by-design.md`).
 //!
 //! ## Reply-path note
 //!
@@ -29,19 +32,20 @@
 //! Coverage:
 //! - `with_substrate` registers `file_server_2` on the node.
 //! - `with_substrate` returns `FileHostError::Substrate` when called twice.
-//! - `handle_mailbox_event` with a `MailboxEvent::Message` carrying a
-//!   `{read_file, Bin}` gen_call term returns `Ok`.
+//! - `handle_mailbox_event` with a `MailboxEvent::GenCall` for `{read_file, Bin}`
+//!   dispatches and returns `Ok`.
 //! - `handle_mailbox_event` with a missing file returns `Ok` (posix error
 //!   encoded in reply, not lifted as `FileHostError`).
-//! - `node.send(LocalName, gen_call_msg)` delivers the raw gen_call term as
-//!   `MailboxEvent::Message` to the host's async mailbox.
-//! - `handle_mailbox_event` with a non-gen_call `Message` is a no-op.
+//! - `node.send(LocalName, gen_call_msg)` delivers as raw `Message` (local
+//!   send bypasses dist decode hook); host silently ignores it.
+//! - `handle_mailbox_event` with a non-gen_call event is a no-op.
 //! - Additional request shapes (`list_dir`, `get_cwd`).
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use erly_etf::Term;
+use erly_node_substrate::GenCallEnvelope;
 use erly_node_tokio::{
     MailboxEvent, MailboxOverflowPolicy, Node, NodeConfig, NodeMode, SendTarget,
 };
@@ -79,16 +83,18 @@ async fn test_node() -> Node {
         .expect("tokio node starts")
 }
 
-/// Build a raw `'$gen_call'` message term as the tokio node delivers it.
+/// Build a `MailboxEvent::GenCall` as the tokio node delivers it for a
+/// subscribed pid receiving an inbound `'$gen_call'` from a dist peer.
 ///
-/// `erly-node-tokio` delivers inbound `'$gen_call'` as a raw
-/// `MailboxEvent::Message` (no structured `GenCall` variant). The bridge
-/// decodes it in [`handle_mailbox_event`].
-fn gen_call_message(from_pid: Pid, tag_ref: Ref, request: Term) -> MailboxEvent {
+/// `erly-node-tokio` now decodes inbound `'$gen_call'` into a structured
+/// `MailboxEvent::GenCall { envelope }` before mailbox delivery (mirroring
+/// `erly-node-blocking`). Direct tests construct the variant here.
+fn gen_call_event(from_pid: Pid, tag_ref: Ref, request: Term) -> MailboxEvent {
     let gen_call_atom = Term::Atom(atom("$gen_call"));
     let from_tuple = Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag_ref)]);
     let term = Term::Tuple(vec![gen_call_atom, from_tuple, request]);
-    MailboxEvent::Message(term)
+    let envelope = GenCallEnvelope::try_from_term(&term).expect("valid gen_call term");
+    MailboxEvent::GenCall { envelope }
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +179,7 @@ async fn handle_mailbox_event_read_file_ok_returns_ok() {
         Term::Atom(atom("read_file")),
         Term::Binary(b"data.bin".to_vec()),
     ]);
-    let event = gen_call_message(from_pid, tag_ref, request);
+    let event = gen_call_event(from_pid, tag_ref, request);
 
     let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(
@@ -204,7 +210,7 @@ async fn handle_mailbox_event_read_file_enoent_returns_ok() {
         Term::Atom(atom("read_file")),
         Term::Binary(b"no_such_file.txt".to_vec()),
     ]);
-    let event = gen_call_message(from_pid, tag_ref, request);
+    let event = gen_call_event(from_pid, tag_ref, request);
 
     let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(
@@ -228,12 +234,12 @@ async fn handle_mailbox_event_non_gen_call_message_is_noop() {
         .expect("host")
     };
 
-    // A raw Message that is NOT a '$gen_call' shape should be silently ignored.
+    // A non-gen_call event (e.g. a plain Message or Exit) is silently ignored.
     let event = MailboxEvent::Message(Term::Atom(atom("some_unrelated_message")));
     let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(
         result.is_ok(),
-        "non-gen_call message should be ignored; got {result:?}"
+        "non-gen_call event should be ignored; got {result:?}"
     );
 }
 
@@ -241,13 +247,14 @@ async fn handle_mailbox_event_non_gen_call_message_is_noop() {
 // Tests: message routing through node.send -> AsyncMailbox
 // ---------------------------------------------------------------------------
 
-/// Prove that `node.send(LocalName, gen_call_msg)` delivers a raw
-/// `MailboxEvent::Message` to the host's async mailbox, and that
-/// `handle_mailbox_event` decodes the `'$gen_call'` shape and dispatches it.
+/// Prove that `node.send(LocalName, gen_call_term)` delivers the term as a raw
+/// `MailboxEvent::Message` (not `GenCall`) because the gen_call decode hook only
+/// fires on inbound dist messages. The host silently ignores raw messages.
 ///
-/// This tests the tokio-specific inbound routing path. Unlike the blocking
-/// node, the tokio node does NOT pre-decode `'$gen_call'` shapes; the
-/// bridge's `handle_mailbox_event` performs the decode via `decode_gen_call`.
+/// This documents the dist-peer-only semantics: the tokio (and blocking) node's
+/// decode hook is a dist-layer concern; a local `node.send` bypasses it. A real
+/// OTP peer's gen_server:call arrives over the dist connection and is decoded
+/// before delivery (as `MailboxEvent::GenCall`).
 #[tokio::test(flavor = "multi_thread")]
 async fn send_to_named_host_delivers_message_to_host_mailbox() {
     let node = test_node().await;
@@ -275,25 +282,26 @@ async fn send_to_named_host_delivers_message_to_host_mailbox() {
     let from_tuple = Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag_ref)]);
     let gen_call_term = Term::Tuple(vec![gen_call_atom, from_tuple, request]);
 
-    // Deliver via the named-process routing path.
+    // A local send bypasses the dist decode hook.
     node.send(SendTarget::LocalName(atom("file_server_2")), gen_call_term)
         .await
         .expect("send to registered name");
 
-    // The tokio node delivers it as MailboxEvent::Message (raw term).
+    // The tokio node delivers it as MailboxEvent::Message (raw term) --
+    // not GenCall, because local sends bypass the dist decode hook.
     let received = host.mailbox().try_recv().expect("mailbox channel open");
 
     assert!(
         matches!(received, Some(MailboxEvent::Message(_))),
-        "expected Message in host mailbox after routing; got {received:?}"
+        "expected raw Message (local send; dist decode hook not triggered); got {received:?}"
     );
 
-    // Drive the host -- the bridge decodes the gen_call shape from the Message.
+    // The host ignores raw messages (file_server_2 only acts on GenCall).
     if let Some(event) = received {
         let result = handle_mailbox_event(&mut host, &node, event).await;
         assert!(
             result.is_ok(),
-            "handle_mailbox_event should succeed; got {result:?}"
+            "handle_mailbox_event should return Ok for silently-ignored Message; got {result:?}"
         );
     }
 }
@@ -324,7 +332,7 @@ async fn handle_mailbox_event_list_dir_returns_ok() {
         Term::Atom(atom("list_dir")),
         Term::Binary(b".".to_vec()),
     ]);
-    let event = gen_call_message(from_pid, tag_ref, request);
+    let event = gen_call_event(from_pid, tag_ref, request);
     let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(
         result.is_ok(),
@@ -351,7 +359,7 @@ async fn handle_mailbox_event_get_cwd_returns_ok() {
     let tag_ref = node.local_ref().await;
     // get_cwd as bare atom (also works as {get_cwd} 1-tuple per -core decode_request)
     let request = Term::Atom(atom("get_cwd"));
-    let event = gen_call_message(from_pid, tag_ref, request);
+    let event = gen_call_event(from_pid, tag_ref, request);
     let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(
         result.is_ok(),

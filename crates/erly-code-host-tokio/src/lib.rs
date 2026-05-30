@@ -6,21 +6,6 @@
 //! concrete [`CodeHost`] type alias (hiding the mailbox type parameter) plus
 //! an async [`handle_mailbox_event`] helper.
 //!
-//! ## Asymmetry vs the blocking bridge
-//!
-//! `erly-node-blocking` decodes inbound `'$gen_call'` wire messages into
-//! structured `MailboxEvent::GenCall` variants before they reach the mailbox.
-//! **`erly-node-tokio` does NOT**: its [`MailboxEvent`] has no `GenCall`
-//! variant; inbound `'$gen_call'` messages arrive as raw
-//! [`MailboxEvent::Message`] terms.
-//!
-//! The bridge therefore inspects each `Message` term:
-//!
-//! - If it decodes as `{'$gen_call', ...}` via [`decode_gen_call`], it is
-//!   forwarded to the core as [`SubstrateEvent::GenCall`].
-//! - Otherwise it is forwarded as [`SubstrateEvent::Message`] (the code_call
-//!   path) and the core handles or ignores it normally.
-//!
 //! ## Drive-loop sketch
 //!
 //! ```ignore
@@ -60,19 +45,17 @@ pub use erly_code_host_core::{CodeHostError, CodeHostEvent, ModuleEntry};
 pub type CodeHost = erly_code_host_core::CodeHost<erly_node_tokio::AsyncMailbox>;
 
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{MailboxEvent, Node, NodeError, decode_gen_call};
+use erly_node_tokio::{MailboxEvent, Node, NodeError};
 
 /// Feed one [`MailboxEvent`] from the host's async mailbox into the host.
 ///
-/// The tokio node delivers all inbound messages -- including `'$gen_call'`
-/// envelopes -- as raw [`MailboxEvent::Message`] terms (it has no structured
-/// `GenCall` variant, unlike `erly-node-blocking`). This bridge inspects each
-/// `Message` term: if it decodes as a `'$gen_call'` via [`decode_gen_call`],
-/// it is forwarded to the core as [`SubstrateEvent::GenCall`]; otherwise it is
-/// forwarded as [`SubstrateEvent::Message`] (the `code_call` path).
+/// The tokio node delivers inbound `'$gen_call'` messages as structured
+/// [`MailboxEvent::GenCall`] variants (mirroring `erly-node-blocking`), so
+/// this bridge lifts the event to a [`SubstrateEvent`] via the
+/// `From<MailboxEvent>` impl in `erly-node-tokio::substrate_event` and
+/// dispatches to [`CodeHost::handle_event`].
 ///
-/// Non-message events are silently ignored -- the host only acts on messages
-/// in its current form.
+/// Non-code_call, non-gen_call events are silently ignored by the host.
 ///
 /// # Errors
 ///
@@ -85,17 +68,6 @@ pub async fn handle_mailbox_event(
     node: &Node,
     event: MailboxEvent,
 ) -> Result<Option<CodeHostEvent>, CodeHostError<NodeError>> {
-    let MailboxEvent::Message(term) = event else {
-        return Ok(None);
-    };
-
-    // Check if this is a '$gen_call' before treating it as a code_call.
-    let substrate_event = if let Some(envelope) = decode_gen_call(&term) {
-        SubstrateEvent::GenCall { envelope }
-    } else {
-        SubstrateEvent::Message(term)
-    };
-
     let mut sub = node.substrate().await;
-    host.handle_event(&mut sub, substrate_event)
+    host.handle_event(&mut sub, SubstrateEvent::from(event))
 }
