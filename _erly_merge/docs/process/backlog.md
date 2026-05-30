@@ -137,6 +137,33 @@ this doc becomes a graveyard.
   parameterizes by the mailbox type `M`, not `S` (see `by-design.md`; the tokio
   guard is transient). **Trigger:** active -- `pg-host-core` is the head of the
   current *Now*.
+  - **`pg-host-core` extraction -- design decided (design pass done, ready to
+    cut).** Key finding: `pg-host-blocking` is not "generic + simpler" -- it is
+    the wrong shape (`PgHost<S>` storing `S::Mailbox`, the blocking-only
+    anti-shape) AND unfinished (its peer-broadcast `protocol.rs` is doc-only, no
+    code). `pg-host-tokio` is a superset with the real OTP-29 `data_publisher`
+    peer-broadcast (CRDT-style cross-node membership) -- and that machinery is
+    **mostly sans-io** (the `protocol` codec already is; the state machine is
+    pure decision logic emitting substrate ops). So peer-broadcast is in-domain
+    pg functionality both bridges must have; "blocking lacks it" is a gap to
+    close, not a divergence to preserve. Decided shape: `PgHost<M>` (mailbox
+    type, not `S`); group key widened `Atom` -> `Term` (OTP-faithful); the
+    `protocol` module + full peer-broadcast state machine move into `-core`,
+    method-generic over `S: NodeSubstrate<Mailbox = M>`. **The one seam choice:**
+    drive peer lifecycle from `SubstrateEvent::NodeUp` (discover) / `NodeDown`
+    (drop peer) -- both already on the trait -- rather than a remote-named peer
+    monitor, which the seam deliberately excludes (see the MonitorTarget bullet
+    below). This keeps `-core` pure-`NodeSubstrate` with **no** extra trait;
+    validate the "nodedown is a faithful disconnect trigger" assumption against
+    the differential oracle (it is already the tokio behaviour). Bridges stay
+    thin (`pub type PgHost = ...PgHost<Mailbox/AsyncMailbox>` + `handle_mailbox_
+    event`); the oracle (`gen-pg-host-oracle`) moves to `-core` with the codec
+    (ADR 0008 home-crate rule). Commit plan: (1) `feat(erly-pg-host-core)`
+    crate + state machine + protocol + oracle (single-commit buildout; split if a
+    sonnet exhausts, per the oracle-bearing-buildout rule); (2)/(3) retrofit the
+    `-blocking` / `-tokio` bridges; (4) three scope docs + ADR-0005 ready walk.
+    Caveat: tokio's `with_node` is infallible while the `-core` `with_substrate`
+    is `Result` -- a minor pre-1.0 public shift for DREAM.
   - **Settled in passing (the `MonitorTarget::Name` seam question):** named
     monitoring on the seam is *local-only*; remote-named monitoring
     (`{Name, Node}`) is dist-tier, off the seam (off-trait `Node::monitor_named`;

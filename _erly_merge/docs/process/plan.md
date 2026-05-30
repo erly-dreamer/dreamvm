@@ -56,9 +56,12 @@ the sans-io core -- a design pass, not a mechanical lift; that design pass IS th
 work. `genserver` / `supervisor-host` follow (DREAM's next planned consumers);
 the clean `io-host` / `net-kernel-host` drop in priority (no DREAM pull, and the
 `-core` pattern is already proven by `file-host` + `code-host`). Mind the
-mailbox-owning-host shape (parameterize by the mailbox type `M`, not `S`). Full
-matrix in `backlog.md`. (Direction set + re-sequenced at the DREAM-consumption
-research; `pg-host-core` extraction not yet started.)
+mailbox-owning-host shape (parameterize by the mailbox type `M`, not `S`). The
+`pg-host-core` extraction design is **decided** (see `backlog.md`: `PgHost<M>`,
+group key `Term`, peer-broadcast moves to the core, peer lifecycle driven by
+`NodeUp`/`NodeDown` so the core needs no extra trait); the implementation is the
+ready-to-cut next step. (Direction + design pass done at the DREAM-consumption
+research; code not yet cut.)
 
 ## Up next
 
