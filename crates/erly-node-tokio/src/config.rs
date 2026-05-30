@@ -5,7 +5,6 @@ use erly_symbols::NodeName;
 
 use crate::error::NodeError;
 use crate::mailbox::MailboxOverflowPolicy;
-use crate::spawn::SpawnHandler;
 
 /// Configuration for a [`crate::Node`] instance.
 pub struct NodeConfig {
@@ -23,11 +22,6 @@ pub struct NodeConfig {
     ///
     /// Default: `127.0.0.1:4369`.
     pub epmd_address: std::net::SocketAddr,
-    /// Optional consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
-    ///
-    /// Mode B/C nodes call this from the peer drive task when a remote peer
-    /// sends `SPAWN_REQUEST`.
-    pub spawn_handler: Option<Box<dyn SpawnHandler>>,
     /// Default mailbox overflow policy used by `subscribe`.
     pub mailbox_overflow_default: MailboxOverflowPolicy,
     /// Net tick time: the inactivity period after which a peer is considered
@@ -57,7 +51,6 @@ impl Default for NodeConfig {
             bind: "127.0.0.1:0".parse().expect("valid default bind address"),
             creation: 1,
             epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
-            spawn_handler: None,
             mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
             net_ticktime: Duration::from_secs(60),
         }

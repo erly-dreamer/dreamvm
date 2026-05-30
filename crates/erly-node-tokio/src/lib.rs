@@ -23,12 +23,14 @@ mod events;
 mod gen_call;
 #[doc(hidden)]
 pub mod identity;
+mod links;
 mod mailbox;
 #[doc(hidden)]
 pub mod names;
 mod node;
 mod outbound_capture;
 mod spawn;
+pub mod substrate_impl;
 
 pub use config::{NodeConfig, NodeMode};
 pub use conn::PeerConnError;
@@ -42,8 +44,6 @@ pub use node::{Node, NodePeerHandle};
 pub use outbound_capture::{CapturedMessage, CapturedSend};
 // Re-export MonitorTarget so callers can use it without depending on erly-erldist directly.
 pub use erly_erldist::MonitorTarget;
-pub use erly_node_substrate::SendTarget;
-pub use spawn::{
-    NodeReplyHandle, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,
-    SpawnRequestHandle, SpawnResponse,
-};
+pub use erly_node_substrate::{NodeSubstrate, SendTarget};
+pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
+pub use substrate_impl::NodeSubstrateGuard;

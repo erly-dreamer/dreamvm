@@ -21,11 +21,7 @@ fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).expect("valid node name in test")
 }
 
-fn node_config_for_fixture(
-    short_name: &str,
-    fixture: &OtpFixture,
-    spawn_handler: Box<dyn erly_node_tokio::SpawnHandler>,
-) -> NodeConfig {
+fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture) -> NodeConfig {
     NodeConfig {
         name: node_name(&format!("{short_name}@127.0.0.1")),
         cookie: fixture.cookie().to_string(),
@@ -33,7 +29,6 @@ fn node_config_for_fixture(
         bind: "127.0.0.1:0".parse().expect("valid bind"),
         creation: 4,
         epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], fixture.epmd_port())),
-        spawn_handler: Some(spawn_handler),
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: Duration::from_secs(60),
     }
@@ -143,10 +138,15 @@ async fn drive_host_until_registered(
     let deadline = Instant::now() + TIMEOUT;
     while Instant::now() < deadline {
         let events = node.take_pending_events().await;
-        host.handle_node_events(&events, node)
-            .await
-            .expect("handle node events");
-        host.drain_results(node).await.expect("drain results");
+        {
+            let mut sub = node.substrate().await;
+            host.handle_node_events(&events, &mut sub)
+                .expect("handle node events");
+        }
+        {
+            let mut sub = node.substrate().await;
+            host.drain_results(&mut sub).expect("drain results");
+        }
         if fixture.wait_for_registered_name(name, Duration::from_millis(50)) {
             return true;
         }
@@ -189,10 +189,10 @@ run(Target) ->
         .compile_and_load(&erlang_source)
         .expect("compile and load probe");
 
-    let (handler, mut host) = ErpcHost::build(|_call: ErpcCall| async {
+    let mut host = ErpcHost::build(|_call: ErpcCall| async {
         Term::Atom(Atom::from_utf8(b"tokio_ok").expect("static atom"))
     });
-    let config = node_config_for_fixture(our_short, &fixture, handler);
+    let config = node_config_for_fixture(our_short, &fixture);
     let node = Node::start(config).await.expect("start tokio node");
 
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "erpchost_tokio_connector");

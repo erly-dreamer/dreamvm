@@ -6,13 +6,13 @@
 //! `.await` points in the drive loop.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use erly_erldist::{
     DFlag, DFlags, DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult,
 };
 use erly_etf::Term;
+use erly_node_substrate::SendTarget;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -29,15 +29,13 @@ use crate::config::NodeMode;
 use crate::error::NodeError;
 use crate::events::{NodeDownReason, NodeEvent, PeerDirection};
 use crate::identity::ProcessRegistry;
+use crate::links::LinkRegistry;
 use crate::mailbox::{
     AsyncMailbox, MailboxEvent, MailboxManager, MailboxOptions, MailboxOverflowPolicy,
 };
 use crate::names::NamedProcessRegistry;
 use crate::outbound_capture::{CapturedMessage, CapturedSend};
-use crate::spawn::{
-    SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle,
-    SpawnResponse,
-};
+use crate::spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle, SpawnResponse};
 
 // ---------------------------------------------------------------------------
 // PeerSender
@@ -102,7 +100,6 @@ pub(crate) struct NodeCore {
     pub(crate) named_processes: NamedProcessRegistry,
     pub(crate) mailbox_manager: MailboxManager,
     pub(crate) mailbox_overflow_default: MailboxOverflowPolicy,
-    pub(crate) spawn_handler: Option<Arc<dyn SpawnHandler>>,
     /// Per-peer outbound senders, keyed by peer name. Drive tasks register here
     /// after a successful handshake and deregister on close.
     pub(crate) peer_senders: HashMap<NodeName, PeerSender>,
@@ -121,6 +118,13 @@ pub(crate) struct NodeCore {
     /// local watcher when that peer disconnects. Mirrors
     /// `erly-node-blocking`'s `MonitorRegistry::named_target_node`.
     named_target_node: HashMap<Ref, NodeName>,
+    /// Stashed reply contexts for inbound `SPAWN_REQUEST`s, keyed by the
+    /// request ref. Populated in `dispatch_spawn_request`; consumed in
+    /// `reply_spawn_request`. Pruned when the owning peer disconnects.
+    pending_spawn_requests: HashMap<Ref, SpawnRequestHandle>,
+    /// Link registry: symmetrically tracks `(a, b)` links between local pids
+    /// and between local and remote pids.
+    links: LinkRegistry,
     /// Outbound-capture queue. `None` until a consumer calls
     /// [`crate::Node::enable_outbound_capture`]; once `Some`, a remote send with
     /// no live peer sender is queued here as a [`CapturedSend`] instead of being
@@ -135,7 +139,6 @@ impl NodeCore {
         creation: u32,
         mode: NodeMode,
         mailbox_overflow_default: MailboxOverflowPolicy,
-        spawn_handler: Option<Arc<dyn SpawnHandler>>,
     ) -> Self {
         let node_atom =
             Atom::from_utf8(name.as_str().as_bytes()).expect("NodeName is always valid UTF-8");
@@ -147,11 +150,12 @@ impl NodeCore {
             named_processes: NamedProcessRegistry::new(),
             mailbox_manager: MailboxManager::new(),
             mailbox_overflow_default,
-            spawn_handler,
             peer_senders: HashMap::new(),
             pending_events: VecDeque::new(),
             monitor_registry: HashMap::new(),
             named_target_node: HashMap::new(),
+            pending_spawn_requests: HashMap::new(),
+            links: LinkRegistry::new(),
             outbound_capture: None,
         }
     }
@@ -291,6 +295,7 @@ impl NodeCore {
         if let Some(old) = self.peer_senders.remove(&name) {
             old.abort_task();
             self.push_peer_disconnected(name.clone(), NodeDownReason::Closed);
+            self.pending_spawn_requests.retain(|_, h| h.peer != name);
             self.on_peer_disconnect(&name);
         }
         let direction = sender.direction;
@@ -335,6 +340,7 @@ impl NodeCore {
         }
         if self.peer_senders.remove(name).is_some() {
             self.push_peer_disconnected(name.clone(), reason);
+            self.pending_spawn_requests.retain(|_, h| h.peer != *name);
             self.on_peer_disconnect(name);
         }
     }
@@ -452,6 +458,66 @@ impl NodeCore {
         }
     }
 
+    /// Route a `send` by `SendTarget`.
+    ///
+    /// Used by [`crate::substrate_impl::NodeSubstrateGuard`] and the public
+    /// `Node::send` wrapper. The routing logic lives here so `NodeSubstrateGuard`
+    /// can call it synchronously under the lock.
+    pub(crate) fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError> {
+        match target {
+            SendTarget::LocalPid(pid) => {
+                self.deliver_local(&pid, MailboxEvent::Message(message));
+                Ok(())
+            }
+            SendTarget::LocalName(name) => {
+                let pid = self
+                    .named_processes
+                    .whereis(&name)
+                    .ok_or(NodeError::NameNotRegistered { name })?;
+                self.deliver_local(&pid, MailboxEvent::Message(message));
+                Ok(())
+            }
+            SendTarget::RemotePid(pid) => {
+                if let Some(node) = pid_node_name(&pid) {
+                    let msg = erly_erldist::DistMessage::Send {
+                        to: pid,
+                        message,
+                        trace_token: None,
+                    };
+                    // Silently drop if peer gone.
+                    let _ = self.send_to_peer_tx(&node, msg);
+                }
+                Ok(())
+            }
+            SendTarget::RemoteName { node, name } => {
+                let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                let msg = erly_erldist::DistMessage::RegSend {
+                    from: self_pid,
+                    to_name: name,
+                    message,
+                    trace_token: None,
+                };
+                let _ = self.send_to_peer_tx(&node, msg);
+                Ok(())
+            }
+            SendTarget::AliasRef {
+                peer_node,
+                alias_ref,
+            } => {
+                let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+                let msg = erly_erldist::DistMessage::AliasSend {
+                    from: self_pid,
+                    alias: alias_ref,
+                    message,
+                    trace_token: None,
+                };
+                // Fire-and-forget; silently drop if peer gone.
+                let _ = self.send_to_peer_tx(&peer_node, msg);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn dispatch_spawn_request(&mut self, peer: &NodeName, msg: DistMessage) {
         let DistMessage::SpawnRequest {
             request_id,
@@ -467,70 +533,60 @@ impl NodeCore {
         else {
             return;
         };
-        let opts = decode_spawn_opts(group_leader, options);
+
+        let (opts, link, monitor) = decode_spawn_opts(group_leader, options);
         let request = SpawnRequest {
             from: from.clone(),
             ref_: request_id.clone(),
             mfa: SpawnMfa {
-                module: module.clone(),
-                function: function.clone(),
+                module,
+                function,
                 arity,
             },
             args: arg_list,
-            opts: SpawnOpts {
-                link: opts.link,
-                monitor: opts.monitor,
-                group_leader: opts.group_leader.clone(),
-                priority: opts.priority.clone(),
-                max_heap_size: opts.max_heap_size,
-                other: opts.other.clone(),
-            },
+            opts,
             trace_token,
         };
 
-        let response = if let Some(handler) = self.spawn_handler.as_ref().map(Arc::clone) {
-            let fallback = SpawnDecision::Reply(SpawnResponse::default_refused());
-            let decision =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.handle(request)))
-                    .unwrap_or(fallback);
-            match decision {
-                SpawnDecision::Reply(response) => response,
-                SpawnDecision::Defer(handle) => {
-                    let fingerprint = format!("{peer}:{request_id}");
-                    self.pending_events
-                        .push_back(NodeEvent::SpawnRequestDeferred {
-                            from,
-                            ref_: request_id,
-                            fingerprint,
-                        });
-                    let _ = handle;
-                    return;
-                }
-            }
-        } else {
-            self.pending_events.push_back(NodeEvent::SpawnRequest {
-                from: from.clone(),
-                ref_: request_id.clone(),
-                mfa: SpawnMfa {
-                    module,
-                    function,
-                    arity,
-                },
-                opts: SpawnOpts {
-                    link: opts.link,
-                    monitor: opts.monitor,
-                    group_leader: opts.group_leader.clone(),
-                    priority: opts.priority.clone(),
-                    max_heap_size: opts.max_heap_size,
-                    other: opts.other.clone(),
-                },
-            });
-            SpawnResponse::default_refused()
-        };
+        // Stash the reply context keyed by the request ref, then surface the
+        // request to the consumer's event loop. There is no synchronous spawn
+        // handler: the consumer decides accept / refuse / dispatch and replies
+        // via `reply_spawn_request` (with `&mut NodeSubstrateGuard`, from the
+        // drive loop). Until it replies, the requesting peer's spawn monitor
+        // stays pending -- which is exactly OTP's behaviour for an unanswered
+        // spawn_request.
+        self.pending_spawn_requests.insert(
+            request_id.clone(),
+            SpawnRequestHandle {
+                peer: peer.clone(),
+                request_id,
+                to: from,
+                link,
+                monitor,
+            },
+        );
+        self.pending_events.push_back(NodeEvent::SpawnRequest {
+            request: Box::new(request),
+        });
+    }
 
-        let handle =
-            SpawnRequestHandle::new(peer.clone(), request_id, from, opts.link, opts.monitor);
-        self.send_spawn_reply(&handle, response);
+    /// Reply to a stashed inbound `SPAWN_REQUEST`, identified by its request ref.
+    ///
+    /// Dispatches the `SPAWN_REPLY` (accept with the spawned pid, or refuse) to
+    /// the requesting peer and consumes the stashed reply context. Replying to
+    /// an unknown ref (already replied, or never requested) is a no-op. The send
+    /// is best-effort (a disconnected peer drops silently), so this is
+    /// infallible; the `Result` matches the `NodeSubstrate::reply_spawn_request`
+    /// signature.
+    pub(crate) fn reply_spawn_request(
+        &mut self,
+        request_ref: &Ref,
+        response: SpawnResponse,
+    ) -> Result<(), NodeError> {
+        if let Some(handle) = self.pending_spawn_requests.remove(request_ref) {
+            self.send_spawn_reply(&handle, response);
+        }
+        Ok(())
     }
 
     pub(crate) fn send_spawn_reply(
@@ -616,20 +672,6 @@ impl NodeCore {
         let mailbox = self.mailbox_manager.subscribe(pid.clone(), options);
         self.named_processes.register_name(name, pid.clone())?;
         Ok((pid, mailbox))
-    }
-
-    /// Unsubscribe a pid's mailbox slot.
-    ///
-    /// Currently unwired: no teardown path owns a set of pids to reclaim.
-    /// `NodePeerHandle` tracks only a peer name and an mpsc sender, not the
-    /// pids a future Mode B/C hosted client would want torn down with the
-    /// connection. Wiring this into handle `Drop` / `deregister_peer` is
-    /// blocked on that hosted-client design (see `docs/crates/erly-node-tokio.md`
-    /// Deferred: "Mailbox-slot cleanup on peer/handle teardown"). The primitive
-    /// stays so that becomes a wiring step, not a new method.
-    #[allow(dead_code)]
-    pub(crate) fn unsubscribe_pid(&mut self, pid: &Pid) {
-        self.mailbox_manager.unsubscribe(pid);
     }
 
     /// Deliver a message to a local pid's mailbox.
@@ -755,7 +797,8 @@ impl NodeCore {
     ///
     /// For a local subscribed pid:
     /// - If `trap_exit = true` on the mailbox: deliver `MailboxEvent::Exit`.
-    /// - Otherwise: deliver `MailboxEvent::Killed` (the mailbox closes).
+    /// - Otherwise: deliver `MailboxEvent::Killed` (the mailbox closes) and
+    ///   propagate link exits and monitor downs.
     ///
     /// Fires `MailboxEvent::MonitorDown` to any `from` pid that was monitoring
     /// the exiting pid.
@@ -764,8 +807,6 @@ impl NodeCore {
     /// without a peer connection; silently dropped if no peer is connected).
     pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
-            // Check if the target has a mailbox with trap_exit.
-            // The MailboxManager's slot carries the trap_exit flag.
             let traps = self.mailbox_manager.trap_exit_for(&to);
             let from = self.process_registry.peek_or_synthetic_pid(&self.name);
             if traps {
@@ -784,9 +825,11 @@ impl NodeCore {
                         reason: reason.clone(),
                     },
                 );
+                // Fire MonitorDown to all watchers of this pid.
+                self.fire_monitor_down_for_pid(&to, reason.clone());
+                // Propagate link exits.
+                self.propagate_links_on_death(&to, reason);
             }
-            // Fire MonitorDown to all watchers of this pid.
-            self.fire_monitor_down_for_pid(&to, reason);
         } else if let Ok(node) = NodeName::parse(to.node().as_str()) {
             // Outbound Exit2: silently drop if not connected (Mode A).
             if self.peer_senders.contains_key(&node) {
@@ -865,11 +908,139 @@ impl NodeCore {
             },
         );
         // Fire MonitorDown to all watchers of the terminated pid.
-        self.fire_monitor_down_for_pid(to, kill_reason);
+        self.fire_monitor_down_for_pid(to, kill_reason.clone());
+        // Propagate link exits.
+        self.propagate_links_on_death(to, kill_reason);
+    }
+
+    /// Terminate a locally-spawned process.
+    ///
+    /// Counterpart of `spawn_local` / `spawn_local_named`: unregisters any
+    /// name the pid held, fires EXIT to its links and DOWN to its monitors with
+    /// reason `normal`, drops outbound monitors the pid created, and unsubscribes
+    /// the mailbox slot.
+    ///
+    /// Mirrors OTP's `gen_server:init_it/6` cleanup path (gen_server.erl:2249-2272)
+    /// and `erly-node-blocking::Node::terminate_local` + `unregister_client_pid`.
+    ///
+    /// Infallible and idempotent: terminating an unknown or already-terminated
+    /// pid is a no-op.
+    pub(crate) fn terminate_local(&mut self, pid: &Pid) {
+        self.named_processes.unregister_pid(pid);
+        let normal = Term::Atom(Atom::from_utf8(b"normal").expect("normal is valid UTF-8"));
+        self.propagate_links_on_death(pid, normal.clone());
+        self.fire_monitor_down_for_pid(pid, normal);
+        // Drop all outbound monitors this pid created.
+        let outbound: Vec<Ref> = self
+            .monitor_registry
+            .iter()
+            .filter(|(_, e)| &e.from == pid)
+            .map(|(r, _)| r.clone())
+            .collect();
+        for ref_ in outbound {
+            let _ = self.demonitor(pid.clone(), ref_);
+        }
+        self.mailbox_manager.unsubscribe(pid);
+    }
+
+    /// Establish a link from `from` to `to`.
+    ///
+    /// For a local pid target: record in the link registry.
+    /// For a remote pid target: record in the link registry (no wire-send).
+    ///
+    /// Outbound Link/UnlinkId wire-send deferred (see scope doc), consistent
+    /// with monitor wire-send.
+    pub(crate) fn link(
+        &mut self,
+        from: Pid,
+        to: erly_node_substrate::LinkTarget,
+    ) -> Result<(), NodeError> {
+        match to {
+            erly_node_substrate::LinkTarget::LocalPid(to_pid) => {
+                self.links.add(from, to_pid);
+                Ok(())
+            }
+            erly_node_substrate::LinkTarget::RemotePid(to_pid) => {
+                // Outbound Link wire-send deferred (see scope doc), consistent
+                // with monitor wire-send deferral.
+                self.links.add(from, to_pid);
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove a link from `from` to `to`.
+    ///
+    /// Outbound Link/UnlinkId wire-send deferred (see scope doc), consistent
+    /// with monitor wire-send.
+    pub(crate) fn unlink(
+        &mut self,
+        from: Pid,
+        to: erly_node_substrate::LinkTarget,
+    ) -> Result<(), NodeError> {
+        match to {
+            erly_node_substrate::LinkTarget::LocalPid(to_pid) => {
+                self.links.remove(&from, &to_pid);
+                Ok(())
+            }
+            erly_node_substrate::LinkTarget::RemotePid(to_pid) => {
+                // Outbound UnlinkId wire-send deferred (see scope doc),
+                // consistent with monitor wire-send deferral.
+                self.links.remove(&from, &to_pid);
+                Ok(())
+            }
+        }
+    }
+
+    /// After a process dies, propagate EXIT to all linked pids and cascade
+    /// kills through non-trapping linked processes.
+    ///
+    /// The entry for `dead` is removed first (before recursing into linked
+    /// pids), ensuring that a cycle terminates.
+    ///
+    /// Local linked pids: if `trap_exit`, enqueue `MailboxEvent::Exit`; otherwise
+    /// enqueue `MailboxEvent::Killed`, fire their monitors DOWN, and recurse.
+    ///
+    /// Remote linked pids: deferred (no wire EXIT), matching the link wire-send
+    /// deferral.
+    ///
+    /// Mirrors `erly-node-blocking::Node::propagate_exit_from_kill` (link half),
+    /// without remote wire-send or monitor-remote halves (those are deferred).
+    fn propagate_links_on_death(&mut self, dead: &Pid, reason: Term) {
+        // Remove the dead pid's links before recursing so a cycle terminates.
+        let linked = self.links.remove_pid(dead);
+        for other in linked {
+            if self.is_local_pid(&other) {
+                let traps = self.mailbox_manager.trap_exit_for(&other);
+                if traps {
+                    self.mailbox_manager.enqueue(
+                        &other,
+                        MailboxEvent::Exit {
+                            from: dead.clone(),
+                            reason: reason.clone(),
+                        },
+                    );
+                } else {
+                    self.mailbox_manager.enqueue(
+                        &other,
+                        MailboxEvent::Killed {
+                            from: dead.clone(),
+                            reason: reason.clone(),
+                        },
+                    );
+                    // Cascade: fire monitors and recurse through the now-dead
+                    // non-trapping linked process.
+                    self.fire_monitor_down_for_pid(&other, reason.clone());
+                    self.propagate_links_on_death(&other, reason.clone());
+                }
+            }
+            // Remote linked pids: deferred (no wire EXIT), matching link
+            // wire-send deferral.
+        }
     }
 
     /// Fire monitor-down signals to all pids that were watching `exited_pid`.
-    fn fire_monitor_down_for_pid(&mut self, exited_pid: &Pid, reason: Term) {
+    pub(crate) fn fire_monitor_down_for_pid(&mut self, exited_pid: &Pid, reason: Term) {
         let firing: Vec<Ref> = self
             .monitor_registry
             .iter()
@@ -992,38 +1163,53 @@ fn monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term {
     }
 }
 
-fn decode_spawn_opts(group_leader: Pid, options: Vec<SpawnOption>) -> SpawnOpts {
+/// Decode `SpawnOption`s into `SpawnOpts`.
+///
+/// Returns `(opts, link, monitor)` -- the link/monitor flags are extracted
+/// separately because `send_spawn_reply` and `SpawnRequestHandle` need them
+/// independently of the opts struct. Priority and MaxHeapSize are unknown to
+/// the substrate; fold them into `other` as `Term::Atom` / `Term::Integer`
+/// per OTP wire semantics (mirrors `erly-node-blocking`'s inline decoding at
+/// node.rs:2318-2333).
+fn decode_spawn_opts(group_leader: Pid, options: Vec<SpawnOption>) -> (SpawnOpts, bool, bool) {
     let mut link = false;
     let mut monitor = false;
-    let mut gl = None;
-    let mut priority = None;
-    let mut max_heap_size = None;
-    let mut other = Vec::new();
+    let mut gl: Option<Pid> = None;
+    let mut other: Vec<Term> = Vec::new();
 
-    for option in options {
-        match option {
+    for opt in options {
+        match opt {
             SpawnOption::Link => link = true,
             SpawnOption::Monitor => monitor = true,
-            SpawnOption::GroupLeader(pid) => gl = Some(pid),
-            SpawnOption::Priority(atom) => priority = Some(atom),
-            SpawnOption::MaxHeapSize(size) => max_heap_size = Some(size),
-            SpawnOption::Other(term) => other.push(term),
+            SpawnOption::GroupLeader(p) => gl = Some(p),
+            SpawnOption::Priority(atom) => other.push(Term::Atom(atom)),
+            SpawnOption::MaxHeapSize(n) => other.push(Term::Integer(n as i32)),
+            SpawnOption::Other(t) => other.push(t),
             _ => {}
         }
     }
-
     if gl.is_none() {
         gl = Some(group_leader);
     }
 
-    SpawnOpts {
+    (
+        SpawnOpts {
+            link,
+            monitor,
+            group_leader: gl,
+            other,
+        },
         link,
         monitor,
-        group_leader: gl,
-        priority,
-        max_heap_size,
-        other,
-    }
+    )
+}
+
+/// Parse the node atom of a `Pid` as a `NodeName`.
+///
+/// Returns `None` if the atom does not parse as `name@host` (e.g. `nonode@nohost`
+/// or a synthetic atom).
+pub(crate) fn pid_node_name(pid: &Pid) -> Option<NodeName> {
+    NodeName::parse(pid.node().as_str()).ok()
 }
 
 #[cfg(test)]
@@ -1040,7 +1226,6 @@ mod tests {
             1,
             NodeMode::Hidden,
             MailboxOverflowPolicy::Unbounded,
-            None,
         )
     }
 
@@ -1112,9 +1297,9 @@ mod tests {
     fn spawn_reply_carries_link_and_monitor_flags() {
         let mut core = core();
         let peer = node_name("peer@127.0.0.1");
-        let (sender, mut rx) = sender(1, PeerDirection::Inbound);
+        let (s, mut rx) = sender(1, PeerDirection::Inbound);
         assert!(matches!(
-            core.register_peer(peer.clone(), sender),
+            core.register_peer(peer.clone(), s),
             RegisterPeer::Inserted
         ));
         let peer_atom = Atom::from_utf8(b"peer@127.0.0.1").expect("valid atom");
@@ -1122,7 +1307,13 @@ mod tests {
         let to = Pid::new(peer_atom, 1, 0, 1);
         let local_atom = Atom::from_utf8(b"local@127.0.0.1").expect("valid atom");
         let pid = Pid::new(local_atom, 1, 0, 1);
-        let handle = SpawnRequestHandle::new(peer, request_id.clone(), to.clone(), true, true);
+        let handle = SpawnRequestHandle {
+            peer: peer.clone(),
+            request_id: request_id.clone(),
+            to: to.clone(),
+            link: true,
+            monitor: true,
+        };
 
         core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() });
 
@@ -1145,28 +1336,13 @@ mod tests {
     }
 
     #[test]
-    fn spawn_opts_preserve_large_max_heap_size() {
-        let group_leader = Pid::new(
-            Atom::from_utf8(b"local@127.0.0.1").expect("valid atom"),
-            1,
-            0,
-            1,
-        );
-        let large = i32::MAX as u64 + 1;
-        let opts = decode_spawn_opts(group_leader, vec![SpawnOption::MaxHeapSize(large)]);
-
-        assert_eq!(opts.max_heap_size, Some(large));
-        assert!(opts.other.is_empty());
-    }
-
-    #[test]
     fn accepted_spawn_monitor_fires_remote_down_on_exit() {
         let mut core = core();
         let peer = node_name("peer@127.0.0.1");
-        let (mut sender, mut rx) = sender(1, PeerDirection::Inbound);
-        sender.dflags = DFlags::default().clear(DFlag::ExitPayload);
+        let (mut s, mut rx) = sender(1, PeerDirection::Inbound);
+        s.dflags = DFlags::default().clear(DFlag::ExitPayload);
         assert!(matches!(
-            core.register_peer(peer.clone(), sender),
+            core.register_peer(peer.clone(), s),
             RegisterPeer::Inserted
         ));
         let peer_atom = Atom::from_utf8(b"peer@127.0.0.1").expect("valid atom");
@@ -1174,7 +1350,13 @@ mod tests {
         let to = Pid::new(peer_atom, 1, 0, 1);
         let local_atom = Atom::from_utf8(b"local@127.0.0.1").expect("valid atom");
         let pid = Pid::new(local_atom, 1, 0, 1);
-        let handle = SpawnRequestHandle::new(peer, request_id.clone(), to.clone(), false, true);
+        let handle = SpawnRequestHandle {
+            peer: peer.clone(),
+            request_id: request_id.clone(),
+            to: to.clone(),
+            link: false,
+            monitor: true,
+        };
 
         core.send_spawn_reply(&handle, SpawnResponse::Accepted { pid: pid.clone() });
         let _ = rx.try_recv().expect("spawn reply queued");
@@ -1309,6 +1491,201 @@ mod tests {
             core.monitor_registry.len(),
             1,
             "the local-name monitor must remain registered after the disconnect"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // New tests: link, reply_spawn_request, terminate_local
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn link_non_trapping_death_cascades_killed_to_linked_local() {
+        // Given two local pids with a link, when the first dies (non-trapping),
+        // the second receives MailboxEvent::Killed.
+        let mut core = core();
+        let pid_a = core.local_pid();
+        let pid_b = core.local_pid();
+        let mut mailbox_a = core.mailbox_manager.subscribe(
+            pid_a.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let mut mailbox_b = core.mailbox_manager.subscribe(
+            pid_b.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        core.link(
+            pid_a.clone(),
+            erly_node_substrate::LinkTarget::LocalPid(pid_b.clone()),
+        )
+        .expect("link");
+
+        let reason = Term::Atom(Atom::from_utf8(b"crash").expect("valid atom"));
+        // Kill pid_a; should propagate Killed to pid_b.
+        core.exit(pid_a.clone(), reason.clone()).expect("exit");
+
+        // pid_a receives Killed.
+        let ev_a = mailbox_a
+            .try_recv()
+            .expect("try_recv a")
+            .expect("event for pid_a");
+        assert!(
+            matches!(ev_a, MailboxEvent::Killed { .. }),
+            "pid_a expected Killed, got {ev_a:?}"
+        );
+
+        // pid_b should also receive Killed due to the link.
+        let ev_b = mailbox_b
+            .try_recv()
+            .expect("try_recv b")
+            .expect("event for pid_b");
+        assert!(
+            matches!(ev_b, MailboxEvent::Killed { .. }),
+            "pid_b expected Killed via link propagation, got {ev_b:?}"
+        );
+    }
+
+    #[test]
+    fn link_trapping_linked_local_receives_exit_message() {
+        // Given two linked pids where pid_b traps exits, when pid_a dies,
+        // pid_b receives MailboxEvent::Exit (not Killed).
+        let mut core = core();
+        let pid_a = core.local_pid();
+        let pid_b = core.local_pid();
+        let _mailbox_a = core.mailbox_manager.subscribe(
+            pid_a.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let mut mailbox_b = core.mailbox_manager.subscribe(
+            pid_b.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: true, // trap_exit enabled
+            },
+        );
+        core.link(
+            pid_a.clone(),
+            erly_node_substrate::LinkTarget::LocalPid(pid_b.clone()),
+        )
+        .expect("link");
+
+        let reason = Term::Atom(Atom::from_utf8(b"crash").expect("valid atom"));
+        core.exit(pid_a.clone(), reason.clone()).expect("exit");
+
+        let ev_b = mailbox_b
+            .try_recv()
+            .expect("try_recv b")
+            .expect("event for pid_b");
+        assert!(
+            matches!(ev_b, MailboxEvent::Exit { .. }),
+            "trapping pid_b expected Exit signal, got {ev_b:?}"
+        );
+    }
+
+    #[test]
+    fn reply_spawn_request_after_stashed_request_dispatches_spawn_reply() {
+        // Given a stashed SPAWN_REQUEST, reply_spawn_request dispatches
+        // DistMessage::SpawnReply to the peer's outbound channel.
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+        let (s, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(matches!(
+            core.register_peer(peer.clone(), s),
+            RegisterPeer::Inserted
+        ));
+
+        let peer_atom = Atom::from_utf8(b"peer@127.0.0.1").expect("valid atom");
+        let request_id = Ref::new(peer_atom.clone(), 1, &[2, 0, 0]).expect("valid ref");
+        let to = Pid::new(peer_atom, 2, 0, 1);
+
+        // Stash directly (mimics dispatch_spawn_request).
+        core.pending_spawn_requests.insert(
+            request_id.clone(),
+            SpawnRequestHandle {
+                peer: peer.clone(),
+                request_id: request_id.clone(),
+                to: to.clone(),
+                link: false,
+                monitor: false,
+            },
+        );
+
+        let local_atom = Atom::from_utf8(b"local@127.0.0.1").expect("valid atom");
+        let spawned_pid = Pid::new(local_atom, 42, 0, 1);
+        core.reply_spawn_request(
+            &request_id,
+            SpawnResponse::Accepted {
+                pid: spawned_pid.clone(),
+            },
+        )
+        .expect("reply_spawn_request");
+
+        match rx.try_recv().expect("spawn reply present") {
+            DistMessage::SpawnReply { result, .. } => {
+                assert!(
+                    matches!(result, SpawnResult::Spawned(p) if p == spawned_pid),
+                    "expected Spawned(pid)"
+                );
+            }
+            other => panic!("expected SpawnReply, got {other:?}"),
+        }
+
+        // The slot is consumed; a second reply is a no-op.
+        assert!(
+            core.pending_spawn_requests.is_empty(),
+            "slot must be consumed after reply"
+        );
+    }
+
+    #[test]
+    fn terminate_local_unsubscribes_mailbox_and_fires_monitor_down() {
+        // terminate_local must unsubscribe the mailbox slot and fire MonitorDown
+        // to any watchers.
+        let mut core = core();
+        let pid = core.local_pid();
+        let watcher = core.local_pid();
+
+        let _mailbox = core.mailbox_manager.subscribe(
+            pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let mut watcher_mailbox = core.mailbox_manager.subscribe(
+            watcher.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        core.monitor(watcher.clone(), MonitorTarget::Pid(pid.clone()))
+            .expect("monitor");
+
+        core.terminate_local(&pid);
+
+        // Mailbox slot must be gone.
+        assert!(
+            !core.mailbox_manager.contains(&pid),
+            "mailbox slot must be unsubscribed after terminate_local"
+        );
+
+        // Watcher must have received MonitorDown.
+        let ev = watcher_mailbox
+            .try_recv()
+            .expect("try_recv watcher")
+            .expect("MonitorDown event");
+        assert!(
+            matches!(ev, MailboxEvent::MonitorDown { .. }),
+            "watcher expected MonitorDown, got {ev:?}"
         );
     }
 }

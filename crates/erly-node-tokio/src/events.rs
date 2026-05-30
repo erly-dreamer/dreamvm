@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use erly_symbols::{NodeName, Pid, Ref};
+use erly_symbols::NodeName;
 
-use crate::spawn::{SpawnMfa, SpawnOpts};
+use crate::spawn::SpawnRequest;
 
 /// Direction of a dist connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,24 +73,18 @@ pub enum NodeEvent {
         /// (mirrors `NodeDownReason::Error`; never a stringified copy).
         error: Arc<dyn std::error::Error + Send + Sync + 'static>,
     },
-    /// An inbound `SPAWN_REQUEST` arrived and no `SpawnHandler` is installed.
+    /// An inbound `SPAWN_REQUEST` arrived from a peer (e.g. an `erpc:call`).
+    ///
+    /// The node stashed a reply slot keyed by `request.ref_`; the consumer MUST
+    /// reply -- accept or refuse -- via
+    /// [`crate::Node::reply_spawn_request`] (from the drive loop), or the
+    /// requesting peer's spawn monitor stays pending. Bridges to
+    /// `SubstrateEvent::SpawnRequest` for substrate-generic hosts (ADR 0034/0035):
+    /// every inbound request surfaces here; there is no synchronous
+    /// spawn-handler callback.
     SpawnRequest {
-        /// The requesting process.
-        from: Pid,
-        /// The request reference.
-        ref_: Ref,
-        /// The requested MFA.
-        mfa: SpawnMfa,
-        /// The spawn options.
-        opts: SpawnOpts,
-    },
-    /// A `SpawnHandler` returned `SpawnDecision::Defer`.
-    SpawnRequestDeferred {
-        /// The requesting process.
-        from: Pid,
-        /// The request reference.
-        ref_: Ref,
-        /// Debug fingerprint for log correlation.
-        fingerprint: String,
+        /// The fully-decoded request; reply by `request.ref_`. Boxed to keep
+        /// `NodeEvent` small (the request carries the full arg-list term).
+        request: Box<SpawnRequest>,
     },
 }

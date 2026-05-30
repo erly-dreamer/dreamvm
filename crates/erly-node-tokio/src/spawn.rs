@@ -1,143 +1,41 @@
-use erly_etf::Term;
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+//! Inbound spawn-request handling (ADR 0034/0035 event model).
+//!
+//! The value types (`SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse`)
+//! live in `erly-node-substrate` so the seam can model the inbound
+//! `SPAWN_REQUEST` sub-protocol substrate-neutrally; they are re-exported here
+//! for existing consumer import paths.
+//!
+//! The node surfaces every inbound `SPAWN_REQUEST` as a
+//! [`NodeEvent::SpawnRequest`](crate::NodeEvent::SpawnRequest) (bridged to
+//! `SubstrateEvent::SpawnRequest`), stashing a [`SpawnRequestHandle`] keyed by
+//! the request ref. The consumer replies -- accept or refuse -- via
+//! [`crate::Node::reply_spawn_request`] (from the drive loop). The node owns
+//! the stashed reply context; there is no synchronous `SpawnHandler` callback
+//! and no `Send + Sync` reply handle (the ADR-0023 `NodeReplyHandle` mechanism
+//! was superseded by the event model -- a host has `&mut` via the substrate
+//! guard in its drive loop, and a worker thread that computes a reply hands it
+//! back to the owning thread rather than replying through a node handle).
 
-use crate::error::NodeError;
+use erly_symbols::{NodeName, Pid, Ref};
 
-/// The module, function, and arity of a spawn request.
-pub struct SpawnMfa {
-    /// Module atom.
-    pub module: Atom,
-    /// Function atom.
-    pub function: Atom,
-    /// Arity.
-    pub arity: u32,
-}
+pub use erly_node_substrate::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 
-/// Spawn options extracted from a `SPAWN_REQUEST` message.
-pub struct SpawnOpts {
-    /// Whether to link the spawned process to the requester.
-    pub link: bool,
-    /// Whether to monitor the spawned process from the requester.
-    pub monitor: bool,
-    /// The group leader pid, if specified.
-    pub group_leader: Option<Pid>,
-    /// Requested priority option, if specified.
-    pub priority: Option<Atom>,
-    /// Requested max heap size option, if specified.
-    pub max_heap_size: Option<u64>,
-    /// Any option terms not recognised by erly-node-tokio.
-    pub other: Vec<Term>,
-}
-
-/// A fully-decoded inbound `SPAWN_REQUEST` or `SPAWN_REQUEST_TT` message.
-pub struct SpawnRequest {
-    /// The requesting process.
-    pub from: Pid,
-    /// The request reference.
-    pub ref_: Ref,
-    /// The requested MFA.
-    pub mfa: SpawnMfa,
-    /// The spawn argument list as a single payload term.
-    pub args: Term,
-    /// The spawn options.
-    pub opts: SpawnOpts,
-    /// The trace token term, if this was a `SPAWN_REQUEST_TT` (op 30).
-    pub trace_token: Option<Term>,
-}
-
-/// Consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
-///
-/// Mode B/C nodes call this handler when a peer sends a spawn request.
-/// Consumers either reply immediately or take ownership of the reply with
-/// [`SpawnDecision::Defer`].
-pub trait SpawnHandler: Send + Sync {
-    /// Decide what to do with the incoming spawn request.
-    fn handle(&self, request: SpawnRequest) -> SpawnDecision;
-}
-
-/// The handler's decision for a `SPAWN_REQUEST`.
-pub enum SpawnDecision {
-    /// Reply now.
-    Reply(SpawnResponse),
-    /// Take ownership of the reply. The consumer must reply later through
-    /// [`NodeReplyHandle::reply_spawn_request`].
-    Defer(SpawnRequestHandle),
-}
-
-/// The reply to a `SPAWN_REQUEST`.
-pub enum SpawnResponse {
-    /// Accepted: here is the local pid we spawned.
-    Accepted {
-        /// The freshly-spawned local pid.
-        pid: Pid,
-    },
-    /// Refused.
-    Refused {
-        /// The refuse reason atom.
-        reason: Atom,
-    },
-}
-
-impl SpawnResponse {
-    /// `SpawnResponse::Refused { reason: atom("system_limit") }`.
-    pub fn default_refused() -> SpawnResponse {
-        let reason = Atom::from_utf8(b"system_limit").expect("system_limit is valid UTF-8");
-        SpawnResponse::Refused { reason }
-    }
-}
-
-/// Opaque handle for a deferred `SPAWN_REQUEST` reply.
-///
-/// Construct this inside [`SpawnHandler::handle`] when returning
-/// [`SpawnDecision::Defer`]. `peer`, `request_id`, and `to` come from the
-/// inbound request; `link` and `monitor` come from [`SpawnRequest::opts`].
-pub struct SpawnRequestHandle {
+/// The node-internal reply context for a deferred `SPAWN_REQUEST`, stashed by
+/// the node (keyed by the request ref) when it surfaces a
+/// [`NodeEvent::SpawnRequest`](crate::NodeEvent::SpawnRequest). It carries the
+/// fields `send_spawn_reply` needs to dispatch the `SPAWN_REPLY` to the
+/// requesting peer.
+pub(crate) struct SpawnRequestHandle {
+    /// The peer node to dispatch the SPAWN_REPLY to.
     pub(crate) peer: NodeName,
+    /// The correlation reference from the original SPAWN_REQUEST.
     pub(crate) request_id: Ref,
+    /// The pid on the requesting side to deliver the reply to.
     pub(crate) to: Pid,
+    /// Whether the original SPAWN_REQUEST requested a link between the
+    /// spawned process and the requester (erl_process.c:13099-13103).
     pub(crate) link: bool,
+    /// Whether the original SPAWN_REQUEST requested a monitor from the
+    /// requester on the spawned process (erl_process.c:13099-13103).
     pub(crate) monitor: bool,
-}
-
-impl SpawnRequestHandle {
-    /// Build a deferred-reply handle from the fields of the inbound
-    /// `SPAWN_REQUEST`.
-    pub fn new(peer: NodeName, request_id: Ref, to: Pid, link: bool, monitor: bool) -> Self {
-        Self {
-            peer,
-            request_id,
-            to,
-            link,
-            monitor,
-        }
-    }
-}
-
-/// Cloneable side-handle for sending deferred spawn replies.
-#[derive(Clone)]
-pub struct NodeReplyHandle {
-    pub(crate) core: std::sync::Weak<tokio::sync::Mutex<crate::core::NodeCore>>,
-}
-
-impl NodeReplyHandle {
-    pub(crate) fn new(core: std::sync::Weak<tokio::sync::Mutex<crate::core::NodeCore>>) -> Self {
-        Self { core }
-    }
-
-    /// Send a deferred `SPAWN_REPLY` to the requesting peer.
-    ///
-    /// If the node or peer is gone, this is a silent no-op, matching fire-and-
-    /// forget distribution send semantics.
-    pub async fn reply_spawn_request(
-        &self,
-        handle: SpawnRequestHandle,
-        response: SpawnResponse,
-    ) -> Result<(), NodeError> {
-        let Some(core) = self.core.upgrade() else {
-            return Ok(());
-        };
-        let mut core = core.lock().await;
-        core.send_spawn_reply(&handle, response);
-        Ok(())
-    }
 }

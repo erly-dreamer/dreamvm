@@ -7,10 +7,12 @@
 //!
 //! # Status
 //!
-//! Handles `erpc:execute_call/4` spawn requests by returning
-//! `SpawnDecision::Defer`, accepting them from the async drive loop, running
-//! the consumer future on a tokio task, and delivering the result through
-//! `Node::exit`.
+//! Handles `erpc:execute_call/4` spawn requests via the event-based spawn
+//! model (ADR 0034/0035): `NodeEvent::SpawnRequest` events are fed to
+//! `ErpcHost::handle_node_events` over a `NodeSubstrateGuard`; valid erpc
+//! calls are accepted and dispatched as tokio tasks; results are drained back
+//! via `drain_results`. There is no `SpawnDecision::Defer` or synchronous
+//! `SpawnHandler` callback.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

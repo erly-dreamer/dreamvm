@@ -1,0 +1,172 @@
+//! `impl NodeSubstrate for NodeSubstrateGuard` contract test (ADR 0034).
+//!
+//! Drives a real tokio `Node` exclusively through the `NodeSubstrate` trait
+//! methods, via `let mut sub = node.substrate().await;` then trait calls on
+//! `&mut sub`. Proves the seam's unproven half: the sync `NodeSubstrate` trait
+//! serves the `Arc<Mutex<NodeCore>>` async node, not only the blocking node and
+//! the stub.
+//!
+//! The cross-substrate proof (the same host code over both `Node` and a foreign
+//! stub) lives in `erly-node-substrate-spike`; this test pins that
+//! `NodeSubstrateGuard`'s impl honours the trait contract on its own.
+
+use std::time::Duration;
+
+use erly_etf::Term;
+use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions};
+use erly_node_tokio::{
+    MailboxEvent, MailboxOverflowPolicy, Node, NodeConfig, NodeMode, SendTarget,
+};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
+}
+
+fn make_config(name: &str, creation: u32) -> NodeConfig {
+    NodeConfig {
+        name: NodeName::parse(name).expect("valid node name"),
+        cookie: "test_cookie".to_string(),
+        mode: NodeMode::Hidden,
+        bind: "127.0.0.1:0".parse().expect("valid bind addr"),
+        creation,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
+        ..NodeConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn spawn_local_named_via_trait_registers_and_yields_live_mailbox() {
+    let node = Node::new(make_config("substrate-test@127.0.0.1", 1)).unwrap();
+
+    let name = atom("echo_server");
+    let (pid, mut mailbox) = {
+        let mut sub = node.substrate().await;
+        NodeSubstrate::spawn_local_named(&mut sub, name.clone(), SpawnOptions::default())
+            .expect("spawn_local_named should succeed for a free name")
+    };
+
+    // The name resolves to the spawned pid via the trait `whereis`.
+    {
+        let sub = node.substrate().await;
+        assert_eq!(NodeSubstrate::whereis(&sub, &name), Some(pid.clone()));
+    }
+
+    // A send through the trait lands in the spawned mailbox.
+    let msg = Term::Atom(atom("ping"));
+    {
+        let mut sub = node.substrate().await;
+        NodeSubstrate::send(&mut sub, SendTarget::LocalName(name.clone()), msg.clone())
+            .expect("send to a registered local name should succeed");
+    }
+    let event = mailbox.recv().await.expect("mailbox recv should not error");
+    assert!(matches!(event, MailboxEvent::Message(t) if t == msg));
+
+    // Unregistering through the trait clears the name.
+    {
+        let mut sub = node.substrate().await;
+        NodeSubstrate::unregister(&mut sub, name.clone()).expect("unregister should succeed");
+        assert_eq!(NodeSubstrate::whereis(&sub, &name), None);
+    }
+}
+
+#[tokio::test]
+async fn spawn_local_named_via_trait_rejects_duplicate_name() {
+    let node = Node::new(make_config("substrate-dup@127.0.0.1", 1)).unwrap();
+    let name = atom("only_once");
+
+    let _first = {
+        let mut sub = node.substrate().await;
+        NodeSubstrate::spawn_local_named(&mut sub, name.clone(), SpawnOptions::default())
+            .expect("first registration succeeds")
+    };
+    let second = {
+        let mut sub = node.substrate().await;
+        NodeSubstrate::spawn_local_named(&mut sub, name.clone(), SpawnOptions::default())
+    };
+    assert!(
+        second.is_err(),
+        "a second spawn under the same name must surface the substrate error"
+    );
+}
+
+#[tokio::test]
+async fn send_to_local_pid_via_trait_reaches_mailbox() {
+    let node = Node::new(make_config("substrate-send@127.0.0.1", 2)).unwrap();
+
+    let (pid, mut mailbox) = {
+        let mut sub = node.substrate().await;
+        NodeSubstrate::spawn_local(&mut sub, SpawnOptions::default())
+            .expect("spawn_local cannot fail")
+    };
+
+    let msg = Term::Atom(atom("hello"));
+    {
+        let mut sub = node.substrate().await;
+        NodeSubstrate::send(&mut sub, SendTarget::LocalPid(pid), msg.clone())
+            .expect("send to a local pid should succeed");
+    }
+    let event = mailbox.recv().await.expect("mailbox recv should not error");
+    assert!(matches!(event, MailboxEvent::Message(t) if t == msg));
+}
+
+#[tokio::test]
+async fn identity_allocation_via_trait_is_unique() {
+    let node = Node::new(make_config("substrate-ids@127.0.0.1", 1)).unwrap();
+
+    let (pid_a, pid_b) = {
+        let mut sub = node.substrate().await;
+        (
+            NodeSubstrate::local_pid(&mut sub),
+            NodeSubstrate::local_pid(&mut sub),
+        )
+    };
+    assert_ne!(pid_a, pid_b, "successive local_pid calls must differ");
+
+    let (ref_a, ref_b) = {
+        let mut sub = node.substrate().await;
+        (
+            NodeSubstrate::local_ref(&mut sub),
+            NodeSubstrate::local_ref(&mut sub),
+        )
+    };
+    assert_ne!(ref_a, ref_b, "successive local_ref calls must differ");
+}
+
+#[tokio::test]
+async fn reply_gen_call_via_trait_accepts_envelope() {
+    let node = Node::new(make_config("substrate-gencall@127.0.0.1", 1)).unwrap();
+
+    // A reply addressed to a disconnected peer drops silently (Ok) per the
+    // Node's fire-and-forget semantics. The point is that the trait method is
+    // wired to the guard and surfaces its result, not that a reply is delivered
+    // (peer delivery is exercised in realotp / the spike).
+    let from_pid = Pid::new(atom("peer@127.0.0.1"), 7, 0, 1);
+    let mref = Ref::new(atom("peer@127.0.0.1"), 1, &[1, 0, 0]).unwrap();
+    let envelope = GenCallEnvelope {
+        from_pid,
+        tag: GenCallTag::Mref(mref),
+        request: Term::Atom(atom("status")),
+    };
+
+    let mut sub = node.substrate().await;
+    NodeSubstrate::reply_gen_call(&mut sub, &envelope, Term::Atom(atom("ok")))
+        .expect("reply to a disconnected peer drops silently and returns Ok");
+}
+
+#[tokio::test]
+async fn reply_spawn_request_for_unknown_ref_is_noop_ok() {
+    let node = Node::new(make_config("substrate-spawnreply@127.0.0.1", 1)).unwrap();
+
+    // Replying to an unknown ref (never stashed) is a no-op Ok per
+    // `NodeCore::reply_spawn_request`.
+    let unknown_ref = Ref::new(atom("substrate-spawnreply@127.0.0.1"), 1, &[99, 0, 0]).unwrap();
+    let mut sub = node.substrate().await;
+    NodeSubstrate::reply_spawn_request(
+        &mut sub,
+        &unknown_ref,
+        erly_node_substrate::SpawnResponse::default_refused(),
+    )
+    .expect("reply to unknown ref must be a no-op Ok");
+}

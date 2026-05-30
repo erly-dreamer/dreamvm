@@ -27,8 +27,8 @@ use crate::core::{NodeCore, PeerSender, RegisterPeer, next_peer_token};
 use crate::error::NodeError;
 use crate::events::{NodeEvent, PeerDirection};
 use crate::gen_call::GenCallEnvelope;
-use crate::mailbox::{AsyncMailbox, MailboxEvent, MailboxOptions};
-use erly_node_substrate::SendTarget;
+use crate::mailbox::{AsyncMailbox, MailboxOptions};
+use erly_node_substrate::{LinkTarget, SendTarget};
 
 // ---------------------------------------------------------------------------
 // Node
@@ -91,7 +91,6 @@ impl Node {
             config.creation,
             config.mode,
             config.mailbox_overflow_default,
-            config.spawn_handler.map(Arc::from),
         );
         Ok(Self {
             name: config.name,
@@ -270,59 +269,7 @@ impl Node {
     /// OTP `!` semantics). `LocalName` returns `Err` if the name is not
     /// registered.
     pub async fn send(&self, target: SendTarget, message: Term) -> Result<(), NodeError> {
-        let mut core = self.core.lock().await;
-        match target {
-            SendTarget::LocalPid(pid) => {
-                core.deliver_local(&pid, MailboxEvent::Message(message));
-                Ok(())
-            }
-            SendTarget::LocalName(name) => {
-                let pid = core
-                    .named_processes
-                    .whereis(&name)
-                    .ok_or(NodeError::NameNotRegistered { name })?;
-                core.deliver_local(&pid, MailboxEvent::Message(message));
-                Ok(())
-            }
-            SendTarget::RemotePid(pid) => {
-                if let Some(node) = pid_node_name(&pid) {
-                    let msg = erly_erldist::DistMessage::Send {
-                        to: pid,
-                        message,
-                        trace_token: None,
-                    };
-                    // Silently drop if peer gone.
-                    let _ = core.send_to_peer_tx(&node, msg);
-                }
-                Ok(())
-            }
-            SendTarget::RemoteName { node, name } => {
-                let self_pid = core.process_registry.peek_or_synthetic_pid(&core.name);
-                let msg = erly_erldist::DistMessage::RegSend {
-                    from: self_pid,
-                    to_name: name,
-                    message,
-                    trace_token: None,
-                };
-                let _ = core.send_to_peer_tx(&node, msg);
-                Ok(())
-            }
-            SendTarget::AliasRef {
-                peer_node,
-                alias_ref,
-            } => {
-                let self_pid = core.process_registry.peek_or_synthetic_pid(&core.name);
-                let msg = erly_erldist::DistMessage::AliasSend {
-                    from: self_pid,
-                    alias: alias_ref,
-                    message,
-                    trace_token: None,
-                };
-                // Fire-and-forget; silently drop if peer gone.
-                let _ = core.send_to_peer_tx(&peer_node, msg);
-                Ok(())
-            }
-        }
+        self.core.lock().await.send(target, message)
     }
 
     // -----------------------------------------------------------------------
@@ -405,9 +352,51 @@ impl Node {
         self.core.lock().await.exit(to, reason)
     }
 
-    /// Return a cloneable side-handle for deferred `SPAWN_REQUEST` replies.
-    pub fn reply_handle(&self) -> crate::spawn::NodeReplyHandle {
-        crate::spawn::NodeReplyHandle::new(Arc::downgrade(&self.core))
+    /// Reply to a stashed inbound `SPAWN_REQUEST`, identified by its request ref.
+    ///
+    /// Dispatches the `SPAWN_REPLY` (accept with the spawned pid, or refuse) to
+    /// the requesting peer and consumes the stashed reply context. Replying to
+    /// an unknown ref (already replied, or never requested) is a no-op.
+    pub async fn reply_spawn_request(
+        &self,
+        request_ref: &Ref,
+        response: crate::spawn::SpawnResponse,
+    ) -> Result<(), NodeError> {
+        self.core
+            .lock()
+            .await
+            .reply_spawn_request(request_ref, response)
+    }
+
+    /// Establish a link from `from` to `to`.
+    pub async fn link(&self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
+        self.core.lock().await.link(from, to)
+    }
+
+    /// Remove a link from `from` to `to`.
+    pub async fn unlink(&self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
+        self.core.lock().await.unlink(from, to)
+    }
+
+    /// Terminate a locally-spawned process, freeing all per-process resources.
+    ///
+    /// Unregisters any name the pid held, fires EXIT to links and DOWN to
+    /// monitors with reason `normal`, drops outbound monitors the pid created,
+    /// and unsubscribes the mailbox slot. Infallible and idempotent.
+    pub async fn terminate_local(&self, pid: &Pid) {
+        self.core.lock().await.terminate_local(pid)
+    }
+
+    /// Acquire a synchronous [`NodeSubstrate`](crate::NodeSubstrate) guard.
+    ///
+    /// Awaits the core lock and returns a [`crate::NodeSubstrateGuard`] that
+    /// implements [`NodeSubstrate`](crate::NodeSubstrate) synchronously. The
+    /// guard holds the lock for its lifetime; keep it short and drop it before
+    /// awaiting other futures.
+    pub async fn substrate(&self) -> crate::substrate_impl::NodeSubstrateGuard<'_> {
+        crate::substrate_impl::NodeSubstrateGuard {
+            core: self.core.lock().await,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -544,7 +533,6 @@ impl Node {
             config.creation,
             config.mode,
             config.mailbox_overflow_default,
-            config.spawn_handler.map(Arc::from),
         )));
         let pending_outbounds = Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let identity = HandshakeIdentity::new(
@@ -825,12 +813,4 @@ impl Drop for PendingOutboundGuard<'_> {
             }
         }
     }
-}
-
-/// Parse the node atom of a `Pid` as a `NodeName`.
-///
-/// Returns `None` if the atom does not parse as `name@host` (e.g. `nonode@nohost`
-/// or a synthetic atom).
-pub(crate) fn pid_node_name(pid: &Pid) -> Option<NodeName> {
-    NodeName::parse(pid.node().as_str()).ok()
 }

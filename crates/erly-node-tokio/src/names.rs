@@ -42,6 +42,17 @@ impl NamedProcessRegistry {
         Ok(())
     }
 
+    /// Remove every name mapping that points at `pid`.
+    ///
+    /// Used by the local-process teardown path (`terminate_local`): a
+    /// terminating process holds only its pid, not its registered name, so the
+    /// registry resolves the reverse direction. A no-op when `pid` holds no
+    /// name. (A pid can hold at most one name under the `register_name`
+    /// invariant, but the scan tolerates more without relying on that.)
+    pub fn unregister_pid(&mut self, pid: &Pid) {
+        self.names.retain(|_, registered| registered != pid);
+    }
+
     pub fn whereis(&self, name: &Atom) -> Option<Pid> {
         self.names.get(name).cloned()
     }

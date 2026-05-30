@@ -9,7 +9,7 @@ use erly_erldist::{
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_node_tokio::{
     MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeEvent, NodeMode,
-    PeerDirection, SendTarget, SpawnDecision, SpawnHandler, SpawnRequest, SpawnRequestHandle,
+    PeerDirection, SendTarget,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -50,22 +50,6 @@ fn spawn_request(from_node: &str, request_id: Ref) -> DistMessage {
         arg_list: erly_etf::Term::Nil,
         options: vec![SpawnOption::Link, SpawnOption::Monitor],
         trace_token: None,
-    }
-}
-
-struct DeferHandler;
-
-impl SpawnHandler for DeferHandler {
-    fn handle(&self, request: SpawnRequest) -> SpawnDecision {
-        let peer = NodeName::parse(request.from.node().as_str()).expect("valid peer node");
-        let handle = SpawnRequestHandle::new(
-            peer,
-            request.ref_.clone(),
-            request.from.clone(),
-            request.opts.link,
-            request.opts.monitor,
-        );
-        SpawnDecision::Defer(handle)
     }
 }
 
@@ -201,28 +185,29 @@ async fn mode_b_surfaces_spawn_request_without_handler() {
 
     let event = wait_for_event(
         &server,
-        |event| matches!(event, NodeEvent::SpawnRequest { ref_, .. } if ref_ == &request_id),
+        |event| matches!(event, NodeEvent::SpawnRequest { request } if request.ref_ == request_id),
     )
     .await;
     match event {
-        NodeEvent::SpawnRequest { ref_, opts, .. } => {
-            assert_eq!(ref_, request_id);
-            assert!(opts.link);
-            assert!(opts.monitor);
+        NodeEvent::SpawnRequest { request } => {
+            assert_eq!(request.ref_, request_id);
+            assert!(request.opts.link);
+            assert!(request.opts.monitor);
         }
         _ => panic!("expected SpawnRequest event, got unexpected event"),
     }
 }
 
 #[tokio::test]
-async fn mode_b_surfaces_deferred_spawn_request_with_handler() {
-    let mut config = test_config("erly-mode-b-spawn-defer@127.0.0.1");
-    config.spawn_handler = Some(Box::new(DeferHandler));
-    let server = Node::start_no_epmd(config)
+async fn mode_b_spawn_request_consumer_replies_via_reply_spawn_request() {
+    // The event model: every SPAWN_REQUEST surfaces as NodeEvent::SpawnRequest;
+    // the consumer replies via Node::reply_spawn_request. The peer receives
+    // SPAWN_REPLY with the refused reason. No synchronous spawn handler needed.
+    let server = Node::start_no_epmd(test_config("erly-mode-b-spawn-reply@127.0.0.1"))
         .await
         .expect("server start_no_epmd");
     let client =
-        Node::new(test_config("erly-mode-b-spawn-defer-client@127.0.0.1")).expect("client new");
+        Node::new(test_config("erly-mode-b-spawn-reply-client@127.0.0.1")).expect("client new");
     let server_name = server.name().clone();
     let handle = client
         .connect_to_addr(
@@ -234,21 +219,29 @@ async fn mode_b_surfaces_deferred_spawn_request_with_handler() {
     wait_for_peer(&server, client.name()).await;
     server.take_pending_events().await;
 
-    let request_id = test_ref("erly-mode-b-spawn-defer-client@127.0.0.1", 11);
+    let request_id = test_ref("erly-mode-b-spawn-reply-client@127.0.0.1", 11);
     handle
         .send_raw(spawn_request(
-            "erly-mode-b-spawn-defer-client@127.0.0.1",
+            "erly-mode-b-spawn-reply-client@127.0.0.1",
             request_id.clone(),
         ))
         .expect("send spawn request");
 
-    let event = wait_for_event(&server, |event| {
-        matches!(event, NodeEvent::SpawnRequestDeferred { ref_, .. } if ref_ == &request_id)
-    })
+    // Wait for the SpawnRequest event and reply refused.
+    let event = wait_for_event(
+        &server,
+        |event| matches!(event, NodeEvent::SpawnRequest { request } if request.ref_ == request_id),
+    )
     .await;
-    match event {
-        NodeEvent::SpawnRequestDeferred { ref_, .. } => assert_eq!(ref_, request_id),
-        _ => panic!("expected SpawnRequestDeferred event, got unexpected event"),
+    match &event {
+        NodeEvent::SpawnRequest { request } => {
+            let ref_ = request.ref_.clone();
+            server
+                .reply_spawn_request(&ref_, erly_node_tokio::SpawnResponse::default_refused())
+                .await
+                .expect("reply_spawn_request");
+        }
+        _ => panic!("expected SpawnRequest event, got unexpected event"),
     }
 }
 

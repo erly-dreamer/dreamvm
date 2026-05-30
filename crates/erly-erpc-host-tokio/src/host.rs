@@ -1,116 +1,71 @@
-//! [`ErpcHost`]: handles inbound `erpc:call` spawn requests via the Node's
-//! spawn-handler hook (tokio variant).
+//! [`ErpcHost`]: handles inbound `erpc:call` spawn requests via the
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (tokio variant,
+//! ADR 0034/0035).
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use erly_etf::Term;
-use erly_node_tokio::{
-    Node, NodeEvent, SpawnDecision, SpawnHandler, SpawnRequest, SpawnRequestHandle, SpawnResponse,
-};
-use erly_symbols::{Atom, NodeName, Ref};
+use erly_node_substrate::{NodeSubstrate, SpawnRequest, SpawnResponse, SubstrateEvent};
+use erly_symbols::{Atom, Pid, Ref};
 use futures_util::FutureExt;
 use tokio::sync::mpsc;
 
 use crate::call::ErpcCall;
 use crate::error::ErpcHostError;
 
-// ---------------------------------------------------------------------------
-// Shared state
-// ---------------------------------------------------------------------------
-
-struct PendingEntry {
-    handle: SpawnRequestHandle,
-    call: ErpcCall,
-}
-
-struct SharedState {
-    /// Pending deferred requests keyed by the spawn request ref emitted on
-    /// `NodeEvent::SpawnRequestDeferred`.
-    pending: HashMap<Ref, PendingEntry>,
-    results_tx: mpsc::UnboundedSender<(erly_symbols::Pid, Term)>,
-}
+/// `ErpcHostError` specialised to a substrate's error.
+type SubErr<S> = ErpcHostError<<S as NodeSubstrate>::Error>;
 
 type HandlerFuture = Pin<Box<dyn Future<Output = Term> + Send>>;
 type HandlerFn = dyn Fn(ErpcCall) -> HandlerFuture + Send + Sync;
 
 // ---------------------------------------------------------------------------
-// SpawnHandler implementation
-// ---------------------------------------------------------------------------
-
-pub(crate) struct ErpcSpawnHandler {
-    state: Arc<Mutex<SharedState>>,
-}
-
-impl SpawnHandler for ErpcSpawnHandler {
-    fn handle(&self, request: SpawnRequest) -> SpawnDecision {
-        let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
-        let execute_call_atom = Atom::from_utf8(b"execute_call").expect("static atom");
-
-        if request.mfa.module != erpc_atom
-            || request.mfa.function != execute_call_atom
-            || request.mfa.arity != 4
-        {
-            return SpawnDecision::Reply(SpawnResponse::default_refused());
-        }
-
-        let call = match decode_erpc_args(&request) {
-            Some(c) => c,
-            None => return SpawnDecision::Reply(SpawnResponse::default_refused()),
-        };
-
-        let peer = match NodeName::parse(request.from.node().as_str()) {
-            Ok(peer) => peer,
-            Err(_) => return SpawnDecision::Reply(SpawnResponse::default_refused()),
-        };
-        let handle = SpawnRequestHandle::new(
-            peer,
-            request.ref_.clone(),
-            request.from.clone(),
-            request.opts.link,
-            request.opts.monitor,
-        );
-        let event_ref = request.ref_.clone();
-        {
-            let mut state = self.state.lock().expect("erpc tokio state lock poisoned");
-            state
-                .pending
-                .insert(event_ref, PendingEntry { handle, call });
-        }
-
-        let sentinel_peer =
-            NodeName::parse("erpc_sentinel@localhost").expect("valid sentinel name");
-        let sentinel =
-            SpawnRequestHandle::new(sentinel_peer, request.ref_, request.from, false, false);
-        SpawnDecision::Defer(sentinel)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // ErpcHost
 // ---------------------------------------------------------------------------
 
-/// Handles inbound `erpc:call` requests on an async [`Node`].
+/// Handles inbound `erpc:call` requests, generic over the substrate (tokio
+/// variant).
 ///
-/// `ErpcHost` intercepts `SPAWN_REQUEST` messages with MFA
-/// `erpc:execute_call/4`, defers them from the node drive task, sends
-/// `SpawnResponse::Accepted { pid }`, runs the consumer future on a tokio
-/// task, and later delivers `{Ref, return, Result}` through `Node::exit`.
+/// `ErpcHost` reacts to [`SubstrateEvent::SpawnRequest`] events whose MFA is
+/// `erpc:execute_call/4`, dispatches the consumer's async future via
+/// `tokio::spawn`, and replies via the OTP erpc wire protocol:
 ///
-/// # Drive loop integration
+/// 1. `SpawnResponse::Accepted { pid }` -- a local pid allocated for the
+///    spawned process, sent via
+///    [`NodeSubstrate::reply_spawn_request`].
+/// 2. `exit(pid, {Ref, return, ReturnValue})` -- the monitor-down delivery
+///    that the OTP caller's `erpc:call` unwraps as the return value.
+///
+/// For a panicking handler the result is
+/// `{Ref, error, erpc_panic, [{M, F, A, []}]}`.
+///
+/// # Event-driven, no installed handler
+///
+/// Every inbound `SPAWN_REQUEST` surfaces to the host as a
+/// `SubstrateEvent::SpawnRequest`; there is no synchronous spawn-handler
+/// callback. The host decides accept / refuse in the consumer's event loop and
+/// replies by request ref (ADR 0034/0035).
+///
+/// # Drive loop integration (tokio Node)
 ///
 /// ```ignore
-/// let (handler, mut host) = ErpcHost::build(|call| async move {
+/// let mut host = ErpcHost::build(|call| async move {
 ///     Term::Atom(atom("ok"))
 /// });
-/// // Install handler in NodeConfig::spawn_handler.
 ///
 /// loop {
-///     let events = node.next_events().await;
-///     host.handle_node_events(&events, &node).await?;
-///     host.drain_results(&node).await?;
+///     let events = node.take_pending_events().await;
+///     {
+///         let mut sub = node.substrate().await;
+///         host.handle_node_events(&events, &mut sub).expect("handle");
+///     }
+///     {
+///         let mut sub = node.substrate().await;
+///         host.drain_results(&mut sub).expect("drain");
+///     }
+///     tokio::time::sleep(Duration::from_millis(10)).await;
 /// }
 /// ```
 ///
@@ -119,101 +74,152 @@ impl SpawnHandler for ErpcSpawnHandler {
 /// `erpc:call` requires OTP 23+ (`DFLAG_SPAWN`). See
 /// `docs/crates/erly-erpc-host-tokio.md`.
 pub struct ErpcHost {
-    state: Arc<Mutex<SharedState>>,
-    results_rx: mpsc::UnboundedReceiver<(erly_symbols::Pid, Term)>,
+    results_rx: mpsc::UnboundedReceiver<(Pid, Term)>,
+    results_tx: mpsc::UnboundedSender<(Pid, Term)>,
     handler_fn: Arc<HandlerFn>,
 }
 
 impl ErpcHost {
-    /// Build an `ErpcHost` and the `SpawnHandler` to install in `NodeConfig`.
+    /// Build an `ErpcHost`.
     ///
-    /// Returns `(handler, host)`. Install `handler` in
-    /// `NodeConfig::spawn_handler` before constructing the node.
-    pub fn build<F, Fut>(handler_fn: F) -> (Box<dyn SpawnHandler>, Self)
+    /// - `handler_fn`: the async call handler; receives a decoded [`ErpcCall`]
+    ///   and returns a `Future<Output = Term>`. Panics (at the closure or
+    ///   future level) are caught and translated to an erpc error reply.
+    ///
+    /// Unlike the pre-seam design, this returns just the host -- there is no
+    /// `SpawnHandler` to install in `NodeConfig`. The host is driven entirely by
+    /// `SubstrateEvent::SpawnRequest` events: feed them via
+    /// [`handle_event`](Self::handle_event) (generic) or
+    /// [`handle_node_events`](Self::handle_node_events) (concrete tokio `Node`
+    /// bridge).
+    pub fn build<F, Fut>(handler_fn: F) -> Self
     where
         F: Fn(ErpcCall) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Term> + Send + 'static,
+        Fut: Future<Output = Term> + Send + 'static,
     {
-        let (results_tx, results_rx) = mpsc::unbounded_channel::<(erly_symbols::Pid, Term)>();
-
-        let state = Arc::new(Mutex::new(SharedState {
-            pending: HashMap::new(),
-            results_tx,
-        }));
-
+        let (results_tx, results_rx) = mpsc::unbounded_channel::<(Pid, Term)>();
         let handler_fn: Arc<HandlerFn> = Arc::new(move |call: ErpcCall| Box::pin(handler_fn(call)));
-
-        let spawn_handler = Box::new(ErpcSpawnHandler {
-            state: Arc::clone(&state),
-        });
-
-        let host = ErpcHost {
-            state,
+        ErpcHost {
             results_rx,
+            results_tx,
             handler_fn,
-        };
-        (spawn_handler, host)
+        }
     }
 
-    /// Process `NodeEvent`s from the node's event stream.
-    pub async fn handle_node_events(
+    /// Handle a single driver-fed [`SubstrateEvent`] over any substrate.
+    ///
+    /// On a [`SubstrateEvent::SpawnRequest`] whose MFA is
+    /// `erpc:execute_call/4`, allocates a local pid, dispatches the handler
+    /// future via `tokio::spawn`, and replies `Accepted { pid }` via
+    /// [`NodeSubstrate::reply_spawn_request`]. A non-erpc MFA (or malformed
+    /// args) is refused. Because `tokio::spawn` cannot fail inside a running
+    /// runtime (which the drive loop always is), there is no pool-shutdown
+    /// path; all valid erpc calls are `Accepted`. All other event variants are
+    /// ignored.
+    ///
+    /// SYNC: `tokio::spawn` is callable from synchronous code inside a runtime.
+    pub fn handle_event<S: NodeSubstrate>(
         &mut self,
-        events: &[NodeEvent],
-        node: &Node,
-    ) -> Result<Vec<ErpcEvent>, ErpcHostError> {
-        let erpc_events = Vec::new();
-        for event in events {
-            if let NodeEvent::SpawnRequestDeferred { ref_, .. } = event {
-                let entry = {
-                    let mut state = self.state.lock().expect("erpc tokio state lock poisoned");
-                    state.pending.remove(ref_)
-                };
-                if let Some(entry) = entry {
-                    let pid = node.local_pid().await;
-                    node.reply_handle()
-                        .reply_spawn_request(
-                            entry.handle,
-                            SpawnResponse::Accepted { pid: pid.clone() },
-                        )
-                        .await?;
+        substrate: &mut S,
+        event: SubstrateEvent,
+    ) -> Result<Vec<ErpcEvent>, SubErr<S>> {
+        if let SubstrateEvent::SpawnRequest { request } = event {
+            self.dispatch_spawn_request(substrate, request)?;
+        }
+        Ok(Vec::new())
+    }
 
-                    let results_tx = {
-                        self.state
-                            .lock()
-                            .expect("erpc tokio state lock poisoned")
-                            .results_tx
-                            .clone()
-                    };
-                    let handler_fn = Arc::clone(&self.handler_fn);
-                    tokio::spawn(async move {
-                        let future = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            handler_fn(entry.call.clone())
-                        }));
-                        let reply_term = match future {
-                            Ok(future) => {
-                                match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-                                    Ok(result) => build_return_term(&entry.call.ref_, result),
-                                    Err(_) => build_panic_term(&entry.call),
-                                }
-                            }
-                            Err(_) => build_panic_term(&entry.call),
-                        };
-                        let _ = results_tx.send((pid, reply_term));
-                    });
-                }
+    /// Process `NodeEvent`s from `Node::take_pending_events` (concrete tokio
+    /// driver bridge).
+    ///
+    /// Bridges each `NodeEvent::SpawnRequest` into a
+    /// [`SubstrateEvent::SpawnRequest`] and threads it through the
+    /// substrate-neutral [`handle_event`](Self::handle_event). The substrate
+    /// is the `NodeSubstrateGuard` returned by `Node::substrate().await`; keep
+    /// the guard's lifetime short and release it between calls.
+    pub fn handle_node_events<S: NodeSubstrate>(
+        &mut self,
+        events: &[erly_node_tokio::NodeEvent],
+        substrate: &mut S,
+    ) -> Result<Vec<ErpcEvent>, SubErr<S>> {
+        let mut out = Vec::new();
+        for event in events {
+            if let erly_node_tokio::NodeEvent::SpawnRequest { request } = event {
+                let mut evs = self.handle_event(
+                    substrate,
+                    SubstrateEvent::SpawnRequest {
+                        request: request.as_ref().clone(),
+                    },
+                )?;
+                out.append(&mut evs);
             }
         }
-        Ok(erpc_events)
+        Ok(out)
     }
 
-    /// Drain completed erpc results and deliver them through `Node::exit`.
-    pub async fn drain_results(&mut self, node: &Node) -> Result<usize, ErpcHostError> {
+    /// Drain completed erpc results and deliver exit signals via the substrate.
+    ///
+    /// For each completed call, sends `exit(pid, {Ref, return, Result})` (on
+    /// success) or `exit(pid, {Ref, error, Reason, [{M, F, A, []}]})` (on
+    /// panic). The OTP caller's `erpc:call` unpackages the result from the
+    /// monitor-down reason.
+    ///
+    /// Returns the number of results drained. SYNC.
+    pub fn drain_results<S: NodeSubstrate>(
+        &mut self,
+        substrate: &mut S,
+    ) -> Result<usize, SubErr<S>> {
         let mut count = 0;
         while let Ok((pid, result)) = self.results_rx.try_recv() {
-            node.exit(pid, result).await?;
+            substrate
+                .exit(pid, result)
+                .map_err(ErpcHostError::Substrate)?;
             count += 1;
         }
         Ok(count)
+    }
+
+    fn dispatch_spawn_request<S: NodeSubstrate>(
+        &mut self,
+        substrate: &mut S,
+        request: SpawnRequest,
+    ) -> Result<(), SubErr<S>> {
+        let call = match decode_erpc_call(&request) {
+            Some(c) => c,
+            None => {
+                substrate
+                    .reply_spawn_request(&request.ref_, SpawnResponse::default_refused())
+                    .map_err(ErpcHostError::Substrate)?;
+                return Ok(());
+            }
+        };
+
+        let pid = substrate.local_pid();
+
+        // Dispatch the handler future via tokio::spawn before sending Accepted.
+        // tokio::spawn cannot fail inside a running runtime (the drive loop
+        // always is), so we always proceed to Accepted for a valid erpc call.
+        let results_tx = self.results_tx.clone();
+        let handler_fn = Arc::clone(&self.handler_fn);
+        let reply_pid = pid.clone();
+        tokio::spawn(async move {
+            let future =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler_fn(call.clone())));
+            let reply_term = match future {
+                Ok(future) => match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+                    Ok(result) => build_return_term(&call.ref_, result),
+                    Err(_) => build_panic_term(&call),
+                },
+                Err(_) => build_panic_term(&call),
+            };
+            let _ = results_tx.send((reply_pid, reply_term));
+        });
+
+        substrate
+            .reply_spawn_request(&request.ref_, SpawnResponse::Accepted { pid })
+            .map_err(ErpcHostError::Substrate)?;
+
+        Ok(())
     }
 }
 
@@ -232,7 +238,23 @@ pub enum ErpcEvent {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn decode_erpc_args(request: &SpawnRequest) -> Option<ErpcCall> {
+/// Decode an `erpc:execute_call(Ref, M, F, ArgList)` request into an
+/// [`ErpcCall`].
+///
+/// Returns `None` for a non-`erpc:execute_call/4` MFA or a malformed arg
+/// list. The wire arg shape is a proper list `[Ref, M, F, ArgList]` (4
+/// elements). Reference: `erpc.erl::execute_call/4` lines 1260-1261; the
+/// caller side passes `[Res, M, F, A]` at `erpc.erl:305`.
+fn decode_erpc_call(request: &SpawnRequest) -> Option<ErpcCall> {
+    let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
+    let execute_call_atom = Atom::from_utf8(b"execute_call").expect("static atom");
+    if request.mfa.module != erpc_atom
+        || request.mfa.function != execute_call_atom
+        || request.mfa.arity != 4
+    {
+        return None;
+    }
+
     let elements = match &request.args {
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
         _ => return None,
@@ -262,6 +284,9 @@ fn decode_erpc_args(request: &SpawnRequest) -> Option<ErpcCall> {
     })
 }
 
+/// Build `{Ref, return, ReturnValue}` -- the OTP erpc success exit reason.
+///
+/// Reference: `erpc.erl::execute_call/4` line 1262.
 fn build_return_term(ref_: &Ref, return_value: Term) -> Term {
     let return_atom = Atom::from_utf8(b"return").expect("static atom");
     Term::Tuple(vec![

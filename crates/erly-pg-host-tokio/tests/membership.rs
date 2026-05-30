@@ -66,7 +66,6 @@ fn test_node_config() -> NodeConfig {
         bind: "127.0.0.1:0".parse::<SocketAddr>().expect("valid addr"),
         creation: 1,
         epmd_address: "127.0.0.1:4369".parse::<SocketAddr>().expect("valid addr"),
-        spawn_handler: None,
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: std::time::Duration::from_secs(60),
     }
