@@ -44,19 +44,36 @@ fresh. This is the validation that matters: a real supervisor /
 gen_server / pg host driven through the trait stresses the event surface
 the trivial spike did not.
 
-Sequence (blocking hosts first -- only `erly-node-blocking` implements
-the trait today):
-1. `erly-genserver-blocking` -- the smallest real host; `spawn_genserver`
-   / `with_node` generalize to `&mut impl NodeSubstrate`. Likely the
-   first to surface a `SubstrateEvent` gap (it consumes `GenCall` *and*
-   `SysCall`; the spike's event enum omits `SysCall`).
-2. `erly-supervisor-host-blocking`, `erly-pg-host-blocking`,
-   `erly-global-host-blocking`, `erly-erpc-host-blocking` -- each takes
-   the trait bound; `with_node(&mut Node, ...)` ->
-   `with_substrate(&mut impl NodeSubstrate, ...)`.
-3. Extend `SubstrateEvent` / the trait *only* as a real host forces it
-   (`SysCall`, `monitor_named`, ...); record each extension in the
-   `erly-node-substrate` scope doc with the host that drove it.
+**`erly-genserver-blocking` pilot DONE (landed) -- it settled the
+recipe.** The retrofit pattern the remaining hosts follow:
+- Generic surface (`spawn_genserver` / `dispatch_event` / `apply_outcome`)
+  takes `S: NodeSubstrate`; the reply / spawn / teardown I/O goes through
+  the trait. The concrete blocking driver (`run_drive_loop`, which WAITS
+  on the concrete `Mailbox`) stays concrete -- that is what "-blocking"
+  means; a foreign substrate writes its own loop over the generic
+  `dispatch_event` + `apply_outcome`.
+- Host events come from `SubstrateEvent` (in `erly-node-substrate`); the
+  blocking driver maps `MailboxEvent -> SubstrateEvent` via the
+  `From` bridge in `erly-node-blocking::substrate_event`.
+- Crate error becomes generic over `S::Error` (`GenServerError<E>` with
+  `Substrate(#[source] E)` -- typed source preserved, not stringified).
+- The seam gained exactly what the host forced, recorded in the
+  `erly-node-substrate` scope doc: `SubstrateEvent::SysCall`, the lifted
+  `SystemMessage`, and `NodeSubstrate::terminate_local` (the spawn
+  teardown counterpart, needed for OTP-faithful `gen_server:init_it`
+  init-failure cleanup over any substrate).
+
+Remaining (blocking hosts; only `erly-node-blocking` implements the trait
+today -- tokio waits on `erly-node-tokio`'s impl):
+- `erly-supervisor-host-blocking`, `erly-pg-host-blocking`,
+  `erly-global-host-blocking`, `erly-erpc-host-blocking` -- each takes the
+  trait bound; `with_node(&mut Node, ...)` ->
+  `with_substrate(&mut impl NodeSubstrate, ...)`, using the settled
+  recipe. Sequence (not parallel): each may force a fresh trait /
+  `SubstrateEvent` extension (`monitor_named` is the likely supervisor
+  one), and extensions to the shared seam must land before the next host
+  builds on them. Record each in the `erly-node-substrate` scope doc with
+  the host that drove it.
 
 The tokio hosts wait on `erly-node-tokio` implementing `NodeSubstrate`
 (its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the
@@ -317,20 +334,24 @@ sweep above).
 
 ## Last completed
 
-**`NodeSubstrate` seam + de-risking spike (ADR 0034).** The new sans-io
-trait crate `erly-node-substrate` (layer 6) holds `NodeSubstrate` + the
-value types lifted from `erly-node-blocking` (`SendTarget`, `LinkTarget`,
-`GenCallEnvelope`, `GenCallTag`, re-exported there so consumer import
-paths are unchanged) + `SpawnOptions` + `SubstrateEvent`. `erly-node-blocking`
-implements the trait (thin; the only new Node surface is the unnamed
-`spawn_local`). The spike crate `erly-node-substrate-spike` drives one
-generic `EchoHost` unchanged over both the real `Node` and an in-memory
-foreign-scheduler stub -- the seam is proven; no host op resisted the
-non-blocking shape. ADR 0034 is Accepted; the three open questions are
-resolved in the scope doc (`self_pid` dropped, value types lifted +
-re-exported, `Mailbox` stays an associated type with `SubstrateEvent` the
-fed-in contract, timers deferred). `just preflight` green end-to-end
-(119.3s). Merged ff-only to main (linear history).
+**`erly-genserver-blocking` retrofit onto `NodeSubstrate` (ADR 0034
+pilot).** The first real host re-targeted from concrete `&mut Node` to
+`S: NodeSubstrate`: `spawn_genserver` / `dispatch_event` / `apply_outcome`
+are generic; `run_drive_loop` stays the concrete blocking driver (waits
+on the concrete `Mailbox`, maps `MailboxEvent -> SubstrateEvent`).
+`GenServerError<E>` is generic over the substrate error (typed source
+preserved via `#[source]`). The pilot forced three seam additions, all
+landed and recorded in the `erly-node-substrate` scope doc:
+`SubstrateEvent::SysCall`, the lifted `SystemMessage`, and
+`NodeSubstrate::terminate_local` (the OTP-faithful `gen_server:init_it`
+init-failure teardown counterpart of `spawn_local`). A cross-substrate
+test runs a `Counter` gen_server through the generic dispatch over the
+spike's `StubSubstrate` (foreign substrate, no `Node`, leak-free). The
+seam itself + de-risking spike landed in the prior chunk (ADR 0034
+Accepted). `just preflight` green (108.9s). Merged ff-only to main
+(linear history). One first-pass design fork (dropping init+teardown
+because the trait lacked `terminate_local`) was caught in review and
+corrected by adding the op rather than dropping the behaviour.
 
 ### Other active threads (parked behind the buildout)
 
