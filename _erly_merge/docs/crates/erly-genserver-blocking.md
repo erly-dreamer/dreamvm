@@ -230,7 +230,7 @@ EXIT's reason through (gen_server.erl:2377-2379) -- it does not synthesise
 | `erly-etf` | 2 | `Term` (reply terms, cast envelope decoding) |
 | `thiserror` | -- | `GenServerError<E>` derive |
 
-Dev: `erly-node-substrate-spike` -- `StubSubstrate` (foreign-scheduler
+Dev: `erly-node-substrate-conformance` -- `StubSubstrate` (foreign-scheduler
 substrate) for the cross-substrate test proving the callback model runs
 off a concrete `Node`. `erly-otp-harness` (features = `["mock"]`) --
 `MockAdapter` for live-wire drive-loop tests.

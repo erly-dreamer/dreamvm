@@ -143,7 +143,7 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
 /// ship a red battery; they land with the exit-signal-rules fix, which adds them
 /// here failing-first. What IS covered is the rule whose drift forced this
 /// battery into existence: a non-trapping process linked to one exiting `normal`
-/// must survive ([`link_normal_does_not_propagate`]).
+/// must survive (the `link_normal_does_not_propagate` scenario).
 pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_down_on_terminate(subject);
     monitor_down_on_exit(subject);
@@ -265,9 +265,10 @@ fn link_nonnormal_kills<C: ConformanceSubject>(subject: &mut C) {
     // The kill is asserted through the mailbox, not `is_process_alive`: a
     // process killed by an (in-OTP asynchronous) exit signal is racy to probe
     // for liveness, and the substrates legitimately differ on when the killed
-    // slot is reaped (blocking lets it linger so the kill reason stays readable;
-    // see `docs/process/plan.md` Recent discoveries). The OTP-observable fact is
-    // the cascading kill the linked process receives.
+    // slot is reaped (the blocking node lets it linger so the kill reason stays
+    // readable via the slot, so `is_process_alive` still reports `true` until the
+    // slot is drained / reaped). The OTP-observable fact is the cascading kill
+    // the linked process receives.
     assert_eq!(
         C::observe(&mut lb),
         vec![Observed::Killed {

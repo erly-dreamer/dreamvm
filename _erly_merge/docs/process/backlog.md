@@ -24,23 +24,21 @@ this doc becomes a graveyard.
 
 ## Cross-cutting work
 
-- **Cross-substrate behavioural differential (top design follow-up).** The
-  OTP exit/link/monitor/trap_exit rules cannot be shared across
-  `erly-node-blocking`, `erly-node-tokio`, and DREAM (the rules are
-  inseparable from each substrate's representation; the effects-core
-  extraction was researched against the real DREAM code and DECLINED -- see
-  `by-design.md` "Why isn't the OTP process semantics shared..."). The guard
-  against the implementations drifting is a differential: drive identical
-  scenarios through each `impl NodeSubstrate` and assert identical
-  observable outcomes. **Forcing function:** the `normal`-from-link drift bug
-  shipped and was caught only by review. Extend the spike's `differential.rs`
-  (today: identity/registry ops over blocking + stub) to
-  exit/link/monitor/terminate, add the tokio node as a subject, author the
-  scenarios as a reusable conformance battery (the executable spec of
-  `NodeSubstrate`) so DREAM can drive it against its own impl post-v0.5, and
-  graduate it out of the `-spike` crate. NB: a sibling differential guards
-  DRIFT, not SHARED bugs (see the `Node::exit` bug below) -- the ADR-0008 OTP
-  oracle is still required.
+- **Cross-substrate behavioural differential -- DONE (battery landed).** Built
+  as `erly-node-substrate-conformance`'s conformance battery (`run_all` over a
+  `ConformanceSubject`): identity/registry + exit/link/monitor/terminate
+  scenarios, run against both `erly-node-blocking` and `erly-node-tokio` (and,
+  post-v0.5, DREAM's own impl). Each scenario *pins* the OTP-correct value, so a
+  shared regression fails too, not only a divergence. The forcing-function
+  `normal`-from-link rule is a covered scenario. Residual (carried into the
+  exit-signal-rules chunk below, not lost): the untrappable `kill` rewrite and
+  `exit(Pid, normal)` no-op are not yet pinned because both nodes share the wrong
+  answer (a sibling differential cannot catch a shared bug -- the ADR-0008 OTP
+  oracle is still required there); the battery's `run_signals` doc marks the
+  boundary and the exit-signal-rules fix adds those scenarios failing-first.
+  Coverage not yet exercised (follow-up, in the scope doc's deferred list):
+  `send` / `reply_gen_call` / `reply_spawn_request` round-trips and
+  monitor-by-name.
 
 - **Status-accuracy + readiness fleet pass.** Three facets of one
   workspace-wide concern: (a) several crates carry `Status: anticipated`
@@ -178,11 +176,19 @@ this doc becomes a graveyard.
     no-op (correct) breaks `erly-supervisor-host-blocking`'s tests, which used
     `node.exit(child, normal)` to simulate a child *completing normally*. That
     is the wrong mechanism: in OTP a process exits `normal` by RETURNING (which
-    fires `DOWN(normal)` to monitors), not by being sent `exit/2`. But erly-node
-    has **no** "local process completed with reason R -> `DOWN(R)`" primitive:
-    `terminate_local(&Pid)` only unregisters names (fires no `DOWN`, no link
-    propagation), and `exit(Pid, normal)` was doubling as it (the bug). So the
-    supervisor's whole normal-exit path is reachable today only via the bug.
+    fires `DOWN(normal)` to monitors), not by being sent `exit/2`. The *normal*
+    path already exists and is correct: `terminate_local(&Pid)` fires
+    `DOWN(normal)` to monitors AND propagates links (normal-aware) -- verified,
+    blocking via `unregister_client_pid` -> `propagate_exit_from_kill(pid,
+    normal)`, tokio via `propagate_links_on_death` + `fire_monitor_down_for_pid`;
+    the conformance battery's `monitor_down_on_terminate` /
+    `link_normal_does_not_propagate` pin exactly this. So once the supervisor
+    stops abusing `exit(child, normal)` it can drive normal completion through
+    `terminate_local(child)`. What is genuinely missing is a *reason-carrying*
+    variant for NON-normal completion: `terminate_local` hardcodes `normal` and
+    cannot fire `DOWN(R)` for an arbitrary `R`. (Earlier this bullet claimed
+    `terminate_local` "fires no `DOWN`, no link propagation" -- stale; it has
+    fired both for some time.)
   **Fix (do together):** (1) add the normal-completion primitive -- a substrate
   op for "process P terminated with reason R" that fires `DOWN(R)` to monitors
   (for ANY R, including `normal`) + link propagation (normal-aware) + slot
@@ -197,7 +203,14 @@ this doc becomes a graveyard.
   tests to lift from. **Latent** today (erpc sends only tuple reasons; the
   supervisor host is `anticipated`, not shipped). Failing realotp/unit probe
   first. Was attempted + reverted this cycle; the substrate-design prerequisite
-  makes it a focused chunk, not a drop-in.
+  makes it a focused chunk, not a drop-in. **Also reconcile here:** the
+  post-kill `is_process_alive` semantics. The blocking node lets a killed mailbox
+  slot linger (so the kill reason stays readable), so `is_process_alive` reports
+  `true` for a just-killed non-trapping pid until the slot is drained / reaped;
+  whether that should report `false` immediately (OTP processes a kill signal
+  synchronously) is the same exit-signal-rules question. The conformance battery
+  sidesteps it (asserts the kill through the mailbox, not via liveness); the fix
+  chunk should decide the reap timing and let the battery pin liveness too.
 
 ## Wave buildout (concurrency waves, remaining)
 

@@ -849,7 +849,23 @@ NodeSubstrate`, assert identical observable outcomes) -- not a
 shared core. A real drift bug (a non-trapping process linked to
 one exiting `normal` being wrongly killed) shipped this cycle and
 was caught only by fresh-eyes review; that differential closes the
-class. Tracked in `plan.md`.
+class. It is realised as the conformance battery in
+`erly-node-substrate-conformance` (`run_all` over a
+`ConformanceSubject`): each scenario *pins* the OTP-correct
+observable outcome (not merely pairwise agreement), so a shared
+regression fails too, not only a divergence. Mailbox outcomes are
+normalized to an identity-free `Observed` vocabulary, collapsing
+the starkest representational gap -- a non-trapping kill is a
+slot-death `Err(Killed)` on `erly-node-blocking` but an in-band
+`Killed` event on `erly-node-tokio` -- so the same spec runs over
+both nodes and, post-v0.5, DREAM's own impl. The forcing-function
+`normal`-from-link rule is one of its scenarios. The exit-signal
+rules that *both* nodes currently get wrong the same way (the
+untrappable `kill` rewrite; the `exit(Pid, normal)`-to-non-trapping
+no-op) are deliberately not pinned yet -- a sibling differential
+cannot catch a shared bug, so those wait for the OTP-oracle-backed
+exit-signal-rules fix (see `backlog.md` "Known bugs"), which adds
+them failing-first.
 
 The pure leaf data structures with no behaviour (`LinkRegistry`,
 `NamedProcessRegistry`, `NodeDownReason`, `decode_spawn_opts`) are

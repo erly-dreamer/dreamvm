@@ -313,7 +313,7 @@ paths live in `erly-code-host-blocking`.
 | `crossbeam-channel` | -- | bounded work / results channels |
 
 Dev: `erly-epmd-blocking` (for `NodeConfig` construction in tests),
-`erly-node-substrate-spike` (foreign `StubSubstrate` for the generic-path
+`erly-node-substrate-conformance` (foreign `StubSubstrate` for the generic-path
 tests), `erly-otp-harness` (realotp differential).
 
 ---

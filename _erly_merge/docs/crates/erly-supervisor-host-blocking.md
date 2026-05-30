@@ -400,7 +400,7 @@ is acceptable at this scale.
 | `erly-etf` | 2 | `Term` (exit reasons) |
 | `thiserror` | -- | error derive |
 
-Dev: `erly-node-substrate-spike` (the foreign-substrate cross-substrate test),
+Dev: `erly-node-substrate-conformance` (the foreign-substrate cross-substrate test),
 `erly-epmd-blocking` (test `NodeConfig` construction), `erly-otp-harness`
 (available for future live tests).
 

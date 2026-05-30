@@ -42,50 +42,47 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Cross-substrate behavioural differential (top design follow-up).** With the
-`erly-file-host` family landed (see *Last completed*) the erly-side DREAM-v0.5
-prep is done, and the top-ranked backlog item is the conformance battery that
-guards `erly-node-blocking` / `erly-node-tokio` / DREAM against drift. The OTP
-exit/link/monitor/trap_exit rules cannot be shared across the three substrates
-(the effects-core extraction was researched and DECLINED -- see `by-design.md`),
-so a differential is the only guard. DoD: extend the spike's `differential.rs`
-(today identity/registry ops over blocking + stub) to
-exit/link/monitor/terminate, add the tokio node as a subject, author the
-scenarios as a reusable conformance battery (the executable spec of
-`NodeSubstrate`), and graduate it out of `-spike`. Forcing function: the
-`normal`-from-link drift bug shipped and was caught only by review. Full
-framing in `backlog.md`. (Not yet started -- pulled into *Now* at the
-`erly-file-host` chunk boundary.)
+**Host-fleet `NodeSubstrate` retrofit (DREAM-blocking).** The biggest follow-on
+to the substrate-seam work: most of the tokio host fleet plus `io-host` /
+`net-kernel-host` are still concrete `with_node(&Node)`, so DREAM cannot consume
+them via its own `NodeSubstrate`. `file-host` and `code-host` are already
+retrofitted to the generic `-core` pattern (proof it generalises);
+`io-host` / `net-kernel-host` are the next clean `-core` candidates (no
+runtime-divergent dispatch, like `code-host`). The harder cases -- `pg-host` /
+`genserver` / `supervisor-host` / `global-host` tokio siblings -- carry
+runtime-specific behaviour the blocking side lacks (e.g. `pg-host-tokio`'s OTP-29
+`data_publisher`), so their `-core` extraction is a design pass, not a mechanical
+lift; sequence those after the clean ones. Mind the mailbox-owning-host shape
+(parameterize by the mailbox type `M`, not `S`). Full matrix + approach in
+`backlog.md`. (Not yet started -- pulled into *Now* at the conformance-battery
+chunk boundary.)
 
 ## Up next
 
-Items the `erly-file-host` work teed up, all in `backlog.md`:
+Items behind *Now*, all in `backlog.md`:
 
-- **Host-fleet `NodeSubstrate` retrofit (DREAM-blocking).** The biggest
-  follow-on: most of the tokio host fleet plus `io-host` / `net-kernel-host`
-  are still concrete `with_node(&Node)`, so DREAM cannot consume them via its
-  own `NodeSubstrate`. `file-host` and now `code-host` are retrofitted to the
-  generic `-core` pattern (the proof it generalises); `io-host` /
-  `net-kernel-host` are the next clean ones; `pg-host` / `genserver` /
-  `supervisor-host` / `global-host` tokio siblings need a design pass for their
-  runtime-specific divergence. Also blocked here: the `Node::exit`
-  normal/kill fix (a correct fix attempted + reverted this cycle because it
-  needs a process-normal-completion primitive the node lacks; the supervisor
-  host depends on the old behaviour -- see `backlog.md` Known bugs).
+- **Exit-signal-rules fix (BOTH nodes; Known bugs).** The conformance battery
+  deliberately does not yet pin the untrappable `kill` rewrite or the
+  `exit(Pid, normal)`-to-non-trapping no-op: both nodes share the wrong answer,
+  so a sibling differential cannot catch it. The fix applies the unified
+  exit-signal helper (`normal` ignored, `kill` -> `killed`) and adds a
+  reason-carrying completion primitive for non-normal child completion, then
+  migrates the supervisor host off its `exit(child, normal)` abuse. Lands the
+  deferred battery scenarios failing-first. Prerequisite-gated; detail in
+  `backlog.md` Known bugs.
 - **Status-accuracy + readiness fleet pass** (existing top-of-backlog item),
-  now including the three new `erly-file-host-{core,blocking,tokio}` crates:
-  they are built + tested + reviewed but carry `Status: anticipated`, with the
-  ADR-0008 differential oracle **deferred** (real-OTP-as-client host harness
-  not landed; round-trip vs the `erly-file` codec pins the wire shape in the
-  interim, the ADR-0016 host-crate analogue). The ready-flip needs the
-  ADR-0005 readiness-checklist walk + a deliberate sign-off on the
-  deferred-oracle carve-out -- folded into the fleet pass, not done ad hoc.
+  still including the three `erly-file-host-{core,blocking,tokio}` crates
+  (`Status: anticipated`, awaiting the ADR-0005 readiness walk + deferred-oracle
+  sign-off). The newly-graduated `erly-node-substrate-conformance` shipped its
+  scope doc `ready` with this chunk (test-only infra, like `erly-otp-harness`),
+  so it is NOT part of this pass.
 - **Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>`**
   (new). `erly-node-tokio` delivers inbound `'$gen_call'` as a raw `Message`
   with no structured event, so every substrate-generic gen_call host on tokio
   (file-host today; genserver / supervisor-host next) must re-decode with
   `decode_gen_call`. Mirroring the blocking node's structured gen_call event
-  removes the duplication. Detail in `backlog.md`.
+  removes the duplication. An enabler for the harder tokio host retrofits in
+  *Now*. Detail in `backlog.md`.
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -93,37 +90,33 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**`erly-file-host` family -- the local file-server host (DREAM-v0.5 prep
-done).** Three crates: `erly-file-host-core` (the substrate-generic
-`FileHost<M>` + `std::fs` handlers + request routing + reply encoding +
-`FileRoot` / `FileHostConfig` / `FileHostError`), `erly-file-host-blocking`,
-and `erly-file-host-tokio` (thin runtime bridges). The host registers
-`file_server_2`, routes inbound `SubstrateEvent::GenCall` envelopes for the
-non-streaming `prim_file` / `file_server_2` request set, serves them against a
-sandbox `FileRoot`, and replies through the substrate -- the server side OTP
-needs to boot an app (`application:load` -> `prim_consult` ->
-`erl_prim_loader:read_file`). Generic over `NodeSubstrate` (ADR 0034); DREAM
-consumes `-core` directly. **First `-host-core` in the fleet** (justified: no
-runtime-divergent dispatch + DREAM needs a node-agnostic crate; ADR 0031).
+**Cross-substrate behavioural differential -- the `NodeSubstrate` conformance
+battery.** Graduated the ADR-0034 de-risking spike crate into
+`erly-node-substrate-conformance` (the `StubSubstrate` it houses is load-bearing
+across ~10 host-crate test suites; reclassified as test-only infra excluded from
+the layer map, alongside `erly-otp-harness`). Added the conformance battery -- the
+executable spec of `NodeSubstrate`: an identity-free `Observed` mailbox-outcome
+vocabulary, a `ConformanceSubject` seam (substrate + a mailbox-draining
+normalizer), and `run_identity` / `run_signals` / `run_all` scenario tiers. Each
+scenario *pins* the OTP-correct value (not merely pairwise agreement), so a
+shared regression fails too. The signal tier covers monitor-DOWN, trap delivery,
+the forcing-function `normal`-from-link survival rule, link-kill cascade, unlink,
+and demonitor. Both `erly-node-blocking` and `erly-node-tokio` run the full
+battery via a `tests/conformance.rs` whose only substrate-specific code is
+`observe` -- normalizing the blocking slot-death `Err(Killed)` vs the tokio
+in-band `Killed` event into one shape. Post-v0.5 DREAM runs the same battery
+against its own impl.
 
-Two design findings, both in `by-design.md`: (1) `FileHost` is parameterized by
-the **mailbox type `M`**, not the substrate `S` -- storing `S::Mailbox` would
-bind the host to the tokio node's transient `NodeSubstrateGuard<'a>` lifetime;
-this is the pattern every mailbox-owning substrate-generic host must use (the
-spike's `EchoHost<S>` shape is blocking-only). (2) erly-node gen_call hosting is
-**dist-peer-only** (`reply_gen_call` routes solely to peers; a local caller's
-reply drops), and the tokio node lacks a structured `MailboxEvent::GenCall`, so
-the tokio bridge decodes `'$gen_call'` itself -- a tokio-node gap queued in
-*Up next*. Fidelity: the host serves the `prim_file` layer, so `#file_info{}`
-times are **posix integers** (no calendar conversion -- that is `file.erl`'s
-client-side job), which round-trips cleanly through the `erly-file` codec.
-`write_file_info` / `altname` reply `{error, enotsup}` (answered, not dropped,
-so a `gen_server:call` peer never hangs); streaming `{open, ...}` / `{copy, ...}`
-deferred. Differential oracle deferred (real-OTP-as-client harness pending);
-round-trip vs the codec pins the wire shape. Fresh-eyes review caught two
-hung-peer blockers (the enotsup answers) + the mailbox/orphan-pid/enotempty
-fixes; all folded in. Status-flip to `ready` pending the fleet-pass walk
-(*Up next*).
+Coverage boundary (documented in `run_signals` + the scope doc, not silent): the
+untrappable `kill` rewrite and the `exit(Pid, normal)` no-op are **not** pinned
+yet -- both nodes share the wrong answer there, which a sibling differential
+cannot catch, so they wait for the OTP-oracle-backed exit-signal-rules fix (now
+top of *Up next*), which adds them failing-first. Not yet exercised (scope-doc
+deferred list): `send` / `reply_gen_call` / `reply_spawn_request` round-trips and
+monitor-by-name. Fresh-eyes review confirmed OTP fidelity of every pinned
+scenario and surfaced a stale `terminate_local` premise in the backlog Known-bugs
+entry (corrected: `terminate_local` already fires `DOWN(normal)` + normal-aware
+link propagation; the gap is its hardcoded `normal` reason).
 
 ## Recent discoveries
 

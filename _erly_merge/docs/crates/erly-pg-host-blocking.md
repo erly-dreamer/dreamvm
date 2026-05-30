@@ -199,7 +199,7 @@ member count, which is acceptable at this scale.
 
 Dev: `erly-epmd-blocking` (test `NodeConfig` construction),
 `erly-otp-harness` (available for future live tests),
-`erly-node-substrate-spike` (foreign `StubSubstrate` for the
+`erly-node-substrate-conformance` (foreign `StubSubstrate` for the
 cross-substrate test), `erly-etf` (`Term` to build monitor-down
 event fixtures in tests).
 

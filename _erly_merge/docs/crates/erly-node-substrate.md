@@ -3,10 +3,11 @@
 **Status:** anticipated (Wave-5 prerequisite of the concurrency
 buildout; ADR 0034). The trait + lifted value types are built;
 `erly-node-blocking` and `erly-node-tokio` both implement it (the
-tokio node via `NodeSubstrateGuard<'a>`). The de-risking spike
-(`erly-node-substrate-spike`) proved the seam (one host, byte-identical,
-over both `Node` and a foreign-scheduler stub -- no operation resisted
-the non-blocking shape). The `erly-node-tokio` retrofit confirmed the
+tokio node via `NodeSubstrateGuard<'a>`). The de-risking spike --
+since graduated to the permanent test-only conformance crate
+`erly-node-substrate-conformance` -- proved the seam (one host,
+byte-identical, over both `Node` and a foreign-scheduler stub -- no
+operation resisted the non-blocking shape). The `erly-node-tokio` retrofit confirmed the
 seam at production scale: the sync trait served the
 `Arc<Mutex<NodeCore>>` async node without any new method or
 `SubstrateEvent` variant. It lands *before* the first OTP-service host
@@ -380,10 +381,10 @@ implementors and the de-risking spike (ADR 0034):
   target-pid -> monitor-ref map (`monitor_ref`, so a foreign-driver test can
   feed a ref-precise `MonitorDown` for a child whose ref the host allocated
   internally) -- the DREAM shape in miniature, lives in
-  `erly-node-substrate-spike` as the canonical "BYO-runtime" reference impl. One trivial gen_server host
+  `erly-node-substrate-conformance` as the canonical "BYO-runtime" reference impl. One trivial gen_server host
   (`EchoHost`) driven by both that stub and `erly-node-blocking`'s real
   impl, unchanged, proves the abstraction
-  (`erly-node-substrate-spike/tests/cross_substrate.rs`). The
+  (`erly-node-substrate-conformance/tests/cross_substrate.rs`). The
   `erly-node-blocking` side also has a direct contract test driving a real
   `Node` through the trait (`erly-node-blocking/tests/substrate.rs`).
   The `erly-node-tokio` side has an equivalent contract test driving
@@ -424,7 +425,7 @@ terms.
 ## Resolved questions
 
 The three ADR-0034 open questions are settled by the seam buildout and the
-de-risking spike (`erly-node-substrate-spike`):
+de-risking spike (since graduated to `erly-node-substrate-conformance`):
 
 1. **Canonical home for `SendTarget` / `GenCallEnvelope` / `LinkTarget`.**
    *Resolved: lifted here, re-exported by the Node crates.* The value

@@ -6,11 +6,11 @@ Date: 2026-05-30
 Amends ADR 0031.
 
 Accepted: the `erly-node-substrate` trait crate, `impl NodeSubstrate for
-Node` on `erly-node-blocking`, and the de-risking spike
-(`erly-node-substrate-spike`) have landed. The spike drives one generic
-host (`EchoHost`) unchanged over both `erly-node-blocking`'s real `Node`
-and an in-memory foreign-scheduler stub -- no host operation resisted the
-non-blocking trait shape, so the seam is proven. The open questions are
+Node` on `erly-node-blocking`, and the de-risking spike (since graduated
+to `erly-node-substrate-conformance`) have landed. The spike drove one
+generic host (`EchoHost`) unchanged over both `erly-node-blocking`'s real
+`Node` and an in-memory foreign-scheduler stub -- no host operation
+resisted the non-blocking trait shape, so the seam is proven. The open questions are
 resolved in the scope doc (value types lifted here + re-exported by the
 Node crates; `Mailbox` stays an associated type with `SubstrateEvent` as
 the fed-in event contract; timers deferred to the first host that needs
