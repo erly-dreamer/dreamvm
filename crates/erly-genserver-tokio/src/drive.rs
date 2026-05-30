@@ -315,6 +315,35 @@ async fn dispatch_event<G: AsyncGenServer>(
             ]);
             handle_info_to_outcome::<G>(state, msg).await
         }
+
+        MailboxEvent::GenCall { envelope } => {
+            // The node decoded the gen_call envelope before mailbox delivery.
+            // Route directly to handle_call without re-decoding.
+            let reply_envelope = envelope.clone();
+            match G::handle_call(state, envelope).await {
+                CallReply::Reply { reply_term, state } => Outcome::Reply {
+                    envelope: reply_envelope,
+                    reply_term,
+                    state,
+                },
+                CallReply::Defer { envelope: _, state } => Outcome::Continue(state),
+                CallReply::Stop {
+                    reply_term,
+                    reason,
+                    state,
+                } => Outcome::StopWithReply {
+                    envelope: reply_envelope,
+                    reply_term,
+                    reason,
+                    state,
+                },
+            }
+        }
+
+        // SysCall: sys-protocol message handling is deferred for the tokio
+        // genserver (the blocking genserver has handle_sys; adding the same
+        // to AsyncGenServer is follow-on work). Drop silently for now.
+        MailboxEvent::SysCall { .. } => Outcome::Continue(state),
     }
 }
 

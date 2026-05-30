@@ -14,11 +14,14 @@
 use std::sync::{Arc, Weak};
 
 use erly_erldist::{AsyncAdapter, DistEvent, DistMessage};
-use erly_symbols::NodeName;
+use erly_etf::Term;
+use erly_node_substrate::{classify_system_message, try_decode_system_message};
+use erly_symbols::{NodeName, Pid as ErlPid};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::core::NodeCore;
 use crate::events::NodeDownReason;
+use crate::gen_call::GenCallEnvelope;
 use crate::mailbox::MailboxEvent;
 
 /// Error type for peer connections.
@@ -170,17 +173,55 @@ fn route_events(peer_name: &NodeName, events: Vec<DistEvent>, core: &mut NodeCor
     }
 }
 
+/// Deliver a message term to a local pid, intercepting well-known shapes.
+///
+/// - `{system, {FromPid, Tag}, Request}`: deliver as `SysCall` when the pid has
+///   a subscribed mailbox; otherwise drop silently (the tokio node has no
+///   node-level `SystemMessageHandler`).
+/// - `{'$gen_call', {FromPid, Tag}, Request}`: deliver as `GenCall` when
+///   subscribed; otherwise fall through to raw `Message`.
+/// - Everything else: deliver as `Message`.
+///
+/// Mirrors the logic of `NodeCore::dispatch_send_message` in
+/// `erly-node-blocking`.
+fn route_pid_message(core: &mut NodeCore, to: ErlPid, message: Term) {
+    // {system, ...}: prefer SysCall for subscribed pids.
+    if let Some(env) = try_decode_system_message(&message) {
+        if core.mailbox_manager.contains(&to) {
+            let sys_msg = classify_system_message(env.request);
+            core.deliver_local(
+                &to,
+                MailboxEvent::SysCall {
+                    from_pid: env.from_pid,
+                    tag: env.tag,
+                    message: sys_msg,
+                },
+            );
+        }
+        // No subscription and no SystemMessageHandler on the tokio node: drop.
+        return;
+    }
+    // {'$gen_call', ...}: enrich for subscribed pids.
+    if let Some(envelope) = GenCallEnvelope::try_from_term(&message)
+        && core.mailbox_manager.contains(&to)
+    {
+        core.deliver_local(&to, MailboxEvent::GenCall { envelope });
+        return;
+    }
+    core.deliver_local(&to, MailboxEvent::Message(message));
+}
+
 fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
     use erly_erldist::{AltactTarget, DistMessage};
     match msg {
         DistMessage::Send { to, message, .. } => {
-            core.deliver_local(&to, MailboxEvent::Message(message));
+            route_pid_message(core, to, message);
         }
         DistMessage::RegSend {
             to_name, message, ..
         } => {
             if let Some(pid) = core.named_processes.whereis(&to_name) {
-                core.deliver_local(&pid, MailboxEvent::Message(message));
+                route_pid_message(core, pid, message);
             }
         }
         DistMessage::AliasSend { message, alias, .. } => {
@@ -201,16 +242,16 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
             payload,
             ..
         } => match (is_exit, to) {
-            // Pid target, message: deliver as a regular message (Send path).
+            // Pid target, message: same decode hook as Send (gen_call / sys).
             (false, AltactTarget::Pid(pid)) => {
-                core.deliver_local(&pid, MailboxEvent::Message(payload));
+                route_pid_message(core, pid, payload);
             }
-            // Registered-name target, message: whereis then deliver (RegSend
-            // path). OTP resolves the name via erts_whereis_name_to_id and
-            // drops if unregistered (dist.c:2654-2666).
+            // Registered-name target, message: whereis then same decode hook
+            // as RegSend. OTP resolves via erts_whereis_name_to_id
+            // (dist.c:2654-2666).
             (false, AltactTarget::Name(name)) => {
                 if let Some(pid) = core.named_processes.whereis(&name) {
-                    core.deliver_local(&pid, MailboxEvent::Message(payload));
+                    route_pid_message(core, pid, payload);
                 }
             }
             // Pid target, exit: deliver the payload as an exit signal,
@@ -237,5 +278,156 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         // All other message types (Link, Unlink, MonitorP, etc.) are deferred
         // until their registries / reply paths are implemented.
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod decode_hook_tests {
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid, Ref};
+
+    use crate::core::NodeCore;
+    use crate::mailbox::{MailboxEvent, MailboxOptions, MailboxOverflowPolicy};
+
+    use super::route_pid_message;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("valid atom")
+    }
+
+    fn term_atom(s: &str) -> Term {
+        Term::Atom(atom(s))
+    }
+
+    fn pid(id: u32) -> Pid {
+        Pid::new(atom("test@host"), id, 0, 1)
+    }
+
+    fn make_ref(id: u32) -> Ref {
+        Ref::new(atom("test@host"), id, &[id, 0, 0]).expect("valid ref")
+    }
+
+    fn open_mailbox(core: &mut NodeCore, p: Pid) -> crate::mailbox::AsyncMailbox {
+        core.mailbox_manager.subscribe(
+            p,
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+    }
+
+    fn gen_call_term(from: Pid, tag: Ref, request: Term) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("$gen_call")),
+            Term::Tuple(vec![Term::Pid(from), Term::Reference(tag)]),
+            request,
+        ])
+    }
+
+    fn sys_term(from: Pid, tag: Ref, request: Term) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("system")),
+            Term::Tuple(vec![Term::Pid(from), Term::Reference(tag)]),
+            request,
+        ])
+    }
+
+    fn make_core() -> NodeCore {
+        let node_name = erly_symbols::NodeName::parse("test@127.0.0.1").expect("valid");
+        NodeCore::new(
+            node_name,
+            1,
+            crate::config::NodeMode::Hidden,
+            MailboxOverflowPolicy::Unbounded,
+        )
+    }
+
+    #[test]
+    fn gen_call_delivered_as_gen_call_for_subscribed_pid() {
+        let mut core = make_core();
+        let to = core.local_pid();
+        let mut mailbox = open_mailbox(&mut core, to.clone());
+
+        let from = pid(99);
+        let tag = make_ref(1);
+        let msg = gen_call_term(from.clone(), tag.clone(), term_atom("ping"));
+
+        route_pid_message(&mut core, to, msg);
+
+        let event = mailbox
+            .try_recv()
+            .expect("try_recv")
+            .expect("event present");
+        match event {
+            MailboxEvent::GenCall { envelope } => {
+                assert_eq!(envelope.from_pid, from);
+                assert_eq!(envelope.request, term_atom("ping"));
+            }
+            other => panic!("expected GenCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gen_call_delivered_as_message_for_unsubscribed_pid() {
+        let mut core = make_core();
+        let to = core.local_pid();
+        // No mailbox subscription.
+
+        let from = pid(99);
+        let tag = make_ref(2);
+        let msg = gen_call_term(from, tag, term_atom("ping"));
+
+        // Should not panic; message is simply not delivered.
+        route_pid_message(&mut core, to, msg);
+    }
+
+    #[test]
+    fn sys_call_delivered_as_sys_call_for_subscribed_pid() {
+        use erly_node_substrate::SystemMessage;
+
+        let mut core = make_core();
+        let to = core.local_pid();
+        let mut mailbox = open_mailbox(&mut core, to.clone());
+
+        let from = pid(100);
+        let tag = make_ref(3);
+        let msg = sys_term(from.clone(), tag.clone(), term_atom("get_state"));
+
+        route_pid_message(&mut core, to, msg);
+
+        let event = mailbox
+            .try_recv()
+            .expect("try_recv")
+            .expect("event present");
+        match event {
+            MailboxEvent::SysCall {
+                from_pid,
+                tag: _,
+                message,
+            } => {
+                assert_eq!(from_pid, from);
+                assert!(matches!(message, SystemMessage::GetState));
+            }
+            other => panic!("expected SysCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_message_delivered_as_message() {
+        let mut core = make_core();
+        let to = core.local_pid();
+        let mut mailbox = open_mailbox(&mut core, to.clone());
+
+        route_pid_message(&mut core, to, term_atom("hello"));
+
+        let event = mailbox
+            .try_recv()
+            .expect("try_recv")
+            .expect("event present");
+        assert!(
+            matches!(event, MailboxEvent::Message(ref t) if *t == term_atom("hello")),
+            "expected Message(hello), got {event:?}"
+        );
     }
 }

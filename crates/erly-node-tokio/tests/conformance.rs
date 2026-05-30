@@ -54,6 +54,9 @@ impl<'a> ConformanceSubject for TokioSubject<'a> {
                 Ok(Some(MailboxEvent::MonitorDown { reason, .. })) => {
                     out.push(Observed::Down { reason })
                 }
+                // GenCall / SysCall do not appear in the conformance battery
+                // (it tests base mailbox semantics, not the decode hook).
+                Ok(Some(MailboxEvent::GenCall { .. } | MailboxEvent::SysCall { .. })) => {}
                 Ok(None) => break,
                 Err(MailboxError::Closed) => break,
             }

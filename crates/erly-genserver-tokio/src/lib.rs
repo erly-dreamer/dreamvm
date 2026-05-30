@@ -4,8 +4,9 @@
 //! a tokio task. The task receives from an [`AsyncMailbox`](erly_node_tokio::AsyncMailbox) and dispatches each
 //! event to the appropriate callback:
 //!
-//! - [`AsyncGenServer::handle_call`] for `'$gen_call'` messages decoded from
-//!   a `MailboxEvent::Message` using [`decode_gen_call`](erly_node_tokio::decode_gen_call).
+//! - [`AsyncGenServer::handle_call`] for `MailboxEvent::GenCall` (node-decoded
+//!   inbound `'$gen_call'` envelopes) and as a fallback for `'$gen_call'` terms
+//!   that arrive as raw `MailboxEvent::Message` (local delivery paths).
 //! - [`AsyncGenServer::handle_cast`] for `{'$gen_cast', Msg}` envelopes.
 //! - [`AsyncGenServer::handle_info`] for all other `MailboxEvent::Message` terms.
 //!
@@ -16,11 +17,9 @@
 //!
 //! - Callbacks are `async fn`. The drive loop is a tokio task, not a consumer-
 //!   supplied thread.
-//! - `MailboxEvent` in `erly-node-tokio` does not have dedicated `GenCall` /
-//!   `SysCall` / `MonitorDown` variants; the genserver layer uses
-//!   [`decode_gen_call`](erly_node_tokio::decode_gen_call) to detect gen_call envelopes from `Message` events.
-//! - `sys:` message handling is omitted (the tokio `MailboxEvent` has no
-//!   `SysCall` variant; sys support is deferred to a future node-tokio extension).
+//! - `sys:` message handling is omitted (the `AsyncGenServer` trait has no
+//!   `handle_sys`; `MailboxEvent::SysCall` is silently dropped). Adding
+//!   `handle_sys` to the async trait is follow-on work.
 //! - `EXIT` signals arrive as `MailboxEvent::Exit` when the mailbox has
 //!   `trap_exit = true`; they are surfaced to `handle_info` as the canonical
 //!   `{'EXIT', From, Reason}` term, matching the blocking sibling's behaviour.

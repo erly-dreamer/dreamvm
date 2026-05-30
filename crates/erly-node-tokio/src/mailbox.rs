@@ -8,6 +8,7 @@
 use tokio::sync::mpsc;
 
 use erly_etf::Term;
+use erly_node_substrate::SystemMessage;
 use erly_symbols::Pid;
 
 // ---------------------------------------------------------------------------
@@ -90,6 +91,37 @@ pub enum MailboxEvent {
         target: Term,
         /// The exit reason.
         reason: Term,
+    },
+    /// An inbound `gen:call` envelope addressed to this pid.
+    ///
+    /// Wire shape: `{'$gen_call', {FromPid, Tag}, Request}` per `gen.erl:240-282`.
+    /// The node decodes the envelope and delivers it here so host crates
+    /// (`erly-genserver-tokio`) do not need to re-decode the raw term.
+    /// Reply via `Node::reply_gen_call(&envelope, reply)` where `envelope` is
+    /// reconstructed from the fields carried here.
+    ///
+    /// Only delivered when the target pid has an active mailbox subscription;
+    /// otherwise the raw term is delivered as [`Self::Message`].
+    GenCall {
+        /// The decoded gen_call envelope (from_pid, tag, request).
+        envelope: crate::gen_call::GenCallEnvelope,
+    },
+    /// An inbound `sys`-protocol message addressed to this pid.
+    ///
+    /// Wire shape: `{system, {FromPid, Tag}, Request}` per `sys.erl:748-758`.
+    /// Delivered in place of (and NOT in addition to) the node-level
+    /// `SystemMessageHandler` when the target pid has an active mailbox
+    /// subscription. Reply via `Node::reply_gen_call` with a `GenCallEnvelope`
+    /// reconstructed from `from_pid` and `tag`.
+    ///
+    /// Only delivered when the target pid has an active mailbox subscription.
+    SysCall {
+        /// The caller's pid.
+        from_pid: Pid,
+        /// The reply tag (same shape as gen_call tags).
+        tag: crate::gen_call::GenCallTag,
+        /// The decoded sys message.
+        message: SystemMessage,
     },
 }
 

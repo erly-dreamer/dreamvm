@@ -130,8 +130,11 @@ pub async fn handle_mailbox_event(
             target,
             reason,
         },
-        // Exit / Killed are not part of the pg host contract.
-        MailboxEvent::Exit { .. } | MailboxEvent::Killed { .. } => return Ok(()),
+        // Exit / Killed / GenCall / SysCall are not part of the pg host contract.
+        MailboxEvent::Exit { .. }
+        | MailboxEvent::Killed { .. }
+        | MailboxEvent::GenCall { .. }
+        | MailboxEvent::SysCall { .. } => return Ok(()),
     };
     let mut sub = node.substrate().await;
     host.handle_event(&mut sub, ev)
