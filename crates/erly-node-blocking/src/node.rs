@@ -40,10 +40,7 @@ use crate::mailbox::{
 use crate::names::NamedProcessRegistry;
 use crate::peers::{PeerEntry, PeerRegistry};
 use crate::send_target::{LinkTarget, SendTarget};
-use crate::spawn::{
-    DeferredReply, NodeReplyHandle, SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle,
-    SpawnResponse,
-};
+use crate::spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle, SpawnResponse};
 use crate::system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
 
 /// Listener abstraction holding a plaintext or TLS dist listener.
@@ -277,7 +274,6 @@ pub(crate) struct NodeCore {
     mailbox_overflow_default: MailboxOverflowPolicy,
     link_registry: LinkRegistry,
     monitor_registry: MonitorRegistry,
-    reply_handle: NodeReplyHandle,
     /// Inbound `SPAWN_REQUEST`s the node has surfaced as
     /// [`NodeEvent::SpawnRequest`] and is awaiting a reply for, keyed by request
     /// ref. `reply_spawn_request` consumes the entry to dispatch the
@@ -417,7 +413,6 @@ impl Node {
             mailbox_overflow_default: config.mailbox_overflow_default,
             link_registry: LinkRegistry::new(),
             monitor_registry: MonitorRegistry::new(),
-            reply_handle: NodeReplyHandle::new(),
             pending_spawn_requests: HashMap::new(),
             global_strategy: config.global_strategy,
             net_kernel_strategy: config.net_kernel_strategy,
@@ -663,16 +658,6 @@ impl Node {
         self.core
             .borrow_mut()
             .reply_spawn_request(request_ref, response)
-    }
-
-    // -----------------------------------------------------------------------
-    // Reply handle
-    // -----------------------------------------------------------------------
-
-    /// Return a clonable `Send + Sync` reply handle for enqueuing deferred
-    /// SPAWN_REQUEST replies from worker threads without holding `&mut Node`.
-    pub fn reply_handle(&self) -> NodeReplyHandle {
-        self.core.borrow().reply_handle.clone()
     }
 
     // -----------------------------------------------------------------------
@@ -1604,9 +1589,6 @@ impl Node {
     /// per-peer reads loop over a name list snapshotted under its own borrow.
     pub fn poll(&mut self, timeout: Duration) -> Vec<NodeEvent> {
         let deadline = Instant::now() + timeout;
-
-        // Drain deferred replies first.
-        self.core.borrow_mut().drain_deferred_replies();
 
         // Drain pending accepts within the overall budget. The listener lives
         // on `Node`; the accept blocks, so we never hold a core borrow across
@@ -3366,35 +3348,6 @@ impl NodeCore {
                         let _ = entry;
                         self.monitor_registry.remove(&ref_);
                     }
-                }
-            }
-        }
-    }
-
-    /// Drain the deferred SPAWN_REPLY queue from `NodeReplyHandle`.
-    ///
-    /// The cross-thread reply path (ADR 0023): a worker thread enqueued a
-    /// `(request_ref, response)` pair; here we dispatch each against the node's
-    /// stashed reply context, exactly as the `&mut Node` path
-    /// (`reply_spawn_request`) does. A ref with no stashed request (already
-    /// replied, or never requested) is a no-op.
-    fn drain_deferred_replies(&mut self) {
-        let replies: Vec<DeferredReply> = {
-            let mut q = self
-                .reply_handle
-                .queue
-                .lock()
-                .expect("reply queue lock poisoned");
-            q.drain(..).collect()
-        };
-
-        for reply in replies {
-            match reply {
-                DeferredReply::Spawn {
-                    request_ref,
-                    response,
-                } => {
-                    let _ = self.reply_spawn_request(&request_ref, response);
                 }
             }
         }

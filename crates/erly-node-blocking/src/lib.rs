@@ -50,5 +50,5 @@ pub use global::{GlobalHandler, GlobalPhase, GlobalPhaseKind, GlobalResponse, Gl
 pub use mailbox::{Mailbox, MailboxError, MailboxEvent, MailboxOptions, MailboxOverflowPolicy};
 pub use node::Node;
 pub use send_target::{LinkTarget, SendTarget};
-pub use spawn::{NodeReplyHandle, SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
+pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 pub use system::{SystemMessage, SystemMessageHandler, SystemMessageKind};

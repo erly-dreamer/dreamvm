@@ -128,9 +128,9 @@ pub enum NodeEvent {
     ///
     /// The node stashed a reply slot keyed by `request.ref_`; the consumer MUST
     /// reply -- accept or refuse -- via
-    /// [`Node::reply_spawn_request`](crate::Node::reply_spawn_request) (or,
-    /// cross-thread, [`NodeReplyHandle::reply_spawn_request`](crate::NodeReplyHandle::reply_spawn_request)),
-    /// or the requesting peer's spawn monitor stays pending. Bridges to
+    /// [`Node::reply_spawn_request`](crate::Node::reply_spawn_request) (with
+    /// `&mut Node`, from the drive loop), or the requesting peer's spawn monitor
+    /// stays pending. Bridges to
     /// `SubstrateEvent::SpawnRequest` for substrate-generic hosts (ADR 0034
     /// follow-on): every inbound request surfaces here; there is no synchronous
     /// spawn-handler callback.

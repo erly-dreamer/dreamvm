@@ -24,4 +24,4 @@ mod host;
 mod stub;
 
 pub use host::EchoHost;
-pub use stub::{StubError, StubReplyHandle, StubSubstrate, StubSubstrateOp};
+pub use stub::{StubError, StubOpLog, StubSubstrate, StubSubstrateOp};

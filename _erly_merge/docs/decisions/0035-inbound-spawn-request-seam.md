@@ -104,3 +104,25 @@ place.
   substrate cannot provide, so the host would be only half-generic.
 - **Keep `SpawnHandler` as a legacy path alongside the event model.**
   Rejected: two ways to do one thing; pre-1.0, dead variants are deleted.
+
+## Update (same day): `ReplyHandle` cut from the seam
+
+The deferred question above -- "whether the `ReplyHandle` surface earns its
+place" -- is resolved: **cut**. Investigation of the DREAM VM (the BYO-runtime
+consumer the seam exists to serve) confirmed DREAM is strictly
+single-threaded-per-scheduler with synchronous owning-thread replies and has no
+cross-thread reply-handle need (its own substrate sketch uses
+`reply_gen_call(&mut self, ...)` with no `ReplyHandle`). And after the event
+model landed, no consumer uses `reply_handle()`: spawn replies go via the
+`&mut self` `reply_spawn_request`, and gen_call defers channel the `Send`
+`GenCallEnvelope` back to the owning thread. The original forcing function (ADR
+0023's synchronous `SpawnHandler` blocking `poll`, which needed a `Send + Sync`
+handle to reply off-thread) was removed by this very ADR.
+
+So `NodeSubstrate::ReplyHandle` + `reply_handle()` are removed from the trait,
+and the `NodeReplyHandle` / `DeferredReply` / `drain_deferred_replies` machinery
+is removed from `erly-node-blocking`. ADR 0023's *principle* stands
+(consumer-controlled deferred replies, no executor in the node); only its
+`NodeReplyHandle` *mechanism* is superseded by the event model. `erly-node-tokio`
+keeps its own `NodeReplyHandle` until its `NodeSubstrate` reconciliation, which
+will adopt the event model and drop it too.

@@ -142,14 +142,3 @@ fn reply_gen_call_via_trait_accepts_envelope() {
 
     node.shutdown().unwrap();
 }
-
-#[test]
-fn reply_handle_via_trait_is_clonable_send_sync() {
-    let node = Node::start_no_epmd(make_config(1)).unwrap();
-
-    let handle = NodeSubstrate::reply_handle(&node);
-    let _clone = handle.clone();
-
-    fn assert_send_sync<T: Send + Sync>(_: &T) {}
-    assert_send_sync(&handle);
-}

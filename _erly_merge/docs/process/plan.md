@@ -99,6 +99,16 @@ COMPLETE.** The tokio hosts wait on `erly-node-tokio` implementing
 (its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the
 blocking retrofit settles the trait surface.
 
+**Strongly consider pulling `erly-node-tokio implements NodeSubstrate` AHEAD of
+breadth work (`erly-file-host`, more hosts).** The whole seam premise -- "one
+sync trait serves blocking AND tokio AND BYO" -- is currently proven only for
+blocking + a hand-written stub. The `Arc<Mutex<NodeCore>>` async model is the
+unvalidated half, and it is the assumption the entire host tier rests on. If
+some op (or the cancellation story) resists the async shape, it forces a seam
+change that ripples back through all five retrofitted hosts -- cheaper to learn
+now than after more hosts pile on. The trait surface just got simpler (the
+`ReplyHandle` cut), so this is a good moment.
+
 Definition of done:
 - The blocking host crates are generic over `NodeSubstrate`; no concrete
   `&mut Node` bound remains on their public host constructors.
@@ -191,6 +201,28 @@ roadmap (the carried-forward follow-ups + the wave buildout).
 ### Discovered follow-ups (investigate; pursue if they improve the design)
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
 Per-crate detail lands in the relevant scope doc when each is picked up.
+- **`erly-node-blocking` scope-doc spawn-API rewrite (ADR 0035 fallout).** The
+  `docs/crates/erly-node-blocking.md` scope doc still documents the *removed*
+  synchronous spawn API -- `SpawnHandler`, `SpawnDecision`, `SpawnRequestHandle`,
+  `NodeReplyHandle`, `NodeEvent::SpawnRequestDeferred`, `NodeConfig::spawn_handler`,
+  `Node::reply_handle` -- across ~25 references (config, public-API, event-ref,
+  flow, handler-panic, observability, testing sections). ADR 0035 replaced that
+  with the event model (`NodeEvent::SpawnRequest` + `Node::reply_spawn_request`
+  by ref, no handler, no reply handle) but the erpc + node-substrate scope docs
+  were updated, not this one. `check-scope-docs` validates structure, not API
+  accuracy, so it passed. A focused rewrite of the doc's spawn/handler sections;
+  the design contract must match the code. (Found during the ReplyHandle cut.)
+- **No-spawn-consumer hang + `spawn_defer_timeout` (event-model consequence).**
+  In the event model a Node with no spawn-handling consumer no longer
+  auto-refuses an inbound `SPAWN_REQUEST` (the old `spawn_handler: None` path
+  did); it stashes + surfaces the event, and if nobody replies the peer's
+  `spawn_request` / `erpc:call` hangs until its own timeout or the peer
+  disconnects (the stash is pruned on disconnect). erpc always replies, so this
+  only bites a Node hosting no spawn consumer that receives an unexpected spawn
+  request. ADR 0023 already named `NodeConfig::spawn_defer_timeout:
+  Option<Duration>` as the follow-up to auto-refuse stale stashed requests;
+  pursue if a consumer surfaces a real hang. Document the behaviour in the
+  node-blocking scope doc as part of the rewrite above.
 - **`erly-erpc-host-blocking` pool-death observability.** If all worker
   threads die, the host accepts + refuses forever with no signal;
   `JoinHandle`s are never observed. Investigate a health / closed signal.

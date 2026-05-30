@@ -924,18 +924,6 @@ fn gen_call_try_from_term_wrong_atom_returns_none() {
 }
 
 // ---------------------------------------------------------------------------
-// Node::reply_handle: clonable
-// ---------------------------------------------------------------------------
-
-#[test]
-fn reply_handle_is_clonable() {
-    let node = Node::start_no_epmd(make_config(1)).unwrap();
-    let h1 = node.reply_handle();
-    let _h2 = h1.clone();
-    node.shutdown().unwrap();
-}
-
-// ---------------------------------------------------------------------------
 // KillSubscription policy dead-letters mailbox
 // ---------------------------------------------------------------------------
 

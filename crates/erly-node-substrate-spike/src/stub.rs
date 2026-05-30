@@ -68,14 +68,15 @@ pub enum StubSubstrateOp {
     },
 }
 
-/// The shared, `Send + Sync` op log. Cloning shares the same queue, which is
-/// also what backs [`StubReplyHandle`] (the ADR-0023 deferred-reply analogue).
+/// The shared, `Send + Sync` op log: the stub records each outbound op
+/// (send / gen_call reply / spawn reply / terminate) here so a test can assert
+/// on them. Cloning shares the same queue.
 #[derive(Clone, Default)]
-pub struct StubReplyHandle {
+pub struct StubOpLog {
     ops: Arc<Mutex<Vec<StubSubstrateOp>>>,
 }
 
-impl StubReplyHandle {
+impl StubOpLog {
     fn record(&self, op: StubSubstrateOp) {
         self.ops.lock().expect("stub op log poisoned").push(op);
     }
@@ -109,7 +110,7 @@ pub struct StubSubstrate {
     /// allocate the ref for (the host allocates the ref internally via
     /// `monitor`). Keyed by target pid; the most recent `monitor` call wins.
     monitors: HashMap<Pid, Ref>,
-    log: StubReplyHandle,
+    log: StubOpLog,
 }
 
 impl StubSubstrate {
@@ -122,7 +123,7 @@ impl StubSubstrate {
             names: HashMap::new(),
             live: HashSet::new(),
             monitors: HashMap::new(),
-            log: StubReplyHandle::default(),
+            log: StubOpLog::default(),
         }
     }
 
@@ -181,7 +182,6 @@ impl StubSubstrate {
 
 impl NodeSubstrate for StubSubstrate {
     type Mailbox = ();
-    type ReplyHandle = StubReplyHandle;
     type Error = StubError;
 
     fn local_pid(&mut self) -> Pid {
@@ -300,10 +300,6 @@ impl NodeSubstrate for StubSubstrate {
             reply,
         });
         Ok(())
-    }
-
-    fn reply_handle(&self) -> Self::ReplyHandle {
-        self.log.clone()
     }
 
     fn reply_spawn_request(

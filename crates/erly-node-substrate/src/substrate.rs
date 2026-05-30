@@ -23,15 +23,19 @@ use crate::value_types::{GenCallEnvelope, LinkTarget, SendTarget};
 ///
 /// Every op is called single-threaded on the substrate-owning thread (matching
 /// `erly-node-blocking`'s `!Send` `Rc<RefCell<…>>` model and DREAM's
-/// single-scheduler-per-node model). Cross-thread deferred replies go through
-/// the `Send + Sync` [`ReplyHandle`](Self::ReplyHandle) (ADR 0023).
+/// single-scheduler-per-node model). Deferred replies are consumer-controlled
+/// (ADR 0023): a worker thread does the work, then hands the reply back to the
+/// owning thread -- the `Send` [`GenCallEnvelope`](crate::GenCallEnvelope) for a
+/// gen_call, or a spawn-request ref -- which replies via the `&mut self`
+/// `reply_gen_call` / `reply_spawn_request` op. No `Send + Sync` node handle is
+/// needed (the ADR-0023 `NodeReplyHandle` mechanism was superseded by the event
+/// model, ADR 0035).
 ///
 /// # Pinning the shape
 ///
 /// The trait is object-safe-agnostic but consumed by generic bound. This
-/// compiles only while the trait stays synchronous with the associated-type
-/// bounds below -- adding an `async fn` or a `recv` that returns a future
-/// would break it:
+/// compiles only while the trait stays synchronous -- adding an `async fn` or a
+/// `recv` that returns a future would break it:
 ///
 /// ```
 /// use erly_node_substrate::NodeSubstrate;
@@ -39,10 +43,7 @@ use crate::value_types::{GenCallEnvelope, LinkTarget, SendTarget};
 /// // A host is generic over the substrate and calls only synchronous ops.
 /// fn host_drives<S: NodeSubstrate>(substrate: &mut S, options: erly_node_substrate::SpawnOptions) {
 ///     let _pid = substrate.local_pid();
-///     // The reply handle is `Send + Sync` so a worker thread can hold it.
-///     let handle: S::ReplyHandle = substrate.reply_handle();
-///     fn assert_send_sync<T: Send + Sync>(_: &T) {}
-///     assert_send_sync(&handle);
+///     let _ref = substrate.local_ref();
 ///     let _ = options;
 /// }
 /// ```
@@ -51,11 +52,6 @@ pub trait NodeSubstrate {
     /// opaquely; the consumer's drive loop reads it to produce
     /// [`SubstrateEvent`](crate::SubstrateEvent)s.
     type Mailbox;
-
-    /// The `Send + Sync` deferred-reply side-channel (the `NodeReplyHandle`
-    /// analogue, ADR 0023). Clonable so a worker thread / task / follow-up
-    /// process can hold it without `&mut Self`.
-    type ReplyHandle: Clone + Send + Sync;
 
     /// The substrate's typed error. The host maps it into its own error enum
     /// (typically via `#[from]`).
@@ -152,10 +148,6 @@ pub trait NodeSubstrate {
         envelope: &GenCallEnvelope,
         reply: Term,
     ) -> Result<(), Self::Error>;
-
-    /// Return a clonable `Send + Sync` reply handle for enqueuing deferred
-    /// replies from a worker thread / task without holding `&mut self`.
-    fn reply_handle(&self) -> Self::ReplyHandle;
 
     /// Reply to an inbound [`SpawnRequest`](crate::SpawnRequest), identified by
     /// its request ref.

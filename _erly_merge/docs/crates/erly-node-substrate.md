@@ -70,8 +70,6 @@ API in `docs/crates/erly-node-blocking.md`):
     (bounded by a small `MailboxLike` trait or surfaced through the
     event-feed model -- decided at build time; the host names it by
     bound, never by concrete type).
-  - `ReplyHandle` -- the `Send + Sync` deferred-reply side-channel
-    (the `NodeReplyHandle` analogue, ADR 0023).
   - `Error` -- the substrate's typed error
     (`std::error::Error + Send + Sync + 'static`); the host maps it
     into its own error enum via `#[from]`.
@@ -143,10 +141,12 @@ API in `docs/crates/erly-node-blocking.md`):
 
 - **gen_call reply** (non-blocking):
   - `reply_gen_call(&mut self, envelope: &GenCallEnvelope, reply: Term)
-    -> Result<(), Self::Error>`.
-  - `reply_handle(&self) -> Self::ReplyHandle` -- the `Send + Sync`
-    side-channel for deferred replies from a worker thread / task /
-    follow-up process (ADR 0023).
+    -> Result<(), Self::Error>`. Deferred replies are consumer-controlled
+    (ADR 0023): a worker thread hands the `Send` `GenCallEnvelope` back to the
+    owning thread, which replies via this `&mut self` op. No `Send + Sync` node
+    reply handle is on the trait -- the ADR-0023 `NodeReplyHandle` mechanism was
+    superseded by the event model (ADR 0035; a host has `&mut` in its drive
+    loop, so it replies directly).
 
 - **Inbound spawn-request reply** (non-blocking; added by the
   `erly-erpc-host-blocking` retrofit, ADR 0035):
@@ -302,8 +302,8 @@ this crate and `erly-erldist`'s adapter traits.
 
 Host crates take `&mut impl NodeSubstrate` (or `S: NodeSubstrate` on the
 host struct), monomorphizing to the same code the concrete `&mut Node`
-path compiles to today -- zero dispatch overhead. The associated types
-make full object-safety awkward (associated `Mailbox` / `ReplyHandle`),
+path compiles to today -- zero dispatch overhead. The associated `Mailbox`
+type makes full object-safety awkward,
 so the default consumption form is generic. Where a `dyn`-able subset is
 cheap and useful it can be exposed, but the trait is not contorted for
 object-safety: the ops are coarse enough that even `dyn` would be lost
@@ -315,21 +315,24 @@ default.
 Every op is called single-threaded on the substrate-owning thread,
 matching both `erly-node-blocking`'s `!Send` `Rc<RefCell<…>>` model and
 DREAM's single-scheduler-per-node model. The trait therefore forces no
-locking the concrete path did not already pay. Cross-thread deferred
-replies go through the `Send + Sync` `ReplyHandle`, exactly as ADR 0023
-specifies for `erly-node-blocking` today.
+locking the concrete path did not already pay. Deferred replies are
+consumer-controlled (ADR 0023): a worker thread hands the reply back to the
+owning thread (the `Send` `GenCallEnvelope` for a gen_call, or a spawn-request
+ref) which replies via the `&mut self` op. No `Send + Sync` node reply handle is
+needed -- the ADR-0023 `NodeReplyHandle` mechanism was superseded by the event
+model (ADR 0035).
 
 ### Relationship to `erly-node-blocking`'s public surface
 
 The operation surface is a near-mechanical lift of
 `erly-node-blocking`'s `impl Node { … }` methods (`local_pid`,
 `register_name`, `subscribe`, `send`, `monitor`, `link`, `exit`,
-`reply_gen_call`, `reply_handle`) onto trait methods, plus the
+`reply_gen_call`) onto trait methods, plus the
 spawn / timer extensions ADR 0031 already flags as "Required Node API
 extensions." The Node crates' `impl NodeSubstrate for Node` is thin
 because **most** operations already exist on today's surface (the sends,
-monitors, links, exit, register/whereis, `reply_gen_call` /
-`reply_handle`, and the `local_pid` / `local_ref` / `allocate_client_pid`
+monitors, links, exit, register/whereis, `reply_gen_call`,
+and the `local_pid` / `local_ref` / `allocate_client_pid`
 allocators). The genuinely **new** Node surface is small:
 `spawn_local` / `spawn_local_named` (today only the lower-level
 `local_pid` + `register_name` exist; `erly-genserver-blocking` already

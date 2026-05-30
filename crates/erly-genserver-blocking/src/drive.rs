@@ -76,8 +76,9 @@ fn try_decode_cast(term: &Term) -> Option<Term> {
 ///
 /// **Multi-threaded (deferred replies):** the worker enqueues
 /// `(envelope, reply_term)` pairs over a channel; the main thread drains it
-/// after `Node::poll` and calls `Node::reply_gen_call` (or holds a
-/// `NodeReplyHandle`).
+/// after `Node::poll` and calls `Node::reply_gen_call`. The `GenCallEnvelope`
+/// is `Send`, so the worker hands it back to the owning thread rather than
+/// replying through a node handle (ADR 0023, as realised by the event model).
 ///
 /// # Returns
 ///

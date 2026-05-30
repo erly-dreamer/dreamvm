@@ -18,7 +18,6 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 use crate::error::NodeError;
 use crate::mailbox::{Mailbox, MailboxOptions, MailboxOverflowPolicy};
 use crate::node::Node;
-use crate::spawn::NodeReplyHandle;
 
 /// Translate substrate-neutral spawn options into the Node's mailbox options.
 ///
@@ -34,7 +33,6 @@ fn mailbox_options(options: SpawnOptions) -> MailboxOptions {
 
 impl NodeSubstrate for Node {
     type Mailbox = Mailbox;
-    type ReplyHandle = NodeReplyHandle;
     type Error = NodeError;
 
     fn local_pid(&mut self) -> Pid {
@@ -111,10 +109,6 @@ impl NodeSubstrate for Node {
         reply: Term,
     ) -> Result<(), Self::Error> {
         Node::reply_gen_call(self, envelope, reply)
-    }
-
-    fn reply_handle(&self) -> Self::ReplyHandle {
-        Node::reply_handle(self)
     }
 
     fn reply_spawn_request(
