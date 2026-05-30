@@ -75,15 +75,19 @@ today -- tokio waits on `erly-node-tokio`'s impl):
   `erly-node-substrate` scope-doc extension log as a positive signal). Cross-
   substrate proof landed (`tests/cross_substrate.rs`: a `one_for_all` group
   restart + a `terminate_child` escalation over the spike's `StubSubstrate`).
-- `erly-pg-host-blocking` -- NEXT, then `erly-global-host-blocking`,
-  `erly-erpc-host-blocking` -- each takes the trait bound;
-  `with_node(&mut Node, ...)` -> `with_substrate(&mut impl NodeSubstrate,
-  ...)`, using the settled recipe. Sequence (not parallel): each may force
-  a fresh trait / `SubstrateEvent` extension (`monitor_named` is a likely
-  one), and extensions to the shared seam must land before the next host
-  builds on them. Record each in the `erly-node-substrate` scope doc with
-  the host that drove it. NB: the supervisor needing none suggests these may
-  also compose the existing seam -- but verify per host, do not assume.
+- `erly-pg-host-blocking` -- **DONE** (third host; see *Last completed*). Forced
+  NO seam extension: local-pid enforcement compares against the host's own
+  substrate-allocated pid's node (`self_pid.node()`), so no node-name accessor
+  was added; the `MonitorDown` departure handler performs no substrate op.
+- `erly-global-host-blocking` -- NEXT, then `erly-erpc-host-blocking` -- each
+  takes the trait bound; `with_node(&mut Node, ...)` ->
+  `with_substrate(&mut impl NodeSubstrate, ...)`, using the settled recipe.
+  Sequence (not parallel): each may force a fresh trait / `SubstrateEvent`
+  extension (`monitor_named` is a likely one), and extensions to the shared
+  seam must land before the next host builds on them. Record each in the
+  `erly-node-substrate` scope doc with the host that drove it. NB: the
+  supervisor AND pg both needing none suggests these may also compose the
+  existing seam -- but verify per host, do not assume.
 
 The tokio hosts wait on `erly-node-tokio` implementing `NodeSubstrate`
 (its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the
@@ -346,29 +350,27 @@ sweep above).
 
 ## Last completed
 
-**`erly-supervisor-host-blocking` retrofit onto `NodeSubstrate` (ADR 0034
-follow-on, the hard host).** Re-targeted from concrete `&mut Node` to
-`SupervisorHost<S: NodeSubstrate>` (struct, `ChildSpec<S>`, `StartFn<S>`,
-`SupervisorHostError<E>` all generic). The non-mechanical part -- the
-synchronous shutdown's blocking `Mailbox::recv`, which the no-`recv` trait
-cannot express -- was factored into a resumable `PendingTermination` state
-machine: the generic logic sends the exit via `substrate.exit`, records the
-awaited child + remaining terminations + a deferred completion, then returns;
-the awaited `MonitorDown` fed through the generic `handle_event` advances it
-(report `ShutdownError`, clear the child, terminate the next or run the
-drop-temporaries-then-restart completion). The concrete `drive_pending`
-(`impl SupervisorHost<Node>`, the `run_drive_loop` analogue) owns the
-`Mailbox::recv` wait + the `Timeout` deadline clock; `escalate_in_flight` is the
-generic kill-escalation op the driver calls when the grace window elapses.
-**Forced NO new trait / `SubstrateEvent` extension** -- the hardest blocking-wait
-host composes only the existing seam, recorded as a positive signal in the
-`erly-node-substrate` extension log. All 54 existing tests pass unchanged
-(blocking ergonomics preserved); new `tests/cross_substrate.rs` drives a
-`one_for_all` group restart + a `terminate_child` escalation over the spike's
-foreign `StubSubstrate` (no `Node`, no mailbox, no clock) -- the validation the
-trivial `EchoHost` spike could not give. `just preflight` green (110.4s).
-Caught the `feedback_preflight_gates_rustdoc` pitfall (public docs linking
-private items / unscoped intra-doc links) before merge.
+**`erly-pg-host-blocking` retrofit onto `NodeSubstrate` (ADR 0034 follow-on,
+third host).** Re-targeted from concrete `&mut Node` to
+`PgHost<S: NodeSubstrate>` (`PgHostError<E>` generic with `Substrate(#[source]
+E)`, typed source preserved). `with_node` -> `with_substrate` (spawns the
+host's own pid + mailbox via `spawn_local`); join / leave / join_many /
+leave_many take `&mut S`; the generic `handle_event(SubstrateEvent)` replaces
+the old concrete handler, with a thin `impl PgHost<Node>` `handle_mailbox_event`
+convenience that bridges `MailboxEvent -> SubstrateEvent`. **Forced NO seam
+extension** (third host running): local-pid enforcement compares an incoming
+pid's node against the host's own substrate-allocated pid's node
+(`self_pid.node()`), so no node-name accessor was added to the trait; the
+`MonitorDown` departure handler performs no substrate op (a fired monitor is
+already consumed at the substrate). Recorded as a second positive signal in the
+`erly-node-substrate` extension log (three hosts in, the only extensions taken
+are the two the gen_server pilot drove). Dropped pg's no-op
+`handle_node_events` (concrete `&[NodeEvent]`, did nothing, no substrate-neutral
+analogue) and the dead `normal_term` helper found in review; `erly-etf`
+demoted to a dev-dep. All 16 membership tests pass unchanged; new
+`tests/cross_substrate.rs` (3 tests) drives join / monitor-down departure /
+local-pid enforcement over the spike's foreign `StubSubstrate`. Fresh-eyes
+review clean (no blocker/major/minor). `just preflight` green (109.5s).
 
 ### Other active threads (parked behind the buildout)
 

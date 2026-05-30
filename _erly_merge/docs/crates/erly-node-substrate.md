@@ -180,6 +180,17 @@ API in `docs/crates/erly-node-blocking.md`):
   needs lives in the driver, not the trait (consistent with timers being
   deferred, Resolved question 3).
 
+  *The `erly-pg-host-blocking` retrofit (ADR 0034, third host) also forced NO new
+  trait or `SubstrateEvent` extension.* Two surfaces a naive read expected to
+  need additions did not: (1) local-pid enforcement (`node(Pid) =:= node()`)
+  needs the host's node name, but the host compares against its own
+  substrate-allocated pid's node (`self_pid.node()`) rather than a node-name
+  accessor on the trait; (2) the `MonitorDown` departure handler performs no
+  substrate op, because a fired monitor is already consumed at the substrate.
+  The host composes only `spawn_local` / `monitor` / `demonitor` and the
+  `MonitorDown` event. Three hosts in, the only extensions the seam has taken
+  are the two the gen_server pilot drove (`SysCall` + `terminate_local`).
+
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
   `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted
   here as the canonical home and re-exported by `erly-node-blocking` so a

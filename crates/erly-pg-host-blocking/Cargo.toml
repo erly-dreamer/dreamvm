@@ -13,11 +13,13 @@ description = "Local pg scope participant hosted by erly-node-blocking: join/lea
 # Surface declared in `docs/crates/erly-pg-host-blocking.md`.
 
 [dependencies]
+erly-node-substrate = { path = "../erly-node-substrate" }
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
 thiserror.workspace = true
 
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
+erly-etf = { path = "../erly-etf" }

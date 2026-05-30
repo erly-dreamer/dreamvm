@@ -1,12 +1,16 @@
-//! [`PgHost`]: the main pg scope participant type.
+//! [`PgHost`]: the main pg scope participant type, generic over the
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (ADR 0034).
 
 use std::collections::HashMap;
 
-use erly_etf::Term;
-use erly_node_blocking::{Mailbox, MailboxOptions, MailboxOverflowPolicy, Node, NodeEvent};
+use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::error::PgHostError;
+
+/// `PgHostError` specialised to a substrate's error -- the return type of the
+/// fallible `PgHost<S>` operations.
+type SubErr<S> = PgHostError<<S as NodeSubstrate>::Error>;
 
 /// Local state for a single group: tracks the list of member pids and
 /// monitor references so departing pids are detected when they exit without
@@ -22,13 +26,23 @@ struct GroupEntry {
     members: Vec<Pid>,
 }
 
-/// A local pg scope participant hosted by a [`Node`].
+/// A local pg scope participant hosted on a
+/// [`NodeSubstrate`](erly_node_substrate::NodeSubstrate).
 ///
-/// `PgHost` tracks local process-group memberships, monitors member pids,
-/// and automatically removes a pid from all its groups when the pid exits.
-/// It implements the same local-node surface as OTP `pg:join/3`,
-/// `pg:leave/3`, `pg:get_members/2`, `pg:get_local_members/2`, and
+/// `PgHost` tracks local process-group memberships, monitors member pids via
+/// the substrate's `monitor` op, and automatically removes a pid from all its
+/// groups when the pid exits. It implements the same local-node surface as OTP
+/// `pg:join/3`, `pg:leave/3`, `pg:get_members/2`, `pg:get_local_members/2`, and
 /// `pg:which_groups/1`, restricted to this node's local processes.
+///
+/// The host is generic over the substrate: the same logic serves
+/// `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own cooperative
+/// scheduler (e.g. DREAM). The generic surface ([`with_substrate`](Self::with_substrate),
+/// [`join`](Self::join) / [`leave`](Self::leave) / ..., [`handle_event`](Self::handle_event))
+/// runs over any substrate; the concrete blocking convenience
+/// [`handle_mailbox_event`](Self::handle_mailbox_event) wrapper -- which converts
+/// a `MailboxEvent` into a [`SubstrateEvent`] -- is provided for the concrete
+/// `Node`.
 ///
 /// # Peer broadcast: not implemented
 ///
@@ -40,14 +54,16 @@ struct GroupEntry {
 ///
 /// # Drive loop integration
 ///
-/// `PgHost` does not own a thread. The consumer drives it by calling
-/// [`PgHost::handle_mailbox_event`] from their poll loop:
+/// `PgHost` does not own a thread. The consumer drives it by feeding
+/// [`SubstrateEvent`]s into [`PgHost::handle_event`] (or, on the concrete
+/// blocking `Node`, draining the mailbox and calling
+/// [`PgHost::handle_mailbox_event`]) from their poll loop:
 ///
 /// ```ignore
 /// loop {
 ///     let _events = node.poll(timeout);
 ///     while let Ok(Some(event)) = pg_host.mailbox().try_recv() {
-///         pg_host.handle_mailbox_event(event, &mut node)?;
+///         pg_host.handle_mailbox_event(event)?;
 ///     }
 /// }
 /// ```
@@ -57,13 +73,16 @@ struct GroupEntry {
 /// Requires OTP 23+. The pg module shipped in OTP 23 as the replacement
 /// for `pg2`. This crate implements OTP 23+ semantics. See
 /// `docs/crates/erly-pg-host-blocking.md` for the pinned peer-OTP range.
-pub struct PgHost {
+pub struct PgHost<S: NodeSubstrate> {
     /// The scope name (e.g. `pg` for the default scope, or any atom).
     pub(crate) scope: Atom,
-    /// The host's own local pid (used as the `from` in monitor calls).
+    /// The host's own local pid (used as the `from` in monitor calls, and as
+    /// the locality reference: a member pid is local iff its node atom matches
+    /// `self_pid`'s).
     pub(crate) self_pid: Pid,
-    /// The mailbox owned by the host's self pid.
-    pub(crate) mailbox: Mailbox,
+    /// The mailbox owned by the host's self pid. Opaque to the generic logic;
+    /// used only by the concrete blocking driver to source events.
+    pub(crate) mailbox: S::Mailbox,
     /// Per-group membership state.
     ///
     /// Key: group term encoded as `Term` (OTP allows `group() :: term()`).
@@ -71,7 +90,7 @@ pub struct PgHost {
     /// `Atom` at the API level; a generalized group key (arbitrary `Term`)
     /// is deferred -- see scope doc.
     groups: HashMap<Atom, GroupEntry>,
-    /// Monitor ref -> (pid, list of groups it is monitoring for).
+    /// Monitor ref -> the monitored pid.
     ///
     /// When a monitor fires, we look up which pid it was for and remove
     /// that pid from all its groups.
@@ -83,35 +102,33 @@ pub struct PgHost {
     pid_to_ref: HashMap<Pid, Ref>,
 }
 
-impl PgHost {
-    /// Create a new `PgHost` for the given `scope_name` using `node` as its
-    /// substrate.
+impl<S: NodeSubstrate> PgHost<S> {
+    /// Create a new `PgHost` for the given `scope_name` over `substrate`.
     ///
-    /// Allocates a local pid for the host and subscribes a mailbox so that
+    /// Spawns a local pid for the host (with a non-trap-exit mailbox) so that
     /// `MonitorDown` events are delivered when monitored member pids exit.
     ///
     /// # Parameters
     ///
-    /// - `node`: the blocking node to host the pg scope in.
+    /// - `substrate`: the node/scheduler to host the pg scope in.
     /// - `scope_name`: the scope atom (use `pg` for the OTP default scope,
     ///   or any atom for a custom scope).
-    pub fn with_node(node: &mut Node, scope_name: Atom) -> Self {
-        let self_pid = node.local_pid();
-        let options = MailboxOptions {
-            policy: MailboxOverflowPolicy::Unbounded,
-            trap_exit: false,
-        };
-        let mailbox = node
-            .subscribe_with_options(self_pid.clone(), options)
-            .expect("fresh pid should not already have a mailbox");
-        Self {
+    ///
+    /// Returns `Err(Substrate(_))` if the substrate cannot spawn the host's own
+    /// pid (infallible for `erly-node-blocking`'s `Node`; the trait surface is
+    /// fallible for foreign substrates).
+    pub fn with_substrate(substrate: &mut S, scope_name: Atom) -> Result<Self, SubErr<S>> {
+        let (self_pid, mailbox) = substrate
+            .spawn_local(SpawnOptions { trap_exit: false })
+            .map_err(PgHostError::Substrate)?;
+        Ok(Self {
             scope: scope_name,
             self_pid,
             mailbox,
             groups: HashMap::new(),
             monitor_map: HashMap::new(),
             pid_to_ref: HashMap::new(),
-        }
+        })
     }
 
     /// Return the scope name.
@@ -121,10 +138,10 @@ impl PgHost {
 
     /// Return a reference to the host's mailbox.
     ///
-    /// The consumer drives the host by calling `mailbox().try_recv()` or
-    /// `mailbox().recv(timeout)` and passing events to
+    /// The blocking consumer drives the host by calling `mailbox().try_recv()`
+    /// or `mailbox().recv(timeout)` and passing events to
     /// [`PgHost::handle_mailbox_event`].
-    pub fn mailbox(&mut self) -> &mut Mailbox {
+    pub fn mailbox(&mut self) -> &mut S::Mailbox {
         &mut self.mailbox
     }
 
@@ -142,9 +159,9 @@ impl PgHost {
     /// from all its groups.
     ///
     /// Reference: `pg.erl::join/3` lines 222-226.
-    pub fn join(&mut self, node: &mut Node, group: Atom, pid: Pid) -> Result<(), PgHostError> {
-        self.ensure_local(node, &pid)?;
-        self.ensure_monitored(node, pid.clone())?;
+    pub fn join(&mut self, substrate: &mut S, group: Atom, pid: Pid) -> Result<(), SubErr<S>> {
+        self.ensure_local(&pid)?;
+        self.ensure_monitored(substrate, pid.clone())?;
         let entry = self.groups.entry(group).or_default();
         entry.members.push(pid);
         Ok(())
@@ -158,15 +175,15 @@ impl PgHost {
     /// Reference: `pg.erl::join/3` with a list argument.
     pub fn join_many(
         &mut self,
-        node: &mut Node,
+        substrate: &mut S,
         group: Atom,
         pids: Vec<Pid>,
-    ) -> Result<(), PgHostError> {
+    ) -> Result<(), SubErr<S>> {
         for pid in &pids {
-            self.ensure_local(node, pid)?;
+            self.ensure_local(pid)?;
         }
         for pid in pids {
-            self.ensure_monitored(node, pid.clone())?;
+            self.ensure_monitored(substrate, pid.clone())?;
             let entry = self.groups.entry(group.clone()).or_default();
             entry.members.push(pid);
         }
@@ -182,8 +199,8 @@ impl PgHost {
     /// is removed.
     ///
     /// Reference: `pg.erl::leave/3` lines 248-257.
-    pub fn leave(&mut self, node: &mut Node, group: &Atom, pid: &Pid) -> Result<(), PgHostError> {
-        self.ensure_local(node, pid)?;
+    pub fn leave(&mut self, substrate: &mut S, group: &Atom, pid: &Pid) -> Result<(), SubErr<S>> {
+        self.ensure_local(pid)?;
 
         let entry = self
             .groups
@@ -214,7 +231,7 @@ impl PgHost {
             .values()
             .any(|e| e.members.iter().any(|p| p == pid));
         if !still_member {
-            self.remove_monitor(node, pid);
+            self.remove_monitor(substrate, pid);
         }
 
         Ok(())
@@ -235,18 +252,18 @@ impl PgHost {
     /// Reference: `pg.erl::leave/3` list path, lines 258-267.
     pub fn leave_many(
         &mut self,
-        node: &mut Node,
+        substrate: &mut S,
         group: &Atom,
         pids: &[Pid],
-    ) -> Result<(), PgHostError> {
+    ) -> Result<(), SubErr<S>> {
         // Pass 1: validate all pids before touching state.
         for pid in pids {
-            self.ensure_local(node, pid)?;
+            self.ensure_local(pid)?;
         }
         // Pass 2: mutate only after all pids have passed validation.
         let mut any_removed = false;
         for pid in pids {
-            if let Ok(()) = self.leave(node, group, pid) {
+            if let Ok(()) = self.leave(substrate, group, pid) {
                 any_removed = true;
             }
         }
@@ -297,42 +314,25 @@ impl PgHost {
         self.get_local_members(group)
     }
 
-    /// Process a single mailbox event from the host's own mailbox.
+    /// Process a single driver-fed [`SubstrateEvent`].
     ///
-    /// The consumer calls this in their poll loop after draining the mailbox.
-    /// Handles `MonitorDown` events (pid exited without calling `leave`) and
-    /// ignores all other event types.
+    /// The substrate-neutral event handler: a foreign driver (DREAM) produces
+    /// `SubstrateEvent`s on its own scheduler and feeds each one here, exactly
+    /// as the concrete blocking [`handle_mailbox_event`](Self::handle_mailbox_event)
+    /// does after converting a `MailboxEvent`.
     ///
-    /// When a monitored pid exits, it is removed from all groups it belongs
-    /// to. Groups that become empty are pruned from the group map.
-    pub fn handle_mailbox_event(
-        &mut self,
-        event: erly_node_blocking::MailboxEvent,
-        node: &mut Node,
-    ) -> Result<(), PgHostError> {
-        use erly_node_blocking::MailboxEvent;
-        if let MailboxEvent::MonitorDown {
-            ref_,
-            target: _,
-            reason: _,
-        } = event
-        {
-            self.on_monitor_down(ref_, node);
+    /// Handles `MonitorDown` events (a monitored pid exited without calling
+    /// `leave`): the pid is removed from all groups it belongs to, and groups
+    /// that become empty are pruned. All other event variants are ignored --
+    /// pg's only inbound signal is a member's departure.
+    ///
+    /// No substrate op is performed: a fired monitor is already consumed at the
+    /// substrate (OTP delivers the DOWN and drops the monitor), so there is
+    /// nothing to demonitor.
+    pub fn handle_event(&mut self, event: SubstrateEvent) -> Result<(), SubErr<S>> {
+        if let SubstrateEvent::MonitorDown { ref_, .. } = event {
+            self.on_monitor_down(ref_);
         }
-        // All other events are silently ignored by the pg host.
-        Ok(())
-    }
-
-    /// Process `NodeEvent`s produced by `Node::poll`.
-    ///
-    /// Convenience no-op wrapper. The host's signals flow through its
-    /// mailbox (`MonitorDown` events); node-level events are not actioned.
-    pub fn handle_node_events(
-        &mut self,
-        events: &[NodeEvent],
-        _node: &mut Node,
-    ) -> Result<(), PgHostError> {
-        let _ = events;
         Ok(())
     }
 
@@ -343,9 +343,12 @@ impl PgHost {
     /// Verify that `pid`'s node matches this node's name.
     ///
     /// OTP enforces local-only pids in join/leave operations. We mirror this
-    /// by comparing the pid's node atom string against our node name string.
-    fn ensure_local(&self, node: &Node, pid: &Pid) -> Result<(), PgHostError> {
-        if pid.node().as_str() != node.name().as_str() {
+    /// by comparing the pid's node atom against the host's own pid's node atom
+    /// -- the host's pid was allocated by the substrate, so its node atom *is*
+    /// this node's name (no separate node-name accessor on the substrate is
+    /// needed).
+    fn ensure_local(&self, pid: &Pid) -> Result<(), SubErr<S>> {
+        if pid.node() != self.self_pid.node() {
             return Err(PgHostError::PidNotLocal);
         }
         Ok(())
@@ -356,26 +359,31 @@ impl PgHost {
     /// Pids that join multiple times or multiple groups reuse the same monitor
     /// reference. This avoids a `MonitorDown` storm for a pid that is in many
     /// groups.
-    fn ensure_monitored(&mut self, node: &mut Node, pid: Pid) -> Result<(), PgHostError> {
+    fn ensure_monitored(&mut self, substrate: &mut S, pid: Pid) -> Result<(), SubErr<S>> {
         if self.pid_to_ref.contains_key(&pid) {
             return Ok(());
         }
-        let ref_ = node.monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))?;
+        let ref_ = substrate
+            .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
+            .map_err(PgHostError::Substrate)?;
         self.monitor_map.insert(ref_.clone(), pid.clone());
         self.pid_to_ref.insert(pid, ref_);
         Ok(())
     }
 
     /// Remove the monitor for `pid` (if any) and clean up index maps.
-    fn remove_monitor(&mut self, node: &mut Node, pid: &Pid) {
+    fn remove_monitor(&mut self, substrate: &mut S, pid: &Pid) {
         if let Some(ref_) = self.pid_to_ref.remove(pid) {
             self.monitor_map.remove(&ref_);
-            let _ = node.demonitor(self.self_pid.clone(), ref_);
+            let _ = substrate.demonitor(self.self_pid.clone(), ref_);
         }
     }
 
     /// React to a `MonitorDown` event: remove the exiting pid from all groups.
-    fn on_monitor_down(&mut self, ref_: Ref, node: &mut Node) {
+    ///
+    /// The monitor that fired is already consumed at the substrate, so this
+    /// only cleans up the host's own index maps and group membership.
+    fn on_monitor_down(&mut self, ref_: Ref) {
         let pid = match self.monitor_map.remove(&ref_) {
             Some(p) => p,
             None => return, // stale monitor; ignore
@@ -387,19 +395,30 @@ impl PgHost {
             entry.members.retain(|p| p != &pid);
             !entry.members.is_empty()
         });
-
-        // Suppress the demonitor message (already fired); no node.demonitor call
-        // needed here since the monitor fired naturally.
-        let _ = node;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Term helper for the shutdown exit reason (kept for future peer-broadcast use).
+// Concrete blocking convenience driver (`impl PgHost<Node>`).
+//
+// The only `Node`-specific surface: the mailbox-event entry point that maps a
+// concrete `MailboxEvent` onto the substrate-neutral `handle_event`. A foreign
+// substrate produces `SubstrateEvent`s directly and calls `handle_event`.
 // ---------------------------------------------------------------------------
 
-/// Build the `normal` exit reason atom.
-#[allow(dead_code)]
-pub(crate) fn normal_term() -> Term {
-    Term::Atom(erly_symbols::Atom::from_utf8(b"normal").expect("static atom"))
+use erly_node_blocking::{MailboxEvent, Node, NodeError};
+
+impl PgHost<Node> {
+    /// Process a single mailbox event from the host's own mailbox.
+    ///
+    /// The blocking consumer calls this in their poll loop after draining the
+    /// mailbox. It converts the concrete [`MailboxEvent`] into a
+    /// [`SubstrateEvent`] (via the `From` bridge in `erly-node-blocking`) and
+    /// threads it through the substrate-neutral [`handle_event`](Self::handle_event).
+    pub fn handle_mailbox_event(
+        &mut self,
+        event: MailboxEvent,
+    ) -> Result<(), PgHostError<NodeError>> {
+        self.handle_event(SubstrateEvent::from(event))
+    }
 }

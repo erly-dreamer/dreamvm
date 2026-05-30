@@ -96,7 +96,7 @@ fn stale_ref(node: &mut Node) -> Ref {
 #[test]
 fn join_adds_pid_to_group() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let pid = node.local_pid();
     pg.join(&mut node, group("workers"), pid.clone())
@@ -108,7 +108,7 @@ fn join_adds_pid_to_group() {
 #[test]
 fn which_groups_lists_non_empty_groups() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let pid1 = node.local_pid();
     let pid2 = node.local_pid();
@@ -123,14 +123,14 @@ fn which_groups_lists_non_empty_groups() {
 #[test]
 fn get_local_members_returns_empty_for_unknown_group() {
     let mut node = test_node();
-    let pg = PgHost::with_node(&mut node, scope());
+    let pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
     assert!(pg.get_local_members(&group("no_such_group")).is_empty());
 }
 
 #[test]
 fn get_members_matches_get_local_members() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let pid = node.local_pid();
     pg.join(&mut node, group("workers"), pid).expect("join ok");
@@ -148,7 +148,7 @@ fn get_members_matches_get_local_members() {
 #[test]
 fn multi_join_increments_membership() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let pid = node.local_pid();
     pg.join(&mut node, group("workers"), pid.clone())
@@ -169,7 +169,7 @@ fn multi_join_increments_membership() {
 #[test]
 fn leave_removes_one_occurrence() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let pid = node.local_pid();
     pg.join(&mut node, group("workers"), pid.clone())
@@ -189,7 +189,7 @@ fn leave_removes_one_occurrence() {
 #[test]
 fn leave_final_occurrence_removes_group() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let pid = node.local_pid();
     pg.join(&mut node, group("workers"), pid.clone())
@@ -204,7 +204,7 @@ fn leave_final_occurrence_removes_group() {
 #[test]
 fn leave_not_joined_error() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let pid = node.local_pid();
     let result = pg.leave(&mut node, &group("workers"), &pid);
@@ -221,7 +221,7 @@ fn leave_not_joined_error() {
 #[test]
 fn join_many_adds_all_pids() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let p1 = node.local_pid();
     let p2 = node.local_pid();
@@ -244,7 +244,7 @@ fn join_many_adds_all_pids() {
 #[test]
 fn leave_many_returns_not_joined_when_all_absent() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let p1 = node.local_pid();
     let p2 = node.local_pid();
@@ -259,7 +259,7 @@ fn leave_many_returns_not_joined_when_all_absent() {
 #[test]
 fn leave_many_returns_ok_when_at_least_one_removed() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let p1 = node.local_pid();
     let p2 = node.local_pid();
@@ -281,7 +281,7 @@ fn leave_many_mixed_local_remote_is_atomic() {
     // any ETS write (pg.erl:260-261). We must validate all pids upfront
     // before mutating any group state.
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let local_pid = node.local_pid();
     pg.join(&mut node, group("workers"), local_pid.clone())
@@ -316,7 +316,7 @@ fn leave_many_mixed_local_remote_is_atomic() {
 #[test]
 fn monitor_down_removes_pid_from_all_groups() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     // Allocate a pid and subscribe a mailbox for it so that node.exit()
     // goes through the full dispatch path (dispatch_exit_to_local checks
@@ -335,8 +335,7 @@ fn monitor_down_removes_pid_from_all_groups() {
 
     // Drain and process events from PgHost's mailbox.
     while let Ok(Some(event)) = pg.mailbox().try_recv() {
-        pg.handle_mailbox_event(event, &mut node)
-            .expect("handle ok");
+        pg.handle_mailbox_event(event).expect("handle ok");
     }
 
     // After MonitorDown, pid is removed from both groups.
@@ -354,12 +353,12 @@ fn monitor_down_removes_pid_from_all_groups() {
 #[test]
 fn stale_monitor_down_ref_is_silently_ignored() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     let stale = stale_ref(&mut node);
     let event = monitor_down(stale);
     // Should not panic or return an error.
-    pg.handle_mailbox_event(event, &mut node)
+    pg.handle_mailbox_event(event)
         .expect("stale monitor down ignored");
 }
 
@@ -370,7 +369,7 @@ fn stale_monitor_down_ref_is_silently_ignored() {
 #[test]
 fn join_rejects_non_local_pid() {
     let mut node = test_node();
-    let mut pg = PgHost::with_node(&mut node, scope());
+    let mut pg = PgHost::with_substrate(&mut node, scope()).expect("host spawns");
 
     // Fabricate a pid with a different node name.
     let remote_node = atom("other@127.0.0.1");
@@ -390,6 +389,6 @@ fn join_rejects_non_local_pid() {
 #[test]
 fn scope_name_accessor() {
     let mut node = test_node();
-    let pg = PgHost::with_node(&mut node, atom("my_scope"));
+    let pg = PgHost::with_substrate(&mut node, atom("my_scope")).expect("host spawns");
     assert_eq!(pg.scope().as_str(), "my_scope");
 }

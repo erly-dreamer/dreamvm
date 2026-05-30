@@ -4,14 +4,17 @@ use erly_symbols::Atom;
 
 /// Errors returned by [`PgHost`](crate::PgHost) operations.
 ///
-/// All operations that can fail (join, leave, members queries) return this
-/// type. The `Node` variant wraps underlying node-level failures; other
-/// variants are host-logic errors that do not require a node interaction.
+/// Generic over the substrate's error `E` (`NodeSubstrate::Error`, ADR 0034):
+/// the blocking driver (`S = Node`) gets `PgHostError<NodeError>`; a foreign
+/// substrate gets `PgHostError<its own error>`. The typed substrate error is
+/// preserved as the source, not stringified (resilience: keep the typed source
+/// chain).
 #[derive(Debug, thiserror::Error)]
-pub enum PgHostError {
-    /// A `Node` operation failed (pid allocation, mailbox, monitor).
-    #[error("node error: {0}")]
-    Node(#[from] erly_node_blocking::NodeError),
+pub enum PgHostError<E> {
+    /// The underlying substrate operation failed (spawn / monitor / demonitor).
+    /// The typed substrate error is the source.
+    #[error("substrate error")]
+    Substrate(#[source] E),
 
     /// A pid passed to `join` or `leave` is not local to this node.
     ///

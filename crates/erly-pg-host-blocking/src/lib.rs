@@ -1,9 +1,12 @@
-//! Local pg scope participant hosted by `erly-node-blocking`.
+//! Local pg scope participant, generic over the
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (ADR 0034).
 //!
 //! A [`PgHost`] tracks process-group memberships on the local node,
-//! monitors member pids via `Node::monitor`, and automatically removes a
-//! pid from all its groups when the pid exits (matching OTP's monitor-based
-//! departure detection in `pg.erl`).
+//! monitors member pids via the substrate's `monitor` op, and automatically
+//! removes a pid from all its groups when the pid exits (matching OTP's
+//! monitor-based departure detection in `pg.erl`). The same host logic serves
+//! `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own cooperative
+//! scheduler (e.g. DREAM).
 //!
 //! # Scope
 //!
@@ -42,7 +45,7 @@
 //! fn group_atom() -> Atom { Atom::from_utf8(b"workers").unwrap() }
 //!
 //! let mut node = Node::start(config)?;
-//! let mut pg = PgHost::with_node(&mut node, scope_atom());
+//! let mut pg = PgHost::with_substrate(&mut node, scope_atom())?;
 //!
 //! // Join a local pid.
 //! let (local_pid, _mb) = node.spawn_local_named(group_atom(), opts)?;
@@ -52,7 +55,7 @@
 //! loop {
 //!     let _events = node.poll(std::time::Duration::from_millis(10));
 //!     while let Ok(Some(event)) = pg.mailbox().try_recv() {
-//!         pg.handle_mailbox_event(event, &mut node)?;
+//!         pg.handle_mailbox_event(event)?;
 //!     }
 //! }
 //! ```
@@ -62,8 +65,9 @@
 //! Requires OTP 23+ (the pg module shipped in OTP 23 as the replacement for
 //! `pg2`). Peer-OTP range is pinned in `docs/crates/erly-pg-host-blocking.md`.
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends on
-//! `erly-node-blocking` (layer 7). See
+//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Generic over
+//! `erly-node-substrate` (layer 6); depends on `erly-node-blocking` (layer 7)
+//! only for the concrete blocking `handle_mailbox_event` convenience. See
 //! `docs/crates/erly-pg-host-blocking.md` for full scope.
 
 #![forbid(unsafe_code)]

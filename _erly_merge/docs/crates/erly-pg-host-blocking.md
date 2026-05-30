@@ -15,12 +15,17 @@
 > concrete type. Pre-1.0 there is no backcompat cost to doing this right
 > now. See ADR 0034.
 >
-> **Retrofit (already-built crate).** This host already landed bound to a
-> concrete Node (first consumer: DREAM v0.5). It is one of the
-> already-built hosts ADR 0034 names for re-targeting onto
-> `NodeSubstrate` as part of the Wave-5-prerequisite seam work; the
-> re-target is mechanical (lift the `&Node` calls onto
-> `&mut impl NodeSubstrate`) and must land before the `ready` flip.
+> **Retrofit -- DONE.** This host was re-targeted from a concrete `&mut Node`
+> onto `&mut impl NodeSubstrate` (`PgHost<S: NodeSubstrate>`,
+> `PgHostError<E>`). It **forced no new trait or `SubstrateEvent` extension**:
+> local-pid enforcement compares an incoming pid's node against the host's own
+> substrate-allocated pid's node (`self_pid.node()`), so no node-name accessor
+> was added to the seam; and a fired monitor is consumed at the substrate, so
+> the `MonitorDown` handler performs no substrate op. Like the supervisor host,
+> the pg host composes only the existing seam -- a second positive signal for
+> the trait surface. Cross-substrate proof: `tests/cross_substrate.rs` runs
+> join / monitor-down departure / local-pid enforcement over the spike's
+> foreign `StubSubstrate`.
 
 **Purpose:** Local pg scope participant hosted by `erly-node-blocking`. A
 `PgHost` tracks process-group memberships on the local node, monitors member
@@ -39,22 +44,25 @@ the peer-broadcast path is deferred (see Out of scope below).
 
 ### In scope
 
-- `PgHost::with_node(&mut Node, scope_name: Atom) -> Self`
-  -- constructs the host, allocating a local pid and a trap-exit-false
-  mailbox for `MonitorDown` delivery.
+- `PgHost::with_substrate(&mut impl NodeSubstrate, scope_name: Atom)
+  -> Result<Self, PgHostError<S::Error>>`
+  -- constructs the host, spawning a local pid with a trap-exit-false
+  mailbox for `MonitorDown` delivery via the substrate's `spawn_local`.
+  Fallible for a foreign substrate; infallible for `erly-node-blocking`'s
+  `Node`.
 - `PgHost::scope() -> &Atom` -- returns the scope name.
-- `PgHost::mailbox(&mut self) -> &mut Mailbox` -- returns the host's
+- `PgHost::mailbox(&mut self) -> &mut S::Mailbox` -- returns the host's
   mailbox so the consumer can drain pending events manually.
-- `join(node, group: Atom, pid: Pid) -> Result<(), PgHostError>`
+- `join(substrate, group: Atom, pid: Pid) -> Result<(), PgHostError<S::Error>>`
   -- add one local pid to a group. Enforces `node(Pid) == node()` per
   `pg.erl::ensure_local/1`. Establishes a monitor on first join of a pid.
-- `join_many(node, group: Atom, pids: Vec<Pid>) -> Result<(), PgHostError>`
+- `join_many(substrate, group: Atom, pids: Vec<Pid>) -> Result<(), PgHostError<S::Error>>`
   -- add multiple local pids to a group in one call.
-- `leave(node, group: &Atom, pid: &Pid) -> Result<(), PgHostError>`
+- `leave(substrate, group: &Atom, pid: &Pid) -> Result<(), PgHostError<S::Error>>`
   -- remove one occurrence of `pid` from `group`. Returns
   `Err(PgHostError::NotJoined)` if the pid is not a member. Removes the
   monitor when the pid has no remaining group memberships.
-- `leave_many(node, group: &Atom, pids: &[Pid]) -> Result<(), PgHostError>`
+- `leave_many(substrate, group: &Atom, pids: &[Pid]) -> Result<(), PgHostError<S::Error>>`
   -- remove multiple pids; returns `NotJoined` only when none were removed
   (mirrors OTP's `leave/3` list-path semantics in `pg.erl` lines 258-267).
   Two-pass: all pids are validated via `ensure_local` before any state
@@ -75,12 +83,23 @@ the peer-broadcast path is deferred (see Out of scope below).
   `--` operator, which removes one occurrence per element in the right
   operand, so `[p,p,p] -- [p] = [p,p]`). OTP `pg.erl` multi-join
   semantics are consistent across the supported range.
-- `handle_mailbox_event(MailboxEvent, &mut Node) -> Result<(), PgHostError>`
-  -- consumer drives the host from their poll loop; handles `MonitorDown`
-  events (automatic pid removal on exit).
-- `handle_node_events(&[NodeEvent], &mut Node) -> Result<(), PgHostError>`
-  -- no-op convenience wrapper; pg signals flow through the mailbox.
-- `PgHostError`: `Node`, `PidNotLocal`, `NotJoined`.
+- `handle_event(SubstrateEvent) -> Result<(), PgHostError<S::Error>>`
+  -- substrate-neutral event handler; a foreign driver (DREAM) feeds
+  `SubstrateEvent`s directly. Handles `MonitorDown` (automatic pid removal on
+  exit); ignores all other variants. Performs no substrate op (a fired monitor
+  is already consumed at the substrate).
+- `handle_mailbox_event(MailboxEvent) -> Result<(), PgHostError<NodeError>>`
+  (concrete `impl PgHost<Node>`) -- blocking convenience: converts a
+  `MailboxEvent` to a `SubstrateEvent` (via the `From` bridge in
+  `erly-node-blocking`) and delegates to `handle_event`. The consumer drains
+  the mailbox and calls this from their poll loop.
+- `PgHostError<E>`: `Substrate(#[source] E)`, `PidNotLocal`, `NotJoined`.
+
+The earlier no-op `handle_node_events(&[NodeEvent], &mut Node)` was dropped in
+the seam retrofit: it took concrete `erly-node-blocking` types, did nothing
+(pg reacts only to `MonitorDown` via its mailbox), and has no substrate-neutral
+analogue (node up/down now arrive as `SubstrateEvent` variants the pg host
+ignores).
 
 ### Out of scope
 
@@ -138,20 +157,23 @@ groups.
 
 ### Local-pid enforcement
 
-`join` and `join_many` reject pids whose node atom does not match this
-node's name (compare `.as_str()` of each). This mirrors OTP
-`pg.erl::ensure_local/1` which checks `node(Pid) =:= node()`.
+`join` and `join_many` reject pids whose node atom does not match the host's
+own pid's node atom. The host's pid was allocated by the substrate, so its node
+atom *is* this node's name -- this is what lets the seam stay node-name-accessor
+free. Mirrors OTP `pg.erl::ensure_local/1` which checks `node(Pid) =:= node()`.
 
 ### Drive loop integration
 
-`PgHost` is `!Send` (it holds a `Node`-issued `Mailbox`). The consumer
-drives the host in the same thread as the `Node`:
+The generic `PgHost<S>` is driven by feeding `SubstrateEvent`s into
+`handle_event`. On the concrete blocking `Node` (which yields a `!Send`
+`Mailbox`), the consumer drains the mailbox in the same thread as the `Node`
+and uses the `handle_mailbox_event` convenience:
 
 ```rust
 loop {
     let _events = node.poll(timeout);
     while let Ok(Some(event)) = pg.mailbox().try_recv() {
-        pg.handle_mailbox_event(event, &mut node)?;
+        pg.handle_mailbox_event(event)?;
     }
 }
 ```
@@ -170,13 +192,16 @@ member count, which is acceptable at this scale.
 
 | Crate | Layer | Role |
 |-------|-------|------|
-| `erly-node-blocking` | 7 | Node substrate: pid allocation, mailbox, monitor, exit |
+| `erly-node-substrate` | 6 | The `NodeSubstrate` seam: trait, `SpawnOptions`, `SubstrateEvent` |
+| `erly-node-blocking` | 7 | Concrete blocking driver: `MailboxEvent` -> `SubstrateEvent` bridge for `handle_mailbox_event` |
 | `erly-symbols` | 1 | `Atom`, `Pid`, `Ref`, `MonitorTarget` |
-| `erly-etf` | 2 | `Term` (exit reasons, future message terms) |
 | `thiserror` | -- | error derive |
 
 Dev: `erly-epmd-blocking` (test `NodeConfig` construction),
-`erly-otp-harness` (available for future live tests).
+`erly-otp-harness` (available for future live tests),
+`erly-node-substrate-spike` (foreign `StubSubstrate` for the
+cross-substrate test), `erly-etf` (`Term` to build monitor-down
+event fixtures in tests).
 
 ---
 
@@ -203,3 +228,16 @@ Dev: `erly-epmd-blocking` (test `NodeConfig` construction),
 - `stale_monitor_down_ref_is_silently_ignored` -- unknown ref ignored.
 - `join_rejects_non_local_pid` -- remote pid rejected with `PidNotLocal`.
 - `scope_name_accessor` -- `scope()` returns the configured atom.
+
+`tests/cross_substrate.rs` -- 3 tests proving the membership logic runs
+unchanged over the spike's foreign `StubSubstrate` (the DREAM shape in
+miniature, ADR 0034):
+
+- `monitor_down_removes_member_over_foreign_substrate` -- join to two groups,
+  feed the awaited `MonitorDown` (ref sourced from the stub's recorded
+  monitor), assert removal from both groups + empty-group pruning.
+- `local_pid_enforcement_over_foreign_substrate` -- a pid minted under a
+  different node atom is rejected with `PidNotLocal` (proving the
+  `self_pid.node()` locality check works with no node-name accessor).
+- `stale_monitor_down_ignored_over_foreign_substrate` -- an unknown ref is a
+  silent no-op.
