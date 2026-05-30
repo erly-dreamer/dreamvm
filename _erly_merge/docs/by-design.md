@@ -803,6 +803,62 @@ they differ only in their I/O driver. Most code lives once.
 
 Detail in ADR 0028.
 
+## Why isn't the OTP process semantics shared between `erly-node-blocking` and `erly-node-tokio` (a `NodeSubstrate` "rules-core")?
+
+`erly-node-blocking`, `erly-node-tokio`, and the DREAM VM each
+implement the OTP exit / link / monitor / `trap_exit` rules
+independently. Why not lift the shared decision logic into one
+sans-io "process rules core" the way `erly-symbols` centralises
+identity types (ADR 0004)?
+
+**Answer.** The *rule* (trap exits become `{'EXIT', From,
+Reason}` messages, else the process terminates; `kill` is
+untrappable and rewrites to `killed`; a direct `normal` to a
+non-trapping process is ignored; exits cascade through links;
+`DOWN` fires to monitors) is a thin predicate. The volume around
+it -- what "deliver" and "terminate" actually *mean* -- is
+inseparable from each substrate's representation. A kill is
+dropping an mpsc sender (`erly-node-tokio`), killing a `VecDeque`
+slot and emitting a `SubscriptionKilled` event
+(`erly-node-blocking`), or mutating a VM `ProcessStatus`, pushing
+onto a typed signal queue, and queuing a scheduler wakeup against
+a per-process heap with a reduction budget (DREAM's
+`dreamvm-process`). A shared core would need a state-view trait it
+reads through plus an effect enum each substrate interprets; that
+interface is as large as the logic it shares, and every consumer
+pays a translation cost. That is precisely the costume the
+simplicity discipline rejects ("abstraction earns its place;
+single-user abstraction is a costume").
+
+The convergence point is the `NodeSubstrate` trait (ADR 0034),
+not a rules-core. The trait abstracts exactly the surface where
+three deliberately-different process substrates agree -- the
+non-blocking op set -- and lets the representation below it
+diverge. DREAM, the genuinely-different third implementor (a full
+BEAM VM, not a node facade), confirms this: it hand-rolls its own
+OTP semantics and converges with erly through `NodeSubstrate`, not
+through shared rule code. **The non-shareability of the rules is
+the evidence the seam is cut in the right place, not a defect to
+refactor away.** A counter-attempt to extract the effects-core was
+researched against the real DREAM code and explicitly declined.
+
+Because the rules cannot be unified, the guard against the
+implementations drifting is a cross-substrate *behavioural
+differential* (drive identical scenarios through each `impl
+NodeSubstrate`, assert identical observable outcomes) -- not a
+shared core. A real drift bug (a non-trapping process linked to
+one exiting `normal` being wrongly killed) shipped this cycle and
+was caught only by fresh-eyes review; that differential closes the
+class. Tracked in `plan.md`.
+
+The pure leaf data structures with no behaviour (`LinkRegistry`,
+`NamedProcessRegistry`, `NodeDownReason`, `decode_spawn_opts`) are
+a separate, smaller question: byte-near-identical between the two
+erly nodes, they may be deduplicated under identity-once when that
+code is next touched. DREAM does not share them either (its own
+pid generator, per-process link sets), so even that dedup is a
+two-sibling tidy-up, not an architectural move.
+
 ## Why is `erly-cluster-fanout::partition_view` snapshot-based, not subscription-based?
 
 OTP exposes `net_kernel:monitor_nodes/1` for live partition

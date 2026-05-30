@@ -127,6 +127,47 @@ carried-forward follow-ups + the wave buildout).
 ### Discovered follow-ups (investigate; pursue if they improve the design)
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
 Per-crate detail lands in the relevant scope doc when each is picked up.
+- **Cross-substrate behavioural differential (top design follow-up).** The OTP
+  exit/link/monitor/trap_exit rules cannot be shared across `erly-node-blocking`,
+  `erly-node-tokio`, and DREAM (the rules are inseparable from each substrate's
+  representation; the effects-core extraction was researched against the real
+  DREAM code and DECLINED -- see `by-design.md` "Why isn't the OTP process
+  semantics shared..."). The only guard against the implementations drifting is a
+  differential: drive identical scenarios through each `impl NodeSubstrate` and
+  assert identical observable outcomes. **Forcing function:** the `normal`-from-
+  link drift bug shipped this cycle and was caught only by review. Extend the
+  spike's `differential.rs` (today: identity/registry ops over blocking + stub)
+  to exit/link/monitor/terminate, add the tokio node as a subject, and author the
+  scenarios as a reusable conformance battery (the executable spec of
+  `NodeSubstrate`) so DREAM can drive it against its own impl post-v0.5. Graduate
+  it out of the `-spike` crate. The pure leaf data structures (`LinkRegistry`,
+  `NamedProcessRegistry`, `NodeDownReason`, `decode_spawn_opts`) are a separate
+  two-sibling identity-once tidy-up, do-when-touching, no forcing function.
+- **`Node::exit` exit-reason gaps -- two distinct bugs, OTP-source-verified.**
+  The local-pid branch of `NodeCore::exit` switches only on `trap_exit`. Two gaps,
+  with DIFFERENT blast radius (verified against `bif.c::send_exit_signal_bif`:1751
+  `exit2_suicide` + `erl_proc_sig_queue.c`:4758-4769):
+  - **`kill` (tokio-only -- a DRIFT bug).** `erly-node-tokio`'s `Node::exit`
+    (core.rs:816-840) does NOT bypass `trap_exit` for `kill` (kill is untrappable)
+    and does NOT rewrite `kill` -> `killed`. `erly-node-blocking`'s
+    `dispatch_exit_to_local` and tokio's OWN `deliver_inbound_exit` both handle it.
+    So tokio's local exit diverges from its inbound exit and from the blocking
+    sibling. A cross-substrate differential catches this (the impls disagree).
+  - **`normal` to a non-trapping process (BOTH nodes -- a SHARED bug).**
+    `exit(Pid, normal)` to a non-trapping process that is not the sender itself is
+    IGNORED in OTP (`normal_kills` is set only for the self-exit case,
+    `c_p->common.id == id`; otherwise `erl_proc_sig_queue.c:4758` ignores it). Both
+    `erly-node-tokio`'s `Node::exit` AND `erly-node-blocking`'s
+    `dispatch_exit_to_local` (the `from_link=false` path) wrongly KILL the process.
+    Only tokio's `deliver_inbound_exit` ignores it correctly. Because both siblings
+    agree on the wrong answer, a cross-substrate differential would PASS while both
+    are wrong -- this class is caught only by an OTP oracle (realotp probe), not by
+    the sibling differential. A sharp reminder that the cross-substrate differential
+    guards DRIFT, not SHARED bugs; the OTP oracle is still required.
+  Both gaps are latent (erpc sends tuple reasons, never `kill`/`normal`). **Fix
+  shape:** route all local exit-signal delivery through one helper that implements
+  the full kill/normal/trap rules (the logic tokio's `deliver_inbound_exit` already
+  has, parameterised by `from`); apply to both nodes. Failing realotp probe first.
 - **`erly-node-blocking` scope-doc "anticipated Wave-5 gaps" section is stale.**
   The spawn-API rewrite landed (the doc now matches the event model). Residual:
   a "future API extensions surfacing during the Wave-5 host-tier-1 buildout"

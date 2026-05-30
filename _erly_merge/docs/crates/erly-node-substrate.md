@@ -397,6 +397,24 @@ implementors and the de-risking spike (ADR 0034):
   surface to differentially test. The wire fidelity lives in the Node
   crates and the codec crates beneath them.
 
+### Planned: a cross-substrate behavioural differential (the conformance suite)
+
+The OTP process rules (exit / link / monitor / `trap_exit`) are implemented
+independently by every `NodeSubstrate` implementor and are deliberately NOT
+shared -- extracting an effects-core was researched against the real DREAM VM
+and declined (the rules are inseparable from each substrate's representation;
+see `docs/by-design.md` "Why isn't the OTP process semantics shared between
+`erly-node-blocking` and `erly-node-tokio`"). Because the rules cannot be
+unified, the conformance mechanism for the family is a *behavioural
+differential*: drive an identical scenario battery through each `impl
+NodeSubstrate` and assert identical observable outcomes. This is the executable
+spec of the trait, and the only structural guard against the implementations
+drifting (a `normal`-from-link drift bug already shipped on the tokio side and
+was caught only by review). The differential is the top design follow-up in
+`plan.md`: extend the spike's `differential.rs` to the exit/link/monitor surface,
+add the tokio node as a subject, factor the scenarios as a reusable battery so
+DREAM can run them post-v0.5, and graduate it out of the `-spike` crate.
+
 ## Runtime stance
 
 Sans-io. No threads, no async executor, no I/O handles. A pure
