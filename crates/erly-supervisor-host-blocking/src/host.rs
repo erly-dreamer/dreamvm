@@ -821,6 +821,11 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
 
     /// Remove and return the exit reason of a buffered `MonitorDown` matching
     /// `mon_ref`, if one is queued in `pending_redispatch`.
+    ///
+    /// Only ref-matched `MonitorDown` events are drainable here. `pending_redispatch`
+    /// may also hold `Exit` events, but those are not monitor-ref-correlated (the
+    /// supervisor awaits a child strictly by its monitor ref), so they stay
+    /// buffered for ordinary replay between sequences.
     fn take_buffered_down(&mut self, mon_ref: &Ref) -> Option<Term> {
         let pos = self.pending_redispatch.iter().position(
             |e| matches!(e, SubstrateEvent::MonitorDown { ref_, .. } if ref_ == mon_ref),

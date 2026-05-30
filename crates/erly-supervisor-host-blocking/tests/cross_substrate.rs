@@ -407,6 +407,16 @@ fn mutating_ops_rejected_mid_termination_over_foreign_substrate() {
         sup.drive_retries(&mut stub),
         Err(SupervisorHostError::TerminationInProgress)
     ));
+    // `start_dynamic_child` too: the idle guard runs before the strategy check,
+    // so it reports TerminationInProgress (not SimpleOneForOneRequiresDynamic)
+    // while a sequence is in flight.
+    assert!(matches!(
+        sup.start_dynamic_child(
+            &mut stub,
+            spec("d", Arc::clone(&starts), Shutdown::BrutalKill)
+        ),
+        Err(SupervisorHostError::TerminationInProgress)
+    ));
 
     // Once the sequence completes, mutating ops work again.
     drain_pending_downs(&mut sup, &mut stub);
