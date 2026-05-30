@@ -3,7 +3,8 @@
 use erly_etf::Term;
 use erly_symbols::{NodeName, Pid, Ref};
 
-use crate::value_types::GenCallEnvelope;
+use crate::system::SystemMessage;
+use crate::value_types::{GenCallEnvelope, GenCallTag};
 
 /// An event the consumer's drive loop produces and feeds into a host's
 /// event handler.
@@ -39,6 +40,22 @@ pub enum SubstrateEvent {
     GenCall {
         /// The decoded envelope; reply via `reply_gen_call`.
         envelope: GenCallEnvelope,
+    },
+    /// A decoded `sys`-protocol message arrived for this process.
+    ///
+    /// The sys-protocol inbound, mirroring `erly-node-blocking`'s
+    /// `MailboxEvent::SysCall`. Wire shape `{system, {FromPid, Tag}, Request}`
+    /// per `sys.erl:748-758`. Reply via
+    /// [`reply_gen_call`](crate::NodeSubstrate::reply_gen_call) with a
+    /// [`GenCallEnvelope`] reconstructed from `from_pid` and `tag` (the sys and
+    /// gen_call reply tags share the same wire shape).
+    SysCall {
+        /// The caller's pid.
+        from_pid: Pid,
+        /// The reply tag (same shape as gen_call tags).
+        tag: GenCallTag,
+        /// The decoded sys message.
+        message: SystemMessage,
     },
     /// A peer node came up (the substrate established a connection).
     NodeUp(NodeName),

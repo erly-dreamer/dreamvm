@@ -31,9 +31,11 @@
 mod event;
 mod options;
 mod substrate;
+mod system;
 mod value_types;
 
 pub use event::SubstrateEvent;
 pub use options::SpawnOptions;
 pub use substrate::NodeSubstrate;
+pub use system::SystemMessage;
 pub use value_types::{GenCallEnvelope, GenCallTag, LinkTarget, SendTarget};
