@@ -153,11 +153,28 @@ template-propagated classes surface; prune ones that stop recurring.
    `dbg-lifecycle-{process,ip-port}-tracer.erl`). Re-sweep when a batch
    of new OTP-cited crates lands.
 
+8. **Backlog grooming.** Walk `docs/process/backlog.md` and keep it from
+   becoming a graveyard -- the failure mode every backlog doc has. For each
+   entry: is it **done** (close it -- delete, the git log is the record)?
+   **stale** (the premise changed, or it was a speculative "investigate if it
+   improves" note nobody committed to -- delete it; an uncommitted musing is
+   noise, not backlog)? **ripe** (its trigger fired, or it is now the highest
+   -value next thing -- promote it toward `plan.md` *Now*)? Force the question
+   on anything parked across multiple audits with no movement and no trigger:
+   it is either honestly out-of-domain (state that and drop it) or it gets
+   scheduled. Also confirm the survey pointers still resolve -- a per-crate
+   pointer whose scope-doc *Deferred* entry was removed (because the work
+   landed) is itself a "done, close it" finding. This axis is what makes the
+   `plan.md` / `backlog.md` / scope-doc split hold over time; without it the
+   queue just grows in a different file.
+
 ## Routing findings
 
 Findings go through the same routing as `loop.md` step 6: bugs /
 surprises -> `plan.md` *Recent discoveries*; in-domain gaps -> the
-crate scope doc's must-build (or `plan.md` *Now*); discipline drift ->
-the relevant `stewardship/` doc; new ideas -> *Open questions*. When a
-sweep fixes one instance of a class, it fixes (or files) the siblings
-in the same pass -- that is the entire point.
+crate scope doc's must-build; cross-cutting queued work -> `backlog.md`;
+per-crate queued work -> the crate scope doc's *Deferred* (with a survey
+pointer in `backlog.md`); discipline drift -> the relevant `stewardship/`
+doc; genuinely-undecided -> `plan.md` *Open questions*. When a sweep fixes
+one instance of a class, it fixes (or files) the siblings in the same pass
+-- that is the entire point.

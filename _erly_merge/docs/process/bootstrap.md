@@ -88,6 +88,9 @@ Required:
   questions, routing table.
 - `docs/process/plan.md` -- current state, *Now* / *Up next* /
   *Recent discoveries* / *Open questions*.
+- `docs/process/backlog.md` -- the durable queue behind *Now*
+  (cross-cutting work + per-crate survey pointers). Consulted when
+  choosing the next item, not needed for orientation.
 
 Design context:
 

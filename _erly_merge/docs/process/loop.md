@@ -9,7 +9,9 @@ Target: <=200 lines. Content over budget is a smell, not a victory.
 
 1. **Read context.** This file, `plan.md`, and any scope doc for
    the crate at hand. (Project-wide bootstrap is auto-loaded by
-   the harness; you do not need to fetch it manually.)
+   the harness; you do not need to fetch it manually.) `backlog.md`
+   is consulted only when *Now* completes and you are choosing the
+   next item -- not every iteration.
 2. **Identify Now.** Find the *Now* item in `plan.md`. Confirm its
    definition of done.
 3. **Do the work.** Follow project disciplines (sans-io, layered,
@@ -22,7 +24,9 @@ Target: <=200 lines. Content over budget is a smell, not a victory.
    (see step 6 routing table).
 7. **Commit.** Work and plan update together.
 8. **Repeat.** Return to step 2. If the *Now* item is complete,
-   update `plan.md` and advance to the next item. If the session
+   update `plan.md` (move the chunk to *Last completed*) and pull
+   the next item -- from *Up next*, or the top-ranked item in
+   `backlog.md` that fits the moment -- into *Now*. If the session
    has run long or your understanding of the current task has
    faded, return to step 1 and re-ground before continuing.
 
@@ -184,11 +188,10 @@ Phase-boundary findings go through the same routing.
 ## Anti-rot
 
 - **Length budget.** loop.md targets <=200 lines; plan.md targets
-  <=250. If a doc is approaching budget, prune before adding.
-  The budget is a guardrail against using these docs as dumping
-  grounds for long/neverending lists, not a hard ceiling on
-  detail. Losing genuinely useful detail to make a number is the
-  wrong trade.
+  <=250. Queued work that would bloat `plan.md` goes to `backlog.md`
+  (cross-cutting) or a crate scope doc (per-crate), not pruned away
+  -- the budget separates the rolling plan from the durable queue.
+  `backlog.md` has no line budget; the periodic audit grooms it.
 - **Stale plan = stop.** A stale plan is worse than no plan.
   Reconcile first; do not work against it.
 - **Routine answers = skipping.** If reflection answers start
