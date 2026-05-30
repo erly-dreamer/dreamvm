@@ -23,7 +23,7 @@ use erly_node_blocking::{
     GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeEvent, NodeMode,
 };
 use erly_node_substrate::{SpawnMfa, SpawnOpts, SpawnRequest, SubstrateEvent};
-use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
+use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use erly_erpc_host_blocking::{ErpcCall, ErpcHost};

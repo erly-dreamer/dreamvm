@@ -5,7 +5,7 @@
 //! a registered pid + live mailbox, a send to that pid lands in the mailbox,
 //! `whereis` resolves the name, `unregister` removes it, and `reply_gen_call`
 //! accepts an envelope. The cross-substrate proof (the same host code path on
-//! both `Node` and a foreign stub) lives in `erly-node-substrate-spike`; this
+//! both `Node` and a foreign stub) lives in `erly-node-substrate-conformance`; this
 //! test pins that `Node`'s impl honours the trait contract on its own.
 
 use std::time::Duration;

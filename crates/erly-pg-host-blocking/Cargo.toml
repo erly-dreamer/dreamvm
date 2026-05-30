@@ -21,5 +21,5 @@ thiserror.workspace = true
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-etf = { path = "../erly-etf" }

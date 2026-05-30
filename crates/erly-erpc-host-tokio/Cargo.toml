@@ -19,7 +19,7 @@ tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
-erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-otp-harness = { path = "../erly-otp-harness" }
 erly-rpc = { path = "../erly-rpc" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

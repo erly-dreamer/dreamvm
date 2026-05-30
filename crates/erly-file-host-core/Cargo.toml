@@ -18,5 +18,5 @@ erly-etf = { path = "../erly-etf" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 tempfile = { workspace = true }

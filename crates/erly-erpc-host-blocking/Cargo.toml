@@ -22,4 +22,4 @@ erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-otp-harness = { path = "../erly-otp-harness" }
 erly-rpc = { path = "../erly-rpc" }
-erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }

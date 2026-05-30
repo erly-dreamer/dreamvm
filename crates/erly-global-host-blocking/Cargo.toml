@@ -21,5 +21,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 erly-node-blocking = { path = "../erly-node-blocking" }
-erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }

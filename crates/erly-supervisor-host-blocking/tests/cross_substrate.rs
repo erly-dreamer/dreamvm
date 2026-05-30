@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
-use erly_node_substrate_spike::StubSubstrate;
+use erly_node_substrate_conformance::StubSubstrate;
 use erly_supervisor_host_blocking::{
     ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
     SupervisorEvent, SupervisorHost, SupervisorHostError,

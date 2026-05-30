@@ -7,7 +7,7 @@
 //! the stub.
 //!
 //! The cross-substrate proof (the same host code over both `Node` and a foreign
-//! stub) lives in `erly-node-substrate-spike`; this test pins that
+//! stub) lives in `erly-node-substrate-conformance`; this test pins that
 //! `NodeSubstrateGuard`'s impl honours the trait contract on its own.
 
 use std::time::Duration;

@@ -2,7 +2,7 @@
 //!
 //! All tests use:
 //! - `tempfile::TempDir` as the `FileRoot` (real filesystem, no mocking).
-//! - `StubSubstrate` from `erly-node-substrate-spike` as the NodeSubstrate
+//! - `StubSubstrate` from `erly-node-substrate-conformance` as the NodeSubstrate
 //!   (keeps the test free of any concrete-Node dependency).
 //! - `erly_file::parse_*_reply` for round-trip wire-shape assertions.
 //!
@@ -18,7 +18,7 @@ use erly_file::{
 };
 use erly_file_host_core::{FileHost, FileHostConfig, FileRoot};
 use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
-use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
+use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, Ref};
 use tempfile::TempDir;
 

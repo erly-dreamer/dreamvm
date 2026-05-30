@@ -29,7 +29,7 @@ use std::path::PathBuf;
 
 use erly_etf::Term;
 use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
-use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
+use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, Pid, Ref};
 
 use erly_code_host_core::{CodeHost, CodeHostError, ModuleEntry};

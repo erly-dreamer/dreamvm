@@ -13,7 +13,7 @@ use erly_genserver_blocking::{
     dispatch_event, spawn_genserver,
 };
 use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
-use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
+use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, Pid, Ref};
 
 fn atom(s: &str) -> Atom {

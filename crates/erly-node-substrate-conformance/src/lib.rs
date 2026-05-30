@@ -1,14 +1,15 @@
-//! ADR-0034 de-risking spike: one trivial gen_server-style host generic over
+//! NodeSubstrate conformance / test-double crate (ADR 0034): one trivial
+//! gen_server-style host generic over
 //! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate), proving the seam
 //! abstracts the same host code over both a real `erly-node-blocking` `Node`
 //! and a foreign-scheduler stub.
 //!
-//! This is a **spike / reference crate, not a shipped capability**. It has no
-//! scope doc (ADR 0005 mandates one for a *release*, not for a de-risking
-//! spike). Its only job is to make the seam's central claim executable: the
-//! host code below is byte-identical regardless of which substrate drives it,
-//! and the `tests/cross_substrate.rs` harness runs that one host loop against
-//! both `Node` and [`StubSubstrate`].
+//! This is **permanent test-only conformance infrastructure, not a shipped
+//! capability**. The [`StubSubstrate`] it houses is the reference test-double
+//! consumed across the host-crate test suites. Its job is to make the seam's
+//! central claim executable: the host code below is byte-identical regardless
+//! of which substrate drives it, and the `tests/cross_substrate.rs` harness
+//! runs that one host loop against both `Node` and [`StubSubstrate`].
 //!
 //! The minimal host -- [`EchoHost`] -- models the shape of a real OTP-service
 //! host (init, one `handle_call`, reply): on a `'$gen_call'` carrying

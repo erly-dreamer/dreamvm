@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_substrate::{SpawnMfa, SpawnOpts, SpawnRequest, SubstrateEvent};
-use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
+use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_node_tokio::NodeEvent;
 use erly_symbols::{Atom, Pid, Ref};
 

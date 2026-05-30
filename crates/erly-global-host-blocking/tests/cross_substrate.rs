@@ -13,7 +13,7 @@
 use erly_etf::Term;
 use erly_global_host_blocking::{GlobalHost, GlobalHostError};
 use erly_node_substrate::{NodeSubstrate, SpawnOptions};
-use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
+use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, Pid};
 
 fn atom(s: &str) -> Atom {

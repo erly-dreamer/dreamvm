@@ -2365,10 +2365,6 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-node-blocking", 7),
         ("erly-node-tokio", 7),
         // Layer 8: host crates (genserver, supervisor-host, pg-host, erpc-host, code-host).
-        // The NodeSubstrate de-risking spike (ADR 0034) sits here too: it deps
-        // both erly-node-substrate (layer 6) and erly-node-blocking (layer 7),
-        // matching the host crates it stands in for.
-        ("erly-node-substrate-spike", 8),
         ("erly-genserver-blocking", 8),
         ("erly-supervisor-host-blocking", 8),
         ("erly-genserver-tokio", 8),
@@ -2415,8 +2411,18 @@ fn cmd_check_layers() -> Result<(), String> {
     // Build-time crates and test-only crates are exempt from layer
     // enforcement. `xtask` is the build-time runner; `erly-otp-harness`
     // is a test-only support crate consumed exclusively as a
-    // `[dev-dependencies]` entry of phase-9.5 realotp suites.
-    let excluded: HashSet<&str> = ["xtask", "erly-otp-harness"].iter().copied().collect();
+    // `[dev-dependencies]` entry of phase-9.5 realotp suites;
+    // `erly-node-substrate-conformance` is likewise a test-only support
+    // crate (the StubSubstrate conformance test-double) consumed only as
+    // a `[dev-dependencies]` entry of the host-crate test suites.
+    let excluded: HashSet<&str> = [
+        "xtask",
+        "erly-otp-harness",
+        "erly-node-substrate-conformance",
+    ]
+    .iter()
+    .copied()
+    .collect();
 
     let workspace_names: HashSet<String> = metadata
         .workspace_packages()

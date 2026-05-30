@@ -12,7 +12,7 @@
 
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
-use erly_node_substrate_spike::StubSubstrate;
+use erly_node_substrate_conformance::StubSubstrate;
 use erly_pg_host_blocking::{PgHost, PgHostError};
 use erly_symbols::{Atom, Pid};
 

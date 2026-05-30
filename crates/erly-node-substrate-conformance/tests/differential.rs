@@ -14,7 +14,7 @@
 //! expose through the trait must be identical.
 
 use erly_node_substrate::{NodeSubstrate, SpawnOptions};
-use erly_node_substrate_spike::StubSubstrate;
+use erly_node_substrate_conformance::StubSubstrate;
 use erly_symbols::{Atom, Pid};
 
 use std::time::Duration;

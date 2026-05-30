@@ -838,7 +838,7 @@ version = "0.0.0"
 dependencies = [
  "erly-etf",
  "erly-node-substrate",
- "erly-node-substrate-spike",
+ "erly-node-substrate-conformance",
  "erly-symbols",
  "thiserror",
 ]
@@ -1312,7 +1312,7 @@ dependencies = [
  "erly-etf",
  "erly-node-blocking",
  "erly-node-substrate",
- "erly-node-substrate-spike",
+ "erly-node-substrate-conformance",
  "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
@@ -1326,7 +1326,7 @@ dependencies = [
  "erly-erldist-blocking",
  "erly-etf",
  "erly-node-substrate",
- "erly-node-substrate-spike",
+ "erly-node-substrate-conformance",
  "erly-node-tokio",
  "erly-otp-harness",
  "erly-rpc",
@@ -1419,7 +1419,7 @@ dependencies = [
  "erly-etf",
  "erly-file",
  "erly-node-substrate",
- "erly-node-substrate-spike",
+ "erly-node-substrate-conformance",
  "erly-symbols",
  "tempfile",
  "thiserror",
@@ -1494,7 +1494,7 @@ dependencies = [
  "erly-etf",
  "erly-node-blocking",
  "erly-node-substrate",
- "erly-node-substrate-spike",
+ "erly-node-substrate-conformance",
  "erly-otp-harness",
  "erly-symbols",
  "thiserror",
@@ -1556,7 +1556,7 @@ dependencies = [
  "erly-etf",
  "erly-node-blocking",
  "erly-node-substrate",
- "erly-node-substrate-spike",
+ "erly-node-substrate-conformance",
  "erly-symbols",
  "thiserror",
 ]
@@ -1821,7 +1821,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-node-substrate-spike"
+name = "erly-node-substrate-conformance"
 version = "0.0.0"
 dependencies = [
  "erly-epmd-blocking",
@@ -1940,7 +1940,7 @@ dependencies = [
  "erly-etf",
  "erly-node-blocking",
  "erly-node-substrate",
- "erly-node-substrate-spike",
+ "erly-node-substrate-conformance",
  "erly-otp-harness",
  "erly-symbols",
  "thiserror",
@@ -2213,7 +2213,7 @@ dependencies = [
  "erly-etf",
  "erly-node-blocking",
  "erly-node-substrate",
- "erly-node-substrate-spike",
+ "erly-node-substrate-conformance",
  "erly-otp-harness",
  "erly-symbols",
  "thiserror",

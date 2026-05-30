@@ -20,7 +20,7 @@ use erly_node_blocking::{
     GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeMode,
 };
 use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
-use erly_node_substrate_spike::{EchoHost, StubSubstrate, StubSubstrateOp};
+use erly_node_substrate_conformance::{EchoHost, StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 fn atom(s: &str) -> Atom {
