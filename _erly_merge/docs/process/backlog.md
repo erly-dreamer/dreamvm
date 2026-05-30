@@ -115,19 +115,35 @@ this doc becomes a graveyard.
     so the `-core` extraction there must reconcile that divergence -- a design
     pass, not a mechanical lift. `io-host` / `net-kernel-host` are the next
     clean `-core` candidates (no divergent dispatch, like `code-host`).
-  **Impact:** DREAM's `dreamvm-host-runtime` already depends on
-  `erly-pg-host-tokio` (and plans to consume `erly-genserver-tokio` etc.) via
-  its own `NodeSubstrate` impl -- it cannot until these are generic. The
-  BYO-runtime promise at the host tier is half-delivered, and the
-  blocking-generic / tokio-concrete split is itself an inconsistency smell.
-  **Approach:** two shapes are now proven -- erpc-style per-crate generic
+  **Impact + sequencing (DREAM-pull, decided at the DREAM-consumption
+  research).** The seam's purpose is to run host *logic* synchronously on a BYO
+  scheduler; DREAM is faking that today by wrapping `erly-pg-host-tokio` in a
+  tokio task with channel bridges (`dreamvm-host-runtime`), the exact impedance
+  the `-core` retrofit removes (see `by-design.md` "What does the `NodeSubstrate`
+  seam abstract"). So sequence by DREAM's real pull, not by easiest-first:
+  1. **`pg-host` leads** -- it is the host DREAM bridges *today*. Extract
+     `erly-pg-host-core` (sans-io, generic over `NodeSubstrate`); the design pass
+     is folding `pg-host-tokio`'s OTP-29 `data_publisher` + legacy peer-broadcast
+     into the sans-io core. This is the work, not a blocker to it.
+  2. `genserver` / `supervisor-host` follow (DREAM's next planned consumers).
+  3. `io-host` / `net-kernel-host` drop in priority: clean `-core` candidates but
+     no DREAM pull, and the `-core` pattern is already proven (`file-host`,
+     `code-host`). Do opportunistically.
+  **Approach:** two shapes are proven -- erpc-style per-crate generic
   (non-generic struct, methods generic over `S`), and the file-host `-core`
-  pattern (generic core + thin runtime bridges, best where there is no
-  runtime-divergent dispatch, e.g. `code-host`, `io-host`, `net-kernel-host`).
-  Pick per crate. Mind the mailbox-owning-host shape: a host holding a
-  registered pid's mailbox parameterizes by the mailbox type `M`, not `S`
-  (see `by-design.md`; the tokio guard is transient). **Trigger:** DREAM's
-  consumption of any of these hosts, or the next host-tier wave.
+  pattern (generic core + thin runtime bridges). Pick per crate; `-core` fits the
+  DREAM-consumed hosts (DREAM drives the sync `-core` directly). Mind the
+  mailbox-owning-host shape: a host holding a registered pid's mailbox
+  parameterizes by the mailbox type `M`, not `S` (see `by-design.md`; the tokio
+  guard is transient). **Trigger:** active -- `pg-host-core` is the head of the
+  current *Now*.
+  - **Settled in passing (the `MonitorTarget::Name` seam question):** named
+    monitoring on the seam is *local-only*; remote-named monitoring
+    (`{Name, Node}`) is dist-tier, off the seam (off-trait `Node::monitor_named`;
+    a VM's own dist layer). Every substrate-generic host monitors by `Pid`, none
+    by name. Adding a node to `MonitorTarget::Name` was considered and DECLINED
+    (zero-consumer surface). Documented on the type, the trait `monitor` op, and
+    `by-design.md`. Not a retrofit task -- closed.
 
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture** (ADR 0030):
   adapter `waker()` + per-peer thread + remove `tick` + add `with_peer` /

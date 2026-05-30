@@ -879,6 +879,52 @@ code is next touched. DREAM does not share them either (its own
 pid generator, per-process link sets), so even that dedup is a
 two-sibling tidy-up, not an architectural move.
 
+## What does the `NodeSubstrate` seam abstract -- and what stays off it?
+
+The seam (ADR 0034) exists so an OTP-service host -- supervisor,
+gen_server, pg, code, io, net_kernel -- is written *once*, generic
+over `NodeSubstrate`, and a BYO runtime drives it by implementing
+the trait once. The load-bearing consumer is DREAM (a real BEAM VM
+at `~/projects/dreamvm`, not a node facade). Studying what DREAM
+*wants* from the seam settled two recurring questions.
+
+**(1) The seam's job is to run host *logic* synchronously on a
+BYO scheduler -- not as async tasks beside it.** erly's runtime
+host crates are tokio-native, so to consume one today DREAM wraps
+it in a tokio task with channel bridges (its `dreamvm-host-runtime`
+does exactly this for `erly-pg-host`). That impedance bridge is the
+thing the seam removes: a host's logic belongs in a sans-io `-core`
+crate (generic over `NodeSubstrate`, no runtime), with the
+`-blocking` / `-tokio` crates as thin bridges, so DREAM's
+cooperative scheduler drives the `-core` directly with no tokio and
+no channels. This is why the host-fleet `-core` retrofit
+(`file-host`, `code-host` done; `pg-host` next) is the right shape
+rather than per-runtime host forks, and why the retrofit is
+sequenced by DREAM's actual pull (`pg-host` is the host DREAM is
+bridging *today*), not by which extraction is easiest.
+
+**(2) Named monitoring on the seam is local-only; cross-node
+monitoring is dist-tier, off the seam.** A VM does all its *local*
+process management -- spawn, link, monitor, mailbox, name registry
+-- in its own process table, and handles *cross-node* signals
+(inbound `MONITOR_P_EXIT`, outbound monitor framing,
+`noconnection` DOWN on disconnect) in its own distribution layer.
+DREAM confirmed it routes cross-node monitors through its own dist
+code, never through `NodeSubstrate`. And on the erly side, *every*
+substrate-generic host monitors by `MonitorTarget::Pid` (supervisor,
+pg); none monitor by name, and remote-named monitoring
+(`erlang:monitor(process, {Name, Node})`) is already an off-trait
+`Node::monitor_named` (present on both nodes), exercised by node
+dist tests, not hosts. So `MonitorTarget::Name` on the seam is a
+*local* named monitor (node implied = self); the seam carries no
+remote-named variant. Adding a node to `MonitorTarget::Name` for
+the seam was considered and **declined** -- it is surface no host
+consumer needs (the simplicity discipline rejects single-user /
+zero-user abstraction), and it would conflate a dist-tier op into a
+host-tier seam. The tokio `named_target_node` side-map is not a
+seam smell: it is an implementation detail of the off-trait
+`monitor_named` dist path. The seam is cut in the right place.
+
 ## Why is `erly-file-host`'s `FileHost` parameterized by the mailbox type, not the substrate?
 
 A substrate-generic host that owns a registered named pid

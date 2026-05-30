@@ -98,6 +98,15 @@ pub trait NodeSubstrate {
     fn send(&mut self, target: SendTarget, message: Term) -> Result<(), Self::Error>;
 
     /// Establish a monitor from `from` to `target`, returning the monitor ref.
+    ///
+    /// `target` is a pid (local or remote -- the pid carries its node) or a
+    /// **local** registered name. Monitoring a *remote* registered name
+    /// (`erlang:monitor(process, {Name, Node})`) is deliberately **not** on this
+    /// seam: it is a distribution-layer operation, handled off-trait by the
+    /// node's own `monitor_named` dist path (and, for a BYO runtime, by that
+    /// runtime's own distribution layer). The seam is host-tier -- hosts monitor
+    /// their local children and registered names; cross-node named monitoring is
+    /// the node/VM's concern, not the host's. See `MonitorTarget::Name`.
     fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error>;
 
     /// Remove a monitor.

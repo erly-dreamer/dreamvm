@@ -42,20 +42,23 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Host-fleet `NodeSubstrate` retrofit (DREAM-blocking).** The biggest follow-on
-to the substrate-seam work: most of the tokio host fleet plus `io-host` /
-`net-kernel-host` are still concrete `with_node(&Node)`, so DREAM cannot consume
-them via its own `NodeSubstrate`. `file-host` and `code-host` are already
-retrofitted to the generic `-core` pattern (proof it generalises);
-`io-host` / `net-kernel-host` are the next clean `-core` candidates (no
-runtime-divergent dispatch, like `code-host`). The harder cases -- `pg-host` /
-`genserver` / `supervisor-host` / `global-host` tokio siblings -- carry
-runtime-specific behaviour the blocking side lacks (e.g. `pg-host-tokio`'s OTP-29
-`data_publisher`), so their `-core` extraction is a design pass, not a mechanical
-lift; sequence those after the clean ones. Mind the mailbox-owning-host shape
-(parameterize by the mailbox type `M`, not `S`). Full matrix + approach in
-`backlog.md`. (Not yet started -- pulled into *Now* at the conformance-battery
-chunk boundary.)
+**Host-fleet `NodeSubstrate` retrofit -- DREAM-pull-sequenced, lead with
+`pg-host`.** The seam exists so a host's *logic* runs synchronously on a BYO
+scheduler; DREAM is faking that today by wrapping `erly-pg-host-tokio` in a tokio
+task with channel bridges (`dreamvm-host-runtime`), which the `-core` retrofit
+deletes (see `by-design.md` "What does the `NodeSubstrate` seam abstract"). So
+the retrofit is sequenced by DREAM's actual pull, **not** by which extraction is
+easiest: `pg-host` is the host DREAM is bridging *now*, so it leads -- extract
+`erly-pg-host-core` (sans-io, generic over `NodeSubstrate`) with `-blocking` /
+`-tokio` as thin bridges. The crux is reconciling `pg-host-tokio`'s
+runtime-specific behaviour (OTP-29 `data_publisher` + legacy peer-broadcast) into
+the sans-io core -- a design pass, not a mechanical lift; that design pass IS the
+work. `genserver` / `supervisor-host` follow (DREAM's next planned consumers);
+the clean `io-host` / `net-kernel-host` drop in priority (no DREAM pull, and the
+`-core` pattern is already proven by `file-host` + `code-host`). Mind the
+mailbox-owning-host shape (parameterize by the mailbox type `M`, not `S`). Full
+matrix in `backlog.md`. (Direction set + re-sequenced at the DREAM-consumption
+research; `pg-host-core` extraction not yet started.)
 
 ## Up next
 
