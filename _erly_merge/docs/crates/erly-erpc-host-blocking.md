@@ -15,19 +15,16 @@
 > concrete type. Pre-1.0 there is no backcompat cost to doing this right
 > now. See ADR 0034.
 >
-> **Retrofit -- NOT mechanical; design settled, implementation queued.** Unlike
-> the four hosts retrofitted before it (genserver / supervisor / pg / global),
-> this host is coupled to the entire inbound `SPAWN_REQUEST` subsystem, none of
-> which is on the seam: a synchronous `SpawnHandler` installed at `NodeConfig`
-> time, `SpawnRequest` / `SpawnResponse` / `SpawnRequestHandle` /
-> `SpawnDecision`, `NodeEvent::SpawnRequestDeferred`, and
-> `NodeReplyHandle::reply_spawn_request`. Its `build()` returns a concrete
-> `Box<dyn SpawnHandler>`. Making it substrate-generic requires a new
-> spawn-request sub-protocol on the seam AND an architecture change to
-> `erly-node-blocking` (synchronous-callback model -> event model). The settled
-> design is in **"Substrate seam retrofit -- design"** below; it is a focused,
-> ADR-worthy chunk, not a recipe-retrofit, and must land before the `ready`
-> flip.
+> **Retrofit -- DONE (ADR 0035).** This was the hardest retrofit: erpc is
+> coupled to the entire inbound `SPAWN_REQUEST` subsystem, none of which was on
+> the seam. The settled design (see **"Substrate seam retrofit"** below) landed:
+> the spawn value types lifted to `erly-node-substrate`,
+> `SubstrateEvent::SpawnRequest` + `reply_spawn_request` added to the seam,
+> `erly-node-blocking`'s synchronous `SpawnHandler` install replaced by the
+> event model (public `SpawnHandler` / `SpawnDecision` / `NodeConfig::spawn_handler`
+> deleted), and the host rewritten event-driven + generic over `S`. The
+> differential realotp test passes (a real OTP `erpc:call/4` round-trips through
+> the substrate-generic host).
 
 **Purpose:** Local `erpc` participant hosted by `erly-node-blocking`. An
 `ErpcHost` intercepts inbound `SPAWN_REQUEST` dist messages whose MFA is
@@ -49,15 +46,11 @@ stable across the supported range.
 
 ### In scope
 
-- `ErpcHost::build(handler_fn, worker_threads) -> (Box<dyn SpawnHandler>, Self)`
-  -- constructs the host and the `SpawnHandler` to install in
-  `NodeConfig::spawn_handler` before starting the node. The returned
-  `Box<dyn SpawnHandler>` is `Send + Sync` so the node may invoke it from
-  any thread. No reply handle is threaded in: the `SPAWN_REPLY` is enqueued
-  through the node's own reply handle in `handle_node_events` (which takes
-  `&mut Node`). A handle minted before `Node::start` would target a
-  throwaway queue the node never drains, silently dropping every `Accepted`
-  reply.
+- `ErpcHost::build(handler_fn, worker_threads) -> Self`
+  -- constructs the host with a worker thread pool. There is **no**
+  `SpawnHandler` to install: the host is driven entirely by
+  `SubstrateEvent::SpawnRequest` events (ADR 0035 event model). Returns just
+  the host.
 - `handler_fn: Fn(ErpcCall) -> Term + Send + Sync + 'static` -- the
   consumer's call handler. Receives a decoded `ErpcCall { ref_, module,
   function, args, from }`; returns the result `Term` on success. Panics
@@ -69,31 +62,26 @@ stable across the supported range.
   `crossbeam-channel` work queue (`Mutex<Receiver<WorkItem>>` for racing-
   free pulls). Pool sizes are immutable post-build; the pool tears down when
   the host is dropped.
-- `ErpcSpawnHandler` (internal, installed via `NodeConfig::spawn_handler`):
-  - Accepts only `erpc:execute_call/4`; all other MFAs are refused via
-    `SpawnDecision::Reply(SpawnResponse::default_refused())`.
-  - Decodes `[Ref, M, F, ArgList]` from `SpawnRequest::args`; malformed args
-    yield a refused reply.
-  - Inserts a `PendingEntry { handle, call }` into shared state keyed by the
-    SPAWN_REQUEST's own ref (the `ReqId`, which is what
-    `NodeEvent::SpawnRequestDeferred` carries) -- NOT the embedded erpc
-    correlation ref (`Res`), which the drive loop never looks up by. Then
-    returns `SpawnDecision::Defer` with a sentinel handle (no `reply_queue`
-    -- the sentinel's drop guard does not fire a spurious refused; the real
-    reply is sent from the drive loop after pid allocation).
-- `ErpcHost::handle_node_events(&[NodeEvent], &mut Node) -> Result<Vec<ErpcEvent>, ErpcHostError>`
-  -- for each `NodeEvent::SpawnRequestDeferred { ref_, .. }` matching the
-  pending map: allocates `node.local_pid()`, enqueues the work to the pool
-  FIRST, and only then sends `SpawnResponse::Accepted { pid }` via the node's
-  own `NodeReplyHandle::reply_spawn_request`. If the pool is shut down the
-  enqueue fails, so it sends `SpawnResponse::Refused` instead of `Accepted`
-  (the erpc caller fails fast via `{spawn_reply, ReqId, error, Reason}`
-  rather than monitoring a process that never emits a DOWN) and surfaces
-  `ErpcEvent::PoolShutdown` to the caller so the drive loop continues
-  draining other events.
-- `ErpcHost::drain_results(&mut Node) -> Result<usize, ErpcHostError>` --
+- `ErpcHost::handle_event<S: NodeSubstrate>(&mut S, SubstrateEvent) -> Result<Vec<ErpcEvent>, ErpcHostError<S::Error>>`
+  -- the substrate-neutral entry point (a foreign driver / DREAM calls this).
+  On a `SubstrateEvent::SpawnRequest`:
+  - Accepts only `erpc:execute_call/4` (decoding `[Ref, M, F, ArgList]` from
+    the request args); a non-erpc MFA or malformed args is refused via
+    `reply_spawn_request(&request.ref_, SpawnResponse::default_refused())`.
+  - Else allocates `substrate.local_pid()`, enqueues the work to the pool
+    FIRST, and only then replies `Accepted { pid }`. If the pool is shut down
+    the enqueue fails, so it replies `Refused` instead (the erpc caller fails
+    fast via `{spawn_reply, ReqId, error, Reason}` rather than monitoring a
+    process that never emits a DOWN) and surfaces `ErpcEvent::PoolShutdown`.
+  - There is no shared pending map: the decode + decide + reply all happen in
+    one place (the event model removed the `Arc<Mutex<SharedState>>` the old
+    synchronous handler shared with the drive loop).
+- `ErpcHost::handle_node_events(&[NodeEvent], &mut Node) -> Result<Vec<ErpcEvent>, ErpcHostError<NodeError>>`
+  -- the concrete blocking convenience: bridges each `NodeEvent::SpawnRequest`
+  into a `SubstrateEvent::SpawnRequest` and threads it through `handle_event`.
+- `ErpcHost::drain_results<S: NodeSubstrate>(&mut S) -> Result<usize, ErpcHostError<S::Error>>` --
   drains completed `(pid, result_term)` pairs from the results channel and
-  delivers each via `Node::exit(pid, result_term)`. Returns the count.
+  delivers each via `substrate.exit(pid, result_term)`. Returns the count.
 - Result envelope construction:
   - Success: `{Ref, return, ReturnValue}` via `build_return_term`.
   - Panic: `{Ref, error, erpc_panic, [{M, F, A, []}]}` via
@@ -108,7 +96,9 @@ stable across the supported range.
   ref OTP's `erpc:call` waits on).
 - `ErpcEvent::PoolShutdown` -- surfaced when the work-send channel is
   closed (worker threads gone).
-- `ErpcHostError`: `Node(NodeError)`, `PoolShutdown`.
+- `ErpcHostError<E>`: `Substrate(#[source] E)`, `PoolShutdown`. Generic over
+  the substrate error (typed source preserved); `E = NodeError` on the
+  concrete `Node`.
 
 ### Out of scope
 
@@ -187,10 +177,10 @@ request). Verified live against the `mise.toml`-pinned toolchain.
 
 ---
 
-## Substrate seam retrofit -- design (ADR 0034 follow-on)
+## Substrate seam retrofit (ADR 0035)
 
-**Status: design settled, implementation queued.** This is the load-bearing
-analysis for the retrofit; it is not yet built.
+**Status: DONE.** This was the load-bearing analysis for the retrofit; it is now
+implemented and ratified as ADR 0035. The design below stands as the record.
 
 ### Why this host is different
 
@@ -254,49 +244,41 @@ implement `NodeSubstrate` yet, and `erly-erpc-host-tokio` uses
 the tokio siblings. When `erly-node-tokio` implements `NodeSubstrate`, it adopts
 the same event model.
 
-**ADR:** the inbound-spawn-request-over-the-seam sub-protocol plus the
-`SpawnHandler` -> event architecture change earn an ADR amendment (extend
-ADR 0034, or a new ADR), recorded when the chunk is implemented.
-
-**Scope estimate:** 4 value types lifted, 1 `SubstrateEvent` variant, 1 reply
-op, an `erly-node-blocking` spawn-dispatch rewrite (remove `SpawnHandler`,
-auto-defer + reply-by-ref), the erpc-host rewrite (~440 lines), and stub +
-`cross_substrate` + `realotp` test updates. A focused multi-step chunk; do not
-bundle with other work.
+**ADR:** ratified as **ADR 0035** (the inbound-spawn-request-over-the-seam
+sub-protocol + the `SpawnHandler` -> event architecture change).
 
 ---
 
 ## Design notes
 
-### Sentinel-handle pattern for deferred replies
+### Event model, not a synchronous handler
 
-The `SpawnDecision::Defer` API requires a `SpawnRequestHandle`. The
-`SpawnRequestHandle` returned by the spawn handler is dropped immediately
-(the node's deferred-reply machinery only needs the handle long enough to
-record the deferral). To avoid the drop guard sending a spurious
-`SpawnResponse::default_refused()`, the handler constructs a sentinel
-handle with no `reply_queue` injected. The real reply (with the allocated
-pid) is sent from the drive loop via the node's own `node.reply_handle()`
-once `NodeEvent::SpawnRequestDeferred` arrives -- the node drains that
-handle's queue in `Node::poll`, so the reply has to go through it (not a
-handle captured at build time).
+The node auto-defers every inbound `SPAWN_REQUEST`, stashing a reply handle
+keyed by `request.ref_` and surfacing `NodeEvent::SpawnRequest` (bridged to
+`SubstrateEvent::SpawnRequest`). The host answers it in its own event loop and
+replies by ref via `reply_spawn_request`. There is no synchronous `SpawnHandler`
+callback and no sentinel-handle / drop-guard machinery -- the node owns the
+stashed reply context, and an unanswered request leaves the peer's spawn monitor
+pending, exactly as OTP does for an unanswered `spawn_request`. The
+`reply_spawn_request` reply is sent immediately (the host holds `&mut substrate`
+in the drive loop); the `NodeReplyHandle` queue remains available for a
+cross-thread reply but erpc does not use it.
 
-### Shared state shape
+### No shared pending map
 
-`SharedState { pending: HashMap<Ref, PendingEntry>, results_tx: Sender<...> }`
-is wrapped in `Arc<Mutex<...>>` so the `Send + Sync` spawn handler can
-mutate it from the node's signal thread. The `pending` map is keyed by the
-SPAWN_REQUEST's own ref (the `ReqId`, = `request.ref_`), NOT the embedded
-erpc correlation ref (`Res`, = `call.ref_`): the drive loop matches against
-`SpawnRequestDeferred::ref_`, and the node sets that to `request.ref_`. The
-correlation ref is kept inside `PendingEntry`'s `call` for building the
-exit-reason term later.
+The pre-seam design carried an `Arc<Mutex<SharedState>>` `pending` map that the
+synchronous `SpawnHandler` (running on the node's signal thread) populated and
+the drive loop drained. The event model removed it: decode + decide + reply all
+happen in one place (`handle_event`), so the host holds only the pool channels.
+The SPAWN_REQUEST's own ref (`request.ref_`, the `ReqId`) is what the host
+replies by; the embedded erpc correlation ref (`Res`, = `call.ref_`) is kept in
+the `ErpcCall` for building the exit-reason term later.
 
 ### Pool send is fallible
 
 If all worker threads have exited (the pool was dropped), `work_tx.send`
 returns `Err`. The host surfaces this as `ErpcEvent::PoolShutdown` rather
-than aborting `handle_node_events`; the consumer's drive loop must decide
+than aborting `handle_event`; the consumer's drive loop must decide
 whether to tear down the host.
 
 ### `is_loaded` / `get_object_code` are not erpc
@@ -322,35 +304,39 @@ paths live in `erly-code-host-blocking`.
 
 | Crate | Layer | Role |
 |-------|-------|------|
-| `erly-node-blocking` | 7 | Node substrate: spawn handler, deferred reply, exit signal |
+| `erly-node-substrate` | 6 | The seam: `NodeSubstrate`, `SubstrateEvent::SpawnRequest`, spawn value types |
+| `erly-node-blocking` | 7 | Concrete blocking driver: `NodeEvent::SpawnRequest` bridge for `handle_node_events` |
 | `erly-symbols` | 1 | `Atom`, `NodeName`, `Ref`, `Pid` |
 | `erly-etf` | 2 | `Term` (args decoding, exit-reason construction) |
 | `thiserror` | -- | error derive |
 | `crossbeam-channel` | -- | bounded work / results channels |
 
-Dev: `erly-etf` (already in deps), `erly-epmd-blocking` (for `NodeConfig`
-construction in tests).
+Dev: `erly-epmd-blocking` (for `NodeConfig` construction in tests),
+`erly-node-substrate-spike` (foreign `StubSubstrate` for the generic-path
+tests), `erly-otp-harness` (realotp differential).
 
 ---
 
 ## Test coverage
 
-`tests/spawn_handler.rs` -- 7 unit tests:
+`tests/dispatch.rs` -- 9 unit tests, driving the generic `handle_event` over the
+foreign `StubSubstrate` (which records each `reply_spawn_request`):
 
-- `non_erpc_mfa_is_refused` -- handler rejects non-erpc MFAs with
-  `SpawnDecision::Reply(default_refused())`.
-- `erpc_execute_call_is_deferred` -- valid `erpc:execute_call/4` returns
-  `SpawnDecision::Defer` and populates the pending map.
-- `wrong_arity_is_refused` -- `erpc:execute_call/3` rejected.
-- `wrong_module_is_refused` -- `rpc:execute_call/4` rejected.
-- `erpc_call_decodes_module_function_args` -- `[Ref, M, F, ArgList]`
-  decoded into the `ErpcCall` fields.
-- `malformed_args_list_is_refused` -- non-list / wrong-length args
-  rejected.
-- `handle_node_events_dispatches_pending_erpc_request` -- end-to-end:
-  `SpawnRequestDeferred` event leads to pid allocation, `Accepted` reply,
-  pool dispatch, result drain, `Node::exit` delivery.
+- `non_erpc_mfa_is_refused`, `wrong_arity_is_refused`, `wrong_module_is_refused`,
+  `malformed_args_list_is_refused` -- each yields a `Refused` reply recorded by
+  the stub.
+- `erpc_execute_call_is_accepted` -- a valid `erpc:execute_call/4` yields an
+  `Accepted` reply.
+- `erpc_request_dispatches_and_drains` -- end-to-end over the stub: accept ->
+  pool dispatch -> `drain_results` delivers one result.
+- `panicking_handler_still_drains_error_result` -- a panicking handler still
+  drains an error result rather than hanging.
+- `handle_node_events_bridges_node_event` -- the concrete `Node` bridge
+  (`NodeEvent::SpawnRequest` -> `SubstrateEvent::SpawnRequest`).
+- `drain_results_is_noop_when_empty`.
 
-Live differential testing against a real OTP `erpc:call/4` caller is
-provided through composition with `erly-otp-harness` in higher-level
-integration tests.
+`tests/realotp.rs` -- the live differential: a real OTP-issued `erpc:call/4`
+lands as a `SPAWN_REQUEST`, is decoded / dispatched / replied / drained through
+the substrate-generic host, and the OTP caller observes the handler's return
+value via the spawned pid's `'DOWN'` reason. Self-skips without a BEAM
+toolchain.

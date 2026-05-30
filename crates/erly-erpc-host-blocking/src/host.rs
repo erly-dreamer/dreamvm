@@ -1,19 +1,19 @@
-//! [`ErpcHost`]: handles inbound `erpc:call` spawn requests via the Node's
-//! spawn-handler hook.
+//! [`ErpcHost`]: handles inbound `erpc:call` spawn requests, generic over the
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (ADR 0034).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use erly_etf::Term;
-use erly_node_blocking::{
-    Node, NodeEvent, SpawnDecision, SpawnHandler, SpawnRequest, SpawnRequestHandle, SpawnResponse,
-};
-use erly_symbols::{Atom, NodeName, Ref};
+use erly_node_substrate::{NodeSubstrate, SpawnRequest, SpawnResponse, SubstrateEvent};
+use erly_symbols::{Atom, Pid, Ref};
 
 use crate::call::ErpcCall;
 use crate::error::ErpcHostError;
+
+/// `ErpcHostError` specialised to a substrate's error.
+type SubErr<S> = ErpcHostError<<S as NodeSubstrate>::Error>;
 
 // ---------------------------------------------------------------------------
 // Work item (internal)
@@ -21,141 +21,53 @@ use crate::error::ErpcHostError;
 
 struct WorkItem {
     call: ErpcCall,
-    /// The pid allocated for this spawned process. Sent to caller in
-    /// `SpawnResponse::Accepted`, then used in `Node::exit` to deliver the
-    /// erpc result via the monitor-down mechanism.
-    pid: erly_symbols::Pid,
-    /// Channel to push the completed result back to the drive loop.
-    results_tx: Sender<(erly_symbols::Pid, Term)>,
-}
-
-// ---------------------------------------------------------------------------
-// Shared state between SpawnHandler and ErpcHost
-// ---------------------------------------------------------------------------
-
-struct PendingEntry {
-    /// The deferred-reply handle (needed by `NodeReplyHandle::reply_spawn_request`).
-    handle: SpawnRequestHandle,
-    /// Decoded erpc call.
-    call: ErpcCall,
-}
-
-struct SharedState {
-    /// Pending deferred requests keyed by the SPAWN_REQUEST's own `Ref`
-    /// (the `ReqId`), which is what `NodeEvent::SpawnRequestDeferred` carries.
-    ///
-    /// This is deliberately NOT the erpc correlation `Res` (`call.ref_`):
-    /// the drive loop looks entries up by the `ref_` on the deferred event,
-    /// and that ref is `request.ref_`, not the embedded correlation ref.
-    ///
-    /// `SpawnHandler::handle` inserts; `ErpcHost::handle_node_events` drains.
-    pending: HashMap<Ref, PendingEntry>,
-    /// Sender half of the completed-results channel.
-    results_tx: Sender<(erly_symbols::Pid, Term)>,
-}
-
-// ---------------------------------------------------------------------------
-// SpawnHandler implementation
-// ---------------------------------------------------------------------------
-
-pub(crate) struct ErpcSpawnHandler {
-    state: Arc<Mutex<SharedState>>,
-}
-
-impl SpawnHandler for ErpcSpawnHandler {
-    fn handle(&self, request: SpawnRequest) -> SpawnDecision {
-        let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
-        let execute_call_atom = Atom::from_utf8(b"execute_call").expect("static atom");
-
-        // Only accept `erpc:execute_call/4`. Refuse everything else.
-        if request.mfa.module != erpc_atom
-            || request.mfa.function != execute_call_atom
-            || request.mfa.arity != 4
-        {
-            return SpawnDecision::Reply(SpawnResponse::default_refused());
-        }
-
-        // Decode the args: `[Ref, M, F, ArgList]`.
-        let call = match decode_erpc_args(&request) {
-            Some(c) => c,
-            None => return SpawnDecision::Reply(SpawnResponse::default_refused()),
-        };
-
-        // Build the peer `NodeName` from the requesting pid's node atom.
-        let peer = match NodeName::parse(request.from.node().as_str()) {
-            Ok(n) => n,
-            Err(_) => return SpawnDecision::Reply(SpawnResponse::default_refused()),
-        };
-
-        // Build the deferred-reply handle. `link` and `monitor` come from the
-        // spawn opts (erpc always requests `monitor`; see erpc.erl:305-306).
-        let handle = SpawnRequestHandle::new(
-            peer,
-            request.ref_.clone(),
-            request.from.clone(),
-            request.opts.link,
-            request.opts.monitor,
-        );
-
-        // Key by the SPAWN_REQUEST's own ref (the `ReqId`). This is the ref the
-        // node echoes on `NodeEvent::SpawnRequestDeferred`, so it is what the
-        // drive loop looks up. The erpc correlation ref (`call.ref_` = `Res`)
-        // is kept inside the entry for building the exit-reason term later.
-        let event_ref = request.ref_.clone();
-        {
-            let mut state = self.state.lock().expect("erpc state lock poisoned");
-            state
-                .pending
-                .insert(event_ref, PendingEntry { handle, call });
-        }
-
-        // Return `Defer` with a sentinel handle (no reply_queue injected, so
-        // the drop guard does not fire a spurious refused). The real reply is
-        // sent from the drive loop after allocating a local pid.
-        //
-        // The sentinel's `peer` / `to` / `request_id` are deliberately dummy
-        // values: the node drops the sentinel and only records a
-        // `NodeEvent::SpawnRequestDeferred` for the drive loop.
-        let sentinel_peer =
-            NodeName::parse("erpc_sentinel@localhost").expect("valid sentinel name");
-        let sentinel =
-            SpawnRequestHandle::new(sentinel_peer, request.ref_, request.from, false, false);
-        SpawnDecision::Defer(sentinel)
-    }
+    /// The pid allocated for this spawned process. Sent to the caller in the
+    /// `SpawnResponse::Accepted` reply, then used in `exit` to deliver the erpc
+    /// result via the monitor-down mechanism.
+    pid: Pid,
 }
 
 // ---------------------------------------------------------------------------
 // ErpcHost
 // ---------------------------------------------------------------------------
 
-/// Handles inbound `erpc:call` requests on a blocking [`Node`].
+/// Handles inbound `erpc:call` requests, generic over the substrate.
 ///
-/// `ErpcHost` intercepts `SPAWN_REQUEST` messages with MFA
-/// `erpc:execute_call/4`, dispatches them to a consumer-supplied callback on
+/// `ErpcHost` reacts to [`SubstrateEvent::SpawnRequest`] events whose MFA is
+/// `erpc:execute_call/4`, dispatches the call to a consumer-supplied callback on
 /// a crossbeam thread pool, and replies via the OTP erpc wire protocol:
 ///
-/// 1. `SPAWN_REPLY` with `SpawnResponse::Accepted { pid }` -- allocates a
-///    local pid for the spawned process.
-/// 2. `Node::exit(pid, {Ref, return, ReturnValue})` -- the monitor-down
-///    delivery that the OTP caller's `erpc:call` unwraps as the return value.
+/// 1. `SpawnResponse::Accepted { pid }` -- a local pid allocated for the spawned
+///    process, sent via [`NodeSubstrate::reply_spawn_request`].
+/// 2. `exit(pid, {Ref, return, ReturnValue})` -- the monitor-down delivery that
+///    the OTP caller's `erpc:call` unwraps as the return value.
 ///
 /// For a panicking handler the result is
 /// `{Ref, error, erpc_panic, [{M, F, A, []}]}`.
 ///
-/// # Deferred reply (ADR 0023)
+/// The same host logic serves `erly-node-blocking`, `erly-node-tokio`, and a
+/// bring-your-own cooperative scheduler (DREAM): the generic
+/// [`handle_event`](Self::handle_event) / [`drain_results`](Self::drain_results)
+/// run over any substrate; the concrete blocking
+/// [`handle_node_events`](Self::handle_node_events) convenience bridges a
+/// `NodeEvent::SpawnRequest` into a `SubstrateEvent::SpawnRequest`.
 ///
-/// Work is dispatched to the thread pool via [`SpawnDecision::Defer`]. The
-/// drive loop later sends `SpawnResponse::Accepted` via `NodeReplyHandle` and
-/// drains completed results via [`ErpcHost::drain_results`].
+/// # Event-driven, no installed handler
+///
+/// Every inbound `SPAWN_REQUEST` surfaces to the host as a
+/// `SubstrateEvent::SpawnRequest`; there is no synchronous spawn-handler
+/// callback. The host decides accept / refuse / dispatch in the consumer's
+/// event loop and replies by request ref (ADR 0034 follow-on). A non-erpc MFA
+/// (or malformed args) is refused immediately; an accepted call is dispatched to
+/// the pool and answered `Accepted` only once the work is queued.
 ///
 /// # Drive loop integration
 ///
 /// ```ignore
-/// let (handler, mut host) = ErpcHost::build(|call| {
+/// let mut host = ErpcHost::build(|call| {
 ///     // consumer-supplied handler
 ///     Term::Atom(atom("ok"))
 /// }, 4);
-/// // Install `handler` in `NodeConfig::spawn_handler` before node starts.
 ///
 /// loop {
 ///     let events = node.poll(timeout);
@@ -167,20 +79,17 @@ impl SpawnHandler for ErpcSpawnHandler {
 /// # OTP version compatibility
 ///
 /// `erpc:call` requires OTP 23+. The spawn-request path requires `DFLAG_SPAWN`
-/// negotiated during the dist handshake. See `docs/crates/erly-erpc-host-blocking.md`.
+/// negotiated during the dist handshake. See
+/// `docs/crates/erly-erpc-host-blocking.md`.
 pub struct ErpcHost {
-    state: Arc<Mutex<SharedState>>,
-    results_rx: Receiver<(erly_symbols::Pid, Term)>,
+    results_rx: Receiver<(Pid, Term)>,
     work_tx: Sender<WorkItem>,
     /// Thread pool handles (kept alive for the pool lifetime).
     _workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl ErpcHost {
-    /// Build an `ErpcHost` and the `SpawnHandler` to install in `NodeConfig`.
-    ///
-    /// Returns `(handler, host)`. The `handler` is a `Box<dyn SpawnHandler>`;
-    /// assign it to `NodeConfig::spawn_handler` before starting the node.
+    /// Build an `ErpcHost` with a worker thread pool.
     ///
     /// # Parameters
     ///
@@ -189,27 +98,22 @@ impl ErpcHost {
     ///   erpc error reply.
     /// - `worker_threads`: thread pool size (clamped to at least 1).
     ///
-    /// The `SPAWN_REPLY` is enqueued through the node's own reply handle in
-    /// [`handle_node_events`](Self::handle_node_events), which takes `&mut Node`
-    /// -- so no reply handle needs to be threaded in here. (A handle minted
-    /// before `Node::start` would point at a throwaway queue the node never
-    /// drains, silently dropping every `Accepted` reply.)
-    pub fn build<F>(handler_fn: F, worker_threads: usize) -> (Box<dyn SpawnHandler>, Self)
+    /// Unlike the pre-seam design, this returns just the host -- there is no
+    /// `SpawnHandler` to install in `NodeConfig`. The host is driven entirely by
+    /// `SubstrateEvent::SpawnRequest` events: feed them via
+    /// [`handle_event`](Self::handle_event) (generic) or
+    /// [`handle_node_events`](Self::handle_node_events) (concrete `Node`).
+    pub fn build<F>(handler_fn: F, worker_threads: usize) -> Self
     where
         F: Fn(ErpcCall) -> Term + Send + Sync + 'static,
     {
-        let (results_tx, results_rx) = bounded::<(erly_symbols::Pid, Term)>(1024);
+        let (results_tx, results_rx) = bounded::<(Pid, Term)>(1024);
         let (work_tx, work_rx) = bounded::<WorkItem>(256);
-
-        let state = Arc::new(Mutex::new(SharedState {
-            pending: HashMap::new(),
-            results_tx,
-        }));
 
         let handler_fn = Arc::new(handler_fn);
 
-        // Wrap the receiver in a Mutex so multiple worker threads can pull
-        // from the same channel without racing.
+        // Wrap the receiver in a Mutex so multiple worker threads can pull from
+        // the same channel without racing.
         let work_rx_shared = Arc::new(Mutex::new(work_rx));
         let num_workers = worker_threads.max(1);
         let mut workers = Vec::with_capacity(num_workers);
@@ -217,12 +121,13 @@ impl ErpcHost {
         for _ in 0..num_workers {
             let rx = Arc::clone(&work_rx_shared);
             let hfn = Arc::clone(&handler_fn);
+            let result_tx = results_tx.clone();
             let handle = thread::spawn(move || {
                 loop {
-                    // Hold the lock only long enough to call recv(). Recover
-                    // from a poisoned lock rather than propagating the panic:
-                    // a single handler panic on one worker must not cascade and
-                    // wedge every other worker out of the shared receiver.
+                    // Hold the lock only long enough to call recv(). Recover from
+                    // a poisoned lock rather than propagating the panic: a single
+                    // handler panic on one worker must not cascade and wedge every
+                    // other worker out of the shared receiver.
                     let item = match rx
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -244,105 +149,129 @@ impl ErpcHost {
                         }
                     };
                     // If the channel is full or closed, silently drop the result.
-                    let _ = item.results_tx.send((item.pid, reply_term));
+                    let _ = result_tx.send((item.pid, reply_term));
                 }
             });
             workers.push(handle);
         }
 
-        let spawn_handler = Box::new(ErpcSpawnHandler {
-            state: Arc::clone(&state),
-        });
-
-        let host = ErpcHost {
-            state,
+        ErpcHost {
             results_rx,
             work_tx,
             _workers: workers,
-        };
-
-        (spawn_handler, host)
+        }
     }
 
-    /// Process `NodeEvent`s from `Node::poll`.
+    /// Handle a single driver-fed [`SubstrateEvent`] over any substrate.
     ///
-    /// For each `SpawnRequestDeferred` event that matches a pending erpc
-    /// request: allocates a local pid, sends `SpawnResponse::Accepted{pid}`,
-    /// and dispatches the work to the thread pool.
+    /// On a [`SubstrateEvent::SpawnRequest`] whose MFA is `erpc:execute_call/4`,
+    /// allocates a local pid, dispatches the work to the pool, and replies
+    /// `Accepted { pid }` via [`NodeSubstrate::reply_spawn_request`]. A non-erpc
+    /// MFA (or malformed args) is refused. If the pool is shut down the enqueue
+    /// fails, so the request is refused instead (the erpc caller fails fast via
+    /// `{spawn_reply, ReqId, error, Reason}` rather than monitoring a process
+    /// that never emits a DOWN) and [`ErpcEvent::PoolShutdown`] is surfaced. All
+    /// other event variants are ignored. The substrate-neutral entry point a
+    /// foreign driver (DREAM) calls.
+    pub fn handle_event<S: NodeSubstrate>(
+        &mut self,
+        substrate: &mut S,
+        event: SubstrateEvent,
+    ) -> Result<Vec<ErpcEvent>, SubErr<S>> {
+        let mut events = Vec::new();
+        if let SubstrateEvent::SpawnRequest { request } = event {
+            self.dispatch_spawn_request(substrate, request, &mut events)?;
+        }
+        Ok(events)
+    }
+
+    /// Process `NodeEvent`s from `Node::poll` (concrete blocking driver).
     ///
-    /// # Events surfaced
-    ///
-    /// Returns any [`ErpcEvent`]s produced (e.g. unknown MFA notices). In the
-    /// current implementation all non-erpc spawn requests are refused in the
-    /// handler, so this list is typically empty.
+    /// Bridges each `NodeEvent::SpawnRequest` into a
+    /// [`SubstrateEvent::SpawnRequest`] and threads it through the
+    /// substrate-neutral [`handle_event`](Self::handle_event). A foreign
+    /// substrate produces `SubstrateEvent::SpawnRequest`s directly.
     pub fn handle_node_events(
         &mut self,
-        events: &[NodeEvent],
-        node: &mut Node,
-    ) -> Result<Vec<ErpcEvent>, ErpcHostError> {
-        let mut erpc_events = Vec::new();
+        events: &[erly_node_blocking::NodeEvent],
+        node: &mut erly_node_blocking::Node,
+    ) -> Result<Vec<ErpcEvent>, ErpcHostError<erly_node_blocking::NodeError>> {
+        let mut out = Vec::new();
         for event in events {
-            if let NodeEvent::SpawnRequestDeferred { ref_, .. } = event {
-                let entry = {
-                    let mut state = self.state.lock().expect("erpc state lock poisoned");
-                    state.pending.remove(ref_)
-                };
-                if let Some(pr) = entry {
-                    let pid = node.local_pid();
-                    let results_tx = {
-                        self.state
-                            .lock()
-                            .expect("erpc state lock poisoned")
-                            .results_tx
-                            .clone()
-                    };
-                    let item = WorkItem {
-                        call: pr.call,
-                        pid: pid.clone(),
-                        results_tx,
-                    };
-                    // Reply through the node's OWN reply handle: that is the
-                    // queue `Node::poll` drains. A handle captured at build time
-                    // (before `Node::start`) would target a throwaway queue, so
-                    // the `Accepted` reply would never reach the peer.
-                    let reply_handle = node.reply_handle();
-                    // Enqueue to the pool FIRST. Only commit to `Accepted` if
-                    // the work is actually queued: if the pool is shut down the
-                    // worker would never run, so an `Accepted` here would leave
-                    // the peer monitoring a process that emits no DOWN -- a
-                    // permanent hang. Instead, refuse the spawn so the caller's
-                    // `erpc:call` fails fast via `{spawn_reply, ReqId, error,
-                    // Reason}` (erpc.erl result/4 line 1387).
-                    if self.work_tx.send(item).is_err() {
-                        reply_handle
-                            .reply_spawn_request(pr.handle, SpawnResponse::default_refused());
-                        erpc_events.push(ErpcEvent::PoolShutdown);
-                    } else {
-                        reply_handle
-                            .reply_spawn_request(pr.handle, SpawnResponse::Accepted { pid });
-                    }
-                }
+            if let erly_node_blocking::NodeEvent::SpawnRequest { request } = event {
+                let mut evs = self.handle_event(
+                    node,
+                    SubstrateEvent::SpawnRequest {
+                        request: request.as_ref().clone(),
+                    },
+                )?;
+                out.append(&mut evs);
             }
         }
-        Ok(erpc_events)
+        Ok(out)
     }
 
-    /// Drain completed erpc results and deliver exit signals via `Node::exit`.
+    /// Drain completed erpc results and deliver exit signals via the substrate.
     ///
-    /// For each completed call, sends `Node::exit(pid, {Ref, return, Result})`
-    /// (on success) or `Node::exit(pid, {Ref, error, Reason, [{M, F, A, []}]})`
-    /// (on panic).
+    /// For each completed call, sends `exit(pid, {Ref, return, Result})` (on
+    /// success) or `exit(pid, {Ref, error, Reason, [{M, F, A, []}]})` (on panic).
     /// The OTP caller's `erpc:call` unpackages the result from the monitor-down
     /// reason.
     ///
     /// Returns the number of results drained.
-    pub fn drain_results(&mut self, node: &mut Node) -> Result<usize, ErpcHostError> {
+    pub fn drain_results<S: NodeSubstrate>(
+        &mut self,
+        substrate: &mut S,
+    ) -> Result<usize, SubErr<S>> {
         let mut count = 0;
         while let Ok((pid, result)) = self.results_rx.try_recv() {
-            node.exit(pid, result)?;
+            substrate
+                .exit(pid, result)
+                .map_err(ErpcHostError::Substrate)?;
             count += 1;
         }
         Ok(count)
+    }
+
+    fn dispatch_spawn_request<S: NodeSubstrate>(
+        &mut self,
+        substrate: &mut S,
+        request: SpawnRequest,
+        events: &mut Vec<ErpcEvent>,
+    ) -> Result<(), SubErr<S>> {
+        // Only `erpc:execute_call/4` is an erpc call; everything else is refused.
+        let call = match decode_erpc_call(&request) {
+            Some(c) => c,
+            None => {
+                substrate
+                    .reply_spawn_request(&request.ref_, SpawnResponse::default_refused())
+                    .map_err(ErpcHostError::Substrate)?;
+                return Ok(());
+            }
+        };
+
+        let pid = substrate.local_pid();
+        let item = WorkItem {
+            call,
+            pid: pid.clone(),
+        };
+
+        // Enqueue to the pool FIRST. Only commit to `Accepted` if the work is
+        // actually queued: if the pool is shut down the worker would never run,
+        // so an `Accepted` here would leave the peer monitoring a process that
+        // emits no DOWN -- a permanent hang. Refuse instead so the caller's
+        // `erpc:call` fails fast (erpc.erl result/4 line 1387).
+        if self.work_tx.send(item).is_err() {
+            substrate
+                .reply_spawn_request(&request.ref_, SpawnResponse::default_refused())
+                .map_err(ErpcHostError::Substrate)?;
+            events.push(ErpcEvent::PoolShutdown);
+        } else {
+            substrate
+                .reply_spawn_request(&request.ref_, SpawnResponse::Accepted { pid })
+                .map_err(ErpcHostError::Substrate)?;
+        }
+        Ok(())
     }
 }
 
@@ -361,12 +290,22 @@ pub enum ErpcEvent {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Decode `erpc:execute_call(Ref, M, F, ArgList)` args from a `SpawnRequest`.
+/// Decode an `erpc:execute_call(Ref, M, F, ArgList)` request into an [`ErpcCall`].
 ///
-/// The wire shape is a proper list `[Ref, M, F, ArgList]` (4 elements).
-/// Reference: `erpc.erl::execute_call/4` lines 1260-1261; the caller side
-/// passes `[Res, M, F, A]` at `erpc.erl:305`.
-fn decode_erpc_args(request: &SpawnRequest) -> Option<ErpcCall> {
+/// Returns `None` for a non-`erpc:execute_call/4` MFA or a malformed arg list.
+/// The wire arg shape is a proper list `[Ref, M, F, ArgList]` (4 elements).
+/// Reference: `erpc.erl::execute_call/4` lines 1260-1261; the caller side passes
+/// `[Res, M, F, A]` at `erpc.erl:305`.
+fn decode_erpc_call(request: &SpawnRequest) -> Option<ErpcCall> {
+    let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
+    let execute_call_atom = Atom::from_utf8(b"execute_call").expect("static atom");
+    if request.mfa.module != erpc_atom
+        || request.mfa.function != execute_call_atom
+        || request.mfa.arity != 4
+    {
+        return None;
+    }
+
     let elements = match &request.args {
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
         _ => return None,

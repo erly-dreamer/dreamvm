@@ -54,8 +54,11 @@ A Rust process that advertises `DFLAG_PUBLISHED = 1`. Appears in
 that participate as first-class cluster peers.
 
 Stack: Mode B stack + `NodeMode::Visible` configuration. Optional
-custom `SystemMessageHandler`, `SpawnHandler`, `GlobalHandler` for
-deeper participation in OTP protocols.
+custom `SystemMessageHandler` / `GlobalHandler` for deeper participation
+in OTP protocols; inbound `SPAWN_REQUEST`s surface as
+`NodeEvent::SpawnRequest` events the consumer answers via
+`Node::reply_spawn_request` (the event model, ADR 0035 -- there is no
+installed spawn handler on the blocking node).
 
 ### Choosing a shape
 

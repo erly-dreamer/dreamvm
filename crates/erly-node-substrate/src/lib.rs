@@ -30,12 +30,14 @@
 
 mod event;
 mod options;
+mod spawn;
 mod substrate;
 mod system;
 mod value_types;
 
 pub use event::SubstrateEvent;
 pub use options::SpawnOptions;
+pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 pub use substrate::NodeSubstrate;
 pub use system::SystemMessage;
 pub use value_types::{GenCallEnvelope, GenCallTag, LinkTarget, SendTarget};

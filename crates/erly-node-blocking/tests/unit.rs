@@ -70,7 +70,7 @@ use erly_node_blocking::names::NamedProcessRegistry;
 use erly_node_blocking::{
     GenCallEnvelope, GenCallTag, GlobalStrategy, MailboxError, MailboxEvent, MailboxOverflowPolicy,
     NetKernelStrategy, Node, NodeConfig, NodeError, NodeEvent, NodeMode, PeerDirection, SendTarget,
-    SpawnDecision, SpawnRequest, SpawnRequestHandle, SpawnResponse,
+    SpawnResponse,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
@@ -100,7 +100,6 @@ fn make_config(creation: u32) -> NodeConfig {
         bind: bind_addr(),
         creation,
         epmd: erly_epmd_blocking::ConnectOptions::default(),
-        spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -119,7 +118,6 @@ fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
         bind: bind_addr(),
         creation,
         epmd: erly_epmd_blocking::ConnectOptions::default(),
-        spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -1577,7 +1575,6 @@ fn tls_inbound_peer_connected_event() {
         bind: bind_addr(),
         creation: 1,
         epmd: erly_epmd_blocking::ConnectOptions::default(),
-        spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -1682,7 +1679,6 @@ fn tls_simultaneous_connect_tiebreak_refuses_when_my_name_greater() {
         bind: bind_addr(),
         creation: 1,
         epmd: erly_epmd_blocking::ConnectOptions::default(),
-        spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -1812,7 +1808,6 @@ fn tls_outbound_connect_at_addr_uses_tls_path() {
         bind: bind_addr(),
         creation: 2,
         epmd: erly_epmd_blocking::ConnectOptions::default(),
-        spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
@@ -1979,48 +1974,85 @@ fn normal_link_exit_does_not_kill_non_trapping_process() {
 }
 
 // ---------------------------------------------------------------------------
-// SpawnRequestHandle::new + deferred SPAWN_REPLY flags (erl_process.c:13099-13103)
+// Inbound SPAWN_REQUEST event + SPAWN_REPLY flags (erl_process.c:13099-13103)
 // ---------------------------------------------------------------------------
 
-/// F-0004: `SpawnRequestHandle::new` is constructible by consumers, and the
-/// deferred SPAWN_REPLY carries link/monitor flags from the original request.
+/// An unanswered inbound SPAWN_REQUEST is pruned from the node's stash when its
+/// requesting peer disconnects -- so a deferring consumer plus a peer that
+/// vanishes before the reply does not leak a stash entry per unanswered request.
+/// (ADR 0035: the node stashes a reply slot per inbound SPAWN_REQUEST; without
+/// the peer-down prune the entry would live forever.)
+#[test]
+fn unanswered_spawn_request_is_pruned_on_peer_disconnect() {
+    use erly_erldist::SpawnOption;
+
+    let cookie = "spawn_prune_cookie";
+    let node_name_str = "spawnprune@127.0.0.1";
+    let peer_name_str = "spawnprunepeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // The peer sends a SPAWN_REQUEST but the consumer never replies to it.
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: make_ref_for_peer(peer_name_str),
+            from: make_pid_for_peer(peer_name_str, 1),
+            group_leader: make_pid_for_peer(peer_name_str, 2),
+            module: atom("some_module"),
+            function: atom("some_fun"),
+            arity: 0,
+            options: vec![SpawnOption::Monitor],
+            arg_list: Term::Nil,
+            trace_token: None,
+        })
+        .expect("send spawn request");
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::SpawnRequest { .. }),
+        500,
+    );
+    assert_eq!(
+        node._test_pending_spawn_count(),
+        1,
+        "the unanswered request is stashed awaiting a reply"
+    );
+
+    // The peer disconnects before the consumer replies: the stash entry must go.
+    node.disconnect(&node_name(peer_name_str))
+        .expect("disconnect");
+    assert_eq!(
+        node._test_pending_spawn_count(),
+        0,
+        "the stashed request from the gone peer was pruned, not leaked"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// F-0004: an inbound SPAWN_REQUEST surfaces as `NodeEvent::SpawnRequest`, and
+/// the SPAWN_REPLY for an accepted request carries the link/monitor flags from
+/// the original request.
 ///
 /// Before the fix: `drain_deferred_replies` always emitted flags=0.
-/// After the fix: the accepted-path flags mirror `handle.link` / `handle.monitor`.
+/// After the fix: the accepted-path flags mirror the request's link / monitor
+/// options, which the node stashes when it surfaces the event.
 #[test]
-fn spawn_request_handle_new_and_deferred_flags() {
+fn inbound_spawn_request_event_reply_carries_flags() {
     use erly_erldist::{DistEvent, SpawnOption};
-    use erly_node_blocking::SpawnHandler;
-
-    // Handler that defers all requests. The test reconstructs the handle
-    // externally (from the SpawnRequestDeferred event fields) to call
-    // reply_spawn_request, mirroring the consumer pattern.
-    struct DeferAll;
-    impl SpawnHandler for DeferAll {
-        fn handle(&self, req: SpawnRequest) -> SpawnDecision {
-            // Construct via the new public API -- compile-time proof of F-0004.
-            let peer_node =
-                NodeName::parse(req.from.node().as_str()).expect("peer pid node should parse");
-            let handle = SpawnRequestHandle::new(
-                peer_node,
-                req.ref_.clone(),
-                req.from.clone(),
-                req.opts.link,
-                req.opts.monitor,
-            );
-            SpawnDecision::Defer(handle)
-        }
-    }
 
     let cookie = "spawn_defer_cookie";
     let node_name_str = "spawndefer@127.0.0.1";
     let peer_name_str = "spawnpeer@127.0.0.1";
 
-    let mut config = make_config_named(node_name_str, 1, cookie);
-    config.spawn_handler = Some(Box::new(DeferAll));
-
-    let mut node = Node::start_no_epmd(config).expect("start");
-    let reply_h = node.reply_handle();
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
     let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
 
     drain_until_or_timeout(
@@ -2049,33 +2081,32 @@ fn spawn_request_handle_new_and_deferred_flags() {
         })
         .expect("send spawn request");
 
-    // Poll node until SpawnRequestDeferred fires.
+    // Poll node until the SpawnRequest event surfaces; capture its ref.
     let events = drain_until_or_timeout(
         &mut node,
         &mut peer_conn,
-        |e| matches!(e, NodeEvent::SpawnRequestDeferred { .. }),
+        |e| matches!(e, NodeEvent::SpawnRequest { .. }),
         500,
     );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, NodeEvent::SpawnRequestDeferred { .. })),
-        "expected SpawnRequestDeferred event"
+    let surfaced_ref = events
+        .iter()
+        .find_map(|e| match e {
+            NodeEvent::SpawnRequest { request } => Some(request.ref_.clone()),
+            _ => None,
+        })
+        .expect("expected SpawnRequest event");
+    assert_eq!(
+        surfaced_ref, req_ref,
+        "surfaced request ref must match the sent request_id"
     );
 
-    // Consumer path: construct a handle with link+monitor and reply Accepted.
-    let peer_node = NodeName::parse(peer_name_str).unwrap();
+    // Consumer path: reply Accepted with a real subscribed local pid. The node
+    // applies the link/monitor flags it stashed from the original request.
     let spawned_pid = node.local_pid();
     let _ = node.subscribe(spawned_pid.clone());
 
-    let handle = SpawnRequestHandle::new(
-        peer_node,
-        req_ref.clone(),
-        spawner_pid.clone(),
-        true, // link from original request
-        true, // monitor from original request
-    );
-    reply_h.reply_spawn_request(handle, SpawnResponse::Accepted { pid: spawned_pid });
+    node.reply_spawn_request(&surfaced_ref, SpawnResponse::Accepted { pid: spawned_pid })
+        .expect("reply_spawn_request");
 
     // Drain to flush the deferred reply through poll.
     let deadline = std::time::Instant::now() + Duration::from_millis(300);
@@ -2112,8 +2143,8 @@ fn spawn_request_handle_new_and_deferred_flags() {
         );
     }
     // If timing means the reply wasn't buffered in the final poll, the
-    // compile-proof (SpawnRequestHandle::new with link/monitor) and the
-    // drain_deferred_replies fix are still exercised by the code path above.
+    // accepted-reply path (link/monitor flags applied from the stashed request)
+    // and the drain_deferred_replies fix are still exercised by the code above.
 
     node.shutdown().unwrap();
 }
@@ -2136,35 +2167,12 @@ fn spawn_request_handle_new_and_deferred_flags() {
 #[test]
 fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
     use erly_erldist::{DistEvent, MonitorTarget, SpawnOption};
-    use erly_node_blocking::SpawnHandler;
-
-    // Handler that defers; the test accepts via reply_spawn_request with a
-    // real subscribed local pid, mirroring the erpc-host-blocking consumer.
-    struct DeferAll;
-    impl SpawnHandler for DeferAll {
-        fn handle(&self, req: SpawnRequest) -> SpawnDecision {
-            let peer_node =
-                NodeName::parse(req.from.node().as_str()).expect("peer pid node should parse");
-            let handle = SpawnRequestHandle::new(
-                peer_node,
-                req.ref_.clone(),
-                req.from.clone(),
-                req.opts.link,
-                req.opts.monitor,
-            );
-            SpawnDecision::Defer(handle)
-        }
-    }
 
     let cookie = "spawn_mon_cookie";
     let node_name_str = "spawnmon@127.0.0.1";
     let peer_name_str = "spawnmonpeer@127.0.0.1";
 
-    let mut config = make_config_named(node_name_str, 1, cookie);
-    config.spawn_handler = Some(Box::new(DeferAll));
-
-    let mut node = Node::start_no_epmd(config).expect("start");
-    let reply_h = node.reply_handle();
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
     let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
 
     drain_until_or_timeout(
@@ -2193,34 +2201,35 @@ fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
         })
         .expect("send spawn request");
 
-    drain_until_or_timeout(
+    let events = drain_until_or_timeout(
         &mut node,
         &mut peer_conn,
-        |e| matches!(e, NodeEvent::SpawnRequestDeferred { .. }),
+        |e| matches!(e, NodeEvent::SpawnRequest { .. }),
         500,
     );
+    let surfaced_ref = events
+        .iter()
+        .find_map(|e| match e {
+            NodeEvent::SpawnRequest { request } => Some(request.ref_.clone()),
+            _ => None,
+        })
+        .expect("expected SpawnRequest event");
 
     // Accept with a real local pid. Deliberately NOT subscribed: an
     // erpc-hosted process never subscribes a mailbox (it is a logical process
     // whose only observable behaviour is its exit reason). The monitor-down
     // must still fire to the remote watcher on exit -- mirroring
     // `erly-node-tokio::exit`, which propagates monitors regardless of mailbox
-    // subscription.
-    let peer_node = NodeName::parse(peer_name_str).unwrap();
+    // subscription. The node applies the monitor flag it stashed from the
+    // original request.
     let spawned_pid = node.local_pid();
-    let handle = SpawnRequestHandle::new(
-        peer_node,
-        req_ref.clone(),
-        spawner_pid.clone(),
-        false, // no link
-        true,  // monitor
-    );
-    reply_h.reply_spawn_request(
-        handle,
+    node.reply_spawn_request(
+        &surfaced_ref,
         SpawnResponse::Accepted {
             pid: spawned_pid.clone(),
         },
-    );
+    )
+    .expect("reply_spawn_request");
 
     // Flush the deferred SPAWN_REPLY (also records the monitor).
     let deadline = std::time::Instant::now() + Duration::from_millis(300);
@@ -2301,29 +2310,12 @@ fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
 #[test]
 fn spawn_request_args_is_single_term() {
     use erly_erldist::SpawnOption;
-    use erly_node_blocking::SpawnHandler;
-    use std::sync::{Arc, Mutex};
-
-    // Capture the args term from the first request.
-    #[derive(Clone)]
-    struct CaptureArgs(Arc<Mutex<Option<Term>>>);
-    impl SpawnHandler for CaptureArgs {
-        fn handle(&self, req: SpawnRequest) -> SpawnDecision {
-            *self.0.lock().unwrap() = Some(req.args);
-            SpawnDecision::Reply(SpawnResponse::default_refused())
-        }
-    }
-
-    let captured: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
-    let handler = CaptureArgs(Arc::clone(&captured));
 
     let cookie = "spawn_args_cookie";
     let node_name_str = "spawn_args_node@127.0.0.1";
     let peer_name_str = "spawn_args_peer@127.0.0.1";
 
-    let mut config = make_config_named(node_name_str, 1, cookie);
-    config.spawn_handler = Some(Box::new(handler));
-    let mut node = Node::start_no_epmd(config).expect("start");
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
     let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
 
     drain_until_or_timeout(
@@ -2360,16 +2352,19 @@ fn spawn_request_args_is_single_term() {
         })
         .expect("send spawn request");
 
-    // Poll until the handler fires.
-    drain_until_or_timeout(
+    // Poll until the SpawnRequest event surfaces; capture its args term.
+    let events = drain_until_or_timeout(
         &mut node,
         &mut peer_conn,
-        |_| captured.lock().unwrap().is_some(),
+        |e| matches!(e, NodeEvent::SpawnRequest { .. }),
         500,
     );
+    let got = events.iter().find_map(|e| match e {
+        NodeEvent::SpawnRequest { request } => Some(request.args.clone()),
+        _ => None,
+    });
 
-    let got = captured.lock().unwrap().clone();
-    assert!(got.is_some(), "handler should have been called");
+    assert!(got.is_some(), "SpawnRequest event should have surfaced");
     assert_eq!(
         got.unwrap(),
         arg_list,
@@ -2998,39 +2993,6 @@ fn node_config_net_ticktime_propagates() {
     // The node must start without error and the custom tick time must not panic.
     let node = Node::start_no_epmd(cfg).expect("start_no_epmd with 30s net_ticktime");
     assert_eq!(node.peer_count(), 0);
-    node.shutdown().unwrap();
-}
-
-// ---------------------------------------------------------------------------
-// SpawnRequestHandle drop guard: auto-refuses on drop via with_auto_refuse
-// ---------------------------------------------------------------------------
-
-/// Dropping a `SpawnRequestHandle` armed with `with_auto_refuse` must push
-/// `SpawnResponse::Refused { reason: system_limit }` to the reply queue
-/// without any explicit `reply_spawn_request` call.
-///
-/// Before the fix: no drop guard existed; dropping the handle silently
-/// abandoned the pending SPAWN_REQUEST and left the peer blocking forever.
-#[test]
-fn spawn_request_handle_drop_guard_auto_refuses() {
-    // Construct a node to get a real NodeReplyHandle.
-    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
-    let reply_h = node.reply_handle();
-
-    let peer = node_name("dropper@127.0.0.1");
-    let req_ref = local_ref("dropper@127.0.0.1");
-    let to_pid = make_pid("dropper@127.0.0.1", 1);
-
-    // Arm the drop guard and drop without replying.
-    let handle =
-        SpawnRequestHandle::new(peer, req_ref, to_pid, false, false).with_auto_refuse(&reply_h);
-    drop(handle); // Drop guard fires: pushes a refused reply to the queue.
-
-    // Poll the node: drain_deferred_replies processes the queued refused reply.
-    // The peer is not connected so the send is silently dropped (fire-and-forget).
-    // We assert no panic occurs and the poll completes without error.
-    let _ = node.poll(Duration::from_millis(1));
-
     node.shutdown().unwrap();
 }
 

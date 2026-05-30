@@ -6,7 +6,6 @@ use erly_symbols::NodeName;
 use crate::error::NodeError;
 use crate::global::GlobalStrategy;
 use crate::mailbox::MailboxOverflowPolicy;
-use crate::spawn::SpawnHandler;
 use crate::system::SystemMessageHandler;
 
 /// Configuration for a [`crate::node::Node`] instance.
@@ -29,8 +28,6 @@ pub struct NodeConfig {
     /// are set. Tests that spin up a per-test epmd set this to the fixture port
     /// so the node and the fixture share the same EPMD instance.
     pub epmd: erly_epmd_blocking::ConnectOptions,
-    /// Optional consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
-    pub spawn_handler: Option<Box<dyn SpawnHandler>>,
     /// How to respond to `global` protocol messages from peers.
     pub global_strategy: GlobalStrategy,
     /// How to respond to `net_kernel` queries from peers.

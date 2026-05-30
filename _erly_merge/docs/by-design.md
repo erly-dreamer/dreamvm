@@ -880,11 +880,14 @@ would require implementing the lock-and-resolve consensus
 protocol, which is out of scope. Documented in
 `docs/crates/erly-node-blocking.md` Notes on design choices.
 
-## Why does `erly-node-blocking`'s default `SpawnHandler` refuse with `system_limit`?
+## Why does `SpawnResponse::default_refused()` refuse with `system_limit`?
 
-When the default `SpawnHandler` refuses a SPAWN_REQUEST, why
-does it return `system_limit` and not the more familiar
-`noproc`?
+When a host refuses a SPAWN_REQUEST via
+`SpawnResponse::default_refused()` (e.g. the erpc host on a non-erpc MFA, or
+a pool-shutdown refuse), why does it return `system_limit` and not the more
+familiar `noproc`? (Pre-ADR-0035 this was the blocking node's default
+`SpawnHandler`; the synchronous handler is gone, but the refuse atom and its
+rationale are unchanged -- the choice now lives on `SpawnResponse`.)
 
 **Answer.** `noproc` is the wrong atom. It is what
 `gen_server:call` raises when you call a dead pid -- the

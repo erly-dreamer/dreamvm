@@ -1,13 +1,19 @@
-//! erpc spawn-request handler hosted by `erly-node-blocking`.
+//! erpc spawn-request host, generic over the
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (ADR 0034).
 //!
-//! An [`ErpcHost`] intercepts inbound `SPAWN_REQUEST` messages with MFA
-//! `erpc:execute_call/4`, dispatches them to a consumer-supplied callback on
+//! An [`ErpcHost`] reacts to inbound `SubstrateEvent::SpawnRequest` events with
+//! MFA `erpc:execute_call/4`, dispatches them to a consumer-supplied callback on
 //! a crossbeam thread pool, and replies via the OTP erpc wire protocol:
 //!
-//! 1. `SPAWN_REPLY` with `SpawnResponse::Accepted { pid }` -- allocates a
-//!    local pid for the spawned process.
-//! 2. `Node::exit(pid, {Ref, return, ReturnValue})` -- the monitor-down
-//!    delivery that the OTP caller's `erpc:call` unwraps as the return value.
+//! 1. `SpawnResponse::Accepted { pid }` -- a local pid allocated for the spawned
+//!    process, sent via `NodeSubstrate::reply_spawn_request`.
+//! 2. `exit(pid, {Ref, return, ReturnValue})` -- the monitor-down delivery that
+//!    the OTP caller's `erpc:call` unwraps as the return value.
+//!
+//! The same host logic serves `erly-node-blocking`, `erly-node-tokio`, and a
+//! bring-your-own cooperative scheduler (DREAM): there is no installed
+//! spawn-handler; every inbound request surfaces as an event the host answers in
+//! the consumer's own event loop.
 //!
 //! # Wire protocol
 //!
@@ -29,7 +35,7 @@
 //! # Scope reduction
 //!
 //! Shipped in the initial release:
-//! - Basic spawn-and-reply path via the `SpawnDecision::Defer` hook.
+//! - Basic spawn-and-reply path via the `SubstrateEvent::SpawnRequest` event.
 //! - Thread pool via crossbeam channels.
 //!
 //! Deferred (see `docs/crates/erly-erpc-host-blocking.md` Out-of-scope):
@@ -43,8 +49,9 @@
 //! Requires OTP 23+ (erpc + `DFLAG_SPAWN`). Peer-OTP range pinned in
 //! `docs/crates/erly-erpc-host-blocking.md`.
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends on
-//! `erly-node-blocking` (layer 7).
+//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Generic over
+//! `erly-node-substrate` (layer 6); depends on `erly-node-blocking` (layer 7)
+//! for the concrete `handle_node_events` bridge.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

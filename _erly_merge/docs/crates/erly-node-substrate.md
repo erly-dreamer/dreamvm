@@ -148,11 +148,22 @@ API in `docs/crates/erly-node-blocking.md`):
     side-channel for deferred replies from a worker thread / task /
     follow-up process (ADR 0023).
 
+- **Inbound spawn-request reply** (non-blocking; added by the
+  `erly-erpc-host-blocking` retrofit, ADR 0035):
+  - `reply_spawn_request(&mut self, request_ref: &Ref, response: SpawnResponse)
+    -> Result<(), Self::Error>` -- answer an inbound
+    `SubstrateEvent::SpawnRequest` by ref (accept with the spawned pid, or
+    refuse). The substrate owns the stashed reply context; the host owns the
+    accept/refuse decision. The inbound counterpart of `reply_gen_call`'s
+    outbound reply.
+
 - **The `SubstrateEvent` delivery model (as a contract, not a `recv`).**
   The host consumes events the *driver feeds in*: `Message(Term)`,
   `Exit { from, reason }`, `MonitorDown { ref_, target, reason }`,
   `GenCall { envelope }`, `SysCall { from_pid, tag, message }`,
-  `NodeUp(NodeName)`, and `NodeDown { node, reason }`. `NodeDown`'s
+  `SpawnRequest { request }` (inbound `SPAWN_REQUEST`, answered by
+  `reply_spawn_request`; ADR 0035), `NodeUp(NodeName)`, and
+  `NodeDown { node, reason }`. `NodeDown`'s
   `reason` is a substrate-neutral `Term`: the Node driver maps its typed
   `NodeDownReason` onto a term so the host stays decoupled from any one
   substrate's error model. The trait specifies the *event type* the host
@@ -220,6 +231,20 @@ API in `docs/crates/erly-node-blocking.md`):
   seam's taken extensions are now: `SysCall` + `terminate_local` (gen_server
   pilot), `is_process_alive` + `is_local_pid` (global host).
 
+  *The `erly-erpc-host-blocking` retrofit (ADR 0035, fifth host) drove the
+  largest extension: an entire inbound sub-protocol.* erpc is coupled to the
+  `SPAWN_REQUEST` path -- decode the request, decide accept/refuse, reply -- none
+  of which was on the seam. It crosses now as an **event**:
+  `SubstrateEvent::SpawnRequest { request: SpawnRequest }` carries the
+  fully-decoded request, and `reply_spawn_request(&Ref, SpawnResponse)` answers
+  it by ref (the substrate owns the stashed reply context). The value types
+  `SpawnMfa` / `SpawnOpts` / `SpawnRequest` / `SpawnResponse` were lifted here
+  (the `SendTarget` precedent). This replaced `erly-node-blocking`'s synchronous
+  `SpawnHandler` install with the event model; the public `SpawnHandler` /
+  `SpawnDecision` API was deleted (ADR 0035). Unlike the prior four hosts'
+  small additions, this is a whole protocol direction the seam now models -- the
+  inbound counterpart of `reply_gen_call`'s outbound reply.
+
 - **Owned value types** not already in `erly-symbols` / `erly-etf`:
   `SendTarget`, `LinkTarget`, `GenCallEnvelope` / `GenCallTag` -- lifted
   here as the canonical home and re-exported by `erly-node-blocking` so a
@@ -227,9 +252,13 @@ API in `docs/crates/erly-node-blocking.md`):
   identity fork (ADR 0004; Resolved question 1). Plus `SpawnOptions`
   (substrate-neutral spawn options; `trap_exit` is the universal OTP
   concept a substrate maps to its native mailbox options), `SubstrateEvent`
-  (the driver-fed inbound event above), and `SystemMessage` (the decoded
+  (the driver-fed inbound event above), `SystemMessage` (the decoded
   sys-protocol message `SubstrateEvent::SysCall` carries, lifted from
-  `erly-node-blocking` for the genserver retrofit).
+  `erly-node-blocking` for the genserver retrofit), and the inbound
+  spawn-request types `SpawnMfa` / `SpawnOpts` / `SpawnRequest` /
+  `SpawnResponse` (carried by `SubstrateEvent::SpawnRequest` and
+  `reply_spawn_request`, lifted from `erly-node-blocking` for the erpc
+  retrofit, ADR 0035).
 
 ### Out of scope
 

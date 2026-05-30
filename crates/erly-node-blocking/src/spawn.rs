@@ -1,109 +1,34 @@
+//! Inbound spawn-request handling (ADR 0034 follow-on, event model).
+//!
+//! The value types (`SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse`)
+//! live in `erly-node-substrate` so the seam can model the inbound
+//! `SPAWN_REQUEST` sub-protocol substrate-neutrally; they are re-exported here
+//! for existing consumer import paths.
+//!
+//! The node surfaces every inbound `SPAWN_REQUEST` as a
+//! [`NodeEvent::SpawnRequest`](crate::NodeEvent::SpawnRequest) (bridged to
+//! `SubstrateEvent::SpawnRequest`), stashing a [`SpawnRequestHandle`] keyed by
+//! the request ref. The consumer replies -- accept or refuse -- via
+//! [`Node::reply_spawn_request`](crate::Node::reply_spawn_request) (with
+//! `&mut Node`, from the drive loop) or, cross-thread, via
+//! [`NodeReplyHandle::reply_spawn_request`] (queued, drained on the next poll).
+//! Both reply by ref; the node owns the stashed reply context. There is no
+//! synchronous `SpawnHandler` callback -- the host decides accept / refuse /
+//! dispatch in its own event loop.
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use erly_etf::Term;
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use erly_symbols::{NodeName, Pid, Ref};
 
-/// The module, function, and arity of a spawn request.
-pub struct SpawnMfa {
-    /// Module atom.
-    pub module: Atom,
-    /// Function atom.
-    pub function: Atom,
-    /// Arity.
-    pub arity: u32,
-}
+pub use erly_node_substrate::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 
-/// Spawn options extracted from a `SPAWN_REQUEST` message.
-pub struct SpawnOpts {
-    /// Whether to link the spawned process to the requester.
-    pub link: bool,
-    /// Whether to monitor the spawned process from the requester.
-    pub monitor: bool,
-    /// The group leader pid, if specified.
-    pub group_leader: Option<Pid>,
-    /// Any option terms not recognised by erly-node-blocking.
-    pub other: Vec<Term>,
-}
-
-/// A fully-decoded inbound `SPAWN_REQUEST` or `SPAWN_REQUEST_TT` message.
-pub struct SpawnRequest {
-    /// The requesting process.
-    pub from: Pid,
-    /// The request reference (used as the SPAWN_REPLY correlation key).
-    pub ref_: Ref,
-    /// The requested MFA.
-    pub mfa: SpawnMfa,
-    /// The spawn argument list as a single payload term, matching OTP's wire
-    /// shape (`dist.c:1842-1876`). The spawned process destructures this term
-    /// itself; erly-node-blocking does not parse individual arguments. Typically a
-    /// `Term::List` or `Term::Nil` for zero-argument calls.
-    pub args: Term,
-    /// The spawn options.
-    pub opts: SpawnOpts,
-    /// The trace token term, if this was a `SPAWN_REQUEST_TT` (op 30).
-    pub trace_token: Option<Term>,
-}
-
-/// Consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
-pub trait SpawnHandler: Send + Sync {
-    /// Decide what to do with the incoming spawn request.
-    ///
-    /// Return `SpawnDecision::Reply` for an immediate answer from the
-    /// poll-thread context, or `SpawnDecision::Defer` to take ownership of
-    /// the reply and dispatch it later via
-    /// `NodeReplyHandle::reply_spawn_request`. See ADR 0023.
-    fn handle(&self, request: SpawnRequest) -> SpawnDecision;
-}
-
-/// The handler's decision for a `SPAWN_REQUEST`.
-pub enum SpawnDecision {
-    /// Reply now, from the poll-thread context.
-    Reply(SpawnResponse),
-    /// Take ownership of the reply. erly-node-blocking holds the slot open until
-    /// `NodeReplyHandle::reply_spawn_request` is called.
-    Defer(SpawnRequestHandle),
-}
-
-/// The reply to a `SPAWN_REQUEST`.
-pub enum SpawnResponse {
-    /// Accepted: here is the local pid we spawned.
-    Accepted {
-        /// The freshly-spawned local pid.
-        pid: Pid,
-    },
-    /// Refused: reply SPAWN_REPLY with this error reason atom.
-    Refused {
-        /// The refuse reason atom. OTP-canonical values: `system_limit`,
-        /// `badopt`, `argument_list_decode_failure`. See scope doc.
-        reason: Atom,
-    },
-}
-
-impl SpawnResponse {
-    /// `SpawnResponse::Refused { reason: atom("system_limit") }`.
-    pub fn default_refused() -> SpawnResponse {
-        let reason = Atom::from_utf8(b"system_limit").expect("system_limit is valid UTF-8");
-        SpawnResponse::Refused { reason }
-    }
-}
-
-/// Opaque handle for a deferred SPAWN_REQUEST reply.
-///
-/// Obtained via `SpawnDecision::Defer`. `Send + Sync` so worker threads can
-/// hold and reply through it.
-///
-/// **Drop guard**: if the handle is dropped without a reply being sent, the
-/// node automatically sends `SpawnResponse::Refused { reason: system_limit }`
-/// to prevent the peer from blocking indefinitely. The guard fires when the
-/// internal reply queue (injected by `dispatch_spawn_request`) is present.
-/// Handles constructed via [`SpawnRequestHandle::new`] without an injected
-/// queue have no guard and drop silently (consumer-constructed handles for
-/// the explicit-reply path).
-///
-/// Construct via [`SpawnRequestHandle::new`] inside a [`SpawnHandler::handle`]
-/// implementation when returning [`SpawnDecision::Defer`].
-pub struct SpawnRequestHandle {
+/// The node-internal reply context for a deferred `SPAWN_REQUEST`, stashed by
+/// the node (keyed by the request ref) when it surfaces a
+/// [`NodeEvent::SpawnRequest`](crate::NodeEvent::SpawnRequest). It carries the
+/// fields `send_spawn_reply` needs to dispatch the `SPAWN_REPLY` to the
+/// requesting peer.
+pub(crate) struct SpawnRequestHandle {
     /// The peer node to dispatch the SPAWN_REPLY to.
     pub(crate) peer: NodeName,
     /// The correlation reference from the original SPAWN_REQUEST.
@@ -116,90 +41,21 @@ pub struct SpawnRequestHandle {
     /// Whether the original SPAWN_REQUEST requested a monitor from the
     /// requester on the spawned process (erl_process.c:13099-13103).
     pub(crate) monitor: bool,
-    /// Drop-guard queue. `Some` when the node's `dispatch_spawn_request` has
-    /// injected the reply queue (i.e., this handle was returned from a
-    /// `SpawnHandler` as `SpawnDecision::Defer`). `None` for consumer-
-    /// constructed handles used in the explicit-reply path.
-    ///
-    /// On drop: if `Some`, pushes `DeferredReply::Spawn { ..., response:
-    /// default_refused() }` so the peer is not left waiting.
-    ///
-    /// `NodeReplyHandle::reply_spawn_request` takes the queue out before
-    /// pushing the actual reply, leaving `None` so the Drop is a no-op.
-    pub(crate) reply_queue: Option<Arc<Mutex<VecDeque<DeferredReply>>>>,
 }
 
-impl SpawnRequestHandle {
-    /// Build a deferred-reply handle from the fields of the inbound
-    /// `SPAWN_REQUEST`.
-    ///
-    /// Called inside [`SpawnHandler::handle`] when the handler decides to
-    /// return [`SpawnDecision::Defer`].  The `peer`, `request_id`, and `to`
-    /// values come from the [`SpawnRequest`] passed to the handler; `link` and
-    /// `monitor` come from [`SpawnRequest::opts`].
-    pub fn new(peer: NodeName, request_id: Ref, to: Pid, link: bool, monitor: bool) -> Self {
-        SpawnRequestHandle {
-            peer,
-            request_id,
-            to,
-            link,
-            monitor,
-            reply_queue: None,
-        }
-    }
-
-    /// Arm the drop guard: attach the node's `NodeReplyHandle` so that if
-    /// this handle is dropped without a reply being sent, the guard
-    /// automatically queues `SpawnResponse::Refused { reason: system_limit }`.
-    ///
-    /// Call this immediately after constructing the handle inside
-    /// [`SpawnHandler::handle`] to ensure no peer is left waiting if the
-    /// reply path is interrupted (panic, early return, etc.).
-    pub fn with_auto_refuse(mut self, reply_handle: &NodeReplyHandle) -> Self {
-        self.reply_queue = Some(Arc::clone(&reply_handle.queue));
-        self
-    }
-}
-
-impl Drop for SpawnRequestHandle {
-    /// Auto-refuse on drop if the reply queue is present and no reply has
-    /// been sent yet. Prevents the peer from blocking indefinitely when a
-    /// `SpawnHandler` defers but the consumer never calls `reply_spawn_request`.
-    fn drop(&mut self) {
-        // Take the queue out: if Some, no reply was sent (reply_spawn_request
-        // takes it before pushing the real response). If None, either the
-        // reply was sent or this is a consumer-constructed handle -- either
-        // way, nothing to do.
-        if let Some(queue) = self.reply_queue.take() {
-            let refused = SpawnResponse::default_refused();
-            let handle = SpawnRequestHandle {
-                peer: self.peer.clone(),
-                request_id: self.request_id.clone(),
-                to: self.to.clone(),
-                link: self.link,
-                monitor: self.monitor,
-                reply_queue: None,
-            };
-            if let Ok(mut q) = queue.lock() {
-                q.push_back(DeferredReply::Spawn {
-                    handle,
-                    response: refused,
-                });
-            }
-        }
-    }
-}
-
-/// A pending deferred reply queued by `NodeReplyHandle::reply_spawn_request`.
+/// A pending deferred reply queued by [`NodeReplyHandle::reply_spawn_request`],
+/// drained on the next `Node::poll`. Keyed by the request ref: the node looks
+/// up the stashed [`SpawnRequestHandle`] when it drains this.
 pub(crate) enum DeferredReply {
     Spawn {
-        handle: SpawnRequestHandle,
+        request_ref: Ref,
         response: SpawnResponse,
     },
 }
 
 /// Clonable, `Send + Sync` side-handle for enqueuing deferred replies from
-/// worker threads without holding `&mut Node`. Obtain via `Node::reply_handle`.
+/// worker threads without holding `&mut Node`. Obtain via `Node::reply_handle`
+/// (ADR 0023).
 #[derive(Clone)]
 pub struct NodeReplyHandle {
     pub(crate) queue: Arc<Mutex<VecDeque<DeferredReply>>>,
@@ -212,19 +68,19 @@ impl NodeReplyHandle {
         }
     }
 
-    /// Enqueue a deferred SPAWN_REPLY. The next `Node::poll` call drains the
-    /// queue and dispatches each reply through the appropriate peer's
-    /// connection; if the peer disconnected between defer and reply, the
-    /// resulting `PeerDisconnected` event is the signal (no error is returned
-    /// here since the queue insert itself cannot fail).
+    /// Enqueue a deferred `SPAWN_REPLY` for the request identified by
+    /// `request_ref`, to be dispatched on the next `Node::poll`.
     ///
-    /// Takes the handle's internal reply-queue field (if any) before pushing,
-    /// so the handle's `Drop` guard does not fire a spurious refused reply
-    /// when `handle` is dropped at the end of this call.
-    pub fn reply_spawn_request(&self, mut handle: SpawnRequestHandle, response: SpawnResponse) {
-        // Disarm the drop guard: take the queue out before the borrow.
-        let _ = handle.reply_queue.take();
+    /// The cross-thread reply path: a worker thread that decided a spawn's fate
+    /// (accept with a pid, or refuse) enqueues it here without `&mut Node`. The
+    /// drive-loop alternative is [`Node::reply_spawn_request`](crate::Node::reply_spawn_request),
+    /// which dispatches immediately. Both reply by ref against the node's stashed
+    /// reply context; replying to an unknown ref is a no-op at drain time.
+    pub fn reply_spawn_request(&self, request_ref: Ref, response: SpawnResponse) {
         let mut q = self.queue.lock().expect("reply queue lock poisoned");
-        q.push_back(DeferredReply::Spawn { handle, response });
+        q.push_back(DeferredReply::Spawn {
+            request_ref,
+            response,
+        });
     }
 }

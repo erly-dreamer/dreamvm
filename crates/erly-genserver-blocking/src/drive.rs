@@ -319,6 +319,11 @@ pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> O
             ]);
             handle_info_to_outcome::<G>(state, msg)
         }
+        // A gen_server is not a spawn host; an inbound SPAWN_REQUEST is the erpc
+        // host's concern (the consumer routes it there, not here). A gen_server
+        // has no reply path for it, so ignore it rather than synthesising a bogus
+        // handle_info message it could not answer.
+        SubstrateEvent::SpawnRequest { .. } => Outcome::Continue(state),
     }
 }
 

@@ -4,6 +4,7 @@ use erly_etf::Term;
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::options::SpawnOptions;
+use crate::spawn::SpawnResponse;
 use crate::value_types::{GenCallEnvelope, LinkTarget, SendTarget};
 
 /// The seam the OTP-service host crates target instead of a concrete
@@ -155,4 +156,19 @@ pub trait NodeSubstrate {
     /// Return a clonable `Send + Sync` reply handle for enqueuing deferred
     /// replies from a worker thread / task without holding `&mut self`.
     fn reply_handle(&self) -> Self::ReplyHandle;
+
+    /// Reply to an inbound [`SpawnRequest`](crate::SpawnRequest), identified by
+    /// its request ref.
+    ///
+    /// The substrate stashed a reply slot when it surfaced
+    /// [`SubstrateEvent::SpawnRequest`](crate::SubstrateEvent::SpawnRequest); this
+    /// dispatches the `SPAWN_REPLY` (accept with the spawned pid, or refuse) and
+    /// consumes the slot. Replying to an unknown ref (already replied, or never
+    /// requested) is a no-op. The host owns the accept/refuse decision; the
+    /// substrate owns the wire dispatch.
+    fn reply_spawn_request(
+        &mut self,
+        request_ref: &Ref,
+        response: SpawnResponse,
+    ) -> Result<(), Self::Error>;
 }

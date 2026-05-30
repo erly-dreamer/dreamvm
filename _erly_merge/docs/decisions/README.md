@@ -202,6 +202,14 @@ one that links the old.
   `erly-node-blocking`, `erly-node-tokio`, and a BYO cooperative
   scheduler (DREAM). New trait crate `erly-node-substrate`;
   Wave-5 prerequisite + de-risking spike.
+- [0035](0035-inbound-spawn-request-seam.md) -- Follows ADR 0034.
+  The inbound `SPAWN_REQUEST` sub-protocol crosses the seam as an
+  event: spawn value types lifted to `erly-node-substrate`,
+  `SubstrateEvent::SpawnRequest` + `reply_spawn_request` op,
+  `erly-node-blocking`'s synchronous `SpawnHandler` install
+  replaced by the event model (public `SpawnHandler` /
+  `SpawnDecision` / `NodeConfig::spawn_handler` removed).
+  Retrofits `erly-erpc-host-blocking`.
 
 ### Concurrency direction (2026-05)
 

@@ -34,14 +34,14 @@ use erly_epmd_blocking::ConnectOptions as EpmdConnectOptions;
 use erly_etf::Term;
 use erly_node_blocking::{
     GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
-    NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection, SendTarget, SpawnDecision,
-    SpawnHandler, SpawnRequest, SpawnResponse, SystemMessage, SystemMessageHandler,
+    NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection, SendTarget, SpawnResponse,
+    SystemMessage, SystemMessageHandler,
 };
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
 };
 use erly_rpc::{LocalCaller, Rpc, Status};
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 /// Serialise tests in this binary: at most one fixture-backed test runs at a time.
 static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
@@ -82,7 +82,6 @@ fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture, mode: NodeMod
         bind: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         creation: 4,
         epmd: fixture_epmd_opts(fixture),
-        spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Participate,
         system_message_handler: None,
@@ -545,8 +544,9 @@ fn outbound_reg_send_delivers_to_otp() {
 }
 
 /// SPAWN_REQUEST round-trip: fixture issues `erlang:spawn/4` targeting
-/// erly-node-blocking; erly-node-blocking has no handler and refuses with `system_limit`;
-/// the OTP side observes the expected error.
+/// erly-node-blocking; the drive loop replies `default_refused` (`system_limit`)
+/// to the surfaced `NodeEvent::SpawnRequest`; the OTP side observes the
+/// expected error.
 #[test]
 fn spawn_request_refused_with_system_limit() {
     if !epmd_available() || !erl_available() {
@@ -631,15 +631,36 @@ run() ->
     )
     .expect("spawn RPC failed");
 
-    // Drain the node so it processes the inbound SPAWN_REQUEST and sends back
-    // SPAWN_REPLY with system_limit.
-    drain_node(&mut node, Duration::from_millis(500));
+    // Drive the node: it surfaces the inbound SPAWN_REQUEST as a
+    // `NodeEvent::SpawnRequest`, and we reply `default_refused` (`system_limit`)
+    // by ref so the SPAWN_REPLY reaches the fixture.
+    let mut refused = false;
+    let drive_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < drive_deadline {
+        let mut to_refuse: Vec<Ref> = Vec::new();
+        for event in node.poll(TICK) {
+            if let NodeEvent::SpawnRequest { request } = event {
+                to_refuse.push(request.ref_.clone());
+            }
+        }
+        for req_ref in to_refuse {
+            node.reply_spawn_request(&req_ref, SpawnResponse::default_refused())
+                .expect("reply_spawn_request");
+            refused = true;
+        }
+        if refused
+            && (fixture.wait_for_registered_name(sentinel_ok, Duration::from_millis(20))
+                || fixture.wait_for_registered_name(sentinel_err, Duration::from_millis(20)))
+        {
+            break;
+        }
+    }
 
     // The fixture side should have received either badrpc (spawn/4 on a dist
     // node that refuses produces an exit via the dist channel) or another
     // error shape. Either sentinel indicates the round-trip completed.
     let ok_seen = fixture.wait_for_registered_name(sentinel_ok, Duration::from_millis(100));
-    let err_seen = fixture.wait_for_registered_name(sentinel_err, Duration::from_secs(10));
+    let err_seen = fixture.wait_for_registered_name(sentinel_err, Duration::from_millis(100));
 
     assert!(
         ok_seen || err_seen,
@@ -1304,8 +1325,9 @@ run() ->
 }
 
 /// SPAWN_REQUEST accepted path: fixture issues `erlang:spawn/4` targeting
-/// erly-node-blocking; a `SpawnHandler` returns `Accepted { pid }`; the fixture's
-/// spawn call returns a pid and the SPAWN_REPLY carries the accepted pid.
+/// erly-node-blocking; the drive loop replies `Accepted { pid }` to the
+/// surfaced `NodeEvent::SpawnRequest`; the fixture's spawn call returns a pid
+/// and the SPAWN_REPLY carries the accepted pid.
 #[test]
 fn spawn_request_accepted_path() {
     if !epmd_available() || !erl_available() {
@@ -1321,22 +1343,10 @@ fn spawn_request_accepted_path() {
     let our_short = "erly_spacc";
     let our_name = node_name(&format!("{our_short}@127.0.0.1"));
 
-    // A SpawnHandler that always accepts with a fixed local pid.
-    struct FixedPidHandler {
-        pid: Pid,
-    }
-    impl SpawnHandler for FixedPidHandler {
-        fn handle(&self, _req: SpawnRequest) -> SpawnDecision {
-            SpawnDecision::Reply(SpawnResponse::Accepted {
-                pid: self.pid.clone(),
-            })
-        }
-    }
+    // The fixed local pid every accepted SPAWN_REQUEST is answered with.
+    let accepted_pid = Pid::new(atom(&format!("{our_short}@127.0.0.1")), 100, 0, 4);
 
-    let mut config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
-    config.spawn_handler = Some(Box::new(FixedPidHandler {
-        pid: Pid::new(atom(&format!("{our_short}@127.0.0.1")), 100, 0, 4),
-    }));
+    let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
 
     let mut node = Node::start(config).expect("Node::start failed");
 
@@ -1391,14 +1401,42 @@ run() ->
     )
     .expect("spawn RPC failed");
 
-    drain_node(&mut node, Duration::from_millis(500));
+    // Drive the node: the fixture's `erlang:spawn/4` blocks on the SPAWN_REPLY,
+    // so we must observe the surfaced `NodeEvent::SpawnRequest` and reply
+    // `Accepted { pid }` before the fixture can register its sentinel. Reply by
+    // ref via `Node::reply_spawn_request` (the drive-loop entry point).
+    let mut accepted = false;
+    let drive_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < drive_deadline {
+        let mut to_accept: Vec<Ref> = Vec::new();
+        for event in node.poll(TICK) {
+            if let NodeEvent::SpawnRequest { request } = event {
+                to_accept.push(request.ref_.clone());
+            }
+        }
+        for req_ref in to_accept {
+            node.reply_spawn_request(
+                &req_ref,
+                SpawnResponse::Accepted {
+                    pid: accepted_pid.clone(),
+                },
+            )
+            .expect("reply_spawn_request");
+            accepted = true;
+        }
+        if accepted
+            && fixture.wait_for_registered_name(spawn_ok_sentinel, Duration::from_millis(20))
+        {
+            break;
+        }
+    }
 
-    let ok_seen = fixture.wait_for_registered_name(spawn_ok_sentinel, Duration::from_secs(10));
+    let ok_seen = fixture.wait_for_registered_name(spawn_ok_sentinel, Duration::from_millis(100));
 
     assert!(
         ok_seen,
-        "fixture did not receive an accepted pid from the SpawnHandler; \
-         err sentinel seen: {}",
+        "fixture did not receive an accepted pid from the spawn-request reply; \
+         spawn-request observed: {accepted}; err sentinel seen: {}",
         fixture.wait_for_registered_name(spawn_err_sentinel, Duration::from_millis(100))
     );
 

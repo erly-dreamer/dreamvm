@@ -46,11 +46,7 @@ fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).expect("valid node name in test")
 }
 
-fn node_config_for_fixture(
-    short_name: &str,
-    fixture: &OtpFixture,
-    spawn_handler: Box<dyn erly_node_blocking::SpawnHandler>,
-) -> NodeConfig {
+fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture) -> NodeConfig {
     NodeConfig {
         name: node_name(&format!("{short_name}@127.0.0.1")),
         cookie: fixture.cookie().to_string(),
@@ -61,7 +57,6 @@ fn node_config_for_fixture(
             port: fixture.epmd_port(),
             ..erly_epmd_blocking::ConnectOptions::default()
         },
-        spawn_handler: Some(spawn_handler),
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Participate,
         system_message_handler: None,
@@ -121,11 +116,13 @@ fn connect_to_fixture(
 /// pumping the host node between polls so OTP's connection to us is accepted
 /// (the host node only accepts / services traffic inside `Node::poll`, and OTP
 /// cannot complete `connect_node` until we accept).
+#[allow(clippy::too_many_arguments)]
 fn rpc_call(
     conn: &mut erly_erldist_blocking::DistConnection,
     rpc: &mut Rpc,
     node: &mut Node,
     host: &mut ErpcHost,
+    drained: &AtomicUsize,
     module: Atom,
     function: Atom,
     args: Term,
@@ -148,7 +145,7 @@ fn rpc_call(
         for event in &events {
             rpc.on_event(event);
         }
-        pump_host(node, host);
+        drained.fetch_add(pump_host(node, host), Ordering::SeqCst);
         match rpc.poll(id) {
             Status::Ready(term) => return Ok(term),
             Status::Pending => continue,
@@ -173,6 +170,7 @@ fn trigger_otp_connect_to_node(
     rpc: &mut Rpc,
     node: &mut Node,
     host: &mut ErpcHost,
+    drained: &AtomicUsize,
     target: &NodeName,
 ) -> Result<Term, String> {
     let spawn_args = Term::List {
@@ -191,6 +189,7 @@ fn trigger_otp_connect_to_node(
         rpc,
         node,
         host,
+        drained,
         atom("erlang"),
         atom("spawn"),
         spawn_args,
@@ -241,7 +240,7 @@ run(Target) ->
     // the real OTP request decoded into the expected erpc:call shape.
     let saw_calls = Arc::new(AtomicUsize::new(0));
     let saw_calls_handler = Arc::clone(&saw_calls);
-    let (handler, mut host) = ErpcHost::build(
+    let mut host = ErpcHost::build(
         move |call: ErpcCall| {
             // OTP probe calls erlang:node/0 via erpc.
             assert_eq!(call.module.as_str(), "erlang", "erpc target module");
@@ -251,12 +250,19 @@ run(Target) ->
         },
         2,
     );
-    let mut node =
-        Node::start(node_config_for_fixture(our_short, &fixture, handler)).expect("start node");
+    let mut node = Node::start(node_config_for_fixture(our_short, &fixture)).expect("start node");
+
+    // Results may drain during any host pump -- including the ones inside
+    // `rpc_call` (the event model dispatches + replies during the same pump that
+    // received the SPAWN_REQUEST). Accumulate across every pump, not just the
+    // final loop, so the count reflects reality.
+    let drained = AtomicUsize::new(0);
 
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "erpchost_blocking_connector");
-    trigger_otp_connect_to_node(&mut conn, &mut rpc, &mut node, &mut host, &our_name)
-        .expect("trigger OTP connection");
+    trigger_otp_connect_to_node(
+        &mut conn, &mut rpc, &mut node, &mut host, &drained, &our_name,
+    )
+    .expect("trigger OTP connection");
 
     let spawn_args = Term::List {
         elements: vec![
@@ -274,6 +280,7 @@ run(Target) ->
         &mut rpc,
         &mut node,
         &mut host,
+        &drained,
         atom("erlang"),
         atom("spawn"),
         spawn_args,
@@ -286,10 +293,9 @@ run(Target) ->
     // 'DOWN' reason. The host must keep being pumped after the result drains so
     // `Node::exit` fires the remote monitor-down to the waiting OTP caller.
     let deadline = Instant::now() + TIMEOUT;
-    let mut total_drained = 0usize;
     let mut ok_seen = false;
     while Instant::now() < deadline {
-        total_drained += pump_host(&mut node, &mut host);
+        drained.fetch_add(pump_host(&mut node, &mut host), Ordering::SeqCst);
         if fixture.wait_for_registered_name(ok_sentinel, Duration::from_millis(50)) {
             ok_seen = true;
             break;
@@ -299,7 +305,7 @@ run(Target) ->
     node.shutdown().ok();
 
     assert!(
-        total_drained >= 1,
+        drained.load(Ordering::SeqCst) >= 1,
         "host did not drain a result for the real OTP erpc spawn request"
     );
     assert!(

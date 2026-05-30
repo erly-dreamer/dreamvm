@@ -45,7 +45,6 @@ fn make_config(name: &str, cookie: &str) -> NodeConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         creation: 3,
         epmd: erly_epmd_blocking::ConnectOptions::default(),
-        spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,

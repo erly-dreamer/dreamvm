@@ -9,6 +9,7 @@ description = "erpc spawn-request handler hosted by erly-node-blocking: intercep
 # Layer 8: depends on erly-node-blocking (layer 7). See docs/crates/erly-erpc-host-blocking.md.
 
 [dependencies]
+erly-node-substrate = { path = "../erly-node-substrate" }
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
@@ -21,3 +22,4 @@ erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-otp-harness = { path = "../erly-otp-harness" }
 erly-rpc = { path = "../erly-rpc" }
+erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }

@@ -3,6 +3,7 @@
 use erly_etf::Term;
 use erly_symbols::{NodeName, Pid, Ref};
 
+use crate::spawn::SpawnRequest;
 use crate::system::SystemMessage;
 use crate::value_types::{GenCallEnvelope, GenCallTag};
 
@@ -56,6 +57,20 @@ pub enum SubstrateEvent {
         tag: GenCallTag,
         /// The decoded sys message.
         message: SystemMessage,
+    },
+    /// An inbound `SPAWN_REQUEST` arrived from a peer (e.g. an `erpc:call`).
+    ///
+    /// The substrate has stashed a reply slot keyed by `request.ref_`; the host
+    /// MUST reply -- accept or refuse -- via
+    /// [`reply_spawn_request`](crate::NodeSubstrate::reply_spawn_request) with
+    /// that ref, or the requesting peer waits (its spawn monitor times out).
+    /// This is the inbound counterpart of the node-internal spawn-handler
+    /// callback the seam replaces (ADR 0034 follow-on): every inbound request
+    /// surfaces as this event, and the host decides accept / refuse / dispatch
+    /// in its own event loop.
+    SpawnRequest {
+        /// The fully-decoded request; reply by `request.ref_`.
+        request: SpawnRequest,
     },
     /// A peer node came up (the substrate established a connection).
     NodeUp(NodeName),

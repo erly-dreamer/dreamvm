@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,7 @@ use crate::names::NamedProcessRegistry;
 use crate::peers::{PeerEntry, PeerRegistry};
 use crate::send_target::{LinkTarget, SendTarget};
 use crate::spawn::{
-    DeferredReply, NodeReplyHandle, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,
+    DeferredReply, NodeReplyHandle, SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle,
     SpawnResponse,
 };
 use crate::system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
@@ -278,7 +278,12 @@ pub(crate) struct NodeCore {
     link_registry: LinkRegistry,
     monitor_registry: MonitorRegistry,
     reply_handle: NodeReplyHandle,
-    spawn_handler: Option<Arc<dyn SpawnHandler>>,
+    /// Inbound `SPAWN_REQUEST`s the node has surfaced as
+    /// [`NodeEvent::SpawnRequest`] and is awaiting a reply for, keyed by request
+    /// ref. `reply_spawn_request` consumes the entry to dispatch the
+    /// `SPAWN_REPLY`. There is no synchronous spawn handler; every request is
+    /// surfaced to the consumer's event loop (ADR 0034 follow-on).
+    pending_spawn_requests: HashMap<Ref, SpawnRequestHandle>,
     global_strategy: GlobalStrategy,
     net_kernel_strategy: NetKernelStrategy,
     system_message_handler: Option<Arc<dyn SystemMessageHandler>>,
@@ -413,7 +418,7 @@ impl Node {
             link_registry: LinkRegistry::new(),
             monitor_registry: MonitorRegistry::new(),
             reply_handle: NodeReplyHandle::new(),
-            spawn_handler: config.spawn_handler.map(Arc::from),
+            pending_spawn_requests: HashMap::new(),
             global_strategy: config.global_strategy,
             net_kernel_strategy: config.net_kernel_strategy,
             system_message_handler: config.system_message_handler.map(Arc::from),
@@ -642,6 +647,22 @@ impl Node {
         reply: Term,
     ) -> Result<(), NodeError> {
         self.core.borrow_mut().reply_gen_call(envelope, reply)
+    }
+
+    /// Reply to a stashed inbound `SPAWN_REQUEST`, identified by its request ref.
+    ///
+    /// Dispatches the `SPAWN_REPLY` (accept with the spawned pid, or refuse) to
+    /// the requesting peer and consumes the stashed reply context. Replying to
+    /// an unknown ref (already replied, or never requested) is a no-op. Replies
+    /// to a [`NodeEvent::SpawnRequest`] surfaced from a previous `poll`.
+    pub fn reply_spawn_request(
+        &mut self,
+        request_ref: &Ref,
+        response: SpawnResponse,
+    ) -> Result<(), NodeError> {
+        self.core
+            .borrow_mut()
+            .reply_spawn_request(request_ref, response)
     }
 
     // -----------------------------------------------------------------------
@@ -1761,6 +1782,12 @@ impl Node {
         self.core.borrow().build_process_info_reply(pid, item_arg)
     }
 
+    /// Test seam: number of stashed inbound `SPAWN_REQUEST`s awaiting a reply.
+    #[doc(hidden)]
+    pub fn _test_pending_spawn_count(&self) -> usize {
+        self.core.borrow().pending_spawn_requests.len()
+    }
+
     /// Test seam: number of currently-subscribed mailbox slots.
     ///
     /// Lets tests assert that a teardown path (e.g. `terminate_local` on a
@@ -2336,92 +2363,60 @@ impl NodeCore {
             from: from.clone(),
             ref_: request_id.clone(),
             mfa: SpawnMfa {
-                module: module.clone(),
-                function: function.clone(),
+                module,
+                function,
                 arity,
             },
             args: arg_list,
-            opts: SpawnOpts {
-                link: opts.link,
-                monitor: opts.monitor,
-                group_leader: opts.group_leader.clone(),
-                other: opts.other.clone(),
-            },
+            opts,
             trace_token,
         };
 
-        // Determine response: no handler -> default_refused.
-        // Handler present -> invoke with catch_unwind via Arc clone.
-        let response = if let Some(handler_arc) = self.spawn_handler.as_ref().map(Arc::clone) {
-            let context = HandlerContext::Spawn {
-                from: from.clone(),
-                ref_: request_id.clone(),
-                mfa: SpawnMfa {
-                    module: module.clone(),
-                    function: function.clone(),
-                    arity,
-                },
-            };
-            let default = SpawnDecision::Reply(SpawnResponse::default_refused());
-            let (decision, panic_payload) = invoke_handler(
-                HandlerKind::Spawn,
-                context,
-                default,
-                std::panic::AssertUnwindSafe(|| handler_arc.handle(request)),
+        // Stash the reply context keyed by the request ref, then surface the
+        // request to the consumer's event loop. There is no synchronous spawn
+        // handler: the consumer decides accept / refuse / dispatch and replies
+        // via `reply_spawn_request` (or, cross-thread, `NodeReplyHandle`). Until
+        // it replies, the requesting peer's spawn monitor stays pending -- which
+        // is exactly OTP's behaviour for an unanswered spawn_request.
+        self.pending_spawn_requests.insert(
+            request_id.clone(),
+            SpawnRequestHandle {
+                peer: from_peer.clone(),
+                request_id,
+                to: from,
+                link,
+                monitor,
+            },
+        );
+        self.pending_events.push_back(NodeEvent::SpawnRequest {
+            request: Box::new(request),
+        });
+    }
+
+    /// Reply to a stashed inbound `SPAWN_REQUEST`, identified by its request ref.
+    ///
+    /// Dispatches the `SPAWN_REPLY` (accept with the spawned pid, or refuse) to
+    /// the requesting peer and consumes the stashed reply context. Replying to
+    /// an unknown ref (already replied, or never requested) is a no-op. The send
+    /// is best-effort (a disconnected peer drops silently), so this is
+    /// infallible; the `Result` matches the `NodeSubstrate::reply_spawn_request`
+    /// signature.
+    pub fn reply_spawn_request(
+        &mut self,
+        request_ref: &Ref,
+        response: SpawnResponse,
+    ) -> Result<(), NodeError> {
+        if let Some(handle) = self.pending_spawn_requests.remove(request_ref) {
+            self.send_spawn_reply(
+                &handle.peer,
+                &handle.to,
+                handle.request_id,
+                response,
+                handle.link,
+                handle.monitor,
             );
-
-            if let Some(payload) = panic_payload {
-                let ctx = HandlerContext::Spawn {
-                    from: from.clone(),
-                    ref_: request_id.clone(),
-                    mfa: SpawnMfa {
-                        module,
-                        function,
-                        arity,
-                    },
-                };
-                self.pending_events.push_back(NodeEvent::HandlerPanicked {
-                    kind: HandlerKind::Spawn,
-                    context: ctx,
-                    payload,
-                });
-            }
-
-            match decision {
-                SpawnDecision::Reply(resp) => resp,
-                SpawnDecision::Defer(handle) => {
-                    let fingerprint = format!("{}:{}", from_peer, request_id);
-                    self.pending_events
-                        .push_back(NodeEvent::SpawnRequestDeferred {
-                            from: from.clone(),
-                            ref_: request_id,
-                            fingerprint,
-                        });
-                    // The handle's reply_queue field is None here (consumer
-                    // constructed it via SpawnRequestHandle::new without
-                    // injection). The drop guard fires only when the consumer
-                    // calls inject_reply_queue themselves -- see NodeReplyHandle.
-                    let _ = handle;
-                    return;
-                }
-            }
-        } else {
-            // No handler installed; emit SpawnRequest event and refuse.
-            self.pending_events.push_back(NodeEvent::SpawnRequest {
-                from: from.clone(),
-                ref_: request_id.clone(),
-                mfa: SpawnMfa {
-                    module,
-                    function,
-                    arity,
-                },
-                opts,
-            });
-            SpawnResponse::default_refused()
-        };
-
-        // Send SPAWN_REPLY.
-        self.send_spawn_reply(from_peer, &from, request_id, response, link, monitor);
+        }
+        Ok(())
     }
 
     fn send_spawn_reply(
@@ -3253,6 +3248,15 @@ impl NodeCore {
 
     /// Clean up links and monitors when a peer node disconnects.
     fn on_peer_disconnect(&mut self, peer: &NodeName) {
+        // Drop any stashed inbound SPAWN_REQUESTs from the disconnected peer that
+        // were never answered. Their reply slot can no longer be dispatched (the
+        // connection is gone), so retaining them would leak one `HashMap` entry
+        // per unanswered request from a vanished peer. No reply is owed -- the
+        // requester is gone -- and the trust model rules out a peer flooding us
+        // with unanswered requests, so this is bounded cleanup, not a DoS guard.
+        self.pending_spawn_requests
+            .retain(|_, handle| handle.peer != *peer);
+
         // Collect pids on the disconnected peer's node.
         // We iterate the link registry for any pid whose node matches `peer`.
         let down_reason = Atom::from_utf8(b"noconnection").expect("noconnection is valid UTF-8");
@@ -3367,7 +3371,13 @@ impl NodeCore {
         }
     }
 
-    /// Drain deferred SPAWN_REPLY queue from `NodeReplyHandle`.
+    /// Drain the deferred SPAWN_REPLY queue from `NodeReplyHandle`.
+    ///
+    /// The cross-thread reply path (ADR 0023): a worker thread enqueued a
+    /// `(request_ref, response)` pair; here we dispatch each against the node's
+    /// stashed reply context, exactly as the `&mut Node` path
+    /// (`reply_spawn_request`) does. A ref with no stashed request (already
+    /// replied, or never requested) is a no-op.
     fn drain_deferred_replies(&mut self) {
         let replies: Vec<DeferredReply> = {
             let mut q = self
@@ -3380,46 +3390,11 @@ impl NodeCore {
 
         for reply in replies {
             match reply {
-                DeferredReply::Spawn { handle, response } => {
-                    // Record the accepted-spawn monitor before sending the
-                    // reply, mirroring the immediate-reply path in
-                    // `send_spawn_reply`. erpc uses this deferred path: the
-                    // requesting remote pid (`handle.to`) monitors the accepted
-                    // local pid, keyed by the spawn request_id (erpc.erl:305-310).
-                    if let SpawnResponse::Accepted { pid } = &response
-                        && handle.monitor
-                    {
-                        self.monitor_registry.add(
-                            handle.request_id.clone(),
-                            handle.to.clone(),
-                            MonitorTarget::Pid(pid.clone()),
-                        );
-                    }
-                    if let Some(entry) = self.peer_registry.get_mut(&handle.peer) {
-                        let (result, flags) = match &response {
-                            SpawnResponse::Accepted { pid } => (
-                                SpawnResult::Spawned(pid.clone()),
-                                // Mirror the immediate-reply path: carry link and monitor
-                                // flags from the original SPAWN_REQUEST (erl_process.c:13099-13103).
-                                SpawnReplyFlags::from_raw(
-                                    (handle.link as u64) | ((handle.monitor as u64) << 1),
-                                ),
-                            ),
-                            SpawnResponse::Refused { reason } => (
-                                SpawnResult::Error(reason.clone()),
-                                SpawnReplyFlags::from_raw(0),
-                            ),
-                        };
-                        let msg = DistMessage::SpawnReply {
-                            request_id: handle.request_id.clone(),
-                            to: handle.to.clone(),
-                            flags,
-                            result,
-                            trace_token: None,
-                        };
-                        let _ = entry.connection.send(msg);
-                    }
-                    // If peer is gone: silently drop per Send semantics.
+                DeferredReply::Spawn {
+                    request_ref,
+                    response,
+                } => {
+                    let _ = self.reply_spawn_request(&request_ref, response);
                 }
             }
         }

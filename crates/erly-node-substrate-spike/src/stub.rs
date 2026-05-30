@@ -13,7 +13,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use erly_etf::Term;
-use erly_node_substrate::{GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions};
+use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+};
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 /// The stub's typed error. Only name collisions can fail in this toy table.
@@ -56,6 +58,13 @@ pub enum StubSubstrateOp {
     Terminate {
         /// The pid that was torn down.
         pid: Pid,
+    },
+    /// A `reply_spawn_request` call.
+    SpawnReply {
+        /// The request ref replied to.
+        request_ref: Ref,
+        /// `true` for `Accepted`, `false` for `Refused`.
+        accepted: bool,
     },
 }
 
@@ -295,5 +304,19 @@ impl NodeSubstrate for StubSubstrate {
 
     fn reply_handle(&self) -> Self::ReplyHandle {
         self.log.clone()
+    }
+
+    fn reply_spawn_request(
+        &mut self,
+        request_ref: &Ref,
+        response: SpawnResponse,
+    ) -> Result<(), Self::Error> {
+        // The stub does no wire dispatch; it records the host's accept/refuse
+        // decision so a cross-substrate test can assert the routing.
+        self.log.record(StubSubstrateOp::SpawnReply {
+            request_ref: request_ref.clone(),
+            accepted: matches!(response, SpawnResponse::Accepted { .. }),
+        });
+        Ok(())
     }
 }

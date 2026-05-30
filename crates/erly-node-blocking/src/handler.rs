@@ -44,25 +44,19 @@ where
 mod tests {
     use super::*;
     use crate::events::{HandlerContext, HandlerKind};
-    use crate::spawn::SpawnMfa;
-    use erly_symbols::{Atom, Pid, Ref};
+    use crate::system::SystemMessageKind;
+    use erly_symbols::{Atom, Pid};
 
     fn dummy_kind() -> HandlerKind {
-        HandlerKind::Spawn
+        HandlerKind::SystemMessage
     }
 
     fn dummy_context() -> HandlerContext {
         let node = Atom::from_utf8(b"test@host").unwrap();
         let pid = Pid::new(node.clone(), 0, 0, 1);
-        let ref_ = Ref::new(node.clone(), 1, &[1, 0, 0]).unwrap();
-        HandlerContext::Spawn {
-            from: pid,
-            ref_,
-            mfa: SpawnMfa {
-                module: node.clone(),
-                function: node.clone(),
-                arity: 0,
-            },
+        HandlerContext::SystemMessage {
+            from_pid: pid,
+            message_kind: SystemMessageKind::GetState,
         }
     }
 

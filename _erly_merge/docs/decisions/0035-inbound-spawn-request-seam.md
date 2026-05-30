@@ -1,0 +1,106 @@
+# 0035: Inbound spawn-request sub-protocol on the `NodeSubstrate` seam
+
+Status: Accepted
+Date: 2026-05-30
+
+Follows ADR 0034.
+
+Accepted: `erly-erpc-host-blocking` is retrofitted onto `NodeSubstrate`
+via an event-based inbound-spawn-request sub-protocol. The spawn value
+types are lifted to `erly-node-substrate`; `SubstrateEvent::SpawnRequest`
+and `NodeSubstrate::reply_spawn_request` are the seam surface;
+`erly-node-blocking` replaces its synchronous `SpawnHandler` install with
+the event model. The differential realotp test passes (a real OTP
+`erpc:call/4` round-trips through the substrate-generic host).
+
+## Context
+
+ADR 0034 introduced the `NodeSubstrate` seam so the OTP-service host
+crates target a trait instead of a concrete `&mut Node`. The retrofit of
+the first four hosts (gen_server, supervisor, pg, global) composed the
+seam's coarse ops (spawn / send / monitor / exit / register / reply) plus
+two small additions each host forced (gen_server: `SysCall` +
+`terminate_local`; global: `is_process_alive` + `is_local_pid`).
+
+`erly-erpc-host-blocking` is different. It is coupled to an entire
+**inbound sub-protocol** the seam did not model: the node receives a
+`SPAWN_REQUEST`, calls a **synchronous** `SpawnHandler` (installed at
+`NodeConfig` time) that returns `SpawnDecision::Reply | Defer`, then -- on
+defer -- surfaces `NodeEvent::SpawnRequestDeferred` for the drive loop to
+answer via `NodeReplyHandle::reply_spawn_request`. Its `build()` returns a
+concrete `Box<dyn SpawnHandler>` to install in `NodeConfig`. A foreign
+substrate (DREAM) has no `NodeConfig::spawn_handler`, so a half-generic
+host (concrete install + generic drive loop) would not actually serve
+DREAM. The whole inbound path had to cross the seam.
+
+## Decision
+
+The inbound spawn request becomes a driver-fed **event**; the host
+decides accept / refuse / dispatch in its own event loop and replies by
+request ref. This unifies the awkward synchronous-callback-plus-deferred-
+event split into one event-driven flow, and is the only model that serves
+the blocking node, the future tokio node, and a BYO scheduler from one
+host implementation.
+
+**Seam additions (`erly-node-substrate`):**
+
+- The value types `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse`
+  are lifted from `erly-node-blocking` into `erly-node-substrate`,
+  re-exported by `erly-node-blocking` (the `SendTarget` precedent, ADR 0034
+  Open Question 1). The install / deferred-reply machinery
+  (`SpawnRequestHandle`, `DeferredReply`, `NodeReplyHandle`) stays
+  node-internal -- the substrate owns the deferred slot; the host replies
+  by ref.
+- `SubstrateEvent::SpawnRequest { request: SpawnRequest }`.
+- `NodeSubstrate::reply_spawn_request(&mut self, request_ref: &Ref,
+  response: SpawnResponse) -> Result<(), Self::Error>`, keyed by the
+  request ref.
+
+**`erly-node-blocking` architecture change:** the synchronous
+`SpawnHandler` install is removed. Every inbound `SPAWN_REQUEST`
+auto-defers: the node stashes a reply handle keyed by `request.ref_` and
+surfaces `NodeEvent::SpawnRequest { request }` (bridged to
+`SubstrateEvent::SpawnRequest`). `Node::reply_spawn_request(ref, response)`
+looks up the stashed handle and dispatches the `SPAWN_REPLY`. The public
+`SpawnHandler` trait, `SpawnDecision` enum, and `NodeConfig::spawn_handler`
+field are deleted (pre-1.0; `erly-erpc-host-blocking` was their only real
+consumer -- every other `spawn_handler` reference in the workspace was
+`NodeConfig { spawn_handler: None, .. }`). An unanswered request leaves the
+peer's spawn monitor pending, which is exactly OTP's behaviour for an
+unanswered `spawn_request` -- so no auto-refuse safety net is needed (the
+old drop-guard, which assumed a consumer-held handle, is gone).
+
+**`erly-erpc-host-blocking` rewrite:** `build(handler_fn, worker_threads)
+-> Self` (no `SpawnHandler` to install). The decode+decide logic moves into
+`handle_event::<S: NodeSubstrate>` (generic) -- refuse a non-`erpc:execute_call/4`
+MFA, else allocate a pid, dispatch to the crossbeam pool, reply `Accepted`.
+`drain_results::<S>` delivers via `substrate.exit`. The concrete
+`handle_node_events(&[NodeEvent], &mut Node)` bridges `NodeEvent::SpawnRequest`
+to the generic path. The event model also simplified the host: the
+`Arc<Mutex<SharedState>>` pending map that the old synchronous handler
+shared with the drive loop is gone -- decode and dispatch now happen in one
+place.
+
+## Consequences
+
+- The blocking node uses the event model; `erly-node-tokio` keeps its own
+  `SpawnHandler` until it implements `NodeSubstrate` (a separate chunk).
+  This is a temporary blocking/tokio asymmetry, acceptable under the
+  incremental retrofit.
+- `NodeReplyHandle` survives (the trait still requires `reply_handle()` for
+  the ADR-0023 deferred-reply surface) but is now exercised only by the
+  cross-thread spawn-reply-by-ref path. Whether the `ReplyHandle` surface
+  earns its place once erpc replies from the drive loop is a separate
+  seam-simplification question, deliberately out of scope here.
+- Adding the `SpawnRequest` variant to `SubstrateEvent` requires every
+  exhaustive match to handle it; the gen_server host ignores it (a
+  gen_server is not a spawn host). Other hosts already use catch-alls or
+  `if let`.
+
+## Alternatives considered
+
+- **Keep the synchronous `SpawnHandler`, make only the drive loop generic.**
+  Rejected: the install is a `NodeConfig`-time concrete callback a foreign
+  substrate cannot provide, so the host would be only half-generic.
+- **Keep `SpawnHandler` as a legacy path alongside the event model.**
+  Rejected: two ways to do one thing; pre-1.0, dead variants are deleted.

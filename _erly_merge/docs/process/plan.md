@@ -84,26 +84,18 @@ today -- tokio waits on `erly-node-tokio`'s impl):
   (`is_process_alive` + `is_local_pid`) -- the OTP `global:where/1` liveness gate
   and the `send` local/remote routing, neither composable from existing ops nor
   derivable from a host-owned self pid (the global host holds none).
-- `erly-erpc-host-blocking` -- NEXT (last blocking host), but **NOT a
-  recipe-retrofit**: it is coupled to the entire inbound `SPAWN_REQUEST`
-  subsystem (synchronous `SpawnHandler` install, `SpawnRequest` /
-  `SpawnResponse` / `SpawnRequestHandle`, `NodeEvent::SpawnRequestDeferred`,
-  `reply_spawn_request`), none of which is on the seam. Making it generic needs
-  a new spawn-request sub-protocol on the seam + an architecture change to
-  `erly-node-blocking` (synchronous-callback model -> event model). **The design
-  is settled and recorded** in `docs/crates/erly-erpc-host-blocking.md`
-  ("Substrate seam retrofit -- design"): lift `SpawnMfa` / `SpawnOpts` /
-  `SpawnRequest` / `SpawnResponse` to `erly-node-substrate`, add
-  `SubstrateEvent::SpawnRequest` + a `reply_spawn_request(&Ref, SpawnResponse)`
-  op, make the node auto-defer spawn requests to events and remove the public
-  `SpawnHandler` API, then rewrite the host event-driven + generic over `S`. It
-  is a focused, ADR-worthy multi-step chunk (est. node-blocking spawn-dispatch
-  rewrite + ~440-line host rewrite + stub/cross_substrate/realotp updates); do
-  not bundle it with other work. De-risked: `erly-node-tokio` does not implement
-  `NodeSubstrate` yet, so the blocking retrofit does not touch the tokio
-  siblings (additive trait changes). Pick this up as the next chunk.
+- `erly-erpc-host-blocking` -- **DONE** (fifth + last blocking host; the hardest;
+  see *Last completed*). It drove the largest seam extension: the inbound
+  `SPAWN_REQUEST` sub-protocol now crosses as an event
+  (`SubstrateEvent::SpawnRequest` + `reply_spawn_request`, spawn value types
+  lifted to `erly-node-substrate`), and `erly-node-blocking`'s synchronous
+  `SpawnHandler` install was replaced by the event model (public `SpawnHandler` /
+  `SpawnDecision` / `NodeConfig::spawn_handler` deleted). Ratified as ADR 0035.
+  The realotp differential passes against real OTP `erpc:call/4`.
 
-The tokio hosts wait on `erly-node-tokio` implementing `NodeSubstrate`
+**All five blocking hosts are retrofitted; the blocking host retrofit chunk is
+COMPLETE.** The tokio hosts wait on `erly-node-tokio` implementing
+`NodeSubstrate`
 (its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the
 blocking retrofit settles the trait surface.
 
@@ -364,33 +356,33 @@ sweep above).
 
 ## Last completed
 
-**`erly-global-host-blocking` retrofit onto `NodeSubstrate` (ADR 0034
-follow-on, fourth host; the first to drive a seam extension).** Re-targeted to a
-substrate-generic registry: `GlobalHostError<E>` (`Substrate(#[source] E)`,
-typed source preserved); `register_name` / `whereis_name` / `send` are generic
-over `S: NodeSubstrate`. The host holds no mailbox / self pid (it is a pure
-registry), so construction needs no substrate -- `with_node` became `new` /
-`new_allowing_multi_name` (infallible), and `unregister_name` returns `()` (a
-pure idempotent removal that, taking no substrate, cannot name a generic error).
-**Forced the first seam extension:** two read-only node-state queries,
-`is_process_alive` (the OTP `global:where/1` liveness gate) and `is_local_pid`
-(the `send` local/remote routing). Neither composes from existing ops nor
-derives from a self pid (the global host has none); both are coarse,
-non-blocking, OTP-faithful, and trivially answerable by a foreign substrate.
-Added to the trait + `Node` impl + the spike's `StubSubstrate`, recorded in the
-`erly-node-substrate` extension log (with the rejected `SendTarget::Pid`
-self-routing alternative). Faithfulness catch mid-build: `Node::is_process_alive`
-returns `true` for a *remote* pid (owning node authoritative); the stub's first
-impl returned `false`, fixed to match before the divergence could make
-`whereis_name` substrate-dependent. Dropped the no-op `handle_node_events`;
-demoted `erly-node-blocking` to a dev-dep (the src is now substrate-pure -- a
-DREAM-only consumer no longer pulls layer-7 node). All 22 registry tests pass;
-new `tests/cross_substrate.rs` (4 tests) drives register / whereis /
-dead-pid-overwrite / remote-pid-routing / send over the spike's foreign
-`StubSubstrate` (stub `render_target` now distinguishes Local/RemotePid so the
-routing branch is asserted, not just that a send happened). Fresh-eyes review
-clean (no blocker/major); its three findings (stale doc, weak send assertion,
-alternative-considered note) applied. `just preflight` green (110.1s).
+**`erly-erpc-host-blocking` retrofit onto `NodeSubstrate` (ADR 0035, fifth + last
+blocking host; the hardest -- a whole inbound sub-protocol, not a recipe
+retrofit).** erpc was coupled to the entire inbound `SPAWN_REQUEST` subsystem
+(synchronous `SpawnHandler` install, `SpawnRequest` / `SpawnResponse` /
+`SpawnRequestHandle`, `NodeEvent::SpawnRequestDeferred`, `reply_spawn_request`),
+none of which was on the seam. Landed the event-based design: lifted `SpawnMfa` /
+`SpawnOpts` / `SpawnRequest` / `SpawnResponse` to `erly-node-substrate`; added
+`SubstrateEvent::SpawnRequest` + `NodeSubstrate::reply_spawn_request(&Ref,
+SpawnResponse)`; **changed `erly-node-blocking`'s architecture** -- the node now
+auto-defers every inbound `SPAWN_REQUEST` (stashes a reply handle keyed by ref,
+surfaces `NodeEvent::SpawnRequest`), and the public `SpawnHandler` /
+`SpawnDecision` / `NodeConfig::spawn_handler` were **deleted** (erpc was their
+only real consumer). Rewrote `ErpcHost`: `build` returns `Self` (no handler to
+install), `handle_event<S>` decodes + decides + replies in one place (the old
+`Arc<Mutex<SharedState>>` pending map is gone), `drain_results<S>` delivers via
+`substrate.exit`, `handle_node_events` is the concrete `Node` bridge;
+`ErpcHostError<E>` generic. Ratified as ADR 0035; node-substrate extension log +
+scope docs updated. A subagent rewrote the node-blocking spawn tests to the event
+model (and correctly deleted the now-impossible drop-guard test + adapted the
+orphaned `handler.rs` test fixture). The 27-file `NodeConfig { spawn_handler:
+None }` literal sweep landed (tokio configs untouched -- tokio keeps its own
+`SpawnHandler` until its own reconciliation). Diagnosed + fixed a realotp
+test-counting artifact (the event model drains during `rpc_call`'s pump, which
+the old `total_drained` local missed -- now a shared counter). **The realotp
+differential passes against real OTP `erpc:call/4`** (live, not skipped); all
+node-blocking + erpc tests green. `NodeEvent::SpawnRequest` boxes its payload
+(clippy `large_enum_variant`).
 
 ### Other active threads (parked behind the buildout)
 

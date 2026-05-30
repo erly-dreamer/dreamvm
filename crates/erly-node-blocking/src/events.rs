@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use erly_symbols::{NodeName, Pid, Ref};
+use erly_symbols::{NodeName, Pid};
 
 use crate::global::GlobalPhase;
 use crate::global::GlobalPhaseKind;
-use crate::spawn::{SpawnMfa, SpawnOpts};
+use crate::spawn::SpawnRequest;
 use crate::system::SystemMessageKind;
 
 /// Direction of a dist connection.
@@ -60,8 +60,6 @@ impl From<erly_erldist::NodeDownReason> for NodeDownReason {
 
 /// Which consumer-supplied handler callback panicked.
 pub enum HandlerKind {
-    /// The `SpawnHandler`.
-    Spawn,
     /// The `SystemMessageHandler`.
     SystemMessage,
     /// The `GlobalHandler`.
@@ -70,15 +68,6 @@ pub enum HandlerKind {
 
 /// Context carried by `NodeEvent::HandlerPanicked`.
 pub enum HandlerContext {
-    /// `SpawnHandler::handle` panicked on a `SPAWN_REQUEST` from `from`.
-    Spawn {
-        /// The requesting process.
-        from: Pid,
-        /// The request reference.
-        ref_: Ref,
-        /// The requested MFA.
-        mfa: SpawnMfa,
-    },
     /// `SystemMessageHandler::handle` panicked dispatching a `sys` message.
     SystemMessage {
         /// The originating process.
@@ -135,27 +124,20 @@ pub enum NodeEvent {
         /// Description of the failure.
         error: String,
     },
-    /// An inbound `SPAWN_REQUEST` arrived and no `SpawnHandler` is installed,
-    /// or the handler returned `SpawnDecision::Reply`.
+    /// An inbound `SPAWN_REQUEST` arrived from a peer (e.g. an `erpc:call`).
+    ///
+    /// The node stashed a reply slot keyed by `request.ref_`; the consumer MUST
+    /// reply -- accept or refuse -- via
+    /// [`Node::reply_spawn_request`](crate::Node::reply_spawn_request) (or,
+    /// cross-thread, [`NodeReplyHandle::reply_spawn_request`](crate::NodeReplyHandle::reply_spawn_request)),
+    /// or the requesting peer's spawn monitor stays pending. Bridges to
+    /// `SubstrateEvent::SpawnRequest` for substrate-generic hosts (ADR 0034
+    /// follow-on): every inbound request surfaces here; there is no synchronous
+    /// spawn-handler callback.
     SpawnRequest {
-        /// The requesting process.
-        from: Pid,
-        /// The request reference.
-        ref_: Ref,
-        /// The requested MFA.
-        mfa: SpawnMfa,
-        /// The spawn options.
-        opts: SpawnOpts,
-    },
-    /// A `SpawnHandler` returned `SpawnDecision::Defer`. The consumer now owns
-    /// the reply and must call `NodeReplyHandle::reply_spawn_request`.
-    SpawnRequestDeferred {
-        /// The requesting process.
-        from: Pid,
-        /// The request reference.
-        ref_: Ref,
-        /// Debug fingerprint for log correlation.
-        fingerprint: String,
+        /// The fully-decoded request; reply by `request.ref_`. Boxed to keep
+        /// `NodeEvent` small (the request carries the full arg-list term).
+        request: Box<SpawnRequest>,
     },
     /// A `net_kernel` query arrived from a peer.
     NetKernelQuery {

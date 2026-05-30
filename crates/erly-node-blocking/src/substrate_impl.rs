@@ -10,7 +10,9 @@
 //! semantics); `trap_exit` threads through directly.
 
 use erly_etf::Term;
-use erly_node_substrate::{GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions};
+use erly_node_substrate::{
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+};
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::error::NodeError;
@@ -113,5 +115,13 @@ impl NodeSubstrate for Node {
 
     fn reply_handle(&self) -> Self::ReplyHandle {
         Node::reply_handle(self)
+    }
+
+    fn reply_spawn_request(
+        &mut self,
+        request_ref: &Ref,
+        response: SpawnResponse,
+    ) -> Result<(), Self::Error> {
+        Node::reply_spawn_request(self, request_ref, response)
     }
 }
