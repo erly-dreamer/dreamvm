@@ -50,9 +50,13 @@ this doc becomes a graveyard.
   flag anticipated-but-implemented; an enhancement that cross-checks
   `Status: anticipated` against a non-stub `src/` would catch the class.
   **DREAM-consumed crates are the sharp edge:** crates DREAM links
-  (`erly-erldist-tokio`, `erly-pg-host-{blocking,tokio}`, `erly-global-host-*`,
-  `erly-genserver-blocking`, `erly-erpc-host-*`) must have a Status that
-  reflects reality. `docs/process/periodic-audit.md` is the natural runner.
+  (`erly-erldist-tokio`, `erly-pg-host-{core,blocking,tokio}`,
+  `erly-global-host-*`, `erly-genserver-blocking`, `erly-erpc-host-*`) must have
+  a Status that reflects reality. The three `erly-pg-host-{core,blocking,tokio}`
+  crates shipped `Status: ready candidate` (like the `code-host` / `file-host`
+  `-core` families) and join this pass for the deliberate `ready` flip; do it
+  coherently across the host fleet, not piecemeal.
+  `docs/process/periodic-audit.md` is the natural runner.
 
 - **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
   `write` renderer exists, sweep hand-rolled partial term-formatters
@@ -95,75 +99,72 @@ this doc becomes a graveyard.
   trait once. Only part of the fleet got there. Current matrix (verified by
   grepping `NodeSubstrate` in each `*-host-*/src`):
   - **Generic (done):** `erly-erpc-host-{blocking,tokio}`,
-    `erly-pg-host-blocking`, `erly-genserver-blocking`,
-    `erly-supervisor-host-blocking`, `erly-global-host-blocking`, and the
-    `erly-file-host` and `erly-code-host` families (logic in a generic
-    `-core`; the runtime crates are thin bridges). `code-host` was the first
-    fleet retrofit after `file-host` -- it proved the `-core` pattern
-    generalises (and the tokio side gained the gen_call path it had been
-    missing).
+    `erly-genserver-blocking`, `erly-supervisor-host-blocking`,
+    `erly-global-host-blocking`, and the `erly-file-host`, `erly-code-host`,
+    and `erly-pg-host` families (logic in a generic `-core`; the runtime crates
+    are thin bridges). `code-host` was the first fleet retrofit after
+    `file-host` -- it proved the `-core` pattern generalises. `pg-host` was the
+    third (and first DREAM-pull-sequenced) -- it proved the `-core` extraction
+    can *reconcile divergent runtime behaviour* (the tokio side's full OTP-29
+    `data_publisher` peer-broadcast folded into the sans-io core, the blocking
+    side's missing peer-broadcast gained), not just lift uniform dispatch.
   - **Still concrete `&Node` (need retrofit):** the *tokio* siblings of the
-    retrofitted blocking hosts -- `erly-pg-host-tokio`,
-    `erly-genserver-tokio`, `erly-supervisor-host-tokio`,
-    `erly-global-host-tokio` (all still `with_node(&Node, ...)`); plus
-    `erly-io-host-{blocking,tokio}` and
+    retrofitted blocking hosts -- `erly-genserver-tokio`,
+    `erly-supervisor-host-tokio`, `erly-global-host-tokio` (all still
+    `with_node(&Node, ...)`); plus `erly-io-host-{blocking,tokio}` and
     `erly-net-kernel-host-{blocking,tokio}` (concrete on *both* sides, never
-    retrofitted). **Note the harder cases:** the `pg-host` / `genserver` /
+    retrofitted). **Note the harder cases:** the `genserver` /
     `supervisor-host` / `global-host` blocking sides are generic but their
-    tokio siblings carry runtime-specific behaviour the blocking side lacks
-    (e.g. `pg-host-tokio`'s OTP-29 `data_publisher` + legacy peer-broadcast),
-    so the `-core` extraction there must reconcile that divergence -- a design
-    pass, not a mechanical lift. `io-host` / `net-kernel-host` are the next
-    clean `-core` candidates (no divergent dispatch, like `code-host`).
+    tokio siblings may carry runtime-specific behaviour the blocking side
+    lacks, so the `-core` extraction there must reconcile that divergence -- a
+    design pass, not a mechanical lift (as `pg-host` proved). `io-host` /
+    `net-kernel-host` are the clean `-core` candidates (no divergent dispatch,
+    like `code-host`).
   **Impact + sequencing (DREAM-pull, decided at the DREAM-consumption
   research).** The seam's purpose is to run host *logic* synchronously on a BYO
   scheduler; DREAM is faking that today by wrapping `erly-pg-host-tokio` in a
   tokio task with channel bridges (`dreamvm-host-runtime`), the exact impedance
   the `-core` retrofit removes (see `by-design.md` "What does the `NodeSubstrate`
   seam abstract"). So sequence by DREAM's real pull, not by easiest-first:
-  1. **`pg-host` leads** -- it is the host DREAM bridges *today*. Extract
-     `erly-pg-host-core` (sans-io, generic over `NodeSubstrate`); the design pass
-     is folding `pg-host-tokio`'s OTP-29 `data_publisher` + legacy peer-broadcast
-     into the sans-io core. This is the work, not a blocker to it.
-  2. `genserver` / `supervisor-host` follow (DREAM's next planned consumers).
+  1. **`pg-host` -- DONE.** Extracted `erly-pg-host-core` (sans-io, generic over
+     `NodeSubstrate`), folding `pg-host-tokio`'s OTP-29 `data_publisher` +
+     legacy peer-broadcast into the sans-io core; `-blocking`/`-tokio` are thin
+     bridges. `monitor_named` deleted in favour of `NodeUp`/`NodeDown` peer
+     lifecycle; oracle moved to `-core`; two pre-existing OTP-fidelity bugs
+     (`leave_many` batching, global subscription snapshots) fixed in passing.
+  2. `genserver` / `supervisor-host` follow (DREAM's next planned consumers) --
+     **gated on the tokio-node structured-`GenCall` enabler** (the current
+     *Now* in `plan.md`): these are gen_call hosts, and their tokio bridges
+     would re-decode without the node-side structured `MailboxEvent::GenCall` +
+     `From<MailboxEvent>`.
   3. `io-host` / `net-kernel-host` drop in priority: clean `-core` candidates but
      no DREAM pull, and the `-core` pattern is already proven (`file-host`,
-     `code-host`). Do opportunistically.
+     `code-host`, `pg-host`). Do opportunistically.
   **Approach:** two shapes are proven -- erpc-style per-crate generic
   (non-generic struct, methods generic over `S`), and the file-host `-core`
   pattern (generic core + thin runtime bridges). Pick per crate; `-core` fits the
   DREAM-consumed hosts (DREAM drives the sync `-core` directly). Mind the
   mailbox-owning-host shape: a host holding a registered pid's mailbox
   parameterizes by the mailbox type `M`, not `S` (see `by-design.md`; the tokio
-  guard is transient). **Trigger:** active -- `pg-host-core` is the head of the
-  current *Now*.
-  - **`pg-host-core` extraction -- design decided (design pass done, ready to
-    cut).** Key finding: `pg-host-blocking` is not "generic + simpler" -- it is
-    the wrong shape (`PgHost<S>` storing `S::Mailbox`, the blocking-only
-    anti-shape) AND unfinished (its peer-broadcast `protocol.rs` is doc-only, no
-    code). `pg-host-tokio` is a superset with the real OTP-29 `data_publisher`
-    peer-broadcast (CRDT-style cross-node membership) -- and that machinery is
-    **mostly sans-io** (the `protocol` codec already is; the state machine is
-    pure decision logic emitting substrate ops). So peer-broadcast is in-domain
-    pg functionality both bridges must have; "blocking lacks it" is a gap to
-    close, not a divergence to preserve. Decided shape: `PgHost<M>` (mailbox
-    type, not `S`); group key widened `Atom` -> `Term` (OTP-faithful); the
-    `protocol` module + full peer-broadcast state machine move into `-core`,
-    method-generic over `S: NodeSubstrate<Mailbox = M>`. **The one seam choice:**
-    drive peer lifecycle from `SubstrateEvent::NodeUp` (discover) / `NodeDown`
-    (drop peer) -- both already on the trait -- rather than a remote-named peer
-    monitor, which the seam deliberately excludes (see the MonitorTarget bullet
-    below). This keeps `-core` pure-`NodeSubstrate` with **no** extra trait;
-    validate the "nodedown is a faithful disconnect trigger" assumption against
-    the differential oracle (it is already the tokio behaviour). Bridges stay
-    thin (`pub type PgHost = ...PgHost<Mailbox/AsyncMailbox>` + `handle_mailbox_
-    event`); the oracle (`gen-pg-host-oracle`) moves to `-core` with the codec
-    (ADR 0008 home-crate rule). Commit plan: (1) `feat(erly-pg-host-core)`
-    crate + state machine + protocol + oracle (single-commit buildout; split if a
-    sonnet exhausts, per the oracle-bearing-buildout rule); (2)/(3) retrofit the
-    `-blocking` / `-tokio` bridges; (4) three scope docs + ADR-0005 ready walk.
-    Caveat: tokio's `with_node` is infallible while the `-core` `with_substrate`
-    is `Result` -- a minor pre-1.0 public shift for DREAM.
+  guard is transient). **Trigger:** active -- `pg-host` done; the
+  `genserver` / `supervisor-host` tokio retrofits are next (gated on the
+  tokio-node structured-`GenCall` enabler, the current *Now*).
+  - **`pg-host-core` extraction -- DONE.** `erly-pg-host-core` shipped: the
+    full OTP-29 `data_publisher` peer-broadcast folded into a sans-io
+    `PgHost<M>` generic over `S: NodeSubstrate<Mailbox = M>` (mailbox type, not
+    `S`); group key widened `Atom` -> `Term`; `protocol` + state machine in
+    `-core`; the differential oracle moved to `-core` (driven over
+    `StubSubstrate`). The seam choice landed as designed: peer lifecycle is
+    `SubstrateEvent::NodeUp` (discover) / `NodeDown` (drop peer); the remote-
+    named `monitor_named` is deleted (off the seam). `-blocking`/`-tokio` are
+    thin bridges; the load-bearing asymmetry is that the blocking node carries
+    peer lifecycle on its mailbox (`From<MailboxEvent>`) while the tokio node
+    delivers it on the separate `NodeEvent` stream (so the tokio bridge adds a
+    `handle_node_event`). `with_substrate` is fallible (`Result`) vs tokio's
+    old infallible `with_node` -- the minor pre-1.0 public shift DREAM absorbs.
+    Fresh-eyes review fixed two pre-existing tokio bugs in passing (`leave_many`
+    batched notification; global subscription snapshots). Three scope docs
+    shipped `ready candidate` (the `ready` flip rides the readiness fleet pass).
   - **Settled in passing (the `MonitorTarget::Name` seam question):** named
     monitoring on the seam is *local-only*; remote-named monitoring
     (`{Name, Node}`) is dist-tier, off the seam (off-trait `Node::monitor_named`;
