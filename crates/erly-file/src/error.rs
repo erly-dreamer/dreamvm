@@ -185,7 +185,7 @@ impl PosixError {
     ///
     /// Unknown atoms produce `PosixError::Other(atom_str.to_owned())` rather
     /// than an error, preserving the information for the caller.
-    pub(crate) fn from_atom_str(s: &str) -> Self {
+    pub fn from_atom_str(s: &str) -> Self {
         match s {
             "eacces" => Self::Eacces,
             "eagain" => Self::Eagain,
@@ -235,6 +235,68 @@ impl PosixError {
             "etxtbsy" => Self::Etxtbsy,
             "exdev" => Self::Exdev,
             other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// Return the OTP posix atom string for this error.
+    ///
+    /// This is the inverse of [`PosixError::from_atom_str`]: for any `p`,
+    /// `PosixError::from_atom_str(p.to_atom_str()) == p`.
+    ///
+    /// For `PosixError::Other(s)`, returns `s.as_str()` verbatim.
+    ///
+    /// Used by the file-host encoding layer to build `{error, Atom}` reply
+    /// terms without reimplementing the mapping.
+    pub fn to_atom_str(&self) -> &str {
+        match self {
+            Self::Eacces => "eacces",
+            Self::Eagain => "eagain",
+            Self::Ebadf => "ebadf",
+            Self::Ebadmsg => "ebadmsg",
+            Self::Ebusy => "ebusy",
+            Self::Edeadlk => "edeadlk",
+            Self::Edeadlock => "edeadlock",
+            Self::Edquot => "edquot",
+            Self::Eexist => "eexist",
+            Self::Efault => "efault",
+            Self::Efbig => "efbig",
+            Self::Eftype => "eftype",
+            Self::Eintr => "eintr",
+            Self::Einval => "einval",
+            Self::Eio => "eio",
+            Self::Eisdir => "eisdir",
+            Self::Eloop => "eloop",
+            Self::Emfile => "emfile",
+            Self::Emlink => "emlink",
+            Self::Emultihop => "emultihop",
+            Self::Enametoolong => "enametoolong",
+            Self::Enfile => "enfile",
+            Self::Enobufs => "enobufs",
+            Self::Enodev => "enodev",
+            Self::Enolck => "enolck",
+            Self::Enolink => "enolink",
+            Self::Enoent => "enoent",
+            Self::Enomem => "enomem",
+            Self::Enospc => "enospc",
+            Self::Enosr => "enosr",
+            Self::Enostr => "enostr",
+            Self::Enosys => "enosys",
+            Self::Enotblk => "enotblk",
+            Self::Enotdir => "enotdir",
+            Self::Enotsup => "enotsup",
+            Self::Enxio => "enxio",
+            Self::Eopnotsupp => "eopnotsupp",
+            Self::Eoverflow => "eoverflow",
+            Self::Eperm => "eperm",
+            Self::Epipe => "epipe",
+            Self::Erange => "erange",
+            Self::Erofs => "erofs",
+            Self::Espipe => "espipe",
+            Self::Esrch => "esrch",
+            Self::Estale => "estale",
+            Self::Etxtbsy => "etxtbsy",
+            Self::Exdev => "exdev",
+            Self::Other(s) => s.as_str(),
         }
     }
 }
@@ -450,6 +512,40 @@ mod tests {
     fn from_atom_str_unknown_becomes_other() {
         let p = PosixError::from_atom_str("efuture_otp_atom");
         assert_eq!(p, PosixError::Other("efuture_otp_atom".to_owned()));
+    }
+
+    #[test]
+    fn posix_to_atom_str_round_trips() {
+        // Representative set of known variants: each must round-trip through
+        // from_atom_str so the encoding and decoding layers stay consistent.
+        let known = [
+            PosixError::Enoent,
+            PosixError::Eacces,
+            PosixError::Eexist,
+            PosixError::Eisdir,
+            PosixError::Enotdir,
+            PosixError::Enospc,
+            PosixError::Eio,
+            PosixError::Eloop,
+            PosixError::Enametoolong,
+            PosixError::Enodev,
+            PosixError::Eperm,
+            PosixError::Erofs,
+            PosixError::Emfile,
+            PosixError::Enfile,
+        ];
+        for p in &known {
+            let s = p.to_atom_str();
+            let round = PosixError::from_atom_str(s);
+            assert_eq!(&round, p, "round-trip failed for {s}");
+        }
+        // Other(s) round-trips as Other(s).
+        let other = PosixError::Other("efuture".to_owned());
+        assert_eq!(
+            PosixError::from_atom_str(other.to_atom_str()),
+            other,
+            "Other round-trip"
+        );
     }
 
     #[test]

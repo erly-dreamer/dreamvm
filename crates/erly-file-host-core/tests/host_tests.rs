@@ -1,0 +1,881 @@
+//! Integration tests for `erly-file-host-core`.
+//!
+//! All tests use:
+//! - `tempfile::TempDir` as the `FileRoot` (real filesystem, no mocking).
+//! - `StubSubstrate` from `erly-node-substrate-spike` as the NodeSubstrate
+//!   (keeps the test free of any concrete-Node dependency).
+//! - `erly_file::parse_*_reply` for round-trip wire-shape assertions.
+//!
+//! The round-trip tests are the most important: they prove that
+//! `FileHost::handle_event` encodes replies whose exact wire shape the
+//! `erly-file` codec can decode.
+
+use std::path::PathBuf;
+
+use erly_etf::Term;
+use erly_file::{
+    FileError, PosixError, parse_list_dir_reply, parse_read_file_info_reply, parse_read_file_reply,
+};
+use erly_file_host_core::{FileHost, FileHostConfig, FileRoot};
+use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
+use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
+use erly_symbols::{Atom, Ref};
+use tempfile::TempDir;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn make_substrate() -> StubSubstrate {
+    StubSubstrate::new("test@localhost")
+}
+
+fn make_host(substrate: &mut StubSubstrate, root: PathBuf, read_only: bool) -> FileHost<()> {
+    let file_root = FileRoot::new(root);
+    let config = FileHostConfig { read_only };
+    FileHost::with_substrate(substrate, file_root, config).expect("host construction failed")
+}
+
+fn make_ref(substrate: &mut StubSubstrate) -> Ref {
+    substrate.local_ref()
+}
+
+fn make_envelope(substrate: &mut StubSubstrate, request: Term) -> GenCallEnvelope {
+    let from_pid = substrate.local_pid();
+    let tag = GenCallTag::Mref(make_ref(substrate));
+    GenCallEnvelope {
+        from_pid,
+        tag,
+        request,
+    }
+}
+
+fn atom(s: &'static [u8]) -> Term {
+    Term::Atom(Atom::from_utf8(s).unwrap())
+}
+
+fn path_binary(s: &str) -> Term {
+    Term::Binary(s.as_bytes().to_vec())
+}
+
+/// Feed an envelope into the host and return the recorded GenCallReply term.
+///
+/// Panics if no GenCallReply was recorded (i.e. the host sent no reply).
+fn feed_and_get_reply(
+    host: &mut FileHost<()>,
+    substrate: &mut StubSubstrate,
+    envelope: GenCallEnvelope,
+) -> Term {
+    let ops_before = substrate.ops().len();
+    host.handle_event(substrate, SubstrateEvent::GenCall { envelope })
+        .expect("handle_event failed");
+    let ops = substrate.ops();
+    // Find the first GenCallReply added after our call.
+    ops[ops_before..]
+        .iter()
+        .find_map(|op| match op {
+            StubSubstrateOp::GenCallReply { reply, .. } => Some(reply.clone()),
+            _ => None,
+        })
+        .expect("expected a GenCallReply but none was recorded")
+}
+
+/// Feed an envelope and assert NO GenCallReply was recorded.
+fn feed_expect_no_reply(
+    host: &mut FileHost<()>,
+    substrate: &mut StubSubstrate,
+    envelope: GenCallEnvelope,
+) {
+    let ops_before = substrate.ops().len();
+    host.handle_event(substrate, SubstrateEvent::GenCall { envelope })
+        .expect("handle_event failed");
+    let ops = substrate.ops();
+    let new_replies: Vec<_> = ops[ops_before..]
+        .iter()
+        .filter(|op| matches!(op, StubSubstrateOp::GenCallReply { .. }))
+        .collect();
+    assert!(
+        new_replies.is_empty(),
+        "expected no GenCallReply but got: {new_replies:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// read_file
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_ok_round_trip() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("hello.txt"), b"BEAM lives").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_file"), path_binary("hello.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    // Round-trip: decode with erly_file.
+    let bytes = parse_read_file_reply(reply, None).expect("parse failed");
+    assert_eq!(bytes, b"BEAM lives");
+}
+
+#[test]
+fn read_file_missing_returns_enoent() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_file"), path_binary("noexist.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::Posix {
+                reason: PosixError::Enoent,
+                ..
+            }
+        ),
+        "expected Enoent, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// read_file_info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_info_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("data.bin");
+    std::fs::write(&path, b"12345").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_file_info"), path_binary("data.bin")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let info = parse_read_file_info_reply(reply).expect("parse failed");
+    assert_eq!(info.size, 5, "size mismatch");
+    assert_eq!(info.file_type, erly_file::FileType::Regular);
+}
+
+#[test]
+fn read_file_info_directory() {
+    let dir = TempDir::new().unwrap();
+    let sub = dir.path().join("mydir");
+    std::fs::create_dir(&sub).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_file_info"), path_binary("mydir")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let info = parse_read_file_info_reply(reply).expect("parse failed");
+    assert_eq!(info.file_type, erly_file::FileType::Directory);
+}
+
+#[test]
+fn read_file_info_three_arg_accepted() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    // Three-argument form: {read_file_info, Name, Opts}
+    let req = Term::Tuple(vec![
+        atom(b"read_file_info"),
+        path_binary("f.txt"),
+        Term::Nil,
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    parse_read_file_info_reply(reply).expect("parse failed");
+}
+
+// ---------------------------------------------------------------------------
+// read_link_info (lstat)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_link_info_on_symlink_returns_symlink_type() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("real.txt");
+    std::fs::write(&target, b"real").unwrap();
+    let link = dir.path().join("sym.txt");
+    std::os::unix::fs::symlink("real.txt", &link).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_link_info"), path_binary("sym.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let info = parse_read_file_info_reply(reply).expect("parse failed");
+    assert_eq!(info.file_type, erly_file::FileType::Symlink);
+}
+
+// ---------------------------------------------------------------------------
+// read_link
+// ---------------------------------------------------------------------------
+
+/// Decode a charlist term (list of codepoint integers) to a String.
+///
+/// Used to assert the exact symlink target from a {ok, Charlist} reply.
+fn charlist_to_string(t: &Term) -> String {
+    match t {
+        Term::Nil => String::new(),
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "improper charlist tail: {tail:?}"
+            );
+            elements
+                .iter()
+                .map(|e| match e {
+                    Term::SmallInteger(b) => char::from_u32(u32::from(*b)).unwrap(),
+                    Term::Integer(n) if *n >= 0 => char::from_u32(*n as u32).unwrap(),
+                    other => panic!("unexpected charlist element: {other:?}"),
+                })
+                .collect()
+        }
+        other => panic!("expected charlist, got: {other:?}"),
+    }
+}
+
+#[test]
+fn read_link_returns_target() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("real.txt");
+    std::fs::write(&target, b"real").unwrap();
+    let link = dir.path().join("sym.txt");
+    std::os::unix::fs::symlink("real.txt", &link).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_link"), path_binary("sym.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    // Reply is {ok, Charlist}. Decode the charlist and assert the exact target.
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(
+                matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"),
+                "expected ok tag"
+            );
+            let target_str = charlist_to_string(&elems[1]);
+            assert_eq!(target_str, "real.txt", "symlink target mismatch");
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// make_symlink / make_link
+// ---------------------------------------------------------------------------
+
+#[test]
+fn make_symlink_happy_path() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("real.txt"), b"data").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    let req = Term::Tuple(vec![
+        atom(b"make_symlink"),
+        path_binary("real.txt"),
+        path_binary("link.txt"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    assert!(
+        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
+        "make_symlink: {reply:?}"
+    );
+    assert!(
+        dir.path().join("link.txt").is_symlink(),
+        "link.txt should be a symlink"
+    );
+}
+
+#[test]
+fn make_symlink_read_only_returns_eacces() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("real.txt"), b"data").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(
+        &mut substrate,
+        dir.path().to_path_buf(),
+        true, /* read_only */
+    );
+
+    let req = Term::Tuple(vec![
+        atom(b"make_symlink"),
+        path_binary("real.txt"),
+        path_binary("link.txt"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
+            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "eacces"));
+        }
+        other => panic!("expected {{error, eacces}}, got {other:?}"),
+    }
+    assert!(!dir.path().join("link.txt").exists());
+}
+
+#[test]
+fn make_link_happy_path() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("orig.txt"), b"data").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    let req = Term::Tuple(vec![
+        atom(b"make_link"),
+        path_binary("orig.txt"),
+        path_binary("hard.txt"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    assert!(
+        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
+        "make_link: {reply:?}"
+    );
+    assert!(
+        dir.path().join("hard.txt").exists(),
+        "hard.txt should exist"
+    );
+    // Confirm it is a hard link (same inode).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let orig_ino = std::fs::metadata(dir.path().join("orig.txt"))
+            .unwrap()
+            .ino();
+        let hard_ino = std::fs::metadata(dir.path().join("hard.txt"))
+            .unwrap()
+            .ino();
+        assert_eq!(orig_ino, hard_ino, "hard link should share inode");
+    }
+}
+
+#[test]
+fn make_link_read_only_returns_eacces() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("orig.txt"), b"data").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(
+        &mut substrate,
+        dir.path().to_path_buf(),
+        true, /* read_only */
+    );
+
+    let req = Term::Tuple(vec![
+        atom(b"make_link"),
+        path_binary("orig.txt"),
+        path_binary("hard.txt"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
+            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "eacces"));
+        }
+        other => panic!("expected {{error, eacces}}, got {other:?}"),
+    }
+    assert!(!dir.path().join("hard.txt").exists());
+}
+
+// ---------------------------------------------------------------------------
+// list_dir
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_dir_round_trip() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.beam"), b"").unwrap();
+    std::fs::write(dir.path().join("b.beam"), b"").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    // List the root itself (empty relative path resolves to root).
+    let req = Term::Tuple(vec![atom(b"list_dir"), path_binary(".")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let mut names = parse_list_dir_reply(reply).expect("parse failed");
+    names.sort();
+    assert_eq!(names, vec!["a.beam", "b.beam"]);
+}
+
+#[test]
+fn list_dir_empty_returns_empty() {
+    let dir = TempDir::new().unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"list_dir"), path_binary("empty")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let names = parse_list_dir_reply(reply).expect("parse failed");
+    assert!(names.is_empty());
+}
+
+#[test]
+fn list_dir_missing_returns_enoent() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"list_dir"), path_binary("noexist")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::Posix {
+                reason: PosixError::Enoent,
+                ..
+            }
+        ),
+        "expected Enoent, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// get_cwd
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_cwd_returns_ok_charlist() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    // Bare atom form.
+    let req = atom(b"get_cwd");
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"));
+            // Payload is a charlist (non-empty root path).
+            assert!(matches!(&elems[1], Term::List { .. }));
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+#[test]
+fn get_cwd_unit_tuple_form() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"get_cwd")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    assert!(matches!(
+        &reply,
+        Term::Tuple(e) if e.len() == 2 && matches!(&e[0], Term::Atom(a) if a.as_str() == "ok")
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Write surface: read-only gate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn write_file_read_only_returns_eacces() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(
+        &mut substrate,
+        dir.path().to_path_buf(),
+        true, /* read_only */
+    );
+
+    let req = Term::Tuple(vec![
+        atom(b"write_file"),
+        path_binary("out.txt"),
+        Term::Binary(b"data".to_vec()),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
+            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "eacces"));
+        }
+        other => panic!("expected {{error, eacces}}, got {other:?}"),
+    }
+    // File must not exist.
+    assert!(!dir.path().join("out.txt").exists());
+}
+
+#[test]
+fn write_file_read_write_ok_and_verifiable() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(
+        &mut substrate,
+        dir.path().to_path_buf(),
+        false, /* !read_only */
+    );
+
+    let req = Term::Tuple(vec![
+        atom(b"write_file"),
+        path_binary("out.txt"),
+        Term::Binary(b"BEAM bytes".to_vec()),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    // Reply is bare `ok`.
+    assert!(
+        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
+        "reply: {reply:?}"
+    );
+    // File must exist with the right content.
+    let content = std::fs::read(dir.path().join("out.txt")).unwrap();
+    assert_eq!(content, b"BEAM bytes");
+}
+
+// ---------------------------------------------------------------------------
+// Traversal escape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn traversal_escape_returns_eacces() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_file"), path_binary("../escape.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
+            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "eacces"));
+        }
+        other => panic!("expected {{error, eacces}}, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unrecognised request -> no reply
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unrecognised_request_no_reply() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"totally_unknown"), atom(b"arg")]);
+    let envelope = make_envelope(&mut substrate, req);
+    feed_expect_no_reply(&mut host, &mut substrate, envelope);
+}
+
+#[test]
+fn non_gen_call_event_no_reply() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let ops_before = substrate.ops().len();
+    host.handle_event(&mut substrate, SubstrateEvent::Message(atom(b"hello")))
+        .expect("handle_event failed");
+    let new_ops = substrate.ops().len() - ops_before;
+    assert_eq!(new_ops, 0, "expected no ops for a Message event");
+}
+
+// ---------------------------------------------------------------------------
+// make_dir / del_dir / delete write ops
+// ---------------------------------------------------------------------------
+
+#[test]
+fn make_dir_and_del_dir() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // make_dir
+    let req = Term::Tuple(vec![atom(b"make_dir"), path_binary("newdir")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert!(
+        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
+        "make_dir: {reply:?}"
+    );
+    assert!(dir.path().join("newdir").is_dir());
+
+    // del_dir
+    let req = Term::Tuple(vec![atom(b"del_dir"), path_binary("newdir")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert!(
+        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
+        "del_dir: {reply:?}"
+    );
+    assert!(!dir.path().join("newdir").exists());
+}
+
+#[test]
+fn delete_file() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("todelete.txt"), b"gone").unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    let req = Term::Tuple(vec![atom(b"delete"), path_binary("todelete.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert!(
+        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
+        "delete: {reply:?}"
+    );
+    assert!(!dir.path().join("todelete.txt").exists());
+}
+
+// ---------------------------------------------------------------------------
+// rename
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rename_file() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("before.txt"), b"data").unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    let req = Term::Tuple(vec![
+        atom(b"rename"),
+        path_binary("before.txt"),
+        path_binary("after.txt"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert!(
+        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
+        "rename: {reply:?}"
+    );
+    assert!(!dir.path().join("before.txt").exists());
+    assert!(dir.path().join("after.txt").exists());
+}
+
+// ---------------------------------------------------------------------------
+// set_cwd (rebind root)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_cwd_rebinds_root() {
+    let dir = TempDir::new().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("inner.txt"), b"inside").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // set_cwd to "sub" -- rebinds effective root.
+    let req = Term::Tuple(vec![atom(b"set_cwd"), path_binary("sub")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert!(
+        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
+        "set_cwd: {reply:?}"
+    );
+
+    // Now read_file "inner.txt" should succeed (root is now .../sub).
+    let req = Term::Tuple(vec![atom(b"read_file"), path_binary("inner.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    let bytes = parse_read_file_reply(reply, None).expect("read after set_cwd failed");
+    assert_eq!(bytes, b"inside");
+}
+
+// ---------------------------------------------------------------------------
+// posix round-trip (from erly-file; verified here as a smoke test)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn posix_atom_str_round_trips() {
+    let variants = [
+        PosixError::Enoent,
+        PosixError::Eacces,
+        PosixError::Eexist,
+        PosixError::Eisdir,
+        PosixError::Enotdir,
+        PosixError::Enospc,
+        PosixError::Eio,
+        PosixError::Eloop,
+        PosixError::Enametoolong,
+        PosixError::Enodev,
+        PosixError::Eperm,
+        PosixError::Erofs,
+        PosixError::Emfile,
+        PosixError::Enfile,
+        PosixError::Other("efuture".to_owned()),
+    ];
+    for p in &variants {
+        let s = p.to_atom_str();
+        let round = PosixError::from_atom_str(s);
+        assert_eq!(&round, p, "posix round-trip failed for {s}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// write_file_info -> {error, enotsup}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn write_file_info_three_arg_returns_enotsup() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // Three-arg form: {write_file_info, Name, Info}
+    let req = Term::Tuple(vec![
+        atom(b"write_file_info"),
+        path_binary("some.txt"),
+        Term::Nil,
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
+            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "enotsup"));
+        }
+        other => panic!("expected {{error, enotsup}}, got {other:?}"),
+    }
+}
+
+#[test]
+fn write_file_info_four_arg_returns_enotsup() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // Four-arg form: {write_file_info, Name, Info, Opts}
+    let req = Term::Tuple(vec![
+        atom(b"write_file_info"),
+        path_binary("some.txt"),
+        Term::Nil,
+        Term::Nil,
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
+            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "enotsup"));
+        }
+        other => panic!("expected {{error, enotsup}}, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// altname -> {error, enotsup}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn altname_returns_enotsup() {
+    let dir = TempDir::new().unwrap();
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"altname"), path_binary("some.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
+            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "enotsup"));
+        }
+        other => panic!("expected {{error, enotsup}}, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// list_dir_all (alias)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_dir_all_is_an_alias_for_list_dir() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("x.erl"), b"").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"list_dir_all"), path_binary(".")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    let names = parse_list_dir_reply(reply).expect("parse failed");
+    assert!(names.contains(&"x.erl".to_owned()));
+}
+
+// ---------------------------------------------------------------------------
+// read_link_all (alias)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_link_all_is_an_alias_for_read_link() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("tgt.txt"), b"t").unwrap();
+    std::os::unix::fs::symlink("tgt.txt", dir.path().join("lnk.txt")).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_link_all"), path_binary("lnk.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    assert!(
+        matches!(&reply, Term::Tuple(e) if e.len() == 2 && matches!(&e[0], Term::Atom(a) if a.as_str() == "ok"))
+    );
+}

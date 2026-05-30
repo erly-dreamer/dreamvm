@@ -1,0 +1,401 @@
+//! Typed-result -> reply `Term` encoding for `file_server_2` responses.
+//!
+//! Each `encode_*` function is the exact inverse of the corresponding
+//! `parse_*_reply` in `erly-file`. The wire shapes are pinned against
+//! `erly-file/src/decoding.rs`; the round-trip tests in the integration test
+//! suite confirm they close.
+//!
+//! Wire shapes follow `prim_file` / `file_server_2` at the `prim_file` layer
+//! (`kernel/src/file_server.erl`, `prim_file_nif.c`):
+//! - Times are POSIX integer seconds, NOT calendar tuples (the calendar
+//!   conversion is `file.erl`'s client-side job).
+//! - Charlists for filenames and paths (list of codepoint integers).
+//!
+//! Time encoding variant choice (critical fidelity point):
+//! - POSIX timestamps from `std::fs::Metadata` are i64 seconds since epoch.
+//! - `Term::SmallInteger(u8)` holds 0..=255 -- too small for any real mtime.
+//! - `Term::Integer(i32)` holds only up to 2^31-1 = 2038-01-19T03:14:07Z;
+//!   post-2038 timestamps overflow.
+//! - `Term::BigInt { sign, digits }` holds arbitrary precision, and
+//!   `erly_etf::term_to_i64` recognises all three variants.
+//! - We encode time as `Term::Integer(i32)` when the value fits in i32
+//!   (pre-2038 on current systems), and as `Term::BigInt` when it does not.
+//!   `term_to_i64` on the decode side accepts both, so the round-trip closes.
+//!   Same logic applies to ctime (i64 from `MetadataExt::ctime()`).
+
+use std::path::Path;
+
+use erly_etf::{BigInt, Sign, Term};
+use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// ok / error atoms
+// ---------------------------------------------------------------------------
+
+fn atom(s: &'static [u8]) -> Atom {
+    Atom::from_utf8(s).expect("static atom")
+}
+
+fn ok_atom() -> Term {
+    Term::Atom(atom(b"ok"))
+}
+
+fn error_atom() -> Term {
+    Term::Atom(atom(b"error"))
+}
+
+// ---------------------------------------------------------------------------
+// {ok, Binary}
+// ---------------------------------------------------------------------------
+
+/// Encode a successful `read_file` reply: `{ok, Binary}`.
+///
+/// Inverse of `erly_file::parse_read_file_reply`.
+pub fn encode_read_file_ok(bytes: Vec<u8>) -> Term {
+    Term::Tuple(vec![ok_atom(), Term::Binary(bytes)])
+}
+
+// ---------------------------------------------------------------------------
+// {ok, [Charlist, ...]}  (list_dir)
+// ---------------------------------------------------------------------------
+
+/// Encode a successful `list_dir` reply: `{ok, [Charlist, ...]}`.
+///
+/// Each filename is encoded as a charlist (list of codepoint integers),
+/// matching the shape `erly_file::parse_list_dir_reply` expects.
+/// An empty directory -> `{ok, []}` (the list is `Term::Nil`).
+///
+/// Reference: `kernel/src/file_server.erl`, `prim_file` list_dir reply.
+pub fn encode_list_dir_ok(names: &[impl AsRef<str>]) -> Term {
+    let entries: Vec<Term> = names.iter().map(|n| str_to_charlist(n.as_ref())).collect();
+    let list = build_list(entries);
+    Term::Tuple(vec![ok_atom(), list])
+}
+
+// ---------------------------------------------------------------------------
+// {ok, #file_info{}}
+// ---------------------------------------------------------------------------
+
+/// Encode a successful `read_file_info` / `read_link_info` reply:
+/// `{ok, {file_info, ...}}`.
+///
+/// Inverse of `erly_file::parse_read_file_info_reply`.
+///
+/// Wire shape (14-element tuple):
+/// `{file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
+///  MajorDevice, MinorDevice, Inode, Uid, Gid}`
+///
+/// Times are POSIX integer seconds (`prim_file_nif.c` uses `enif_make_int64`).
+/// The calendar conversion is `file.erl`'s client-side job.
+pub fn encode_file_info_ok(info: &FileInfo) -> Term {
+    let file_info_atom = Term::Atom(atom(b"file_info"));
+    let size = encode_u64(info.size);
+    let ftype = encode_file_type(&info.file_type);
+    let access = encode_access(&info.access);
+    let atime = encode_file_time(&info.atime);
+    let mtime = encode_file_time(&info.mtime);
+    let ctime = encode_file_time(&info.ctime);
+    let mode = encode_u64(u64::from(info.mode));
+    let links = encode_u64(u64::from(info.links));
+    let major_device = encode_u64(info.major_device);
+    let minor_device = encode_u64(info.minor_device);
+    let inode = encode_u64(info.inode);
+    let uid = encode_u64(u64::from(info.uid));
+    let gid = encode_u64(u64::from(info.gid));
+    let tuple = Term::Tuple(vec![
+        file_info_atom,
+        size,
+        ftype,
+        access,
+        atime,
+        mtime,
+        ctime,
+        mode,
+        links,
+        major_device,
+        minor_device,
+        inode,
+        uid,
+        gid,
+    ]);
+    Term::Tuple(vec![ok_atom(), tuple])
+}
+
+// ---------------------------------------------------------------------------
+// {ok, CharlistTarget}  (read_link)
+// ---------------------------------------------------------------------------
+
+/// Encode a successful `read_link` reply: `{ok, CharlistTarget}`.
+pub fn encode_read_link_ok(target: &Path) -> Term {
+    let charlist = path_to_charlist(target);
+    Term::Tuple(vec![ok_atom(), charlist])
+}
+
+// ---------------------------------------------------------------------------
+// ok  (bare atom, write ops)
+// ---------------------------------------------------------------------------
+
+/// Encode a successful write-op reply: bare atom `ok`.
+///
+/// Reference: `prim_file` write/make_dir/del_dir/delete/rename reply.
+pub fn encode_ok() -> Term {
+    ok_atom()
+}
+
+// ---------------------------------------------------------------------------
+// {error, PosixAtom}
+// ---------------------------------------------------------------------------
+
+/// Encode an error reply: `{error, PosixAtom}`.
+///
+/// The posix atom string comes from `PosixError::to_atom_str`, which is the
+/// inverse of the decoder's `PosixError::from_atom_str`. The round-trip is
+/// guaranteed by the `posix_to_atom_str_round_trips` test in `erly-file`.
+pub fn encode_posix_error(reason: &PosixError) -> Term {
+    let atom_str = reason.to_atom_str();
+    let reason_atom =
+        Atom::from_utf8(atom_str.as_bytes()).expect("PosixError atom str is valid UTF-8");
+    Term::Tuple(vec![error_atom(), Term::Atom(reason_atom)])
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Encode a `FileType` as its OTP atom.
+fn encode_file_type(ft: &FileType) -> Term {
+    let s: &[u8] = match ft {
+        FileType::Regular => b"regular",
+        FileType::Directory => b"directory",
+        FileType::Symlink => b"symlink",
+        FileType::Device => b"device",
+        FileType::Other => b"other",
+        FileType::Unknown(s) => {
+            // Unknown atoms are preserved as-is so the round-trip reconstructs
+            // the same FileType::Unknown variant. A Rust `String` is always
+            // valid UTF-8, so the from_utf8 call is infallible; the host never
+            // produces FileType::Unknown (it builds FileInfo from std::fs), so
+            // this branch exists only for encode/decode symmetry.
+            return Term::Atom(
+                Atom::from_utf8(s.as_bytes()).expect("Unknown FileType atom is valid UTF-8"),
+            );
+        }
+    };
+    Term::Atom(atom(s))
+}
+
+/// Encode an `Access` as its OTP atom.
+fn encode_access(a: &Access) -> Term {
+    let s: &[u8] = match a {
+        Access::Read => b"read",
+        Access::Write => b"write",
+        Access::ReadWrite => b"read_write",
+        Access::None => b"none",
+    };
+    Term::Atom(atom(s))
+}
+
+/// Encode a `FileTime` as a Term.
+///
+/// `FileTime::Posix { seconds }` is encoded as a signed integer (see module
+/// doc for the i32 / BigInt variant choice).
+/// `FileTime::Calendar { ... }` is encoded as the `{{Y,M,D},{H,Mi,S}}` tuple
+/// (only arises when the codec received a calendar-format info; the host
+/// always produces Posix).
+pub fn encode_file_time(t: &FileTime) -> Term {
+    match t {
+        FileTime::Posix { seconds } => encode_i64(*seconds),
+        FileTime::Calendar {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        } => {
+            // Encode {{Y,M,D},{H,Mi,S}} for completeness (calendar round-trips).
+            let date = Term::Tuple(vec![
+                encode_u64(u64::from(*year)),
+                encode_u64(u64::from(*month)),
+                encode_u64(u64::from(*day)),
+            ]);
+            let time = Term::Tuple(vec![
+                encode_u64(u64::from(*hour)),
+                encode_u64(u64::from(*minute)),
+                encode_u64(u64::from(*second)),
+            ]);
+            Term::Tuple(vec![date, time])
+        }
+    }
+}
+
+/// Encode a non-negative u64 into the smallest correct Term integer variant.
+///
+/// - 0..=255: `SmallInteger(u8)`
+/// - 256..=i32::MAX: `Integer(i32)` (fits without sign loss)
+/// - i32::MAX+1..=u64::MAX: `BigInt` (little-endian, positive)
+pub fn encode_u64(n: u64) -> Term {
+    if n <= u64::from(u8::MAX) {
+        return Term::SmallInteger(n as u8);
+    }
+    if n <= i32::MAX as u64 {
+        return Term::Integer(n as i32);
+    }
+    // BigInt: little-endian base-256, positive.
+    let mut digits = n.to_le_bytes().to_vec();
+    // Trim trailing zero bytes (most-significant zeros in little-endian).
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    })
+}
+
+/// Encode a signed i64 into the smallest correct Term integer variant.
+///
+/// - 0..=255: `SmallInteger(u8)`
+/// - 256..=i32::MAX: `Integer(i32)`
+/// - i32::MIN..=-1: `Integer(i32)` when it fits; `BigInt` with Negative sign otherwise.
+/// - values outside i32 range: `BigInt`
+pub fn encode_i64(n: i64) -> Term {
+    if n >= 0 && n <= u8::MAX as i64 {
+        return Term::SmallInteger(n as u8);
+    }
+    if n >= i32::MIN as i64 && n <= i32::MAX as i64 {
+        return Term::Integer(n as i32);
+    }
+    // BigInt: little-endian magnitude + sign.
+    let (sign, mag) = if n >= 0 {
+        (Sign::Positive, n as u64)
+    } else {
+        // i64::MIN is -2^63; wrapping_abs() is safe here.
+        (Sign::Negative, (n as u64).wrapping_neg())
+    };
+    let mut digits = mag.to_le_bytes().to_vec();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        digits.push(0);
+    }
+    Term::BigInt(BigInt { sign, digits })
+}
+
+/// Encode a filesystem path as an OTP charlist (list of codepoint integers).
+///
+/// OTP file returns paths/filenames as charlists over the distribution wire.
+/// Reference: `code_server.erl`'s `path_to_charlist` pattern; same encoding.
+pub fn path_to_charlist(p: &Path) -> Term {
+    str_to_charlist(&p.to_string_lossy())
+}
+
+/// Encode a string as an OTP charlist (list of codepoint integers).
+pub fn str_to_charlist(s: &str) -> Term {
+    let elements: Vec<Term> = s
+        .chars()
+        .map(|c| {
+            let n = c as u32;
+            if n <= u8::MAX as u32 {
+                Term::SmallInteger(n as u8)
+            } else {
+                Term::Integer(n as i32)
+            }
+        })
+        .collect();
+    build_list(elements)
+}
+
+/// Assemble a proper list (tail = Nil).
+fn build_list(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_etf::term_to_i64;
+
+    #[test]
+    fn encode_u64_small() {
+        assert_eq!(encode_u64(0), Term::SmallInteger(0));
+        assert_eq!(encode_u64(255), Term::SmallInteger(255));
+    }
+
+    #[test]
+    fn encode_u64_integer() {
+        assert_eq!(encode_u64(256), Term::Integer(256));
+        assert_eq!(encode_u64(i32::MAX as u64), Term::Integer(i32::MAX));
+    }
+
+    #[test]
+    fn encode_u64_bigint() {
+        let n = i32::MAX as u64 + 1;
+        let t = encode_u64(n);
+        match &t {
+            Term::BigInt(b) => assert_eq!(b.sign, Sign::Positive),
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+        // term_to_i64 must recover the value.
+        assert_eq!(term_to_i64(&t), Some(n as i64));
+    }
+
+    #[test]
+    fn encode_i64_negative_fits_in_i32() {
+        let t = encode_i64(-1);
+        assert_eq!(t, Term::Integer(-1));
+    }
+
+    #[test]
+    fn encode_i64_large_positive() {
+        // 2040-01-01 is after 2038 overflow boundary.
+        let ts: i64 = 2_209_032_000; // approx seconds to 2040
+        let t = encode_i64(ts);
+        // Should be BigInt.
+        assert!(matches!(t, Term::BigInt(_)));
+        assert_eq!(term_to_i64(&t), Some(ts));
+    }
+
+    #[test]
+    fn encode_i64_round_trips_via_term_to_i64() {
+        for &n in &[
+            -1i64,
+            0,
+            127,
+            255,
+            256,
+            i32::MAX as i64,
+            i32::MAX as i64 + 1,
+            3_000_000_000,
+        ] {
+            let t = encode_i64(n);
+            let recovered = term_to_i64(&t);
+            assert_eq!(recovered, Some(n), "round-trip failed for {n}");
+        }
+    }
+
+    #[test]
+    fn posix_error_term_is_two_tuple() {
+        let t = encode_posix_error(&PosixError::Enoent);
+        match &t {
+            Term::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
+                assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "enoent"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+}

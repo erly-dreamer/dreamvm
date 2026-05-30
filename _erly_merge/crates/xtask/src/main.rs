@@ -2385,6 +2385,13 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-io-host-tokio", 8),
         ("erly-net-kernel-host-blocking", 8),
         ("erly-net-kernel-host-tokio", 8),
+        // erly-file-host: -core holds the substrate-generic + std::fs host
+        // logic (ADR 0031 -host-core; the first in the fleet -- justified
+        // because the runtime crates carry no divergent dispatch and DREAM
+        // consumes -core directly as a BYO substrate). -core depends only on
+        // erly-node-substrate (6) + erly-file (4); the runtime crates depend
+        // on -core (same-layer DAG, ADR 0009) + their node (7).
+        ("erly-file-host-core", 8),
         // Layer 9: applications.
     ];
     entries.iter().copied().collect()

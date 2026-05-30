@@ -1386,6 +1386,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-file-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-file",
+ "erly-node-substrate",
+ "erly-node-substrate-spike",
+ "erly-symbols",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-fprof"
 version = "0.0.0"
 dependencies = [

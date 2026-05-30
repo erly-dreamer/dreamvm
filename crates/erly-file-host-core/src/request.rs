@@ -1,0 +1,349 @@
+//! Decode `envelope.request` into a typed [`FileRequest`].
+//!
+//! The request set is dispatched by the leading atom of the tuple
+//! (or a bare atom for `get_cwd`), matching `file_server_2`'s
+//! `handle_call/3` clauses in `kernel/src/file_server.erl`.
+//!
+//! Path arguments accept both `Term::Binary` (UTF-8 bytes) and charlists
+//! (proper lists of non-negative codepoint integers), the two shapes an OTP
+//! peer might send over the distribution wire.
+
+use std::path::PathBuf;
+
+use erly_etf::Term;
+
+// ---------------------------------------------------------------------------
+// FileRequest
+// ---------------------------------------------------------------------------
+
+/// A decoded `file_server_2` / `prim_file` request.
+///
+/// Discriminated by the leading atom of the request tuple (or a bare atom
+/// for `get_cwd`). Reference: `kernel/src/file_server.erl` `handle_call/3`.
+#[derive(Debug)]
+pub enum FileRequest {
+    // --- Read surface ---
+    /// `{read_file, Name}` -- read the whole file.
+    ReadFile(PathBuf),
+    /// `{read_file_info, Name}` / `{read_file_info, Name, Opts}` -- stat
+    /// (follows symlinks).
+    ReadFileInfo(PathBuf),
+    /// `{read_link_info, Name}` / `{read_link_info, Name, Opts}` -- lstat
+    /// (does not follow symlinks).
+    ReadLinkInfo(PathBuf),
+    /// `{read_link, Name}` / `{read_link_all, Name}` -- read symlink target.
+    ReadLink(PathBuf),
+    /// `{list_dir, Name}` / `{list_dir_all, Name}` -- list directory entries.
+    ListDir(PathBuf),
+    /// `get_cwd` (bare atom) / `{get_cwd}` -- return the effective root.
+    GetCwd,
+    // --- Write surface (only served when !config.read_only) ---
+    /// `{write_file, Name, Bin}` -- create or overwrite a file.
+    WriteFile {
+        /// Target path.
+        path: PathBuf,
+        /// File contents.
+        data: Vec<u8>,
+    },
+    /// `{make_dir, Name}` -- create a directory (non-recursive).
+    MakeDir(PathBuf),
+    /// `{del_dir, Name}` -- remove an empty directory.
+    DelDir(PathBuf),
+    /// `{delete, Name}` -- remove a file.
+    Delete(PathBuf),
+    /// `{rename, From, To}` -- rename / move a file.
+    Rename {
+        /// Source path.
+        from: PathBuf,
+        /// Destination path.
+        to: PathBuf,
+    },
+    /// `{make_symlink, Existing, New}` -- create a symbolic link.
+    MakeSymlink {
+        /// The existing target the symlink points to.
+        existing: PathBuf,
+        /// The path of the new symlink.
+        new: PathBuf,
+    },
+    /// `{make_link, Existing, New}` -- create a hard link.
+    MakeLink {
+        /// The existing file.
+        existing: PathBuf,
+        /// The path of the new hard link.
+        new: PathBuf,
+    },
+    /// `{set_cwd, Name}` -- rebind the effective root within the sandbox.
+    SetCwd(PathBuf),
+    /// `{write_file_info, Name, Info}` / `{write_file_info, Name, Info, Opts}` --
+    /// set file metadata (atime/mtime). Recognised but not implemented at v0.1;
+    /// the host replies `{error, enotsup}` so callers fail fast rather than
+    /// hanging on an unanswered gen_server:call.
+    WriteFileInfo,
+    /// `{altname, Name}` -- Windows 8.3 short name. Not implemented on
+    /// non-Windows platforms; the host replies `{error, enotsup}`, faithfully
+    /// matching OTP's `prim_file:altname/1` behaviour on Linux (see
+    /// `unix_prim_file.c` `efile_altname`).
+    Altname,
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+// ---------------------------------------------------------------------------
+
+/// Decode `envelope.request` into a typed `FileRequest`.
+///
+/// Returns `None` for any unrecognised shape. The host treats `None` as
+/// "unrecognised request" and sends NO reply, matching OTP's
+/// `file_server_2` catch-all (`{noreply, State}`).
+pub fn decode_request(request: &Term) -> Option<FileRequest> {
+    match request {
+        // Bare atom: `get_cwd`.
+        Term::Atom(a) if a.as_str() == "get_cwd" => return Some(FileRequest::GetCwd),
+
+        Term::Tuple(fields) if !fields.is_empty() => {
+            // Dispatch on the leading atom.
+            let op = match &fields[0] {
+                Term::Atom(a) => a.as_str(),
+                _ => return None,
+            };
+            match op {
+                // --- Read surface ---
+                "read_file" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::ReadFile(path));
+                }
+                "read_file_info" if fields.len() == 2 || fields.len() == 3 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::ReadFileInfo(path));
+                }
+                "read_link_info" if fields.len() == 2 || fields.len() == 3 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::ReadLinkInfo(path));
+                }
+                "read_link" | "read_link_all" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::ReadLink(path));
+                }
+                "list_dir" | "list_dir_all" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::ListDir(path));
+                }
+                "get_cwd" if fields.len() == 1 => {
+                    return Some(FileRequest::GetCwd);
+                }
+                // --- Write surface ---
+                "write_file" if fields.len() == 3 => {
+                    let path = decode_path(&fields[1])?;
+                    // The data argument is always Term::Binary: file:write_file/2
+                    // binarises the iodata before dispatch (unlike path args,
+                    // which also accept charlists).
+                    let data = match &fields[2] {
+                        Term::Binary(b) => b.clone(),
+                        _ => return None,
+                    };
+                    return Some(FileRequest::WriteFile { path, data });
+                }
+                "make_dir" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::MakeDir(path));
+                }
+                "del_dir" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::DelDir(path));
+                }
+                "delete" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::Delete(path));
+                }
+                "rename" if fields.len() == 3 => {
+                    let from = decode_path(&fields[1])?;
+                    let to = decode_path(&fields[2])?;
+                    return Some(FileRequest::Rename { from, to });
+                }
+                "make_symlink" if fields.len() == 3 => {
+                    let existing = decode_path(&fields[1])?;
+                    let new = decode_path(&fields[2])?;
+                    return Some(FileRequest::MakeSymlink { existing, new });
+                }
+                "make_link" if fields.len() == 3 => {
+                    let existing = decode_path(&fields[1])?;
+                    let new = decode_path(&fields[2])?;
+                    return Some(FileRequest::MakeLink { existing, new });
+                }
+                "set_cwd" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::SetCwd(path));
+                }
+                // write_file_info: arity 3 ({write_file_info, Name, Info}) or
+                // arity 4 ({write_file_info, Name, Info, Opts}).
+                // Payload is intentionally not decoded: the host replies
+                // {error, enotsup} unconditionally (deferred, no std API for
+                // setting file times without the `filetime` crate or libc
+                // `utimensat`).
+                "write_file_info" if fields.len() == 3 || fields.len() == 4 => {
+                    return Some(FileRequest::WriteFileInfo);
+                }
+                // altname: arity 2 ({altname, Name}).
+                // Faithfully returns {error, enotsup} on non-Windows, matching
+                // OTP's unix_prim_file.c `efile_altname` (unconditional enotsup
+                // on Linux). The payload is not decoded.
+                "altname" if fields.len() == 2 => {
+                    return Some(FileRequest::Altname);
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Decode a path argument from either a `Term::Binary` (UTF-8) or a charlist
+/// (proper list of non-negative codepoint integers).
+///
+/// Returns `None` if the term is neither shape or contains invalid Unicode.
+fn decode_path(t: &Term) -> Option<PathBuf> {
+    match t {
+        Term::Binary(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?;
+            Some(PathBuf::from(s))
+        }
+        Term::Nil => Some(PathBuf::new()),
+        Term::List { elements, tail } => {
+            // Proper list only (tail must be Nil).
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return None;
+            }
+            let mut s = String::with_capacity(elements.len());
+            for elem in elements {
+                let n = match elem {
+                    Term::SmallInteger(b) => u32::from(*b),
+                    Term::Integer(n) if *n >= 0 => *n as u32,
+                    _ => return None,
+                };
+                let ch = char::from_u32(n)?;
+                s.push(ch);
+            }
+            Some(PathBuf::from(s))
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_symbols::Atom;
+
+    fn atom(s: &'static [u8]) -> Term {
+        Term::Atom(Atom::from_utf8(s).unwrap())
+    }
+
+    fn path_binary(s: &str) -> Term {
+        Term::Binary(s.as_bytes().to_vec())
+    }
+
+    fn path_charlist(s: &str) -> Term {
+        let elements: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
+        if elements.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+
+    #[test]
+    fn decode_read_file_binary_path() {
+        let req = Term::Tuple(vec![atom(b"read_file"), path_binary("/foo/bar")]);
+        let decoded = decode_request(&req).unwrap();
+        assert!(
+            matches!(decoded, FileRequest::ReadFile(p) if p == std::path::Path::new("/foo/bar"))
+        );
+    }
+
+    #[test]
+    fn decode_read_file_charlist_path() {
+        let req = Term::Tuple(vec![atom(b"read_file"), path_charlist("/a/b")]);
+        let decoded = decode_request(&req).unwrap();
+        assert!(matches!(decoded, FileRequest::ReadFile(p) if p == std::path::Path::new("/a/b")));
+    }
+
+    #[test]
+    fn decode_read_file_info_two_arg() {
+        let req = Term::Tuple(vec![atom(b"read_file_info"), path_binary("foo")]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadFileInfo(_)
+        ));
+    }
+
+    #[test]
+    fn decode_read_file_info_three_arg() {
+        let req = Term::Tuple(vec![atom(b"read_file_info"), path_binary("foo"), Term::Nil]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadFileInfo(_)
+        ));
+    }
+
+    #[test]
+    fn decode_list_dir() {
+        let req = Term::Tuple(vec![atom(b"list_dir"), path_binary("dir")]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ListDir(_)
+        ));
+    }
+
+    #[test]
+    fn decode_get_cwd_bare_atom() {
+        let req = atom(b"get_cwd");
+        assert!(matches!(decode_request(&req).unwrap(), FileRequest::GetCwd));
+    }
+
+    #[test]
+    fn decode_get_cwd_unit_tuple() {
+        let req = Term::Tuple(vec![atom(b"get_cwd")]);
+        assert!(matches!(decode_request(&req).unwrap(), FileRequest::GetCwd));
+    }
+
+    #[test]
+    fn decode_write_file() {
+        let req = Term::Tuple(vec![
+            atom(b"write_file"),
+            path_binary("out.txt"),
+            Term::Binary(b"hello".to_vec()),
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::WriteFile { .. }
+        ));
+    }
+
+    #[test]
+    fn decode_unrecognised_returns_none() {
+        let req = Term::Tuple(vec![atom(b"unknown_op"), path_binary("x")]);
+        assert!(decode_request(&req).is_none());
+    }
+
+    #[test]
+    fn decode_empty_tuple_returns_none() {
+        let req = Term::Tuple(vec![]);
+        assert!(decode_request(&req).is_none());
+    }
+
+    #[test]
+    fn decode_path_from_nil() {
+        // Empty charlist (Nil) decodes as empty PathBuf.
+        let t = Term::Nil;
+        let p = decode_path(&t).unwrap();
+        assert_eq!(p, PathBuf::new());
+    }
+}

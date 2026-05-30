@@ -79,6 +79,7 @@ members = [
     "crates/erly-io-host-tokio",
     "crates/erly-net-kernel-host-blocking",
     "crates/erly-net-kernel-host-tokio",
+    "crates/erly-file-host-core",
     "crates/erly-persistent-term",
     "crates/erly-persistent-term-blocking",
     "crates/erly-persistent-term-tokio",
@@ -178,6 +179,9 @@ md-5 = "0.10"
 flate2 = "1"
 # tar is used by erly-release for OTP release tarball walking.
 tar = "0.4"
+# tempfile backs the file-host crates' tests (tempfile-rooted FileRoot
+# fixtures); test-only, so it lands in dev-dependencies per crate.
+tempfile = "3"
 # capnp is the Cap'n Proto Rust runtime used by erly-gleam-cache.
 capnp = "0.25"
 # tree-sitter and language grammars for erly-source.
