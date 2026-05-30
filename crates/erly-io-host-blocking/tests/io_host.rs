@@ -14,6 +14,10 @@
 //! - `handle_mailbox_event` with a `{requests, [...]}` batch dispatches each.
 //! - Charlist decoding produces the correct UTF-8 string.
 //! - Binary decoding produces the correct UTF-8 string.
+//! - Deep iolists (nested charlist/binary) decoded as chardata.
+//! - 2-tuple {put_chars, Binary} with latin1 bytes decoded as latin1.
+//! - Recognizable io_request with unrecognized Req gets {error, request}.
+//! - `IoHost::shutdown` deregisters group_leader; second with_substrate succeeds.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -465,4 +469,161 @@ fn double_registration_fails() {
         result.is_err(),
         "second IoHost should fail with AlreadyRegistered"
     );
+}
+
+// -----------------------------------------------------------------------
+// F-0004: deep iolists (nested charlist/binary) decoded as chardata
+// -----------------------------------------------------------------------
+
+/// `["hello ", "world"]` as a Term: a proper list whose elements are
+/// themselves proper lists of integer codepoints.
+fn nested_charlist_put_chars() -> Term {
+    fn char_list(s: &str) -> Term {
+        Term::List {
+            elements: s.bytes().map(Term::SmallInteger).collect(),
+            tail: Box::new(Term::Nil),
+        }
+    }
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Atom(atom("unicode")),
+        Term::List {
+            elements: vec![char_list("hello "), char_list("world")],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+/// `["line1\n", ["nested ", "deep"]]` -- three levels of nesting.
+fn deeply_nested_charlist_put_chars() -> Term {
+    fn char_list(s: &str) -> Term {
+        Term::List {
+            elements: s.bytes().map(Term::SmallInteger).collect(),
+            tail: Box::new(Term::Nil),
+        }
+    }
+    let inner = Term::List {
+        elements: vec![char_list("nested "), char_list("deep")],
+        tail: Box::new(Term::Nil),
+    };
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Atom(atom("unicode")),
+        Term::List {
+            elements: vec![char_list("line1\n"), inner],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+#[test]
+fn nested_charlist_put_chars_decoded() {
+    let mut node = test_node();
+    let sink = CollectSink::default();
+    let texts = Arc::clone(&sink.texts);
+    let mut io = IoHost::with_substrate(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    let event = io_request_msg_from(from, mref.clone(), nested_charlist_put_chars());
+    handle_mailbox_event(&mut io, &mut node, event).expect("handle");
+
+    assert_reply(&mut mailbox, &mref, ok_term());
+    assert_eq!(texts.lock().unwrap().as_slice(), &["hello world"]);
+}
+
+#[test]
+fn deeply_nested_charlist_put_chars_decoded() {
+    let mut node = test_node();
+    let sink = CollectSink::default();
+    let texts = Arc::clone(&sink.texts);
+    let mut io = IoHost::with_substrate(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    let event = io_request_msg_from(from, mref.clone(), deeply_nested_charlist_put_chars());
+    handle_mailbox_event(&mut io, &mut node, event).expect("handle");
+
+    assert_reply(&mut mailbox, &mref, ok_term());
+    assert_eq!(texts.lock().unwrap().as_slice(), &["line1\nnested deep"]);
+}
+
+// -----------------------------------------------------------------------
+// F-0005: 2-tuple {put_chars, Binary} with latin1 bytes decoded
+// -----------------------------------------------------------------------
+
+/// 2-tuple backward-compat shape with a binary whose bytes include 0xFC
+/// (U+00FC LATIN SMALL LETTER U WITH DIAERESIS, "u with diaeresis").
+fn bc_put_chars_latin1() -> Term {
+    // 0xFC is latin1 codepoint 252 = u-diaeresis; invalid as UTF-8
+    // (would need 0xC3 0xBC)
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Binary(vec![0x68, 0x65, 0x6C, 0x6C, 0x6F, 0xFC]),
+    ])
+}
+
+#[test]
+fn bc_latin1_binary_decoded_as_latin1() {
+    let mut node = test_node();
+    let sink = CollectSink::default();
+    let texts = Arc::clone(&sink.texts);
+    let mut io = IoHost::with_substrate(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    let event = io_request_msg_from(from, mref.clone(), bc_put_chars_latin1());
+    handle_mailbox_event(&mut io, &mut node, event).expect("handle");
+
+    assert_reply(&mut mailbox, &mref, ok_term());
+    // 0x68 0x65 0x6C 0x6C 0x6F = "hello", 0xFC = u-diaeresis (U+00FC)
+    assert_eq!(texts.lock().unwrap().as_slice(), &["hello\u{00FC}"]);
+}
+
+// -----------------------------------------------------------------------
+// F-0010: recognizable io_request with unrecognized Req gets {error,request}
+// -----------------------------------------------------------------------
+
+/// An `{io_request, From, MRef, <unknown_req>}` where `<unknown_req>` is a
+/// well-formed envelope but the inner Req is something group.erl would also
+/// not understand (a fake atom).
+fn unrecognized_req_term() -> Term {
+    Term::Atom(atom("something_totally_unknown"))
+}
+
+#[test]
+fn unrecognized_io_request_req_replies_error_request() {
+    let mut node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = IoHost::with_substrate(&mut node, sink).expect("host start");
+    let (from, mref, mut mailbox) = reply_mailbox(&mut node);
+
+    // The envelope IS a valid {io_request, From(pid), MRef(ref), Req} but Req
+    // is unrecognized -- the host must reply {error, request}, not drop it.
+    let event = io_request_msg_from(from, mref.clone(), unrecognized_req_term());
+    handle_mailbox_event(&mut io, &mut node, event).expect("handle");
+
+    // Must have sent {io_reply, MRef, {error, request}} -- not silently dropped.
+    assert_reply(&mut mailbox, &mref, error_request_term());
+    // The sink sees the Other variant.
+    assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
+}
+
+// -----------------------------------------------------------------------
+// F-0006: shutdown deregisters group_leader; second with_substrate succeeds
+// -----------------------------------------------------------------------
+
+#[test]
+fn shutdown_deregisters_and_allows_second_host() {
+    let mut node = test_node();
+    let sink1 = CollectSink::default();
+    let io1 = IoHost::with_substrate(&mut node, sink1).expect("first host");
+    // Before shutdown, second registration should fail.
+    let sink_probe = CollectSink::default();
+    assert!(
+        IoHost::with_substrate(&mut node, sink_probe).is_err(),
+        "pre-shutdown second host should fail"
+    );
+    // After shutdown, a fresh host should succeed.
+    io1.shutdown(&mut node).expect("shutdown");
+    let sink2 = CollectSink::default();
+    let _io2 = IoHost::with_substrate(&mut node, sink2).expect("second host after shutdown");
 }
