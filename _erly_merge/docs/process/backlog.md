@@ -39,10 +39,8 @@ this doc becomes a graveyard.
   scenarios as a reusable conformance battery (the executable spec of
   `NodeSubstrate`) so DREAM can drive it against its own impl post-v0.5, and
   graduate it out of the `-spike` crate. NB: a sibling differential guards
-  DRIFT, not SHARED bugs -- the now-fixed `Node::exit` `normal`-kill bug was
-  one such (both nodes agreed on the wrong answer; only the OTP rule/oracle
-  caught it), so the ADR-0008 OTP oracle is still required alongside the
-  differential.
+  DRIFT, not SHARED bugs (see the `Node::exit` bug below) -- the ADR-0008 OTP
+  oracle is still required.
 
 - **Status-accuracy + readiness fleet pass.** Three facets of one
   workspace-wide concern: (a) several crates carry `Status: anticipated`
@@ -162,6 +160,44 @@ this doc becomes a graveyard.
   (`Node::reply_spawn_request` / `Node::substrate()` + `NodeSubstrate`), not
   the deleted handler install.
 
+## Known bugs (latent)
+
+- **`Node::exit` exit-signal kill/normal rules + the missing normal-completion
+  primitive (BOTH nodes; one focused chunk).** Two coupled problems,
+  OTP-source-verified, surfaced by an attempted fix that was REVERTED because
+  it exposed the second:
+  - **The signal-rule bug.** `Node::exit`'s local-pid branch switches only on
+    `trap_exit`: tokio does not bypass `trap_exit` for `kill` (untrappable) nor
+    rewrite `kill` -> `killed` (a DRIFT vs its own `deliver_inbound_exit`);
+    BOTH nodes wrongly KILL on `exit(Pid, normal)` to a non-trapping process,
+    which OTP IGNORES (`erlang.erl exit_signal/2` docs lines 2530-2532: "has no
+    effect if P is not trapping"; `erl_proc_sig_queue.c:4738-4769`). Both
+    siblings agree on the wrong answer, so a sibling differential PASSES -- only
+    the OTP rule/oracle catches it.
+  - **The prerequisite that blocks the fix.** Making `exit(Pid, normal)` a
+    no-op (correct) breaks `erly-supervisor-host-blocking`'s tests, which used
+    `node.exit(child, normal)` to simulate a child *completing normally*. That
+    is the wrong mechanism: in OTP a process exits `normal` by RETURNING (which
+    fires `DOWN(normal)` to monitors), not by being sent `exit/2`. But erly-node
+    has **no** "local process completed with reason R -> `DOWN(R)`" primitive:
+    `terminate_local(&Pid)` only unregisters names (fires no `DOWN`, no link
+    propagation), and `exit(Pid, normal)` was doubling as it (the bug). So the
+    supervisor's whole normal-exit path is reachable today only via the bug.
+  **Fix (do together):** (1) add the normal-completion primitive -- a substrate
+  op for "process P terminated with reason R" that fires `DOWN(R)` to monitors
+  (for ANY R, including `normal`) + link propagation (normal-aware) + slot
+  teardown. Design choice: a new op vs widening `terminate_local(&Pid)` ->
+  `terminate_local(&Pid, reason)` (15 call sites incl. `erly-genserver-blocking`;
+  the spawn-counterpart semantics must stay coherent). (2) apply the unified
+  exit-signal helper (tokio's `deliver_inbound_exit` logic, `normal` ignored,
+  `kill` -> `killed`, parameterised by `from`; collapses blocking's redundant
+  `dispatch_exit2_to_local`). (3) migrate `erly-supervisor-host-*` (+ any other
+  host that drives child exits) and their tests onto the new primitive. The
+  reverted attempt (one commit) has the working unified helper + failing-first
+  tests to lift from. **Latent** today (erpc sends only tuple reasons; the
+  supervisor host is `anticipated`, not shipped). Failing realotp/unit probe
+  first. Was attempted + reverted this cycle; the substrate-design prerequisite
+  makes it a focused chunk, not a drop-in.
 ## Wave buildout (concurrency waves, remaining)
 
 - **Wave 4 remaining (2 crates):** `erly-eprof-tokio` (gleader-discipline

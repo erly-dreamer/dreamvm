@@ -40,16 +40,11 @@
 //! - `KillSubscription` policy: mailbox beyond max is dead-lettered;
 //!   subsequent try_recv returns Killed.
 //! - `SystemMessageHandler`: None handler drops silently; no HandlerPanicked event.
-//! - Exit-signal semantics (erl_proc_sig_queue.c / erlang.erl exit_signal/2):
+//! - Exit-signal semantics (erl_proc_sig_queue.c):
 //!   - `kill` signal to trap_exit=true process dies unconditionally [F-0001]
 //!   - `kill` to trap_exit=false propagates as `killed` to linked process [F-0002]
 //!   - `normal` exit from link to non-trapping process is ignored [F-0003]
-//!   - `exit(Pid, normal)` to non-trapping pid is ignored (OTP-rule: stays alive)
-//!   - `exit(Pid, normal)` to trapping pid delivers Exit message, pid stays alive
-//!   - `exit(Pid, kill)` to non-trapping pid: killed; MonitorDown carries `killed`
-//!   - `exit(Pid, kill)` to trapping pid: kill bypasses trap; pid killed
-//!   - `exit(Pid, {shutdown,foo})` to non-trapping: killed; MonitorDown carries reason
-//!   - inbound Exit2 `normal` to non-trapping local pid: ignored
+//!   - explicit `exit(Pid, normal)` kills a non-trapping process [F-0003 regression guard]
 //! - `NodeError::DispatchFailed` preserves typed `PeerConnError` source chain.
 //! - `DistMessage::GroupLeader` (DOP op 7) surfaces as `NodeEvent::IncomingGroupLeader` [F-0010]
 //! - `DistMessage::AltactSigSend` (DOP op 37) pid-targeted send delivers to mailbox [F-0011]
@@ -2477,282 +2472,24 @@ fn process_info_monitors_remote_named_target_uses_remote_node() {
     node.shutdown().unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// OTP-faithful exit-signal semantics: the full rule from erlang.erl
-// exit_signal/2 docs (lines 2520-2534, verified against erl_proc_sig_queue.c).
-//
-// `from` is always some OTHER process; self-exit via `exit(self(), normal)` is
-// handled separately in OTP (terminate_local) and does not arise here -- the
-// substrate `exit` op is always "signal to ANOTHER pid".
-//
-// Rule recap:
-//   normal + non-trapping  -> IGNORED (pid stays alive; no propagation)
-//   normal + trapping      -> {'EXIT', From, normal} in mailbox
-//   kill   + non-trapping  -> killed unconditionally; reason rewritten to `killed`
-//   kill   + trapping      -> kill bypasses trap_exit; reason rewritten to `killed`
-//   other  + non-trapping  -> pid killed with that reason; monitors see that reason
-//   other  + trapping      -> {'EXIT', From, Reason} in mailbox
-// ---------------------------------------------------------------------------
-
-/// OTP-rule: `exit(Pid, normal)` to a NON-trapping pid is ignored
-/// (erlang.erl exit_signal/2 docs line 2520-2522; erl_proc_sig_queue.c:4758-4762).
-///
-/// The pid must stay alive: is_process_alive true, no SubscriptionKilled event,
-/// and a monitor on it must NOT fire MonitorDown.
+/// F-0003 regression guard: explicit `exit(Pid, normal)` via `Node::exit`
+/// must still kill a non-trapping process.  The `from_link=false` path
+/// must NOT apply the normal-ignore rule.
 #[test]
-fn exit_normal_to_non_trapping_is_ignored() {
-    use erly_erldist::MonitorTarget;
-
-    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
-
-    let target = node.local_pid();
-    let _ = node.subscribe(target.clone()).expect("subscribe target");
-
-    let watcher = node.local_pid();
-    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
-
-    // Set up a monitor: watcher -> target.
-    node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
-        .expect("monitor");
-
-    // Send normal exit to non-trapping target -- must be a no-op.
-    let normal = Term::Atom(atom("normal"));
-    node.exit(target.clone(), normal)
-        .expect("exit should not error");
-
-    // Target must still be alive.
-    assert!(
-        node.is_process_alive(&target),
-        "exit(Pid, normal) to non-trapping pid must be ignored; pid is dead"
-    );
-
-    // Watcher mailbox must be empty: no MonitorDown fired.
-    let event = watcher_mb.try_recv().expect("try_recv must not error");
-    assert!(
-        event.is_none(),
-        "no MonitorDown expected when exit(Pid, normal) is ignored; got {event:?}"
-    );
-
-    // No SubscriptionKilled event from poll.
-    let events = node.poll(std::time::Duration::from_millis(1));
-    let killed_event = events
-        .iter()
-        .any(|e| matches!(e, NodeEvent::SubscriptionKilled { .. }));
-    assert!(
-        !killed_event,
-        "no SubscriptionKilled expected when exit(Pid, normal) is ignored"
-    );
-
-    node.shutdown().unwrap();
-}
-
-/// OTP-rule: `exit(Pid, normal)` to a TRAPPING pid delivers the exit as a
-/// mailbox message and the pid stays alive
-/// (erlang.erl exit_signal/2 docs line 2520-2522; erl_proc_sig_queue.c:4758-4762).
-#[test]
-fn exit_normal_to_trapping_delivers_exit_message() {
+fn explicit_exit_normal_kills_non_trapping_process() {
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
     let pid = node.local_pid();
-    let mut mailbox = node.subscribe(pid.clone()).expect("subscribe");
-    mailbox.set_trap_exit(true);
+    let mut mailbox = node.subscribe(pid.clone()).expect("local pid");
 
+    // No link involved -- Node::exit is the explicit-exit path.
     let normal = Term::Atom(atom("normal"));
-    node.exit(pid.clone(), normal.clone())
-        .expect("exit should not error");
+    node.exit(pid, normal).expect("exit should not error");
 
-    let event = mailbox
-        .try_recv()
-        .expect("try_recv must not error")
-        .expect("trapping pid must receive the Exit message");
-    assert!(
-        matches!(&event, MailboxEvent::Exit { reason, .. } if *reason == normal),
-        "trapping pid must receive Exit{{normal}}; got {event:?}"
-    );
-
-    // Trapping pid stays alive.
-    assert!(
-        node.is_process_alive(&pid),
-        "trapping pid that received the exit message must remain alive"
-    );
-
-    node.shutdown().unwrap();
-}
-
-/// OTP-rule: `exit(Pid, kill)` to a NON-trapping pid kills it, and the reason
-/// seen by any watcher is `killed` (not `kill`)
-/// (erl_proc_sig_queue.c:4767-4768).
-#[test]
-fn exit_kill_to_non_trapping_propagates_as_killed() {
-    use erly_erldist::MonitorTarget;
-
-    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
-
-    let target = node.local_pid();
-    let mut target_mb = node.subscribe(target.clone()).expect("subscribe target");
-
-    let watcher = node.local_pid();
-    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
-    // trap_exit so the EXIT doesn't also kill the watcher.
-    watcher_mb.set_trap_exit(true);
-
-    node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
-        .expect("monitor");
-
-    let kill = Term::Atom(atom("kill"));
-    node.exit(target.clone(), kill)
-        .expect("exit should not error");
-
-    // Target must be dead.
-    let result = target_mb.try_recv();
-    assert!(
-        matches!(result, Err(MailboxError::Killed { .. })),
-        "exit(Pid, kill) must kill a non-trapping pid; got {result:?}"
-    );
-
-    // Watcher receives MonitorDown with reason `killed`, not `kill`.
-    let event = watcher_mb
-        .try_recv()
-        .expect("try_recv must not error")
-        .expect("watcher must receive MonitorDown");
-    match event {
-        MailboxEvent::MonitorDown { reason, .. } => {
-            assert_eq!(
-                reason,
-                Term::Atom(atom("killed")),
-                "MonitorDown reason must be `killed` after kill signal; got {reason:?}"
-            );
-        }
-        other => panic!("expected MonitorDown, got {other:?}"),
-    }
-
-    node.shutdown().unwrap();
-}
-
-/// OTP-rule: `exit(Pid, kill)` to a TRAPPING pid still kills it
-/// (kill bypasses trap_exit unconditionally, erl_proc_sig_queue.c:4740).
-#[test]
-fn exit_kill_to_trapping_bypasses_trap() {
-    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
-    let pid = node.local_pid();
-    let mut mailbox = node.subscribe(pid.clone()).expect("subscribe");
-    mailbox.set_trap_exit(true);
-
-    let kill = Term::Atom(atom("kill"));
-    node.exit(pid.clone(), kill).expect("exit should not error");
-
-    // Must be dead (Killed), NOT an Exit message in the mailbox.
-    // `is_process_alive` checks slot existence (not killed-state), so we rely
-    // on `try_recv` returning `Err(MailboxError::Killed)` as the liveness gate.
+    // Subscription must be dead.
     let result = mailbox.try_recv();
     assert!(
         matches!(result, Err(MailboxError::Killed { .. })),
-        "exit(Pid, kill) must bypass trap_exit and kill the pid; got {result:?}"
-    );
-
-    node.shutdown().unwrap();
-}
-
-/// OTP-rule: `exit(Pid, {shutdown, foo})` (arbitrary reason) to a NON-trapping
-/// pid kills it; a watcher's MonitorDown carries the exact reason.
-#[test]
-fn exit_arbitrary_reason_kills_non_trapping_and_monitor_down_carries_reason() {
-    use erly_erldist::MonitorTarget;
-
-    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
-
-    let target = node.local_pid();
-    let mut target_mb = node.subscribe(target.clone()).expect("subscribe target");
-
-    let watcher = node.local_pid();
-    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
-    watcher_mb.set_trap_exit(true);
-
-    node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
-        .expect("monitor");
-
-    // Build `{shutdown, foo}`.
-    let reason = Term::Tuple(vec![Term::Atom(atom("shutdown")), Term::Atom(atom("foo"))]);
-    node.exit(target.clone(), reason.clone())
-        .expect("exit should not error");
-
-    // Target is dead.
-    let result = target_mb.try_recv();
-    assert!(
-        matches!(result, Err(MailboxError::Killed { .. })),
-        "exit with arbitrary reason must kill a non-trapping pid; got {result:?}"
-    );
-
-    // Watcher sees MonitorDown with the same reason.
-    let event = watcher_mb
-        .try_recv()
-        .expect("try_recv must not error")
-        .expect("watcher must receive MonitorDown");
-    match event {
-        MailboxEvent::MonitorDown {
-            reason: got_reason, ..
-        } => {
-            assert_eq!(
-                got_reason, reason,
-                "MonitorDown reason must match the exit reason; got {got_reason:?}"
-            );
-        }
-        other => panic!("expected MonitorDown, got {other:?}"),
-    }
-
-    node.shutdown().unwrap();
-}
-
-/// OTP-rule (inbound path): an inbound exit2 carrying `normal` to a
-/// NON-trapping local pid must be ignored -- the same rule applies regardless
-/// of whether the signal origin is local (`Node::exit`) or remote (inbound
-/// wire Exit2 / AltactSigSend).
-///
-/// This test drives the inbound path via a real peer connection using
-/// `DistMessage::Exit2` to exercise the same `dispatch_exit_to_local` unified
-/// helper that replaces `dispatch_exit2_to_local`.
-#[test]
-fn inbound_exit2_normal_to_non_trapping_local_pid_is_ignored() {
-    let cookie = "exit2_normal_cookie";
-    let node_name_str = "exit2norm@127.0.0.1";
-    let peer_name_str = "exit2normpeer@127.0.0.1";
-
-    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
-    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
-    drain_until_or_timeout(
-        &mut node,
-        &mut peer_conn,
-        |e| matches!(e, NodeEvent::PeerConnected { .. }),
-        500,
-    );
-
-    // Spawn a local pid and subscribe it (non-trapping).
-    let local_pid = node.local_pid();
-    let mut local_mb = node.subscribe(local_pid.clone()).expect("subscribe local");
-
-    // Peer sends Exit2 with reason `normal` to the local non-trapping pid.
-    let from_pid = make_pid_for_peer(peer_name_str, 1);
-    peer_conn
-        .send(DistMessage::Exit2 {
-            from: from_pid,
-            to: local_pid.clone(),
-            reason: Term::Atom(atom("normal")),
-            trace_token: None,
-        })
-        .expect("send Exit2 normal");
-
-    // Allow the message to be processed.
-    drain_until_or_timeout(&mut node, &mut peer_conn, |_| false, 100);
-
-    // Local pid must still be alive: no Killed, no monitordown.
-    assert!(
-        node.is_process_alive(&local_pid),
-        "inbound Exit2 with reason `normal` to non-trapping pid must be ignored; pid is dead"
-    );
-
-    let event = local_mb.try_recv().expect("try_recv must not error");
-    assert!(
-        event.is_none(),
-        "no mailbox event expected for ignored normal exit2; got {event:?}"
+        "explicit exit(Pid, normal) must kill a non-trapping process; got {result:?}"
     );
 
     node.shutdown().unwrap();

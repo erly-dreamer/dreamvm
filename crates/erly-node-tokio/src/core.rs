@@ -795,51 +795,48 @@ impl NodeCore {
 
     /// Send an exit signal to `to`.
     ///
-    /// For a local pid with a mailbox: routes through
-    /// [`NodeCore::deliver_inbound_exit`], which implements the full OTP
-    /// exit-signal rule from `erlang.erl exit_signal/2` docs (lines 2520-2534)
-    /// and `erl_proc_sig_queue.c:4738-4769`:
+    /// For a local pid:
+    /// - If `trap_exit = true` on the mailbox: deliver `MailboxEvent::Exit`.
+    /// - Otherwise: deliver `MailboxEvent::Killed` (the mailbox closes), fire
+    ///   monitor downs, and propagate link exits.
     ///
-    /// - `normal` to a non-trapping process is silently ignored.
-    /// - `kill` bypasses `trap_exit`; reason is rewritten to `killed`.
-    /// - Any other reason kills non-trapping processes; trapping processes
-    ///   receive `{'EXIT', From, Reason}` as a mailbox message.
+    /// A local pid without a mailbox subscription (e.g. one allocated via
+    /// `local_pid()` but never subscribed -- the accepted-spawn case, where the
+    /// OTP caller monitors the pid and reads its result from the exit reason)
+    /// has no slot to kill, so the `Killed` enqueue is a no-op, but
+    /// `fire_monitor_down_for_pid` and `propagate_links_on_death` still run.
+    /// This matches OTP: such a pid is still a real process to the rest of the
+    /// cluster.
     ///
-    /// For a local pid WITHOUT a mailbox slot (e.g. an erpc-accepted spawn
-    /// allocated via `local_pid()` but never subscribed -- the OTP caller
-    /// monitors the pid and reads its result from the exit reason): the slot
-    /// operations are skipped, but `fire_monitor_down_for_pid` and
-    /// `propagate_links_on_death` still run. This matches OTP: such a pid is
-    /// still a real process to the rest of the cluster. `normal` is still
-    /// ignored here (same OTP rule; the no-NORMAL_KILLS flag applies uniformly).
-    ///
-    /// Assumption: `from != to` always holds on this path. Self-termination is
-    /// `terminate_local`, never `exit`. We therefore model `normal`-to-non-
-    /// trapping as ALWAYS ignored, with no self-exit branch.
+    /// Fires `MailboxEvent::MonitorDown` to any `from` pid that was monitoring
+    /// the exiting pid.
     ///
     /// For a remote pid: deferred at v0.1 (Mode A has no outbound `Exit2` path
-    /// without a peer connection; silently dropped if not connected).
+    /// without a peer connection; silently dropped if no peer is connected).
     pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
+            let traps = self.mailbox_manager.trap_exit_for(&to);
             let from = self.process_registry.peek_or_synthetic_pid(&self.name);
-            if self.mailbox_manager.contains(&to) {
-                // Pid has a mailbox slot: apply the full OTP exit-signal rule.
-                self.deliver_inbound_exit(&to, from, reason);
+            if traps {
+                self.mailbox_manager.enqueue(
+                    &to,
+                    crate::mailbox::MailboxEvent::Exit {
+                        from,
+                        reason: reason.clone(),
+                    },
+                );
             } else {
-                // No mailbox slot (erpc-accepted spawn etc.): same OTP rule
-                // for `normal` (ignored), `kill` -> `killed` rewrite, then
-                // propagation only (no slot to kill).
-                let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
-                if !is_normal {
-                    let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
-                    let kill_reason = if is_kill {
-                        Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
-                    } else {
-                        reason
-                    };
-                    self.fire_monitor_down_for_pid(&to, kill_reason.clone());
-                    self.propagate_links_on_death(&to, kill_reason);
-                }
+                self.mailbox_manager.enqueue(
+                    &to,
+                    crate::mailbox::MailboxEvent::Killed {
+                        from,
+                        reason: reason.clone(),
+                    },
+                );
+                // Fire MonitorDown to all watchers of this pid.
+                self.fire_monitor_down_for_pid(&to, reason.clone());
+                // Propagate link exits.
+                self.propagate_links_on_death(&to, reason);
             }
         } else if let Ok(node) = NodeName::parse(to.node().as_str()) {
             // Outbound Exit2: silently drop if not connected (Mode A).
