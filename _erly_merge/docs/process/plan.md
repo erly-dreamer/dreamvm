@@ -65,12 +65,28 @@ recipe.** The retrofit pattern the remaining hosts follow:
 
 Remaining (blocking hosts; only `erly-node-blocking` implements the trait
 today -- tokio waits on `erly-node-tokio`'s impl):
-- `erly-supervisor-host-blocking`, `erly-pg-host-blocking`,
-  `erly-global-host-blocking`, `erly-erpc-host-blocking` -- each takes the
-  trait bound; `with_node(&mut Node, ...)` ->
-  `with_substrate(&mut impl NodeSubstrate, ...)`, using the settled
-  recipe. Sequence (not parallel): each may force a fresh trait /
-  `SubstrateEvent` extension (`monitor_named` is the likely supervisor
+- `erly-supervisor-host-blocking` -- NEXT, and the hard one. Mechanically
+  it calls `local_pid` / `monitor` / `demonitor` / `exit` (all on the
+  trait already) and consumes `MailboxEvent::{MonitorDown,Exit}` (the
+  `From` bridge covers both). **The non-mechanical part:** synchronous
+  shutdown (`do_terminate_one` / the `wait_for_down` loop, host.rs ~682)
+  does a *blocking `recv`* on a mailbox to wait for the child's
+  `MonitorDown`, then escalates to kill on timeout. That blocking wait
+  cannot go through `NodeSubstrate` (no `recv` -- by design). Factor it:
+  "request termination" (generic -- `substrate.exit`) + record a
+  shutting-down-child-X-awaiting-DOWN state + complete it in the generic
+  `handle_mailbox_event` when the DOWN arrives; keep the blocking
+  recv-until-shutdown-complete loop in a concrete blocking driver method
+  (the supervisor's `-blocking` analogue of genserver's `run_drive_loop`),
+  so a foreign substrate drives shutdown by feeding DOWN events instead.
+  This needs a design pass before implementation; do NOT mechanically swap
+  `&mut Node` -> `&mut impl S` and leave the inline blocking wait (it will
+  not compile generically, and papering over it defeats the seam).
+- Then `erly-pg-host-blocking`, `erly-global-host-blocking`,
+  `erly-erpc-host-blocking` -- each takes the trait bound;
+  `with_node(&mut Node, ...)` -> `with_substrate(&mut impl NodeSubstrate,
+  ...)`, using the settled recipe. Sequence (not parallel): each may force
+  a fresh trait / `SubstrateEvent` extension (`monitor_named` is a likely
   one), and extensions to the shared seam must land before the next host
   builds on them. Record each in the `erly-node-substrate` scope doc with
   the host that drove it.
