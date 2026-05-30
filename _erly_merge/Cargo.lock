@@ -1740,6 +1740,7 @@ dependencies = [
  "erly-erldist-blocking",
  "erly-erldist-tls-blocking",
  "erly-etf",
+ "erly-node-substrate",
  "erly-otp-harness",
  "erly-process-info-blocking",
  "erly-rpc",
@@ -1747,6 +1748,25 @@ dependencies = [
  "rcgen",
  "rustls",
  "thiserror",
+]
+
+[[package]]
+name = "erly-node-substrate"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-node-substrate-spike"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-blocking",
+ "erly-etf",
+ "erly-node-blocking",
+ "erly-node-substrate",
+ "erly-symbols",
 ]
 
 [[package]]
