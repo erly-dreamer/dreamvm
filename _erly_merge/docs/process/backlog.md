@@ -198,6 +198,7 @@ this doc becomes a graveyard.
   supervisor host is `anticipated`, not shipped). Failing realotp/unit probe
   first. Was attempted + reverted this cycle; the substrate-design prerequisite
   makes it a focused chunk, not a drop-in.
+
 ## Wave buildout (concurrency waves, remaining)
 
 - **Wave 4 remaining (2 crates):** `erly-eprof-tokio` (gleader-discipline

@@ -86,6 +86,13 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
     })
 }
 
+// NOTE: tests drive a child's *normal completion* via `node.exit(pid,
+// normal_reason())`. This relies on the latent `Node::exit` bug where
+// `exit(pid, normal)` kills (OTP ignores it -- a process exits `normal` by
+// returning). When that bug is fixed, these tests must move onto a real
+// process-normal-completion primitive. See docs/process/backlog.md (Known
+// bugs: "Node::exit ... missing normal-completion primitive") and this crate's
+// scope doc "Known coupling" section.
 fn normal_reason() -> Term {
     Term::Atom(atom("normal"))
 }

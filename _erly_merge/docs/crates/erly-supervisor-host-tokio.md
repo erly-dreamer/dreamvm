@@ -166,3 +166,19 @@ not hardened toward `ready`.
 - Cold path: no measurements required; the drive loop is I/O-bound (awaiting
   mailbox events); restart dispatch overhead is negligible.
 - Deferred benchmarks per ADR 0015.
+
+## Known coupling (latent node bug)
+
+The normal-exit tests drive a child's *normal completion* via
+`node.exit(pid, normal)`. That is an OTP-incorrect stand-in -- a process exits
+`normal` by RETURNING (firing `DOWN(normal)` to monitors), not by an external
+`exit/2` -- and it only works because `erly-node-tokio`'s `Node::exit`
+currently (buggily) kills on `exit(pid, normal)`. erly-node has no real "local
+process completed with reason R -> `DOWN(R)`" primitive yet (`terminate_local`
+only unregisters names). When the `Node::exit` signal-rule bug is fixed (which
+makes `exit(pid, normal)` a no-op per OTP), these tests AND this host's whole
+normal-exit path must move onto a new process-normal-completion primitive.
+Tracked together in `docs/process/backlog.md` (Known bugs -- "`Node::exit`
+exit-signal kill/normal rules + the missing normal-completion primitive").
+Note this also gates the host-fleet retrofit of `erly-supervisor-host-tokio`
+onto `NodeSubstrate` (it is still concrete `with_node(&Node)`).

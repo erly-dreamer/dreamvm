@@ -262,6 +262,14 @@ fn transient_normal_exit_produces_no_terminated_event() {
         .unwrap();
     sup.take_events(); // clear ChildStarted
 
+    // NOTE: this simulates the child *completing normally* via
+    // `node.exit(pid, normal)`, which relies on the latent `Node::exit` bug
+    // (OTP IGNORES `exit(pid, normal)` to a non-trapping process; a process
+    // exits `normal` by returning). When that bug is fixed, this and the other
+    // normal-exit tests must move onto a real process-normal-completion
+    // primitive -- see docs/process/backlog.md (Known bugs: "Node::exit ...
+    // missing normal-completion primitive") and this crate's scope-doc
+    // "Known coupling" note.
     node.exit(pid, Term::Atom(atom("normal"))).unwrap();
     drain_one(&mut sup, &mut node).unwrap();
 

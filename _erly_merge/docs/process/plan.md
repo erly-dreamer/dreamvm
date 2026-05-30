@@ -59,8 +59,19 @@ framing in `backlog.md`. (Not yet started -- pulled into *Now* at the
 
 ## Up next
 
-Two items the `erly-file-host` work teed up, both in `backlog.md`:
+Items the `erly-file-host` work teed up, all in `backlog.md`:
 
+- **Host-fleet `NodeSubstrate` retrofit (DREAM-blocking).** The biggest
+  follow-on: most of the tokio host fleet plus `io-host` / `net-kernel-host`
+  are still concrete `with_node(&Node)`, so DREAM cannot consume them via its
+  own `NodeSubstrate`. `file-host` and now `code-host` are retrofitted to the
+  generic `-core` pattern (the proof it generalises); `io-host` /
+  `net-kernel-host` are the next clean ones; `pg-host` / `genserver` /
+  `supervisor-host` / `global-host` tokio siblings need a design pass for their
+  runtime-specific divergence. Also blocked here: the `Node::exit`
+  normal/kill fix (a correct fix attempted + reverted this cycle because it
+  needs a process-normal-completion primitive the node lacks; the supervisor
+  host depends on the old behaviour -- see `backlog.md` Known bugs).
 - **Status-accuracy + readiness fleet pass** (existing top-of-backlog item),
   now including the three new `erly-file-host-{core,blocking,tokio}` crates:
   they are built + tested + reviewed but carry `Status: anticipated`, with the

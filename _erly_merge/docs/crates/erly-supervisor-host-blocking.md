@@ -408,6 +408,19 @@ Dev: `erly-node-substrate-spike` (the foreign-substrate cross-substrate test),
 
 ## Test coverage
 
+> **Known coupling (latent node bug).** The normal-exit tests drive a child's
+> *normal completion* via `node.exit(pid, normal)`. That is an OTP-incorrect
+> stand-in -- a process exits `normal` by RETURNING (firing `DOWN(normal)` to
+> monitors), not by an external `exit/2` -- and it only works because
+> `erly-node`'s `Node::exit` currently (buggily) kills on `exit(pid, normal)`.
+> erly-node has no real "local process completed with reason R -> `DOWN(R)`"
+> primitive yet (`terminate_local` only unregisters names). When the
+> `Node::exit` signal-rule bug is fixed (which makes `exit(pid, normal)` a
+> no-op per OTP), these tests AND this host's whole normal-exit path must move
+> onto a new process-normal-completion primitive. Tracked together in
+> `docs/process/backlog.md` (Known bugs -- "`Node::exit` exit-signal kill/normal
+> rules + the missing normal-completion primitive").
+
 `tests/strategies.rs` -- integration tests plus the `IntensityTracker`
 unit tests in `src/restart.rs`. `tests/events.rs` -- `SupervisorEvent`
 observability surface:
