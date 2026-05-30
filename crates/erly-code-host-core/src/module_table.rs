@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 /// One entry in the consumer-supplied module table.
 ///
-/// Describes a single module that the `CodeHost` presents to peer queries.
-/// The host returns `{Module, Binary, Filename}` for `get_object_code`
-/// queries and `{file, Filename}` for `is_loaded` queries.
+/// Describes a single module that the [`CodeHost`](crate::CodeHost) presents
+/// to peer queries. The host returns `{Module, Binary, Filename}` for
+/// `get_object_code` queries and `{file, Filename}` for `is_loaded` queries.
 ///
 /// # OTP reference
 ///

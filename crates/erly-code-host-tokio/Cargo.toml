@@ -4,16 +4,18 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "code_server host crate for erly-node-tokio: responds to peer code:which_module_is_loaded and code:get_object_code queries against a consumer-supplied module table."
+description = "code_server host for erly-node-tokio: responds to peer code:get_object_code queries against a consumer-supplied module table. Thin tokio-runtime bridge over erly-code-host-core; decodes inbound code_call messages and drives the host through the node's NodeSubstrateGuard."
 
-# Layer 8: depends on erly-node-tokio (layer 7). See docs/crates/erly-code-host-tokio.md.
+# Layer 8: same-layer DAG (ADR 0009) -- depends on erly-code-host-core (8),
+# erly-node-tokio (7), and erly-node-substrate (6). See
+# docs/crates/erly-code-host-tokio.md.
 
 [dependencies]
+erly-code-host-core = { path = "../erly-code-host-core" }
 erly-node-tokio = { path = "../erly-node-tokio" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+erly-node-substrate = { path = "../erly-node-substrate" }
 
 [dev-dependencies]
+erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

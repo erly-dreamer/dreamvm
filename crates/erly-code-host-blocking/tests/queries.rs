@@ -1,12 +1,16 @@
-//! Unit tests for `CodeHost` query dispatch.
+//! Integration tests for the `erly-code-host-blocking` bridge.
 //!
-//! Tests verify `get_object_code` and `is_loaded` queries against a
-//! consumer-supplied module table, registration, and message handling.
+//! Tests verify the thin blocking-runtime bridge: that `CodeHost` wires up
+//! correctly against a real `erly-node-blocking` `Node`, that `with_substrate`
+//! works via the `NodeSubstrate` impl, and that `handle_mailbox_event`
+//! dispatches the blocking-specific `MailboxEvent` types correctly.
 //!
-//! All tests use `Node::start_no_epmd` so no port binding occurs.
+//! Unit-level dispatch tests (against `StubSubstrate`, node-agnostic) live in
+//! `erly-code-host-core/tests/dispatch.rs`.
 //!
 //! Coverage:
-//! - `with_node` registers `code_server` on the node.
+//! - `with_substrate` registers `code_server` on a real blocking node.
+//! - `with_substrate` returns `Substrate` error when called twice.
 //! - `get_object_code` returns `{Module, Binary, Filename}` for a known module.
 //! - `get_object_code` returns `error` for an unknown module.
 //! - `is_loaded` returns `{file, Filename}` for a known module.
@@ -16,7 +20,7 @@
 //!   (OTP does not serve it over that protocol).
 //! - `handle_mailbox_event` sends no reply for unrecognised `{code_call, Pid, Req}`.
 //! - `handle_mailbox_event` silently ignores unrecognised message shapes.
-//! - `with_node` returns `AlreadyRegistered` when called twice.
+//! - Empty module table returns `error` / `false` for any query.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -29,7 +33,7 @@ use erly_node_blocking::{
 };
 use erly_symbols::{Atom, NodeName};
 
-use erly_code_host_blocking::{CodeHost, CodeHostError, ModuleEntry};
+use erly_code_host_blocking::{CodeHost, CodeHostError, ModuleEntry, handle_mailbox_event};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -41,7 +45,7 @@ fn atom(s: &str) -> Atom {
 
 fn test_node_config() -> NodeConfig {
     NodeConfig {
-        name: NodeName::parse("codehost_test@127.0.0.1").expect("valid name"),
+        name: NodeName::parse("codehost_blocking_test@127.0.0.1").expect("valid name"),
         cookie: "test_cookie".to_string(),
         mode: NodeMode::Hidden,
         bind: "127.0.0.1:0".parse::<SocketAddr>().expect("valid addr"),
@@ -62,7 +66,6 @@ fn test_node() -> Node {
 }
 
 fn beam_bytes() -> Vec<u8> {
-    // Minimal valid beam bytes (any bytes work for the host; it doesn't parse them).
     b"FOR1\x00\x00\x00\x00BEAM".to_vec()
 }
 
@@ -79,10 +82,9 @@ fn test_module() -> ModuleEntry {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn with_node_registers_code_server_name() {
+fn with_substrate_registers_code_server_name() {
     let mut node = test_node();
-    let _host = CodeHost::with_node(&mut node, vec![test_module()]).expect("creates ok");
-    // Verify name is registered.
+    let _host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
     let names = node.registered_names();
     assert!(
         names.iter().any(|n| n.as_str() == "code_server"),
@@ -92,13 +94,13 @@ fn with_node_registers_code_server_name() {
 }
 
 #[test]
-fn with_node_returns_already_registered_if_called_twice() {
+fn with_substrate_returns_error_if_called_twice() {
     let mut node = test_node();
-    let _host1 = CodeHost::with_node(&mut node, vec![]).expect("first ok");
-    let result = CodeHost::with_node(&mut node, vec![]);
+    let _host1 = CodeHost::with_substrate(&mut node, vec![]).expect("first ok");
+    let result = CodeHost::with_substrate(&mut node, vec![]);
     assert!(
-        matches!(result, Err(CodeHostError::AlreadyRegistered)),
-        "expected AlreadyRegistered; got {:?}",
+        matches!(result, Err(CodeHostError::Substrate(_))),
+        "expected Substrate error for duplicate name; got {:?}",
         result
     );
 }
@@ -110,7 +112,7 @@ fn with_node_returns_already_registered_if_called_twice() {
 #[test]
 fn get_object_code_known_module_returns_tuple() {
     let mut node = test_node();
-    let host = CodeHost::with_node(&mut node, vec![test_module()]).expect("creates ok");
+    let host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
     let result = host.get_object_code(&atom("mymod"));
     match result {
@@ -125,7 +127,7 @@ fn get_object_code_known_module_returns_tuple() {
 #[test]
 fn get_object_code_unknown_module_returns_error_atom() {
     let mut node = test_node();
-    let host = CodeHost::with_node(&mut node, vec![test_module()]).expect("creates ok");
+    let host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
     let result = host.get_object_code(&atom("unknown_mod"));
     assert_eq!(result, Term::Atom(atom("error")));
@@ -138,7 +140,7 @@ fn get_object_code_unknown_module_returns_error_atom() {
 #[test]
 fn is_loaded_known_module_returns_file_tuple() {
     let mut node = test_node();
-    let host = CodeHost::with_node(&mut node, vec![test_module()]).expect("creates ok");
+    let host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
     let result = host.is_loaded(&atom("mymod"));
     match result {
@@ -152,30 +154,15 @@ fn is_loaded_known_module_returns_file_tuple() {
 #[test]
 fn is_loaded_unknown_module_returns_false_atom() {
     let mut node = test_node();
-    let host = CodeHost::with_node(&mut node, vec![test_module()]).expect("creates ok");
+    let host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
     let result = host.is_loaded(&atom("not_loaded"));
     assert_eq!(result, Term::Atom(atom("false")));
 }
 
 // ---------------------------------------------------------------------------
-// Tests: mailbox event dispatch
+// Tests: handle_mailbox_event
 // ---------------------------------------------------------------------------
-
-fn local_pid_for_test(node: &mut Node) -> erly_symbols::Pid {
-    node.local_pid()
-}
-
-fn code_call_message(node: &mut Node, op: &str, module: Atom) -> MailboxEvent {
-    let caller_pid = local_pid_for_test(node);
-    let request = Term::Tuple(vec![Term::Atom(atom(op)), Term::Atom(module)]);
-    let msg = Term::Tuple(vec![
-        Term::Atom(atom("code_call")),
-        Term::Pid(caller_pid),
-        request,
-    ]);
-    MailboxEvent::Message(msg)
-}
 
 /// Spawn a local pid with an unbounded mailbox. Returns (pid, mailbox).
 fn spawn_caller(node: &mut Node) -> (erly_symbols::Pid, Mailbox) {
@@ -192,16 +179,26 @@ fn spawn_caller(node: &mut Node) -> (erly_symbols::Pid, Mailbox) {
     (pid, mailbox)
 }
 
+fn code_call_message(node: &mut Node, op: &str, module: Atom) -> MailboxEvent {
+    let caller_pid = node.local_pid();
+    let request = Term::Tuple(vec![Term::Atom(atom(op)), Term::Atom(module)]);
+    let msg = Term::Tuple(vec![
+        Term::Atom(atom("code_call")),
+        Term::Pid(caller_pid),
+        request,
+    ]);
+    MailboxEvent::Message(msg)
+}
+
 #[test]
 fn handle_mailbox_event_get_object_code_dispatches() {
     let mut node = test_node();
-    let mut host = CodeHost::with_node(&mut node, vec![test_module()]).expect("creates ok");
+    let mut host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
-    // Inject a {code_call, LocalPid, {get_object_code, mymod}} message.
-    // The host will try to send the reply to the caller pid. Since the pid
-    // is not subscribed (no mailbox), the send will dead-letter silently.
+    // The host tries to send the reply to the caller pid. The pid has no
+    // subscribed mailbox so the send dead-letters silently.
     let event = code_call_message(&mut node, "get_object_code", atom("mymod"));
-    let result = host.handle_mailbox_event(event, &mut node);
+    let result = handle_mailbox_event(&mut host, &mut node, event);
     assert!(result.is_ok(), "handle should not error: {result:?}");
 }
 
@@ -211,20 +208,17 @@ fn handle_mailbox_event_get_object_code_dispatches() {
 /// protocol: `code:is_loaded/1` is a direct ETS lookup
 /// (`code.erl:755` -> `code_server:is_loaded/1` at `code_server.erl:75-79`),
 /// and `{is_loaded, Mod}` has no `handle_call/3` clause, so it falls to the
-/// catch-all that logs and returns `{noreply, S}` (code_server.erl:383-385).
+/// catch-all that logs and returns `{noreply, S}` (`code_server.erl:383-385`).
 /// The host stays faithful: `is_loaded` over code_call falls through to the
 /// no-reply path. The direct `CodeHost::is_loaded` API remains the way to
 /// query loaded status.
 #[test]
 fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
     let mut node = test_node();
-    let mut host = CodeHost::with_node(&mut node, vec![test_module()]).expect("creates ok");
+    let mut host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
-    // Spawn a caller pid with a mailbox so we can observe whether a reply lands.
     let (caller_pid, mut caller_mailbox) = spawn_caller(&mut node);
 
-    // {code_call, Pid, {is_loaded, mymod}} -- mymod IS in the table, so a
-    // first-classed is_loaded arm would reply {code_server, {file, _}}.
     let request = Term::Tuple(vec![
         Term::Atom(atom("is_loaded")),
         Term::Atom(atom("mymod")),
@@ -234,10 +228,9 @@ fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
         Term::Pid(caller_pid),
         request,
     ]);
-    host.handle_mailbox_event(MailboxEvent::Message(msg), &mut node)
+    handle_mailbox_event(&mut host, &mut node, MailboxEvent::Message(msg))
         .expect("dispatch should not error");
 
-    // No reply should have been delivered to the caller's mailbox.
     let received = caller_mailbox.try_recv().expect("mailbox channel open");
     assert!(
         received.is_none(),
@@ -248,11 +241,11 @@ fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
 /// Unrecognised `{code_call, Pid, Req}` messages produce no outbound send.
 ///
 /// OTP's `code_server` returns `{noreply, S}` for unrecognised calls
-/// (code_server.erl:383-385). The host must not reply to the caller.
+/// (`code_server.erl:383-385`). The host must not reply to the caller.
 #[test]
 fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
     let mut node = test_node();
-    let mut host = CodeHost::with_node(&mut node, vec![]).expect("creates ok");
+    let mut host = CodeHost::with_substrate(&mut node, vec![]).expect("creates ok");
 
     let (caller_pid, mut caller_mailbox) = spawn_caller(&mut node);
 
@@ -265,7 +258,7 @@ fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
         Term::Pid(caller_pid),
         request,
     ]);
-    host.handle_mailbox_event(MailboxEvent::Message(msg), &mut node)
+    handle_mailbox_event(&mut host, &mut node, MailboxEvent::Message(msg))
         .expect("dispatch should not error");
 
     let received = caller_mailbox.try_recv().expect("mailbox channel open");
@@ -278,17 +271,17 @@ fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
 #[test]
 fn handle_mailbox_event_ignores_unrecognised_message() {
     let mut node = test_node();
-    let mut host = CodeHost::with_node(&mut node, vec![]).expect("creates ok");
+    let mut host = CodeHost::with_substrate(&mut node, vec![]).expect("creates ok");
 
     let event = MailboxEvent::Message(Term::Atom(atom("some_other_message")));
-    let result = host.handle_mailbox_event(event, &mut node);
+    let result = handle_mailbox_event(&mut host, &mut node, event);
     assert!(result.is_ok(), "unrecognised message should not error");
 }
 
 #[test]
 fn empty_module_table_returns_error_for_any_module() {
     let mut node = test_node();
-    let host = CodeHost::with_node(&mut node, vec![]).expect("creates ok");
+    let host = CodeHost::with_substrate(&mut node, vec![]).expect("creates ok");
 
     assert_eq!(
         host.get_object_code(&atom("erlang")),

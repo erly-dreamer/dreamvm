@@ -1,0 +1,203 @@
+# erly-code-host-core
+
+**Status:** ready candidate. The runtime-neutral, substrate-generic core of
+the `erly-code-host` family: a local `code_server` host that responds to
+peer `code:get_object_code/1` queries and the internal `{code_call, Pid, Req}`
+protocol against a consumer-supplied module table, replying through any
+`NodeSubstrate`.
+
+**Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
+ADR 0034); depends additionally on `erly-symbols` (layer 1) and `erly-etf`
+(layer 2). **Never bound to a concrete `erly-node`.**
+
+**Dependencies:** `erly-node-substrate` (the `NodeSubstrate` seam -- this host
+is generic over the substrate, never bound to a concrete `erly-node`; ADR 0034),
+`erly-symbols` (`Atom`, `Pid`), `erly-etf` (`Term`). `thiserror` for the
+error derive.
+
+**Peer-OTP range:** OTP 23+. The `code_server.erl` internal-call shape
+(`{code_call, Pid, Req}`), the `code_server` registered name, and the
+`get_object_code` / `is_loaded` reply terms have been stable across the
+supported range.
+
+## Why a `-core` crate (the family split)
+
+The `erly-code-host` family ships as **three** crates, not the usual two:
+
+- **`erly-code-host-core`** (this crate) -- the substrate-generic
+  `CodeHost<M>`, dispatch logic, module table, `ModuleEntry`,
+  `CodeHostError<E>`, `CodeHostEvent`. No concrete-Node dependency.
+- **`erly-code-host-blocking`** -- a thin bridge: `handle_mailbox_event`
+  adaptor for `erly-node-blocking`'s drive loop, plus blocking-runtime
+  integration tests.
+- **`erly-code-host-tokio`** -- the same bridge for `erly-node-tokio`'s
+  `NodeSubstrateGuard` drive loop, plus tokio-runtime integration tests.
+  Decodes `'$gen_call'` from raw `MailboxEvent::Message` (the tokio node has
+  no structured `GenCall` variant, unlike the blocking node).
+
+The split mirrors `erly-file-host-core` (the first `-host-core` in the fleet).
+ADR 0031 provides for `erly-<capability>-host-core` "if the seam is
+load-bearing"; for code-host it is, for the same two reasons:
+
+1. **No runtime-divergent dispatch.** The host logic (table lookup, term
+   encoding, reply routing) is identical across runtimes. Duplicating it in
+   two concrete-node crates is pure copy-paste against the simplicity
+   discipline. The only per-runtime difference is how `'$gen_call'` arrives
+   (structured `MailboxEvent::GenCall` in blocking; raw `MailboxEvent::Message`
+   in tokio) -- and that is handled in the thin bridge, not in the core.
+2. **DREAM consumes `-core` directly.** The named near-term consumer is a
+   BYO cooperative scheduler that implements `NodeSubstrate` on its own VM
+   process table (ADR 0034). It must consume the host machinery *without*
+   pulling in `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic
+   crate satisfies that.
+
+## What this crate is
+
+`CodeHost<M>` registers a local pid as `code_server`, holds a consumer-supplied
+module table, and responds to peer queries via two inbound paths:
+
+- `SubstrateEvent::Message` containing `{code_call, CallerPid, Req}` -- the
+  internal code_server protocol used by local processes. Reply:
+  `{code_server, Reply}` sent directly to the caller via `substrate.send`.
+- `SubstrateEvent::GenCall { envelope }` -- `gen_server:call` style queries
+  from peer nodes via `rpc:call` or direct `gen_server:call`. Reply via
+  `substrate.reply_gen_call`.
+
+`code:is_loaded/1` is NOT served over either protocol path (see Design notes).
+The host exposes it as a direct `CodeHost::is_loaded` method.
+
+Unrecognised request shapes produce **no reply**, matching OTP's
+`code_server:handle_call/3` catch-all (`{noreply, S}` at
+`code_server.erl:383-385`). No fabricated error reply is sent.
+
+## Scope
+
+### In scope
+
+- `CodeHost<M>` generic over mailbox type `M`:
+  - `CodeHost::with_substrate<S: NodeSubstrate<Mailbox = M>>(&mut S, Vec<ModuleEntry>)`
+    -- allocates a local pid via `spawn_local_named`, atomically registering
+    it as `code_server`. Returns `CodeHostError::Substrate(e)` on failure
+    (e.g. the name is already taken).
+  - `CodeHost::pid() -> &Pid` -- the `code_server` pid.
+  - `CodeHost::mailbox() -> &mut M` -- mailbox accessor for the drive loop.
+  - `CodeHost::handle_event<S: NodeSubstrate<Mailbox = M>>(&mut S, SubstrateEvent) -> Result<Option<CodeHostEvent>, CodeHostError<S::Error>>`
+    -- single-event dispatch. Handles `Message({code_call, ...})` and
+    `GenCall { envelope }`; all other event types are silently ignored.
+    Unrecognised requests produce no reply.
+- Request handlers:
+  - `get_object_code(&Atom) -> Term` -- `{Module, Binary, Filename}` on hit,
+    `error` on miss. Served over both protocol paths. Filename encoded as an
+    OTP charlist (`file:filename()` legacy shape).
+  - `is_loaded(&Atom) -> Term` -- `{file, Filename}` on hit, `false` on miss.
+    Direct-API only: NOT served over the `{code_call, ...}` or `GenCall`
+    paths (see Design notes).
+- `ModuleEntry` (public struct): `module: Atom`, `object_code: Vec<u8>`,
+  `source_path: PathBuf`.
+- `CodeHostEvent::Replied { caller: Pid }` -- surfaced when a `{code_call, ...}`
+  message is dispatched and a reply is sent.
+- `CodeHostError<E>` (generic over substrate error): `Substrate(E)`,
+  `AlreadyRegistered`.
+
+### Out of scope
+
+- **Dynamic loading / unloading** (deferred-with-engineering-reason): OTP's
+  code_server handles `load_module`, `purge`, `soft_purge`, `delete`, and
+  the full module-state lifecycle. The host exposes a read-only snapshot
+  table. Trigger: a consumer needing hot-load via a custom protocol.
+- **Loaded-module enumeration** (deferred-with-engineering-reason): OTP's
+  `code:all_loaded/0` returns `[{Module, Filename}]`. Not yet wired in the
+  gen_call branch. Trigger: a consumer needing peer `code:all_loaded/0`.
+- **Sticky-directory enforcement** (deferred-with-engineering-reason): the
+  read-only table has no replacement story; sticky-directory machinery has
+  nothing to gate. Trigger: dynamic loading lands.
+- **Code path / search-path API** (out-of-domain): `code:get_path/0`,
+  `code:add_path/1`, etc. operate on filesystem search paths. Filesystem
+  layout is the consumer's concern; the host does not own a search path.
+- **`code:which/1` semantics** (out-of-domain): returns the loaded path or
+  `non_existing` / `preloaded` / `cover_compiled`; derivable from the table
+  but not yet exposed.
+- **EEP 48 documentation chunks** (out-of-domain): the host emits BEAM bytes
+  verbatim; doc-chunk decoding is `erly-beam-format`'s concern.
+- **Peer protocol-version negotiation** (out-of-domain): code_server has no
+  such negotiation; the reply shapes used here are stable.
+- **Differential oracle** (deferred-with-engineering-reason): the host-crate
+  analogue of ADR 0016. A real OTP peer issuing code_server queries against
+  the host would be the oracle. Deferred until the "real-OTP-as-client" host
+  harness shape lands; the unit tests via `StubSubstrate` pin the wire shape
+  in the interim.
+- **Salsa** (ADR 0003).
+
+## Design notes
+
+### Generic over `NodeSubstrate` (ADR 0034) -- non-negotiable
+
+`CodeHost<M>` must be generic over `S: NodeSubstrate`, never bound to a
+concrete `erly-node`. It allocates and stores its own pid (`spawn_local_named`),
+registers `code_server`, routes inbound events, and replies entirely through the
+substrate's non-blocking operation surface. A BYO-runtime (DREAM) implements
+`NodeSubstrate` once and gets this host for free. See ADR 0034.
+
+### Parameterized by the mailbox type `M`, not the substrate `S`
+
+See the `CodeHost` struct doc comment in `src/host.rs` for the full rationale.
+Short version: `erly-node-tokio` implements `NodeSubstrate` on a transient
+`NodeSubstrateGuard<'a>` (a lock guard), so `CodeHost<NodeSubstrateGuard<'a>>`
+cannot persist. Parameterizing by `M = S::Mailbox` (which carries no lifetime)
+keeps the host long-lived. This is the same pattern as `erly-file-host-core`'s
+`FileHost<M>`; see `by-design.md` for the canonical explanation.
+
+### Two reply paths, same dispatch
+
+Both the `{code_call, Pid, Req}` message path and the `GenCall { envelope }`
+path funnel through the same `dispatch_request(&Term) -> Option<Term>` helper.
+`None` means no reply, matching OTP's `code_server:handle_call/3` catch-all
+(`code_server.erl:383-385`). On `Some(reply)`, the message path wraps it in
+`{code_server, Reply}` per `code_server.erl:162-171`; the gen_call path
+passes the bare reply term to `substrate.reply_gen_call` for tag wrapping.
+
+### `is_loaded` is NOT a code_call / gen_call op in OTP
+
+`code:is_loaded/1` is a direct ETS lookup at `code.erl:755` calling
+`code_server:is_loaded/1` at `code_server.erl:75-79`, bypassing `gen_server`
+entirely. Therefore `{is_loaded, Mod}` has no `handle_call/3` clause and falls
+to the catch-all with no reply on both the code_call and gen_call paths. The
+host stays faithful. Consumers query loaded status via `CodeHost::is_loaded`.
+
+### Charlist filename encoding
+
+OTP's `file:filename()` is a charlist (list of codepoint integers) on the wire.
+`path_to_charlist` walks the path string, emits `SmallInteger` for codepoints
+in `0..=255` and `Integer` otherwise. Empty paths emit `Nil`. The inverse
+decode lives in `erly-code` (`decode_charlist_path`).
+
+### Single host per node
+
+`spawn_local_named` atomically allocates the pid and registers `code_server`,
+eliminating the window where a two-step `spawn_local` + `register` leaves an
+orphan pid when `register` fails. The `AlreadyRegistered` / `Substrate` error
+guards against two `CodeHost`s on the same node (matching OTP's single
+`code_server` process invariant).
+
+## Performance budget
+
+- **Workload:** small module tables (tens to low hundreds of modules); query
+  rate dominated by peer-side polling.
+- **Budget:** `O(1)` lookup via `HashMap<Atom, ModuleEntry>`; binary clone on
+  every `get_object_code` hit (the wire shape requires it). Cold path; "don't
+  be embarrassing" at v0.x.
+- Deferred benchmarks per ADR 0015 (trigger: profiling shows host dispatch on
+  a measured-hot path).
+
+## Test strategy
+
+- **Unit tests in `erly-code-host-core/tests/dispatch.rs`:** drive `CodeHost`
+  through `StubSubstrate` (node-agnostic, keeping the core free of any
+  concrete-Node dependency even in tests). Assert recorded `Send` /
+  `GenCallReply` ops for the happy paths; assert zero ops for the no-reply
+  paths.
+- **Integration tests** in `erly-code-host-blocking/tests/` and
+  `erly-code-host-tokio/tests/`: drive against real `erly-node-blocking` and
+  `erly-node-tokio` nodes.
+- **Differential oracle (ADR 0008):** deferred-with-engineering-reason (host
+  harness shape not yet landed). Carve-out analogous to ADR 0016.

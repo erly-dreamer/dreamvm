@@ -71,6 +71,7 @@ members = [
     "crates/erly-pg-host-tokio",
     "crates/erly-erpc-host-blocking",
     "crates/erly-erpc-host-tokio",
+    "crates/erly-code-host-core",
     "crates/erly-code-host-blocking",
     "crates/erly-code-host-tokio",
     "crates/erly-global-host-blocking",

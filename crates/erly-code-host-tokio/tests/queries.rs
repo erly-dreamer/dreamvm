@@ -1,12 +1,16 @@
-//! Unit tests for `CodeHost` (tokio) query dispatch.
+//! Integration tests for the `erly-code-host-tokio` bridge.
 //!
-//! Tests verify `get_object_code` and `is_loaded` queries against a
-//! consumer-supplied module table, and message handling.
+//! Tests verify the thin tokio-runtime bridge: that `CodeHost` wires up
+//! correctly against a real `erly-node-tokio` `Node`, that `with_substrate`
+//! works via the `NodeSubstrateGuard`, and that `handle_mailbox_event`
+//! dispatches the tokio-specific `MailboxEvent` types correctly.
 //!
-//! All tests use `Node::new` so no port binding occurs.
+//! Unit-level dispatch tests (against `StubSubstrate`, node-agnostic) live in
+//! `erly-code-host-core/tests/dispatch.rs`.
 //!
 //! Coverage:
-//! - `with_node` registers `code_server` on the node.
+//! - `with_substrate` registers `code_server` on a real tokio node.
+//! - `with_substrate` returns `Substrate` error when called twice.
 //! - `get_object_code` returns `{Module, Binary, Filename}` for a known module.
 //! - `get_object_code` returns `error` for an unknown module.
 //! - `is_loaded` returns `{file, Filename}` for a known module.
@@ -16,17 +20,19 @@
 //! - `handle_mailbox_event` sends no reply for unrecognised `{code_call, Pid, Req}`.
 //! - `handle_mailbox_event` sends no reply for `is_loaded` over code_call
 //!   (OTP does not serve it over that protocol).
-//! - `with_node` returns `AlreadyRegistered` when called twice.
+//! - Empty table returns `error` / `false` for any query.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use erly_etf::Term;
-use erly_node_tokio::{MailboxEvent, MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
+use erly_node_tokio::{
+    MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeMode,
+};
 use erly_symbols::{Atom, NodeName};
 
-use erly_code_host_tokio::{CodeHost, CodeHostError, ModuleEntry};
+use erly_code_host_tokio::{CodeHost, CodeHostError, ModuleEntry, handle_mailbox_event};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -70,11 +76,12 @@ fn test_module() -> ModuleEntry {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn with_node_registers_code_server_name() {
+async fn with_substrate_registers_code_server_name() {
     let node = test_node();
-    let _host = CodeHost::with_node(&node, vec![test_module()])
-        .await
-        .expect("creates ok");
+    let _host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![test_module()]).expect("creates ok")
+    };
     let names = node.registered_names().await;
     assert!(
         names.iter().any(|n| n.as_str() == "code_server"),
@@ -84,13 +91,19 @@ async fn with_node_registers_code_server_name() {
 }
 
 #[tokio::test]
-async fn with_node_returns_already_registered_if_called_twice() {
+async fn with_substrate_returns_error_if_called_twice() {
     let node = test_node();
-    let _h1 = CodeHost::with_node(&node, vec![]).await.expect("first ok");
-    let result = CodeHost::with_node(&node, vec![]).await;
+    let _h1 = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![]).expect("first ok")
+    };
+    let result = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![])
+    };
     assert!(
-        matches!(result, Err(CodeHostError::AlreadyRegistered)),
-        "expected AlreadyRegistered; got {:?}",
+        matches!(result, Err(CodeHostError::Substrate(_))),
+        "expected Substrate error for duplicate name; got {:?}",
         result
     );
 }
@@ -102,9 +115,10 @@ async fn with_node_returns_already_registered_if_called_twice() {
 #[tokio::test]
 async fn get_object_code_known_module_returns_tuple() {
     let node = test_node();
-    let host = CodeHost::with_node(&node, vec![test_module()])
-        .await
-        .expect("creates ok");
+    let host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![test_module()]).expect("creates ok")
+    };
 
     let result = host.get_object_code(&atom("mymod"));
     match result {
@@ -119,9 +133,10 @@ async fn get_object_code_known_module_returns_tuple() {
 #[tokio::test]
 async fn get_object_code_unknown_module_returns_error() {
     let node = test_node();
-    let host = CodeHost::with_node(&node, vec![test_module()])
-        .await
-        .expect("creates ok");
+    let host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![test_module()]).expect("creates ok")
+    };
     assert_eq!(
         host.get_object_code(&atom("unknown")),
         Term::Atom(atom("error"))
@@ -135,9 +150,10 @@ async fn get_object_code_unknown_module_returns_error() {
 #[tokio::test]
 async fn is_loaded_known_module_returns_file_tuple() {
     let node = test_node();
-    let host = CodeHost::with_node(&node, vec![test_module()])
-        .await
-        .expect("creates ok");
+    let host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![test_module()]).expect("creates ok")
+    };
 
     let result = host.is_loaded(&atom("mymod"));
     match result {
@@ -151,24 +167,25 @@ async fn is_loaded_known_module_returns_file_tuple() {
 #[tokio::test]
 async fn is_loaded_unknown_returns_false() {
     let node = test_node();
-    let host = CodeHost::with_node(&node, vec![test_module()])
-        .await
-        .expect("creates ok");
+    let host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![test_module()]).expect("creates ok")
+    };
     assert_eq!(host.is_loaded(&atom("missing")), Term::Atom(atom("false")));
 }
 
 // ---------------------------------------------------------------------------
-// Tests: mailbox event dispatch
+// Tests: handle_mailbox_event
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn handle_mailbox_event_get_object_code_dispatches() {
     let node = test_node();
-    let mut host = CodeHost::with_node(&node, vec![test_module()])
-        .await
-        .expect("creates ok");
+    let mut host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![test_module()]).expect("creates ok")
+    };
 
-    // Build a {code_call, LocalPid, {get_object_code, mymod}} message.
     let caller_pid = node.local_pid().await;
     let request = Term::Tuple(vec![
         Term::Atom(atom("get_object_code")),
@@ -180,36 +197,37 @@ async fn handle_mailbox_event_get_object_code_dispatches() {
         request,
     ]);
     let event = MailboxEvent::Message(msg);
-    let result = host.handle_mailbox_event(event, &node).await;
+    let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(result.is_ok(), "dispatch should not error: {result:?}");
 }
 
 #[tokio::test]
 async fn handle_mailbox_event_ignores_non_code_call() {
     let node = test_node();
-    let mut host = CodeHost::with_node(&node, vec![])
-        .await
-        .expect("creates ok");
+    let mut host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![]).expect("creates ok")
+    };
 
     let event = MailboxEvent::Message(Term::Atom(atom("other")));
-    let result = host.handle_mailbox_event(event, &node).await;
+    let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(result.is_ok(), "non-code-call message should not error");
 }
 
 /// Unrecognised `{code_call, Pid, Req}` messages produce no outbound send.
 ///
 /// OTP's `code_server` returns `{noreply, S}` for unrecognised calls
-/// (code_server.erl:373-375). The host must not reply to the caller.
+/// (`code_server.erl:373-375`). The host must not reply to the caller.
 #[tokio::test]
 async fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
     let node = test_node();
-    let mut host = CodeHost::with_node(&node, vec![])
-        .await
-        .expect("creates ok");
+    let mut host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![]).expect("creates ok")
+    };
 
-    // Spawn a caller pid so we can check its mailbox for stray replies.
     let (caller_pid, mut caller_mailbox) = node
-        .spawn_local(erly_node_tokio::MailboxOptions {
+        .spawn_local(MailboxOptions {
             policy: MailboxOverflowPolicy::Unbounded,
             trap_exit: false,
         })
@@ -225,11 +243,10 @@ async fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
         request,
     ]);
     let event = MailboxEvent::Message(msg);
-    host.handle_mailbox_event(event, &node)
+    handle_mailbox_event(&mut host, &node, event)
         .await
         .expect("dispatch should not error");
 
-    // No reply should have been delivered to the caller's mailbox.
     let received = caller_mailbox.try_recv().expect("mailbox channel open");
     assert!(
         received.is_none(),
@@ -243,26 +260,25 @@ async fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
 /// protocol: `code:is_loaded/1` is a direct ETS lookup
 /// (`code.erl:755` -> `code_server:is_loaded/1` at `code_server.erl:75-79`),
 /// and `{is_loaded, Mod}` has no `handle_call/3` clause, so it falls to the
-/// catch-all that logs and returns `{noreply, S}` (code_server.erl:373-375).
+/// catch-all that logs and returns `{noreply, S}` (`code_server.erl:373-375`).
 /// The host stays faithful: `is_loaded` over code_call falls through to the
 /// no-reply path. The direct `CodeHost::is_loaded` API remains the way to
 /// query loaded status.
 #[tokio::test]
 async fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
     let node = test_node();
-    let mut host = CodeHost::with_node(&node, vec![test_module()])
-        .await
-        .expect("creates ok");
+    let mut host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![test_module()]).expect("creates ok")
+    };
 
     let (caller_pid, mut caller_mailbox) = node
-        .spawn_local(erly_node_tokio::MailboxOptions {
+        .spawn_local(MailboxOptions {
             policy: MailboxOverflowPolicy::Unbounded,
             trap_exit: false,
         })
         .await;
 
-    // {code_call, Pid, {is_loaded, mymod}} -- mymod IS in the table, so a
-    // first-classed is_loaded arm would reply {code_server, {file, _}}.
     let request = Term::Tuple(vec![
         Term::Atom(atom("is_loaded")),
         Term::Atom(atom("mymod")),
@@ -273,7 +289,7 @@ async fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
         request,
     ]);
     let event = MailboxEvent::Message(msg);
-    host.handle_mailbox_event(event, &node)
+    handle_mailbox_event(&mut host, &node, event)
         .await
         .expect("dispatch should not error");
 
@@ -287,9 +303,10 @@ async fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
 #[tokio::test]
 async fn empty_table_returns_error_for_any_query() {
     let node = test_node();
-    let host = CodeHost::with_node(&node, vec![])
-        .await
-        .expect("creates ok");
+    let host = {
+        let mut sub = node.substrate().await;
+        CodeHost::with_substrate(&mut sub, vec![]).expect("creates ok")
+    };
     assert_eq!(
         host.get_object_code(&atom("erlang")),
         Term::Atom(atom("error"))

@@ -1,0 +1,22 @@
+[package]
+name = "erly-code-host-core"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Substrate-generic code_server host: serves get_object_code queries against a consumer-supplied module table via any NodeSubstrate. The runtime-neutral core shared by erly-code-host-{blocking,tokio} and consumed directly by BYO-substrate runtimes (DREAM)."
+
+# Layer 8 (host tier, ADR 0031). Generic over NodeSubstrate (ADR 0034):
+# depends on erly-node-substrate (layer 6) + erly-symbols + erly-etf, never
+# on a concrete Node. See docs/crates/erly-code-host-core.md.
+
+[dependencies]
+erly-node-substrate = { path = "../erly-node-substrate" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }

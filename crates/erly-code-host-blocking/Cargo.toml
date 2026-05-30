@@ -4,15 +4,17 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "code_server host crate for erly-node-blocking: responds to peer code:which_module_is_loaded and code:get_object_code queries against a consumer-supplied module table."
+description = "code_server host for erly-node-blocking: responds to peer code:get_object_code queries against a consumer-supplied module table. Thin blocking-runtime bridge over erly-code-host-core."
 
-# Layer 8: depends on erly-node-blocking (layer 7). See docs/crates/erly-code-host-blocking.md.
+# Layer 8: same-layer DAG (ADR 0009) -- depends on erly-code-host-core (8)
+# and erly-node-blocking (7). See docs/crates/erly-code-host-blocking.md.
 
 [dependencies]
+erly-code-host-core = { path = "../erly-code-host-core" }
 erly-node-blocking = { path = "../erly-node-blocking" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-thiserror.workspace = true
+erly-node-substrate = { path = "../erly-node-substrate" }
 
 [dev-dependencies]
+erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
