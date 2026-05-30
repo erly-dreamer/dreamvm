@@ -209,6 +209,42 @@ split. Covered by `active_once_real_tls_socket_delivers_one_then_passive`
 The `controlling_process/2` owner-check + mailbox flush remain deferred (caller
 pid not threaded through the BIF surface) -- same as `dreamvm-bif-inet`.
 
+## Owner-EOL sweep -- `close_owned_sockets_for_owner` (task #63)
+
+`pub fn close_owned_sockets_for_owner(owner: &dreamvm_term::Pid, handle: &tokio::runtime::Handle) -> usize`
+(in `crates/dreamvm-bif-ssl/src/tls.rs`, re-exported from `crates/dreamvm-bif-ssl/src/lib.rs`)
+is the TLS counterpart of `dreamvm_bif_inet::close_owned_sockets_for_owner`.
+It is called from the same scheduler `close_owned_ports` path on process exit.
+For every entry in `TLS_SOCKET_TABLE` / `TLS_LISTENER_TABLE` whose recorded
+owner matches the dying pid it:
+
+1. Deregisters active-mode delivery (`socket_delivery::deregister(id)`).
+2. Closes the fd via `tls_socket_close` / `tls_listener_close` on the
+   inner `Arc<Mutex<...>>` handles (the `ssl:close/1` path).
+3. Removes the table entry, dropping the table's `Resource<T>` clone.
+
+Removing the table entry releases the refcount floor that kept
+`ForceCloseResourceDropHook` from firing; the GC can then free the
+`ResourceInner` allocation when the last user-space term is collected.
+
+A TLS process that crashes or is killed while holding a socket without
+calling `ssl:close/1` now releases the fd on exit rather than leaking it
+(the table's clone would otherwise hold `strong_count >= 2` indefinitely,
+blocking the GC hook permanently).
+
+**`ssl:controlling_process/2` safety**: sockets handed off via
+`ssl:controlling_process/2` have their owner re-targeted
+(`TlsSocketState::set_owner`). The sweep compares against the dying pid
+only, so a handed-off socket is not closed when the original acceptor
+exits.
+
+**No double-close**: a socket already closed via `ssl:close/1` is no
+longer in the table. `tls_socket_close` / `tls_listener_close` are
+idempotent regardless.
+
+**Performance**: O(n) scan per process exit (n = live TLS sockets +
+listeners); the tables are keyed by `Arc`-pointer, not by owner pid.
+
 ## v0.5 follow-ups -- still deferred
 
 - **PEM temp files in tests are not cleaned up.**

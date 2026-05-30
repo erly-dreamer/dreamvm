@@ -61,6 +61,23 @@ The curated NIF crates (`dreamvm-bif-crypto`, `dreamvm-bif-jiffy`, etc.)
 sit at layer 6 or 7 depending on their deps (see `layer_map` in
 `crates/xtask/src/main.rs`).
 
+### v0.5 (planned; boot-substrate program)
+
+The v0.5 boot-substrate program (`docs/process/plan.md`) adds, when
+implemented:
+
+- Layer 6: `dreamvm-bif-file` -- the `file:` / `prim_file:` BIF surface +
+  `file_server_2` wiring; a thin wrapper over erly's `erly-file-host`
+  (erly-first per `docs/stewardship/erly-boundary.md`).
+- `dreamvm-node-substrate` -- DREAM's scheduler / process-table as an
+  impl of erly's `NodeSubstrate` trait (the post-v0.5 Rust-path
+  substrate; the ADR 0011 north star). Layer set when built (above the
+  process tier).
+
+The dual application-controller (ADR 0011) adds no crate: the OTP-path
+`.boot` executor lives in `dreamvm-code-server`, and the selector is
+boot-time wiring threaded from `dreamvm-config` / `dreamvm-cli`.
+
 ## v0.1 dependency graph
 
 The runtime crates form this DAG (siblings co-exist at the same

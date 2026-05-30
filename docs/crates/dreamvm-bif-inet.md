@@ -226,6 +226,48 @@ Arming requires a recorded owner. The owner is set by `controlling_process/2`
   dispatched onto a dedicated blocking thread (tokio's `spawn_blocking` or a
   dedicated OS thread pool).
 
+## Owner-EOL sweep -- `close_owned_sockets_for_owner` (task #63)
+
+`pub fn close_owned_sockets_for_owner(owner: &dreamvm_term::Pid, handle: &tokio::runtime::Handle) -> usize`
+(in `crates/dreamvm-bif-inet/src/tcp.rs`, re-exported from `crates/dreamvm-bif-inet/src/lib.rs`)
+is called by the scheduler's `close_owned_ports` on process exit. It
+scans `SOCKET_TABLE` and `LISTENER_TABLE` and, for every entry whose
+recorded owner pid matches the dying process:
+
+1. Deregisters active-mode delivery (`socket_delivery::deregister(id)`)
+   so the reader task stops on its next send.
+2. Closes the OS fd via `socket_close` / `listener_close` on the inner
+   `Arc<Mutex<...>>` handles (the same path as `gen_tcp:close/1`).
+3. Removes the table entry, dropping the table's `Resource<T>` clone.
+
+Once the table entry is removed the GC's last-reference gate in
+`ForceCloseResourceDropHook` can fire when the final user-space term is
+collected, freeing the `ResourceInner` allocation.
+
+This is the socket counterpart of `PortTable::close_ports_for_owner` --
+the `erts_do_exit_process` socket-release that ports already have. A
+process that crashes or is killed while holding a socket without calling
+`gen_tcp:close/1` now releases the fd on exit rather than leaking it
+forever (the resource table's clone would otherwise keep `strong_count
+>= 2` indefinitely, blocking the GC hook from ever closing it).
+
+**`controlling_process/2` safety**: sockets handed off via
+`gen_tcp:controlling_process/2` have their owner re-targeted to the new
+pid (`SocketState::set_owner`). The sweep compares against the dying
+pid, so a handed-off socket is not closed when the original acceptor
+exits -- only when the new owner exits. This is the Bandit /
+Thousand-Island handoff contract: the acceptor exiting does not tear
+down a live connection.
+
+**No double-close**: a socket already closed via `gen_tcp:close/1` is
+no longer in the table. `socket_close` / `listener_close` are idempotent
+regardless.
+
+**Performance**: O(n) scan per process exit (n = total live sockets +
+listeners); the tables are keyed by `Arc`-pointer, not by owner pid.
+Fine for v0.5 connection counts; a future owner->keys index is the perf
+follow-up if exit-time scans appear in profiles.
+
 ## Post-v0.4 audit additions
 
 - **iodata accepted in `gen_tcp:send/2`**: send now accepts iodata (nested

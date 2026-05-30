@@ -454,6 +454,24 @@ process correctness fixture with C BEAM differential).
   else runnable while idle); multi-scheduler idle coordination is a v0.6
   deferral. See `docs/crates/dreamvm-timer.md`.
 
+- **Owner-EOL socket/listener sweep (task #63).** `close_owned_ports` (the
+  scheduler's process-exit cleanup helper in `crates/dreamvm-sched/src/lib.rs`)
+  now calls both `dreamvm_bif_inet::close_owned_sockets_for_owner` and
+  `dreamvm_bif_ssl::close_owned_sockets_for_owner` under the same
+  `tokio::runtime::Handle::try_current()` guard that already protects the
+  `PortTable::close_ports_for_owner` call. All three sweeps run inside the same
+  guard, so the tokio `Handle` is obtained exactly once per exit. The inet sweep
+  covers `SOCKET_TABLE` + `LISTENER_TABLE` (TCP); the ssl sweep covers
+  `TLS_SOCKET_TABLE` + `TLS_LISTENER_TABLE`. Both are called on the same
+  `dreamvm_term::Pid` wrapper of the dying process's `ErlPid`.
+
+  These calls are what make the sched crate depend on `dreamvm-bif-inet`
+  (layer 6) and `dreamvm-bif-ssl` (layer 7, same-layer DAG, no cycle):
+  both were added to `crates/dreamvm-sched/Cargo.toml` as direct path deps
+  at task #63. A `PortTable::close_ports_for_owner` call existed from
+  post-mortem #4; the socket sweeps are the same pattern extended to inet
+  and ssl resources.
+
 - **Async socket + port message delivery (A7).** `Scheduler::run_one` now calls
   `deliver_async_io_messages()` at the top of each slot (after the signal-wakeup
   drain, before `pool.dequeue`, so a freshly-woken owner is on the run queue

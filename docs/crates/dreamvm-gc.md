@@ -113,6 +113,35 @@ the resource's `Drop` hook runs. For scarce resources (file descriptors,
 sockets), the `explicit-close BIF` pattern (`dreamvm-resources`) allows
 deterministic release without waiting for GC.
 
+### `ForceCloseResourceDropHook` -- last-reference gate (task #61)
+
+`ForceCloseResourceDropHook` (in `crates/dreamvm-gc/src/hook.rs`) is the
+production `ResourceDropHook` installed at B2. It runs a resource term's
+destructor ONLY when the dropped term is the final `Arc` holder
+(`resource_ref.strong_count() == 1`). If another holder is live -- a
+message-passing copy in another process's heap, the inet/ssl
+resource-table clone (`SOCKET_TABLE` / `LISTENER_TABLE`), or a
+`controlling_process/2` handoff that transferred the socket before the
+original term was collected -- `strong_count()` is `> 1` and the hook
+is a no-op. The GC drops this term (decrementing the count) without
+calling `force_close`; the destructor fires when the genuinely-last
+holder is eventually collected.
+
+This matches OTP's `enif_release_resource` / `nif_resource_dtor_prologue`
+semantics (`erts/emulator/beam/erl_nif.c:2955-2972`): the NIF resource
+destructor runs only when the last reference is released.
+
+Practical consequence for sockets: the inet/ssl resource tables hold a
+`Resource<T>` clone per registered socket, so a registered socket's
+`strong_count` is always `>= 2` while the table entry is live. The GC
+hook therefore never closes a still-registered socket, even if every
+user-space `Term` copy has been collected. The fd is released by the
+deterministic explicit-close path (`gen_tcp:close/1` / `ssl:close/1` /
+the scheduler's `close_owned_sockets_for_owner` owner-EOL sweep), which
+removes the table entry. Once the table entry is gone and the last user
+term is collected, this hook's `strong_count() == 1` gate fires and runs
+the `ResourceInner` destructor for the leftover allocation.
+
 ## Scope
 
 - `ProcessHeap`: the per-process memory region with young and old

@@ -693,6 +693,45 @@ it must also replace the stub body of
 The P3 stub raises `apply_fun_not_yet_implemented` until then; the A1 commit
 owns the replacement in a single focused change.
 
+## v0.5 D1b -- cross-module dispatch: auto-load on miss (landed) + BIF precedence (Phase 0, planned)
+
+**On-demand auto-load (landed, task #67/D1b).** On a cross-module
+call/apply where the target module is not in the `module_table`, the
+interpreter no longer raises a bare `undef`. It signals
+`InterpError::ModuleNotLoaded { module, resume_ip }`; the scheduler's
+`ensure_module_loaded` resolves the `.beam` on the `CodePath`, loads +
+registers it (in both the `CodeServer` and the interp `module_table`),
+and re-runs the slot at `resume_ip` -- mirroring OTP
+`error_handler:undefined_function/3`. The `apply_fun` closure-body path
+cannot do a scheduler round-trip (it runs in a non-preemptible nested
+loop), so it loads the missing module **inline** (`inline_load_module`)
+and re-enters. A failed load arms a per-process `failed_autoload` hint so
+the re-dispatch raises a catchable `undef` rather than looping. A
+present-module/missing-export also raises a catchable `undef` (never a
+panic). `cur_module` is persisted into `dispatch_module` on a miss so an
+`a->b->c` chain resumes in the correct module. The `code:*` BIFs
+(`ensure_loaded`/`load_file`/`which`/`where_is_file`/`get_path`/
+`add_path*`/`lib_dir`/`is_loaded`) are intercepted in the dispatch loop
+ahead of the auto-load fallback so a `code:*` call does not try to
+auto-load `code.beam`.
+
+**BIF precedence over auto-loaded stubs (planned, Phase 0, task #71).**
+The auto-load path exposes a dispatch-precedence bug: dispatch precedence
+is inconsistent across sites -- `CallExt` checks the BIF registry before
+the `module_table`, but `apply`/`apply_last` check the `module_table`
+first. Once the auto-loader pulls the *real* OTP `.beam` into the table,
+a function whose body is an `erlang:nif_error(undef)` stub (the C-BIF
+shadow) can be executed instead of DREAM's native BIF (verified:
+`lists:member/2` -> `undef` while `lists:seq/2` works). Phase 0 unifies
+the precedence at every site (`Call`/`CallExt`/`CallExtOnly`/`apply`/
+`apply_last`/`apply_fun`) on the BEAM-faithful invariant: **a `bif.tab`
+function's `.beam` stub body is never executed -- the registered native
+BIF wins even after the module is auto-loaded.** Also makes
+`build_bif_table` exhaustive (`dreamvm-bif-pg`/`-jiffy` are currently not
+registered) and adds env-gated dispatch instrumentation (every
+`undef`/shadow with `M:F/A` + site) -- the instrument the empirical
+boot loop (plan Phases 3-5) runs on. See `docs/process/plan.md` Phase 0.
+
 ## Open questions
 
 - **Call stack representation.** v0.1 uses `Vec<ReturnFrame>` where `ReturnFrame`

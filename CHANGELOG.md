@@ -26,6 +26,212 @@ follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
   the `tcp_sync_input` mailbox flush -- both need the caller pid, which the
   shared `fn(&[Term])` BIF dispatch surface does not thread down.
 
+### v0.5 -- scheduler run-loop (K1)
+
+- **Unified single-scheduler run-loop**: a DREAM node now serves real
+  workloads (HTTP/WS + cross-node dist + timers) on one scheduler thread
+  without wedging. Reductions, BIF trap/resume, and the node drive loop are
+  one cohesive model; see `docs/design/03-concurrency-run-loop.md`.
+- **BIF trap-and-resume**: blocking `gen_tcp`/`ssl` BIFs (accept/recv/send/
+  connect) trap instead of `block_on`-ing the scheduler thread -- they spawn a
+  tokio driver task, arm a result channel, flag the trap, and return a
+  placeholder via the new L5 `dreamvm_resources::async_bif` registry (sibling
+  of `socket_delivery`). `dreamvm-interp` surfaces `InterpError::Trapped` after
+  each synchronous BIF dispatch (`CallExt`/`CallExtOnly`/`Apply`/`ApplyLast`)
+  when the trap flag is set; `dreamvm-sched` parks the caller and
+  `resume_completed_traps` drains finished traps each slot, writing the result
+  into `X[0]` and unparking. Off a scheduler slot the BIFs fall back to
+  `block_on` (unit-test path). `inet`/`ssl` resource tables moved from
+  thread-local to `OnceLock<Mutex<HashMap>>` so the worker-thread driver can
+  register the accepted socket itself.
+- **Distinct trap-park state**: trap-park uses `ProcessStatus::TrapWaiting`,
+  not `Waiting` -- a receive-parked process wakes on any message, a trap-parked
+  process must not (its IP is past the call), so the two have opposite wakeup
+  semantics.
+
+### v0.5 -- substrate opcodes (A1-A5)
+
+- **Binary pattern matching (A1)**: real consume/match side of BEAM bit syntax,
+  replacing the v0.4 `UnsupportedInstruction` stubs for `bs_match`,
+  `bs_start_match*`, and `bs_get_tail`. New `Repr::MatchContext`
+  (`BinaryMatchContext`) is a bit-cursor over `Arc<[u8]>` sharing storage with
+  sub-binaries (no copy, no `unsafe`); bit-extraction is bit-exact against OTP
+  `erts_bs_get_integer_2` (`erl_bits.c:170`) -- MSB-first, big/little/native
+  endian, signed two's-complement, `i64`->`BigInt` promotion.
+- **Binary construction (A2)**: real produce side (`bs_create_bin`) -- DREAM can
+  now build binaries (HTTP responses, JSON, WS frames) from bytecode. New
+  `BinaryBuilder` accumulates sub-byte fields across byte boundaries
+  (`push_integer`/`push_binary`/`push_utf8`/`16`/`32`/`push_float`/
+  `push_string`/`from_prefix`), truncating per `erl_bits.c:1019`. Added
+  `Exception::system_limit_no_interner` (error code 15). Float16 rounds
+  nearest-even (BEAM-compat).
+- **Float-arithmetic opcodes (A3)**: the BEAM float-opcode family DREAM could
+  not execute -- `fconv`, `fmove` (load/store directions), `fadd`/`fsub`/
+  `fmul`/`fdiv`, `fnegate` -- now evaluate in a dedicated grow-on-demand
+  float-register bank (`fr_regs: Vec<f64>`) held separate from the X/Y files,
+  with the FP-exception model.
+- **`>i64` inline-literal promotion (A5)**: inline integer literals that do not
+  fit `i64` now promote to `Repr::BigInt` at lowering rather than raising
+  `IntegerTooWide`.
+- **Idle-process timer wakeup (A4)**: a process parked on `receive ... after
+  Timeout` now wakes when the timer fires (scheduler park/unpark integrated
+  with the timer wheel).
+
+### v0.5 -- application boot (B-tier)
+
+- **`dreamvm-application` (B1/B1b)**: the OTP `application_controller` as a
+  registered DREAM process with a Rust body (same posture as the logging
+  backend) -- tracks loaded/started apps + start types, owns the `ac_tab` env
+  table (`{{env, App, Key}, Val}` shape), and the `application:start` boot path.
+  The interpreter intercepts `application_controller:*` external calls (load/
+  start/stop/which/loaded/is_running/get_env/set_env/unset_env). B1b mirrors
+  OTP's `application_master`: `start_application/2` redirects the caller into
+  `dreamvm_app_master:boot/4` (a DREAM-shipped `.beam` module) which spawn-links
+  a master process running `Mod:start(Type, Args)` -- so the callback's
+  `proc_lib:start_link` + supervisor `init` park and resume like any other
+  process, with no native stack ever blocked. Start-type exit policy
+  (permanent/transient/temporary) is live (`application_controller.erl:856`,
+  `application_master.erl:67`).
+- **`dreamvm-config` (B2)**: `dream.toml` -> `VmConfig` (serde + toml,
+  `deny_unknown_fields`), with precedence CLI flags > env > `dream.toml` >
+  defaults resolved per-field. Ingests `sys.config`/`.app`/`vm.args`, seeding
+  B1's `ac_tab` through `ApplicationController::set_env` (precedence
+  `set_env` > `sys.config` > `.app` env, matching OTP). CLI gains `--config`
+  / `--log-level`; `[code]` paths join the resolver at ADR-0010 rung 3.
+- **`dreamvm-logging` (B3/B3b)**: a real `:logger`/`error_logger`/SASL backend
+  replacing the v0.4 no-op stubs. Native `logger:*`/`error_logger:*` BIFs (all
+  levels x arities, `allow/2` hot-gate matching OTP `less_or_equal_level`,
+  process-metadata trio, report formatting), a process-global `Backend`
+  singleton with a bounded ring buffer (the crashdump read API), an 8->5
+  tracing bridge preserving `otp.level`, SASL report framing per
+  `error_logger_tty_h`, and idempotent `tracing-subscriber` init
+  (`DREAM_LOG` > `RUST_LOG`). B3b adds the logger config/handler boot MFAs +
+  process-metadata warn-once.
+- **`counters:*` + time BIFs (B4)**: a Phoenix/LiveView dep-tree audit found
+  `counters:new/2`/`get/2`/`add/3` (HEEx engine, every template diff) and
+  `System.unique_integer`/`system_time` on the mount path; both land natively
+  in `dreamvm-bif-erlang`.
+- **ETS `select`/`match` family (B5)**: `ets:select/3`, `select/1`,
+  `select_delete/2`, `match_delete/2` for `Phoenix.Tracker.State`'s CRDT
+  (presence join/leave/list). `select/3` snapshots the full match result on the
+  first call (sound under the single-scheduler model); empty -> `'$end_of_table'`,
+  non-positive limit -> `badarg`.
+
+### v0.5 -- distribution + clustering (C-tier)
+
+- **Inbound acceptor (C1)**: `DistServer`, the receiver half of the dist
+  handshake -- binds a listener, runs the acceptor-role handshake (cookie
+  validated inside erly's `Handshake::accept` per `dist_util.erl:202`), and
+  routes an accepted connection identically to a dialed one. Shares
+  `default_dflags(published)` (incl. `DFLAG_V4_NC`) with the client.
+- **EPMD registration + visible mode (C2)**: swaps to erly's public `bind`
+  (which performs `ALIVE2_REQ`), advertises `DFLAG_PUBLISHED`, and threads node
+  identity (name, cookie, listen addr, EPMD addr) into both registration and
+  handshake. The L9 coordinator holds the `DistListener` (and its EPMD
+  registration) for node lifetime.
+- **Multi-peer pool + accept loop (C3)**: collapses the separate accepted/dialed
+  maps into one `HashMap<String, PooledPeer>` the L9 coordinator owns, with a
+  continuous `accept_loop`; `poll_all` drives every peer in one step;
+  `broadcast(to_name, msg, from)` fans a term to a registered name on every peer
+  (the surface D2's 2PC consumes).
+- **Concurrent drive loop + nodedown fan-out (C4)**: `poll_all` splits into a
+  concurrent gather (`join_all` over each peer's `poll_with_timeout(50ms)`,
+  disjoint `&mut`, no task spawning) and a sequential route, so a quiet peer no
+  longer stalls delivery on an active one for up to a tick. On peer disconnect,
+  `nodedown_fanout` mirrors the reverse-exit hook; `send_net_tick_failed` kept
+  distinct from `connection_closed` in `nodedown_reason` (`net_kernel.erl:583`).
+- **Node-creation identity (C4b/C4c)**: the EPMD-assigned creation word is
+  adopted into the node identity; a local pid/port/ref's node + creation are
+  resolved at wire-encode time.
+- **TLS distribution transport (C5)**: the `-proto_dist inet_tls` equivalent --
+  handshake + dist frames over a mutual-TLS socket via
+  `erly-erldist-tls-tokio`, beside the plaintext path. `DistTransport` /
+  `DistListenerHandle` enums keep the router transport-blind; `DistTlsConfig` +
+  `PeerVerifyMode` build the erly TLS config from cert/key/CA PEM; a no-cert /
+  wrong-CA peer is rejected at the TLS handshake.
+- **pg host adapter + cross-node (C6/C7)**: `dreamvm-host-runtime` supervises an
+  `erly-pg-host-tokio` adapter (C6); C7 wires the pg host cross-node over
+  distribution + adds the local pg BIFs. The node re-emits captured pg sends to
+  close cross-node convergence.
+- **Cluster mesh on boot (C8/C9)**: the daemon dials seed nodes on boot,
+  accepts inbound handshakes off the tick budget, and gains a `[cluster]
+  seed_nodes` + `[dist]` EPMD-address knob; simultaneous-connect arbitration
+  follows OTP's `MyNode > Node` tiebreak; the TLS poll read window is bounded to
+  speed mesh convergence.
+
+### v0.5 -- on-demand code loading (D-tier)
+
+- **Runtime code search path (D1)**: an on-disk lazy loader + `CodePath`
+  resolver per ADR 0010 (`-pa`/`-pz`/`ERL_LIBS`/`dream.toml [code]` rungs).
+- **Auto-load hook wired end-to-end (D1b)**: a cross-module call/apply miss
+  (`CallExt`/`CallExtOnly`/`apply`/`apply_last` + `apply_fun` re-entry) now
+  signals `InterpError::ModuleNotLoaded { module, resume_ip }` instead of
+  `undef`; the scheduler resolves the `.beam` on the `CodePath`, loads +
+  registers it in both the `CodeServer` and the interp `module_table`, then
+  re-runs the slot at `resume_ip`. On `NoFile` it arms a `failed_autoload` hint
+  and re-runs so the dispatch raises a real `undef` (no infinite load/retry
+  loop), mirroring OTP `error_handler:undefined_function/3`. Auto-load fires
+  only when a code server is wired; a present-but-missing-export stays a genuine
+  `undef`. Adds the `code:*` BIFs (`ensure_loaded/1`, `load_file/1`, `which/1`,
+  `get_path/0`, `add_path*`, `lib_dir`, `priv_dir`, `is_loaded/1`,
+  `where_is_file/1`) via native dispatch-loop interception. The daemon builds a
+  real `CodePath` and application-boot code path.
+- **Cross-node hot reload 2PC (D2)** and **canary routing + rollback (D3)**: a
+  `dreamvm-code-server-cluster` 2PC coordinator for cross-node hot reload, plus
+  per-process canary pin, `can_load` probe, `rollback_to_old` reverse swap, and
+  reverse-migration enforcement.
+
+### v0.5 -- acceptance + tooling (G/Z-tier)
+
+- **3-node acceptance harness (G1a/G1-prep/G1b)**: a private-EPMD harness + an
+  in-process TLS-mesh oracle, the cluster-formation + crash-handling halves, the
+  acceptance LiveView fixture (Presence + lock + `mix.lock`), and the
+  TLS-handshake test un-ignored (C8/C9). The 6 Phoenix-boot G1b assertions
+  remain `#[ignore]`d pending the OTP-runtime boot; a substrate blocker
+  (file I/O + BIF-dispatch shadowing) is recorded.
+- **CLI growth (Z1)**: `dreamvm-cli` gains daemon / node-runner + cluster
+  subcommands.
+- **CBOR crashdump (Z2)**: a CBOR crashdump writer in `dreamvm-logging` + a
+  `dream crashdump` reader.
+- **Differential-oracle pass (Z3)**: oracle coverage extended across the merged
+  v0.5 surface (ADR 0008).
+
+### v0.5 -- audit + correctness fixes
+
+- **Unified node-wide Ref counter (#56)**: `make_ref/0` and the
+  monitor/spawn_monitor minter now draw from a single node-wide counter in
+  `dreamvm-term`. Before this, three allocators each started at 1 and minted
+  byte-identical refs, so a `make_ref/0` tag could collide with a live monitor
+  ref and let a `{DOWN, Ref, ...}` be mis-matched as a `gen_server` call reply.
+  Adds `erlang:monotonic_time/0` (Elixir `System.monotonic_time/0` + telemetry
+  span path); `monotonic_time` is `Instant`-backed (not wall-clock) with a real
+  `time_offset`; `make_ref/0` is single-atomic unique.
+- **Application-lifecycle teardown (#54)**: `application:stop/1` now delivers
+  `exit(MasterPid, shutdown)` so the master + top supervisor + every owned
+  gen_server/ETS table/socket tear down (was a per-stop/start leak);
+  `NodeTerminated` drives OTP's controller terminate pass first; the controller
+  signal queue is drained (`application_controller.erl:856`,
+  `application_master.erl:67`).
+- **Faithful `hibernate` (#55)**: `erlang:hibernate/0` made faithful + a real
+  `hibernate/3` (the `proc_lib` path).
+- **Owner-EOL socket/listener close (#63)**: `close_owned_sockets_for_owner`
+  closes owner-held sockets and listeners on process exit.
+- **GC force-close gate (#61)**: `ForceCloseResourceDropHook` now gates on
+  last-reference (`strong_count == 1`).
+- **Type-test dedup (#60)**: a full `Term::is_*` predicate set in `dreamvm-term`
+  is the single source of truth for the `is_*/1` BIFs and the ETS match-spec
+  guard eval; `is_integer`/`is_number` match stored bignums; a debug-assert
+  pins the eager-demote invariant.
+- **Guards + comparison (#57)**: `erlang:==/2` made exact at the integer-vs-float
+  edge; ETS match-spec splits guard `==`/`=:=` (arithmetic vs exact) and makes
+  the expr position strict (rejects a bare tuple) like OTP.
+- **pg `$gen_cast` wire-form (#58)**: corrected the `local_data` `$gen_cast`
+  wire form (DREAM->OTP interop bug); pg `join/3`/`leave/3` error reasons match
+  OTP.
+- **`H1b` hygiene**: `bs_set_position` bounds guard; `dispatch_table` derived
+  invariants + `unsafe` forbidden; `inet`/`ssl` `setopts` bad-active-value
+  handling aligned; logging test-isolation sweep.
+
 Post-v0.4 cleanup pass (no new milestone; hygiene + correctness).
 Includes the Phase-2 independent audit resolution: ~159 accepts across
 26 crates, 42 declines recorded in `audits/dreamvm/false-positives.md`,
