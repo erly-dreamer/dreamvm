@@ -34,75 +34,37 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`erly-node-tokio` implements `NodeSubstrate` (the seam's unproven half).**
-All five blocking hosts are retrofitted (see *Last completed*); the seam premise
--- "one sync trait serves blocking AND tokio AND BYO" -- is currently proven only
-for `erly-node-blocking` plus a hand-written stub. The `Arc<Mutex<NodeCore>>`
-async model has not touched the trait, and it is the assumption the *entire host
-tier* rests on. If some op (or the cancellation story) resists the async shape,
-it forces a seam change that ripples back through all five retrofitted hosts --
-cheaper to learn now than after `erly-file-host` and more hosts pile on. This is
-the validation that matters; do it before breadth work.
+**`erly-file-host` (DREAM-v0.5 critical-path unblocker).** With the
+`erly-node-tokio` seam validation landed (see *Last completed*), the foundational
+seam assumption the whole host tier rests on is de-risked, and `erly-file-host`
+is the remaining erly-side prep for DREAM's v0.5.
 
-What it entails:
-- Implement `NodeSubstrate` for the tokio node (`Arc<Mutex<NodeCore>>` or the
-  actor pattern -- the ownership-model choice the `erly-node-tokio` scope doc
-  flags). The trait is sync + non-blocking, so its ops map onto interior-mutable
-  `&self` state; the host's `&mut S` is a cheap handle over that.
-- Adopt the event model the blocking node settled (ADR 0035): inbound
-  `SPAWN_REQUEST`s surface as `SubstrateEvent::SpawnRequest`, answered by
-  `reply_spawn_request`; **drop** the legacy `SpawnHandler` / `SpawnDecision` /
-  `NodeReplyHandle` / `NodeConfig::spawn_handler` the tokio node still carries
-  (the blocking node already cut them). This also un-forks the
-  `SpawnRequest`/`SpawnResponse` types (tokio adopts the `erly-node-substrate`
-  ones).
-- Retrofit one host as proof (genserver-tokio or erpc-host-tokio) so a real
-  async host runs generic over the trait; add a tokio differential against the
-  blocking node / stub.
-- **Coordinate with DREAM:** DREAM already consumes `erly-pg-host-tokio` on
-  `erly_node_tokio::Node` today (`dreamvm-host-runtime`), so the tokio host /
-  node API change is not purely internal -- it ripples into a live downstream
-  consumer. Flag the change to the DREAM side (the dreamvm-host-runtime wrapper
-  is its current prototype for exactly this seam).
-
-The trait surface just got simpler (the `ReplyHandle` cut), so this is the right
-moment.
-
-Definition of done:
-- `erly-node-tokio` implements `NodeSubstrate`; at least one tokio host is
-  generic over it (no concrete tokio-`Node` bound on its public constructor).
-- Any seam change the async shape forces is recorded in the `erly-node-substrate`
-  scope doc + an ADR note, and the blocking impl + spike still pass.
-- `cargo test --workspace` + `just preflight` green.
-
-Carry-in (do as part of / alongside this):
-- Reconcile DREAM-consumed crates' Status (the status-drift discovery below).
+- **`erly-file-host`.** The local `prim_file` / `file_server` host pairing
+  `erly-file`'s codec -- the near-term unblocker for DREAM's
+  `application:load/1` -> `file:consult` (DREAM Phase 1 consumes it). Real
+  `std::fs` I/O at the host tier (allowed per ADR 0028, like `erly-pg-host`'s
+  network I/O). Scope doc: `docs/crates/erly-file-host.md`. DoD: a host that
+  serves `read_file` / `read_file_info` / `list_dir` / `consult`-shaped reads
+  against a `FileRoot`, driven from the node loop.
 
 ## Up next
 
-After the `erly-node-tokio` seam validation (*Now*). `erly-file-host` is the
-DREAM-v0.5 critical-path unblocker; it was previously *Now* but is sequenced
-after the tokio validation, which de-risks the foundational seam assumption the
-whole host tier (DREAM included) depends on. A DREAM-resumption-first priority
-call could still pull `erly-file-host` ahead -- but the tokio validation is the
-cheaper-to-learn-now item.
+`erly-file-host` (*Now*) is the last erly-side prep for DREAM's v0.5; once it
+lands, DREAM resumes (its Phase 0 needs no erly-prep; Phase 1 consumes
+`erly-file-host`). The Rust-OTP-service host fleet (`genserver` /
+`supervisor-host` / `erly-app-control`, on `NodeSubstrate`) is the post-v0.5
+Rust-path work, sequenced later in the wave plan -- not part of the v0.5 prep.
+"Work on what's next" past `erly-file-host` reverts to erly's own roadmap (the
+carried-forward follow-ups + the wave buildout).
 
-- **`erly-file-host` (DREAM-prep item; after the tokio seam validation).** The
-  local `prim_file` / `file_server` host pairing `erly-file`'s codec --
-  the near-term unblocker for DREAM's `application:load/1` ->
-  `file:consult` (DREAM Phase 1 consumes it). Real `std::fs` I/O at the
-  host tier (allowed per ADR 0028, like `erly-pg-host`'s network I/O).
-  Scope doc: `docs/crates/erly-file-host.md`. DoD: a host that serves
-  `read_file` / `read_file_info` / `list_dir` / `consult`-shaped reads
-  against a `FileRoot`, driven from the node loop.
-
-**These two items are the complete erly-side prep for DREAM's v0.5.**
-Once they land, DREAM resumes (its Phase 0 needs no erly-prep; Phase 1
-consumes `erly-file-host`). The Rust-OTP-service host fleet (`genserver`
-/ `supervisor-host` / `erly-app-control`, on `NodeSubstrate`) is the
-post-v0.5 Rust-path work, sequenced later in the wave plan -- not part of
-the v0.5 prep. "Work on what's next" past these two reverts to erly's own
-roadmap (the carried-forward follow-ups + the wave buildout).
+- **DREAM coordination (post-tokio-retrofit).** The tokio retrofit deleted the
+  `SpawnHandler` / `SpawnDecision` / `NodeReplyHandle` / `NodeConfig::spawn_handler`
+  public API. DREAM consumes `erly-pg-host-tokio` on `erly_node_tokio::Node`
+  (`dreamvm-host-runtime`); that host uses only `SendTarget` (un-forked onto
+  `erly-node-substrate`, source-compatible) and is unaffected by the spawn-API
+  removal. If a future DREAM prototype hosts an erpc/spawn path on the tokio
+  node, it adopts the event model (`Node::reply_spawn_request` /
+  `Node::substrate()` + `NodeSubstrate`) rather than the deleted handler install.
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
@@ -133,17 +95,19 @@ roadmap (the carried-forward follow-ups + the wave buildout).
   group-leader behaviour; erpc-host's alias-reply / abandon /
   noconnection; code-host's load_module mutation; pg-host's
   cluster-wide CRDT broadcast.
-- **`erly-node-tokio` link subsystem + outbound monitor/link
-  wire-send** (OTP-parity vs the blocking node). Mirror
-  `erly-node-blocking`'s `links.rs` (`link` / `unlink`, EXIT
-  propagation, nodedown EXIT), and emit outbound `MonitorP` /
-  `DemonitorP` / `Link` / `UnlinkId`. Monitor *nodedown* DOWNs
-  (pid + `{Name, Node}`, `noconnection`) are wired; until the
-  wire-send lands, remote monitors fire DOWN only on nodedown,
+- **`erly-node-tokio` outbound monitor/link wire-send + nodedown
+  link EXIT** (OTP-parity vs the blocking node). The *local* link
+  subsystem landed with the `NodeSubstrate` retrofit (`links.rs`
+  `LinkRegistry`, `link` / `unlink`, local EXIT propagation with
+  the OTP `normal`-from-link rule, `terminate_local`). What
+  remains deferred: emit outbound `MonitorP` / `DemonitorP` /
+  `Link` / `UnlinkId` to peers, and fire `{'EXIT', Pid,
+  noconnection}` to linked locals on nodedown. Monitor *nodedown*
+  DOWNs (pid + `{Name, Node}`, `noconnection`) are wired; until
+  the wire-send lands, remote monitors fire DOWN only on nodedown,
   not on remote-process exit. Also: local-name monitor DOWN on
-  local exit, and mailbox-slot cleanup on peer/handle teardown.
-  Detail in the `erly-node-tokio` scope-doc Deferred section.
-  **Trigger:** the next node-tokio fidelity pass.
+  local exit. Detail in the `erly-node-tokio` scope-doc Deferred
+  section. **Trigger:** the next node-tokio fidelity pass.
 - **`erly-node-blocking` inbound-`Exit2` monitor propagation**
   (residual from the spawn-monitor fidelity pass). The two
   larger gaps that pass targeted are now closed: accepted-spawn
@@ -343,22 +307,31 @@ sweep above).
 
 ## Last completed
 
-**All five blocking hosts retrofitted onto `NodeSubstrate`, plus seam
-tightening.** genserver pilot settled the recipe, then supervisor (the hard
-blocking-wait host -- resumable `PendingTermination` state machine, no seam
-extension), pg (no extension; locality from `self_pid.node()`), global (first
-extension: `is_process_alive` + `is_local_pid`), and erpc (the hardest -- a whole
-inbound sub-protocol). erpc forced the event-based spawn seam (ADR 0035): lifted
-`SpawnMfa` / `SpawnOpts` / `SpawnRequest` / `SpawnResponse` to
-`erly-node-substrate`, added `SubstrateEvent::SpawnRequest` +
-`reply_spawn_request`, and **changed `erly-node-blocking`'s architecture** -- the
-node auto-defers every inbound `SPAWN_REQUEST` and the public `SpawnHandler` /
-`SpawnDecision` / `NodeConfig::spawn_handler` were deleted. The realotp
-differential passes against real OTP `erpc:call/4` (live). Then the
-seam-tightening follow-on: cut the vestigial `NodeSubstrate::ReplyHandle` /
-`reply_handle()` (forcing function gone with the event model; DREAM confirmed no
-BYO need), and the `Node`-vs-stub differential contract test landed. Detail in
-the git log + ADR 0035 + the per-crate scope docs.
+**`erly-node-tokio` implements `NodeSubstrate` -- the seam's unproven half
+validated.** The `Arc<tokio::sync::Mutex<NodeCore>>` async node now implements
+the sync `NodeSubstrate` trait via a `NodeSubstrateGuard` returned by
+`Node::substrate().await`: the consumer's drive loop awaits the lock, then calls
+the synchronous trait ops on the guard -- the `await` lives in the driver, never
+behind a trait method. **The seam held unchanged: no op resisted the
+non-blocking shape, and the async node forced NO new trait or `SubstrateEvent`
+surface.** That is the validation that mattered -- the whole host tier's premise
+("one sync trait serves blocking AND tokio AND BYO") is now proven on a real
+async node, not just the blocking node plus a stub. The tokio node adopted the
+event model (ADR 0035): inbound `SPAWN_REQUEST`s auto-defer and surface as
+`NodeEvent::SpawnRequest`, answered via `Node::reply_spawn_request`; the public
+`SpawnHandler` / `SpawnDecision` / `NodeReplyHandle` / `NodeConfig::spawn_handler`
+were deleted. Value types (`SendTarget`, gen_call, `Spawn*`) un-forked onto
+`erly-node-substrate`. The local link subsystem (`LinkRegistry` + `link` /
+`unlink` + EXIT propagation to linked locals, with the OTP `normal`-from-link
+rule) and `terminate_local` landed to satisfy the trait; outbound `Link` /
+`UnlinkId` wire-send stays deferred, consistent with the existing outbound
+`MonitorP` deferral. `erly-erpc-host-tokio` was retrofitted generic over the
+trait (mirroring `erly-erpc-host-blocking`): `build(handler_fn)` returns just the
+host, the async handler dispatches via `tokio::spawn`, and the realotp
+differential drives it through the guard against live OTP `erpc:call/4`. A direct
+`NodeSubstrate` contract test drives a real tokio `Node` through the trait
+surface. Detail in the git log + the per-crate scope docs + the ADR 0035 tokio
+note.
 
 ### Other active threads (parked behind the buildout)
 
