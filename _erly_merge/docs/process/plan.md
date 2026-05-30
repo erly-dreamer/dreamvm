@@ -68,14 +68,29 @@ erly-side prep that unblocks DREAM resuming against settled assumptions.
   queue). One host loop on both substrates = abstraction proven; if the
   spike surfaces an op that resists the non-blocking shape, revisit the
   seam before the host fleet commits. Then retrofit the already-built
-  hosts onto the trait, and (separately) `erly-file-host` as the
-  near-term `application:load`->`file:consult` unblocker. Docs primed:
+  hosts onto the trait. Docs primed:
   `docs/decisions/0034-node-substrate-seam.md`,
   `docs/crates/erly-node-substrate.md`, `erly-file-host.md`,
   `erly-app-control.md`; anti-relapse threaded into every host scope doc
   + `concurrency-buildout-plan.md` (Waves 4.7 / 4.8) +
   `02-roadmap.md`. Also reconcile DREAM-consumed crates' Status (see the
   status-drift discovery below).
+- **`erly-file-host` (second DREAM-prep item; after the seam).** The
+  local `prim_file` / `file_server` host pairing `erly-file`'s codec --
+  the near-term unblocker for DREAM's `application:load/1` ->
+  `file:consult` (DREAM Phase 1 consumes it). Real `std::fs` I/O at the
+  host tier (allowed per ADR 0028, like `erly-pg-host`'s network I/O).
+  Scope doc: `docs/crates/erly-file-host.md`. DoD: a host that serves
+  `read_file` / `read_file_info` / `list_dir` / `consult`-shaped reads
+  against a `FileRoot`, driven from the node loop.
+
+**These two items are the complete erly-side prep for DREAM's v0.5.**
+Once they land, DREAM resumes (its Phase 0 needs no erly-prep; Phase 1
+consumes `erly-file-host`). The Rust-OTP-service host fleet (`genserver`
+/ `supervisor-host` / `erly-app-control`, on `NodeSubstrate`) is the
+post-v0.5 Rust-path work, sequenced later in the wave plan -- not part of
+the v0.5 prep. "Work on what's next" past these two reverts to erly's own
+roadmap (the carried-forward follow-ups + the wave buildout).
 
 ### Carried-forward follow-ups (gated, with engineering reasons)
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
