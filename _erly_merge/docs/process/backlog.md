@@ -94,6 +94,37 @@ this doc becomes a graveyard.
   asymmetry is intentional (hosts serve peers; DREAM does local delivery in its
   own `NodeSubstrate`), not part of this item.
 
+- **Host-fleet `NodeSubstrate` retrofit -- incomplete and under-tracked
+  (DREAM-blocking).** ADR 0034 mandates every host be generic over
+  `NodeSubstrate` so a BYO runtime (DREAM) consumes them by implementing the
+  trait once. Only part of the fleet got there. Current matrix (verified by
+  grepping `NodeSubstrate` in each `*-host-*/src`):
+  - **Generic (done):** `erly-erpc-host-{blocking,tokio}`,
+    `erly-pg-host-blocking`, `erly-genserver-blocking`,
+    `erly-supervisor-host-blocking`, `erly-global-host-blocking`, and the
+    `erly-file-host` family (logic in the generic `-core`; the runtime crates
+    are thin bridges).
+  - **Still concrete `&Node` (need retrofit):** the *tokio* siblings of the
+    retrofitted blocking hosts -- `erly-pg-host-tokio`,
+    `erly-genserver-tokio`, `erly-supervisor-host-tokio`,
+    `erly-global-host-tokio` (all still `with_node(&Node, ...)`); plus
+    `erly-code-host-{blocking,tokio}`, `erly-io-host-{blocking,tokio}`, and
+    `erly-net-kernel-host-{blocking,tokio}` (concrete on *both* sides, never
+    retrofitted).
+  **Impact:** DREAM's `dreamvm-host-runtime` already depends on
+  `erly-pg-host-tokio` (and plans to consume `erly-genserver-tokio` etc.) via
+  its own `NodeSubstrate` impl -- it cannot until these are generic. The
+  BYO-runtime promise at the host tier is half-delivered, and the
+  blocking-generic / tokio-concrete split is itself an inconsistency smell.
+  **Approach:** two shapes are now proven -- erpc-style per-crate generic
+  (non-generic struct, methods generic over `S`), and the file-host `-core`
+  pattern (generic core + thin runtime bridges, best where there is no
+  runtime-divergent dispatch, e.g. `code-host`, `io-host`, `net-kernel-host`).
+  Pick per crate. Mind the mailbox-owning-host shape: a host holding a
+  registered pid's mailbox parameterizes by the mailbox type `M`, not `S`
+  (see `by-design.md`; the tokio guard is transient). **Trigger:** DREAM's
+  consumption of any of these hosts, or the next host-tier wave.
+
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture** (ADR 0030):
   adapter `waker()` + per-peer thread + remove `tick` + add `with_peer` /
   `fan_out` / `poll_events` / `shutdown`. Consumer migration affects
