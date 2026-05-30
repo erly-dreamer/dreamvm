@@ -1688,6 +1688,41 @@ impl dreamvm_ir::AtomLowerer for AtomTableLowerer<'_> {
     }
 }
 
+/// Synchronously load `module` from `path` into `server`, returning the loaded
+/// current-generation `DreamModule` (D1b inline-load).
+///
+/// This is the in-interpreter analogue of `Scheduler::ensure_module_loaded`: it
+/// is used by the `apply_fun` re-entry path, which runs a closure body in a
+/// non-preemptible recursive dispatch loop that CANNOT do a scheduler
+/// round-trip to satisfy an `InterpError::ModuleNotLoaded` signal. Instead, on
+/// a closure-body cross-module miss, `apply_fun_inner` loads the target module
+/// inline here and re-dispatches in place (the closure-body interpreter state is
+/// preserved on the process across the `dispatch_loop` return).
+///
+/// Returns:
+/// - `Ok(Some(dm))` -- loaded (or already present); `dm` is the current
+///   generation, ready to splice into the module tables.
+/// - `Ok(None)` -- `<module>.beam` not found on the code path (OTP `nofile`);
+///   the caller arms the `failed_autoload` hint so the re-dispatch raises undef.
+/// - `Err(())` -- found but failed to read/parse/lower; same undef treatment
+///   (a malformed `.beam` is user data -- degrade per resilience.md, not crash).
+fn inline_load_module(
+    server: &mut dreamvm_code_server::CodeServer,
+    path: &dreamvm_code_server::CodePath,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    bif_resolver: &impl dreamvm_ir::BifResolver,
+    module: &erly_symbols::Atom,
+) -> Result<Option<Arc<DreamModule>>, ()> {
+    let lower = |repr: &dreamvm_loader::ModuleRepr| {
+        dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
+    };
+    match server.ensure_loaded(module, path, lower) {
+        Ok(_) => Ok(server.lookup_current(module)),
+        Err(dreamvm_code_server::CodeServerError::NoFile(_)) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
 /// `application_controller:register_started/4` (B1b). Called by
 /// `dreamvm_app_master:master_init/5` once the callback `Mod:start/2` returned
 /// `{ok, SupPid}`. Records the started application against the controller and
@@ -2263,7 +2298,75 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // yielded/parked closure body and would surface the `Yielded` as an
         // interpreter fault. The fun runs to completion within the slot, then
         // the top-level loop honours the reduction boundary at the next op.
-        let result = dispatch_loop::<P>(self, &module, &bif_table, ctx, false);
+        //
+        // D1b inline auto-load retry (B1). A non-preemptible nested loop CANNOT
+        // do a scheduler round-trip to satisfy an `InterpError::ModuleNotLoaded`
+        // signal (the way the top-level slot does), so a cross-module miss in a
+        // closure body -- a supervisor child-start fun, a `proc_lib` spawn, a
+        // `lists:foreach`/`ets:foldl` fun that first-calls an unloaded module --
+        // would otherwise propagate up and be mis-promoted to a synthetic
+        // `apply_fun_interp_fault`. Instead, when the inner loop returns
+        // `ModuleNotLoaded`, load the module INLINE here (the same synchronous
+        // disk read the scheduler's `ensure_module_loaded` performs), splice it
+        // into both module tables the inner loop reads, and RE-ENTER the loop at
+        // `resume_ip`. The closure-body interpreter state (x_regs, y_stack,
+        // call_stack) lives on `self` and is preserved across the return, so the
+        // re-entry resumes the body in place. A load failure arms the
+        // `failed_autoload` hint so the re-dispatch raises a catchable `undef`
+        // (no infinite loop).
+        let mut ctx = ctx;
+        let result = loop {
+            match dispatch_loop::<P>(self, &module, &bif_table, ctx.as_deref_mut(), false) {
+                Err(InterpError::ModuleNotLoaded {
+                    module: missing,
+                    resume_ip,
+                }) => {
+                    // Try to satisfy the miss inline using the threaded ctx's
+                    // code server + path. Without a ctx (or its code server),
+                    // there is nothing to load against -> undef.
+                    let loaded = match ctx.as_deref_mut() {
+                        Some(c) => match (c.code_server.as_deref_mut(), c.code_path.as_deref()) {
+                            (Some(server), Some(path)) => inline_load_module(
+                                server,
+                                path,
+                                c.atom_table,
+                                bif_table.as_ref(),
+                                missing.atom(),
+                            ),
+                            _ => Ok(None),
+                        },
+                        None => Ok(None),
+                    };
+                    match loaded {
+                        Ok(Some(dm)) => {
+                            // Splice into the inner loop's module tables (the
+                            // ctx-path reads `ctx.module_table`; the no-ctx path
+                            // and closure resolution read `process.module_table`).
+                            splice_module_table(&mut self.module_table, Arc::clone(&dm));
+                            if let Some(c) = ctx.as_deref_mut() {
+                                splice_module_table(&mut c.module_table, Arc::clone(&dm));
+                            }
+                        }
+                        Ok(None) | Err(()) => {
+                            // Unresolvable / failed load: arm the undef-on-retry
+                            // hint so the re-dispatch raises undef through the
+                            // closure body's own catch machinery.
+                            self.failed_autoload = Some(missing);
+                        }
+                    }
+                    // Resume the closure body at the missed call. `resume_ip` is
+                    // that call instruction; `process.dispatch_module` was
+                    // persisted by `signal_autoload!` so the re-entered loop
+                    // restores `cur_module` to the (possibly cross-module)
+                    // callee's caller frame -- we do NOT take it here, the loop's
+                    // own entry does. The closure-body register/stack state is
+                    // preserved on `self` across the return.
+                    self.ip = resume_ip;
+                    continue;
+                }
+                other => break other,
+            }
+        };
 
         // Restore interpreter state after the recursive call.
         self.ip = saved_ip;
@@ -2282,7 +2385,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 // path no longer reaches here because exception unwinding
                 // respects the APPLY_FUN_RETURN_SENTINEL barrier (see
                 // `raise_exception`). Closures that genuinely park inside
-                // HO BIFs remain a v0.5+ concern.
+                // HO BIFs remain a v0.5+ concern. `ModuleNotLoaded` is handled
+                // by the inline-load retry above and never reaches here.
                 let atom = erly_symbols::Atom::from_utf8(
                     format!("apply_fun_interp_fault:{other:?}").as_bytes(),
                 )
@@ -2294,6 +2398,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         })
     }
+}
+
+/// Splice a freshly-loaded module into a process/ctx `module_table` snapshot
+/// (D1b). The table is an `Arc<HashMap>` shared snapshot; we clone-on-write a
+/// new map with the module added and replace the `Arc`, so the next dispatch
+/// loop iteration resolves the now-loaded module. A `None` table is left `None`
+/// (the inner loop falls back to other resolution paths).
+fn splice_module_table(
+    table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    module: Arc<DreamModule>,
+) {
+    let mut map = match table.as_ref() {
+        Some(existing) => (**existing).clone(),
+        None => std::collections::HashMap::new(),
+    };
+    map.insert(module.name.clone(), module);
+    *table = Some(Arc::new(map));
 }
 
 // ---------------------------------------------------------------------------
@@ -2688,6 +2809,69 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     continue;
                 }
                 Err(e) => return Err(e),
+            }
+        }};
+    }
+
+    // signal_autoload!(target_module, autoload_possible) -- the D1b
+    // cross-module-miss decision, factored so every miss site behaves
+    // identically. `$target` is the owned target module atom; `$can` is whether
+    // an auto-load can actually be satisfied here (a code server is reachable --
+    // the top-level scheduler loop, or the apply_fun inline-load retry):
+    //
+    //   * If a prior load for this module already failed (the `failed_autoload`
+    //     hint matches), OR no auto-load is possible here, raise a catchable
+    //     `error:undef` now (OTP `error_handler:undefined_function/3` raises
+    //     undef after a failed `code:ensure_loaded/1`).
+    //   * Otherwise persist `cur_module` into `process.dispatch_module` (so the
+    //     re-run after the load resumes in the SAME module stream, not the entry
+    //     module) and return `ModuleNotLoaded`, which the scheduler loop /
+    //     apply_fun retry fulfils by loading + re-running at `resume_ip`.
+    //
+    // Like `raise_exc!`, the undef arm may expand to `continue`, so this is only
+    // usable inside the dispatch loop body.
+    macro_rules! signal_autoload {
+        ($target:expr, $can:expr) => {{
+            let target_module = $target;
+            if !$can || process.autoload_already_failed(&target_module) {
+                raise_exc!(Exception::undef_no_interner());
+            }
+            process.dispatch_module = Some(Arc::clone(&cur_module));
+            return Err(InterpError::ModuleNotLoaded {
+                module: target_module,
+                resume_ip: process.ip,
+            });
+        }};
+    }
+
+    // tail_return!() -- pop the call stack for a TAIL exit (a tail call whose
+    // BIF/pdict result is already in X[0], or a tail dispatch that completed
+    // inline) and continue at the caller, OR return the result if the stack is
+    // empty / the popped frame is the `apply_fun` barrier sentinel.
+    //
+    // This is the tail-exit twin of the `Return` opcode arm. CRITICALLY it
+    // honours `APPLY_FUN_RETURN_SENTINEL`: a closure body invoked via
+    // `apply_fun` ends with the sentinel as its only return frame, and a closure
+    // whose final action is a TAIL call (e.g. `fun(N) -> put(k, f(N)) end`,
+    // whose `put/2` lowers to `call_ext_only`) pops that sentinel here. Without
+    // the sentinel check the sentinel's `usize::MAX` return_ip would be loaded
+    // as the next IP -> `InstructionPointerOutOfRange`. Mirrors the `Return`
+    // arm's barrier (`apply_fun` expects `Ok(X[0])` back). Expands to a
+    // `continue` or `return`, so dispatch-loop-body only.
+    macro_rules! tail_return {
+        () => {{
+            match process.call_stack.pop() {
+                Some(frame) => {
+                    if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                        return Ok(process.x_regs[0].clone());
+                    }
+                    process.ip = frame.return_ip;
+                    if let Some(caller_module) = frame.return_module {
+                        cur_module = caller_module;
+                    }
+                    continue;
+                }
+                None => return Ok(process.x_regs[0].clone()),
             }
         }};
     }
@@ -3559,35 +3743,24 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         false
                                     };
                                     if !dispatched {
-                                        // D1b auto-load hook: the module is not in the
-                                        // table -> signal the scheduler to resolve +
-                                        // load it on the code path and re-run this call
-                                        // (OTP error_handler:undefined_function/3 ->
-                                        // code:ensure_loaded/1). A module that IS loaded
-                                        // but lacks the export is a genuine undef (the
-                                        // re-applied MFA in OTP would raise undef), so
-                                        // fall through to the existing error. If the
-                                        // scheduler ALREADY tried + failed to load this
-                                        // module, raise the real undef now (breaks the
-                                        // load/retry loop; OTP error_handler raises undef
-                                        // after a failed ensure_loaded).
+                                        // D1b auto-load hook. Module absent ->
+                                        // signal a load (the scheduler, or the
+                                        // apply_fun inline retry, resolves it on
+                                        // the code path and re-runs this call: OTP
+                                        // error_handler:undefined_function/3 ->
+                                        // code:ensure_loaded/1). Module PRESENT but
+                                        // the export is missing -> a genuine
+                                        // catchable undef (OTP raises undef after a
+                                        // successful ensure_loaded when the MFA is
+                                        // not exported -- never an interpreter
+                                        // fault / VM crash). S1.
                                         if !module_present {
-                                            // Auto-load only if a code server is
-                                            // wired AND no prior load for this module
-                                            // already failed; else raise undef now.
-                                            if ctx.code_server.is_some()
-                                                && !process.autoload_already_failed(&target_module)
-                                            {
-                                                return Err(InterpError::ModuleNotLoaded {
-                                                    module: target_module,
-                                                    resume_ip: process.ip,
-                                                });
-                                            }
-                                            raise_exc!(Exception::undef_no_interner());
+                                            signal_autoload!(
+                                                target_module,
+                                                ctx.code_server.is_some()
+                                            );
                                         }
-                                        return Err(InterpError::UnsupportedInstruction {
-                                            name: "call_ext",
-                                        });
+                                        raise_exc!(Exception::undef_no_interner());
                                     }
                                 }
                             } else {
@@ -3643,19 +3816,18 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     false
                                 };
                                 if !dispatched {
-                                    // D1b auto-load hook (apply_fun re-entry path).
+                                    // D1b: this is the proc_ctx-absent dispatch
+                                    // loop -- no code server is reachable here, so
+                                    // no auto-load can be satisfied. (`apply_fun`
+                                    // with a ctx threads it into the inner loop, so
+                                    // a ctx-bearing closure body takes the ctx-path
+                                    // above; this no-ctx arm is the standalone /
+                                    // unit-test path.) Module absent -> undef;
+                                    // module present but no export -> undef (S1).
                                     if !module_present {
-                                        if process.autoload_already_failed(&target_module) {
-                                            raise_exc!(Exception::undef_no_interner());
-                                        }
-                                        return Err(InterpError::ModuleNotLoaded {
-                                            module: target_module,
-                                            resume_ip: process.ip,
-                                        });
+                                        signal_autoload!(target_module, false);
                                     }
-                                    return Err(InterpError::UnsupportedInstruction {
-                                        name: "call_ext",
-                                    });
+                                    raise_exc!(Exception::undef_no_interner());
                                 }
                             }
                         }
@@ -3735,15 +3907,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         _ => unreachable!(),
                     }
                     // Tail: pop same as Return.
-                    match process.call_stack.pop() {
-                        Some(frame) => {
-                            process.ip = frame.return_ip;
-                            if let Some(caller_module) = frame.return_module {
-                                cur_module = caller_module;
-                            }
-                        }
-                        None => return Ok(process.x_regs[0].clone()),
-                    }
+                    tail_return!();
                 } else if module_name == "erlang"
                     && func_name == "process_info"
                     && dest.arity == 2
@@ -3759,15 +3923,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // See the CallExt arm for rationale. A.9.
                     process.x_regs[0] = reply;
                     // Tail: pop same as Return.
-                    match process.call_stack.pop() {
-                        Some(frame) => {
-                            process.ip = frame.return_ip;
-                            if let Some(caller_module) = frame.return_module {
-                                cur_module = caller_module;
-                            }
-                        }
-                        None => return Ok(process.x_regs[0].clone()),
-                    }
+                    tail_return!();
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
                     // erlang:apply/2 intercept (tail-call path).
                     // Same as the CallExt version but uses the tail-call return
@@ -3946,15 +4102,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     match ac_result {
                         AcOutcome::Value(result) => {
                             process.x_regs[0] = result;
-                            match process.call_stack.pop() {
-                                Some(frame) => {
-                                    process.ip = frame.return_ip;
-                                    if let Some(cm) = frame.return_module {
-                                        cur_module = cm;
-                                    }
-                                }
-                                None => return Ok(process.x_regs[0].clone()),
-                            }
+                            tail_return!();
                         }
                         AcOutcome::Raise(exc) => {
                             raise_exc!(exc);
@@ -3984,15 +4132,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     match code_result {
                         Ok(result) => {
                             process.x_regs[0] = result;
-                            match process.call_stack.pop() {
-                                Some(frame) => {
-                                    process.ip = frame.return_ip;
-                                    if let Some(cm) = frame.return_module {
-                                        cur_module = cm;
-                                    }
-                                }
-                                None => return Ok(process.x_regs[0].clone()),
-                            }
+                            tail_return!();
                         }
                         Err(exc) => {
                             raise_exc!(exc);
@@ -4039,6 +4179,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     let trap = dreamvm_resources::async_bif::take_pending_trap();
                                     match process.call_stack.pop() {
                                         Some(frame) => {
+                                            // apply_fun barrier: a closure body whose
+                                            // final action is a tail BIF call pops the
+                                            // sentinel here -> return the result to
+                                            // apply_fun, never load the sentinel IP. A
+                                            // trap under the sentinel has no caller
+                                            // frame to resume into (same shape as the
+                                            // top-level-tail-call trap below).
+                                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                                                if trap {
+                                                    return Err(
+                                                        InterpError::UnsupportedInstruction {
+                                                            name: "trap_from_top_level_tail_call",
+                                                        },
+                                                    );
+                                                }
+                                                return Ok(process.x_regs[0].clone());
+                                            }
                                             process.ip = frame.return_ip;
                                             if let Some(cm) = frame.return_module {
                                                 cur_module = cm;
@@ -4134,15 +4291,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
-                                            match process.call_stack.pop() {
-                                                Some(frame) => {
-                                                    process.ip = frame.return_ip;
-                                                    if let Some(cm) = frame.return_module {
-                                                        cur_module = cm;
-                                                    }
-                                                }
-                                                None => return Ok(process.x_regs[0].clone()),
-                                            }
+                                            tail_return!();
                                         }
                                         Err(exc) => {
                                             raise_exc!(exc);
@@ -4166,15 +4315,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     match result {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
-                                            match process.call_stack.pop() {
-                                                Some(frame) => {
-                                                    process.ip = frame.return_ip;
-                                                    if let Some(cm) = frame.return_module {
-                                                        cur_module = cm;
-                                                    }
-                                                }
-                                                None => return Ok(process.x_regs[0].clone()),
-                                            }
+                                            tail_return!();
                                         }
                                         Err(exc) => {
                                             raise_exc!(exc);
@@ -4337,26 +4478,17 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         false
                                     };
                                     if !dispatched {
-                                        // D1b auto-load hook (tail-call). resume_ip is
-                                        // this CallExtOnly so the scheduler re-runs the
-                                        // tail call after loading the module.
+                                        // D1b auto-load hook (tail-call). resume_ip
+                                        // is this CallExtOnly so the load + re-run
+                                        // re-executes the tail call. Module present
+                                        // but no export -> catchable undef (S1).
                                         if !module_present {
-                                            // Auto-load only if a code server is
-                                            // wired AND no prior load for this module
-                                            // already failed; else raise undef now.
-                                            if ctx.code_server.is_some()
-                                                && !process.autoload_already_failed(&target_module)
-                                            {
-                                                return Err(InterpError::ModuleNotLoaded {
-                                                    module: target_module,
-                                                    resume_ip: process.ip,
-                                                });
-                                            }
-                                            raise_exc!(Exception::undef_no_interner());
+                                            signal_autoload!(
+                                                target_module,
+                                                ctx.code_server.is_some()
+                                            );
                                         }
-                                        return Err(InterpError::UnsupportedInstruction {
-                                            name: "call_ext_only",
-                                        });
+                                        raise_exc!(Exception::undef_no_interner());
                                     }
                                 }
                             } else {
@@ -4402,19 +4534,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     false
                                 };
                                 if !dispatched {
-                                    // D1b auto-load hook (apply_fun re-entry, tail call).
+                                    // D1b: proc_ctx-absent (standalone / unit-test)
+                                    // tail call -- no code server reachable, so no
+                                    // auto-load. Absent or no-export both -> undef.
                                     if !module_present {
-                                        if process.autoload_already_failed(&target_module) {
-                                            raise_exc!(Exception::undef_no_interner());
-                                        }
-                                        return Err(InterpError::ModuleNotLoaded {
-                                            module: target_module,
-                                            resume_ip: process.ip,
-                                        });
+                                        signal_autoload!(target_module, false);
                                     }
-                                    return Err(InterpError::UnsupportedInstruction {
-                                        name: "call_ext_only",
-                                    });
+                                    raise_exc!(Exception::undef_no_interner());
                                 }
                             }
                         }
@@ -5958,18 +6084,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                         } else {
                             // D1b auto-load hook (apply/3): no user module, no BIF,
-                            // no process BIF. If the scheduler can load (a code
-                            // server is wired) and has not already failed for this
-                            // module, signal it to resolve M.beam on the code path
-                            // and re-run this apply; otherwise raise undef now.
-                            let can_autoload = ctx.code_server.is_some();
-                            if can_autoload && !process.autoload_already_failed(&mod_idx) {
-                                return Err(InterpError::ModuleNotLoaded {
-                                    module: mod_idx.clone(),
-                                    resume_ip: process.ip,
-                                });
-                            }
-                            raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                            // no process BIF. Signal a load (re-running this apply
+                            // reads M/F/args from the same registers, untouched
+                            // before this early return); else undef.
+                            signal_autoload!(mod_idx.clone(), ctx.code_server.is_some());
                         }
                     } else {
                         // No proc_ctx: no code server reachable, so no auto-load is
@@ -6037,13 +6155,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             .as_ref()
                             .map(|ctx| ctx.code_server.is_some())
                             .unwrap_or(false);
-                        if can_autoload && !process.autoload_already_failed(&mod_idx) {
-                            return Err(InterpError::ModuleNotLoaded {
-                                module: mod_idx.clone(),
-                                resume_ip: process.ip,
-                            });
-                        }
-                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                        // Before the destructive Y-slot deallocate below, so the
+                        // re-run after a load re-executes the whole apply_last.
+                        signal_autoload!(mod_idx.clone(), can_autoload);
                     }
                 }
                 // Deallocate Y-slots before the tail call (for user-module case).

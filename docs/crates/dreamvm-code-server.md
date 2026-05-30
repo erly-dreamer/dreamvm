@@ -182,7 +182,34 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `error_handler:undefined_function/3` -> `code:ensure_loaded/1`. The decisive
   proof is `dreamvm-sched/tests/autoload_code_path.rs`: a caller (the only
   registered module) cross-module-calls an unloaded callee compiled with the
-  mise OTP `erlc` and on the code path; it resolves on demand and runs.
+  mise OTP `erlc` and on the code path; it resolves on demand and runs. The
+  test matrix covers EVERY dispatch path -- `CallExt`, `CallExtOnly` (tail),
+  `apply/3`, `apply_last`, and `apply_fun` (a closure body) -- so a regression
+  on any one is visible.
+  - **`apply_fun` re-entry (the non-preemptible path).** A closure body run by a
+    HO BIF (`lists:map`/`foreach`/`foldl`, supervisor child-start funs, proc_lib
+    spawns) executes in `apply_fun_inner`'s recursive `dispatch_loop` with
+    `preemptible = false` -- it CANNOT do a scheduler round-trip to satisfy a
+    `ModuleNotLoaded` signal. So `apply_fun_inner` loads the missing module
+    INLINE (the synchronous `inline_load_module`, the in-interp twin of
+    `ensure_module_loaded`), splices it into both module tables, and re-enters
+    the loop at `resume_ip` -- the closure-body register/stack state is
+    preserved on the process across the return. Before this fix the
+    `ModuleNotLoaded` signal was mis-promoted to a synthetic
+    `apply_fun_interp_fault` (the process died instead of loading).
+  - **Present-module/missing-export -> catchable `undef` (not a VM crash).** A
+    cross-module call to a LOADED module that lacks the export now raises a
+    catchable `error:undef` (OTP raises undef after a successful `ensure_loaded`
+    when the MFA is not exported), routed through the process's own catch
+    machinery -- not `InterpError::UnsupportedInstruction`, which the scheduler
+    `panic!`s on (a VM crash). D1b made this path hot: an optional-callback /
+    `function_exported`-style miss right after an auto-load.
+  - **apply_fun barrier tail-exit fix.** The `APPLY_FUN_RETURN_SENTINEL` barrier
+    was only honoured by the `Return` opcode; a closure whose final action is a
+    TAIL call (`fun(N) -> put(k, f(N)) end`, whose `put/2` lowers to
+    `call_ext_only`) popped the sentinel at a tail-pop site that loaded its
+    `usize::MAX` return_ip as the next IP. A `tail_return!` macro now centralises
+    the sentinel-aware tail pop across all tail-exit sites.
 - [x] Cluster-wide hot reload 2PC -- landed at v0.5 D2 in the separate L9 crate
   `dreamvm-code-server-cluster` (its own scope doc). That crate's `ClusterReload`
   state machine stages the candidate and, on commit, calls this crate's
