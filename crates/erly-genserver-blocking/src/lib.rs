@@ -20,9 +20,12 @@
 //! reuses it unchanged:
 //!
 //! - [`spawn_genserver`], [`dispatch_event`], and [`apply_outcome`] are
-//!   **generic over `NodeSubstrate`**. `dispatch_event` maps one
-//!   `SubstrateEvent` through the callbacks into an [`Outcome`] (no I/O);
-//!   `apply_outcome` performs the reply I/O the outcome carries via
+//!   **generic over `NodeSubstrate`**. `spawn_genserver` runs the
+//!   OTP-faithful `gen_server:init_it/6` sequence (spawn the named pid,
+//!   `G::init`, tear down via `NodeSubstrate::terminate_local` on init
+//!   failure) over the substrate. `dispatch_event` maps one `SubstrateEvent`
+//!   through the callbacks into an [`Outcome`] (no I/O); `apply_outcome`
+//!   performs the reply I/O the outcome carries via
 //!   `NodeSubstrate::reply_gen_call`.
 //! - [`run_drive_loop`] is the **concrete blocking convenience driver**: it
 //!   owns the wait (`Mailbox::recv`) against `erly-node-blocking`'s `Node`,
@@ -40,8 +43,10 @@
 
 mod callback;
 mod drive;
+mod error;
 
 pub use callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
 pub use drive::{
     ApplyResult, Outcome, apply_outcome, dispatch_event, run_drive_loop, spawn_genserver,
 };
+pub use error::GenServerError;

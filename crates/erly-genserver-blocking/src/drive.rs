@@ -4,8 +4,9 @@
 //! (ADR 0034). Three pieces compose the substrate-neutral surface a foreign
 //! driver (DREAM) reuses unchanged:
 //!
-//! - [`spawn_genserver`] -- allocate the named hosted pid + mailbox via the
-//!   substrate.
+//! - [`spawn_genserver`] -- run the OTP-faithful `gen_server:init_it/6`
+//!   sequence (spawn the named pid, `G::init`, tear down via
+//!   [`NodeSubstrate::terminate_local`] on init failure) over the substrate.
 //! - [`dispatch_event`] -- map one [`SubstrateEvent`] through the
 //!   [`GenServer`] callbacks into an [`Outcome`].
 //! - [`apply_outcome`] -- perform the reply I/O an [`Outcome`] carries and
@@ -27,6 +28,7 @@ use erly_node_substrate::{
 use erly_symbols::{Atom, Pid};
 
 use crate::callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
+use crate::error::GenServerError;
 
 /// How long the drive loop blocks waiting for a mailbox message.
 const RECV_TIMEOUT: Duration = Duration::from_millis(10);
@@ -48,35 +50,65 @@ fn try_decode_cast(term: &Term) -> Option<Term> {
     Some(els[1].clone())
 }
 
-/// Allocate a hosted gen_server pid and mailbox on the substrate.
+/// Spawn a hosted gen_server process, generic over the substrate.
 ///
-/// Allocates a fresh local pid and registers it under `name` atomically via
-/// [`NodeSubstrate::spawn_local_named`], so no peer can race a
-/// `gen_server:call` to the name before the mailbox is live. Returns the pid
-/// and its opaque mailbox handle.
+/// Runs the OTP-faithful `gen_server:init_it/6` sequence
+/// (gen_server.erl:2249-2272) over any [`NodeSubstrate`]:
 ///
-/// # Init is the caller's step (ADR 0034)
+/// 1. Allocate a fresh local pid and register it under `name` atomically via
+///    [`NodeSubstrate::spawn_local_named`], so no peer can race a
+///    `gen_server:call` to the name before the mailbox is live.
+/// 2. Call `G::init(init_args)` on the current thread. On failure, tear the
+///    process down via [`NodeSubstrate::terminate_local`] -- which unregisters
+///    the name AND frees the mailbox slot, exactly as OTP's `init_it/6` does --
+///    and return [`GenServerError::InitFailed`]. A bare `unregister` would leak
+///    one process slot per failed init under a supervisor restart loop.
+/// 3. Hand `(mailbox, state, pid)` to `thread_fn` for the consumer to drive.
 ///
-/// This allocates the substrate process only; it does **not** call `G::init`.
-/// The substrate-neutral trait owns no process-teardown operation, so the
-/// OTP-faithful "unregister the name and free the mailbox on init failure"
-/// cleanup cannot be expressed generically. The caller therefore runs
-/// `G::init(args)` itself after spawning -- producing the initial `G::State`
-/// it hands to [`run_drive_loop`] (or to its own driver) -- and decides how to
-/// tear the process down if `init` fails. A concrete-`Node` caller uses
-/// `Node::terminate_local`; a foreign substrate uses its own teardown.
+/// # Threading model
+///
+/// For the concrete-`Node` substrate, `Node` is `!Send` (`Rc<RefCell<...>>`
+/// internals), so the reply path ([`run_drive_loop`] -> `reply_gen_call`) runs
+/// on the `Node` owner's thread. Two integration patterns:
+///
+/// **Single-threaded (recommended):** run `Node::poll` and the gen_server in
+/// the same loop. Pass `&mut node` to [`run_drive_loop`] directly.
+///
+/// **Multi-threaded (deferred replies):** the worker enqueues
+/// `(envelope, reply_term)` pairs over a channel; the main thread drains it
+/// after `Node::poll` and calls `Node::reply_gen_call` (or holds a
+/// `NodeReplyHandle`).
 ///
 /// # Returns
 ///
-/// `Ok((pid, mailbox))` on success, or the substrate's typed error
-/// (`NodeError` when `S = Node`) if the pid allocation / name registration
-/// fails.
+/// The allocated `Pid` on success (`thread_fn` consumes the mailbox), or
+/// [`GenServerError`] -- `Substrate(E)` if pid allocation / name registration
+/// fails, or `InitFailed { reason }` if `G::init` returns `Err`.
 pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
     substrate: &mut S,
     name: Atom,
-) -> Result<(Pid, S::Mailbox), S::Error> {
+    init_args: Term,
+    thread_fn: impl FnOnce(S::Mailbox, G::State, Pid),
+) -> Result<Pid, GenServerError<S::Error>> {
     let options = SpawnOptions { trap_exit: false };
-    substrate.spawn_local_named(name, options)
+    let (pid, mailbox) = substrate
+        .spawn_local_named(name, options)
+        .map_err(GenServerError::Substrate)?;
+
+    let state = match G::init(init_args) {
+        Ok(s) => s,
+        Err(reason) => {
+            // OTP's gen_server:init_it/6 unregisters the name AND exits the
+            // process on init failure (gen_server.erl:2249-2272), freeing the
+            // mailbox. `terminate_local` does both: a bare `unregister` would
+            // leave the subscribed mailbox slot leaked in the substrate.
+            substrate.terminate_local(&pid);
+            return Err(GenServerError::InitFailed { reason });
+        }
+    };
+
+    thread_fn(mailbox, state, pid.clone());
+    Ok(pid)
 }
 
 /// Drive a gen_server mailbox loop to completion on a concrete `Node`.

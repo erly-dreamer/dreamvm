@@ -45,16 +45,18 @@ monitor signals to the appropriate callback. The blocking sibling of
   `SysReply<S>` (`Reply`, `Ignore`).
 - **Substrate-neutral surface (generic over `NodeSubstrate`).** A foreign
   driver (DREAM) reuses these three unchanged; only the wait differs:
-  - `spawn_genserver::<G, S: NodeSubstrate>(&mut substrate, name)
-    -> Result<(Pid, S::Mailbox), S::Error>` -- allocates a fresh local pid,
-    registers it under `name` atomically via
-    `NodeSubstrate::spawn_local_named`, and returns the pid + opaque mailbox.
-    Allocation only: it does **not** call `G::init`. The substrate-neutral
-    trait owns no process-teardown operation, so the OTP-faithful atomic
-    spawn+init+teardown (`gen_server:init_it/6`, gen_server.erl:2249-2272)
-    cannot be expressed generically. The caller runs `G::init(args)` itself
-    after spawning and decides teardown on init failure (a concrete-`Node`
-    caller uses `Node::terminate_local` to free the mailbox slot).
+  - `spawn_genserver::<G, S: NodeSubstrate>(&mut substrate, name, init_args,
+    thread_fn) -> Result<Pid, GenServerError<S::Error>>` -- the OTP-faithful
+    `gen_server:init_it/6` sequence (gen_server.erl:2249-2272) over any
+    substrate: allocate a fresh local pid registered under `name` atomically
+    via `NodeSubstrate::spawn_local_named`; call `G::init(init_args)`; on init
+    failure tear the process down via `NodeSubstrate::terminate_local` (which
+    unregisters the name AND frees the mailbox slot, so no slot leaks per
+    failed init) and return `GenServerError::InitFailed`; otherwise hand
+    `(mailbox, state, pid)` to `thread_fn` and return the `Pid`. The teardown
+    is a coarse per-lifecycle substrate op (`terminate_local`) the trait
+    provides -- the seam ADDs the op a real host forces, it does not drop the
+    OTP-faithful behavior onto callers.
   - `dispatch_event::<G>(SubstrateEvent, G::State) -> Outcome<G::State>` --
     maps one driver-fed event through the callbacks into an `Outcome`. No
     I/O, touches no substrate.
@@ -104,10 +106,11 @@ monitor signals to the appropriate callback. The blocking sibling of
   times out); consumers override to answer `sys:get_state`, `sys:get_status`,
   etc.
 - Default `terminate` is a no-op.
-- Errors: `spawn_genserver` returns the substrate's typed error (`S::Error`;
-  `NodeError` when `S = Node`). There is no crate-local error type: init
-  failure is the caller's `Result<G::State, Term>` from `G::init`, so the
-  former `GenServerError` (a `Node(NodeError)` + `InitFailed` enum) is gone.
+- `GenServerError<E>`: `Substrate(E)` (the substrate's typed error from the
+  spawn path -- `NodeError` when `S = Node` -- preserved as `#[source]`, not
+  stringified) and `InitFailed { reason: Term }` (the term `G::init` returned).
+  Generic over the substrate error so the same enum serves the blocking caller
+  (`GenServerError<NodeError>`) and any foreign substrate.
 
 ### Out of scope
 
@@ -146,10 +149,10 @@ monitor signals to the appropriate callback. The blocking sibling of
   consumer that wants `sys:get_status` output to match OTP's exact shape
   without writing the dispatch by hand.
 - **Thread ownership** (out-of-domain): `spawn_genserver` does not own or
-  spawn threads. The caller decides where the drive loop runs (current
-  thread, a dedicated worker, a thread pool) after spawning and running
-  `G::init`. This preserves the project's "the runtime is the consumer's"
-  discipline (`erly-node-blocking` owns no executor; gen_server inherits).
+  spawn threads. The consumer-supplied `thread_fn` decides where the drive
+  loop runs (current thread, a dedicated worker, a thread pool). This
+  preserves the project's "the runtime is the consumer's" discipline
+  (`erly-node-blocking` owns no executor; gen_server inherits).
 - **Automatic name unregistration on stop** (deferred-with-engineering-
   reason): when the drive loop exits via a `Stop` reply, the pid's mailbox
   closes but the registered name stays bound to the now-dead pid. Consumers
@@ -219,10 +222,11 @@ EXIT's reason through (gen_server.erl:2377-2379) -- it does not synthesise
 
 | Crate | Layer | Role |
 |-------|-------|------|
-| `erly-node-substrate` | 6 | The `NodeSubstrate` seam: `SubstrateEvent`, `GenCallEnvelope`, `SystemMessage`, `SpawnOptions`; the generic surface binds here |
+| `erly-node-substrate` | 6 | The `NodeSubstrate` seam: `SubstrateEvent`, `GenCallEnvelope`, `SystemMessage`, `SpawnOptions`, `terminate_local`; the generic surface binds here |
 | `erly-node-blocking` | 7 | Concrete `Node` for `run_drive_loop` only (the blocking driver); implements `NodeSubstrate` |
 | `erly-symbols` | 1 | `Atom`, `Pid` |
 | `erly-etf` | 2 | `Term` (reply terms, cast envelope decoding) |
+| `thiserror` | -- | `GenServerError<E>` derive |
 
 Dev: `erly-node-substrate-spike` -- `StubSubstrate` (foreign-scheduler
 substrate) for the cross-substrate test proving the callback model runs
@@ -249,18 +253,23 @@ adapter; genuine Node + mailbox + dist connection):
 - `sys_suspend_replies_bare_ok` / `sys_get_status_replies_status_term_unwrapped`
   / `sys_get_state_replies_single_ok_wrap` -- per-command sys reply shape,
   no spurious `{ok, _}` wrap.
-- `failed_init_caller_frees_mailbox_slot` -- the relocated init-failure
-  contract (ADR 0034): `spawn_genserver` allocates, the caller runs
-  `G::init`, and on failure calls `Node::terminate_local` to free the
-  mailbox slot (the seam has no generic teardown op).
+- `failed_init_frees_mailbox_slot` -- `spawn_genserver`'s own OTP-faithful
+  init-failure teardown: on `G::init -> Err` it surfaces
+  `GenServerError::InitFailed` and calls `NodeSubstrate::terminate_local`,
+  freeing the mailbox slot (subscribed-pid count returns to baseline; name
+  unregistered) -- not just an `unregister` that would leak the slot.
 
-`tests/cross_substrate.rs` -- the seam payoff:
+`tests/cross_substrate.rs` -- the seam payoff (the gen_server model runs on
+a foreign substrate via the spike's `StubSubstrate`, no `Node`, no I/O):
 
-- `counter_runs_on_foreign_stub_substrate` -- a `Counter` `GenServer` runs
-  through the generic `dispatch_event` + `apply_outcome` surface over the
-  spike's foreign `StubSubstrate` (no `Node`, no I/O), and the stub records
-  the `reply_gen_call` ops the callback model emitted. Proves the gen_server
-  callback model is substrate-neutral.
+- `counter_runs_on_foreign_stub_substrate` -- `spawn_genserver` runs the
+  full spawn+init sequence, then a `Counter` `GenServer` is driven through
+  the generic `dispatch_event` + `apply_outcome` surface; the stub records
+  the `reply_gen_call` ops the callback model emitted, and `terminate_local`
+  frees the process slot. Proves the model is substrate-neutral.
+- `failing_init_frees_slot_on_foreign_substrate` -- `spawn_genserver`'s
+  init-failure teardown is substrate-neutral too: on `G::init -> Err` it
+  calls `NodeSubstrate::terminate_local`, freeing the stub's process slot.
 
 Live differential testing against real OTP gen_server peers is provided by
 composition into higher-level integration tests.

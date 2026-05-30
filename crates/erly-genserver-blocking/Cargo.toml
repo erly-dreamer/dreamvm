@@ -18,6 +18,7 @@ erly-node-substrate = { path = "../erly-node-substrate" }
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
 
 [dev-dependencies]
 erly-node-substrate-spike = { path = "../erly-node-substrate-spike" }

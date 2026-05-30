@@ -9,8 +9,8 @@
 
 use erly_etf::Term;
 use erly_genserver_blocking::{
-    ApplyResult, CallReply, CastReply, GenServer, InfoReply, apply_outcome, dispatch_event,
-    spawn_genserver,
+    ApplyResult, CallReply, CastReply, GenServer, GenServerError, InfoReply, apply_outcome,
+    dispatch_event, spawn_genserver,
 };
 use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
 use erly_node_substrate_spike::{StubSubstrate, StubSubstrateOp};
@@ -90,19 +90,27 @@ fn step<S: NodeSubstrate>(substrate: &mut S, event: SubstrateEvent, state: i64) 
     }
 }
 
-/// The whole point: the gen_server callback model (dispatch_event +
-/// apply_outcome) runs over the foreign `StubSubstrate`, and the reply the
-/// callback produced is recorded by the stub.
+/// The whole point: the gen_server callback model (`spawn_genserver` ->
+/// `dispatch_event` + `apply_outcome`) runs over the foreign `StubSubstrate`,
+/// and the reply the callback produced is recorded by the stub.
 #[test]
 fn counter_runs_on_foreign_stub_substrate() {
     let mut stub = StubSubstrate::new("host@stub");
 
-    // Spawn the hosted process on the foreign substrate (no Node, no I/O).
-    let (_pid, _mailbox) =
-        spawn_genserver::<Counter, StubSubstrate>(&mut stub, atom("counter")).expect("spawn");
-
-    // Caller-side init (the seam relocates init out of spawn_genserver).
-    let mut state = Counter::init(Term::Nil).expect("init");
+    // Run the OTP-faithful spawn+init sequence on the foreign substrate (no
+    // Node, no I/O). thread_fn hands back the post-init state and the hosted
+    // pid; here the test drives the loop itself afterwards.
+    let mut captured: Option<(i64, Pid)> = None;
+    let pid = spawn_genserver::<Counter, StubSubstrate>(
+        &mut stub,
+        atom("counter"),
+        Term::Nil,
+        |_mailbox, state, pid| captured = Some((state, pid)),
+    )
+    .expect("spawn");
+    let (mut state, hosted_pid) = captured.expect("thread_fn ran with the initial state");
+    assert_eq!(hosted_pid, pid);
+    assert!(stub.is_live(&pid), "the hosted process is in the table");
 
     // Feed driver events through the generic dispatch + apply path.
     state = step(&mut stub, gen_call(add(5)), state);
@@ -131,6 +139,65 @@ fn counter_runs_on_foreign_stub_substrate() {
             Term::SmallInteger(7u8),
         ],
         "the foreign substrate received the running totals the callback replied"
+    );
+
+    // terminate_local is callable on the foreign substrate and frees the slot.
+    stub.terminate_local(&pid);
+    assert!(
+        !stub.is_live(&pid),
+        "terminate_local removes the hosted process from the foreign table"
+    );
+}
+
+/// `spawn_genserver` runs the OTP-faithful init-failure teardown over a foreign
+/// substrate too: on `G::init` -> `Err`, it calls
+/// `NodeSubstrate::terminate_local`, which frees the stub's process slot. This
+/// proves the restored teardown is substrate-neutral, not Node-specific.
+#[test]
+fn failing_init_frees_slot_on_foreign_substrate() {
+    struct Doomed;
+    impl GenServer for Doomed {
+        type State = ();
+        fn init(_args: Term) -> Result<Self::State, Term> {
+            Err(Term::Atom(atom("no_config")))
+        }
+        fn handle_call(state: Self::State, _e: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Reply {
+                reply_term: Term::Nil,
+                state,
+            }
+        }
+        fn handle_cast(state: Self::State, _m: Term) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+        fn handle_info(state: Self::State, _m: Term) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    let mut stub = StubSubstrate::new("host@stub");
+    let baseline = stub.live_count();
+
+    let result = spawn_genserver::<Doomed, StubSubstrate>(
+        &mut stub,
+        atom("doomed"),
+        Term::Nil,
+        |_mailbox, _state, _pid| panic!("thread_fn must not run when init fails"),
+    );
+
+    assert!(
+        matches!(&result, Err(GenServerError::InitFailed { reason }) if *reason == Term::Atom(atom("no_config"))),
+        "init failure surfaces as InitFailed; got {result:?}"
+    );
+    assert_eq!(
+        stub.live_count(),
+        baseline,
+        "spawn_genserver freed the foreign substrate's process slot on init failure"
+    );
+    assert_eq!(
+        stub.whereis(&atom("doomed")),
+        None,
+        "spawn_genserver left the name unregistered on the foreign substrate"
     );
 }
 
