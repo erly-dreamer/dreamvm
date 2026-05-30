@@ -84,12 +84,24 @@ today -- tokio waits on `erly-node-tokio`'s impl):
   (`is_process_alive` + `is_local_pid`) -- the OTP `global:where/1` liveness gate
   and the `send` local/remote routing, neither composable from existing ops nor
   derivable from a host-owned self pid (the global host holds none).
-- `erly-erpc-host-blocking` -- NEXT (last blocking host); takes the trait bound,
-  `with_node(&mut Node, ...)` -> `with_substrate(&mut impl NodeSubstrate, ...)`,
-  using the settled recipe. May force a fresh trait / `SubstrateEvent` extension
-  (it has a `SpawnHandler` + worker-pool drive loop -- watch for spawn / reply
-  surface gaps); record any in the `erly-node-substrate` scope doc with the host
-  that drove it.
+- `erly-erpc-host-blocking` -- NEXT (last blocking host), but **NOT a
+  recipe-retrofit**: it is coupled to the entire inbound `SPAWN_REQUEST`
+  subsystem (synchronous `SpawnHandler` install, `SpawnRequest` /
+  `SpawnResponse` / `SpawnRequestHandle`, `NodeEvent::SpawnRequestDeferred`,
+  `reply_spawn_request`), none of which is on the seam. Making it generic needs
+  a new spawn-request sub-protocol on the seam + an architecture change to
+  `erly-node-blocking` (synchronous-callback model -> event model). **The design
+  is settled and recorded** in `docs/crates/erly-erpc-host-blocking.md`
+  ("Substrate seam retrofit -- design"): lift `SpawnMfa` / `SpawnOpts` /
+  `SpawnRequest` / `SpawnResponse` to `erly-node-substrate`, add
+  `SubstrateEvent::SpawnRequest` + a `reply_spawn_request(&Ref, SpawnResponse)`
+  op, make the node auto-defer spawn requests to events and remove the public
+  `SpawnHandler` API, then rewrite the host event-driven + generic over `S`. It
+  is a focused, ADR-worthy multi-step chunk (est. node-blocking spawn-dispatch
+  rewrite + ~440-line host rewrite + stub/cross_substrate/realotp updates); do
+  not bundle it with other work. De-risked: `erly-node-tokio` does not implement
+  `NodeSubstrate` yet, so the blocking retrofit does not touch the tokio
+  siblings (additive trait changes). Pick this up as the next chunk.
 
 The tokio hosts wait on `erly-node-tokio` implementing `NodeSubstrate`
 (its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the

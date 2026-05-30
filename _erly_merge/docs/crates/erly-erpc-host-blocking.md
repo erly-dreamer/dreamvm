@@ -15,11 +15,19 @@
 > concrete type. Pre-1.0 there is no backcompat cost to doing this right
 > now. See ADR 0034.
 >
-> **Retrofit (already-built crate).** This host already landed bound to a
-> concrete Node. It is one of the already-built hosts ADR 0034 names for
-> re-targeting onto `NodeSubstrate` as part of the Wave-5-prerequisite
-> seam work; the re-target is mechanical (lift the `&Node` calls onto
-> `&mut impl NodeSubstrate`) and must land before the `ready` flip.
+> **Retrofit -- NOT mechanical; design settled, implementation queued.** Unlike
+> the four hosts retrofitted before it (genserver / supervisor / pg / global),
+> this host is coupled to the entire inbound `SPAWN_REQUEST` subsystem, none of
+> which is on the seam: a synchronous `SpawnHandler` installed at `NodeConfig`
+> time, `SpawnRequest` / `SpawnResponse` / `SpawnRequestHandle` /
+> `SpawnDecision`, `NodeEvent::SpawnRequestDeferred`, and
+> `NodeReplyHandle::reply_spawn_request`. Its `build()` returns a concrete
+> `Box<dyn SpawnHandler>`. Making it substrate-generic requires a new
+> spawn-request sub-protocol on the seam AND an architecture change to
+> `erly-node-blocking` (synchronous-callback model -> event model). The settled
+> design is in **"Substrate seam retrofit -- design"** below; it is a focused,
+> ADR-worthy chunk, not a recipe-retrofit, and must land before the `ready`
+> flip.
 
 **Purpose:** Local `erpc` participant hosted by `erly-node-blocking`. An
 `ErpcHost` intercepts inbound `SPAWN_REQUEST` dist messages whose MFA is
@@ -176,6 +184,85 @@ inbound `SPAWN_REQUEST` carries the monitor flag, and on exit emits a remote
 test asserts the full round-trip: a real OTP-issued `erpc:call/4` observes the
 handler's return value (not merely that the host decoded and drained the
 request). Verified live against the `mise.toml`-pinned toolchain.
+
+---
+
+## Substrate seam retrofit -- design (ADR 0034 follow-on)
+
+**Status: design settled, implementation queued.** This is the load-bearing
+analysis for the retrofit; it is not yet built.
+
+### Why this host is different
+
+The four hosts retrofitted before it call only coarse, already-present
+`NodeSubstrate` ops (spawn / send / monitor / exit / register / reply) plus, at
+most, two small additions (gen_server's `SysCall` + `terminate_local`; global's
+`is_process_alive` + `is_local_pid`). erpc-host is coupled to an entire
+**inbound sub-protocol** the seam does not model: the node receives a
+`SPAWN_REQUEST`, calls a **synchronous** `SpawnHandler` (installed at
+`NodeConfig` time) that returns `SpawnDecision::Reply | Defer`, then -- on defer
+-- surfaces `NodeEvent::SpawnRequestDeferred` for the drive loop to reply via
+`NodeReplyHandle::reply_spawn_request`. A foreign substrate (DREAM) has no
+`NodeConfig::spawn_handler`, so a half-generic host (concrete install + generic
+drive loop) would not actually serve DREAM. The whole inbound path must cross
+the seam.
+
+### Decision: event-based spawn-request seam
+
+The inbound spawn request becomes a driver-fed event; the host handles it in its
+event loop and replies via a substrate op. This unifies the awkward
+synchronous-callback-plus-deferred-event split into one event-driven flow, and
+is the only model that serves blocking + tokio + DREAM from one host
+implementation.
+
+**Seam additions (`erly-node-substrate`; additive -- only `erly-node-blocking`
+implements the trait today, so no other impl breaks):**
+- Lift the value types `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse`
+  from `erly-node-blocking` into `erly-node-substrate`, re-exported by
+  `erly-node-blocking` (the `SendTarget` precedent, ADR 0034 Open Question 1).
+  The install/reply machinery (`SpawnHandler`, `SpawnDecision`,
+  `SpawnRequestHandle`, `DeferredReply`) does **not** lift -- it is node-internal.
+- Add `SubstrateEvent::SpawnRequest { request: SpawnRequest }`.
+- Add the trait op
+  `reply_spawn_request(&mut self, request_ref: &Ref, response: SpawnResponse) -> Result<(), Self::Error>`,
+  keyed by the request ref (the substrate owns the deferred-slot lookup; the
+  host holds no `SpawnRequestHandle`).
+
+**`erly-node-blocking` architecture change:** replace the synchronous
+`SpawnHandler` install with the event model. The node auto-defers every inbound
+`SPAWN_REQUEST`, stashes the `SpawnRequestHandle` keyed by `request.ref_`, and
+surfaces `NodeEvent::SpawnRequest { request }` (bridged to
+`SubstrateEvent::SpawnRequest`). `Node::reply_spawn_request(ref, response)` looks
+up the stashed handle and replies. The drop-guard auto-refuse for un-replied
+requests is preserved (un-replied at teardown -> `system_limit` refuse). The
+public `SpawnHandler` / `SpawnDecision` trait+enum are **removed** -- pre-1.0,
+erpc-host is the only real consumer (every other `spawn_handler` reference in
+the workspace is `NodeConfig { spawn_handler: None, .. }`).
+
+**erpc-host rewrite:** `build(handler_fn, worker_threads) -> Self` (no longer
+returns a `Box<dyn SpawnHandler>`; nothing to install -- the host is now driven
+purely by events). The decode+decide logic moves out of `ErpcSpawnHandler` into
+`handle_event::<S: NodeSubstrate>(&mut S, SubstrateEvent::SpawnRequest)`: refuse
+a non-`erpc:execute_call/4` MFA via `reply_spawn_request(ref, Refused)`, else
+alloc a pid (`local_pid`), reply `Accepted { pid }`, and dispatch to the pool.
+`drain_results(&mut S)` delivers via `substrate.exit`. `ErpcHostError<E>` goes
+generic over the substrate error. The crossbeam worker pool is unchanged.
+
+**Tokio reconciliation (separate future chunk):** `erly-node-tokio` does not
+implement `NodeSubstrate` yet, and `erly-erpc-host-tokio` uses
+`erly-node-tokio`'s own spawn API -- so this blocking retrofit does not touch
+the tokio siblings. When `erly-node-tokio` implements `NodeSubstrate`, it adopts
+the same event model.
+
+**ADR:** the inbound-spawn-request-over-the-seam sub-protocol plus the
+`SpawnHandler` -> event architecture change earn an ADR amendment (extend
+ADR 0034, or a new ADR), recorded when the chunk is implemented.
+
+**Scope estimate:** 4 value types lifted, 1 `SubstrateEvent` variant, 1 reply
+op, an `erly-node-blocking` spawn-dispatch rewrite (remove `SpawnHandler`,
+auto-defer + reply-by-ref), the erpc-host rewrite (~440 lines), and stub +
+`cross_substrate` + `realotp` test updates. A focused multi-step chunk; do not
+bundle with other work.
 
 ---
 
