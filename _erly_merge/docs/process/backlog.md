@@ -39,8 +39,10 @@ this doc becomes a graveyard.
   scenarios as a reusable conformance battery (the executable spec of
   `NodeSubstrate`) so DREAM can drive it against its own impl post-v0.5, and
   graduate it out of the `-spike` crate. NB: a sibling differential guards
-  DRIFT, not SHARED bugs (see the `Node::exit` bug below) -- the ADR-0008 OTP
-  oracle is still required.
+  DRIFT, not SHARED bugs -- the now-fixed `Node::exit` `normal`-kill bug was
+  one such (both nodes agreed on the wrong answer; only the OTP rule/oracle
+  caught it), so the ADR-0008 OTP oracle is still required alongside the
+  differential.
 
 - **Status-accuracy + readiness fleet pass.** Three facets of one
   workspace-wide concern: (a) several crates carry `Status: anticipated`
@@ -152,28 +154,6 @@ this doc becomes a graveyard.
   the deleted handler install.
 
 ## Known bugs (latent)
-
-- **`Node::exit` exit-reason gaps -- two distinct bugs, OTP-source-verified**
-  (`bif.c::send_exit_signal_bif`:1751 `exit2_suicide` +
-  `erl_proc_sig_queue.c`:4758-4769). The local-pid branch of `NodeCore::exit`
-  switches only on `trap_exit`:
-  - **`kill` (tokio-only -- a DRIFT bug).** `erly-node-tokio`'s `Node::exit`
-    (core.rs:816-840) does NOT bypass `trap_exit` for `kill` (untrappable) and
-    does NOT rewrite `kill` -> `killed`. `erly-node-blocking`'s
-    `dispatch_exit_to_local` and tokio's OWN `deliver_inbound_exit` both handle
-    it -- so tokio's local exit diverges from its inbound exit and the sibling.
-    A cross-substrate differential catches this.
-  - **`normal` to a non-trapping process (BOTH nodes -- a SHARED bug).**
-    `exit(Pid, normal)` to a non-trapping process that is not the sender is
-    IGNORED in OTP (`normal_kills` set only for self-exit, `c_p->common.id ==
-    id`). Both `erly-node-tokio`'s `Node::exit` AND `erly-node-blocking`'s
-    `dispatch_exit_to_local` (`from_link=false`) wrongly KILL it; only tokio's
-    `deliver_inbound_exit` ignores it. Both siblings agree on the wrong answer,
-    so the cross-substrate differential PASSES -- only an OTP oracle catches it.
-  Both latent (erpc sends tuple reasons, never `kill`/`normal`). **Fix:** route
-  all local exit-signal delivery through one helper with the full
-  kill/normal/trap rules (tokio's `deliver_inbound_exit` logic, parameterised
-  by `from`); apply to both nodes. Failing realotp probe first.
 
 - **`erly-erldist-tokio` `SendNetTickFailed` gap.** The tokio dist transport
   emits only `NetTickTimeout` + `ConnectionClosed`; it never emits
