@@ -1,0 +1,59 @@
+# erly-file-host-blocking
+
+**Status:** ready candidate. Thin blocking-runtime bridge over
+`erly-file-host-core`. See `docs/crates/erly-file-host-core.md` for the
+full behaviour, scope, and design notes.
+
+**Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
+`erly-file-host-core` (8) and `erly-node-blocking` (7); also depends on
+`erly-node-substrate` (6) for `SubstrateEvent`.
+
+**Dependencies:** `erly-file-host-core` (the host machinery), `erly-node-blocking`
+(concrete `Node` and `Mailbox` types), `erly-node-substrate` (`SubstrateEvent`).
+
+## What this crate is
+
+`erly-file-host-blocking` is a thin convenience layer. It provides:
+
+- A concrete **`FileHost` type alias** over
+  `erly_file_host_core::FileHost<erly_node_blocking::Mailbox>`, hiding the
+  mailbox type parameter from consumers.
+- A **`handle_mailbox_event`** helper that lifts a blocking
+  [`MailboxEvent`] into a [`SubstrateEvent`] (via the existing
+  `From<MailboxEvent>` impl in `erly-node-blocking`) and dispatches it to
+  [`FileHost::handle_event`].
+- Re-exports of `FileHostConfig`, `FileHostError`, and `FileRoot` from
+  `erly-file-host-core`.
+
+## Blocking-node gen_call delivery path
+
+`erly-node-blocking` pre-decodes inbound `'$gen_call'` wire messages and
+delivers them as structured `MailboxEvent::GenCall` to subscribed mailboxes
+(via `dispatch_reg_send` / `dispatch_send_message` in the poll loop). The
+bridge's `handle_mailbox_event` converts `GenCall` events to
+`SubstrateEvent::GenCall` via `From<MailboxEvent>` and dispatches.
+
+**Local-send path:** `Node::send(LocalName, msg)` bypasses `dispatch_reg_send`
+and delivers a raw `MailboxEvent::Message` to the local mailbox. The bridge
+ignores non-GenCall events (they produce no reply, matching OTP's
+`gen_server` default clause). The gen_call detection path only fires for
+network-received dist messages; local `send` is not the production code path
+for `file_server_2` -- requests arrive from OTP peers over dist connections.
+
+## Reply path
+
+`reply_gen_call` on `erly-node-blocking` routes via the dist peer registry.
+For a local caller pid (same node, no peer connection), the reply is silently
+dropped -- correct blocking-node behaviour; a real OTP peer receives the
+reply over a dist connection. Wire-shape correctness of the reply encoding is
+covered by `erly-file-host-core`'s round-trip tests (which use
+`StubSubstrate` to capture the reply term directly).
+
+## Out of scope
+
+Everything in `erly-file-host-core`'s Out of scope section applies here.
+Additionally:
+
+- The `spawn_blocking` file-I/O offload (deferred-with-trigger) lands in
+  `erly-file-host-tokio`, not here. See Open question 2 in
+  `erly-file-host-core.md`.

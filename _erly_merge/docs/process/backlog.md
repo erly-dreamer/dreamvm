@@ -76,6 +76,24 @@ this doc becomes a graveyard.
   accepted shape is intentional duplication with a disambiguated name. Public
   -API rename; workspace-tested; pre-1.0 churn is free.
 
+- **Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>`.**
+  `erly-node-blocking` decodes inbound `'$gen_call'` into a structured
+  `MailboxEvent::GenCall { envelope }` before delivery and ships
+  `From<MailboxEvent> for SubstrateEvent`. `erly-node-tokio` does neither: its
+  `MailboxEvent` has no `GenCall` variant, so inbound gen_calls arrive as raw
+  `MailboxEvent::Message` and every substrate-generic gen_call host on tokio
+  must re-decode with `decode_gen_call` (today `erly-file-host-tokio`; next the
+  `erly-genserver` / `erly-supervisor-host` tokio retrofits). **Decision:** give
+  the tokio node the structured `MailboxEvent::GenCall` (+ `SysCall`) variant
+  and the `From<MailboxEvent> for SubstrateEvent` bridge, mirroring the blocking
+  node, so the bridges stop re-decoding. Surfaced by the `erly-file-host`
+  buildout; detail in `by-design.md` ("Why does `erly-file-host`'s tokio bridge
+  decode gen_calls itself..."). **Trigger:** the next tokio gen_call host, or
+  the cross-substrate differential extending to gen_call delivery. NB: erly-node
+  gen_call hosting is dist-peer-only by design (local-caller replies drop); that
+  asymmetry is intentional (hosts serve peers; DREAM does local delivery in its
+  own `NodeSubstrate`), not part of this item.
+
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture** (ADR 0030):
   adapter `waker()` + per-peer thread + remove `tick` + add `with_peer` /
   `fan_out` / `poll_events` / `shutdown`. Consumer migration affects

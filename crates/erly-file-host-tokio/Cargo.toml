@@ -1,0 +1,23 @@
+[package]
+name = "erly-file-host-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local file-server host for erly-node-tokio: serves prim_file / file_server_2 requests against a sandbox FileRoot. Thin tokio-runtime bridge over erly-file-host-core; decodes inbound gen_calls and drives the host through the node's NodeSubstrateGuard."
+
+# Layer 8: same-layer DAG (ADR 0009) -- depends on erly-file-host-core (8),
+# erly-node-tokio (7), and erly-node-substrate (6). See
+# docs/crates/erly-file-host-tokio.md.
+
+[dependencies]
+erly-file-host-core = { path = "../erly-file-host-core" }
+erly-node-tokio = { path = "../erly-node-tokio" }
+erly-node-substrate = { path = "../erly-node-substrate" }
+
+[dev-dependencies]
+erly-file = { path = "../erly-file" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -1,0 +1,22 @@
+[package]
+name = "erly-file-host-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local file-server host for erly-node-blocking: serves prim_file / file_server_2 requests against a sandbox FileRoot. Thin blocking-runtime bridge over erly-file-host-core."
+
+# Layer 8: same-layer DAG (ADR 0009) -- depends on erly-file-host-core (8)
+# and erly-node-blocking (7). See docs/crates/erly-file-host-blocking.md.
+
+[dependencies]
+erly-file-host-core = { path = "../erly-file-host-core" }
+erly-node-blocking = { path = "../erly-node-blocking" }
+erly-node-substrate = { path = "../erly-node-substrate" }
+
+[dev-dependencies]
+erly-file = { path = "../erly-file" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+tempfile = { workspace = true }

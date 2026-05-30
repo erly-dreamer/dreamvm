@@ -859,6 +859,60 @@ code is next touched. DREAM does not share them either (its own
 pid generator, per-process link sets), so even that dedup is a
 two-sibling tidy-up, not an architectural move.
 
+## Why is `erly-file-host`'s `FileHost` parameterized by the mailbox type, not the substrate?
+
+A substrate-generic host that owns a registered named pid
+(`file_server_2`) must hold that pid's mailbox to receive inbound
+gen_calls. The obvious shape is `FileHost<S: NodeSubstrate>`
+storing `S::Mailbox` -- and that is exactly what the ADR-0034
+de-risking spike's `EchoHost<S>` does. But that shape is
+**blocking-only**: `erly-node-tokio` implements `NodeSubstrate`
+on a *transient* `NodeSubstrateGuard<'a>` (a lock guard
+re-acquired per drive iteration, ADR 0035), so
+`FileHost<NodeSubstrateGuard<'a>>` would be bound to a single
+lock acquisition's lifetime and could never persist across the
+loop. `FileHost` is therefore parameterized by the **mailbox type
+`M`** (which carries no lifetime: `Mailbox` for blocking,
+`AsyncMailbox` for tokio, `()` for a foreign stub); the
+substrate-touching methods (`with_substrate`, `handle_event`)
+stay generic over any `S: NodeSubstrate<Mailbox = M>` acquired
+transiently at call time. This is the pattern **every**
+mailbox-owning substrate-generic host must use -- the future
+`erly-genserver` / `erly-supervisor-host` tokio retrofits will
+hit the same wall. (erpc-host sidesteps it only because it owns
+no per-host mailbox: it consumes node-level
+`NodeEvent::SpawnRequest`, not a registered pid's gen_calls.) The
+spike's stored-`S::Mailbox` shape was never validated against the
+tokio guard, so it is not a counter-example.
+
+## Why does `erly-file-host`'s tokio bridge decode gen_calls itself while the blocking bridge does not?
+
+`erly-node-blocking` decodes inbound `'$gen_call'` wire messages
+into a structured `MailboxEvent::GenCall { envelope }` before they
+reach the mailbox, and ships `From<MailboxEvent> for
+SubstrateEvent`. `erly-node-tokio` does **neither**: its
+`MailboxEvent` has no `GenCall` variant, and inbound `'$gen_call'`
+arrives as a raw `MailboxEvent::Message(term)`. So
+`erly-file-host-blocking` lifts events via `SubstrateEvent::from`,
+while `erly-file-host-tokio` calls `erly_node_tokio::decode_gen_call`
+on the raw term itself. The asymmetry is a tokio-node maturity
+gap (file-host-tokio is the first substrate-generic *gen_call*
+host on tokio; erpc-host-tokio only needed `SpawnRequest`), not a
+file-host choice -- a backlog item proposes giving the tokio node
+the structured `MailboxEvent::GenCall` + `From` impl so all tokio
+gen_call hosts stop re-decoding. Relatedly, **erly-node gen_call
+hosting is dist-peer-only by design**: `reply_gen_call` routes a
+reply solely through the peer registry (a local caller's reply
+drops), and a local `node.send` to a registered name delivers as
+`Message`, not `GenCall`. The host model is "remote peers call
+us, we reply over dist"; a runtime whose *own local* processes
+call `file_server_2` (DREAM) implements `NodeSubstrate` itself and
+does local delivery there. A consequence for tests: the bridge
+crates' integration tests can only assert wiring / registration /
+delivery-to-host, never observe a reply locally -- reply
+correctness is pinned at `erly-file-host-core` via the
+`StubSubstrate` capture + `erly-file` codec round-trip.
+
 ## Why is `erly-cluster-fanout::partition_view` snapshot-based, not subscription-based?
 
 OTP exposes `net_kernel:monitor_nodes/1` for live partition

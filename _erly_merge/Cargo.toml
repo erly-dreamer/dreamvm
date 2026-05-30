@@ -80,6 +80,8 @@ members = [
     "crates/erly-net-kernel-host-blocking",
     "crates/erly-net-kernel-host-tokio",
     "crates/erly-file-host-core",
+    "crates/erly-file-host-blocking",
+    "crates/erly-file-host-tokio",
     "crates/erly-persistent-term",
     "crates/erly-persistent-term-blocking",
     "crates/erly-persistent-term-tokio",

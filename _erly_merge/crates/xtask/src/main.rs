@@ -2392,6 +2392,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // erly-node-substrate (6) + erly-file (4); the runtime crates depend
         // on -core (same-layer DAG, ADR 0009) + their node (7).
         ("erly-file-host-core", 8),
+        ("erly-file-host-blocking", 8),
+        ("erly-file-host-tokio", 8),
         // Layer 9: applications.
     ];
     entries.iter().copied().collect()

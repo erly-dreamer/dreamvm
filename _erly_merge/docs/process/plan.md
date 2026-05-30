@@ -42,62 +42,77 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`erly-file-host` (DREAM-v0.5 critical-path unblocker).** With the
-`erly-node-tokio` seam validation landed (see *Last completed*), the foundational
-seam assumption the whole host tier rests on is de-risked, and `erly-file-host`
-is the remaining erly-side prep for DREAM's v0.5.
-
-- **`erly-file-host`.** The local `prim_file` / `file_server` host pairing
-  `erly-file`'s codec -- the near-term unblocker for DREAM's
-  `application:load/1` -> `file:consult` (DREAM Phase 1 consumes it). Real
-  `std::fs` I/O at the host tier (allowed per ADR 0028, like `erly-pg-host`'s
-  network I/O). Scope doc: `docs/crates/erly-file-host.md`. DoD: a host that
-  serves `read_file` / `read_file_info` / `list_dir` / `consult`-shaped reads
-  against a `FileRoot`, driven from the node loop.
+**Cross-substrate behavioural differential (top design follow-up).** With the
+`erly-file-host` family landed (see *Last completed*) the erly-side DREAM-v0.5
+prep is done, and the top-ranked backlog item is the conformance battery that
+guards `erly-node-blocking` / `erly-node-tokio` / DREAM against drift. The OTP
+exit/link/monitor/trap_exit rules cannot be shared across the three substrates
+(the effects-core extraction was researched and DECLINED -- see `by-design.md`),
+so a differential is the only guard. DoD: extend the spike's `differential.rs`
+(today identity/registry ops over blocking + stub) to
+exit/link/monitor/terminate, add the tokio node as a subject, author the
+scenarios as a reusable conformance battery (the executable spec of
+`NodeSubstrate`), and graduate it out of `-spike`. Forcing function: the
+`normal`-from-link drift bug shipped and was caught only by review. Full
+framing in `backlog.md`. (Not yet started -- pulled into *Now* at the
+`erly-file-host` chunk boundary.)
 
 ## Up next
 
-`erly-file-host` (*Now*) is the last erly-side prep for DREAM's v0.5; once it
-lands, DREAM resumes (its Phase 0 needs no erly-prep; Phase 1 consumes
-`erly-file-host`). The Rust-OTP-service host fleet (`genserver` /
-`supervisor-host` / `erly-app-control`, on `NodeSubstrate`) is the post-v0.5
-Rust-path work, sequenced later in the wave plan.
+Two items the `erly-file-host` work teed up, both in `backlog.md`:
 
-Past `erly-file-host`, "work on what's next" reverts to erly's own roadmap.
-The queued candidates -- the cross-substrate differential, the wave buildout,
-the status-accuracy fleet pass, the latent `Node::exit` bug, per-crate
-deferrals -- live in `backlog.md`, prioritised there. Pull the top-ranked item
-that fits the moment into *Now* when `erly-file-host` reaches DoD.
+- **Status-accuracy + readiness fleet pass** (existing top-of-backlog item),
+  now including the three new `erly-file-host-{core,blocking,tokio}` crates:
+  they are built + tested + reviewed but carry `Status: anticipated`, with the
+  ADR-0008 differential oracle **deferred** (real-OTP-as-client host harness
+  not landed; round-trip vs the `erly-file` codec pins the wire shape in the
+  interim, the ADR-0016 host-crate analogue). The ready-flip needs the
+  ADR-0005 readiness-checklist walk + a deliberate sign-off on the
+  deferred-oracle carve-out -- folded into the fleet pass, not done ad hoc.
+- **Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>`**
+  (new). `erly-node-tokio` delivers inbound `'$gen_call'` as a raw `Message`
+  with no structured event, so every substrate-generic gen_call host on tokio
+  (file-host today; genserver / supervisor-host next) must re-decode with
+  `decode_gen_call`. Mirroring the blocking node's structured gen_call event
+  removes the duplication. Detail in `backlog.md`.
+
+The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
+`erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
+sequenced later in the wave plan.
 
 ## Last completed
 
-**`erly-node-tokio` implements `NodeSubstrate` -- the seam's unproven half
-validated.** The `Arc<tokio::sync::Mutex<NodeCore>>` async node now implements
-the sync `NodeSubstrate` trait via a `NodeSubstrateGuard` returned by
-`Node::substrate().await`: the consumer's drive loop awaits the lock, then calls
-the synchronous trait ops on the guard -- the `await` lives in the driver, never
-behind a trait method. **The seam held unchanged: no op resisted the
-non-blocking shape, and the async node forced NO new trait or `SubstrateEvent`
-surface.** That is the validation that mattered -- the whole host tier's premise
-("one sync trait serves blocking AND tokio AND BYO") is now proven on a real
-async node, not just the blocking node plus a stub. The tokio node adopted the
-event model (ADR 0035): inbound `SPAWN_REQUEST`s auto-defer and surface as
-`NodeEvent::SpawnRequest`, answered via `Node::reply_spawn_request`; the public
-`SpawnHandler` / `SpawnDecision` / `NodeReplyHandle` / `NodeConfig::spawn_handler`
-were deleted. Value types (`SendTarget`, gen_call, `Spawn*`) un-forked onto
-`erly-node-substrate`. The local link subsystem (`LinkRegistry` + `link` /
-`unlink` + EXIT propagation to linked locals, with the OTP `normal`-from-link
-rule) and `terminate_local` landed to satisfy the trait; outbound `Link` /
-`UnlinkId` wire-send stays deferred, consistent with the existing outbound
-`MonitorP` deferral. `erly-erpc-host-tokio` was retrofitted generic over the
-trait (mirroring `erly-erpc-host-blocking`): `build(handler_fn)` returns just the
-host, the async handler dispatches via `tokio::spawn`, and the realotp
-differential drives it through the guard against live OTP `erpc:call/4`. A direct
-`NodeSubstrate` contract test drives a real tokio `Node` through the trait
-surface. Detail in the git log + the per-crate scope docs + the ADR 0035 tokio
-note. Follow-ups it surfaced (the cross-substrate differential, the `Node::exit`
-exit-reason bug, the declined effects-core) are in `backlog.md` and
-`by-design.md`.
+**`erly-file-host` family -- the local file-server host (DREAM-v0.5 prep
+done).** Three crates: `erly-file-host-core` (the substrate-generic
+`FileHost<M>` + `std::fs` handlers + request routing + reply encoding +
+`FileRoot` / `FileHostConfig` / `FileHostError`), `erly-file-host-blocking`,
+and `erly-file-host-tokio` (thin runtime bridges). The host registers
+`file_server_2`, routes inbound `SubstrateEvent::GenCall` envelopes for the
+non-streaming `prim_file` / `file_server_2` request set, serves them against a
+sandbox `FileRoot`, and replies through the substrate -- the server side OTP
+needs to boot an app (`application:load` -> `prim_consult` ->
+`erl_prim_loader:read_file`). Generic over `NodeSubstrate` (ADR 0034); DREAM
+consumes `-core` directly. **First `-host-core` in the fleet** (justified: no
+runtime-divergent dispatch + DREAM needs a node-agnostic crate; ADR 0031).
+
+Two design findings, both in `by-design.md`: (1) `FileHost` is parameterized by
+the **mailbox type `M`**, not the substrate `S` -- storing `S::Mailbox` would
+bind the host to the tokio node's transient `NodeSubstrateGuard<'a>` lifetime;
+this is the pattern every mailbox-owning substrate-generic host must use (the
+spike's `EchoHost<S>` shape is blocking-only). (2) erly-node gen_call hosting is
+**dist-peer-only** (`reply_gen_call` routes solely to peers; a local caller's
+reply drops), and the tokio node lacks a structured `MailboxEvent::GenCall`, so
+the tokio bridge decodes `'$gen_call'` itself -- a tokio-node gap queued in
+*Up next*. Fidelity: the host serves the `prim_file` layer, so `#file_info{}`
+times are **posix integers** (no calendar conversion -- that is `file.erl`'s
+client-side job), which round-trips cleanly through the `erly-file` codec.
+`write_file_info` / `altname` reply `{error, enotsup}` (answered, not dropped,
+so a `gen_server:call` peer never hangs); streaming `{open, ...}` / `{copy, ...}`
+deferred. Differential oracle deferred (real-OTP-as-client harness pending);
+round-trip vs the codec pins the wire shape. Fresh-eyes review caught two
+hung-peer blockers (the enotsup answers) + the mailbox/orphan-pid/enotempty
+fixes; all folded in. Status-flip to `ready` pending the fleet-pass walk
+(*Up next*).
 
 ## Recent discoveries
 
