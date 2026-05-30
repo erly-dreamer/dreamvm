@@ -772,13 +772,36 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
                 pt.awaiting = Some(AwaitingChild {
                     idx,
                     pid,
-                    mon_ref,
+                    mon_ref: mon_ref.clone(),
                     shutdown,
                     id,
                     escalated: false,
                 });
             }
+            // If this child's DOWN was already buffered -- it crashed on its own
+            // before the sequence reached it (e.g. two near-simultaneous failures
+            // under `one_for_all`: the second child's `MonitorDown` arrives and is
+            // buffered while we await the first) -- consume it now. The buffered
+            // DOWN lives in `pending_redispatch`, NOT the substrate, so awaiting a
+            // fresh one would block the blocking driver forever (the node will not
+            // re-deliver a monitor DOWN). This advance recurses through the
+            // remaining buffered DOWNs; depth is bounded by child count.
+            if let Some(reason) = self.take_buffered_down(&mon_ref) {
+                return self.advance_termination(substrate, reason);
+            }
             return Ok(());
+        }
+    }
+
+    /// Remove and return the exit reason of a buffered `MonitorDown` matching
+    /// `mon_ref`, if one is queued in `pending_redispatch`.
+    fn take_buffered_down(&mut self, mon_ref: &Ref) -> Option<Term> {
+        let pos = self.pending_redispatch.iter().position(
+            |e| matches!(e, SubstrateEvent::MonitorDown { ref_, .. } if ref_ == mon_ref),
+        )?;
+        match self.pending_redispatch.remove(pos) {
+            SubstrateEvent::MonitorDown { reason, .. } => Some(reason),
+            _ => unreachable!("position matched a MonitorDown"),
         }
     }
 

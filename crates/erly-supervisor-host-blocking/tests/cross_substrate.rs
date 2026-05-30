@@ -238,3 +238,105 @@ fn terminate_child_escalation_over_foreign_substrate() {
         "terminate_child removed the entry over the foreign substrate"
     );
 }
+
+/// Regression: a sibling that crashes during a group-restart termination window
+/// (its `MonitorDown` buffered before the sequence reaches it) must not strand
+/// the sequence. Each real DOWN is delivered exactly once -- the blocking driver
+/// cannot re-synthesise a buffered one from `pending_await`, so a stranded
+/// buffered DOWN would hang `drive_pending` forever. The fix: `pump_next`
+/// consumes a matching buffered DOWN instead of awaiting a fresh one.
+///
+/// This is the two-near-simultaneous-failures-under-`one_for_all` scenario, the
+/// strategy's core reason to exist.
+#[test]
+fn buffered_sibling_down_does_not_strand_group_restart() {
+    let mut stub = StubSubstrate::new("sup@stub");
+    let mut sup = SupervisorHost::with_substrate(&mut stub, RestartStrategy::OneForAll, 10, 60)
+        .expect("supervisor spawns on the foreign substrate");
+
+    let starts = Arc::new(Mutex::new(0u32));
+    let pid_a = sup
+        .start_child(
+            &mut stub,
+            spec("a", Arc::clone(&starts), Shutdown::BrutalKill),
+        )
+        .expect("start a");
+    let pid_b = sup
+        .start_child(
+            &mut stub,
+            spec("b", Arc::clone(&starts), Shutdown::BrutalKill),
+        )
+        .expect("start b");
+    sup.start_child(
+        &mut stub,
+        spec("c", Arc::clone(&starts), Shutdown::BrutalKill),
+    )
+    .expect("start c");
+    let _ = sup.take_events();
+
+    // Capture B's monitor ref so its DOWN can be fed out of order.
+    let ref_b = stub.monitor_ref(&pid_b).expect("b is monitored");
+
+    // A fails -> one_for_all terminates the alive siblings in reverse start
+    // order [C, B]; the supervisor awaits C first.
+    sup.handle_event(
+        &mut stub,
+        SubstrateEvent::Exit {
+            from: pid_a,
+            reason: atom_term("crash"),
+        },
+    )
+    .expect("handle A's exit");
+    let awaited = sup.pending_await().expect("a sibling is awaited");
+    assert_ne!(
+        awaited.mon_ref, ref_b,
+        "C is awaited first; B is the buffered case"
+    );
+
+    // B *also* crashes now (near-simultaneous failure): its DOWN arrives while C
+    // is awaited, so it is buffered onto pending_redispatch.
+    sup.handle_event(
+        &mut stub,
+        SubstrateEvent::MonitorDown {
+            ref_: ref_b.clone(),
+            target: Term::Pid(pid_b),
+            reason: atom_term("killed"),
+        },
+    )
+    .expect("buffer B's DOWN");
+    assert!(
+        sup.has_pending_termination(),
+        "still terminating; B's DOWN was buffered, not the awaited one"
+    );
+
+    // Feed ONLY the currently-awaited child's DOWN (C), exactly once. The
+    // blocking driver could not re-synthesise B's DOWN -- it lives in the buffer,
+    // not the substrate.
+    let awaited_c = sup.pending_await().expect("still awaiting C");
+    sup.handle_event(
+        &mut stub,
+        SubstrateEvent::MonitorDown {
+            ref_: awaited_c.mon_ref,
+            target: Term::Pid(awaited_c.pid),
+            reason: atom_term("killed"),
+        },
+    )
+    .expect("handle C's DOWN");
+
+    // The fix: advancing to B consumed its buffered DOWN; the sequence completed
+    // with no re-feed. Pre-fix, B stays awaited forever (the driver would hang).
+    assert!(
+        !sup.has_pending_termination(),
+        "buffered sibling DOWN must not strand the group restart"
+    );
+    assert_eq!(
+        sup.count_children().active,
+        3,
+        "all three children restarted"
+    );
+    assert_eq!(
+        *starts.lock().unwrap(),
+        6,
+        "every child's start_fn re-ran (3 initial + 3 restart)"
+    );
+}

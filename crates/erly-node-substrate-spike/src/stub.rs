@@ -91,6 +91,11 @@ pub struct StubSubstrate {
     next_id: u32,
     names: HashMap<Atom, Pid>,
     live: HashSet<Pid>,
+    /// The latest monitor ref assigned to each monitored target pid. Lets a
+    /// foreign-driver test feed a ref-precise `MonitorDown` for a pid it did not
+    /// allocate the ref for (the host allocates the ref internally via
+    /// `monitor`). Keyed by target pid; the most recent `monitor` call wins.
+    monitors: HashMap<Pid, Ref>,
     log: StubReplyHandle,
 }
 
@@ -102,8 +107,18 @@ impl StubSubstrate {
             next_id: 1,
             names: HashMap::new(),
             live: HashSet::new(),
+            monitors: HashMap::new(),
             log: StubReplyHandle::default(),
         }
+    }
+
+    /// The latest monitor ref the host assigned when monitoring `pid`, if any.
+    ///
+    /// A foreign-driver test uses this to synthesise a `MonitorDown` carrying the
+    /// exact ref the host expects -- the host allocates the ref inside `monitor`,
+    /// so without this the test cannot feed the precise DOWN for a given child.
+    pub fn monitor_ref(&self, pid: &Pid) -> Option<Ref> {
+        self.monitors.get(pid).cloned()
     }
 
     /// The recorded outbound operations, for test assertions.
@@ -196,8 +211,12 @@ impl NodeSubstrate for StubSubstrate {
         Ok(())
     }
 
-    fn monitor(&mut self, _from: Pid, _target: MonitorTarget) -> Result<Ref, Self::Error> {
-        Ok(self.alloc_ref())
+    fn monitor(&mut self, _from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
+        let ref_ = self.alloc_ref();
+        if let MonitorTarget::Pid(pid) = &target {
+            self.monitors.insert(pid.clone(), ref_.clone());
+        }
+        Ok(ref_)
     }
 
     fn demonitor(&mut self, _from: Pid, _ref_: Ref) -> Result<(), Self::Error> {

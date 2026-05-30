@@ -286,9 +286,11 @@ This is a trait-definition crate; its correctness is exercised by its
 implementors and the de-risking spike (ADR 0034):
 
 - **The spike's minimal foreign-scheduler stub** -- an in-memory
-  `NodeSubstrate` impl with a process table and a recorded op log (the
-  DREAM shape in miniature) -- lives in `erly-node-substrate-spike` as the
-  canonical "BYO-runtime" reference impl. One trivial gen_server host
+  `NodeSubstrate` impl with a process table, a recorded op log, and a
+  target-pid -> monitor-ref map (`monitor_ref`, so a foreign-driver test can
+  feed a ref-precise `MonitorDown` for a child whose ref the host allocated
+  internally) -- the DREAM shape in miniature, lives in
+  `erly-node-substrate-spike` as the canonical "BYO-runtime" reference impl. One trivial gen_server host
   (`EchoHost`) driven by both that stub and `erly-node-blocking`'s real
   impl, unchanged, proves the abstraction
   (`erly-node-substrate-spike/tests/cross_substrate.rs`). The

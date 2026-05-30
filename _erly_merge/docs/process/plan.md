@@ -181,14 +181,6 @@ roadmap (the carried-forward follow-ups + the wave buildout).
 ### Discovered follow-ups (investigate; pursue if they improve the design)
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
 Per-crate detail lands in the relevant scope doc when each is picked up.
-- **`erly-supervisor-host-blocking` buffered-then-re-terminated hang
-  (pre-existing).** Surfaced by the ADR-0034 retrofit's fresh-eyes review: a
-  sibling self-crashing inside a group-restart termination window can hang the
-  blocking driver (its DOWN buffers, then `pump_next` awaits a DOWN that never
-  re-delivers). Pre-existing (the old `restart_all` had it); narrow trigger;
-  fix direction + reasoning in the scope doc's "Known latent issue". Bundle with
-  the differential-oracle must-build (the oracle would also expose the
-  `ShutdownError` clean-reason simplification noted there).
 - **`erly-erpc-host-blocking` pool-death observability.** If all worker
   threads die, the host accepts + refuses forever with no signal;
   `JoinHandle`s are never observed. Investigate a health / closed signal.

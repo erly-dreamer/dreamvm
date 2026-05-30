@@ -181,26 +181,6 @@ only match on `Ok(())`.
   fires is shown as running until the event is processed -- same trade-off
   OTP makes).
 
-### Known latent issue (deferred, pre-existing)
-
-- **Buffered-then-re-terminated child can hang the blocking driver.** If a
-  child *later* in a group-restart termination sequence self-crashes (its real
-  `MonitorDown` arrives and is buffered to `pending_redispatch`) *before*
-  `pump_next` reaches it, then when `pump_next` sets it as the awaited child it
-  sends a fresh `exit` (a no-op against the already-dead pid) and `drive_pending`
-  blocks waiting for a second `MonitorDown` the node will never re-deliver --
-  the DOWN is sitting in `pending_redispatch`, not the mailbox. Narrow trigger
-  (a sibling self-crashing inside the group-restart window) and **pre-existing**
-  (the pre-ADR-0034 `restart_all` / `wait_for_target_down` had the identical
-  structure and the identical latent hang); the retrofit preserved it
-  faithfully rather than introducing it. *Fix direction (substrate-neutral):* in
-  `pump_next`, after setting the awaited child, first consume a matching
-  `MonitorDown` already in `pending_redispatch` (advance immediately) instead of
-  unconditionally waiting on the substrate. Deferred with a real engineering
-  reason: a correct fix needs a focused failing test that reproduces the precise
-  buffer-then-advance interleaving, which is its own work-unit, not part of the
-  seam retrofit's DoD. Surfaced by the retrofit's fresh-eyes review.
-
 ### Must build before ready
 
 These are in-domain OTP supervisor behaviours that a tool builder
@@ -335,6 +315,16 @@ the sequence completes, not inline, so `children` indices stay stable across an
 in-progress group restart. A replayed DOWN may itself begin a new termination;
 the driver loops until the queue drains.
 
+One subtlety the buffering creates: a child *later* in a group-restart sequence
+can crash on its own (its `MonitorDown` buffered) *before* the sequence reaches
+it -- the two-near-simultaneous-failures-under-`one_for_all` case. When
+`pump_next` then sets that child as the awaited one, it first checks
+`pending_redispatch` for a buffered `MonitorDown` matching the child's monitor
+ref (`take_buffered_down`) and consumes it immediately, rather than waiting on
+the substrate for a DOWN that will never be re-delivered (the buffered one lives
+in `pending_redispatch`, not the mailbox). Without this the blocking driver
+would hang. Covered by `buffered_sibling_down_does_not_strand_group_restart`.
+
 ### Monitor vs link for child tracking
 
 The supervisor uses the substrate's `monitor` (not `link`) to detect child
@@ -461,17 +451,12 @@ synchronous-shutdown state machine driven over the spike's foreign
 exercises a full `one_for_all` group restart (multi-child sequential termination
 + deferred restart) by feeding each awaited DOWN from `pending_await()`;
 `terminate_child_escalation_over_foreign_substrate` exercises
-`request_terminate_child` + `escalate_in_flight` + DOWN-driven completion. This
-is the validation the trivial `EchoHost` spike could not give -- the host logic
-runs byte-identical over `Node` and a foreign scheduler.
-
-When the differential oracle is built, two known simplifications need OTP
-cross-checking: (a) the `ShutdownError` clean-reason set
-(`killed | normal | shutdown | {shutdown,_}`) is accepted unconditionally,
-whereas OTP's `shutdown/1` (`supervisor.erl:1609-1657`) gates
-`normal`/`shutdown`/`{shutdown,_}` on `not is_permanent(Child)` and
-discriminates by shutdown-type; (b) the buffered-then-re-terminated latent hang
-above. Both predate the seam retrofit.
+`request_terminate_child` + `escalate_in_flight` + DOWN-driven completion;
+`buffered_sibling_down_does_not_strand_group_restart` is the regression test for
+the two-near-simultaneous-failures buffered-DOWN case (each real DOWN fed exactly
+once, asserting `pump_next` consumes the buffered one rather than stranding the
+sequence). This is the validation the trivial `EchoHost` spike could not give --
+the host logic runs byte-identical over `Node` and a foreign scheduler.
 
 Differential oracle against OTP `supervisor` is a must-build-before-ready
 item alongside the event-surface work (ADR 0008 applies to a
