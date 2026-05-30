@@ -4,11 +4,15 @@
 //! messages and calls the sink.
 //!
 //! Coverage:
-//! - `with_node` allocates a pid, registers group_leader.
+//! - `with_substrate` allocates a pid, registers group_leader.
 //! - `handle_mailbox_event` with a `put_chars` message calls the sink.
 //! - `handle_mailbox_event` with a non-io_request message is a no-op.
 //! - Double registration fails with AlreadyRegistered.
 //! - Binary-encoded text is decoded correctly.
+//! - Deep iolists (nested charlist/binary) decoded as chardata.
+//! - 2-tuple {put_chars, Binary} with latin1 bytes decoded.
+//! - shutdown deregisters group_leader; second with_substrate succeeds.
+//! - Recognizable io_request with unrecognized Req gets {error,request}.
 
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +22,7 @@ use erly_node_tokio::{
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
-use erly_io_host_tokio::{IoHost, IoRequest, IoSink};
+use erly_io_host_tokio::{IoHost, IoRequest, IoSink, handle_mailbox_event};
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -208,10 +212,13 @@ impl IoSink for SeenSink {
 }
 
 #[tokio::test]
-async fn with_node_registers_group_leader() {
+async fn with_substrate_registers_group_leader() {
     let node = test_node();
     let sink = CollectSink::default();
-    let io = IoHost::with_node(&node, sink).await.expect("host start");
+    let io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let gl_atom = Atom::from_utf8(b"group_leader").unwrap();
     let registered = node.whereis(&gl_atom).await;
     assert_eq!(registered.as_ref(), Some(io.pid()));
@@ -222,10 +229,15 @@ async fn put_chars_binary_decoded_and_dispatched() {
     let node = test_node();
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
 
     let event = io_request_msg(put_chars_binary("hello tokio"));
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     let received = texts.lock().unwrap();
     assert_eq!(received.as_slice(), &["hello tokio"]);
@@ -235,11 +247,16 @@ async fn put_chars_binary_decoded_and_dispatched() {
 async fn supported_put_chars_replies_ok() {
     let node = test_node();
     let sink = CollectSink::default();
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), put_chars_binary("ok"));
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, ok_term());
 }
@@ -249,11 +266,16 @@ async fn supported_formatted_put_chars_replies_ok() {
     let node = test_node();
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), put_chars_format("formatted"));
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, ok_term());
     assert_eq!(texts.lock().unwrap().as_slice(), &["formatted"]);
@@ -264,11 +286,16 @@ async fn unsupported_top_level_request_replies_error_request() {
     let node = test_node();
     let sink = SeenSink::default();
     let seen = Arc::clone(&sink.seen);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), put_ansi_request());
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, error_request_term());
     assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
@@ -279,11 +306,16 @@ async fn p_directive_format_put_chars_replies_ok() {
     let node = test_node();
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), put_chars_p_format());
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, ok_term());
     assert_eq!(texts.lock().unwrap().as_slice(), &["rendered_atom"]);
@@ -294,11 +326,16 @@ async fn write_mfa_put_chars_replies_ok() {
     let node = test_node();
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), put_chars_write_mfa());
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, ok_term());
     assert_eq!(texts.lock().unwrap().as_slice(), &["{1,two}"]);
@@ -309,12 +346,17 @@ async fn unsupported_nested_request_replies_error_request() {
     let node = test_node();
     let sink = SeenSink::default();
     let seen = Arc::clone(&sink.seen);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let batch = requests_batch(vec![put_chars_binary("x"), put_ansi_request()]);
     let event = io_request_msg_from(from, mref.clone(), batch);
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, error_request_term());
     assert_eq!(seen.lock().unwrap().as_slice(), &["requests"]);
@@ -325,11 +367,16 @@ async fn malformed_requests_batch_replies_error_request() {
     let node = test_node();
     let sink = SeenSink::default();
     let seen = Arc::clone(&sink.seen);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), malformed_requests_batch());
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, error_request_term());
     assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
@@ -340,10 +387,15 @@ async fn non_io_request_message_is_no_op() {
     let node = test_node();
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
 
     let event = MailboxEvent::Message(Term::Atom(atom("not_an_io_request")));
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     let received = texts.lock().unwrap();
     assert_eq!(received.len(), 0);
@@ -354,8 +406,14 @@ async fn double_registration_fails() {
     let node = test_node();
     let sink1 = CollectSink::default();
     let sink2 = CollectSink::default();
-    let _io1 = IoHost::with_node(&node, sink1).await.expect("first host");
-    let result = IoHost::with_node(&node, sink2).await;
+    let _io1 = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink1).expect("first host")
+    };
+    let result = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink2)
+    };
     assert!(result.is_err(), "second IoHost should fail");
 }
 
@@ -409,11 +467,16 @@ async fn nested_charlist_put_chars_decoded() {
     let node = test_node();
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), nested_charlist_put_chars());
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, ok_term());
     assert_eq!(texts.lock().unwrap().as_slice(), &["hello world"]);
@@ -424,11 +487,16 @@ async fn deeply_nested_charlist_put_chars_decoded() {
     let node = test_node();
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), deeply_nested_charlist_put_chars());
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, ok_term());
     assert_eq!(texts.lock().unwrap().as_slice(), &["line1\nnested deep"]);
@@ -439,9 +507,10 @@ async fn deeply_nested_charlist_put_chars_decoded() {
 // -----------------------------------------------------------------------
 
 /// 2-tuple backward-compat shape with a binary whose bytes include 0xFC
-/// (U+00FC LATIN SMALL LETTER U WITH DIAERESIS, "ü").
+/// (U+00FC LATIN SMALL LETTER U WITH DIAERESIS, "u with diaeresis").
 fn bc_put_chars_latin1() -> Term {
-    // 0xFC is latin1 codepoint 252 = ü; invalid as UTF-8 (would need 0xC3 0xBC)
+    // 0xFC is latin1 codepoint 252 = u-diaeresis; invalid as UTF-8
+    // (would need 0xC3 0xBC)
     Term::Tuple(vec![
         Term::Atom(atom("put_chars")),
         Term::Binary(vec![0x68, 0x65, 0x6C, 0x6C, 0x6F, 0xFC]),
@@ -453,38 +522,53 @@ async fn bc_latin1_binary_decoded_as_latin1() {
     let node = test_node();
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     let event = io_request_msg_from(from, mref.clone(), bc_put_chars_latin1());
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     assert_reply(&mut mailbox, &mref, ok_term());
-    // 0x68 0x65 0x6C 0x6C 0x6F = "hello", 0xFC = ü
+    // 0x68 0x65 0x6C 0x6C 0x6F = "hello", 0xFC = u-diaeresis (U+00FC)
     assert_eq!(texts.lock().unwrap().as_slice(), &["hello\u{00FC}"]);
 }
 
 // -----------------------------------------------------------------------
-// F-0006: shutdown deregisters group_leader; second with_node succeeds
+// F-0006: shutdown deregisters group_leader; second with_substrate succeeds
 // -----------------------------------------------------------------------
 
 #[tokio::test]
 async fn shutdown_deregisters_and_allows_second_host() {
     let node = test_node();
     let sink1 = CollectSink::default();
-    let io1 = IoHost::with_node(&node, sink1).await.expect("first host");
+    let io1 = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink1).expect("first host")
+    };
     // Before shutdown, second registration should fail.
     let sink_probe = CollectSink::default();
-    assert!(
-        IoHost::with_node(&node, sink_probe).await.is_err(),
-        "pre-shutdown second host should fail"
-    );
+    {
+        let mut sub = node.substrate().await;
+        assert!(
+            IoHost::with_substrate(&mut sub, sink_probe).is_err(),
+            "pre-shutdown second host should fail"
+        );
+    }
     // After shutdown, a fresh host should succeed.
-    io1.shutdown(&node).await.expect("shutdown");
+    {
+        let mut sub = node.substrate().await;
+        io1.shutdown(&mut sub).expect("shutdown");
+    }
     let sink2 = CollectSink::default();
-    let _io2 = IoHost::with_node(&node, sink2)
-        .await
-        .expect("second host after shutdown");
+    let _io2 = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink2).expect("second host after shutdown")
+    };
 }
 
 // -----------------------------------------------------------------------
@@ -503,13 +587,18 @@ async fn unrecognized_io_request_req_replies_error_request() {
     let node = test_node();
     let sink = SeenSink::default();
     let seen = Arc::clone(&sink.seen);
-    let mut io = IoHost::with_node(&node, sink).await.expect("host start");
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
     // The envelope IS a valid {io_request, From(pid), MRef(ref), Req} but Req
     // is unrecognized -- the host must reply {error, request}, not drop it.
     let event = io_request_msg_from(from, mref.clone(), unrecognized_req_term());
-    io.handle_mailbox_event(event, &node).await.expect("handle");
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
 
     // Must have sent {io_reply, MRef, {error, request}} -- not silently dropped.
     assert_reply(&mut mailbox, &mref, error_request_term());
