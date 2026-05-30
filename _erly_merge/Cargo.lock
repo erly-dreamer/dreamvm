@@ -1649,6 +1649,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-io-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-io-lib",
+ "erly-node-substrate",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-io-host-tokio"
 version = "0.0.0"
 dependencies = [
