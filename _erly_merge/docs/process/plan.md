@@ -34,47 +34,52 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**OTP-29 final validation pass.** The concrete OTP-29 compatibility
-work is now in review / proof mode rather than feature-build mode.
-Review the unmerged commits against the scope docs and the
-`~/erly-otp-29/` research notes, address any fresh-eyes findings,
-then run `just preflight` before committing the final validation
-chunk. `just preflight-matrix` remains the release-readiness gate
-and should run before cutting an erly release.
+**`NodeSubstrate` seam + de-risking spike (ADR 0034; first DREAM-prep
+item).** Land the seam BEFORE the first OTP-service host so the host
+fleet is generic-over-the-substrate from day one (no retrofit-onto-a-
+frozen-fleet cost). Scope of this chunk, in order:
+
+1. New sans-io trait crate `erly-node-substrate` (layer 6, below the
+   Node crates at 7) holding the `NodeSubstrate` trait + associated
+   types (`Mailbox`, `ReplyHandle`, `Error`) + the owned value types
+   (`SendTarget`, `LinkTarget`, `GenCallEnvelope`) lifted from
+   `erly-node-blocking` and re-exported there (avoid the identity fork,
+   ADR 0004 spirit). Trait signatures finalized against the *real*
+   `erly-node-blocking` `impl Node` surface, not the scope-doc sketch.
+2. `impl NodeSubstrate for Node` on `erly-node-blocking` -- thin; most
+   ops already exist. `spawn_local` / `spawn_local_named` are the new
+   Node-API additions; `start_timer` / `cancel_timer` are deferred to
+   the first host that needs them per Open Q3 (the spike's gen_server
+   does not exercise timers).
+3. The de-risking spike: one trivial gen_server host (init, one
+   `handle_call`, reply) driven *unchanged* by both (a)
+   `erly-node-blocking`'s real impl and (b) a minimal foreign-scheduler
+   stub (in-memory process table + fed-in event queue -- the DREAM shape
+   in miniature). One host loop on both substrates = abstraction proven.
 
 Definition of done for this chunk:
-- Fresh review has no unaddressed correctness findings for the
-  tokio inbound / deferred-spawn / erpc-host work.
-- Scope docs and `docs/design/02-roadmap.md` do not claim stale
-  blockers or stale next steps.
-- `just preflight` is green. Run `just preflight-matrix` before
-  release, since it is the release-readiness gate.
+- `erly-node-substrate` ships with a scope-doc-accurate trait, doc-tests
+  pinning the non-blocking / sync shape, and the foreign-scheduler stub
+  reference impl.
+- `erly-node-blocking` implements the trait; `spawn_local` /
+  `spawn_local_named` exist on the Node surface.
+- The spike's single gen_server host loop runs against both substrates,
+  proving the seam (or surfaces an op that resists the non-blocking
+  shape -- revisit the seam before committing the fleet).
+- `just preflight` green. Open Qs (Mailbox shape, value-type home, timer
+  placement) resolved in the scope doc as the spike settles them.
+
+Retrofit of the already-built hosts onto the trait
+(`erly-genserver-blocking`, `erly-supervisor-host-blocking`,
+`erly-pg-host-*`, `erly-global-host-*`, `erly-erpc-host-*`) is the
+follow-on chunk after the spike validates the seam. Also reconcile
+DREAM-consumed crates' Status (see the status-drift discovery below).
 
 ## Up next
 
-The next active work once OTP-29 validation lands. This is the
-erly-side prep that unblocks DREAM resuming against settled assumptions.
+The next active work once the seam lands. This is the erly-side prep
+that unblocks DREAM resuming against settled assumptions.
 
-- **`NodeSubstrate` seam + de-risking spike (ADR 0034; first DREAM-prep
-  item).** Land the seam BEFORE the first OTP-service host: (1) the new
-  sans-io trait crate `erly-node-substrate` (layer 6) holding
-  `NodeSubstrate` + associated types + the `SendTarget` /
-  `GenCallEnvelope` value types; (2) `impl NodeSubstrate for Node` on
-  `erly-node-blocking` (thin -- most operations already exist;
-  `spawn_local`/`spawn_local_named` and `start_timer`/`cancel_timer` are
-  the new/promoted Node-API additions); (3) the spike -- one trivial
-  gen_server host driven, unchanged, by both `erly-node-blocking` and a
-  minimal foreign-scheduler stub (in-memory process table + fed-in event
-  queue). One host loop on both substrates = abstraction proven; if the
-  spike surfaces an op that resists the non-blocking shape, revisit the
-  seam before the host fleet commits. Then retrofit the already-built
-  hosts onto the trait. Docs primed:
-  `docs/decisions/0034-node-substrate-seam.md`,
-  `docs/crates/erly-node-substrate.md`, `erly-file-host.md`,
-  `erly-app-control.md`; anti-relapse threaded into every host scope doc
-  + `concurrency-buildout-plan.md` (Waves 4.7 / 4.8) +
-  `02-roadmap.md`. Also reconcile DREAM-consumed crates' Status (see the
-  status-drift discovery below).
 - **`erly-file-host` (second DREAM-prep item; after the seam).** The
   local `prim_file` / `file_server` host pairing `erly-file`'s codec --
   the near-term unblocker for DREAM's `application:load/1` ->
@@ -148,33 +153,12 @@ roadmap (the carried-forward follow-ups + the wave buildout).
   node-blocking-hosted pid and expects an inbound peer exit to
   fire `DOWN`.
 
-### Discovered follow-ups (2026-05-29 sweep -- investigate; pursue if they improve the design)
-- **plan.md prune owed (doc-hygiene).** This file is ~450 lines vs its
-  self-declared <=250 budget (loop.md anti-rot). The 2026-05-29
-  discovered-follow-ups block below is the prune target -- resolved /
-  routed items should move to their scope-doc homes. Not done on the
-  NodeSubstrate-priming branch; tracked here for a dedicated prune pass.
+### Discovered follow-ups (investigate; pursue if they improve the design)
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
-Work them alongside the next findings batch. Per-crate detail lands in the
-relevant scope doc when each is picked up.
-- ~~**`erly-erpc-host-tokio` empty error-stack (CONFIRMED bug).**
-  `build_error_term` emits `{Ref, error, Reason, []}`; OTP `trim_stack`
-  minimum is `[{M, F, A, []}]` (the F-0004 fix already landed in the
-  `-blocking` sibling but was never swept to tokio -- only its blocking
-  findings file was audited). Mirror the fix: thread the called MFA, emit
-  the one-frame stack, and add the error/panic-path test the success-only
-  realotp test misses.~~ Resolved: `fix(erly-erpc-host-tokio): thread ErpcCall into build_error_term for OTP-faithful stack`.
+Per-crate detail lands in the relevant scope doc when each is picked up.
 - **`erly-erpc-host-blocking` pool-death observability.** If all worker
   threads die, the host accepts + refuses forever with no signal;
   `JoinHandle`s are never observed. Investigate a health / closed signal.
-- ~~**`Node` local-pid liveness primitive -- BLOCKING DONE; tokio remains.**
-  `erly-node-blocking` now exposes `Node::is_local_pid` (creation-aware) and
-  `Node::is_process_alive` (local -> mailbox-subscription; remote -> true),
-  wired into `erly-global-host-blocking`'s `whereis_name`/`send`. The tokio
-  half is open: `erly-node-tokio` needs the async equivalent (`.lock().await`
-  on the `Arc<Mutex<NodeCore>>`), which would close supervisor-host-tokio
-  F-0003 -- weigh against the async `count_children` API-break cost recorded
-  in that decline.~~ Resolved: `feat(erly-node-tokio): add creation-aware local-pid liveness`.
 - **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
   `write` renderer exists, sweep for hand-rolled partial term-formatters
   (crashdump / trace / profiler output) that could delegate; pursue only
@@ -348,17 +332,17 @@ sweep above).
 
 ## Last completed
 
-**Async deferred spawn and refusal cleanup.** `erly-node-tokio`
-routes inbound `SPAWN_REQUEST` messages to `SpawnHandler`, supports
-`SpawnDecision::Defer`, exposes `NodeReplyHandle`, sends
-`SPAWN_REPLY` with link / monitor flags, and emits remote monitor
-exit signals for accepted spawned pids. `erly-erpc-host-tokio`
-now defers real `erpc:execute_call/4` requests, runs handler
-futures on tokio tasks, catches handler panics as
-`{Ref, error, erpc_panic, []}`, and is proven by a real OTP
-`erpc:call/4` integration test. The blocking accept-refusal path
-also preserves `None` instead of fabricating `unknown@unknown`
-when the peer name is unavailable.
+**OTP-29 final validation pass.** The fifth audit-findings batch
+(childspec c_seq init bodies, system-info non_neg_integer BigInt flags,
+dialect NewFun / nil-true-false / `#Reference` rendering, elixir-dbgi/spec
+declaration-order type vars, config vm.args `build_args_from_string`
+tokeniser, erl-rewrite sys_coverage fidelity, release typed error sources,
+project mix.exs/rebar.config sniffer fixes, etf/file BigInt POSIX
+timestamps, xtask mise-routed oracle generation, core-erlang test
+sentinels) is fully landed on main; every OTP/Elixir citation was
+re-verified against source at integration. `just preflight` is green
+end-to-end (94.6s, all xtask gates incl. roadmap-status / deferrals /
+scope-docs / badrpc). The findings backlog is empty.
 
 ### Other active threads (parked behind the buildout)
 
