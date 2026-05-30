@@ -104,15 +104,24 @@ this doc becomes a graveyard.
   - **Generic (done):** `erly-erpc-host-{blocking,tokio}`,
     `erly-pg-host-blocking`, `erly-genserver-blocking`,
     `erly-supervisor-host-blocking`, `erly-global-host-blocking`, and the
-    `erly-file-host` family (logic in the generic `-core`; the runtime crates
-    are thin bridges).
+    `erly-file-host` and `erly-code-host` families (logic in a generic
+    `-core`; the runtime crates are thin bridges). `code-host` was the first
+    fleet retrofit after `file-host` -- it proved the `-core` pattern
+    generalises (and the tokio side gained the gen_call path it had been
+    missing).
   - **Still concrete `&Node` (need retrofit):** the *tokio* siblings of the
     retrofitted blocking hosts -- `erly-pg-host-tokio`,
     `erly-genserver-tokio`, `erly-supervisor-host-tokio`,
     `erly-global-host-tokio` (all still `with_node(&Node, ...)`); plus
-    `erly-code-host-{blocking,tokio}`, `erly-io-host-{blocking,tokio}`, and
+    `erly-io-host-{blocking,tokio}` and
     `erly-net-kernel-host-{blocking,tokio}` (concrete on *both* sides, never
-    retrofitted).
+    retrofitted). **Note the harder cases:** the `pg-host` / `genserver` /
+    `supervisor-host` / `global-host` blocking sides are generic but their
+    tokio siblings carry runtime-specific behaviour the blocking side lacks
+    (e.g. `pg-host-tokio`'s OTP-29 `data_publisher` + legacy peer-broadcast),
+    so the `-core` extraction there must reconcile that divergence -- a design
+    pass, not a mechanical lift. `io-host` / `net-kernel-host` are the next
+    clean `-core` candidates (no divergent dispatch, like `code-host`).
   **Impact:** DREAM's `dreamvm-host-runtime` already depends on
   `erly-pg-host-tokio` (and plans to consume `erly-genserver-tokio` etc.) via
   its own `NodeSubstrate` impl -- it cannot until these are generic. The
