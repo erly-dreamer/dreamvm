@@ -4,22 +4,20 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "io_protocol group-leader host for erly-node-blocking: receives peer-side io:format/write traffic and dispatches it to a consumer-supplied sink."
+description = "io_protocol group-leader host for erly-node-blocking: receives peer-side io:format/write traffic and dispatches it to a consumer-supplied sink. Thin blocking-runtime bridge over erly-io-host-core."
 
-# Layer 8: depends on erly-node-blocking (layer 7). Provides IoHost which
-# registers a local pid as the group leader and decodes inbound io_protocol
-# messages (OTP `{io_request, From, Ref, Request}` wire shape).
-# Surface declared in `docs/crates/erly-io-host-blocking.md`.
+# Layer 8: same-layer DAG (ADR 0009) -- depends on erly-io-host-core (8)
+# and erly-node-blocking (7). See docs/crates/erly-io-host-blocking.md.
 
 [dependencies]
+erly-io-host-core = { path = "../erly-io-host-core" }
 erly-node-blocking = { path = "../erly-node-blocking" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-erly-io-lib = { path = "../erly-io-lib" }
-thiserror.workspace = true
+erly-node-substrate = { path = "../erly-node-substrate" }
 
 [dev-dependencies]
 erly-erldist = { path = "../erly-erldist" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-etf = { path = "../erly-etf" }
 erly-otp-harness = { path = "../erly-otp-harness" }
 erly-rpc = { path = "../erly-rpc" }
+erly-symbols = { path = "../erly-symbols" }

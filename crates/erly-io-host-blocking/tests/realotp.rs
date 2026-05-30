@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use erly_erldist::Adapter;
 use erly_etf::Term;
-use erly_io_host_blocking::{IoHost, IoRequest, IoSink};
+use erly_io_host_blocking::{IoHost, IoRequest, IoSink, handle_mailbox_event};
 use erly_node_blocking::{
     GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeMode,
     NodePeerHandle,
@@ -126,8 +126,7 @@ fn drive_io_ansi_fwrite(
         }
 
         while let Some(event) = io.mailbox().try_recv().map_err(|e| format!("{e:?}"))? {
-            io.handle_mailbox_event(event, node)
-                .map_err(|e| format!("io host: {e}"))?;
+            handle_mailbox_event(io, node, event).map_err(|e| format!("io host: {e}"))?;
         }
 
         while let Some(out) = rpc.take_outbound() {
@@ -233,7 +232,7 @@ fn io_ansi_fwrite_falls_back_after_error_request() {
 
     let sink = CollectSink::default();
     let texts = Arc::clone(&sink.texts);
-    let mut io = IoHost::with_node(&mut node, sink).expect("io host start");
+    let mut io = IoHost::with_substrate(&mut node, sink).expect("io host start");
 
     let reply = drive_io_ansi_fwrite(&mut node, &mut io, &mut handle, &mut rpc)
         .expect("io_ansi:fwrite should complete");
