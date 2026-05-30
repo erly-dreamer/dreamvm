@@ -39,5 +39,7 @@ pub use event::SubstrateEvent;
 pub use options::SpawnOptions;
 pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 pub use substrate::NodeSubstrate;
-pub use system::SystemMessage;
+pub use system::{
+    SystemMessage, SystemMessageEnvelope, classify_system_message, try_decode_system_message,
+};
 pub use value_types::{GenCallEnvelope, GenCallTag, LinkTarget, SendTarget};

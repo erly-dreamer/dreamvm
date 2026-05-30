@@ -42,6 +42,9 @@ use crate::peers::{PeerEntry, PeerRegistry};
 use crate::send_target::{LinkTarget, SendTarget};
 use crate::spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle, SpawnResponse};
 use crate::system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
+use erly_node_substrate::{
+    SystemMessageEnvelope, classify_system_message, try_decode_system_message,
+};
 
 /// Listener abstraction holding a plaintext or TLS dist listener.
 ///
@@ -3665,93 +3668,10 @@ fn undef_badrpc(call: &RpcCall) -> Term {
     ])
 }
 
-// ---------------------------------------------------------------------------
-// Internal: system message envelope decoder
-// ---------------------------------------------------------------------------
-
-struct SystemMessageEnvelope {
-    from_pid: Pid,
-    tag: GenCallTag,
-    request: Term,
-}
-
-fn try_decode_system_message(message: &Term) -> Option<SystemMessageEnvelope> {
-    // {system, {FromPid, Tag}, Request}
-    let els = match message {
-        Term::Tuple(e) if e.len() == 3 => e,
-        _ => return None,
-    };
-    if !matches!(&els[0], Term::Atom(a) if a.as_str() == "system") {
-        return None;
-    }
-    let from_tag = match &els[1] {
-        Term::Tuple(e) if e.len() == 2 => e,
-        _ => return None,
-    };
-    let from_pid = match &from_tag[0] {
-        Term::Pid(p) => p.clone(),
-        _ => return None,
-    };
-    // Tag: same shape as gen_call -- Mref or alias cons cell.
-    let tag = crate::gen_call::decode_gen_call_tag_pub(&from_tag[1])?;
-    let request = els[2].clone();
-    Some(SystemMessageEnvelope {
-        from_pid,
-        tag,
-        request,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Internal: system message classifier
-// ---------------------------------------------------------------------------
-
-fn classify_system_message(request: Term) -> SystemMessage {
-    // Bare-atom shapes: sys.erl get_state/get_status/resume/suspend send the
-    // bare atom as the Request (see send_system_msg/2 and the public API
-    // functions in lib/stdlib/src/sys.erl).
-    if let Term::Atom(a) = &request {
-        return match a.as_str() {
-            "get_state" => SystemMessage::GetState,
-            "get_status" => SystemMessage::GetStatus,
-            "resume" => SystemMessage::Resume,
-            "suspend" => SystemMessage::Suspend,
-            _ => SystemMessage::Other(request),
-        };
-    }
-    // Tuple shapes: terminate, replace_state, change_code carry payload.
-    let els = match &request {
-        Term::Tuple(e) => e.clone(),
-        _ => return SystemMessage::Other(request),
-    };
-    if els.is_empty() {
-        return SystemMessage::Other(request);
-    }
-    let tag = match &els[0] {
-        Term::Atom(a) => a.as_str().to_string(),
-        _ => return SystemMessage::Other(request),
-    };
-    match tag.as_str() {
-        "terminate" => {
-            let reason = els.get(1).cloned().unwrap_or(Term::Nil);
-            SystemMessage::Terminate { reason }
-        }
-        "replace_state" => {
-            let state = els.get(1).cloned().unwrap_or(Term::Nil);
-            SystemMessage::ReplaceState(state)
-        }
-        "change_code" if els.len() >= 4 => {
-            let module = match els.get(1) {
-                Some(Term::Atom(a)) => a.clone(),
-                _ => return SystemMessage::Other(request),
-            };
-            let vsn = els.get(2).cloned().unwrap_or(Term::Nil);
-            let extra = els.get(3).cloned().unwrap_or(Term::Nil);
-            SystemMessage::ChangeCode { module, vsn, extra }
-        }
-        _ => SystemMessage::Other(request),
-    }
-}
+// The system-message decoder functions (try_decode_system_message /
+// classify_system_message) and SystemMessageEnvelope are shared via
+// erly-node-substrate (imported at the top of this file) so both
+// erly-node-blocking and erly-node-tokio use one copy.
 
 fn system_message_kind(msg: &SystemMessage) -> SystemMessageKind {
     match msg {
