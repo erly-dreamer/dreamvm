@@ -1,7 +1,7 @@
 //! The [`GenServer`] callback trait and its reply types.
 
 use erly_etf::Term;
-use erly_node_blocking::{GenCallEnvelope, SystemMessage};
+use erly_node_substrate::{GenCallEnvelope, SystemMessage};
 
 /// The reply returned by [`GenServer::handle_call`].
 pub enum CallReply<S> {

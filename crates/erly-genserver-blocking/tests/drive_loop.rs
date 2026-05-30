@@ -16,8 +16,7 @@ use erly_erldist_blocking::{
 };
 use erly_etf::Term;
 use erly_genserver_blocking::{
-    CallReply, CastReply, GenServer, GenServerError, InfoReply, SysReply, run_drive_loop,
-    spawn_genserver,
+    CallReply, CastReply, GenServer, InfoReply, SysReply, run_drive_loop, spawn_genserver,
 };
 use erly_node_blocking::{
     DistConnection, GlobalStrategy, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
@@ -429,45 +428,51 @@ impl GenServer for FailingInitServer {
     }
 }
 
-/// When `G::init` returns `Err`, `spawn_genserver` must tear down the mailbox
-/// slot it allocated via `spawn_local_named`, not just unregister the name.
+/// Under the `NodeSubstrate` seam (ADR 0034), `spawn_genserver` allocates the
+/// substrate process only; `G::init` and its failure teardown are the caller's
+/// step, because the substrate-neutral trait owns no process-teardown
+/// operation. This test exercises the relocated contract on a concrete `Node`:
+/// the caller spawns, runs `G::init`, and on failure calls
+/// `Node::terminate_local` to free the mailbox slot.
 ///
 /// OTP's `gen_server:init_it/6` (gen_server.erl:2249-2272) unregisters the name
-/// AND exits the process on every init-failure path, freeing the mailbox.
-/// Pre-fix the drive loop did a bare `unregister_name`, leaking one
-/// `MailboxSlot` per failed init -- unbounded growth under a supervisor restart
-/// loop. We observe the leak via the subscribed-pid count: it must return to
-/// the pre-spawn baseline, and the name must not stay registered.
+/// AND exits the process on every init-failure path, freeing the mailbox. A
+/// bare `unregister_name` would leak one `MailboxSlot` per failed init --
+/// unbounded growth under a supervisor restart loop. We observe the leak via
+/// the subscribed-pid count: after the caller's teardown it must return to the
+/// pre-spawn baseline, and the name must not stay registered.
 #[test]
-fn failed_init_frees_mailbox_slot() {
+fn failed_init_caller_frees_mailbox_slot() {
     let mut node =
         Node::start_no_epmd(make_config("init_fail@127.0.0.1", "init_fail_cookie")).expect("start");
 
     let baseline = node._test_subscribed_pid_count();
     let name = atom("doomed_server");
 
-    let result = spawn_genserver::<FailingInitServer>(
-        &mut node,
-        name.clone(),
-        Term::Atom(atom("ignored_args")),
-        |_mailbox, _state, _pid| {
-            panic!("thread_fn must not run when init fails");
-        },
-    );
+    // Spawn the substrate process (allocates the named pid + mailbox).
+    let (pid, _mailbox) =
+        spawn_genserver::<FailingInitServer, Node>(&mut node, name.clone()).expect("spawn local");
 
+    // Caller-side init. On failure, tear down the process OTP-faithfully via
+    // the concrete Node primitive (the seam has no generic teardown op).
+    let init_result = FailingInitServer::init(Term::Atom(atom("ignored_args")));
     assert!(
-        matches!(result, Err(GenServerError::InitFailed { .. })),
-        "init failure must surface as InitFailed; got {result:?}"
+        matches!(&init_result, Err(reason) if *reason == Term::Atom(atom("no_config"))),
+        "init must fail with the server's reason; got {init_result:?}"
     );
+    if init_result.is_err() {
+        node.terminate_local(&pid);
+    }
+
     assert_eq!(
         node._test_subscribed_pid_count(),
         baseline,
-        "failed init must free the spawned mailbox slot, not leak it"
+        "caller teardown after failed init must free the spawned mailbox slot, not leak it"
     );
     assert_eq!(
         node.whereis(&name),
         None,
-        "failed init must leave the name unregistered"
+        "caller teardown after failed init must leave the name unregistered"
     );
 
     node.shutdown().unwrap();

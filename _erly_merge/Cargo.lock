@@ -1435,9 +1435,9 @@ dependencies = [
  "erly-erldist-blocking",
  "erly-etf",
  "erly-node-blocking",
+ "erly-node-substrate",
  "erly-otp-harness",
  "erly-symbols",
- "thiserror",
 ]
 
 [[package]]

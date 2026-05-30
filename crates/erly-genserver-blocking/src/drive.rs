@@ -1,16 +1,32 @@
-//! The gen_server drive loop and [`spawn_genserver`] entry point.
+//! The gen_server dispatch surface, reply application, and the blocking driver.
+//!
+//! The crate is generic over [`NodeSubstrate`](erly_node_substrate::NodeSubstrate)
+//! (ADR 0034). Three pieces compose the substrate-neutral surface a foreign
+//! driver (DREAM) reuses unchanged:
+//!
+//! - [`spawn_genserver`] -- allocate the named hosted pid + mailbox via the
+//!   substrate.
+//! - [`dispatch_event`] -- map one [`SubstrateEvent`] through the
+//!   [`GenServer`] callbacks into an [`Outcome`].
+//! - [`apply_outcome`] -- perform the reply I/O an [`Outcome`] carries and
+//!   report whether the loop continues.
+//!
+//! [`run_drive_loop`] is the **concrete blocking convenience driver**: it owns
+//! the wait (`Mailbox::recv`) against `erly-node-blocking`'s concrete `Node`,
+//! converting each `MailboxEvent` into a `SubstrateEvent` and threading it
+//! through `dispatch_event` + `apply_outcome`. A foreign substrate writes its
+//! own loop over those two generic functions; only the waiting differs.
 
 use std::time::Duration;
 
 use erly_etf::Term;
-use erly_node_blocking::{
-    GenCallEnvelope, GenCallTag, Mailbox, MailboxError, MailboxEvent, MailboxOptions,
-    MailboxOverflowPolicy, Node, SystemMessage,
+use erly_node_blocking::{Mailbox, MailboxError, Node};
+use erly_node_substrate::{
+    GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions, SubstrateEvent, SystemMessage,
 };
 use erly_symbols::{Atom, Pid};
 
 use crate::callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
-use crate::error::GenServerError;
 
 /// How long the drive loop blocks waiting for a mailbox message.
 const RECV_TIMEOUT: Duration = Duration::from_millis(10);
@@ -32,88 +48,53 @@ fn try_decode_cast(term: &Term) -> Option<Term> {
     Some(els[1].clone())
 }
 
-/// Spawn a hosted gen_server process.
+/// Allocate a hosted gen_server pid and mailbox on the substrate.
 ///
-/// 1. Allocates a fresh local pid and registers it under `name` atomically via
-///    `Node::spawn_local_named`.
-/// 2. Calls `G::init(init_args)` on the current thread. On failure, cleans up
-///    the name registration and returns `Err(GenServerError::InitFailed)`.
-/// 3. Hands `(mailbox, state, pid)` to `thread_fn` for the consumer to drive.
+/// Allocates a fresh local pid and registers it under `name` atomically via
+/// [`NodeSubstrate::spawn_local_named`], so no peer can race a
+/// `gen_server:call` to the name before the mailbox is live. Returns the pid
+/// and its opaque mailbox handle.
 ///
-/// # Threading model
+/// # Init is the caller's step (ADR 0034)
 ///
-/// `Node` is `!Send` (`Rc<RefCell<...>>` internals). The drive loop's reply
-/// path (`Node::reply_gen_call`) therefore needs `&mut Node` on the same thread
-/// as the `Node` owner. Two integration patterns:
-///
-/// **Single-threaded (recommended):** run `Node::poll` and the gen_server in
-/// the same loop, draining the mailbox with `try_recv` after each poll. Pass
-/// `&mut node` to `run_drive_loop` directly.
-///
-/// **Multi-threaded (deferred replies):** have the worker thread enqueue
-/// `(envelope, reply_term)` pairs over a channel; the main thread drains the
-/// channel after `Node::poll` and calls `Node::reply_gen_call`.
+/// This allocates the substrate process only; it does **not** call `G::init`.
+/// The substrate-neutral trait owns no process-teardown operation, so the
+/// OTP-faithful "unregister the name and free the mailbox on init failure"
+/// cleanup cannot be expressed generically. The caller therefore runs
+/// `G::init(args)` itself after spawning -- producing the initial `G::State`
+/// it hands to [`run_drive_loop`] (or to its own driver) -- and decides how to
+/// tear the process down if `init` fails. A concrete-`Node` caller uses
+/// `Node::terminate_local`; a foreign substrate uses its own teardown.
 ///
 /// # Returns
 ///
-/// Returns the allocated `Pid` on success. Keep the `Node` alive for the
-/// duration of the gen_server's lifetime.
-pub fn spawn_genserver<G: GenServer>(
-    node: &mut Node,
+/// `Ok((pid, mailbox))` on success, or the substrate's typed error
+/// (`NodeError` when `S = Node`) if the pid allocation / name registration
+/// fails.
+pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
+    substrate: &mut S,
     name: Atom,
-    init_args: Term,
-    thread_fn: impl FnOnce(Mailbox, G::State, Pid),
-) -> Result<Pid, GenServerError> {
-    let options = MailboxOptions {
-        policy: MailboxOverflowPolicy::Unbounded,
-        trap_exit: false,
-    };
-    let (pid, mailbox) = node.spawn_local_named(name.clone(), options)?;
-
-    let state = match G::init(init_args) {
-        Ok(s) => s,
-        Err(reason) => {
-            // OTP's gen_server:init_it/6 unregisters the name AND exits the
-            // process on init failure (gen_server.erl:2249-2272), freeing the
-            // mailbox. `terminate_local` does both: a bare `unregister_name`
-            // would leave the subscribed mailbox slot leaked in the Node.
-            node.terminate_local(&pid);
-            return Err(GenServerError::InitFailed { reason });
-        }
-    };
-
-    thread_fn(mailbox, state, pid.clone());
-    Ok(pid)
+) -> Result<(Pid, S::Mailbox), S::Error> {
+    let options = SpawnOptions { trap_exit: false };
+    substrate.spawn_local_named(name, options)
 }
 
-/// Drive a gen_server mailbox loop to completion.
+/// Drive a gen_server mailbox loop to completion on a concrete `Node`.
 ///
-/// - `node`: reference to the Node used to send gen_call and sys replies.
-///   Must be on the same thread as the Node owner.
-/// - `mailbox`: obtained from [`spawn_genserver`]'s `thread_fn`.
-/// - `state`: initial state from `G::init`.
+/// The **blocking convenience driver**: it owns the wait. Internally it
+/// converts each concrete `MailboxEvent` into a [`SubstrateEvent`] and threads
+/// it through the substrate-neutral [`dispatch_event`] + [`apply_outcome`]. A
+/// foreign substrate (DREAM) writes its own loop over those two generic
+/// functions -- producing `SubstrateEvent`s by yielding on its own scheduler
+/// rather than blocking on `Mailbox::recv` -- and reuses the gen_server
+/// callback model unchanged.
+///
+/// - `node`: the concrete `Node` used to send gen_call and sys replies. Must
+///   be on the same thread as the `Node` owner.
+/// - `mailbox`: the hosted pid's mailbox from [`spawn_genserver`].
+/// - `state`: the initial state produced by the caller's `G::init`.
 ///
 /// Returns when a `Stop` callback variant fires or the mailbox is killed.
-///
-/// For consumers using the single-threaded pattern, call this from within the
-/// poll loop:
-///
-/// ```ignore
-/// // Allocate the mailbox and initial state via spawn_genserver's thread_fn.
-/// loop {
-///     let _events = node.poll(Duration::from_millis(10));
-///     // handle NodeEvents ...
-///     if run_drive_loop_step::<MyServer>(&mut node, &mut mailbox, &mut state) {
-///         break; // server stopped
-///     }
-/// }
-/// ```
-///
-/// Or let the loop block itself on `Mailbox::recv`:
-///
-/// ```ignore
-/// run_drive_loop::<MyServer>(&mut node, &mut mailbox, state);
-/// ```
 pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut state: G::State) {
     loop {
         match mailbox.recv(RECV_TIMEOUT) {
@@ -129,53 +110,12 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
             }
             Ok(None) => continue,
             Ok(Some(event)) => {
-                match dispatch_event::<G>(event, state) {
-                    Outcome::Continue(next) => {
-                        state = next;
-                    }
-                    Outcome::Stop { reason, state: s } => {
-                        G::terminate(reason, s);
+                let outcome = dispatch_event::<G>(SubstrateEvent::from(event), state);
+                match apply_outcome::<G, Node>(node, outcome) {
+                    ApplyResult::Continue(next) => state = next,
+                    ApplyResult::Stop { reason, state } => {
+                        G::terminate(reason, state);
                         return;
-                    }
-                    Outcome::Reply {
-                        envelope,
-                        reply_term,
-                        state: next,
-                    } => {
-                        // Fire-and-forget: a disconnected peer is not fatal.
-                        let _ = node.reply_gen_call(&envelope, reply_term);
-                        state = next;
-                    }
-                    Outcome::StopWithReply {
-                        envelope,
-                        reply_term,
-                        reason,
-                        state: s,
-                    } => {
-                        let _ = node.reply_gen_call(&envelope, reply_term);
-                        G::terminate(reason, s);
-                        return;
-                    }
-                    Outcome::SysReply {
-                        envelope,
-                        reply_term,
-                        state: next,
-                    } => {
-                        // Send the handler's reply term verbatim. sys.erl's
-                        // `handle_system_msg` forwards `do_cmd`'s per-command
-                        // reply via `gen:reply(From, Reply)` with NO extra
-                        // wrapping (sys.erl:830-840). The `{ok, _}` the caller-
-                        // side `send_system_msg` unwraps (sys.erl:750) is
-                        // gen:call's own transport envelope, applied by
-                        // `reply_gen_call`'s `{Tag, reply}` framing -- not an
-                        // extra wrapper the responder adds. Each sys command
-                        // carries its own reply shape: `ok` (suspend / resume /
-                        // {terminate,_}), `{ok, State}` (get_state /
-                        // replace_state), the status term (get_status). The
-                        // handler produces the full term; the drive loop does
-                        // not reshape it.
-                        let _ = node.reply_gen_call(&envelope, reply_term);
-                        state = next;
                     }
                 }
             }
@@ -183,36 +123,80 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
     }
 }
 
-/// Outcomes from dispatching one mailbox event.
-enum Outcome<S> {
+/// The outcome of dispatching one [`SubstrateEvent`] through the callbacks.
+///
+/// Carries the next state and, for reply-bearing variants, the
+/// [`GenCallEnvelope`] and reply term [`apply_outcome`] sends back to the
+/// caller. The substrate-neutral product of [`dispatch_event`]: a foreign
+/// driver inspects it directly or feeds it to [`apply_outcome`].
+pub enum Outcome<S> {
+    /// Continue with the new state; no reply.
     Continue(S),
+    /// Stop the server; `reason` goes to [`GenServer::terminate`].
     Stop {
+        /// The exit reason.
         reason: Term,
+        /// The final state.
         state: S,
     },
+    /// Reply to a `'$gen_call'` and continue.
     Reply {
+        /// The envelope to reply to.
         envelope: GenCallEnvelope,
+        /// The reply term.
         reply_term: Term,
+        /// The next state.
         state: S,
     },
+    /// Reply to a `'$gen_call'`, then stop.
     StopWithReply {
+        /// The envelope to reply to.
         envelope: GenCallEnvelope,
+        /// The reply term.
         reply_term: Term,
+        /// The exit reason.
         reason: Term,
+        /// The final state.
         state: S,
     },
+    /// Reply to a `sys`-protocol call and continue.
     SysReply {
+        /// The reconstructed envelope to reply to.
         envelope: GenCallEnvelope,
+        /// The reply term.
         reply_term: Term,
+        /// The next state.
         state: S,
     },
 }
 
-fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome<G::State> {
+/// The result of applying an [`Outcome`]'s reply I/O.
+///
+/// [`apply_outcome`] returns this so the driver knows whether to keep looping
+/// (`Continue`) or run [`GenServer::terminate`] and exit (`Stop`).
+pub enum ApplyResult<S> {
+    /// The loop continues with this state.
+    Continue(S),
+    /// The loop stops; `reason` goes to [`GenServer::terminate`].
+    Stop {
+        /// The exit reason.
+        reason: Term,
+        /// The final state to hand to [`GenServer::terminate`].
+        state: S,
+    },
+}
+
+/// Map one driver-fed [`SubstrateEvent`] through the [`GenServer`] callbacks.
+///
+/// The substrate-neutral heart of the gen_server model: it performs **no** I/O
+/// and touches no substrate. It returns an [`Outcome`] the driver applies via
+/// [`apply_outcome`]. A foreign driver calls this exactly as
+/// [`run_drive_loop`] does.
+pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> Outcome<G::State> {
     match event {
-        MailboxEvent::GenCall { envelope } => {
+        SubstrateEvent::GenCall { envelope } => {
             // Clone the envelope before handing ownership to the callback so
-            // the drive loop retains the reply tag for the Reply path.
+            // the reply path retains the reply tag.
             let reply_envelope = envelope.clone();
             match G::handle_call(state, envelope) {
                 CallReply::Reply { reply_term, state } => Outcome::Reply {
@@ -221,7 +205,7 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
                     state,
                 },
                 CallReply::Defer { envelope: _, state } => {
-                    // Consumer holds the envelope; drive loop does not reply.
+                    // Consumer holds the envelope; the driver does not reply.
                     Outcome::Continue(state)
                 }
                 CallReply::Stop {
@@ -237,7 +221,7 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
             }
         }
 
-        MailboxEvent::Message(term) => {
+        SubstrateEvent::Message(term) => {
             if let Some(cast_msg) = try_decode_cast(&term) {
                 match G::handle_cast(state, cast_msg) {
                     CastReply::Continue { state } => Outcome::Continue(state),
@@ -248,7 +232,7 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
             }
         }
 
-        MailboxEvent::SysCall {
+        SubstrateEvent::SysCall {
             from_pid,
             tag,
             message,
@@ -256,7 +240,7 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
 
         // EXIT and MonitorDown are surfaced as handle_info so the callback can
         // react (e.g., a linked child exited; the genserver decides to stop).
-        MailboxEvent::Exit { from, reason } => {
+        SubstrateEvent::Exit { from, reason } => {
             let msg = Term::Tuple(vec![
                 Term::Atom(Atom::from_utf8(b"EXIT").expect("static")),
                 Term::Pid(from),
@@ -264,7 +248,7 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
             ]);
             handle_info_to_outcome::<G>(state, msg)
         }
-        MailboxEvent::MonitorDown {
+        SubstrateEvent::MonitorDown {
             ref_,
             target,
             reason,
@@ -285,7 +269,7 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
             ]);
             handle_info_to_outcome::<G>(state, msg)
         }
-        MailboxEvent::NodeUp(node_name) => {
+        SubstrateEvent::NodeUp(node_name) => {
             let name_atom =
                 Atom::from_utf8(node_name.as_str().as_bytes()).expect("node name is valid UTF-8");
             let msg = Term::Tuple(vec![
@@ -294,7 +278,7 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
             ]);
             handle_info_to_outcome::<G>(state, msg)
         }
-        MailboxEvent::NodeDown { node, reason: _ } => {
+        SubstrateEvent::NodeDown { node, reason: _ } => {
             let name_atom =
                 Atom::from_utf8(node.as_str().as_bytes()).expect("node name is valid UTF-8");
             let msg = Term::Tuple(vec![
@@ -302,6 +286,60 @@ fn dispatch_event<G: GenServer>(event: MailboxEvent, state: G::State) -> Outcome
                 Term::Atom(name_atom),
             ]);
             handle_info_to_outcome::<G>(state, msg)
+        }
+    }
+}
+
+/// Perform the reply I/O an [`Outcome`] carries and report loop continuation.
+///
+/// The substrate-neutral reply-application step a foreign driver reuses: on
+/// the reply-bearing variants it calls [`NodeSubstrate::reply_gen_call`];
+/// otherwise it is a pure state passthrough. Returns [`ApplyResult`] so the
+/// driver knows whether to continue or run `terminate` and stop.
+///
+/// Reply sends are fire-and-forget: a disconnected peer is not fatal, matching
+/// OTP `gen:reply`'s best-effort `!`.
+pub fn apply_outcome<G: GenServer, S: NodeSubstrate>(
+    substrate: &mut S,
+    outcome: Outcome<G::State>,
+) -> ApplyResult<G::State> {
+    match outcome {
+        Outcome::Continue(state) => ApplyResult::Continue(state),
+        Outcome::Stop { reason, state } => ApplyResult::Stop { reason, state },
+        Outcome::Reply {
+            envelope,
+            reply_term,
+            state,
+        } => {
+            let _ = substrate.reply_gen_call(&envelope, reply_term);
+            ApplyResult::Continue(state)
+        }
+        Outcome::StopWithReply {
+            envelope,
+            reply_term,
+            reason,
+            state,
+        } => {
+            let _ = substrate.reply_gen_call(&envelope, reply_term);
+            ApplyResult::Stop { reason, state }
+        }
+        Outcome::SysReply {
+            envelope,
+            reply_term,
+            state,
+        } => {
+            // Send the handler's reply term verbatim. sys.erl's
+            // `handle_system_msg` forwards `do_cmd`'s per-command reply via
+            // `gen:reply(From, Reply)` with NO extra wrapping (sys.erl:830-840).
+            // The `{ok, _}` the caller-side `send_system_msg` unwraps
+            // (sys.erl:750) is gen:call's own transport envelope, applied by
+            // `reply_gen_call`'s `{Tag, reply}` framing -- not an extra wrapper
+            // the responder adds. Each sys command carries its own reply shape:
+            // `ok` (suspend / resume / {terminate,_}), `{ok, State}`
+            // (get_state / replace_state), the status term (get_status). The
+            // handler produces the full term; this step does not reshape it.
+            let _ = substrate.reply_gen_call(&envelope, reply_term);
+            ApplyResult::Continue(state)
         }
     }
 }
