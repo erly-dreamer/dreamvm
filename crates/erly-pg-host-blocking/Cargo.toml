@@ -4,22 +4,17 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Local pg scope participant hosted by erly-node-blocking: join/leave/members with local-node state. Peer-broadcast path deferred."
+description = "pg scope host for erly-node-blocking: join/leave/members with peer-broadcast. Thin blocking-runtime bridge over erly-pg-host-core."
 
-# Layer 8: depends on erly-node-blocking (layer 7). Provides PgHost with
-# local-node join/leave/members/which_groups surface per OTP pg semantics.
-# Peer-broadcast (CRDT-style sync with remote pg scope processes) is deferred;
-# see docs/crates/erly-pg-host-blocking.md Out-of-scope section.
-# Surface declared in `docs/crates/erly-pg-host-blocking.md`.
+# Layer 8: same-layer DAG (ADR 0009) -- depends on erly-pg-host-core (8)
+# and erly-node-blocking (7). See docs/crates/erly-pg-host-blocking.md.
 
 [dependencies]
-erly-node-substrate = { path = "../erly-node-substrate" }
+erly-pg-host-core = { path = "../erly-pg-host-core" }
 erly-node-blocking = { path = "../erly-node-blocking" }
-erly-symbols = { path = "../erly-symbols" }
-thiserror.workspace = true
+erly-node-substrate = { path = "../erly-node-substrate" }
 
 [dev-dependencies]
-erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
-erly-epmd-blocking = { path = "../erly-epmd-blocking" }
-erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }
