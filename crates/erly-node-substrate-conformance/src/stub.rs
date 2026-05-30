@@ -18,6 +18,8 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
+use crate::{ConformanceSubject, Observed};
+
 /// The stub's typed error. Only name collisions can fail in this toy table.
 #[derive(Debug)]
 pub enum StubError {
@@ -314,5 +316,20 @@ impl NodeSubstrate for StubSubstrate {
             accepted: matches!(response, SpawnResponse::Accepted { .. }),
         });
         Ok(())
+    }
+}
+
+impl ConformanceSubject for StubSubstrate {
+    type Substrate = StubSubstrate;
+
+    fn substrate(&mut self) -> &mut StubSubstrate {
+        self
+    }
+
+    /// The stub delivers no mailbox events (its mailbox handle is `()` and its
+    /// exit / link / monitor ops are recorded no-ops), so it runs only the
+    /// identity tier and never observes. This returns empty for completeness.
+    fn observe(_mailbox: &mut ()) -> Vec<Observed> {
+        Vec::new()
     }
 }

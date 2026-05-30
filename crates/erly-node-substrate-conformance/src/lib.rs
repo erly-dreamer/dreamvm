@@ -21,8 +21,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod battery;
 mod host;
+mod observe;
 mod stub;
+mod subject;
 
+pub use battery::run_identity;
 pub use host::EchoHost;
+pub use observe::Observed;
 pub use stub::{StubError, StubOpLog, StubSubstrate, StubSubstrateOp};
+pub use subject::ConformanceSubject;
