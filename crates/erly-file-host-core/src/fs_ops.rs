@@ -9,7 +9,7 @@
 //! returns zeros so the crate still compiles on non-Unix targets.
 //! The primary supported target is Linux.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 
@@ -44,28 +44,64 @@ pub fn read_link_info(path: &Path) -> Result<FileInfo, PosixError> {
     metadata_to_file_info(&meta, path)
 }
 
-/// Read the target of a symbolic link at `path`.
+/// Read the raw bytes of the target path of a symbolic link at `path`.
+///
+/// Returns the target as raw OS bytes. The caller is responsible for
+/// deciding how to handle non-UTF-8 sequences (skip, binary, or `einval`),
+/// matching OTP's `prim_file:read_link/1` / `read_link_all/1` distinction.
+///
+/// On Unix the raw bytes are obtained via `OsStrExt::as_bytes` so no
+/// encoding is applied. On non-Unix targets, `to_string_lossy().into_bytes()`
+/// is used as a best-effort fallback (raw-bytes faithfulness is a Unix
+/// concern; the primary supported target is Linux).
 ///
 /// Reference: `prim_file:read_link/1` -> `prim_file_nif.c:efile_readlink`.
-pub fn read_link(path: &Path) -> Result<PathBuf, PosixError> {
-    std::fs::read_link(path).map_err(|e| io_error_to_posix(&e))
+pub fn read_link(path: &Path) -> Result<Vec<u8>, PosixError> {
+    let target = std::fs::read_link(path).map_err(|e| io_error_to_posix(&e))?;
+    Ok(os_str_to_bytes(target.as_os_str()))
 }
 
-/// List the entries in directory `path`.
+/// List the entries in directory `path` as raw OS name bytes.
 ///
-/// Returns the file names (not full paths) as strings. The order is
-/// filesystem-order (undefined, consistent with OTP's `prim_file:list_dir`).
+/// Returns the file names (not full paths) as raw byte sequences, one per
+/// entry. The caller is responsible for deciding what to do with entries
+/// whose bytes are not valid UTF-8 (skip for `list_dir`, include as binary
+/// for `list_dir_all`).
+///
+/// On Unix the raw bytes come from `OsStrExt::as_bytes` on each entry's
+/// `file_name()`; no encoding loss. On non-Unix targets,
+/// `to_string_lossy().into_bytes()` is used as a best-effort fallback.
+///
+/// The order is filesystem-order (undefined, consistent with OTP's
+/// `prim_file:list_dir`).
 ///
 /// Reference: `prim_file:list_dir/1` -> `prim_file_nif.c:efile_listdir`.
-pub fn list_dir(path: &Path) -> Result<Vec<String>, PosixError> {
+pub fn list_dir(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
     let rd = std::fs::read_dir(path).map_err(|e| io_error_to_posix(&e))?;
     let mut names = Vec::new();
     for entry in rd {
         let entry = entry.map_err(|e| io_error_to_posix(&e))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        names.push(name);
+        names.push(os_str_to_bytes(&entry.file_name()));
     }
     Ok(names)
+}
+
+/// Convert an `OsStr` to its raw byte representation.
+///
+/// On Unix: uses `OsStrExt::as_bytes` -- zero-copy, no encoding applied.
+/// On non-Unix: uses `to_string_lossy().into_owned().into_bytes()` as a
+/// best-effort fallback. Raw-bytes faithfulness for non-UTF-8 names is a
+/// Unix concern; the primary supported target is Linux.
+fn os_str_to_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        s.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        s.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 // ---------------------------------------------------------------------------

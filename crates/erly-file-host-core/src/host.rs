@@ -20,8 +20,8 @@ use erly_symbols::{Atom, Pid};
 
 use crate::config::{FileHostConfig, FileRoot};
 use crate::encoding::{
-    encode_file_info_ok, encode_list_dir_ok, encode_ok, encode_posix_error, encode_read_file_ok,
-    encode_read_link_ok, path_to_charlist,
+    encode_file_info_ok, encode_list_dir_all_ok, encode_list_dir_ok, encode_ok, encode_posix_error,
+    encode_read_file_ok, encode_read_link_all_reply, encode_read_link_reply, path_to_charlist,
 };
 use crate::error::FileHostError;
 use crate::fs_ops;
@@ -189,14 +189,31 @@ impl<M> FileHost<M> {
             FileRequest::ReadLink(path) => match self.root.resolve(&path) {
                 Err(e) => encode_posix_error(&e),
                 Ok(abs) => match fs_ops::read_link(&abs) {
-                    Ok(target) => encode_read_link_ok(&target),
+                    // Filesystem errors (enoent, einval-not-a-symlink) from the
+                    // OS are posix errors. The encoding-level einval (undecodable
+                    // UTF-8 target) is handled inside encode_read_link_reply.
+                    Ok(raw) => encode_read_link_reply(&raw),
+                    Err(e) => encode_posix_error(&e),
+                },
+            },
+            FileRequest::ReadLinkAll(path) => match self.root.resolve(&path) {
+                Err(e) => encode_posix_error(&e),
+                Ok(abs) => match fs_ops::read_link(&abs) {
+                    Ok(raw) => encode_read_link_all_reply(&raw),
                     Err(e) => encode_posix_error(&e),
                 },
             },
             FileRequest::ListDir(path) => match self.root.resolve(&path) {
                 Err(e) => encode_posix_error(&e),
                 Ok(abs) => match fs_ops::list_dir(&abs) {
-                    Ok(names) => encode_list_dir_ok(&names),
+                    Ok(raw_names) => encode_list_dir_ok(&raw_names),
+                    Err(e) => encode_posix_error(&e),
+                },
+            },
+            FileRequest::ListDirAll(path) => match self.root.resolve(&path) {
+                Err(e) => encode_posix_error(&e),
+                Ok(abs) => match fs_ops::list_dir(&abs) {
+                    Ok(raw_names) => encode_list_dir_all_ok(&raw_names),
                     Err(e) => encode_posix_error(&e),
                 },
             },

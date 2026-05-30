@@ -31,10 +31,26 @@ pub enum FileRequest {
     /// `{read_link_info, Name}` / `{read_link_info, Name, Opts}` -- lstat
     /// (does not follow symlinks).
     ReadLinkInfo(PathBuf),
-    /// `{read_link, Name}` / `{read_link_all, Name}` -- read symlink target.
+    /// `{read_link, Name}` -- read symlink target; undecodable target -> `{error, einval}`.
+    ///
+    /// Reference: `erts/preloaded/src/prim_file.erl` `read_link_1/2`
+    /// with `AcceptRawNames=false` -> `translate_raw_name/1`.
     ReadLink(PathBuf),
-    /// `{list_dir, Name}` / `{list_dir_all, Name}` -- list directory entries.
+    /// `{read_link_all, Name}` -- read symlink target; undecodable target -> `{ok, Binary}`.
+    ///
+    /// Reference: `erts/preloaded/src/prim_file.erl` `read_link_1/2`
+    /// with `AcceptRawNames=true`.
+    ReadLinkAll(PathBuf),
+    /// `{list_dir, Name}` -- list directory entries; undecodable names are SKIPPED.
+    ///
+    /// Reference: `erts/preloaded/src/prim_file.erl` `list_dir_1/2`
+    /// with `SkipInvalid=true` -> `list_dir_convert/2`.
     ListDir(PathBuf),
+    /// `{list_dir_all, Name}` -- list directory entries; undecodable names returned as binaries.
+    ///
+    /// Reference: `erts/preloaded/src/prim_file.erl` `list_dir_1/2`
+    /// with `SkipInvalid=false`.
+    ListDirAll(PathBuf),
     /// `get_cwd` (bare atom) / `{get_cwd}` -- return the effective root.
     GetCwd,
     // --- Write surface (only served when !config.read_only) ---
@@ -123,13 +139,21 @@ pub fn decode_request(request: &Term) -> Option<FileRequest> {
                     let path = decode_path(&fields[1])?;
                     return Some(FileRequest::ReadLinkInfo(path));
                 }
-                "read_link" | "read_link_all" if fields.len() == 2 => {
+                "read_link" if fields.len() == 2 => {
                     let path = decode_path(&fields[1])?;
                     return Some(FileRequest::ReadLink(path));
                 }
-                "list_dir" | "list_dir_all" if fields.len() == 2 => {
+                "read_link_all" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::ReadLinkAll(path));
+                }
+                "list_dir" if fields.len() == 2 => {
                     let path = decode_path(&fields[1])?;
                     return Some(FileRequest::ListDir(path));
+                }
+                "list_dir_all" if fields.len() == 2 => {
+                    let path = decode_path(&fields[1])?;
+                    return Some(FileRequest::ListDirAll(path));
                 }
                 "get_cwd" if fields.len() == 1 => {
                     return Some(FileRequest::GetCwd);
@@ -302,6 +326,33 @@ mod tests {
         assert!(matches!(
             decode_request(&req).unwrap(),
             FileRequest::ListDir(_)
+        ));
+    }
+
+    #[test]
+    fn decode_list_dir_all() {
+        let req = Term::Tuple(vec![atom(b"list_dir_all"), path_binary("dir")]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ListDirAll(_)
+        ));
+    }
+
+    #[test]
+    fn decode_read_link() {
+        let req = Term::Tuple(vec![atom(b"read_link"), path_binary("sym")]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadLink(_)
+        ));
+    }
+
+    #[test]
+    fn decode_read_link_all() {
+        let req = Term::Tuple(vec![atom(b"read_link_all"), path_binary("sym")]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::ReadLinkAll(_)
         ));
     }
 

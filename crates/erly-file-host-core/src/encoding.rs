@@ -30,6 +30,23 @@ use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
+// Non-UTF-8 name handling
+// ---------------------------------------------------------------------------
+
+/// Attempt to decode raw filesystem name bytes as UTF-8 and build a charlist.
+///
+/// Returns `Some(charlist_term)` if `bytes` is valid UTF-8, `None` otherwise.
+/// Charlist encoding: each Unicode scalar is encoded as a `SmallInteger` if
+/// it fits in `u8`, else as `Integer(i32)`.
+///
+/// Used by `encode_list_dir_ok_filtered` / `encode_list_dir_all_ok` and the
+/// `read_link` reply helpers to decide between charlist, binary, or skip/error.
+fn decode_name_utf8(bytes: &[u8]) -> Option<Term> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    Some(str_to_charlist(s))
+}
+
+// ---------------------------------------------------------------------------
 // ok / error atoms
 // ---------------------------------------------------------------------------
 
@@ -57,18 +74,43 @@ pub fn encode_read_file_ok(bytes: Vec<u8>) -> Term {
 }
 
 // ---------------------------------------------------------------------------
-// {ok, [Charlist, ...]}  (list_dir)
+// {ok, [Charlist, ...]}  (list_dir / list_dir_all)
 // ---------------------------------------------------------------------------
 
-/// Encode a successful `list_dir` reply: `{ok, [Charlist, ...]}`.
+/// Encode a `list_dir` reply: `{ok, [Charlist, ...]}`.
 ///
-/// Each filename is encoded as a charlist (list of codepoint integers),
-/// matching the shape `erly_file::parse_list_dir_reply` expects.
-/// An empty directory -> `{ok, []}` (the list is `Term::Nil`).
+/// For each raw name, if the bytes are valid UTF-8 the name is included as a
+/// charlist; if they are not valid UTF-8 the name is **skipped**. This matches
+/// OTP's `prim_file:list_dir_1(Name, SkipInvalid=true)` -> `list_dir_convert`
+/// behaviour under the default `+fnuw` (UTF-8 native encoding, warn on
+/// undecodable) flag.
 ///
-/// Reference: `kernel/src/file_server.erl`, `prim_file` list_dir reply.
-pub fn encode_list_dir_ok(names: &[impl AsRef<str>]) -> Term {
-    let entries: Vec<Term> = names.iter().map(|n| str_to_charlist(n.as_ref())).collect();
+/// An empty directory (or a directory where all names are undecodable) returns
+/// `{ok, []}` (the list is `Term::Nil`).
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `list_dir_convert/2`.
+pub fn encode_list_dir_ok(raw_names: &[Vec<u8>]) -> Term {
+    let entries: Vec<Term> = raw_names
+        .iter()
+        .filter_map(|name| decode_name_utf8(name))
+        .collect();
+    let list = build_list(entries);
+    Term::Tuple(vec![ok_atom(), list])
+}
+
+/// Encode a `list_dir_all` reply: `{ok, [Charlist | Binary, ...]}`.
+///
+/// For each raw name, if the bytes are valid UTF-8 the name is included as a
+/// charlist; if they are not valid UTF-8 the name is included as a
+/// `Term::Binary` carrying the raw bytes. This matches OTP's
+/// `prim_file:list_dir_1(Name, SkipInvalid=false)` behaviour.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `list_dir_1/2`.
+pub fn encode_list_dir_all_ok(raw_names: &[Vec<u8>]) -> Term {
+    let entries: Vec<Term> = raw_names
+        .iter()
+        .map(|name| decode_name_utf8(name).unwrap_or_else(|| Term::Binary(name.clone())))
+        .collect();
     let list = build_list(entries);
     Term::Tuple(vec![ok_atom(), list])
 }
@@ -123,13 +165,39 @@ pub fn encode_file_info_ok(info: &FileInfo) -> Term {
 }
 
 // ---------------------------------------------------------------------------
-// {ok, CharlistTarget}  (read_link)
+// {ok, CharlistTarget} | {error, einval}  (read_link / read_link_all)
 // ---------------------------------------------------------------------------
 
-/// Encode a successful `read_link` reply: `{ok, CharlistTarget}`.
-pub fn encode_read_link_ok(target: &Path) -> Term {
-    let charlist = path_to_charlist(target);
-    Term::Tuple(vec![ok_atom(), charlist])
+/// Encode a `read_link` reply from raw target bytes.
+///
+/// - Decodable UTF-8 target: `{ok, Charlist}`.
+/// - Undecodable target: `{error, einval}`.
+///
+/// This matches OTP's `prim_file:read_link_1(Name, AcceptRawNames=false)`
+/// -> `translate_raw_name/1` behaviour.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `translate_raw_name/1`.
+pub fn encode_read_link_reply(raw_target: &[u8]) -> Term {
+    match decode_name_utf8(raw_target) {
+        Some(charlist) => Term::Tuple(vec![ok_atom(), charlist]),
+        None => encode_posix_error(&PosixError::Einval),
+    }
+}
+
+/// Encode a `read_link_all` reply from raw target bytes.
+///
+/// - Decodable UTF-8 target: `{ok, Charlist}`.
+/// - Undecodable target: `{ok, Binary}` (raw bytes preserved).
+///
+/// This matches OTP's `prim_file:read_link_1(Name, AcceptRawNames=true)`
+/// behaviour.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `read_link_1/2`.
+pub fn encode_read_link_all_reply(raw_target: &[u8]) -> Term {
+    match decode_name_utf8(raw_target) {
+        Some(charlist) => Term::Tuple(vec![ok_atom(), charlist]),
+        None => Term::Tuple(vec![ok_atom(), Term::Binary(raw_target.to_vec())]),
+    }
 }
 
 // ---------------------------------------------------------------------------

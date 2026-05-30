@@ -845,11 +845,11 @@ fn altname_returns_enotsup() {
 }
 
 // ---------------------------------------------------------------------------
-// list_dir_all (alias)
+// list_dir_all -- decodable names only (UTF-8 happy path)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn list_dir_all_is_an_alias_for_list_dir() {
+fn list_dir_all_utf8_names_returned_as_charlists() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("x.erl"), b"").unwrap();
 
@@ -860,16 +860,17 @@ fn list_dir_all_is_an_alias_for_list_dir() {
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
+    // For UTF-8 names, list_dir_all returns charlists exactly like list_dir.
     let names = parse_list_dir_reply(reply).expect("parse failed");
     assert!(names.contains(&"x.erl".to_owned()));
 }
 
 // ---------------------------------------------------------------------------
-// read_link_all (alias)
+// read_link_all -- decodable target (UTF-8 happy path)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn read_link_all_is_an_alias_for_read_link() {
+fn read_link_all_utf8_target_returned_as_charlist() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("tgt.txt"), b"t").unwrap();
     std::os::unix::fs::symlink("tgt.txt", dir.path().join("lnk.txt")).unwrap();
@@ -881,7 +882,196 @@ fn read_link_all_is_an_alias_for_read_link() {
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
 
-    assert!(
-        matches!(&reply, Term::Tuple(e) if e.len() == 2 && matches!(&e[0], Term::Atom(a) if a.as_str() == "ok"))
-    );
+    // Decodable target: {ok, Charlist}, same as read_link.
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"));
+            let target = charlist_to_string(&elems[1]);
+            assert_eq!(target, "tgt.txt");
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-UTF-8 name encoding (unix only)
+// ---------------------------------------------------------------------------
+//
+// These tests verify the encoding-aware behaviour mandated by OTP's prim_file:
+//   list_dir: undecodable names are silently skipped.
+//   list_dir_all: undecodable names are returned as Term::Binary.
+//   read_link: undecodable target -> {error, einval}.
+//   read_link_all: undecodable target -> {ok, Binary}.
+
+// Raw bytes: 'f' (0x66) followed by two invalid UTF-8 continuation bytes.
+const NON_UTF8_SUFFIX: &[u8] = &[0x80, 0x81];
+const NON_UTF8_NAME_BYTES: &[u8] = &[0x66, 0x80, 0x81]; // "f\x80\x81"
+
+#[cfg(unix)]
+fn make_non_utf8_file_name() -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = b"f".to_vec();
+    bytes.extend_from_slice(NON_UTF8_SUFFIX);
+    std::ffi::OsString::from_vec(bytes)
+}
+
+#[cfg(unix)]
+fn make_non_utf8_link_target() -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(NON_UTF8_NAME_BYTES.to_vec())
+}
+
+/// Create a symlink whose TARGET is a non-UTF-8 OsStr (the link itself has a
+/// valid UTF-8 name so we can request it by name from the host).
+#[cfg(unix)]
+fn create_non_utf8_target_symlink(dir: &std::path::Path) {
+    use std::os::unix::fs::symlink;
+    // The target does not need to exist; readlink just reads the stored bytes.
+    symlink(make_non_utf8_link_target(), dir.join("link_to_nonuft8.txt")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn list_dir_skips_non_utf8_names() {
+    let dir = TempDir::new().unwrap();
+    // One valid UTF-8 file, one non-UTF-8 file.
+    std::fs::write(dir.path().join("valid.erl"), b"").unwrap();
+    std::fs::File::create(dir.path().join(make_non_utf8_file_name())).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"list_dir"), path_binary(".")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    // list_dir skips undecodable names: only "valid.erl" should appear.
+    let names = parse_list_dir_reply(reply).expect("parse failed");
+    assert_eq!(names, vec!["valid.erl"], "non-UTF-8 name should be absent");
+}
+
+#[cfg(unix)]
+#[test]
+fn list_dir_all_includes_non_utf8_names_as_binary() {
+    let dir = TempDir::new().unwrap();
+    // One valid UTF-8 file, one non-UTF-8 file.
+    std::fs::write(dir.path().join("valid.erl"), b"").unwrap();
+    std::fs::File::create(dir.path().join(make_non_utf8_file_name())).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"list_dir_all"), path_binary(".")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    // list_dir_all: both names present; non-UTF-8 name is Term::Binary.
+    // parse_list_dir_reply rejects Binary elements (it is the list_dir codec,
+    // not list_dir_all), so we inspect the raw {ok, List} term directly.
+    let entries = match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"));
+            match elems.into_iter().nth(1).unwrap() {
+                Term::List { elements, .. } => elements,
+                other => panic!("expected list, got: {other:?}"),
+            }
+        }
+        other => panic!("unexpected reply shape: {other:?}"),
+    };
+
+    // There must be exactly two entries.
+    assert_eq!(entries.len(), 2, "expected two entries; got {entries:?}");
+
+    // Partition into charlists and binaries.
+    let (charlists, binaries): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .partition(|e| matches!(e, Term::List { .. } | Term::Nil));
+    assert_eq!(charlists.len(), 1, "expected one charlist (valid.erl)");
+    assert_eq!(binaries.len(), 1, "expected one binary (non-UTF-8 name)");
+
+    // The charlist should decode as "valid.erl".
+    let valid_name = charlist_to_string(charlists[0]);
+    assert_eq!(valid_name, "valid.erl");
+
+    // The binary should carry the exact non-UTF-8 bytes.
+    match binaries[0] {
+        Term::Binary(bytes) => {
+            assert_eq!(
+                bytes.as_slice(),
+                NON_UTF8_NAME_BYTES,
+                "binary bytes mismatch"
+            );
+        }
+        other => panic!("expected Binary for non-UTF-8 name, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_link_non_utf8_target_returns_einval() {
+    let dir = TempDir::new().unwrap();
+    create_non_utf8_target_symlink(dir.path());
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![atom(b"read_link"), path_binary("link_to_nonuft8.txt")]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    // read_link with non-UTF-8 target: {error, einval}
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(
+                matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"),
+                "expected error tag, got: {:?}",
+                elems[0]
+            );
+            assert!(
+                matches!(&elems[1], Term::Atom(a) if a.as_str() == "einval"),
+                "expected einval, got: {:?}",
+                elems[1]
+            );
+        }
+        other => panic!("expected {{error, einval}}, got: {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_link_all_non_utf8_target_returns_binary() {
+    let dir = TempDir::new().unwrap();
+    create_non_utf8_target_symlink(dir.path());
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let req = Term::Tuple(vec![
+        atom(b"read_link_all"),
+        path_binary("link_to_nonuft8.txt"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+
+    // read_link_all with non-UTF-8 target: {ok, Binary(raw_bytes)}
+    match reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            assert!(
+                matches!(&elems[0], Term::Atom(a) if a.as_str() == "ok"),
+                "expected ok tag, got: {:?}",
+                elems[0]
+            );
+            match &elems[1] {
+                Term::Binary(bytes) => {
+                    assert_eq!(
+                        bytes.as_slice(),
+                        NON_UTF8_NAME_BYTES,
+                        "raw target bytes mismatch"
+                    );
+                }
+                other => panic!("expected Binary for non-UTF-8 target, got: {other:?}"),
+            }
+        }
+        other => panic!("expected {{ok, Binary}}, got: {other:?}"),
+    }
 }

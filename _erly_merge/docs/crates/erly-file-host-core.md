@@ -122,10 +122,29 @@ re-encoded to the OTP wire reply, and answered via
 - `{read_file_info, Name}` / `{read_file_info, Name, Opts}` ->
   `{ok, #file_info{}} | {error, Posix}` (posix-integer times, see above)
 - `{read_link_info, Name}` / `{read_link_info, Name, Opts}` -> lstat variant
-- `{read_link, Name}` / `{read_link_all, Name}` ->
-  `{ok, Target} | {error, Posix}`
-- `{list_dir, Name}` -> `{ok, [Filename]} | {error, Posix}` (charlist names)
-- `{list_dir_all, Name}` -> as `list_dir`
+- `{read_link, Name}` -> `{ok, Charlist} | {error, Posix}`. Decodable UTF-8
+  target: `{ok, Charlist}`; undecodable target: `{error, einval}`. Reference:
+  `erts/preloaded/src/prim_file.erl` `translate_raw_name/1`
+  (`AcceptRawNames=false`).
+- `{read_link_all, Name}` -> `{ok, Charlist | Binary} | {error, Posix}`.
+  Decodable target: `{ok, Charlist}`; undecodable target: `{ok, Binary}`
+  carrying the raw bytes. Reference: `prim_file.erl` `read_link_1/2`
+  (`AcceptRawNames=true`).
+- `{list_dir, Name}` -> `{ok, [Charlist, ...]} | {error, Posix}`. Decodable
+  UTF-8 names: charlist. Undecodable names: **skipped** (consistent with OTP's
+  default `+fnuw` behaviour). Reference: `prim_file.erl`
+  `list_dir_convert/2` (`SkipInvalid=true`).
+- `{list_dir_all, Name}` -> `{ok, [Charlist | Binary, ...]} | {error, Posix}`.
+  Decodable names: charlist. Undecodable names: `Term::Binary` carrying raw
+  bytes (included, not skipped). Reference: `prim_file.erl` `list_dir_1/2`
+  (`SkipInvalid=false`).
+
+  **Encoding scope note:** the UTF-8 native encoding case (`+fnw` / `+fnuw`)
+  is modelled. The latin-1 native encoding flag (`+fnl`) and the error-mode
+  (`+fnue`) no_translation path are out of scope for v0.1. `get_cwd` renders
+  the consumer-supplied `FileRoot` path via lossy conversion
+  (`to_string_lossy`) -- consumer-controlled path, known minor gap, not part
+  of this fix.
 - `get_cwd` / `{get_cwd}` -> `{ok, Cwd} | {error, Posix}` (the `FileRoot`)
 - `{altname, Name}` -> `{error, enotsup}` (faithful to OTP on Linux/macOS:
   `unix_prim_file.c` `efile_altname` unconditionally returns ENOTSUP on
