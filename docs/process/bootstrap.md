@@ -40,7 +40,10 @@ OTP/Elixir/Phoenix boot loop -> the G1b assertions -> close-out). The
 canonical *Now* item, the phase detail, and the `#1-72` task-list
 reconciliation live in `docs/process/plan.md`; the milestone arc, the
 dual application-controller (ADR 0011), and the post-v0.5 north star are
-in `docs/design/02-roadmap.md`.
+in `docs/design/02-roadmap.md`. This program assumes erly-side prep (the
+`NodeSubstrate` seam, `erly-file-host`, and `erly-io-lib` consumption):
+Phase 0 is DREAM-only, but Phase 1+ consume it, so verify the erly-prep
+landed (erly `main` / erly plan *Last completed*) before those phases.
 
 ## Environment setup
 

@@ -257,8 +257,14 @@ variants / new fields / changed sigs) are expected -- accommodate
 minimally on the dreamvm side, do not fix erly, route genuine erly
 concerns to the erly workspace. The erly-prep this program assumes
 (`NodeSubstrate` seam, `erly-file-host`, `erly-io-lib` consumption) is
-coordinated through the erly workspace; confirm landing before the phase
-that consumes it.
+coordinated through the erly workspace.
+
+**Verify erly-prep before Phase 1.** Phase 0 (BIF dispatch) is
+DREAM-only -- start it regardless of erly. Before Phase 1+, confirm the
+erly-prep actually landed on erly `main`: the `erly-node-substrate` trait
+crate + `impl NodeSubstrate`, `erly-file-host`, and that `erly-io-lib` is
+consumable. Check erly's `docs/process/plan.md` *Last completed* / erly
+`main`; do not assume the prep is in place from this plan alone.
 
 ## Recent discoveries
 
