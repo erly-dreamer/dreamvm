@@ -88,6 +88,10 @@ impl StubReplyHandle {
 /// no-op.
 pub struct StubSubstrate {
     node: Atom,
+    /// This node incarnation's creation counter. Every pid this stub allocates
+    /// carries it, and `is_local_pid` compares it -- matching `Node`, whose
+    /// `is_local_pid` rejects a same-node-name pid from a different incarnation.
+    creation: u32,
     next_id: u32,
     names: HashMap<Atom, Pid>,
     live: HashSet<Pid>,
@@ -104,6 +108,7 @@ impl StubSubstrate {
     pub fn new(node: &str) -> Self {
         Self {
             node: Atom::from_utf8(node.as_bytes()).expect("valid node atom"),
+            creation: 1,
             next_id: 1,
             names: HashMap::new(),
             live: HashSet::new(),
@@ -140,7 +145,7 @@ impl StubSubstrate {
     fn alloc_pid(&mut self) -> Pid {
         let id = self.next_id;
         self.next_id += 1;
-        Pid::new(self.node.clone(), id, 0, 1)
+        Pid::new(self.node.clone(), id, 0, self.creation)
     }
 
     fn alloc_ref(&mut self) -> Ref {
@@ -269,9 +274,11 @@ impl NodeSubstrate for StubSubstrate {
     }
 
     fn is_local_pid(&self, pid: &Pid) -> bool {
-        // Local iff the pid carries this stub's node atom (the DREAM-shaped
-        // analogue of comparing against the node's own identity).
-        pid.node() == &self.node
+        // Local iff the pid carries this stub's node atom AND its creation --
+        // matching `Node::is_local_pid`, which rejects a same-node-name pid from
+        // a different incarnation. The DREAM-shaped analogue of comparing against
+        // the node's own (name, creation) identity.
+        pid.node() == &self.node && pid.creation() == self.creation
     }
 
     fn reply_gen_call(

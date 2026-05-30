@@ -199,22 +199,6 @@ roadmap (the carried-forward follow-ups + the wave buildout).
 ### Discovered follow-ups (investigate; pursue if they improve the design)
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
 Per-crate detail lands in the relevant scope doc when each is picked up.
-- **`NodeSubstrate` impl differential: `Node` vs the spike `StubSubstrate`.**
-  The spike's `StubSubstrate` is now shared, fidelity-critical test
-  infrastructure -- four `cross_substrate` suites depend on it, and every host
-  retrofit extends it (global added `is_process_alive` / `is_local_pid`; erpc
-  will add `SpawnRequest`). Its fidelity to `Node`'s contract is load-bearing
-  for *all* cross-substrate proofs, but nothing asserts the stub observably
-  behaves like `Node`. The global-host retrofit caught one real divergence by
-  eyeballing (`is_process_alive` returned `false` for remote pids; `Node`
-  returns `true`) -- the next could slip through. **Build a differential
-  contract test:** run the same op sequence against both a real `Node` and a
-  `StubSubstrate` and assert identical observable behaviour. Natural home:
-  extend `erly-node-blocking/tests/substrate.rs` or a new test in the spike.
-  Known divergence to either fix or assert-around: the stub's `is_local_pid`
-  compares the node atom only; `Node` compares atom AND creation (sanctioned by
-  the trait doc as optional, but exactly the class a differential would surface).
-  **Trigger:** before the erpc retrofit lands (it adds the most stub surface).
 - **`erly-erpc-host-blocking` pool-death observability.** If all worker
   threads die, the host accepts + refuses forever with no signal;
   `JoinHandle`s are never observed. Investigate a health / closed signal.
