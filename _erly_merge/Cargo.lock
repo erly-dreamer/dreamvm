@@ -1782,6 +1782,7 @@ dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
+ "erly-node-substrate",
  "erly-otp-harness",
  "erly-symbols",
  "thiserror",

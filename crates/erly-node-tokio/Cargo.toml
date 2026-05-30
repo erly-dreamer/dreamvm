@@ -18,6 +18,7 @@ erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
 erly-erldist = { path = "../erly-erldist" }
 erly-erldist-tokio = { path = "../erly-erldist-tokio" }
+erly-node-substrate = { path = "../erly-node-substrate" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
 thiserror = { workspace = true }
 

@@ -28,7 +28,7 @@ use crate::error::NodeError;
 use crate::events::{NodeEvent, PeerDirection};
 use crate::gen_call::GenCallEnvelope;
 use crate::mailbox::{AsyncMailbox, MailboxEvent, MailboxOptions};
-use crate::send_target::SendTarget;
+use erly_node_substrate::SendTarget;
 
 // ---------------------------------------------------------------------------
 // Node
@@ -305,6 +305,21 @@ impl Node {
                     trace_token: None,
                 };
                 let _ = core.send_to_peer_tx(&node, msg);
+                Ok(())
+            }
+            SendTarget::AliasRef {
+                peer_node,
+                alias_ref,
+            } => {
+                let self_pid = core.process_registry.peek_or_synthetic_pid(&core.name);
+                let msg = erly_erldist::DistMessage::AliasSend {
+                    from: self_pid,
+                    alias: alias_ref,
+                    message,
+                    trace_token: None,
+                };
+                // Fire-and-forget; silently drop if peer gone.
+                let _ = core.send_to_peer_tx(&peer_node, msg);
                 Ok(())
             }
         }

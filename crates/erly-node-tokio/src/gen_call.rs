@@ -1,30 +1,14 @@
-//! gen:call envelope decoding.
+//! gen:call envelope re-exports.
 //!
-//! Mirrors `erly-node-blocking`'s `gen_call.rs` for the tokio variant.
-//! The codec is identical; only the import path differs.
+//! The canonical `GenCallEnvelope` / `GenCallTag` live in
+//! `erly-node-substrate`; this module re-exports them and keeps the
+//! node-internal `alias_atom` helper plus the `decode_gen_call` convenience
+//! wrapper that existing consumers import.
 
 use erly_etf::Term;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::Atom;
 
-/// The decoded tag from a `'$gen_call'` envelope.
-#[derive(Debug, Clone)]
-pub enum GenCallTag {
-    /// Legacy path: monitor reference.
-    Mref(Ref),
-    /// OTP 24+ alias path: alias reference.
-    Alias(Ref),
-}
-
-/// A fully-decoded `'$gen_call'` message.
-#[derive(Debug, Clone)]
-pub struct GenCallEnvelope {
-    /// The calling pid.
-    pub from_pid: Pid,
-    /// The reply routing tag.
-    pub tag: GenCallTag,
-    /// The request payload.
-    pub request: Term,
-}
+pub use erly_node_substrate::{GenCallEnvelope, GenCallTag};
 
 /// The atom used in the alias path reply: `'alias'`.
 pub(crate) fn alias_atom() -> Atom {
@@ -33,56 +17,7 @@ pub(crate) fn alias_atom() -> Atom {
 
 /// Try to decode a term as a `'$gen_call'` message.
 ///
-/// Returns `None` if the term is not a gen:call envelope.
+/// Thin wrapper over [`GenCallEnvelope::try_from_term`].
 pub fn decode_gen_call(term: &Term) -> Option<GenCallEnvelope> {
-    // Shape: {'$gen_call', {FromPid, Tag}, Request}
-    // where Tag is a monitor Ref (legacy) or ['alias'|AliasRef] (OTP 24+).
-    let elements = match term {
-        Term::Tuple(els) if els.len() == 3 => els,
-        _ => return None,
-    };
-    match &elements[0] {
-        Term::Atom(a) if a.as_str() == "$gen_call" => {}
-        _ => return None,
-    }
-    let from_tuple = match &elements[1] {
-        Term::Tuple(t) if t.len() == 2 => t,
-        _ => return None,
-    };
-    let from_pid = match &from_tuple[0] {
-        Term::Pid(p) => p.clone(),
-        _ => return None,
-    };
-    let tag = match &from_tuple[1] {
-        Term::Reference(r) => GenCallTag::Mref(r.clone()),
-        Term::List {
-            elements: list_elems,
-            tail,
-        } => {
-            // ['alias'|AliasRef]
-            if list_elems.len() == 1 {
-                if let Term::Atom(a) = &list_elems[0] {
-                    if a.as_str() == "alias" {
-                        if let Term::Reference(r) = tail.as_ref() {
-                            GenCallTag::Alias(r.clone())
-                        } else {
-                            return None;
-                        }
-                    } else {
-                        return None;
-                    }
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-    Some(GenCallEnvelope {
-        from_pid,
-        tag,
-        request: elements[2].clone(),
-    })
+    GenCallEnvelope::try_from_term(term)
 }
