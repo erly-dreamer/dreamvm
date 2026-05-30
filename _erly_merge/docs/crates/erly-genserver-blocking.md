@@ -179,8 +179,10 @@ integration patterns for the concrete-`Node` driver:
   `run_drive_loop` directly.
 - **Multi-threaded (deferred replies)**: have the worker thread enqueue
   `(envelope, reply_term)` pairs over a channel; the main thread drains the
-  channel after `Node::poll` and calls `Node::reply_gen_call` (or holds a
-  `NodeReplyHandle`). The `Defer` reply variant exists for this pattern.
+  channel after `Node::poll` and calls `Node::reply_gen_call`. The
+  `GenCallEnvelope` is `Send`, so the worker hands it back to the owning thread
+  rather than replying through a node handle. The `Defer` reply variant exists
+  for this pattern.
 
 ### Sys-reply shape (no `{ok, _}` wrapping)
 

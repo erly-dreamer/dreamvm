@@ -270,9 +270,9 @@ to system messages (introspection, terminate); user-facing
 mailbox traffic queues. There is no built-in dead-man's-switch:
 if the caller crashes between `suspend` and `resume`, the peer
 process stays suspended. Composers that want recovery should pair
-this with their own monitoring -- `erly-node-blocking`'s SpawnHandler
-death-callback or `erly-anchor`'s linked-anchor pattern are the
-two precedents.
+this with their own monitoring -- `erly-node-blocking`'s `monitor` /
+`MonitorDown` mechanism or `erly-anchor`'s linked-anchor pattern are
+the two precedents.
 
 Both verbs return the bare atom `ok` on success; the typed
 result is `Result<(), SysError>`. `UnexpectedReply` covers the

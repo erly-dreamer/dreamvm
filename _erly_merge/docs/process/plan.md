@@ -34,98 +34,60 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Retrofit the already-built host crates onto `NodeSubstrate` (ADR 0034
-follow-on).** The seam + de-risking spike have landed (see *Last
-completed*). The next chunk re-targets the existing host crates from a
-concrete `&mut Node` to `&mut impl NodeSubstrate`, so the seam gains real
-consumers (the spike's `EchoHost` is trivial by design) and the
-relapse-to-concrete-`Node` failure mode is closed while the seam is
-fresh. This is the validation that matters: a real supervisor /
-gen_server / pg host driven through the trait stresses the event surface
-the trivial spike did not.
+**`erly-node-tokio` implements `NodeSubstrate` (the seam's unproven half).**
+All five blocking hosts are retrofitted (see *Last completed*); the seam premise
+-- "one sync trait serves blocking AND tokio AND BYO" -- is currently proven only
+for `erly-node-blocking` plus a hand-written stub. The `Arc<Mutex<NodeCore>>`
+async model has not touched the trait, and it is the assumption the *entire host
+tier* rests on. If some op (or the cancellation story) resists the async shape,
+it forces a seam change that ripples back through all five retrofitted hosts --
+cheaper to learn now than after `erly-file-host` and more hosts pile on. This is
+the validation that matters; do it before breadth work.
 
-**`erly-genserver-blocking` pilot DONE (landed) -- it settled the
-recipe.** The retrofit pattern the remaining hosts follow:
-- Generic surface (`spawn_genserver` / `dispatch_event` / `apply_outcome`)
-  takes `S: NodeSubstrate`; the reply / spawn / teardown I/O goes through
-  the trait. The concrete blocking driver (`run_drive_loop`, which WAITS
-  on the concrete `Mailbox`) stays concrete -- that is what "-blocking"
-  means; a foreign substrate writes its own loop over the generic
-  `dispatch_event` + `apply_outcome`.
-- Host events come from `SubstrateEvent` (in `erly-node-substrate`); the
-  blocking driver maps `MailboxEvent -> SubstrateEvent` via the
-  `From` bridge in `erly-node-blocking::substrate_event`.
-- Crate error becomes generic over `S::Error` (`GenServerError<E>` with
-  `Substrate(#[source] E)` -- typed source preserved, not stringified).
-- The seam gained exactly what the host forced, recorded in the
-  `erly-node-substrate` scope doc: `SubstrateEvent::SysCall`, the lifted
-  `SystemMessage`, and `NodeSubstrate::terminate_local` (the spawn
-  teardown counterpart, needed for OTP-faithful `gen_server:init_it`
-  init-failure cleanup over any substrate).
+What it entails:
+- Implement `NodeSubstrate` for the tokio node (`Arc<Mutex<NodeCore>>` or the
+  actor pattern -- the ownership-model choice the `erly-node-tokio` scope doc
+  flags). The trait is sync + non-blocking, so its ops map onto interior-mutable
+  `&self` state; the host's `&mut S` is a cheap handle over that.
+- Adopt the event model the blocking node settled (ADR 0035): inbound
+  `SPAWN_REQUEST`s surface as `SubstrateEvent::SpawnRequest`, answered by
+  `reply_spawn_request`; **drop** the legacy `SpawnHandler` / `SpawnDecision` /
+  `NodeReplyHandle` / `NodeConfig::spawn_handler` the tokio node still carries
+  (the blocking node already cut them). This also un-forks the
+  `SpawnRequest`/`SpawnResponse` types (tokio adopts the `erly-node-substrate`
+  ones).
+- Retrofit one host as proof (genserver-tokio or erpc-host-tokio) so a real
+  async host runs generic over the trait; add a tokio differential against the
+  blocking node / stub.
+- **Coordinate with DREAM:** DREAM already consumes `erly-pg-host-tokio` on
+  `erly_node_tokio::Node` today (`dreamvm-host-runtime`), so the tokio host /
+  node API change is not purely internal -- it ripples into a live downstream
+  consumer. Flag the change to the DREAM side (the dreamvm-host-runtime wrapper
+  is its current prototype for exactly this seam).
 
-Remaining (blocking hosts; only `erly-node-blocking` implements the trait
-today -- tokio waits on `erly-node-tokio`'s impl):
-- `erly-supervisor-host-blocking` -- **DONE** (the hard one; see *Last
-  completed*). The synchronous shutdown was factored into a resumable
-  `PendingTermination` state machine (generic "send exit + record awaited child
-  + complete on the fed-in `MonitorDown`") plus a concrete `drive_pending`
-  blocking driver that owns the `Mailbox::recv` wait + the `Timeout` deadline
-  clock. It forced NO new trait / `SubstrateEvent` extension -- the hardest
-  blocking-wait host composes only the existing seam (recorded in the
-  `erly-node-substrate` scope-doc extension log as a positive signal). Cross-
-  substrate proof landed (`tests/cross_substrate.rs`: a `one_for_all` group
-  restart + a `terminate_child` escalation over the spike's `StubSubstrate`).
-- `erly-pg-host-blocking` -- **DONE** (third host; see *Last completed*). Forced
-  NO seam extension: local-pid enforcement compares against the host's own
-  substrate-allocated pid's node (`self_pid.node()`), so no node-name accessor
-  was added; the `MonitorDown` departure handler performs no substrate op.
-- `erly-global-host-blocking` -- **DONE** (fourth host; see *Last completed*).
-  The first to drive a seam extension: two read-only node-state queries
-  (`is_process_alive` + `is_local_pid`) -- the OTP `global:where/1` liveness gate
-  and the `send` local/remote routing, neither composable from existing ops nor
-  derivable from a host-owned self pid (the global host holds none).
-- `erly-erpc-host-blocking` -- **DONE** (fifth + last blocking host; the hardest;
-  see *Last completed*). It drove the largest seam extension: the inbound
-  `SPAWN_REQUEST` sub-protocol now crosses as an event
-  (`SubstrateEvent::SpawnRequest` + `reply_spawn_request`, spawn value types
-  lifted to `erly-node-substrate`), and `erly-node-blocking`'s synchronous
-  `SpawnHandler` install was replaced by the event model (public `SpawnHandler` /
-  `SpawnDecision` / `NodeConfig::spawn_handler` deleted). Ratified as ADR 0035.
-  The realotp differential passes against real OTP `erpc:call/4`.
-
-**All five blocking hosts are retrofitted; the blocking host retrofit chunk is
-COMPLETE.** The tokio hosts wait on `erly-node-tokio` implementing
-`NodeSubstrate`
-(its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the
-blocking retrofit settles the trait surface.
-
-**Strongly consider pulling `erly-node-tokio implements NodeSubstrate` AHEAD of
-breadth work (`erly-file-host`, more hosts).** The whole seam premise -- "one
-sync trait serves blocking AND tokio AND BYO" -- is currently proven only for
-blocking + a hand-written stub. The `Arc<Mutex<NodeCore>>` async model is the
-unvalidated half, and it is the assumption the entire host tier rests on. If
-some op (or the cancellation story) resists the async shape, it forces a seam
-change that ripples back through all five retrofitted hosts -- cheaper to learn
-now than after more hosts pile on. The trait surface just got simpler (the
-`ReplyHandle` cut), so this is a good moment.
+The trait surface just got simpler (the `ReplyHandle` cut), so this is the right
+moment.
 
 Definition of done:
-- The blocking host crates are generic over `NodeSubstrate`; no concrete
-  `&mut Node` bound remains on their public host constructors.
-- Any trait / `SubstrateEvent` extension a real host forced is reflected
-  in the scope doc, and the spike still compiles + passes.
+- `erly-node-tokio` implements `NodeSubstrate`; at least one tokio host is
+  generic over it (no concrete tokio-`Node` bound on its public constructor).
+- Any seam change the async shape forces is recorded in the `erly-node-substrate`
+  scope doc + an ADR note, and the blocking impl + spike still pass.
 - `cargo test --workspace` + `just preflight` green.
 
-Also reconcile DREAM-consumed crates' Status (the status-drift discovery
-below) -- the hosts DREAM links must read a Status that matches reality.
+Carry-in (do as part of / alongside this):
+- Reconcile DREAM-consumed crates' Status (the status-drift discovery below).
 
 ## Up next
 
-The next active work. `erly-file-host` is the DREAM-v0.5 critical-path
-unblocker; pull it ahead of the host retrofit if DREAM resumption is the
-priority. Both unblock DREAM resuming against settled assumptions.
+After the `erly-node-tokio` seam validation (*Now*). `erly-file-host` is the
+DREAM-v0.5 critical-path unblocker; it was previously *Now* but is sequenced
+after the tokio validation, which de-risks the foundational seam assumption the
+whole host tier (DREAM included) depends on. A DREAM-resumption-first priority
+call could still pull `erly-file-host` ahead -- but the tokio validation is the
+cheaper-to-learn-now item.
 
-- **`erly-file-host` (second DREAM-prep item; after the seam).** The
+- **`erly-file-host` (DREAM-prep item; after the tokio seam validation).** The
   local `prim_file` / `file_server` host pairing `erly-file`'s codec --
   the near-term unblocker for DREAM's `application:load/1` ->
   `file:consult` (DREAM Phase 1 consumes it). Real `std::fs` I/O at the
@@ -201,28 +163,21 @@ roadmap (the carried-forward follow-ups + the wave buildout).
 ### Discovered follow-ups (investigate; pursue if they improve the design)
 These came out of the runtime-sibling sweep after the audit + follow-up wave.
 Per-crate detail lands in the relevant scope doc when each is picked up.
-- **`erly-node-blocking` scope-doc spawn-API rewrite (ADR 0035 fallout).** The
-  `docs/crates/erly-node-blocking.md` scope doc still documents the *removed*
-  synchronous spawn API -- `SpawnHandler`, `SpawnDecision`, `SpawnRequestHandle`,
-  `NodeReplyHandle`, `NodeEvent::SpawnRequestDeferred`, `NodeConfig::spawn_handler`,
-  `Node::reply_handle` -- across ~25 references (config, public-API, event-ref,
-  flow, handler-panic, observability, testing sections). ADR 0035 replaced that
-  with the event model (`NodeEvent::SpawnRequest` + `Node::reply_spawn_request`
-  by ref, no handler, no reply handle) but the erpc + node-substrate scope docs
-  were updated, not this one. `check-scope-docs` validates structure, not API
-  accuracy, so it passed. A focused rewrite of the doc's spawn/handler sections;
-  the design contract must match the code. (Found during the ReplyHandle cut.)
-- **No-spawn-consumer hang + `spawn_defer_timeout` (event-model consequence).**
-  In the event model a Node with no spawn-handling consumer no longer
-  auto-refuses an inbound `SPAWN_REQUEST` (the old `spawn_handler: None` path
-  did); it stashes + surfaces the event, and if nobody replies the peer's
-  `spawn_request` / `erpc:call` hangs until its own timeout or the peer
-  disconnects (the stash is pruned on disconnect). erpc always replies, so this
-  only bites a Node hosting no spawn consumer that receives an unexpected spawn
-  request. ADR 0023 already named `NodeConfig::spawn_defer_timeout:
-  Option<Duration>` as the follow-up to auto-refuse stale stashed requests;
-  pursue if a consumer surfaces a real hang. Document the behaviour in the
-  node-blocking scope doc as part of the rewrite above.
+- **`erly-node-blocking` scope-doc "anticipated Wave-5 gaps" section is stale.**
+  The spawn-API rewrite landed (the doc now matches the event model). Residual:
+  a "future API extensions surfacing during the Wave-5 host-tier-1 buildout"
+  section still frames as *anticipated* work that has since landed (pluggable
+  gen_call dispatch via `SubstrateEvent::GenCall`, the host-tier retrofit). A
+  smaller accuracy pass to reconcile that section against what shipped.
+- **`spawn_defer_timeout` (deferred feature; event-model consequence).** A Node
+  with no spawn-handling consumer no longer auto-refuses an inbound
+  `SPAWN_REQUEST` (documented now in the node-blocking scope doc): it stashes +
+  surfaces the event, and if nobody replies the peer's `spawn_request` /
+  `erpc:call` hangs until its own timeout or the peer disconnects (stash pruned
+  on disconnect). erpc always replies, so this only bites a bare Node receiving
+  an unexpected spawn request. `NodeConfig::spawn_defer_timeout: Option<Duration>`
+  (ADR 0023) to auto-refuse stale stashed requests is the named follow-up;
+  pursue if a consumer surfaces a real hang.
 - **`erly-erpc-host-blocking` pool-death observability.** If all worker
   threads die, the host accepts + refuses forever with no signal;
   `JoinHandle`s are never observed. Investigate a health / closed signal.
@@ -388,33 +343,22 @@ sweep above).
 
 ## Last completed
 
-**`erly-erpc-host-blocking` retrofit onto `NodeSubstrate` (ADR 0035, fifth + last
-blocking host; the hardest -- a whole inbound sub-protocol, not a recipe
-retrofit).** erpc was coupled to the entire inbound `SPAWN_REQUEST` subsystem
-(synchronous `SpawnHandler` install, `SpawnRequest` / `SpawnResponse` /
-`SpawnRequestHandle`, `NodeEvent::SpawnRequestDeferred`, `reply_spawn_request`),
-none of which was on the seam. Landed the event-based design: lifted `SpawnMfa` /
-`SpawnOpts` / `SpawnRequest` / `SpawnResponse` to `erly-node-substrate`; added
-`SubstrateEvent::SpawnRequest` + `NodeSubstrate::reply_spawn_request(&Ref,
-SpawnResponse)`; **changed `erly-node-blocking`'s architecture** -- the node now
-auto-defers every inbound `SPAWN_REQUEST` (stashes a reply handle keyed by ref,
-surfaces `NodeEvent::SpawnRequest`), and the public `SpawnHandler` /
-`SpawnDecision` / `NodeConfig::spawn_handler` were **deleted** (erpc was their
-only real consumer). Rewrote `ErpcHost`: `build` returns `Self` (no handler to
-install), `handle_event<S>` decodes + decides + replies in one place (the old
-`Arc<Mutex<SharedState>>` pending map is gone), `drain_results<S>` delivers via
-`substrate.exit`, `handle_node_events` is the concrete `Node` bridge;
-`ErpcHostError<E>` generic. Ratified as ADR 0035; node-substrate extension log +
-scope docs updated. A subagent rewrote the node-blocking spawn tests to the event
-model (and correctly deleted the now-impossible drop-guard test + adapted the
-orphaned `handler.rs` test fixture). The 27-file `NodeConfig { spawn_handler:
-None }` literal sweep landed (tokio configs untouched -- tokio keeps its own
-`SpawnHandler` until its own reconciliation). Diagnosed + fixed a realotp
-test-counting artifact (the event model drains during `rpc_call`'s pump, which
-the old `total_drained` local missed -- now a shared counter). **The realotp
-differential passes against real OTP `erpc:call/4`** (live, not skipped); all
-node-blocking + erpc tests green. `NodeEvent::SpawnRequest` boxes its payload
-(clippy `large_enum_variant`).
+**All five blocking hosts retrofitted onto `NodeSubstrate`, plus seam
+tightening.** genserver pilot settled the recipe, then supervisor (the hard
+blocking-wait host -- resumable `PendingTermination` state machine, no seam
+extension), pg (no extension; locality from `self_pid.node()`), global (first
+extension: `is_process_alive` + `is_local_pid`), and erpc (the hardest -- a whole
+inbound sub-protocol). erpc forced the event-based spawn seam (ADR 0035): lifted
+`SpawnMfa` / `SpawnOpts` / `SpawnRequest` / `SpawnResponse` to
+`erly-node-substrate`, added `SubstrateEvent::SpawnRequest` +
+`reply_spawn_request`, and **changed `erly-node-blocking`'s architecture** -- the
+node auto-defers every inbound `SPAWN_REQUEST` and the public `SpawnHandler` /
+`SpawnDecision` / `NodeConfig::spawn_handler` were deleted. The realotp
+differential passes against real OTP `erpc:call/4` (live). Then the
+seam-tightening follow-on: cut the vestigial `NodeSubstrate::ReplyHandle` /
+`reply_handle()` (forcing function gone with the event model; DREAM confirmed no
+BYO need), and the `Node`-vs-stub differential contract test landed. Detail in
+the git log + ADR 0035 + the per-crate scope docs.
 
 ### Other active threads (parked behind the buildout)
 

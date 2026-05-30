@@ -697,8 +697,8 @@ messages and reply on their behalf.
   variants both useful.
 - `erly-code-host` -- respond to peer `code:*` queries
   against a consumer-supplied module table.
-- `erly-erpc-host` -- ergonomic wrapper over
-  `Node::SpawnDecision::Defer` with a worker pool. Sync and
+- `erly-erpc-host` -- ergonomic wrapper over the inbound
+  `SpawnRequest` event with a worker pool. Sync and
   tokio variants; the sync variant uses a `crossbeam` channel
   with a thread pool, the tokio variant spawns a task per
   request.
@@ -970,9 +970,10 @@ blocks when full).
 ## `erly-node-tokio` is a rewrite, not a port
 
 `erly-node-blocking` today is single-threaded by design, with state in
-`Rc<RefCell<NodeCore>>`. The scope doc explicitly notes
-"cross-thread use is the actor pattern via `NodeReplyHandle`."
-This means `Node` is `!Send`.
+`Rc<RefCell<NodeCore>>` -- `Node` is `!Send`. Cross-thread work hands
+results back to the owning drive thread (a `Send` `GenCallEnvelope`
+channeled back, etc.) rather than mutating node state from another
+thread.
 
 The tokio sibling cannot be a mechanical translation. The
 ownership model needs redesign:

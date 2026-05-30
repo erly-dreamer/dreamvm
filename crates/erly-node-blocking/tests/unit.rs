@@ -37,7 +37,6 @@
 //! - `GenCallEnvelope::try_from_term`: bare Mref path.
 //! - `GenCallEnvelope::try_from_term`: alias cons cell path.
 //! - `GenCallEnvelope::try_from_term`: wrong atom returns None.
-//! - `Node::reply_handle`: returns a clonable handle; two clones share the queue.
 //! - `KillSubscription` policy: mailbox beyond max is dead-lettered;
 //!   subsequent try_recv returns Killed.
 //! - `SystemMessageHandler`: None handler drops silently; no HandlerPanicked event.

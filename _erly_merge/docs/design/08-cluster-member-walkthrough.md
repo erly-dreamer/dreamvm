@@ -396,8 +396,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The blocking variant runs the gen_server's `handle_call`
-on a worker thread from the supervisor's thread pool (per
-ADR 0023's `SpawnDecision::Defer` pattern). The Node's
+on a worker thread from the supervisor's thread pool (the
+gen_server `CallReply::Defer` pattern, ADR 0023: the worker
+channels the `Send` `GenCallEnvelope` + reply back to the
+drive thread, which calls `Node::reply_gen_call`). The Node's
 single drive thread handles dist I/O; worker threads handle
 gen_server callbacks. Latency for a `gen_server:call` from a
 peer is one cross-thread channel hop.

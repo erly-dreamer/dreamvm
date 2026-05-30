@@ -310,7 +310,11 @@ Subphases:
 3. Async outbound connection.
 4. Async mailbox primitive (tokio MPSC).
 5. Async drive loop (task-per-peer).
-6. `SendableReply` equivalent of `NodeReplyHandle`.
+6. Implement `NodeSubstrate` for the tokio node, adopting the
+   event model (inbound `SPAWN_REQUEST`s surface as
+   `SubstrateEvent::SpawnRequest`, answered by `reply_spawn_request`);
+   drop the legacy `SpawnHandler` / `NodeReplyHandle` the tokio node
+   still carries. (The blocking node already cut these; ADR 0035.)
 7. Public API mirror of `erly-node-blocking` per the API
    surface settled in Phase 5.
 8. Tests including differential against the blocking node.

@@ -1186,11 +1186,12 @@ behavior.
 
 ## Why is `erly-node-tokio` a rewrite of `erly-node-blocking` instead of a port?
 
-`erly-node-blocking` (the renamed `erly-node-blocking`) holds its
-core state in `Rc<RefCell<NodeCore>>` (see
+`erly-node-blocking` holds its core state in
+`Rc<RefCell<NodeCore>>` (see
 `crates/erly-node-blocking/src/node.rs`). This makes `Node`
-`!Send` by design -- the scope doc explicitly notes
-"cross-thread use is the actor pattern via `NodeReplyHandle`."
+`!Send` by design -- cross-thread work hands results back to the
+owning drive thread (a `Send` `GenCallEnvelope` channeled back,
+etc.) rather than mutating node state from another thread.
 
 A tokio sibling cannot mechanically translate this. Tokio's
 work-stealing pool requires task state to be `Send`. So

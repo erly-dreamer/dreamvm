@@ -190,9 +190,9 @@ ecosystem follows their lead):
     fails with `SYSTEM_LIMIT` (process table full, etc.).
     This is the closest match for a node that *chooses* not
     to spawn -- we are saying "we hit a self-imposed limit."
-    erly-node-blocking's default refuse atom on a `SpawnHandler::Refused`
-    with no explicit `reason` is `system_limit` for this
-    alignment.
+    erly-node-blocking's default refuse atom
+    (`SpawnResponse::default_refused()`) is `system_limit` for
+    this alignment.
   - `argument_list_decode_failure` (preloaded
     `erts_internal:dist_spawn_init/1` line 1065) when the
     argument list ETF decode fails on the spawned process
@@ -202,8 +202,9 @@ ecosystem follows their lead):
     layer down.
   erly-node-blocking does **not** emit `noproc`; `noproc` is the
   `gen_server:call`-against-a-dead-pid atom, not a
-  SPAWN_REPLY refuse atom. The consumer can override the
-  refuse atom via `SpawnHandler::Refused { reason }`; the
+  SPAWN_REPLY refuse atom. The consumer chooses the refuse
+  atom via `SpawnResponse::Refused { reason }` (passed to
+  `Node::reply_spawn_request`); the
   recommended atoms are the three OTP-canonical ones above
   plus the catch-all `unsupported` for "this node does not
   host that function family." Most peer RPC layers handle
@@ -218,9 +219,9 @@ ecosystem follows their lead):
   `PeerDisconnected { reason: Error(_) }` event.
   `SPAWN_REPLY` flags
   (`~/github/erlang/otp/erts/emulator/beam/dist.h:185-186`):
-  `LINK = 1 << 0`, `MONITOR = 1 << 1`. When the consumer's
-  `SpawnHandler` accepts, the reply flags are derived from
-  the request's `SpawnOpts { link, monitor }` -- the spawning
+  `LINK = 1 << 0`, `MONITOR = 1 << 1`. When the consumer
+  replies `SpawnResponse::Accepted`, the reply flags are derived
+  from the request's `SpawnOpts { link, monitor }` -- the spawning
   peer asked for link / monitor in the opts list, and the
   reply echoes which it got.
 - Dist protocol opcodes for link / monitor / exit across nodes
@@ -348,11 +349,13 @@ ecosystem follows their lead):
 
 A single `Node` handle, a `NodeConfig` for startup parameters, a
 typed `NodeMode` / `GlobalStrategy` / `NetKernelStrategy` set
-for behaviour selection, pluggable `SpawnHandler` and
-`GlobalHandler` traits for consumer policy, a `Mailbox` for
-inbound-message delivery to local pids, a `NodeEvent` stream for
-poll-driven lifecycle reporting, and the typed errors. Everything
-the crate does is reachable through that surface.
+for behaviour selection, an event-driven inbound `SPAWN_REQUEST`
+sub-protocol (`NodeEvent::SpawnRequest` + `Node::reply_spawn_request`,
+ADR 0035) and pluggable `SystemMessageHandler` / `GlobalHandler`
+traits for consumer policy, a `Mailbox` for inbound-message
+delivery to local pids, a `NodeEvent` stream for poll-driven
+lifecycle reporting, and the typed errors. Everything the crate
+does is reachable through that surface.
 
 ### Public surface
 
@@ -368,8 +371,9 @@ pub struct Node {
     //   named_processes: HashMap<Atom, Pid>
     //   mailboxes: HashMap<Pid, MailboxState>
     //   pending_events: VecDeque<NodeEvent>
+    //   pending_spawn_requests: HashMap<Reference, SpawnRequestHandle>
+    //     (node-internal stashed reply slots, keyed by request ref)
     //   mode: NodeMode
-    //   spawn_handler: Option<Box<dyn SpawnHandler>>
     //   global_strategy: GlobalStrategy
     //   net_kernel_strategy: NetKernelStrategy
     //   system_message_handler: Option<Box<dyn SystemMessageHandler>>
@@ -382,7 +386,6 @@ pub struct NodeConfig {
     pub bind: SocketAddr,                          // 0 = OS-assigned port
     pub epmd: erly_epmd_blocking::ConnectOptions,
     pub creation: u32,                             // > 0 (legacy 1-3 accepted; typical >= 4)
-    pub spawn_handler: Option<Box<dyn SpawnHandler>>,
     pub global_strategy: GlobalStrategy,
     pub net_kernel_strategy: NetKernelStrategy,
     /// Pluggable handler for inbound `sys`-protocol system
@@ -562,13 +565,23 @@ impl Node {
         reply: Term,
     ) -> Result<(), NodeError>;
 
-    // -- Clonable reply side-handle --
-    /// Return a `Clone + Send + Sync` reply handle. Used by
-    /// consumers that take ownership of a SPAWN_REQUEST reply via
-    /// `SpawnDecision::Defer(_)` and need to dispatch the eventual
-    /// `reply_spawn_request` call from a worker thread or async
-    /// task without holding `&mut Node`. See ADR 0023.
-    pub fn reply_handle(&self) -> NodeReplyHandle;
+    // -- Inbound SPAWN_REQUEST reply --
+    /// Reply to a stashed inbound `SPAWN_REQUEST`, identified by
+    /// its request ref (`request.ref_` from the
+    /// `NodeEvent::SpawnRequest` that surfaced it). Dispatches the
+    /// `SPAWN_REPLY` -- accept with the spawned pid, or refuse with
+    /// a reason atom -- to the requesting peer and consumes the
+    /// stashed reply slot. Replying to an unknown ref (already
+    /// replied, or never requested) is a no-op. The send is
+    /// best-effort: a disconnected peer drops silently. Mirrors the
+    /// `NodeSubstrate::reply_spawn_request` trait method (ADR 0035);
+    /// the `Result` matches that signature and is presently always
+    /// `Ok`.
+    pub fn reply_spawn_request(
+        &mut self,
+        request_ref: &Reference,
+        response: SpawnResponse,
+    ) -> Result<(), NodeError>;
 
     // -- Links + monitors --
     pub fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError>;
@@ -699,15 +712,16 @@ pub enum NodeEvent {
     PeerConnected { node: NodeName, direction: PeerDirection },
     PeerDisconnected { node: NodeName, reason: NodeDownReason },
     InboundHandshakeFailed { peer: Option<NodeName>, error: String },
-    SpawnRequest { from: Pid, ref_: Reference, mfa: SpawnMfa, opts: SpawnOpts },
-    /// `SpawnHandler::handle` returned `SpawnDecision::Defer(_)`;
-    /// the consumer has taken reply ownership and erly-node-blocking is
-    /// holding the SPAWN_REQUEST slot open until
-    /// `NodeReplyHandle::reply_spawn_request` arrives. The
-    /// `fingerprint` is the handle's debug-string identity (peer
-    /// node name + request ref); use it to correlate against the
-    /// eventual reply or against a leaked-handle audit.
-    SpawnRequestDeferred { from: Pid, ref_: Reference, fingerprint: String },
+    /// An inbound `SPAWN_REQUEST` arrived (e.g. an `erpc:call`).
+    /// The node has already stashed a reply slot keyed by
+    /// `request.ref_`; the consumer MUST reply -- accept or refuse
+    /// -- via `Node::reply_spawn_request`, or the requesting peer's
+    /// spawn monitor stays pending (its `spawn_request` / `erpc:call`
+    /// hangs until its own timeout or the peer disconnects). There
+    /// is no synchronous spawn-handler callback: every inbound
+    /// request surfaces here. `request` is boxed to keep `NodeEvent`
+    /// small (it carries the full arg-list term).
+    SpawnRequest { request: Box<SpawnRequest> },
     NetKernelQuery { from: NodeName, query: NetKernelQueryKind },
     GlobalProtocol { phase: GlobalPhase, from: NodeName },
     /// A `Backpressure` policy crossed its `high_water` and
@@ -735,7 +749,6 @@ pub enum NodeEvent {
 }
 
 pub enum HandlerKind {
-    Spawn,
     SystemMessage,
     Global,
 }
@@ -744,10 +757,6 @@ pub enum HandlerKind {
 /// carries enough context to correlate the panic with the
 /// inbound message that fired the handler.
 pub enum HandlerContext {
-    /// `SpawnHandler::handle` panicked on a `SPAWN_REQUEST` /
-    /// `SPAWN_REQUEST_TT` from `from` with the given request
-    /// reference and MFA.
-    Spawn { from: Pid, ref_: Reference, mfa: SpawnMfa },
     /// `SystemMessageHandler::handle` panicked while dispatching
     /// a `sys`-protocol message from `from_pid`. The classified
     /// `SystemMessage` kind is included for diagnostic; the
@@ -794,6 +803,14 @@ pub enum NodeDownReason {
     Error(String),
 }
 
+// The inbound SPAWN_REQUEST value types below
+// (SpawnMfa / SpawnOpts / SpawnRequest / SpawnResponse) have their
+// canonical home in `erly-node-substrate` (ADR 0035), so the seam
+// can model the inbound sub-protocol substrate-neutrally;
+// `erly-node-blocking` re-exports them for existing import paths:
+//   pub use erly_node_substrate::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
+// Their shapes are shown here for reference.
+
 pub struct SpawnMfa {
     pub module: Atom,
     pub function: Atom,
@@ -807,45 +824,13 @@ pub struct SpawnOpts {
     pub other: Vec<Term>,                          // unknown opts pass-through
 }
 
-pub trait SpawnHandler: Send + Sync {
-    /// Decide what to do with the incoming SPAWN_REQUEST. Return
-    /// `SpawnDecision::Reply(_)` for an immediate answer from the
-    /// poll-thread context, or `SpawnDecision::Defer(handle)` to
-    /// take ownership of the reply and dispatch it later via
-    /// `NodeReplyHandle::reply_spawn_request` from any thread.
-    /// See ADR 0023 for the rationale (consumer-controlled
-    /// concurrency; erly-node-blocking owns no executor).
-    fn handle(&self, request: SpawnRequest) -> SpawnDecision;
-}
-
 pub struct SpawnRequest {
     pub from: Pid,
-    pub ref_: Reference,
+    pub ref_: Reference,                           // reply key for reply_spawn_request
     pub mfa: SpawnMfa,
     pub args: Term,                                // single payload term (OTP wire shape)
     pub opts: SpawnOpts,
     pub trace_token: Option<Term>,                 // SPAWN_REQUEST_TT (op 30)
-}
-
-pub enum SpawnDecision {
-    /// Reply now, from the poll-thread context. Use this for
-    /// handlers that complete quickly (the typical case: look up
-    /// a registered factory, allocate a local pid, return).
-    Reply(SpawnResponse),
-    /// Take ownership of the reply. erly-node-blocking holds the
-    /// SPAWN_REQUEST slot open and emits
-    /// `NodeEvent::SpawnRequestDeferred { fingerprint }` so the
-    /// consumer can observe the slot is held. The consumer
-    /// eventually calls
-    /// `NodeReplyHandle::reply_spawn_request(handle, response)`;
-    /// if the consumer drops the handle without replying, the
-    /// slot leaks until the underlying dist connection drops
-    /// (the peer's SPAWN_REPLY arrives as part of the channel
-    /// teardown, not from us). A configurable
-    /// `NodeConfig::spawn_defer_timeout` is deferred per ADR
-    /// 0023's "open implementation question" until a consumer
-    /// surfaces a real leak.
-    Defer(SpawnRequestHandle),
 }
 
 pub enum SpawnResponse {
@@ -853,14 +838,13 @@ pub enum SpawnResponse {
     /// SPAWN_REPLY with the pid plus appropriate flags.
     Accepted { pid: Pid },
     /// Refused: reply with this error reason atom. The
-    /// OTP-aligned default (used when the handler returns
-    /// `SpawnResponse::default_refused()` or no handler is
-    /// installed) is `atom("system_limit")` -- "we hit a
-    /// self-imposed limit." Other OTP-canonical atoms are
-    /// `badopt` and `argument_list_decode_failure`; consumers
-    /// may also supply a custom atom such as `unsupported`.
-    /// `noproc` is **not** an OTP SPAWN_REPLY refuse atom
-    /// and erly-node-blocking never emits it on this path.
+    /// OTP-aligned default (`SpawnResponse::default_refused()`)
+    /// is `atom("system_limit")` -- "we hit a self-imposed
+    /// limit." Other OTP-canonical atoms are `badopt` and
+    /// `argument_list_decode_failure`; consumers may also supply
+    /// a custom atom such as `unsupported`. `noproc` is **not**
+    /// an OTP SPAWN_REPLY refuse atom and erly-node-blocking never
+    /// emits it on this path.
     Refused { reason: Atom },
 }
 
@@ -869,33 +853,15 @@ impl SpawnResponse {
     pub fn default_refused() -> SpawnResponse;
 }
 
-/// Opaque handle for a deferred SPAWN_REQUEST reply. `Send +
-/// Sync` so worker threads can hold and reply through it.
-/// Internally identifies (peer NodeName, request Reference);
-/// the debug fingerprint is exposed via
-/// `NodeEvent::SpawnRequestDeferred` for log correlation.
-pub struct SpawnRequestHandle { /* opaque */ }
-
-/// Clonable Send + Sync side-handle for enqueuing deferred
-/// replies from worker threads without holding `&mut Node`.
-/// Obtain one via `Node::reply_handle()`.
-#[derive(Clone)]
-pub struct NodeReplyHandle { /* Arc<Mutex<ReplyQueue>> */ }
-
-impl NodeReplyHandle {
-    /// Enqueue a deferred SPAWN_REPLY. The next `Node::poll`
-    /// call drains the queue and dispatches each reply through
-    /// the appropriate dist controller. Returns `ReplyError`
-    /// if the peer disconnected before the reply could be sent
-    /// (matching `Node::send`'s drop-on-disconnect semantics --
-    /// the consumer learns of the disconnect via the existing
-    /// `PeerDisconnected` event).
-    pub fn reply_spawn_request(
-        &self,
-        handle: SpawnRequestHandle,
-        response: SpawnResponse,
-    ) -> Result<(), ReplyError>;
-}
+// The node stashes a `pub(crate) SpawnRequestHandle` (peer name,
+// request ref, target pid, link / monitor flags) per inbound
+// SPAWN_REQUEST, keyed by `request.ref_` in `pending_spawn_requests`,
+// and consumes it in `reply_spawn_request`. It is a node-internal
+// reply slot, not public API. There is no `Send + Sync`
+// `NodeReplyHandle`: a host replies via `&mut Node` from its drive
+// loop, and a worker thread that computes a reply hands it back to
+// the owning thread (the ADR-0023 `NodeReplyHandle` mechanism was
+// superseded by the event model, ADR 0035 "Update: ReplyHandle cut").
 
 /// A decoded `'$gen_call'` envelope as it arrives in a
 /// `Mailbox` for a named process. The wire shape, per
@@ -1237,7 +1203,7 @@ single-commit buildout. The seven subsystems are:
      `GlobalHandler::handle` and acts on the returned
      `GlobalResponse`.
 
-6. **SPAWN_REQUEST handler.** When inbound bytes are decoded
+6. **SPAWN_REQUEST event.** When inbound bytes are decoded
    into a `SPAWN_REQUEST` / `SPAWN_REQUEST_TT` envelope per
    `dist.c:2884-3009`, the decoder enforces the same wire-shape
    validation OTP enforces (lines 2912-2928):
@@ -1247,25 +1213,39 @@ single-commit buildout. The seven subsystems are:
    - `MFA` 3-tuple with atom / atom / small-int.
    Validation failure surfaces as `DecodeError::InvalidSpawnRequest`
    and tears down the dist connection (OTP does the same via
-   `goto invalid_message`). On a valid request the registered
-   `SpawnHandler` is called with the parsed `SpawnRequest`;
-   its `SpawnResponse` drives the corresponding
-   `SPAWN_REPLY` / `SPAWN_REPLY_TT` reply. The reply tuple
-   carries a `flags` field; the flag bits
+   `goto invalid_message`). On a valid request the node
+   **auto-defers**: it stashes a `pub(crate) SpawnRequestHandle`
+   reply slot keyed by `request.ref_` in `pending_spawn_requests`
+   and surfaces `NodeEvent::SpawnRequest { request }` to the
+   consumer's drive loop (ADR 0035). There is no synchronous
+   `SpawnHandler` callback. The consumer decides accept / refuse /
+   dispatch and replies with `Node::reply_spawn_request(&request.ref_,
+   response)`, which dispatches the corresponding
+   `SPAWN_REPLY` / `SPAWN_REPLY_TT` and consumes the stashed slot.
+   The reply tuple carries a `flags` field; the flag bits
    (`dist.h:185-186`) are `LINK = 1`, `MONITOR = 2`. On
-   `Accepted`, the flags are derived from the request's
-   `SpawnOpts { link, monitor }`. On `Refused { reason }`,
-   the flags field is `0` (OTP sends `make_small(0)` at
-   `dist.c:2974`). With no handler installed, every request is
-   refused with the OTP-canonical atom `system_limit` (the
-   atom OTP itself emits when it cannot spawn -- closest match
-   for "this node chooses not to spawn"). Handler `handle` calls
-   are synchronous from the poll loop's thread; the handler
-   picks concurrency by returning either
-   `SpawnDecision::Reply(SpawnResponse)` (immediate, in-thread)
-   or `SpawnDecision::Defer(SpawnRequestHandle)` (transfer
-   reply ownership to the consumer's worker, which eventually
-   calls `NodeReplyHandle::reply_spawn_request`). See ADR 0023.
+   `SpawnResponse::Accepted`, the flags are derived from the
+   request's `SpawnOpts { link, monitor }` (and, when monitor was
+   requested, the accepted-spawn monitor is recorded keyed by the
+   request ref so the local pid's exit fires the wire
+   `MONITOR_P_EXIT` that `erpc:call/4` reads its result from).
+   On `SpawnResponse::Refused { reason }`, the flags field is `0`
+   (OTP sends `make_small(0)` at `dist.c:2974`).
+
+   Because there is no installed handler, a Node with **no
+   spawn-handling consumer** no longer auto-refuses an inbound
+   request: it stashes the slot and surfaces the event, and if the
+   consumer never replies the requesting peer's `spawn_request` /
+   `erpc:call` hangs until its own timeout or the peer disconnects
+   (at which point `on_peer_disconnect` prunes the stash entry).
+   This is exactly OTP's behaviour for an unanswered `spawn_request`,
+   so no auto-refuse safety net is owed. A consumer that hosts erpc
+   (etc.) always replies, so this only bites a Node that receives an
+   unexpected spawn request with no consumer to answer it. The
+   `NodeConfig::spawn_defer_timeout: Option<Duration>` named by
+   ADR 0023 as the deferred follow-up (auto-refuse stale stashed
+   requests) is not yet implemented; see *Deferred (with
+   engineering reason)*.
 
 7. **Acceptor loop.** Each `poll` call drains any pending TCP
    accepts from the listener, drives the inbound handshake (per
@@ -1280,9 +1260,9 @@ single-commit buildout. The seven subsystems are:
 
 ### Handler panic semantics
 
-The three consumer-supplied handler traits -- `SpawnHandler`,
-`SystemMessageHandler`, `GlobalHandler` -- are user-facing input
-at the framework boundary, the same posture that
+The two consumer-supplied handler traits --
+`SystemMessageHandler` and `GlobalHandler` -- are user-facing
+input at the framework boundary, the same posture that
 `stewardship/resilience.md` describes for parser input: degrade
 gracefully, do not bring the framework down. Real services will
 eventually have a handler bug; erly-node-blocking's job is to keep the
@@ -1299,20 +1279,8 @@ The drive loop (inside `poll`) wraps each handler invocation in
   payloads pass through; non-string payloads render as
   `"non-string panic payload"`).
 - The triggering message is treated as if the handler returned
-  the documented default refuse for its kind. The per-kind
-  default-refuse behaviour is:
-  - **`SpawnHandler`.** Replied to with
-    `SpawnResponse::Refused { reason: atom("system_limit") }` --
-    the same default a no-handler-installed node uses, matching
-    OTP's canonical refuse atom (`dist.c:3003`). The peer
-    observes a clean refuse, identical in shape to the
-    no-handler case. The default-refuse fallback fires
-    regardless of which `SpawnDecision` arm the panicked
-    handler was constructing: if the panic interrupted a
-    `Defer` decision before the consumer recorded the handle,
-    the orphaned handle is silently dropped (no peer-visible
-    artifact) and the refuse goes out as if the handler had
-    returned `Reply(default_refused())`.
+  the documented default for its kind. The per-kind default
+  behaviour is:
   - **`SystemMessageHandler`.** Treated as `None` (no reply).
     The peer's `sys:get_state` / `sys:get_status` call times
     out, matching the no-handler-installed default. The peer
@@ -1324,16 +1292,15 @@ The drive loop (inside `poll`) wraps each handler invocation in
     `in_sync` or other expected reply will time out and treat
     us as a non-participant; an explicit disconnect surfaces
     the failure more promptly. This is asymmetric with the
-    other two (which fall through to refuse / drop) because the
-    `global` protocol is the only one of the three where a
-    silent default-refuse keeps the peer's `global_name_server`
-    waiting for us indefinitely. Disconnect ends the wait
-    cleanly.
+    `SystemMessage` case (which falls through to a silent drop)
+    because the `global` protocol is the one where a silent
+    drop keeps the peer's `global_name_server` waiting for us
+    indefinitely. Disconnect ends the wait cleanly.
 
 The Node continues running. Other subscriptions, other peers,
 and other `poll`-driven work are unaffected. A handler that
 panics on *every* invocation will produce a steady stream of
-`HandlerPanicked` events plus default-refuse replies; the
+`HandlerPanicked` events plus the per-kind default fallbacks; the
 operator's job is to read the events, find the bug, and ship a
 fix. erly-node-blocking does not rate-limit or suppress repeated
 panics; that policy choice belongs to the consumer's
@@ -1489,7 +1456,8 @@ Handled inbound + outbound:
   monitored died. Delivered as
   `MailboxEvent::MonitorDown`.
 - `DOP_SPAWN_REQUEST` (29), `DOP_SPAWN_REQUEST_TT` (30) --
-  peer asks us to spawn. Dispatched through `SpawnHandler`.
+  peer asks us to spawn. Surfaced as `NodeEvent::SpawnRequest`;
+  the consumer replies via `Node::reply_spawn_request`.
 - `DOP_SPAWN_REPLY` (31), `DOP_SPAWN_REPLY_TT` (32) --
   peer replies to a `SPAWN_REQUEST` we sent. Note: v0.1
   does not expose an outbound `Node::spawn` (no consumer
@@ -1553,10 +1521,11 @@ is **not interpreted** by erly-node-blocking; the dist layer is
 the canonical source of the typed shape and v0.1 carries
 the term opaquely.
 
-`SpawnRequest` is the one handler surface that surfaces
+`SpawnRequest` is the one inbound surface that surfaces
 the token directly to a consumer: the `SpawnRequest`
-struct carries `trace_token: Option<Term>` so a
-`SpawnHandler` implementing distributed tracing sees it.
+struct (delivered by `NodeEvent::SpawnRequest`) carries
+`trace_token: Option<Term>` so a consumer implementing
+distributed tracing sees it.
 The other inbound paths flow through `MailboxEvent`
 (`Message`, `Exit`, `MonitorDown`) and `MailboxEvent`
 does not carry a trace-token field in v0.1; the token is
@@ -1567,14 +1536,14 @@ ignores; the consumers who care (distributed-tracing
 agents) want a different ingestion surface anyway (likely
 a `Node::subscribe_trace_events()` channel that surfaces
 the dist-level event with its token, decoupled from the
-mailbox path). The handler-callback surfaces (`SpawnHandler`)
-do carry the token because the handler is already taking a
-structured request value where adding an `Option<Term>`
-field is free.
+mailbox path). The `NodeEvent::SpawnRequest` surface does
+carry the token because the event already delivers a
+structured request value where the `Option<Term>` field is
+free.
 
 For outbound messages, when erly-node-blocking synthesises a
 message on its own (e.g., a `SystemMessage` responder
-reply, a `SpawnReply` from the `SpawnHandler` callback),
+reply, a `SpawnReply` dispatched by `reply_spawn_request`),
 the trace-token field on the outgoing `DistMessage`
 defaults to `None` and the non-TT opcode is emitted. v0.1
 does not auto-propagate inbound tokens through synthesised
@@ -1818,7 +1787,8 @@ but the reply lies about *why* it failed. This is an accepted
 imprecision for the minimal built-in, not a faithful answer.
 
 A richer design -- a **consumer-supplied rex / RPC handler
-hook** (analogous to `SpawnHandler` per ADR 0023) that lets a
+hook** (analogous to the event-driven inbound `SPAWN_REQUEST`
+seam per ADR 0035) that lets a
 consumer answer additional MFAs while `process_info` stays the
 built-in -- is the natural next step if a consumer needs to
 serve more than `process_info` over rex. Beyond serving extra
@@ -1869,8 +1839,9 @@ crate does not pick these up.
   This crate is a *node*, not an application framework. There
   is no `gen_server`-shaped helper, no `supervisor`-shaped
   helper, no `application` lifecycle. The consumer wires their
-  own logic against the `Mailbox` / `SpawnHandler` /
-  `GlobalHandler` hooks; whether that logic looks like a
+  own logic against the `Mailbox`, the `NodeEvent::SpawnRequest`
+  event, and the `SystemMessageHandler` / `GlobalHandler` hooks;
+  whether that logic looks like a
   gen_server, an actor system, or a flat dispatcher is the
   consumer's choice.
 - **DoS hardening against malicious peers.** Inherits the
@@ -2076,6 +2047,23 @@ deferred for concrete engineering reasons.
   same misbehaviour shape (peer floods one pid). Trigger:
   a consumer surfaces a workload where a few large
   messages should trip the limit ahead of many small ones.
+- **`NodeConfig::spawn_defer_timeout` auto-refuse for stale
+  stashed `SPAWN_REQUEST`s.** In the event model (ADR 0035) the
+  node auto-defers every inbound `SPAWN_REQUEST`, stashing a
+  reply slot keyed by `request.ref_`; a Node with no
+  spawn-handling consumer never replies, so the requesting peer's
+  `spawn_request` / `erpc:call` hangs until its own timeout or the
+  peer disconnects (the stash entry is then pruned in
+  `on_peer_disconnect`). This is OTP-faithful for an unanswered
+  `spawn_request`, so no auto-refuse safety net is owed today.
+  *Tool-builder test:* a consumer that wants stale stashed
+  requests auto-refused after a bound rather than left pending.
+  *Engineering reason:* ADR 0023 already named
+  `NodeConfig::spawn_defer_timeout: Option<Duration>` as the
+  follow-up; it needs a per-slot deadline tracked alongside
+  `pending_spawn_requests` and swept on `poll`. *Trigger:* a
+  consumer surfaces a real hang (a Node receiving unexpected spawn
+  requests with no consumer to answer them).
 
 ## Definition of done for v0.1
 
@@ -2093,12 +2081,14 @@ deferred for concrete engineering reasons.
     completes; `nodes()` on a Mode C peer *does* include us;
     the peer's own `net_kernel` registers its view of our
     dist controller cleanly (intra-peer; no wire envelope).
-- `SpawnHandler` callback fires on inbound `SPAWN_REQUEST` and
-  `SPAWN_REQUEST_TT`; the matching `SPAWN_REPLY` /
-  `SPAWN_REPLY_TT` is sent based on the handler's response.
-  No handler => uniformly refused with `system_limit` (the
-  OTP-canonical refuse atom for "this node chose not to
-  spawn").
+- `NodeEvent::SpawnRequest` surfaces on inbound `SPAWN_REQUEST`
+  and `SPAWN_REQUEST_TT`; the matching `SPAWN_REPLY` /
+  `SPAWN_REPLY_TT` is sent when the consumer calls
+  `Node::reply_spawn_request` with `Accepted` / `Refused`.
+  No consumer reply => the request stays stashed and the peer's
+  `spawn_request` / `erpc:call` hangs until its own timeout or
+  the peer disconnects (matching OTP's unanswered-`spawn_request`
+  behaviour); the stash entry is pruned on peer disconnect.
 - `GlobalStrategy::HonestStub`: the `init_connect` ->
   `in_sync` flow works; the peer's `global_name_server` does
   not log errors over the connection lifetime.
@@ -2231,19 +2221,21 @@ acceptor checks the cookie on every inbound handshake; bad
 cookies surface as `InboundHandshakeFailed` and close the
 inbound socket without a registry entry.
 
-The `SpawnHandler` is consumer-supplied. The consumer decides
+Inbound spawn handling is consumer-driven. The consumer decides
 what to do with foreign code requests -- accept and run the
 MFA, accept and synthesise a placeholder pid, refuse with any
-atom reason. This crate validates the wire shape and dispatches
-the parsed `SpawnRequest`; what to do with it is policy, not
-mechanism. A consumer that wires a permissive
-`SpawnHandler::Accepted` into a node exposed on a hostile
-network is doing something the trust model does not vouch for;
-the same applies to peer-supplied messages and the
-consumer-supplied `Mailbox` consumer.
+atom reason. This crate validates the wire shape, surfaces the
+parsed `SpawnRequest` as a `NodeEvent::SpawnRequest`, and
+dispatches whatever `SpawnResponse` the consumer hands back via
+`reply_spawn_request`; what to do with it is policy, not
+mechanism. A consumer that replies `SpawnResponse::Accepted`
+permissively on a node exposed on a hostile network is doing
+something the trust model does not vouch for; the same applies
+to peer-supplied messages and the consumer-supplied `Mailbox`
+consumer.
 
 Same-access caveat: the user attacking themselves (registering
-hostile peers, wiring a malicious `SpawnHandler`,
+hostile peers, accepting malicious spawn requests,
 manufacturing a malformed `NodeConfig`) is out of scope.
 
 ## Performance budget
@@ -2303,11 +2295,12 @@ crate is layer 7 and adopts `tracing` from the start). No
   drain under each `MailboxOverflowPolicy` variant.
 - **Mock-driven tests.** Net_kernel responder dispatches each
   understood request shape; global stub returns `in_sync` on
-  `init_connect`; the consumer-supplied `SpawnHandler` is
-  invoked with the parsed `SpawnRequest` for both
-  `SPAWN_REQUEST` and `SPAWN_REQUEST_TT` envelopes. Mocks use
-  `erly_otp_harness::mock::MockAdapter` per the shared
-  test-mock pattern.
+  `init_connect`; an inbound `SPAWN_REQUEST` / `SPAWN_REQUEST_TT`
+  surfaces a `NodeEvent::SpawnRequest` carrying the parsed
+  `SpawnRequest`, and `reply_spawn_request` dispatches the
+  matching `SPAWN_REPLY`; an unanswered request is pruned on peer
+  disconnect. Mocks use `erly_otp_harness::mock::MockAdapter` per
+  the shared test-mock pattern.
 - **Real-OTP integration tests (live by default).** Full
   handshake in both directions (inbound + outbound); Mode B
   vs Mode C visibility against an `OtpFixture`;
@@ -2636,20 +2629,33 @@ are tempting:
   (the wire shapes are owned by `erly-erldist` two layers
   down). Matches the `erly-anchor`, `erly-trace-blocking`,
   `erly-msacc-blocking` lifecycle-crate shape.
-- **`SpawnHandler` pluggable; default refuses with
-  `system_limit`.** Foreign code execution is the consumer's
-  policy decision, not ours. A node that wants to be a real
-  peer for a cooperating cluster wires a permissive handler;
-  a node that wants to be visible but inert (a forensic
-  probe, an observability agent that should not run
-  peer-supplied code) installs no handler and gets uniform
-  refusal. Both shapes are first-class. The default refuse
-  atom is `system_limit` because it is the OTP-canonical
-  atom emitted on the same wire path (`dist.c:3003`) when
-  the runtime cannot spawn -- "we hit a self-imposed limit"
-  is the closest honest framing for a consumer-driven
-  refusal. `noproc` is **not** an OTP SPAWN_REPLY atom and
-  is deliberately not used here.
+- **Inbound `SPAWN_REQUEST` is an event, not an installed
+  handler (ADR 0035).** Every inbound request auto-defers: the
+  node stashes a reply slot keyed by `request.ref_` and surfaces
+  `NodeEvent::SpawnRequest`; the consumer decides accept / refuse
+  / dispatch and replies via `Node::reply_spawn_request`. Foreign
+  code execution is the consumer's policy decision, not ours. A
+  node that wants to be a real peer for a cooperating cluster
+  replies `Accepted`; a node that wants to be visible but inert (a
+  forensic probe, an observability agent that should not run
+  peer-supplied code) replies `Refused` (the convenience
+  `SpawnResponse::default_refused()` is `system_limit`, the
+  OTP-canonical atom emitted on the same wire path at
+  `dist.c:3003` when the runtime cannot spawn -- "we hit a
+  self-imposed limit" is the closest honest framing for a
+  consumer-driven refusal). `noproc` is **not** an OTP
+  SPAWN_REPLY atom and is deliberately not used here. The event
+  model replaced the former synchronous `SpawnHandler` install
+  (the only real consumer, `erly-erpc-host-blocking`, drives the
+  event loop) so the inbound sub-protocol can cross the
+  `NodeSubstrate` seam (ADR 0034) and serve a BYO-runtime
+  substrate from one host implementation. Consequence: a Node
+  with no spawn-handling consumer no longer auto-refuses -- it
+  stashes and surfaces the event, and an unanswered request leaves
+  the peer's `spawn_request` pending (OTP-faithful) until the peer
+  disconnects, when the stash entry is pruned. See *Deferred
+  (with engineering reason)* for the `spawn_defer_timeout`
+  follow-up.
 - **`GlobalStrategy::HonestStub` default.** Claims zero names,
   the peer's `global_name_server` does not log errors over
   the connection lifetime, but we do not pretend to
@@ -2762,8 +2768,10 @@ shape is the consumer-side equivalent of an OTP process's
 mailbox; the `Node::send` shape is the consumer-side equivalent
 of the `Pid ! Message` send.
 
-The `SpawnHandler` and `GlobalHandler` traits are this crate's
-own choices; the `NodeMode`, `GlobalStrategy`, and
+The `SystemMessageHandler` and `GlobalHandler` traits, and the
+event-driven inbound `SPAWN_REQUEST` seam (`NodeEvent::SpawnRequest`
++ `Node::reply_spawn_request`, ADR 0035), are this crate's own
+choices; the `NodeMode`, `GlobalStrategy`, and
 `NetKernelStrategy` enums are this crate's framing of the OTP
 peer's expectations. The wire-format claims (the five global
 phases, the SPAWN_REQUEST / SPAWN_REPLY opcode set, the
@@ -2850,8 +2858,9 @@ call times out).
 
 ## Group leader handling
 
-`SpawnRequest.group_leader: Pid` is passed through to the
-`SpawnHandler` verbatim. The peer set it on the wire (per
+`SpawnRequest.opts.group_leader: Option<Pid>` is passed through
+to the consumer (on the `NodeEvent::SpawnRequest`) verbatim. The
+peer set it on the wire (per
 `dist.c:2884-3009`'s `gl` field validation, accepting both
 local-to-peer and external pids); the value identifies "the
 process that should receive IO from this spawn target."

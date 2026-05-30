@@ -260,9 +260,10 @@ replies by ref via `reply_spawn_request`. There is no synchronous `SpawnHandler`
 callback and no sentinel-handle / drop-guard machinery -- the node owns the
 stashed reply context, and an unanswered request leaves the peer's spawn monitor
 pending, exactly as OTP does for an unanswered `spawn_request`. The
-`reply_spawn_request` reply is sent immediately (the host holds `&mut substrate`
-in the drive loop); the `NodeReplyHandle` queue remains available for a
-cross-thread reply but erpc does not use it.
+`reply_spawn_request` reply is sent immediately, since the host holds
+`&mut substrate` in the drive loop (the ADR-0023 `NodeReplyHandle` cross-thread
+reply mechanism was cut from the seam -- no consumer needed it once replies come
+from the drive loop; ADR 0035 update note).
 
 ### No shared pending map
 

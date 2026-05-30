@@ -2357,9 +2357,9 @@ impl NodeCore {
         // Stash the reply context keyed by the request ref, then surface the
         // request to the consumer's event loop. There is no synchronous spawn
         // handler: the consumer decides accept / refuse / dispatch and replies
-        // via `reply_spawn_request` (or, cross-thread, `NodeReplyHandle`). Until
-        // it replies, the requesting peer's spawn monitor stays pending -- which
-        // is exactly OTP's behaviour for an unanswered spawn_request.
+        // via `reply_spawn_request` (with `&mut Node`, from the drive loop).
+        // Until it replies, the requesting peer's spawn monitor stays pending --
+        // which is exactly OTP's behaviour for an unanswered spawn_request.
         self.pending_spawn_requests.insert(
             request_id.clone(),
             SpawnRequestHandle {

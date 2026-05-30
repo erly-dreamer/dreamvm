@@ -1454,8 +1454,9 @@ run() ->
 /// than `rpc:call(OurNode, ...)`. On modern OTP (28+ here), `rpc:call`
 /// delegates to `erpc:call` which uses `spawn_request`, not rex -- so
 /// `rpc:call` against erly-node-blocking never reaches the rex responder. Reaching
-/// the responder via the spawn_request / SpawnHandler path is an Open Q
-/// in `docs/crates/erly-node-blocking-blocking.md` (deferred until a consumer needs the
+/// the responder via the inbound spawn_request path (a `NodeEvent::SpawnRequest`
+/// the consumer answers, e.g. via `erly-erpc-host-blocking`) is an Open Q in
+/// `docs/crates/erly-node-blocking.md` (deferred until a consumer needs the
 /// modern-rpc reachability).
 #[test]
 fn process_info_responder_supported_key() {
