@@ -15,6 +15,10 @@ description = "Mode-B / Mode-C Rust-side BEAM node: identity allocation, named-p
 [dependencies]
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
+# The NodeSubstrate seam (ADR 0034): the canonical home for the SendTarget /
+# LinkTarget / GenCallEnvelope / GenCallTag value types this crate re-exports,
+# and the trait this crate implements (`impl NodeSubstrate for Node`).
+erly-node-substrate = { path = "../erly-node-substrate" }
 erly-erldist = { path = "../erly-erldist" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }

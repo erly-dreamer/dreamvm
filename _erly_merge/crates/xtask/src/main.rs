@@ -2353,6 +2353,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-dist-pool-tokio", 6),
         ("erly-cluster", 6),
         ("erly-cluster-strategy", 6),
+        // NodeSubstrate seam: sans-io trait below the Node crates so both Node
+        // siblings (layer 7) and the host crates (layer 8) depend on it without
+        // an upward edge. Per ADR 0034.
+        ("erly-node-substrate", 6),
         // Layer 7: cluster fan-out + node + cover-live + cluster-blocking + cluster-tokio.
         ("erly-cluster-fanout", 7),
         ("erly-cluster-blocking", 7),

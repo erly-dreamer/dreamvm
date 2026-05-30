@@ -1,0 +1,56 @@
+//! The driver-fed event a host handles.
+
+use erly_etf::Term;
+use erly_symbols::{NodeName, Pid, Ref};
+
+use crate::value_types::GenCallEnvelope;
+
+/// An event the consumer's drive loop produces and feeds into a host's
+/// event handler.
+///
+/// This is the inbound side of the [`NodeSubstrate`](crate::NodeSubstrate)
+/// contract: it specifies the *event type* a host handles, NOT a blocking
+/// `recv` that produces them. The consumer's loop produces these events by
+/// blocking, awaiting, or yielding on its own substrate (driver-supplied
+/// waiting) and hands each one to the host. Keeping the wait in the driver is
+/// what lets one synchronous trait serve the blocking, tokio, and cooperative
+/// runtimes alike (ADR 0034, Open Question 2).
+#[derive(Debug, Clone)]
+pub enum SubstrateEvent {
+    /// A plain message delivered to the process mailbox.
+    Message(Term),
+    /// An exit signal delivered as a message (the process traps exits).
+    Exit {
+        /// The pid the exit signal came from.
+        from: Pid,
+        /// The exit reason.
+        reason: Term,
+    },
+    /// A monitor fired: the monitored target went down.
+    MonitorDown {
+        /// The monitor reference returned by `monitor`.
+        ref_: Ref,
+        /// The monitored target (pid, or `{name, node}` for a named monitor).
+        target: Term,
+        /// The DOWN reason.
+        reason: Term,
+    },
+    /// A decoded `'$gen_call'` arrived for this process.
+    GenCall {
+        /// The decoded envelope; reply via `reply_gen_call`.
+        envelope: GenCallEnvelope,
+    },
+    /// A peer node came up (the substrate established a connection).
+    NodeUp(NodeName),
+    /// A peer node went down.
+    ///
+    /// The reason is a substrate-neutral [`Term`]: the Node driver maps its
+    /// typed `NodeDownReason` (connection closed, net-tick timeout, ...) onto
+    /// a term so the host stays decoupled from any one substrate's error model.
+    NodeDown {
+        /// The peer node that went down.
+        node: NodeName,
+        /// The down reason as a term.
+        reason: Term,
+    },
+}

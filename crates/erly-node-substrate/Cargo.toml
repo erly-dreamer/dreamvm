@@ -1,0 +1,17 @@
+[package]
+name = "erly-node-substrate"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The NodeSubstrate seam: a sans-io trait the OTP-service host crates target instead of a concrete Node, so blocking, tokio, and bring-your-own cooperative runtimes all host the same OTP-service logic (ADR 0034)."
+
+# Layer 6: sans-io trait crate, below erly-node-{blocking,tokio} (layer 7) so
+# both Node siblings and the layer-8 host crates can depend on it without an
+# upward edge. Depends only on erly-symbols identity types and erly-etf terms.
+# No erly-node-*, no runtime (tokio / threads), no salsa. Per ADR 0002 / 0034.
+# Surface declared in `docs/crates/erly-node-substrate.md`.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }

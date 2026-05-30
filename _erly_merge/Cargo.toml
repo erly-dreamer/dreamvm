@@ -59,6 +59,7 @@ members = [
     "crates/erly-net-kernel",
     "crates/erly-net-kernel-blocking",
     "crates/erly-net-kernel-tokio",
+    "crates/erly-node-substrate",
     "crates/erly-node-blocking",
     "crates/erly-node-tokio",
     "crates/erly-genserver-blocking",

@@ -1,0 +1,118 @@
+//! The `NodeSubstrate` trait.
+
+use erly_etf::Term;
+use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+
+use crate::options::SpawnOptions;
+use crate::value_types::{GenCallEnvelope, LinkTarget, SendTarget};
+
+/// The seam the OTP-service host crates target instead of a concrete
+/// `&mut Node` (ADR 0034).
+///
+/// **Sans-io.** Every operation is **non-blocking**: a direct state mutation
+/// against an in-process structure (a `NodeCore`, an `Arc<Mutex<NodeCore>>`,
+/// or a foreign VM's process table). The trait carries **no** `recv`, **no**
+/// `poll(timeout)`, **no** `await`: *waiting* is the driver's job. The
+/// consumer's outer loop produces [`SubstrateEvent`](crate::SubstrateEvent)s
+/// -- by blocking, awaiting, or yielding on its own substrate -- and feeds
+/// each one into the host. Because nothing here waits, one **synchronous**
+/// trait definition serves the blocking, tokio, and cooperative-scheduler
+/// drivers alike; an `async` variant would force a function-colour split and
+/// defeat the cooperative-scheduler consumer.
+///
+/// Every op is called single-threaded on the substrate-owning thread (matching
+/// `erly-node-blocking`'s `!Send` `Rc<RefCell<…>>` model and DREAM's
+/// single-scheduler-per-node model). Cross-thread deferred replies go through
+/// the `Send + Sync` [`ReplyHandle`](Self::ReplyHandle) (ADR 0023).
+///
+/// # Pinning the shape
+///
+/// The trait is object-safe-agnostic but consumed by generic bound. This
+/// compiles only while the trait stays synchronous with the associated-type
+/// bounds below -- adding an `async fn` or a `recv` that returns a future
+/// would break it:
+///
+/// ```
+/// use erly_node_substrate::NodeSubstrate;
+///
+/// // A host is generic over the substrate and calls only synchronous ops.
+/// fn host_drives<S: NodeSubstrate>(substrate: &mut S, options: erly_node_substrate::SpawnOptions) {
+///     let _pid = substrate.local_pid();
+///     // The reply handle is `Send + Sync` so a worker thread can hold it.
+///     let handle: S::ReplyHandle = substrate.reply_handle();
+///     fn assert_send_sync<T: Send + Sync>(_: &T) {}
+///     assert_send_sync(&handle);
+///     let _ = options;
+/// }
+/// ```
+pub trait NodeSubstrate {
+    /// The inbound-event handle a spawned local pid owns. The host treats it
+    /// opaquely; the consumer's drive loop reads it to produce
+    /// [`SubstrateEvent`](crate::SubstrateEvent)s.
+    type Mailbox;
+
+    /// The `Send + Sync` deferred-reply side-channel (the `NodeReplyHandle`
+    /// analogue, ADR 0023). Clonable so a worker thread / task / follow-up
+    /// process can hold it without `&mut Self`.
+    type ReplyHandle: Clone + Send + Sync;
+
+    /// The substrate's typed error. The host maps it into its own error enum
+    /// (typically via `#[from]`).
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Allocate a fresh local pid.
+    fn local_pid(&mut self) -> Pid;
+
+    /// Allocate a fresh local reference.
+    fn local_ref(&mut self) -> Ref;
+
+    /// Allocate a local pid and its mailbox.
+    fn spawn_local(&mut self, options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error>;
+
+    /// Allocate a local pid and its mailbox, atomically registered under
+    /// `name`, so no peer can race a `gen_server:call` to the name before the
+    /// mailbox is live.
+    fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        options: SpawnOptions,
+    ) -> Result<(Pid, Self::Mailbox), Self::Error>;
+
+    /// Send `message` to `target` (fire-and-forget, matching OTP `!`).
+    fn send(&mut self, target: SendTarget, message: Term) -> Result<(), Self::Error>;
+
+    /// Establish a monitor from `from` to `target`, returning the monitor ref.
+    fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error>;
+
+    /// Remove a monitor.
+    fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), Self::Error>;
+
+    /// Establish a link from `from` to `to`.
+    fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error>;
+
+    /// Remove a link from `from` to `to`.
+    fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error>;
+
+    /// Send an exit signal to `to` with `reason`.
+    fn exit(&mut self, to: Pid, reason: Term) -> Result<(), Self::Error>;
+
+    /// Register `pid` under `name`.
+    fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error>;
+
+    /// Unregister `name`.
+    fn unregister(&mut self, name: Atom) -> Result<(), Self::Error>;
+
+    /// Look up the pid registered under `name`.
+    fn whereis(&self, name: &Atom) -> Option<Pid>;
+
+    /// Reply to a decoded `'$gen_call'` envelope.
+    fn reply_gen_call(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: Term,
+    ) -> Result<(), Self::Error>;
+
+    /// Return a clonable `Send + Sync` reply handle for enqueuing deferred
+    /// replies from a worker thread / task without holding `&mut self`.
+    fn reply_handle(&self) -> Self::ReplyHandle;
+}
