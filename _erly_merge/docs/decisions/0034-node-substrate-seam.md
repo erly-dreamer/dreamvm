@@ -1,9 +1,22 @@
 # 0034: The `NodeSubstrate` seam (host crates generic over the substrate)
 
-Status: Proposed
+Status: Accepted
 Date: 2026-05-30
 
 Amends ADR 0031.
+
+Accepted: the `erly-node-substrate` trait crate, `impl NodeSubstrate for
+Node` on `erly-node-blocking`, and the de-risking spike
+(`erly-node-substrate-spike`) have landed. The spike drives one generic
+host (`EchoHost`) unchanged over both `erly-node-blocking`'s real `Node`
+and an in-memory foreign-scheduler stub -- no host operation resisted the
+non-blocking trait shape, so the seam is proven. The open questions are
+resolved in the scope doc (value types lifted here + re-exported by the
+Node crates; `Mailbox` stays an associated type with `SubstrateEvent` as
+the fed-in event contract; timers deferred to the first host that needs
+them; `self_pid` dropped -- hosts allocate and store their own pid). The
+remaining work is retrofitting the already-built host fleet onto the
+trait, sequenced in `docs/process/plan.md`.
 
 ## Context
 

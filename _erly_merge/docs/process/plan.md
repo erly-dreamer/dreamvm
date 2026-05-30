@@ -34,51 +34,49 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`NodeSubstrate` seam + de-risking spike (ADR 0034; first DREAM-prep
-item).** Land the seam BEFORE the first OTP-service host so the host
-fleet is generic-over-the-substrate from day one (no retrofit-onto-a-
-frozen-fleet cost). Scope of this chunk, in order:
+**Retrofit the already-built host crates onto `NodeSubstrate` (ADR 0034
+follow-on).** The seam + de-risking spike have landed (see *Last
+completed*). The next chunk re-targets the existing host crates from a
+concrete `&mut Node` to `&mut impl NodeSubstrate`, so the seam gains real
+consumers (the spike's `EchoHost` is trivial by design) and the
+relapse-to-concrete-`Node` failure mode is closed while the seam is
+fresh. This is the validation that matters: a real supervisor /
+gen_server / pg host driven through the trait stresses the event surface
+the trivial spike did not.
 
-1. New sans-io trait crate `erly-node-substrate` (layer 6, below the
-   Node crates at 7) holding the `NodeSubstrate` trait + associated
-   types (`Mailbox`, `ReplyHandle`, `Error`) + the owned value types
-   (`SendTarget`, `LinkTarget`, `GenCallEnvelope`) lifted from
-   `erly-node-blocking` and re-exported there (avoid the identity fork,
-   ADR 0004 spirit). Trait signatures finalized against the *real*
-   `erly-node-blocking` `impl Node` surface, not the scope-doc sketch.
-2. `impl NodeSubstrate for Node` on `erly-node-blocking` -- thin; most
-   ops already exist. `spawn_local` / `spawn_local_named` are the new
-   Node-API additions; `start_timer` / `cancel_timer` are deferred to
-   the first host that needs them per Open Q3 (the spike's gen_server
-   does not exercise timers).
-3. The de-risking spike: one trivial gen_server host (init, one
-   `handle_call`, reply) driven *unchanged* by both (a)
-   `erly-node-blocking`'s real impl and (b) a minimal foreign-scheduler
-   stub (in-memory process table + fed-in event queue -- the DREAM shape
-   in miniature). One host loop on both substrates = abstraction proven.
+Sequence (blocking hosts first -- only `erly-node-blocking` implements
+the trait today):
+1. `erly-genserver-blocking` -- the smallest real host; `spawn_genserver`
+   / `with_node` generalize to `&mut impl NodeSubstrate`. Likely the
+   first to surface a `SubstrateEvent` gap (it consumes `GenCall` *and*
+   `SysCall`; the spike's event enum omits `SysCall`).
+2. `erly-supervisor-host-blocking`, `erly-pg-host-blocking`,
+   `erly-global-host-blocking`, `erly-erpc-host-blocking` -- each takes
+   the trait bound; `with_node(&mut Node, ...)` ->
+   `with_substrate(&mut impl NodeSubstrate, ...)`.
+3. Extend `SubstrateEvent` / the trait *only* as a real host forces it
+   (`SysCall`, `monitor_named`, ...); record each extension in the
+   `erly-node-substrate` scope doc with the host that drove it.
 
-Definition of done for this chunk:
-- `erly-node-substrate` ships with a scope-doc-accurate trait, doc-tests
-  pinning the non-blocking / sync shape, and the foreign-scheduler stub
-  reference impl.
-- `erly-node-blocking` implements the trait; `spawn_local` /
-  `spawn_local_named` exist on the Node surface.
-- The spike's single gen_server host loop runs against both substrates,
-  proving the seam (or surfaces an op that resists the non-blocking
-  shape -- revisit the seam before committing the fleet).
-- `just preflight` green. Open Qs (Mailbox shape, value-type home, timer
-  placement) resolved in the scope doc as the spike settles them.
+The tokio hosts wait on `erly-node-tokio` implementing `NodeSubstrate`
+(its `Arc<Mutex<NodeCore>>` model) -- a sub-task sequenced when the
+blocking retrofit settles the trait surface.
 
-Retrofit of the already-built hosts onto the trait
-(`erly-genserver-blocking`, `erly-supervisor-host-blocking`,
-`erly-pg-host-*`, `erly-global-host-*`, `erly-erpc-host-*`) is the
-follow-on chunk after the spike validates the seam. Also reconcile
-DREAM-consumed crates' Status (see the status-drift discovery below).
+Definition of done:
+- The blocking host crates are generic over `NodeSubstrate`; no concrete
+  `&mut Node` bound remains on their public host constructors.
+- Any trait / `SubstrateEvent` extension a real host forced is reflected
+  in the scope doc, and the spike still compiles + passes.
+- `cargo test --workspace` + `just preflight` green.
+
+Also reconcile DREAM-consumed crates' Status (the status-drift discovery
+below) -- the hosts DREAM links must read a Status that matches reality.
 
 ## Up next
 
-The next active work once the seam lands. This is the erly-side prep
-that unblocks DREAM resuming against settled assumptions.
+The next active work. `erly-file-host` is the DREAM-v0.5 critical-path
+unblocker; pull it ahead of the host retrofit if DREAM resumption is the
+priority. Both unblock DREAM resuming against settled assumptions.
 
 - **`erly-file-host` (second DREAM-prep item; after the seam).** The
   local `prim_file` / `file_server` host pairing `erly-file`'s codec --
@@ -332,17 +330,20 @@ sweep above).
 
 ## Last completed
 
-**OTP-29 final validation pass.** The fifth audit-findings batch
-(childspec c_seq init bodies, system-info non_neg_integer BigInt flags,
-dialect NewFun / nil-true-false / `#Reference` rendering, elixir-dbgi/spec
-declaration-order type vars, config vm.args `build_args_from_string`
-tokeniser, erl-rewrite sys_coverage fidelity, release typed error sources,
-project mix.exs/rebar.config sniffer fixes, etf/file BigInt POSIX
-timestamps, xtask mise-routed oracle generation, core-erlang test
-sentinels) is fully landed on main; every OTP/Elixir citation was
-re-verified against source at integration. `just preflight` is green
-end-to-end (94.6s, all xtask gates incl. roadmap-status / deferrals /
-scope-docs / badrpc). The findings backlog is empty.
+**`NodeSubstrate` seam + de-risking spike (ADR 0034).** The new sans-io
+trait crate `erly-node-substrate` (layer 6) holds `NodeSubstrate` + the
+value types lifted from `erly-node-blocking` (`SendTarget`, `LinkTarget`,
+`GenCallEnvelope`, `GenCallTag`, re-exported there so consumer import
+paths are unchanged) + `SpawnOptions` + `SubstrateEvent`. `erly-node-blocking`
+implements the trait (thin; the only new Node surface is the unnamed
+`spawn_local`). The spike crate `erly-node-substrate-spike` drives one
+generic `EchoHost` unchanged over both the real `Node` and an in-memory
+foreign-scheduler stub -- the seam is proven; no host op resisted the
+non-blocking shape. ADR 0034 is Accepted; the three open questions are
+resolved in the scope doc (`self_pid` dropped, value types lifted +
+re-exported, `Mailbox` stays an associated type with `SubstrateEvent` the
+fed-in contract, timers deferred). `just preflight` green end-to-end
+(119.3s). Merged ff-only to main (linear history).
 
 ### Other active threads (parked behind the buildout)
 
