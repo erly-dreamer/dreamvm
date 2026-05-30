@@ -59,9 +59,29 @@ the clean `io-host` / `net-kernel-host` drop in priority (no DREAM pull, and the
 mailbox-owning-host shape (parameterize by the mailbox type `M`, not `S`). The
 `pg-host-core` extraction design is **decided** (see `backlog.md`: `PgHost<M>`,
 group key `Term`, peer-broadcast moves to the core, peer lifecycle driven by
-`NodeUp`/`NodeDown` so the core needs no extra trait); the implementation is the
-ready-to-cut next step. (Direction + design pass done at the DREAM-consumption
-research; code not yet cut.)
+`NodeUp`/`NodeDown` so the core needs no extra trait).
+
+**In flight (this chunk):** cutting `erly-pg-host-core`. Design fully resolved
+against the code (template: `erly-code-host-core` + bridges). Port rules:
+tokio's `host.rs`/`protocol.rs` are the superset source; make it sans-io +
+generic over `S: NodeSubstrate<Mailbox = M>`; drop `async`; map `node.*` ->
+`substrate.*`; `ensure_local` -> `substrate.is_local_pid`; **delete the
+`monitor_named` peer-node monitor** (peer-down is `SubstrateEvent::NodeDown`,
+peer-discovery is `NodeUp`), so `PeerState.monitor_ref` / `peer_monitor_refs`
+go away; `enable_peer_broadcast(substrate, initial_peers: &[NodeName])` + an
+`enabled` flag gating the NodeUp-driven discover (the trait has no `peers()`;
+bridges supply the set). `handle_event` dispatches Message/MonitorDown/NodeUp/
+NodeDown; `handle_peer_message` stays public (oracle asserts its bool). Bridge
+asymmetry: blocking routes NodeUp/NodeDown via its `From<MailboxEvent>` impl;
+the tokio node delivers peer lifecycle on the **separate** `NodeEvent` stream
+(its `MailboxEvent` has no peer variants), so the tokio bridge needs a
+`handle_node_event` helper mapping `PeerConnected`/`PeerDisconnected` ->
+`NodeUp`/`NodeDown`. Commit sequence: (1) `feat(erly-pg-host-core)` crate +
+host + protocol + error + lib + unit tests vs `StubSubstrate` (no oracle); (2)
+`test(erly-pg-host-core)` move the differential oracle (fixture + test +
+repoint `xtask` `ORACLE_REL`); (3) retrofit `-blocking` bridge; (4) retrofit
+`-tokio` bridge; (5) three scope docs + ADR-0005 ready walk. Oracle split out
+of (1) per the oracle-bearing-buildout exhaustion rule.
 
 ## Up next
 
