@@ -11,7 +11,7 @@
 //!   2. The membership a *real* OTP B scope converges to after the same A
 //!      operations (`get_members` / `get_local_members` per group).
 //!
-//! The Rust oracle test (`crates/erly-pg-host-tokio/tests/oracle.rs`) decodes
+//! The Rust oracle test (`crates/erly-pg-host-core/tests/oracle.rs`) decodes
 //! the captured A->B terms with erly-etf, feeds them through `PgHost`'s state
 //! machine, and asserts `PgHost`'s overlay view matches the captured OTP-B
 //! membership shape (per-group cardinality, empty local view).
@@ -29,7 +29,7 @@ use super::shared::{load_inputs, mise_exec, render_body, run_probe, write_oracle
 
 const PROBE_REL: &str = "oracles/pg-host/probe.erl";
 const INPUTS_REL: &str = "oracles/pg-host/inputs.toml";
-const ORACLE_REL: &str = "../erly-pg-host-tokio/tests/fixtures/pg_host_oracle.toml";
+const ORACLE_REL: &str = "../erly-pg-host-core/tests/fixtures/pg_host_oracle.toml";
 
 /// One curated pg-host scenario.
 #[derive(Debug, Deserialize)]

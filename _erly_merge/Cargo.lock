@@ -1956,7 +1956,9 @@ dependencies = [
  "erly-node-substrate",
  "erly-node-substrate-conformance",
  "erly-symbols",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1966,10 +1968,8 @@ dependencies = [
  "erly-etf",
  "erly-node-tokio",
  "erly-symbols",
- "serde",
  "thiserror",
  "tokio",
- "toml 0.8.23",
 ]
 
 [[package]]

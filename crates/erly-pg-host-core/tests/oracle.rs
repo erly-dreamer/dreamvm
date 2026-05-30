@@ -11,7 +11,9 @@
 //!   node B converged to after the same operations.
 //!
 //! This test decodes the captured A->B terms with `erly-etf`, feeds them
-//! through `PgHost::handle_peer_message`, and asserts:
+//! through `PgHost::handle_peer_message` (driven over a substrate-neutral
+//! [`StubSubstrate`] -- the protocol state machine is substrate-independent),
+//! and asserts:
 //!
 //! 1. `PgHost`'s `get_members` per group reproduces exactly the member pids
 //!    carried in the captured update / local_data terms (self-consistency of
@@ -24,14 +26,19 @@
 //! Pids differ run-to-run and between the probe's two passes, so the test
 //! pins protocol message shapes + per-group cardinality, not byte-equal pids
 //! across passes. See ADR 0008 and `crates/xtask/src/oracle/pg_host.rs`.
+//!
+//! The oracle lives here (the `-core` crate) per the ADR-0008 home-crate rule:
+//! the codec and the state machine it pins both live in `erly-pg-host-core`,
+//! so the differential test rides with them. The runtime bridges
+//! (`erly-pg-host-{blocking,tokio}`) inherit the guarantee without re-running
+//! a separate oracle.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 
 use erly_etf::{Term, decode_with_prefix};
-use erly_node_tokio::{MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
-use erly_pg_host_tokio::{PeerMessage, PgHost, decode_peer_message};
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_node_substrate_conformance::StubSubstrate;
+use erly_pg_host_core::{PeerMessage, PgHost, decode_peer_message};
+use erly_symbols::{Atom, Pid};
 
 const ORACLE_TOML: &str = include_str!("fixtures/pg_host_oracle.toml");
 
@@ -98,24 +105,17 @@ fn parse_membership_counts(field: &str) -> BTreeMap<String, usize> {
     out
 }
 
-fn test_node() -> Node {
-    let config = NodeConfig {
-        name: NodeName::parse("pg_oracle_host@127.0.0.1").expect("valid node name"),
-        cookie: "test_cookie".to_string(),
-        mode: NodeMode::Hidden,
-        bind: "127.0.0.1:0".parse::<SocketAddr>().expect("valid addr"),
-        creation: 1,
-        epmd_address: "127.0.0.1:4369".parse::<SocketAddr>().expect("valid addr"),
-        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
-        net_ticktime: std::time::Duration::from_secs(60),
-    };
-    Node::new(config).expect("node builds")
+/// A fresh stub substrate hosting the local pg scope. The protocol state
+/// machine is substrate-independent, so the oracle runs over the minimal
+/// in-memory stub rather than a concrete node.
+fn stub() -> StubSubstrate {
+    StubSubstrate::new("pg_oracle_host@127.0.0.1")
 }
 
-/// Render `PgHost`'s overlay view as a group-string -> member-pid-set map,
-/// keyed by the group's display string (matching the oracle's group keys,
-/// which are bare atom names).
-fn host_member_counts(pg: &PgHost, groups: &[Term]) -> BTreeMap<String, usize> {
+/// Render `PgHost`'s overlay view as a group-string -> member-count map, keyed
+/// by the group's display string (matching the oracle's group keys, which are
+/// bare atom names).
+fn host_member_counts(pg: &PgHost<()>, groups: &[Term]) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
     for g in groups {
         out.insert(group_key(g), pg.get_members(g).len());
@@ -160,13 +160,13 @@ fn touched_groups(messages: &[Term]) -> Vec<Term> {
     groups
 }
 
-#[tokio::test]
-async fn pg_host_matches_otp_protocol() {
+#[test]
+fn pg_host_matches_otp_protocol() {
     let entries = load_oracle();
     for entry in &entries {
-        let node = test_node();
+        let mut sub = stub();
         let scope = Atom::from_utf8(b"s").expect("scope atom");
-        let mut pg = PgHost::with_node(&node, scope).await;
+        let mut pg = PgHost::with_substrate(&mut sub, scope).expect("host spawns");
 
         let messages = decode_messages(&entry.messages_hex);
         assert!(
@@ -180,7 +180,7 @@ async fn pg_host_matches_otp_protocol() {
             Some(PeerMessage::Discover { version, .. }) => {
                 assert_eq!(
                     version,
-                    erly_pg_host_tokio::PeerVersion::V1,
+                    erly_pg_host_core::PeerVersion::V1,
                     "{}: OTP 29 scope announces version 1",
                     entry.description
                 );
@@ -195,8 +195,7 @@ async fn pg_host_matches_otp_protocol() {
         // node would deliver them to the host's mailbox.
         for term in &messages {
             let handled = pg
-                .handle_peer_message(term, &node)
-                .await
+                .handle_peer_message(&mut sub, term)
                 .expect("peer message handled");
             assert!(
                 handled,
@@ -239,16 +238,16 @@ async fn pg_host_matches_otp_protocol() {
 /// Pin the exact member pids: feed the captured terms and assert `get_members`
 /// returns precisely the pid set carried in those bytes (self-consistency of
 /// the decode + state-machine path against the real wire bytes).
-#[tokio::test]
-async fn pg_host_reproduces_captured_member_pids() {
+#[test]
+fn pg_host_reproduces_captured_member_pids() {
     for entry in &load_oracle() {
-        let node = test_node();
+        let mut sub = stub();
         let scope = Atom::from_utf8(b"s").expect("scope atom");
-        let mut pg = PgHost::with_node(&node, scope).await;
+        let mut pg = PgHost::with_substrate(&mut sub, scope).expect("host spawns");
 
         let messages = decode_messages(&entry.messages_hex);
         for term in &messages {
-            pg.handle_peer_message(term, &node).await.expect("handled");
+            pg.handle_peer_message(&mut sub, term).expect("handled");
         }
 
         // Reconstruct the expected per-group member multiset by replaying the

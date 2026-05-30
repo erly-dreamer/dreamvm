@@ -7,9 +7,10 @@
 //! wire shapes via the pure `protocol` codec.
 //!
 //! The differential oracle that pins these shapes against real OTP lives in
-//! `tests/oracle.rs`; these tests cover the state-machine transitions that
-//! the oracle's curated sequence does not enumerate (unknown-peer update
-//! drop, multi-peer merge, peer-disconnect removal driven by a node monitor).
+//! `erly-pg-host-core` (`tests/oracle.rs`); these tests cover the state-machine
+//! transitions that the oracle's curated sequence does not enumerate
+//! (unknown-peer update drop, multi-peer merge, peer-disconnect removal driven
+//! by a node monitor).
 //!
 //! Remote pids are fabricated with `Pid::new` on a foreign node name; no
 //! second node is started, so the protocol logic is tested in isolation from

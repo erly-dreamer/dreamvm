@@ -351,7 +351,7 @@
 //!                              get_members view a real OTP B scope converges to. Runs under
 //!                              the mise-pinned OTP (29+; the data_publisher form is OTP 29+).
 //!                              Writes `pg_host_oracle.toml` under
-//!                              `crates/erly-pg-host-tokio/tests/fixtures/`. Requires `mise`
+//!                              `crates/erly-pg-host-core/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd` (the probe launches a daemon). See
 //!                              ADR 0008.
 //!   gen-instrument-fixtures    Regenerate the erly-instrument fixture ETF files. Drives an

@@ -20,3 +20,5 @@ thiserror = { workspace = true }
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
