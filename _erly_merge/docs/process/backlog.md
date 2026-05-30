@@ -153,19 +153,6 @@ this doc becomes a graveyard.
   (`Node::reply_spawn_request` / `Node::substrate()` + `NodeSubstrate`), not
   the deleted handler install.
 
-## Known bugs (latent)
-
-- **`erly-erldist-tokio` `SendNetTickFailed` gap.** The tokio dist transport
-  emits only `NetTickTimeout` + `ConnectionClosed`; it never emits
-  `SendNetTickFailed` because it batches the keepalive tick into `write_buf`
-  with user data (a flush failure is unattributable). The blocking driver +
-  OTP (`dist_util.erl:661`) + ADR 0026 distinguish it. A fix is being
-  attempted (attribute a flush failure to `SendNetTickFailed` only when the
-  buffer held just the tick); if it needs a write-architecture change it is
-  deferred with that reason. Belongs in the `erly-erldist-tokio` scope doc when
-  picked up. Until closed, the tokio adapter cannot produce
-  `PeerDownReason::SendNetTickFailed`.
-
 ## Wave buildout (concurrency waves, remaining)
 
 - **Wave 4 remaining (2 crates):** `erly-eprof-tokio` (gleader-discipline
