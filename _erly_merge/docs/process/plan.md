@@ -433,12 +433,11 @@ runs.
 
 ## Open questions
 
-- **Stale workspace MSRV pin.** `Cargo.toml` declares `rust-version = "1.85"`
-  (ADR 0033, set for edition 2024 / async-fn-in-traits), but the workspace uses
-  `if let ... && let ...` let-chains pervasively (stable since Rust 1.88) across
-  dozens of crates. The real MSRV is >= 1.88; there is no MSRV CI gate to catch
-  the gap. Bump the pin (and reconcile ADR 0033) to match reality, or add a let-
-  chain lint if 1.85 is to be honoured. Surfaced during the supervisor retrofit.
+- **MSRV CI gate (follow-up).** The declared MSRV was bumped 1.85 -> 1.88
+  (ADR 0033 amendment) to match the workspace's pervasive let-chain use, but
+  there is still no CI lane enforcing it (`just preflight` builds on the dev
+  toolchain). Add a `cargo +1.88 check` / `cargo-msrv` lane so the declared
+  floor is enforced, not just asserted, and future drift is caught.
 - **First foundation crate to hit 1.0.** `erly-etf` is the
   confirmed leading candidate (exercised without surface gaps
   across phases 3, 6, and 7). Trigger: a consumer that wants

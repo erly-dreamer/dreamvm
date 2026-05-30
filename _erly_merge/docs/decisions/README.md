@@ -191,7 +191,9 @@ one that links the old.
   ADR 0028's MSRV. Workspace MSRV bumps to 1.85 to match
   the edition-2024 floor; the previous 1.75 was inconsistent
   with `edition = "2024"`. ADR 0028's RPITIT motivation is
-  still satisfied (1.85 >> 1.75).
+  still satisfied (1.85 >> 1.75). **Amended 2026-05-30:** floor
+  raised again to 1.88 -- the workspace uses let-chains
+  pervasively (stable in 1.88), so 1.85 was itself inaccurate.
 - [0034](0034-node-substrate-seam.md) -- Amends ADR 0031. The
   OTP-service host logic becomes generic over a `NodeSubstrate`
   trait (sans-io applied to the process substrate: non-blocking

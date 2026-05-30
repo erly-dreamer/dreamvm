@@ -55,9 +55,10 @@ A fresh agent needs the following before driving implementation:
   and oracle probe authoring; full history is useful for "when
   did this change" questions.
 - **Rust toolchain.** Standard `rustup` install; `Cargo.toml`
-  pins the edition. MSRV is 1.85 (per ADR 0033 for edition 2024;
-  previously 1.75 from ADR 0028 for `async fn` in traits via
-  `trait-variant`). No nightly features in use.
+  pins the edition. MSRV is 1.88 (per ADR 0033 as amended -- the
+  let-chain floor; was 1.85 for edition 2024, 1.75 from ADR 0028
+  for `async fn` in traits). No nightly features in use; not yet
+  gated in CI.
 - **`just`.** Install via package manager. `just gate` is the
   pre-commit gate (~3s: fmt-check + check-layers); `just
   preflight` is the pre-push gate (full five-gate sweep).
