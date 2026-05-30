@@ -133,6 +133,10 @@ The blocking convenience driver (synchronous `terminate_child` /
   `ChildStartFailed`, `MaxRestartIntensityExceeded`,
   `SimpleOneForOneRequiresDynamic`, `SimpleOneForOneTerminateByPid`,
   `InvalidChildSpec` (bad `significant` / `auto_shutdown` combination),
+  `TerminationInProgress` (a mutating op -- `start_child` /
+  `start_dynamic_child` / `request_terminate_child` / `drive_retries` -- was
+  called while a child-termination sequence was still in flight; see the
+  precondition note below),
   `AutoShutdownTriggered` (a significant child terminated and the
   `auto_shutdown` condition was met -- consumer tears the tree down).
 - `SupervisorEvent` -- observability surface (see below); drained via
@@ -141,6 +145,20 @@ The blocking convenience driver (synchronous `terminate_child` /
   events accumulated since the last call (or construction). Call after each
   `handle_mailbox_event` / `drive_retries`. The crate does NOT log;
   consumers observe lifecycle points via this event stream.
+
+### Idle precondition on mutating ops
+
+`start_child`, `start_dynamic_child`, `request_terminate_child`, and
+`drive_retries` require the supervisor to be idle (`!has_pending_termination()`)
+and return `Err(TerminationInProgress)` otherwise. A termination in flight holds
+a `PendingTermination` whose child indices and deferred completion would be
+corrupted by a concurrent spawn / restart, and `request_terminate_child` would
+silently clobber the in-flight sequence. The blocking driver upholds this
+automatically -- `terminate_child` / `handle_mailbox_event` pump each sequence to
+completion before returning -- so the guard only bites a foreign driver that
+issues a mutating call without first draining the in-flight termination (feeding
+the awaited DOWNs into `handle_event`). `handle_event`, `escalate_in_flight`,
+`pending_await`, and the read-only accessors are safe to call mid-termination.
 
 ### `SupervisorEvent` variants
 

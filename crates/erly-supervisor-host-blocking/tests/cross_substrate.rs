@@ -21,7 +21,7 @@ use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
 use erly_node_substrate_spike::StubSubstrate;
 use erly_supervisor_host_blocking::{
     ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
-    SupervisorEvent, SupervisorHost,
+    SupervisorEvent, SupervisorHost, SupervisorHostError,
 };
 use erly_symbols::Atom;
 
@@ -339,4 +339,68 @@ fn buffered_sibling_down_does_not_strand_group_restart() {
         6,
         "every child's start_fn re-ran (3 initial + 3 restart)"
     );
+}
+
+/// Mutating ops are rejected while a termination is in flight, instead of
+/// silently corrupting the in-flight `PendingTermination`. A foreign driver
+/// must drive the sequence to completion (feed the awaited DOWNs) first; the
+/// blocking driver never trips this because it pumps each sequence to
+/// completion before returning.
+#[test]
+fn mutating_ops_rejected_mid_termination_over_foreign_substrate() {
+    let mut stub = StubSubstrate::new("sup@stub");
+    let mut sup = SupervisorHost::with_substrate(&mut stub, RestartStrategy::OneForAll, 10, 60)
+        .expect("supervisor spawns on the foreign substrate");
+
+    let starts = Arc::new(Mutex::new(0u32));
+    let pid_a = sup
+        .start_child(
+            &mut stub,
+            spec("a", Arc::clone(&starts), Shutdown::BrutalKill),
+        )
+        .expect("start a");
+    sup.start_child(
+        &mut stub,
+        spec("b", Arc::clone(&starts), Shutdown::BrutalKill),
+    )
+    .expect("start b");
+    let _ = sup.take_events();
+
+    // A fails -> one_for_all begins terminating B; a PendingTermination is now
+    // in flight (B's DOWN not yet fed).
+    sup.handle_event(
+        &mut stub,
+        SubstrateEvent::Exit {
+            from: pid_a,
+            reason: atom_term("crash"),
+        },
+    )
+    .expect("handle A's exit");
+    assert!(sup.has_pending_termination(), "termination in flight");
+
+    // Every mutating entry point refuses, rather than clobbering the sequence.
+    assert!(matches!(
+        sup.start_child(
+            &mut stub,
+            spec("c", Arc::clone(&starts), Shutdown::BrutalKill)
+        ),
+        Err(SupervisorHostError::TerminationInProgress)
+    ));
+    assert!(matches!(
+        sup.request_terminate_child(&mut stub, &atom("a")),
+        Err(SupervisorHostError::TerminationInProgress)
+    ));
+    assert!(matches!(
+        sup.drive_retries(&mut stub),
+        Err(SupervisorHostError::TerminationInProgress)
+    ));
+
+    // Once the sequence completes, mutating ops work again.
+    drain_pending_downs(&mut sup, &mut stub);
+    assert!(!sup.has_pending_termination());
+    sup.start_child(
+        &mut stub,
+        spec("c", Arc::clone(&starts), Shutdown::BrutalKill),
+    )
+    .expect("start_child works once idle");
 }

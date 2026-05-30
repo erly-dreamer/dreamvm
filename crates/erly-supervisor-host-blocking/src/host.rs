@@ -277,6 +277,7 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// Fails with [`SupervisorHostError::ChildAlreadyRegistered`] if a child
     /// with the same `id` is already registered.
     pub fn start_child(&mut self, substrate: &mut S, spec: ChildSpec<S>) -> Result<Pid, SubErr<S>> {
+        self.ensure_idle()?;
         if self.strategy == RestartStrategy::SimpleOneForOne {
             return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
         }
@@ -313,6 +314,7 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
         substrate: &mut S,
         spec: ChildSpec<S>,
     ) -> Result<Pid, SubErr<S>> {
+        self.ensure_idle()?;
         if self.strategy != RestartStrategy::SimpleOneForOne {
             return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
         }
@@ -351,6 +353,7 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
         substrate: &mut S,
         id: &Atom,
     ) -> Result<(), SubErr<S>> {
+        self.ensure_idle()?;
         if self.strategy == RestartStrategy::SimpleOneForOne {
             return Err(SupervisorHostError::SimpleOneForOneTerminateByPid);
         }
@@ -528,6 +531,7 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// first non-running child (OTP re-runs the whole `restart(Strategy, Child,
     /// State)` on the `try_again_restart` cast, `supervisor.erl:1263-1264`).
     pub fn drive_retries(&mut self, substrate: &mut S) -> Result<(), SubErr<S>> {
+        self.ensure_idle()?;
         if !self.has_pending_retries() {
             return Ok(());
         }
@@ -555,6 +559,21 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
+
+    /// Reject a mutating operation while a termination sequence is in flight.
+    ///
+    /// Guards the operations whose state would be corrupted by running
+    /// mid-termination (see [`SupervisorHostError::TerminationInProgress`]). The
+    /// blocking driver never trips this -- it pumps each sequence to completion
+    /// synchronously before returning control -- so this only bites a foreign
+    /// driver that issues a mutating call without first draining the in-flight
+    /// termination via `handle_event`.
+    fn ensure_idle(&self) -> Result<(), SubErr<S>> {
+        if self.pending_termination.is_some() {
+            return Err(SupervisorHostError::TerminationInProgress);
+        }
+        Ok(())
+    }
 
     /// Pop the next buffered re-dispatch event (FIFO, preserving arrival order).
     pub(crate) fn next_buffered(&mut self) -> Option<SubstrateEvent> {

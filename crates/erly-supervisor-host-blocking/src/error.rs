@@ -81,6 +81,23 @@ pub enum SupervisorHostError<E> {
         reason: &'static str,
     },
 
+    /// A mutating operation was called while a child-termination sequence was
+    /// still in flight.
+    ///
+    /// `start_child` / `start_dynamic_child` / `request_terminate_child` /
+    /// `drive_retries` require the supervisor to be idle
+    /// (`!has_pending_termination()`): a termination in progress holds a
+    /// `PendingTermination` whose `children` indices and deferred completion
+    /// would be corrupted by a concurrent spawn / restart, and
+    /// `request_terminate_child` would silently clobber the in-flight sequence.
+    /// The blocking driver upholds this automatically (its `terminate_child` /
+    /// `handle_mailbox_event` pump each sequence to completion before returning);
+    /// a foreign driver must drive the in-flight termination to completion
+    /// (feed the awaited DOWNs into `handle_event`) before issuing the next
+    /// mutating call.
+    #[error("operation rejected: a child-termination sequence is in flight")]
+    TerminationInProgress,
+
     /// The supervisor's `auto_shutdown` policy was triggered: a significant
     /// child terminated (without restart) and the policy condition was met.
     ///
