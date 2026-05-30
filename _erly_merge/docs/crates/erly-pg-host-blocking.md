@@ -118,10 +118,13 @@ ignores).
   deferral): once peer-broadcast lands, `get_members` will include remote
   node memberships; `get_local_members` will remain local-only. Until then,
   both return the local list.
-- **Arbitrary-term group keys** (deferred): OTP `group() :: term()` allows
-  any Erlang term as a group key. This crate uses `Atom` keys at the API
-  level. Supporting arbitrary `Term` keys requires `Term` to be `Eq + Hash`,
-  which is deferred until a consumer needs it.
+- **Arbitrary-term group keys** (deferred -- closes with the `erly-pg-host-core`
+  extraction): OTP `group() :: term()` allows any Erlang term as a group key;
+  this crate uses `Atom` keys at the API level only because it was built
+  local-only ahead of the `NodeSubstrate` seam. There is **no** engineering
+  blocker -- `erly_etf::Term` already derives `Eq + Hash`, and the
+  `erly-pg-host-tokio` sibling already keys groups by `Term`. The `pg-host-core`
+  extraction standardises both bridges on `Term` keys (see `backlog.md`).
 - **`monitor_scope` / `monitor` / `demonitor`** (deferred): OTP 25.1 added
   subscriber notifications (`pg:monitor_scope/1`, `pg:monitor/2`) that send
   `{Ref, join, Group, Pids}` and `{Ref, leave, Group, Pids}` messages to
