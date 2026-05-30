@@ -702,34 +702,40 @@ fn rename_file() {
 }
 
 // ---------------------------------------------------------------------------
-// set_cwd (rebind root)
+// set_cwd (deferred: answered enotsup, not served)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn set_cwd_rebinds_root() {
+fn set_cwd_returns_enotsup() {
+    // set_cwd is recognised but answered {error, enotsup} (deferred). It is
+    // NOT dropped -- a recognised request always replies so a gen_server:call
+    // peer never hangs. A faithful set_cwd needs a cwd distinct from the
+    // immovable sandbox root (see host.rs); the rebind-the-root shortcut
+    // narrows the sandbox irreversibly, so it is deferred rather than shipped
+    // broken.
     let dir = TempDir::new().unwrap();
     let sub = dir.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
-    std::fs::write(sub.join("inner.txt"), b"inside").unwrap();
 
     let mut substrate = make_substrate();
+    // Not read-only: prove the enotsup is the deferral, not the write gate.
     let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
 
-    // set_cwd to "sub" -- rebinds effective root.
     let req = Term::Tuple(vec![atom(b"set_cwd"), path_binary("sub")]);
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    // {error, enotsup}
+    let err = parse_read_file_reply(reply, None).unwrap_err();
     assert!(
-        matches!(&reply, Term::Atom(a) if a.as_str() == "ok"),
-        "set_cwd: {reply:?}"
+        matches!(
+            err,
+            FileError::Posix {
+                reason: PosixError::Enotsup,
+                ..
+            }
+        ),
+        "set_cwd should answer {{error, enotsup}}; got {err:?}"
     );
-
-    // Now read_file "inner.txt" should succeed (root is now .../sub).
-    let req = Term::Tuple(vec![atom(b"read_file"), path_binary("inner.txt")]);
-    let envelope = make_envelope(&mut substrate, req);
-    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
-    let bytes = parse_read_file_reply(reply, None).expect("read after set_cwd failed");
-    assert_eq!(bytes, b"inside");
 }
 
 // ---------------------------------------------------------------------------

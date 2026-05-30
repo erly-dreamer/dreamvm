@@ -181,9 +181,13 @@ fn metadata_to_file_info(meta: &std::fs::Metadata, _path: &Path) -> Result<FileI
         (
             meta.mode(),
             meta.nlink() as u32,
-            // Use dev() as major_device (the full device ID); minor_device = 0.
-            // OTP's prim_file_nif.c uses st_dev directly for major_device
-            // and 0 for minor_device on most platforms.
+            // major_device = st_dev (the device the file resides on).
+            // minor_device is left 0: it is only meaningful for character/block
+            // device files (file.hrl: "Only valid for character devices on
+            // Unix"), which the boot path never touches. A faithful split for
+            // device nodes would use st_rdev (`meta.rdev()`) -- deferred until a
+            // consumer serves them; verify the exact prim_file mapping against
+            // OTP source before relying on it.
             meta.dev(),
             0u64,
             meta.ino(),

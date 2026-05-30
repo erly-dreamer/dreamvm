@@ -72,8 +72,11 @@ pub enum FileRequest {
         /// The path of the new hard link.
         new: PathBuf,
     },
-    /// `{set_cwd, Name}` -- rebind the effective root within the sandbox.
-    SetCwd(PathBuf),
+    /// `{set_cwd, Name}` -- recognised but answered `{error, enotsup}`
+    /// (deferred). A faithful `set_cwd` needs a cwd distinct from the
+    /// immovable sandbox root; the rebind-the-root shortcut narrows the
+    /// sandbox irreversibly. The path arg is not decoded. See `host.rs`.
+    SetCwd,
     /// `{write_file_info, Name, Info}` / `{write_file_info, Name, Info, Opts}` --
     /// set file metadata (atime/mtime). Recognised but not implemented at v0.1;
     /// the host replies `{error, enotsup}` so callers fail fast rather than
@@ -171,8 +174,8 @@ pub fn decode_request(request: &Term) -> Option<FileRequest> {
                     return Some(FileRequest::MakeLink { existing, new });
                 }
                 "set_cwd" if fields.len() == 2 => {
-                    let path = decode_path(&fields[1])?;
-                    return Some(FileRequest::SetCwd(path));
+                    // Path not decoded -- set_cwd is answered `enotsup` (deferred).
+                    return Some(FileRequest::SetCwd);
                 }
                 // write_file_info: arity 3 ({write_file_info, Name, Info}) or
                 // arity 4 ({write_file_info, Name, Info, Opts}).

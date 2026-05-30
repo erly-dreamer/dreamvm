@@ -140,8 +140,6 @@ re-encoded to the OTP wire reply, and answered via
 - `{rename, From, To}` -> `ok | {error, Posix}`
 - `{make_symlink, Existing, New}` / `{make_link, Existing, New}` ->
   `ok | {error, Posix}`
-- `{set_cwd, Name}` -> `ok | {error, Posix}` (rebinds the effective root
-  within the sandbox)
 
 Unrecognised requests follow OTP's `file_server` catch-all
 (`error_logger:error_msg` + `{noreply, State}`): the host sends **no reply**
@@ -167,6 +165,17 @@ the `{error, Posix}` reply, never stringified.
   never calls `write_file_info`. The host recognises and answers the request
   with `{error, enotsup}` so a `gen_server:call` peer fails fast rather than
   hanging. Trigger: a consumer needing server-side metadata writes.
+
+- **`{set_cwd, Name}`** -- **deferred-with-engineering-reason**: a faithful
+  `set_cwd` needs a *cwd* tracked separately from the immovable sandbox *root*
+  (relative paths resolve against the cwd; the root stays the escape boundary).
+  Collapsing cwd into root -- the obvious shortcut -- is broken: it narrows the
+  sandbox irreversibly (after `set_cwd` into a subdir you could never reach a
+  sibling or climb back, since `..` would escape the new, smaller root). The
+  boot path never sets cwd, so the host recognises and answers `set_cwd` with
+  `{error, enotsup}` (fail-fast, never dropped) and defers the cwd/root split.
+  Trigger: a consumer that needs server-side cwd semantics. (`get_cwd`
+  continues to report the fixed root.)
 - **Streaming / chunked file handles** (`{open, Name, ModeList}` ->
   `file_io_server` + `file:read/2`'s server-side fd state machine, and the
   `{copy, ...}` request that opens both ends) -- **deferred** with an
@@ -262,8 +271,8 @@ request is a capability the consumer must enable deliberately.
 2. **`-tokio` `spawn_blocking` offload** -- whether the async flavour offloads
    `std::fs` by default or only under a config knob. Deferred until a consumer
    profile makes slot-blocking measurable (lands in `erly-file-host-tokio`).
-3. **`set_cwd` semantics under a sandbox** -- whether `set_cwd` rebinds the
-   effective root or is a no-op error. Modelled as a rebind-within-root at
-   v0.1; the OTP `prim_file:set_cwd` changes the port's cwd, which the sandbox
-   approximates by moving the effective root. Revisit if a consumer relies on
-   absolute-cwd semantics.
+3. **`set_cwd` semantics under a sandbox** -- *resolved*: deferred, answered
+   `{error, enotsup}` (see Out of scope). The rebind-within-root model
+   considered at draft time is broken (irreversible sandbox narrowing); a
+   faithful impl needs a cwd tracked separately from the root, deferred until a
+   consumer needs it.

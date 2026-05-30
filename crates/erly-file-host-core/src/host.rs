@@ -269,19 +269,17 @@ impl<M> FileHost<M> {
                     Err(e) => encode_posix_error(&e),
                 }
             }
-            FileRequest::SetCwd(path) => {
-                if self.config.read_only {
-                    return encode_posix_error(&PosixError::Eacces);
-                }
-                // Rebind the effective root within the sandbox.
-                match self.root.resolve(&path) {
-                    Ok(abs) => {
-                        self.root = FileRoot::new(abs);
-                        encode_ok()
-                    }
-                    Err(e) => encode_posix_error(&e),
-                }
-            }
+            // `set_cwd` is answered `{error, enotsup}` (deferred), not served.
+            // A faithful `set_cwd` needs a *cwd* distinct from the immovable
+            // sandbox *root*: relative paths would resolve against the cwd while
+            // the root stays the escape boundary. Collapsing cwd into root (the
+            // obvious shortcut) has broken semantics -- it irreversibly narrows
+            // the sandbox (you could never reach a sibling or climb back, since
+            // `..` would escape the new, smaller root). The boot path never sets
+            // cwd, so rather than ship the broken rebind we answer `enotsup`
+            // (so a `gen_server:call` peer fails fast instead of hanging) and
+            // defer the cwd/root split. See the scope doc Out-of-scope section.
+            FileRequest::SetCwd => encode_posix_error(&PosixError::Enotsup),
 
             // write_file_info: deferred-with-engineering-reason. Setting
             // atime/mtime requires the `filetime` crate or libc `utimensat`;
