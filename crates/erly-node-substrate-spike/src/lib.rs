@@ -1,6 +1,7 @@
 //! ADR-0034 de-risking spike: one trivial gen_server-style host generic over
-//! [`NodeSubstrate`], proving the seam abstracts the same host code over both
-//! a real `erly-node-blocking` `Node` and a foreign-scheduler stub.
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate), proving the seam
+//! abstracts the same host code over both a real `erly-node-blocking` `Node`
+//! and a foreign-scheduler stub.
 //!
 //! This is a **spike / reference crate, not a shipped capability**. It has no
 //! scope doc (ADR 0005 mandates one for a *release*, not for a de-risking
