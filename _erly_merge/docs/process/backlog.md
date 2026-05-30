@@ -201,6 +201,30 @@ this doc becomes a graveyard.
 
 ## Known bugs (latent)
 
+- **`erly-node-blocking`'s `MailboxEvent::NodeUp` / `NodeDown` are vestigial --
+  the node never emits them, and the `From<MailboxEvent>` arms that map them are
+  dead.** Peer connect/disconnect is actually delivered in the `Vec<NodeEvent>`
+  returned by `Node::poll` (`NodeEvent::PeerConnected` / `PeerDisconnected`, the
+  same node-level stream the tokio node exposes via `take_pending_events`), NOT
+  on any mailbox. **Surfaced by the pg-host-core extraction:** the blocking
+  bridge initially routed peer lifecycle through the dead mailbox path, so
+  peer-disconnect overlay cleanup never fired on a real node; fixed by adding a
+  `handle_node_event` helper (symmetric to the tokio bridge) that maps
+  `NodeEvent::PeerConnected`/`PeerDisconnected` -> `SubstrateEvent::NodeUp`/
+  `NodeDown`. **Fleet audit owed:** any other substrate-generic host that
+  consumes `SubstrateEvent::NodeUp`/`NodeDown` via the blocking `From<MailboxEvent>`
+  is mis-wired the same way -- `erly-genserver-blocking`'s `drive.rs` handles
+  both variants and its `run_drive_loop` reads the mailbox; verify it (and any
+  sibling) actually pumps `node.poll()`'s `NodeEvent`s, not just the mailbox, or
+  it silently never sees node up/down. **Decision owed:** either delete the
+  vestigial `MailboxEvent::NodeUp`/`NodeDown` variants + their `From` arms (and
+  move all consumers to a node-event helper), or make the blocking node actually
+  emit them to `monitor_nodes`-subscribed mailboxes (OTP-faithful, but needs a
+  subscription op the `NodeSubstrate` seam deliberately lacks). Deleting is the
+  simpler, more honest pre-1.0 move given the node-event stream already carries
+  the truth. **Trigger:** the genserver / supervisor-host tokio retrofits (which
+  also touch this path), or the readiness fleet pass.
+
 - **Blocking `is_process_alive` reports `true` for a killed-but-undrained slot.**
   The exit-signal kill/normal rules themselves are now FIXED (the unified
   exit-signal helper -- `normal` ignored, `kill` -> `killed`, `kill` bypasses

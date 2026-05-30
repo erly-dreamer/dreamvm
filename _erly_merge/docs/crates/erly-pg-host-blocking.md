@@ -12,8 +12,9 @@ release-readiness pass -- not here.
 `erly-node-substrate` (6) for `SubstrateEvent`.
 
 **Dependencies:** `erly-pg-host-core` (the host machinery), `erly-node-blocking`
-(concrete `Node`, `Mailbox`, `MailboxEvent`, `NodeError`), `erly-node-substrate`
-(`SubstrateEvent`).
+(concrete `Node`, `Mailbox`, `MailboxEvent`, `NodeEvent`, `NodeDownReason`,
+`NodeError`), `erly-node-substrate` (`SubstrateEvent`), `erly-etf` + `erly-symbols`
+(the `nodedown_reason` term lowering in `handle_node_event`).
 
 ## What this crate is
 
@@ -24,7 +25,13 @@ release-readiness pass -- not here.
   type parameter from consumers.
 - A **`handle_mailbox_event`** free function that converts a blocking
   `MailboxEvent` into a `SubstrateEvent` (via the existing `From<MailboxEvent>`
-  impl in `erly-node-blocking`) and dispatches to `PgHost::handle_event`.
+  impl in `erly-node-blocking`) and dispatches to `PgHost::handle_event`. This
+  carries the host's per-process inbound: protocol terms (`Message`) and
+  member-departure monitor-downs (`MonitorDown`).
+- A **`handle_node_event`** free function that maps a `NodeEvent` from
+  `Node::poll` -- `PeerConnected`/`PeerDisconnected` -> `SubstrateEvent::NodeUp`/
+  `NodeDown` -- into the host, with the typed `NodeDownReason` lowered to its OTP
+  `nodedown_reason` atom term. This carries peer lifecycle (see below).
 - An **`enable_peer_broadcast`** free function that collects `node.peers()`
   (an immutable borrow) then calls `PgHost::enable_peer_broadcast` with `node`
   (a mutable borrow) and the collected peer list. The collection step is
@@ -33,25 +40,35 @@ release-readiness pass -- not here.
 - Re-exports of `PgHostError`, `GroupDelta`, `PeerMessage`, `PeerVersion`, and
   `decode_peer_message` from `erly-pg-host-core`.
 
-## Blocking-node delivery path
+## Blocking-node delivery path: two channels
 
-`erly-node-blocking` delivers **all** inbound events -- protocol messages,
-monitor-down events, and peer lifecycle -- onto the host's mailbox as structured
-`MailboxEvent` variants. The `From<MailboxEvent>` impl converts:
+Inbound arrives on **two** channels, so the bridge has two driver helpers.
+This is NOT a per-runtime quirk: both the blocking and tokio nodes deliver
+peer lifecycle on a node-level event stream, distinct from the per-process
+mailbox.
 
-- `MailboxEvent::Message(t)` -> `SubstrateEvent::Message(t)`: inbound pg
-  protocol terms (`discover`, `local_data`, `update` and legacy v0 forms).
-- `MailboxEvent::MonitorDown { ref_, target, reason }` ->
-  `SubstrateEvent::MonitorDown { .. }`: local member pids monitored by the host
-  fire here on exit; the host auto-removes them from all groups.
-- `MailboxEvent::NodeUp(node)` -> `SubstrateEvent::NodeUp(node)`: the host
-  sends `discover` to the newly connected node (when peer broadcast is enabled).
-- `MailboxEvent::NodeDown { node, reason }` ->
-  `SubstrateEvent::NodeDown { node, reason }`: the host drops the departing
-  peer and removes its contribution from the overlay.
+1. **The host's mailbox** (`handle_mailbox_event`, via `From<MailboxEvent>`):
+   - `MailboxEvent::Message(t)` -> `SubstrateEvent::Message(t)`: inbound pg
+     protocol terms (`discover`, `local_data`, `update` and legacy v0 forms,
+     delivered as `REG_SEND` to the registered scope name).
+   - `MailboxEvent::MonitorDown { .. }` -> `SubstrateEvent::MonitorDown { .. }`:
+     local member pids monitored by the host fire here on exit; the host
+     auto-removes them from all groups.
 
-A single `handle_mailbox_event` call therefore covers member-exit monitor-downs
-AND peer discover/disconnect -- no separate node-event pump is required.
+2. **The node's `poll()` `NodeEvent` stream** (`handle_node_event`):
+   - `NodeEvent::PeerConnected { node, .. }` -> `SubstrateEvent::NodeUp(node)`:
+     the host sends `discover` to the newly connected node (when peer broadcast
+     is enabled).
+   - `NodeEvent::PeerDisconnected { node, reason }` ->
+     `SubstrateEvent::NodeDown { node, reason }`: the host drops the departing
+     peer and removes its contribution from the overlay.
+
+Peer lifecycle does **not** ride the mailbox: `erly-node-blocking` surfaces
+peer connect/disconnect in the `Vec<NodeEvent>` returned by `Node::poll` (the
+same node-level stream the tokio node exposes via `take_pending_events`), and
+does not emit the `MailboxEvent::NodeUp` / `NodeDown` variants at all. The
+consumer must drive both helpers in its loop -- `for ev in node.poll(..)` ->
+`handle_node_event`, then drain `host.mailbox()` -> `handle_mailbox_event`.
 
 ## Out of scope
 
@@ -61,13 +78,17 @@ contributes only the blocking-node type wiring.
 
 ## Test coverage
 
-`tests/membership.rs` -- 2 integration tests against a real `erly-node-blocking`
+`tests/membership.rs` -- 3 integration tests against a real `erly-node-blocking`
 node:
 
 - `join_adds_pid_to_group` -- join a local pid, assert `get_local_members`.
 - `monitor_down_auto_removes_member_from_all_groups` -- join to two groups;
   `node.exit` fires `MonitorDown`; assert removal from both groups via
   `handle_mailbox_event`.
+- `peer_disconnect_via_node_event_removes_its_members` -- seed a peer's members
+  via an inbound `local_data`, then a `NodeEvent::PeerDisconnected` through
+  `handle_node_event` removes the peer's contribution (pins the `poll()`
+  `NodeEvent` peer-lifecycle channel, not the mailbox).
 
 Logic-level tests (node-agnostic, via `StubSubstrate`) live in
 `erly-pg-host-core/tests/`.
