@@ -33,6 +33,7 @@ mod node;
 mod peers;
 mod send_target;
 mod spawn;
+mod substrate_event;
 mod substrate_impl;
 mod system;
 
