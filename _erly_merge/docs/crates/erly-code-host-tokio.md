@@ -1,8 +1,14 @@
 # erly-code-host-tokio
 
-**Status:** ready candidate. Thin tokio-runtime bridge over
-`erly-code-host-core`. See `docs/crates/erly-code-host-core.md` for the
-full behaviour, scope, and design notes.
+Status: ready
+Release: v0.1
+Layer: 8
+
+## What this crate is
+
+Thin tokio-runtime bridge over `erly-code-host-core`. See
+`docs/crates/erly-code-host-core.md` for the full behaviour, scope, and
+design notes.
 
 **Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-code-host-core` (8), `erly-node-tokio` (7), and `erly-node-substrate`
@@ -26,6 +32,12 @@ full behaviour, scope, and design notes.
 - Re-exports of `CodeHostError`, `CodeHostEvent`, and `ModuleEntry` from
   `erly-code-host-core`.
 
+## Runtime stance
+
+Tokio async. Wraps `erly-node-tokio`'s async drive loop via
+`NodeSubstrateGuard`. `handle_mailbox_event` is `async fn`; the consumer
+awaits it from a tokio task.
+
 ## Asymmetry vs the blocking bridge
 
 `erly-node-blocking` pre-decodes inbound `'$gen_call'` wire messages into
@@ -44,7 +56,27 @@ Non-`Message` events (exit signals, monitor-down) are silently ignored.
 
 ## Out of scope
 
-Everything in `erly-code-host-core`'s Out of scope section applies here.
+Everything in `erly-code-host-core`'s Out of scope sections applies here.
+Bridge-specific items: none.
+
+## Definition of done
+
+v0.1 ships:
+
+- **`CodeHost` type alias** over `CodeHost<erly_node_tokio::AsyncMailbox>`.
+- **`handle_mailbox_event`** async fn: decodes `'$gen_call'` from raw
+  `Message` terms via `decode_gen_call`, acquires `NodeSubstrateGuard`,
+  dispatches to the core.
+- **Re-exports** of `CodeHostError`, `CodeHostEvent`, `ModuleEntry`.
+- **11 async integration tests** (`#[tokio::test]`) in `tests/queries.rs`
+  against a real `erly-node-tokio` node covering registration,
+  get_object_code hits/misses, is_loaded hits/misses, gen_call dispatch,
+  unrecognised-request no-reply, and empty-table behaviour.
+
+## Performance budget
+
+Inherits `erly-code-host-core`'s budget. The `decode_gen_call` inspection
+on every `Message` event is one term-shape check; no additional allocation.
 
 ## Test coverage
 
@@ -65,3 +97,7 @@ real `erly-node-tokio` node:
 
 Unit-level dispatch tests (node-agnostic, using `StubSubstrate`) live in
 `erly-code-host-core/tests/dispatch.rs`.
+
+## Open questions
+
+None. See `erly-code-host-core` Open questions for the deferred-oracle trigger.

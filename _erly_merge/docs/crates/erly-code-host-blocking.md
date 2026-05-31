@@ -1,8 +1,14 @@
 # erly-code-host-blocking
 
-**Status:** ready candidate. Thin blocking-runtime bridge over
-`erly-code-host-core`. See `docs/crates/erly-code-host-core.md` for the
-full behaviour, scope, and design notes.
+Status: ready
+Release: v0.1
+Layer: 8
+
+## What this crate is
+
+Thin blocking-runtime bridge over `erly-code-host-core`. See
+`docs/crates/erly-code-host-core.md` for the full behaviour, scope, and
+design notes.
 
 **Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-code-host-core` (8) and `erly-node-blocking` (7); also depends on
@@ -25,6 +31,11 @@ full behaviour, scope, and design notes.
 - Re-exports of `CodeHostError`, `CodeHostEvent`, and `ModuleEntry` from
   `erly-code-host-core`.
 
+## Runtime stance
+
+Blocking. Wraps `erly-node-blocking`'s synchronous `MailboxEvent` drive loop.
+All substrate ops are sync; the consumer drives from a single thread.
+
 ## Blocking-node gen_call delivery path
 
 `erly-node-blocking` pre-decodes inbound `'$gen_call'` wire messages and
@@ -35,7 +46,26 @@ bridge's `handle_mailbox_event` converts `GenCall` events to
 
 ## Out of scope
 
-Everything in `erly-code-host-core`'s Out of scope section applies here.
+Everything in `erly-code-host-core`'s Out of scope sections applies here.
+Bridge-specific items: none.
+
+## Definition of done
+
+v0.1 ships:
+
+- **`CodeHost` type alias** over `CodeHost<erly_node_blocking::Mailbox>`.
+- **`handle_mailbox_event`** dispatching `MailboxEvent` to the core via
+  `From<MailboxEvent>` lift.
+- **Re-exports** of `CodeHostError`, `CodeHostEvent`, `ModuleEntry`.
+- **11 integration tests** in `tests/queries.rs` against a real
+  `erly-node-blocking` node covering registration, get_object_code hits/misses,
+  is_loaded hits/misses, code_call dispatch, unrecognised-request no-reply,
+  and empty-table behaviour.
+
+## Performance budget
+
+Inherits `erly-code-host-core`'s budget. No per-bridge overhead beyond the
+`From<MailboxEvent>` conversion and one indirection into the core dispatch.
 
 ## Test coverage
 
@@ -56,3 +86,7 @@ node:
 
 Unit-level dispatch tests (node-agnostic, using `StubSubstrate`) live in
 `erly-code-host-core/tests/dispatch.rs`.
+
+## Open questions
+
+None. See `erly-code-host-core` Open questions for the deferred-oracle trigger.
