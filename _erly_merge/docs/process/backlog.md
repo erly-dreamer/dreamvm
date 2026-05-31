@@ -190,26 +190,31 @@ this doc becomes a graveyard.
     `register_undefined_name_fails` scenario. The rule set now
     matches OTP `register.c::erts_register_name` exactly.
   - *Audit "invariants the recent fixes rely on" for other
-    violators.* The `unregister_client_pid` find this session was a
-    real one -- it violated the "registered => subscribed"
-    invariant the OTP-fidelity `register_name` alive-check
-    introduced. Suggests a focused ~30-minute sweep: grep for
-    direct inserts/removes that bypass public helpers for (a)
-    `monitor_registry.insert` outside `add_*_targeted` (could
-    leave entries unindexed in `by_target_pid` /
-    `name_targeted_by_pid`), (b) `named_processes.map.insert`
-    outside `register_name` (would bypass the OTP rules), (c)
-    `mailbox_manager.unsubscribe` outside `terminate_local` /
-    `unregister_client_pid` (both fixed). Closes the class of
-    "internal API bypassed the public invariant" bugs the
-    `unregister_client_pid` find represented.
-  - *`subscribe()` overwrites silently on double-subscribe.*
-    Today's chunk documented the footgun in the docstring (both
-    nodes); the OTP-fidelity move is to reject with
-    `NodeError::AlreadySubscribed` instead. Small fix on both nodes
-    (~5 lines each) plus test updates wherever double-subscribe was
-    accidentally relied on. Trigger: next subscribe-tier touch, or
-    when a consumer surfaces a real double-subscribe bug.
+    violators -- DONE.* Cross-cutting axis sweep across both nodes
+    + `erly-node-substrate` found two real bypasses:
+    (i) tokio `NodeCore::demonitor` skipped the
+    `name_targeted_by_pid` reverse-index cleanup -- latent leak on
+    monitor-by-name then demonitor against a long-lived target
+    (no behavioural fault; `monitor_registry.remove` returned
+    `None` for the stale ref). Mirrored `remove_inbound_monitor`'s
+    cleanup. The blocking node was already correct via its
+    `MonitorRegistry` wrapper. (ii) both nodes' `spawn_local_named`
+    bypassed `NodeCore::register_name`'s `undefined`-name guard
+    AND leaked the allocated pid + mailbox slot on
+    `NameAlreadyRegistered` -- both fail-paths now run BEFORE
+    allocation. Axis B (`named_processes`) and Axis C
+    (`mailbox_manager.unsubscribe`) otherwise clean. New
+    `_test_subscribed_pid_count` (tokio) +
+    `_test_name_targeted_by_pid_len` (tokio) seams for future
+    leak audits.
+  - *`subscribe()` overwrites silently on double-subscribe -- DONE.*
+    Both nodes' `Node::subscribe` / `subscribe_with_policy` /
+    `subscribe_with_options` widened to
+    `Result<Mailbox, NodeError>` and reject second-subscribe with
+    `Err(NodeError::AlreadySubscribed { pid })`. The gate lives in
+    `Core::subscribe*`; the freshly-allocated `spawn_local*` paths
+    bypass by construction. Test on each node verifies error shape
+    plus that the prior mailbox handle is undisturbed.
   - *Conformance battery `find_name_for_pid` O(N) per
     `register_name`.* Toolbox-scale fine; quadratic for a host
     that registers many children with explicit names (e.g. a
