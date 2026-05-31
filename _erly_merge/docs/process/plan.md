@@ -40,23 +40,21 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**Bridge-tier realotp coverage audit.** Wave 3 of the just-closed
-readiness fleet pass surfaced an `erly-io-host-tokio` realotp gap that
-hid a silent `DistMessage::SendSender` drop in `erly-node-tokio`
-(silently dropping every inbound `!` from an OTP-25+ peer). The bug
-sat undetected because the tokio bridge lacked the realotp test its
-blocking sibling carried. The pattern "blocking sibling has realotp,
-tokio sibling doesn't" might recur across the host fleet; the audit
-walks every `erly-*-host-tokio` against its blocking sibling, adds a
-parallel realotp test where missing, and surfaces any further bugs
-the new coverage exposes. See backlog for the per-bridge candidate list.
+**No active *Now* item.** The bridge-tier realotp coverage audit closed
+in this session: the audit-and-implement chunk fixed the SendSender-class
+of silent-drop bugs at the right layer (`erly-node-tokio::route_message`
+itself) and applied the structural fix that prevents the next variant
+addition from regressing. The deferred-posture host bridges (file-host,
+code-host, supervisor-host) inherit the coverage through the routing
+layer; their per-bridge realotp coverage remains under ADR 0036's
+deferred-with-trigger posture, waiting on the real-OTP-as-client harness
+shape -- duplicating it now would not earn its place. Pull the next item
+into *Now* from `backlog.md` when work begins on it.
 
 ## Up next
 
-Items behind *Now*, all in `backlog.md`:
+Items in `backlog.md`, in priority order:
 
-- **Bridge-tier realotp coverage audit** (the current *Now*; promoted
-  from "Cross-cutting follow-up" in `backlog.md`).
 - **`erly-io-lib` consolidation sweep** (cross-cutting; pursue where it
   improves clarity per the 3rd-use rule).
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
@@ -71,37 +69,63 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Status-accuracy + readiness fleet pass closes (wave 4 polish + the
-wave-3 review-fixes).** `erly-genserver-blocking` -- the only
-pre-fleet-pass host-tier `ready` scope doc still on the older template --
-brought into ADR-0005 template conformance (Status header in canonical
-form; `## What this crate is`, `## Runtime stance`, `## Definition of
-done`, `## Open questions`, `## Test strategy` sections added; the
-existing `handle_node_event` free function gained a `### Free-function
-driver helper` subsection mirroring the supervisor-host pattern; a
-garbled mid-sentence duplicate paragraph in the prior test listing
-repaired). No Status change -- the doc already ships `ready (v0.1)`;
-this is template polish, not a readiness change.
+**Bridge-tier realotp coverage audit -- node-tokio routing fixes
+land.** The audit promoted to *Now* at fleet-pass close walked the
+`DistMessage` variant matrix between `erly-node-blocking::route_dist_event`
+and `erly-node-tokio::route_message` and surfaced a class of silent-drop
+bugs hidden behind the catch-all `_ => {}`:
 
-Wave-3 fresh-eyes review surfaced two NITs that landed alongside the
-polish: `erly-erpc-host-{blocking,tokio}` both carried a contradictory
-"ADR-0036 differential oracle (deferred-with-trigger)" Out-of-scope
-entry while the Test-strategy section declared "Owns"; the
-deferred-with-trigger entries were leftover draft framing and got
-deleted (Owns is correct: the `tests/realotp.rs` IS the oracle, the
-exit-reason envelope is not codec-owned). The ADR-0036 exemplar table
-gained four new rows -- `erly-genserver-core` (N/A),
-`erly-io-host-core` (Owns), `erly-erpc-host-{blocking,tokio}` (Owns) --
-so the audit-trail table now covers every shipped host crate without
-forcing a future agent to reconstruct postures from scope-doc prose.
+- **HIGH-severity silent-drops fixed** in `crates/erly-node-tokio/src/conn.rs`:
+  `PayloadExit` (op 24), `PayloadExit2` (op 26), `PayloadMonitorPExit` (op 28)
+  were all silently dropped. `DFlags::default()` enables `DFlag::ExitPayload`,
+  so a default-configured OTP peer ALWAYS emits the payload variants -- meaning
+  every `gen_server:call` across nodes silently broke (the call sets up a
+  monitor; `PayloadMonitorPExit` is how remote DOWN reaches the watcher),
+  every linked remote-process death was invisible to the local linked pid, and
+  every remote `exit(LocalPid, Reason)` was lost. Fix: new arms routing through
+  the existing `core.deliver_inbound_exit` helper plus a new
+  `core.deliver_inbound_monitor_down` helper mirroring `erly-node-blocking::
+  node.rs:2043-2079`.
+- **MEDIUM-severity matched cleanups:** the plain `Exit` / `Exit2` /
+  `MonitorPExit` variants (for non-default-flag peers) inherit the same code
+  paths. `Link` inbound-record (was registry-less on tokio) and `UnlinkId`
+  ack-back (was a no-op) now match the blocking sibling.
+- **Structural fix** in a second commit: the catch-all `_ => {}` is gone,
+  replaced by explicit per-variant arms each with a one-line `// Deferred:
+  ...` comment; the final `_ => {}` is reachable only via `#[non_exhaustive]`
+  future-proofing. The next variant added to `DistMessage` cannot silently
+  regress; future contributors are forced to make a conscious choice.
+- **Three realotp regression tests** land at `crates/erly-node-tokio/tests/
+  realotp_exit_signals.rs`: `PayloadMonitorPExit` reaches the watcher,
+  `PayloadExit` reaches a linked pid, `PayloadExit2` reaches the local pid
+  via a real-OTP `erlang:exit/2` call. The first two use Mode-B two-node
+  injection (no OTP/EPMD needed); the third uses a live OTP fixture (proves
+  the full wire round-trip). These regression tests live on `erly-node-tokio`
+  directly so every host bridge inherits them through the routing layer.
+- **`GroupLeader` (op 7) remains deferred** with a named trigger ("a consumer
+  that needs cross-node `group_leader/2` setup observability"); adding it
+  needs a new `NodeEvent::IncomingGroupLeader` variant -- public API addition
+  that earned its place on a forcing function, not on this audit's spec.
+- **Scope-doc update**: `docs/crates/erly-node-tokio.md` Scope, DoD, and Open
+  questions sections updated for the new surface; `GroupLeader` deferral
+  trigger named.
 
-With this chunk the host-tier readiness sweep is complete: every
-`ready candidate` and `anticipated`-with-shipped-`src/` host crate
-ships at `Status: ready (v0.1)` with ADR-0005-template-conformant
-scope docs; the ADR-0036 exemplar table reflects every host crate's
-posture; the previously-undetected `DistMessage::SendSender` drop in
-`erly-node-tokio` that wave 3 surfaced is fixed. `just preflight`
-green; no Status flips queued.
+A final `xtask check-scope-docs` finding (pre-existing pg-host-core test-count
+drift, surfaced via the new preflight stage and unrelated to this chunk) +
+review NIT-1 (TEST_SERIAL_LOCK clarifying comment) closed alongside.
+
+Tests: 3 new realotp regressions all pass; `cargo test -p erly-node-tokio`
+green; `just preflight` green. The structural fix (no catch-all reachable on
+production traffic) is the durable preventive against the next variant-
+addition class of bug.
+
+**Prior chunk -- Status-accuracy + readiness fleet pass closed.** The
+host-tier readiness sweep finished across waves 1-4 (twelve scope docs +
+five more across code-host / genserver / io-host / erpc-host + the
+genserver-blocking polish); ADR 0036 landed as the host-crate oracle
+carve-out; the ADR-0036 exemplar table reflects every shipped host
+crate's posture. Detail in `git log`; this section overwrites on chunk
+completion per the loop's update protocol.
 
 ## Recent discoveries
 

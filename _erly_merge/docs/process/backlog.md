@@ -110,28 +110,44 @@ this doc becomes a graveyard.
     `anticipated`-with-`src/` audit. The CI-gate enhancement (cross-check
     `Status: anticipated` against non-stub `src/`) would land here.
 
-- **Bridge-tier realotp coverage audit** (current *Now* per `plan.md`).
-  Wave 3 of the just-closed readiness fleet pass surfaced an
-  `erly-io-host-tokio` realotp gap that hid a silent
-  `DistMessage::SendSender` drop in `erly-node-tokio`. The pattern
-  "blocking sibling has `tests/realotp.rs`, tokio sibling doesn't" might
-  recur across the host fleet; the audit:
-  1. Walks every `erly-*-host-tokio` against its blocking sibling to
-     confirm parity coverage (file-host, code-host, pg-host,
-     supervisor-host, global-host, genserver).
-  2. For each gap, adds a parallel realotp test mirroring the blocking
-     sibling's coverage shape.
-  3. Investigates any failures the new tests surface against the OTP
-     differential -- the SendSender drop was an OTP-fidelity bug the
-     existing test corpus didn't catch.
-  4. For each bug found, fix in the same chunk (root-cause; not
-     symptom-patches).
-  Discipline pointer: `feedback_realotp_no_ignore_gate` (OtpFixture
-  self-skip, not `#[ignore]` gates); `feedback_realotp_peer_side_workload`
-  (drive workload via `OtpNodeSpec.eval` rather than a second dist
-  connection); `feedback_differential_drift_vs_shared_bugs` (a sibling
-  differential catches DRIFT not SHARED bugs -- the realotp pair is the
-  only way to surface shared-with-OTP bugs).
+- **Bridge-tier realotp coverage audit -- DONE (root-cause at the node-
+  tokio routing layer).** The premise the audit was originally framed around
+  ("blocking sibling has `tests/realotp.rs`, tokio sibling doesn't, recur
+  across the fleet") was wrong: only `erly-io-host` had ever shipped a
+  blocking realotp test; every other host bridge had no realotp on either
+  side (deferred-with-trigger per ADR 0036 awaiting the
+  real-OTP-as-client harness shape). The actual silent-drop class lived
+  one layer down in `erly-node-tokio::route_message`, the inbound dist
+  dispatch every host bridge inherits.
+
+  Findings + fix shipped: HIGH-severity drops of `PayloadExit` (op 24),
+  `PayloadExit2` (op 26), `PayloadMonitorPExit` (op 28) -- emitted by
+  every default-`DFlag::ExitPayload`-configured OTP peer; every
+  `gen_server:call` across nodes, every linked-process death, and every
+  remote `exit(LocalPid, Reason)` were silently dropped on the tokio
+  side. Plain-variant equivalents (Exit/Exit2/MonitorPExit) for non-
+  default-flag peers fixed via the same code paths. `Link` inbound-
+  record and `UnlinkId` ack-back also brought to blocking parity.
+  Structural fix: the catch-all `_ => {}` replaced with explicit
+  per-variant arms each carrying a `// Deferred: ...` comment; the next
+  `DistMessage` variant addition cannot silently regress.
+  Three realotp regression tests landed at `crates/erly-node-tokio/
+  tests/realotp_exit_signals.rs` (Mode-B two-node injection for ops 24 +
+  28, real-OTP differential for op 26 via `erlang:exit/2`); these live
+  on `erly-node-tokio` directly so every host bridge inherits them.
+  `GroupLeader` (op 7) remains the only deferred-with-trigger inbound
+  variant; adding it needs a new `NodeEvent::IncomingGroupLeader`
+  variant (public API addition) waiting on a real consumer ask.
+
+  The deferred-posture host bridges (file-host, code-host, supervisor-
+  host) inherit the routing-layer coverage. Adding per-bridge realotp
+  tests now would duplicate the coverage already in place at the right
+  layer; their full ADR-0008 oracle still waits on the real-OTP-as-
+  client harness per ADR 0036's deferred posture.
+
+  Discipline pointer: `feedback_periodic_cross_cutting_audits` (the
+  buildout template propagated the SendSender hole; the structural
+  catch-all fix is the durable prevention).
 
 - **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
   `write` renderer exists, sweep hand-rolled partial term-formatters
