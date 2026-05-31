@@ -223,7 +223,7 @@ this doc becomes a graveyard.
     `NamedProcessRegistry` if anyone surfaces a scaling concern.
     No current consumer.
   - *Conformance battery is one big test (`*_conforms_to_the_substrate_battery`).*
-    All 24 pinned scenarios run in `run_all`; first failing
+    All 27 pinned scenarios run in `run_all`; first failing
     assertion stops the whole battery. Future ergonomics:
     per-scenario test methods so failures surface individually.
     Bigger refactor -- either macro-based test generation, or
@@ -238,15 +238,16 @@ this doc becomes a graveyard.
     is the spec; new substrate implementors must pass it."
     Writing task; no forcing function yet (the DREAM bring-up
     will be it).
-  - *Periodic audit: scan realotp tests for the false-pass shape.* One
-    instance was found this session in
-    `crates/erly-node-tokio/tests/realotp_inbound_monitor.rs` (helper
-    exited in both branches; only helper-death was asserted). Quick
-    sweep didn't find others (`grep -l "after [0-9]\+ -> exit"` over
-    realotp files). The convention worth recording: realotp tests that
-    observe a SIGNAL on the OTP side should `persistent_term:put` the
-    success path and assert the recorded atom -- not rely on helper-
-    death as the only positive signal.
+  - *Periodic audit: scan realotp tests for the false-pass shape --
+    DONE.* Full sweep across all 36 realotp test files. Zero new
+    false-pass findings; zero `Ok(()) | Err(_)` silent-swallow
+    findings. The original `realotp_inbound_monitor.rs` instance was
+    the only one and is fixed. The dominant patterns
+    (`receive _ -> ok after 60000 -> ok end` keep-alive +
+    `wait_for_registered_name`; and the `persistent_term:put` +
+    `assert_persistent_term_outcome` sentinel pair) are sound.
+    Re-sweep when new realotp test files land in bulk; periodic
+    discipline is the right cadence -- no per-commit gate justified.
 
 - **Bridge-tier realotp coverage audit -- DONE (root-cause at the node-
   tokio routing layer).** The premise the audit was originally framed around
@@ -287,11 +288,22 @@ this doc becomes a graveyard.
   buildout template propagated the SendSender hole; the structural
   catch-all fix is the durable prevention).
 
-- **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
-  `write` renderer exists, sweep hand-rolled partial term-formatters
-  (crashdump / trace / profiler output) that could delegate; pursue only
-  where it improves clarity (3rd-use rule, not a forced migration). Also the
-  `~p`/`~P` multi-line layout work if separate from this sweep.
+- ~~**`erly-io-lib` consolidation sweep.**~~ **CLOSED as out-of-domain.**
+  Workspace-wide survey found six hand-rolled term-formatters
+  (`erly-dialect/term_fmt`, `erly-appup/print`,
+  `erly-app-resource/print`, `erly-erl-term/print`,
+  `erly-core-erlang/print`, `erly-erl-ast/print`); zero candidates for
+  delegation. Each formatter has a distinct contract: source-text
+  printers target `file:consult/1` round-trips (different audience from
+  `io_lib:write`'s shell-output form); domain-specific printers
+  intentionally diverge from canonical `~w`/`~p` (dialect-aware Map
+  open-brace, lossy Binary summaries, Core Erlang literal segment
+  syntax). The three duplicated bigint-decimal helpers across
+  dialect/core-erlang/erl-term are <20 LoC each with no cross-crate
+  test exposure -- below the 3rd-use bar. `erly-io-lib` remains the
+  canonical place for OTP shell output; no other crate is
+  silently producing it. The `~p`/`~P` multi-line layout work
+  remains a separate engineering item if a consumer surfaces a need.
 
 
 - ~~**Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>`.**~~

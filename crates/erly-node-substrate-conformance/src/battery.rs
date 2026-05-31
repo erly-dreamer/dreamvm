@@ -19,7 +19,7 @@
 //!   mailbox delivery -- real substrates only.
 
 use erly_etf::Term;
-use erly_node_substrate::{LinkTarget, NodeSubstrate, SpawnOptions};
+use erly_node_substrate::{LinkTarget, NodeSubstrate, SendTarget, SpawnOptions};
 use erly_symbols::{Atom, MonitorTarget, Pid};
 
 use crate::{ConformanceSubject, DownTarget, Observed};
@@ -228,9 +228,10 @@ fn own_creation_of<S: NodeSubstrate>(s: &mut S) -> u32 {
 /// (ignored by a non-trapping target), `kill` (untrappable, rewritten to
 /// `killed`), and arbitrary reasons -- across both direct `exit` and link
 /// propagation, plus monitor `DOWN` (by pid and by local registered name)
-/// and the trap-exit message path. Not yet exercised
-/// (engineering-bounded follow-up, see the scope doc): `send` /
-/// `reply_gen_call` / `reply_spawn_request` round-trips.
+/// and the trap-exit message path, plus the basic `send` round-trip in
+/// both pid-targeted and name-targeted forms. Not yet exercised
+/// (engineering-bounded follow-up, see the scope doc): `reply_gen_call` /
+/// `reply_spawn_request` round-trips.
 pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_down_on_terminate(subject);
     monitor_down_on_exit(subject);
@@ -246,6 +247,9 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_by_unregistered_name_fires_noproc(subject);
     monitor_by_registered_name_fires_down_on_target_exit(subject);
     demonitor_by_name_stops_down(subject);
+    send_to_local_pid_delivers_message(subject);
+    send_to_registered_name_delivers_to_pid(subject);
+    send_to_unregistered_name_fails(subject);
 }
 
 /// The full battery: identity tier then signal tier. The entry point a real
@@ -592,5 +596,59 @@ fn demonitor_stops_down<C: ConformanceSubject>(subject: &mut C) {
         C::observe(&mut wb),
         vec![],
         "a demonitored watcher must receive no DOWN"
+    );
+}
+
+/// `send(LocalPid, Msg)` delivers `Msg` to the target's mailbox -- the OTP `Pid
+/// ! Msg` operator's most basic shape (`bif.c` `send_2`).
+fn send_to_local_pid_delivers_message<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, mut tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let msg = Term::Atom(atom("hello"));
+    s.send(SendTarget::LocalPid(target), msg.clone())
+        .expect("send to local pid succeeds");
+    assert_eq!(
+        C::observe(&mut tb),
+        vec![Observed::Message(msg)],
+        "send(LocalPid, Msg) must deliver Msg to the target's mailbox"
+    );
+}
+
+/// `send(LocalName, Msg)` resolves the name to a pid and delivers `Msg` to
+/// that pid's mailbox -- the OTP `Name ! Msg` form (`bif.c` `send_2` via
+/// `erts_whereis_name`).
+fn send_to_registered_name_delivers_to_pid<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, mut tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let name = atom("conformance_send_target");
+    s.register(name.clone(), target).expect("register target");
+    let msg = Term::Atom(atom("ping"));
+    s.send(SendTarget::LocalName(name), msg.clone())
+        .expect("send by name succeeds");
+    assert_eq!(
+        C::observe(&mut tb),
+        vec![Observed::Message(msg)],
+        "send(LocalName, Msg) must resolve the name and deliver Msg"
+    );
+}
+
+/// `send(LocalName, Msg)` to an unregistered name surfaces a typed error --
+/// the substrate-level analogue of OTP's `badarg` when `whereis(Name) =:=
+/// undefined` (`bif.c` `send_2` resolution). The exact error variant is
+/// substrate-defined; the observable contract pinned here is that the send
+/// FAILS rather than silently dropping the message.
+fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let result = s.send(
+        SendTarget::LocalName(atom("conformance_no_such_name")),
+        Term::Atom(atom("ping")),
+    );
+    assert!(
+        result.is_err(),
+        "send to an unregistered name must return an error, got {result:?}"
     );
 }

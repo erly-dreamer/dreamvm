@@ -148,17 +148,22 @@ battery does not yet cover and the reason.
 | `monitor_by_unregistered_name_fires_noproc` | `monitor(self, Name(unregistered))` fires immediate `DOWN(noproc)` | `bif.c` `monitor/2` BIF |
 | `monitor_by_registered_name_fires_down_on_target_exit` | `monitor(self, Name(registered))` fires `DOWN` with the reason on the resolved pid's exit | `bif.c` `monitor/2` BIF |
 | `demonitor_by_name_stops_down` | `demonitor` stops a name-resolved monitor | `bif.c` `demonitor/2` BIF |
+| `send_to_local_pid_delivers_message` | `send(LocalPid, Msg)` delivers `Msg` to the target's mailbox | `bif.c` `send_2` |
+| `send_to_registered_name_delivers_to_pid` | `send(LocalName, Msg)` resolves the name and delivers `Msg` to the resolved pid | `bif.c` `send_2` via `erts_whereis_name` |
+| `send_to_unregistered_name_fails` | `send(LocalName, Msg)` to an unregistered name returns an error (substrate-level analogue of OTP's `badarg`) | `bif.c` `send_2` resolution |
 
 #### Deferred
 
-The signal tier does not yet cover `send` / `reply_gen_call` /
-`reply_spawn_request` round-trips. Engineering reason: the existing
+The signal tier does not yet cover `reply_gen_call` /
+`reply_spawn_request` round-trips. Engineering reason: each requires
+an outstanding gen_call / spawn_request envelope to bind the reply
+against, which means more setup than the existing scenarios; the
 host-crate `cross_substrate` suites exercise these end-to-end against
 `StubSubstrate` via `EchoHost`, and the per-node `realotp.rs` suites
-exercise the wire side, so the round-trip is not flying blind --
-adding it to the battery is value-add rather than gap-closing. Will
-land when a substrate-level shared regression in one of those ops
-makes the case.
+exercise the wire side, so the round-trip is not flying blind.
+Basic `send` (pid-target, name-target, and the unregistered-name
+failure mode) landed this chunk -- the easy and most-asserted of the
+three.
 
 ### `StubSubstrate` and `EchoHost`
 
@@ -199,16 +204,18 @@ made executable.
 
 ### Deferred (with engineering reason)
 
-- **Message-tier scenarios.** `send` / `reply_gen_call` /
-  `reply_spawn_request` round-trip scenarios are not yet exercised.
-  *Engineering reason:* engineering-bounded follow-up, not a missing
-  primitive -- run the tool-builder test when extending. Two
-  implementation notes for whoever adds them: the blocking `try_recv`
+- **Reply-tier round-trip scenarios.** `reply_gen_call` /
+  `reply_spawn_request` are not yet exercised.
+  *Engineering reason:* each requires an outstanding envelope to
+  bind the reply against -- more setup than the existing scenarios;
+  the host-crate `cross_substrate` suites and the per-node
+  `realotp.rs` suites already exercise these ops end-to-end. The
+  basic `send` round-trips (pid-target, name-target, unregistered-
+  name failure) landed in the message-tier batch. Implementation
+  note for whoever adds the reply scenarios: the blocking `try_recv`
   checks the killed slot *before* draining queued events, so a
   message-then-kill scenario needs care to not lose the queued
-  message; and a message-tier scenario must narrow the blocking
-  `observe` catch-all that currently ignores the GenCall / SysCall /
-  NodeUp / NodeDown mailbox events.
+  message.
 
   Monitor-by-name (`MonitorTarget::Name`) is **covered** -- see the
   signal-tier table's `monitor_by_unregistered_name_fires_noproc`,

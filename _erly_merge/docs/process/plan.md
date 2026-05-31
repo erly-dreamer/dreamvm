@@ -50,15 +50,15 @@ double-subscribe OTP-fidelity tightening. Pull the next item into
 
 Items in `backlog.md`, in priority order:
 
-- **`erly-io-lib` consolidation sweep** (cross-cutting; pursue where it
-  improves clarity per the 3rd-use rule).
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
-  ready`).
-- **Small follow-ups group** (xtask block-comment edge case;
-  realotp false-pass periodic sweep -- see `backlog.md` for the
-  grouped entry; the stale named-monitor entries item closed this
-  session).
+  ready`). Now the highest-priority remaining queue item, but a real
+  re-architecture and not a casual pickup.
+- **Small follow-ups group** (xtask block-comment edge case is the
+  only remaining open item -- it has no instances in the tree and is
+  parked-with-trigger; the `erly-io-lib` consolidation sweep and the
+  realotp false-pass sweep both closed this session, see
+  `backlog.md` for the closure rationale).
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
