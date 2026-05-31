@@ -7,7 +7,7 @@
 //!
 //! Also covers the codec round-trip tests for the pure protocol codec, ported
 //! from `erly-pg-host-tokio/tests/peer_broadcast.rs`. All tests are plain
-//! `#[test]` (no async, no tokio dep).
+//! sync (no async, no tokio dep).
 //!
 //! Coverage:
 //! - Codec: `decode_peer_message` decodes discover (v0, v1), legacy sync,

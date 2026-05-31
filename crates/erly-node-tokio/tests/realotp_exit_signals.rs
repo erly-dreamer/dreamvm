@@ -33,7 +33,10 @@ use erly_node_tokio::{
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
 use erly_symbols::{Atom, NodeName, Pid};
 
-// Used by the OTP test only; serialises the real-OTP test.
+// Used by the real-OTP test only (test 3). The two Mode-B tests inject frames
+// directly through two tokio nodes and do not need EPMD or a shared OTP
+// fixture, so they intentionally skip the lock -- if you add a third Mode-B
+// test, do NOT acquire this lock.
 static TEST_SERIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn atom(s: &str) -> Atom {
