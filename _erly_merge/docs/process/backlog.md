@@ -123,10 +123,10 @@ this doc becomes a graveyard.
     `AutoShutdown`, `SupervisorEvent`, `PendingAwait`, `drive_retries`,
     `request_terminate_child`, `simple_one_for_one` shared-spec semantics,
     and the by-design.md Killed-vs-Exit intercept).
-  - **Still concrete `&Node` (need retrofit):**
-    `erly-net-kernel-host-{blocking,tokio}` (concrete on *both* sides, never
-    retrofitted; see the carve-out note below).
-  - **`global-host` -- DONE (this session).** `erly-global-host-core`
+  - **Still concrete `&Node` (need retrofit):** none. `net-kernel-host`
+    was deleted as shapeless rather than retrofitted (see below); the
+    host-fleet ADR-0034 retrofit is closed.
+  - **`global-host` -- DONE.** `erly-global-host-core`
     extracted (sans-io, generic over `NodeSubstrate`); both runtime crates
     are thin bridges (blocking is a re-export -- the blocking node implements
     `NodeSubstrate` directly per ADR 0035; tokio is an async shim acquiring
@@ -141,21 +141,19 @@ this doc becomes a graveyard.
     no divergent dispatch) and proved out like `code-host`; the
     blocking-vs-tokio divergence (flat vs deep-iolist/latin1 chardata
     decoding) folded to the OTP-faithful superset in `-core`.
-  - **`net-kernel-host` is NOT a clean `-core` candidate** (correcting the
-    earlier "clean, like code-host" framing). It is a *stateless `NodeEvent`
-    classifier*: it owns no mailbox, registers no name, and calls **no**
-    `NodeSubstrate` op -- the node (in `Participate` strategy) does the wire
-    replies; the host just maps `NodeEvent::NetKernelQuery` to a typed event
-    for observability. Its tokio side is a stub (Mode A has no inbound
-    queries). The seam carries mailbox-derived events + peer lifecycle, **not**
-    node-level queries, so a substrate-generic `-core` is not expressible today
-    without either (a) adding a `SubstrateEvent::NetKernelQuery` variant (seam
-    growth for one stateless observer), or (b) an ADR-0034 carve-out for
-    observability-only classifier hosts. **This is a decision owed:** the
-    crate's own scope-doc ADR-0034 banner ("MUST be generic over
-    `NodeSubstrate`, non-negotiable") currently contradicts its "stateless,
-    the node handles all replies" body. Lean (b); resolve before the next
-    agent picks this up expecting an io-host-style mechanical lift.
+  - **`net-kernel-host` -- DELETED as shapeless.** Both crates were a
+    `filter_map(events, NodeEvent::NetKernelQuery -> NetKernelEvent)` with
+    no abstraction over the node's already-typed event variant (a 1:1
+    copy of `NetKernelQueryKind` with `from` glued on, where `from` was
+    already adjacent in the variant). Zero workspace consumers; the
+    tokio side was a stub awaiting Mode B/C. Pre-1.0 with no consumers,
+    deletion was cheaper than building a carve-out around an empty seam.
+    The custom-reply-generation / `allowed/0`-policy host shape -- a
+    crate with real responsibility (intercept replies, own policy
+    state) -- earns its place on a trigger, not as scaffolding. See
+    `docs/by-design.md` "Why isn't there an `erly-net-kernel-host`
+    crate?". The seam-extension-vs-ADR-0034-carve-out decision the
+    matrix previously owed evaporated with the deletion.
   **Impact + sequencing (DREAM-pull, decided at the DREAM-consumption
   research).** The seam's purpose is to run host *logic* synchronously on a BYO
   scheduler; DREAM is faking that today by wrapping `erly-pg-host-tokio` in a
@@ -194,10 +192,8 @@ this doc becomes a graveyard.
      names, no liveness gating, no `PidAlreadyRegistered`, non-idempotent
      unregister); reconciled to blocking parity in the rebuild. See the
      matrix entry above for the rest.
-  6. `net-kernel-host` remains, but is NOT a mechanical `-core` lift (it is
-     a stateless `NodeEvent` classifier with a stubbed tokio side -- see the
-     matrix entry); it needs the seam-extension-vs-ADR-0034-carve-out
-     decision first, and carries no DREAM pull, so it sits lowest.
+  6. `net-kernel-host` was DELETED as shapeless rather than retrofitted
+     (see the matrix entry above). The host-fleet retrofit is closed.
   **Approach:** two shapes are proven -- erpc-style per-crate generic
   (non-generic struct, methods generic over `S`), and the file-host `-core`
   pattern (generic core + thin runtime bridges). Pick per crate; `-core` fits the
@@ -208,9 +204,8 @@ this doc becomes a graveyard.
   free-function based (`dispatch_event`/`apply_outcome` take `&mut S` per call),
   not a struct holding a mailbox. `supervisor-host` DID hit the `<M>` shape
   (struct-based, mailbox-owning) -- mirrored `pg-host-core`'s `PgHost<M>`.
-  **Trigger:** the remaining retrofit (`net-kernel-host`) is gated on the
-  seam-extension-vs-ADR-0034-carve-out decision; queued, not blocking
-  DREAM.
+  **Trigger:** closed. The host-fleet ADR-0034 retrofit is complete;
+  `net-kernel-host` was deleted as shapeless rather than retrofitted.
   - **`pg-host-core` extraction -- DONE.** `erly-pg-host-core` shipped: the
     full OTP-29 `data_publisher` peer-broadcast folded into a sans-io
     `PgHost<M>` generic over `S: NodeSubstrate<Mailbox = M>` (mailbox type, not

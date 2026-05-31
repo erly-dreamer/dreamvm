@@ -40,21 +40,15 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-## Now
-
-**`net-kernel-host` seam-extension-vs-carve-out decision** (the last
-remaining host-fleet item, per `backlog.md`). The `global-host` half just
-landed (see *Last completed*); `erly-net-kernel-host-{blocking,tokio}`
-remain as the still-concrete pair. They are NOT a clean `-core` candidate:
-the host is a stateless `NodeEvent` classifier that owns no mailbox, runs no
-substrate ops, and the node (in `Participate` strategy) does the wire
-replies. The decision owed is between (a) adding a
-`SubstrateEvent::NetKernelQuery` variant -- seam growth for one stateless
-observer -- and (b) an ADR-0034 carve-out for observability-only classifier
-hosts. The crate's own scope-doc ADR-0034 banner ("MUST be generic over
-`NodeSubstrate`, non-negotiable") contradicts its body; resolve before
-retrofitting. Lean (b). Detail in `backlog.md` (host-fleet item,
-`net-kernel-host` matrix entry).
+**Status-accuracy + readiness fleet pass** (top-of-`backlog.md`). The
+host-fleet `NodeSubstrate` retrofit is now closed -- `net-kernel-host` was
+deleted as shapeless rather than retrofitted (see `by-design.md`). Pull the
+fleet's `ready candidate` crates through the ADR-0005 walk coherently:
+`erly-file-host-{core,blocking,tokio}` (currently `anticipated` awaiting
+the deferred-oracle sign-off), the three `erly-pg-host-*`, the three
+`erly-supervisor-host-*`, and the three `erly-global-host-*` crates ship the
+deliberate `ready` flip together, not piecemeal. Detail in `backlog.md`
+(status-accuracy + readiness fleet pass entry).
 
 ## Up next
 

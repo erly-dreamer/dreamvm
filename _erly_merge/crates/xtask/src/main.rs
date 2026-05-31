@@ -2416,8 +2416,6 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-io-host-core", 8),
         ("erly-io-host-blocking", 8),
         ("erly-io-host-tokio", 8),
-        ("erly-net-kernel-host-blocking", 8),
-        ("erly-net-kernel-host-tokio", 8),
         // erly-file-host: -core holds the substrate-generic + std::fs host
         // logic (ADR 0031 -host-core; the first in the fleet -- justified
         // because the runtime crates carry no divergent dispatch and DREAM

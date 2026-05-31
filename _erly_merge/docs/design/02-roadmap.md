@@ -484,7 +484,6 @@ when the crate actually lands. Scope docs at
 | `erly-global-host-{blocking,tokio}` | 8 | 9 | anticipated (built; retrofit onto NodeSubstrate pending; DREAM-consumed -- reconcile Status) |
 | `erly-code-host-{blocking,tokio}` | 8 | 8    | anticipated (generic over NodeSubstrate) |
 | `erly-io-host-{blocking,tokio}` | 8  | 9     | anticipated (generic over NodeSubstrate) |
-| `erly-net-kernel-host-{blocking,tokio}` | 8 | 9 | anticipated (generic over NodeSubstrate) |
 | `erly-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `erly-cover-types`            | 4    | 9     | ready (v0.1) |
 | `erly-erl-rewrite`            | 3    | 6     | ready (v0.1) |
@@ -910,8 +909,12 @@ Choice made against the API surface settled in Wave 5.
   heavier than pg).
 - **`erly-io-host-{blocking,tokio}`** -- handle io_protocol
   messages targeting our group leader.
-- **`erly-net-kernel-host-{blocking,tokio}`** -- respond to peer
-  `net_kernel:nodename`, `get_state`, `get_net_ticktime`, `allowed`.
+
+A `net_kernel` host was previously listed here; it was deleted as
+shapeless (see `docs/by-design.md` "Why isn't there an
+`erly-net-kernel-host` crate?"). The earned-when-needed shape
+(custom-reply generation, `allowed/0` policy) is a future host with
+real responsibilities, not the original 1:1 typed-event filter.
 
 ### Wave 10 -- opportunistic / deferred
 

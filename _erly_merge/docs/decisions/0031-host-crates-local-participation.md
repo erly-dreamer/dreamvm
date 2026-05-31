@@ -73,7 +73,6 @@ Examples:
 - `erly-code-host-{blocking,tokio}` -- respond to peer code: queries.
 - `erly-erpc-host-{blocking,tokio}` -- handle incoming erpc spawn requests.
 - `erly-io-host-{blocking,tokio}` -- handle io_protocol on our group leader.
-- `erly-net-kernel-host-{blocking,tokio}` -- respond to peer net_kernel queries.
 - `erly-genserver-{blocking,tokio}` -- gen_server callback model
   (not really a "host crate" in the cluster-participation sense;
   classified here because it composes the same way and lives at
@@ -167,8 +166,12 @@ becomes the new top until application crates surface above it.
 - `erly-io-host-{blocking,tokio}` -- handle io_protocol
   messages targeting our group leader. Useful for "redirect
   peer-side IO to our logs" workflows.
-- `erly-net-kernel-host-{blocking,tokio}` -- respond to peer
-  `net_kernel:nodename`, `get_state`, etc.
+
+A `net_kernel` host was originally listed here; it was deleted as
+shapeless (a 1:1 isomorphic copy of `NodeEvent::NetKernelQuery` with no
+abstraction over the node's existing typed events) and would only re-earn
+its place under custom-reply-generation / `allowed/0`-policy shapes. See
+`docs/by-design.md` "Why isn't there an `erly-net-kernel-host` crate?".
 
 ### Required Node API extensions
 

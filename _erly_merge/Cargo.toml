@@ -83,8 +83,6 @@ members = [
     "crates/erly-io-host-core",
     "crates/erly-io-host-blocking",
     "crates/erly-io-host-tokio",
-    "crates/erly-net-kernel-host-blocking",
-    "crates/erly-net-kernel-host-tokio",
     "crates/erly-file-host-core",
     "crates/erly-file-host-blocking",
     "crates/erly-file-host-tokio",

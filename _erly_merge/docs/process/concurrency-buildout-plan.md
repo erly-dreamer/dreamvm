@@ -357,7 +357,10 @@ stable across both Nodes). **All generic over `NodeSubstrate`**
 
 - `erly-global-host-{blocking,tokio}`
 - `erly-io-host-{blocking,tokio}`
-- `erly-net-kernel-host-{blocking,tokio}`
+
+(An `erly-net-kernel-host` was originally planned here; it was deleted
+as shapeless. See `docs/by-design.md` "Why isn't there an
+`erly-net-kernel-host` crate?".)
 
 ## Phase 10 -- opportunistic improvements
 

@@ -705,9 +705,10 @@ messages and reply on their behalf.
 - `erly-io-host` -- handle io_protocol messages targeting our
   group leader. Peer-side `io:format` traffic gets dispatched
   to a consumer-supplied sink (stdout, log, capture buffer).
-- `erly-net-kernel-host` -- respond to `net_kernel:nodename`,
-  `get_state`, etc. Some consumers will want this to look like
-  a normal-shaped node; others will not bother.
+An `erly-net-kernel-host` was previously planned here; it was deleted
+as shapeless. The future custom-reply / `allowed/0`-policy variant
+would re-earn the slot. See `docs/by-design.md` "Why isn't there an
+`erly-net-kernel-host` crate?".
 
 ### Layer position
 

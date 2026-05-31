@@ -1790,26 +1790,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-net-kernel-host-blocking"
-version = "0.0.0"
-dependencies = [
- "erly-epmd-blocking",
- "erly-etf",
- "erly-node-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-net-kernel-host-tokio"
-version = "0.0.0"
-dependencies = [
- "erly-node-tokio",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-net-kernel-tokio"
 version = "0.0.0"
 dependencies = [

@@ -1734,3 +1734,43 @@ conversion a `TryFrom` / drop the `Killed` arm so the type system forces
 each driver to handle the terminal case explicitly. Not done
 pre-emptively: the interception is one line per driver and the rule is
 uniform.
+
+## Why isn't there an `erly-net-kernel-host` crate?
+
+If every other peer-protocol responsibility has a host crate
+(`erly-global-host`, `erly-pg-host`, `erly-erpc-host`, ...), why was
+`erly-net-kernel-host-{blocking,tokio}` deleted instead of retrofitted onto
+the `NodeSubstrate` seam?
+
+**Answer.** The "host" had no abstraction to offer. Every host in the fleet
+either owns a registered pid + mailbox (`pg-host`, `genserver`,
+`supervisor-host`, `io-host`, `code-host`) or owns state queried per
+operation against the substrate (`global-host`, `erpc-host`).
+`net-kernel-host` did neither: it was a stateless
+`filter_map(events, |e| match e { NodeEvent::NetKernelQuery { from, query }
+=> Some(NetKernelEvent { from, kind: query.into() }) })` -- a 1:1 copy of
+`NetKernelQueryKind` (which already lives in the node crate) into an
+isomorphic enum with `from` glued on; the `from` field was already adjacent
+in the `NodeEvent::NetKernelQuery { from, query }` variant. There was no
+logic to share between the blocking and tokio sides; the tokio side was an
+empty stub awaiting Mode B/C.
+
+That hits the `shapeless-new-crates` non-goal (`CLAUDE.md`,
+`docs/stewardship/scope-and-completeness.md`) head-on: a crate exists if it
+*has* a clear shape and purpose; a placeholder that will get logic "later"
+is precisely what scope-and-completeness rejects. Pre-1.0 with zero
+workspace consumers, deletion was cheap.
+
+The two real follow-up shapes documented in the deleted scope docs --
+*custom reply generation* (the host registers as a `net_kernel` responder
+so consumers generate non-default replies) and *`net_kernel:allowed/0`
+policy enforcement* -- describe a host that **would** have real shape: it
+owns reply state, intercepts the dispatch path before the node's
+auto-reply, and chooses what to return. That crate earns its place when a
+consumer needs it; build it then, on `NodeSubstrate` directly, sized to the
+actual surface, not as scaffolding around an empty stub.
+
+For observability today, consumers pattern-match
+`NodeEvent::NetKernelQuery { from, query }` directly out of the node's
+`poll` / `take_pending_events` stream -- the same shape a host's
+`handle_node_events` would have produced, with no intermediate copy.
