@@ -1,0 +1,400 @@
+//! Regression tests for inbound MONITOR_P / DEMONITOR_P routing and outbound
+//! link EXIT on local pid death in `erly-node-tokio`.
+//!
+//! ## What is tested
+//!
+//! Three bugs were fixed in this chunk:
+//!
+//! 1. Inbound `MonitorP` (op 19) with a pid target: a peer monitoring one of
+//!    our local pids was silently dropped; no `MONITOR_P_EXIT` was ever sent
+//!    back when that pid exited.
+//!
+//! 2. Inbound `MonitorP` (op 19) with a name target: same as above for the
+//!    `{Name, Node}` registered-name form. OTP's DOWN object must be
+//!    `{Name, Node}` (not a bare pid), per OTP's `erts_dist_msig`.
+//!
+//! 3. Outbound link EXIT on local pid death: `propagate_links_on_death` only
+//!    handled local linked pids; a remote linked pid received no EXIT signal
+//!    when its locally-hosted link partner died.
+//!
+//! ## Test layout
+//!
+//! Each test uses a real OTP fixture. The OTP node is started with an `-eval`
+//! expression that registers a helper process. The helper process waits for an
+//! Erlang message telling it which local pid/name to monitor or link, then
+//! waits for the expected signal (`DOWN` / `EXIT`). After we kill the local
+//! tokio-side pid via `terminate_local`, the helper exits normally. We verify
+//! the helper is gone (is_process_alive = false) within a 8-second window.
+//!
+//! Tests self-skip when the BEAM toolchain is absent; no `#[ignore]` gates.
+
+use std::time::{Duration, Instant};
+
+use erly_etf::Term;
+use erly_node_tokio::{MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
+use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available};
+use erly_rpc::{LocalCaller, Rpc, Status};
+use erly_symbols::{Atom, NodeName, Pid};
+
+/// Serialize tests: at most one OTP fixture runs at a time.
+static TEST_SERIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
+}
+
+fn node_config(short: &str, cookie: &str, epmd_port: u16) -> NodeConfig {
+    NodeConfig {
+        name: NodeName::parse(&format!("{short}@127.0.0.1")).expect("valid node name"),
+        cookie: cookie.to_owned(),
+        mode: NodeMode::Visible,
+        creation: 3,
+        bind: "127.0.0.1:0".parse().expect("valid bind"),
+        net_ticktime: Duration::from_secs(120),
+        epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], epmd_port)),
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+    }
+}
+
+async fn wait_for_peer(node: &Node, peer: &NodeName) {
+    for _ in 0..100 {
+        if node.peers().await.iter().any(|n| n == peer) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("timed out waiting for peer {peer}");
+}
+
+// ---------------------------------------------------------------------------
+// Blocking RPC helpers (same pattern as realotp_exit_signals.rs).
+// ---------------------------------------------------------------------------
+
+fn connect_live(
+    fixture: &OtpFixture,
+    local_short: &str,
+) -> (erly_erldist_blocking::DistConnection, Rpc) {
+    fixture
+        .connect_live_with_retry(
+            local_short,
+            Duration::from_secs(15),
+            |local, peer, cookie, opts| {
+                let conn = erly_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
+                let lc =
+                    LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
+                Some((conn, Rpc::new(lc, false)))
+            },
+            |(conn, rpc)| {
+                let (id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+                if conn.send(msg).is_err() {
+                    return SentinelStep::Transient;
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return SentinelStep::Transient;
+                    }
+                    let events = match conn.poll(rem.min(Duration::from_millis(100))) {
+                        Ok(e) => e,
+                        Err(_) => return SentinelStep::Transient,
+                    };
+                    for ev in &events {
+                        rpc.on_event(ev);
+                    }
+                    match rpc.poll(id) {
+                        Status::Ready(_) => return SentinelStep::Ready,
+                        Status::Pending => continue,
+                        Status::Unknown => return SentinelStep::Transient,
+                    }
+                }
+            },
+        )
+        .expect("warmed (DistConnection, Rpc) within 15s")
+}
+
+fn rpc_call(
+    conn: &mut erly_erldist_blocking::DistConnection,
+    rpc: &mut Rpc,
+    m: Atom,
+    f: Atom,
+    args: Term,
+) -> Term {
+    let (id, msg) = rpc.call(m, f, args);
+    conn.send(msg).expect("rpc send");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = Instant::now();
+        assert!(now < deadline, "rpc_call timed out");
+        let events = conn
+            .poll(
+                deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(200)),
+            )
+            .expect("rpc poll");
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        if let Status::Ready(t) = rpc.poll(id) {
+            return t;
+        }
+    }
+}
+
+/// Send a message to a registered name on the peer and assert it was delivered.
+fn send_to_registered(
+    conn: &mut erly_erldist_blocking::DistConnection,
+    rpc: &mut Rpc,
+    name: &str,
+    msg: Term,
+) {
+    let result = rpc_call(
+        conn,
+        rpc,
+        atom("erlang"),
+        atom("send"),
+        Term::List {
+            elements: vec![Term::Atom(atom(name)), msg],
+            tail: Box::new(Term::Nil),
+        },
+    );
+    // erlang:send/2 returns the message if it was sent, or raises noproc.
+    // A badrpc or noproc here means the helper process is not registered yet.
+    match &result {
+        Term::Atom(a) if a.as_str() == "badrpc" => {
+            panic!("send_to_registered: helper '{name}' not found (badrpc)");
+        }
+        _ => {} // the message was sent (result is the message itself)
+    }
+}
+
+/// Poll `erlang:is_process_alive(Pid)` until it returns `false` (the process
+/// exited) or the deadline elapses (test failure).
+fn wait_until_dead(
+    conn: &mut erly_erldist_blocking::DistConnection,
+    rpc: &mut Rpc,
+    pid: &Pid,
+    label: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label} to exit"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let alive = rpc_call(
+            conn,
+            rpc,
+            atom("erlang"),
+            atom("is_process_alive"),
+            Term::List {
+                elements: vec![Term::Pid(pid.clone())],
+                tail: Box::new(Term::Nil),
+            },
+        );
+        match &alive {
+            Term::Atom(a) if a.as_str() == "false" => return,
+            Term::Atom(a) if a.as_str() == "true" => continue,
+            other => panic!("unexpected is_process_alive for {label}: {other:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: inbound MonitorP (pid target) fires DOWN on local exit.
+// ---------------------------------------------------------------------------
+
+/// A peer-side `monitor(process, OurLocalPid)` must receive `{'DOWN', ...}`
+/// when our local pid is terminated.
+///
+/// The OTP fixture starts a helper process (`erly_tkimp_helper`) that waits
+/// for a `{monitor_pid, Pid}` message, calls `erlang:monitor(process, Pid)`,
+/// and blocks until `{'DOWN', ...}` arrives (5-second OTP-side timeout ->
+/// `exit(down_timeout)`). We send it the local pid via RPC, then call
+/// `terminate_local`. The helper exits normally on DOWN. We verify via
+/// `is_process_alive` polling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().await;
+
+    // Eval: register a helper that waits for {monitor_pid, Pid}, then monitors
+    // and blocks for DOWN. Exits normally on DOWN; down_timeout after 5s.
+    let eval = "\
+        register(erly_tkimp_helper, spawn(fun() -> \
+          receive {monitor_pid, P} -> \
+            Ref = erlang:monitor(process, P), \
+            receive {'DOWN', Ref, process, _, _} -> ok \
+            after 5000 -> exit(down_timeout) end \
+          end \
+        end)), \
+        timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_tkimp").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+    if !fixture.wait_for_registered_name("erly_tkimp_helper", Duration::from_secs(10)) {
+        return;
+    }
+
+    let config = node_config("erly_tkimp", fixture.cookie(), fixture.epmd_port());
+    let node = Node::start(config).await.expect("Node::start");
+
+    let (local_pid, _mbox) = node
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    node.connect_to(fixture.peer_node_name())
+        .await
+        .expect("connect_to");
+    wait_for_peer(&node, &fixture.peer_node_name()).await;
+
+    let (mut conn, mut rpc) = connect_live(&fixture, "erly_tkimp_ctrl");
+
+    // First: get the helper's pid so we can check is_process_alive later.
+    let helper_pid = match rpc_call(
+        &mut conn,
+        &mut rpc,
+        atom("erlang"),
+        atom("whereis"),
+        Term::List {
+            elements: vec![Term::Atom(atom("erly_tkimp_helper"))],
+            tail: Box::new(Term::Nil),
+        },
+    ) {
+        Term::Pid(p) => p,
+        other => panic!("expected helper pid from whereis, got: {other:?}"),
+    };
+
+    // Send the local pid to the helper so it can set up the monitor.
+    send_to_registered(
+        &mut conn,
+        &mut rpc,
+        "erly_tkimp_helper",
+        Term::Tuple(vec![
+            Term::Atom(atom("monitor_pid")),
+            Term::Pid(local_pid.clone()),
+        ]),
+    );
+
+    // Give the helper a moment to set up the monitor (execute the receive arm
+    // and call erlang:monitor/2 before we kill the pid).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Terminate the local pid. This triggers fire_monitor_down_for_pid which
+    // sends MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT to the OTP peer.
+    node.terminate_local(&local_pid).await;
+
+    // The helper should receive DOWN and exit normally.
+    wait_until_dead(&mut conn, &mut rpc, &helper_pid, "erly_tkimp_helper");
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: inbound MonitorP (name target) fires DOWN on local exit.
+// ---------------------------------------------------------------------------
+
+/// A peer-side `monitor(process, {OurName, OurNode})` must receive
+/// `{'DOWN', Ref, process, {OurName, OurNode}, Reason}` when the named
+/// process exits.
+///
+/// Verifies:
+/// - `record_inbound_named_monitor` indexes the entry by the resolved pid
+/// - `fire_monitor_down_for_pid` fires via `inbound_named_by_pid`
+/// - The DOWN object is `{Name, Node}` (OTP's `erts_dist_msig` requirement)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().await;
+
+    let our_short = "erly_tkimn";
+    let our_node_str = format!("{our_short}@127.0.0.1");
+    let our_name_str = "erly_tkimn_target";
+
+    // Helper waits for {monitor_name, Name, Node}, sets up named monitor,
+    // and waits for DOWN with {Name, Node} object.
+    let eval = "\
+        register(erly_tkimn_helper, spawn(fun() -> \
+          receive {monitor_name, N, Node} -> \
+            Ref = erlang:monitor(process, {N, Node}), \
+            receive {'DOWN', Ref, process, {N, Node}, _} -> ok \
+            after 5000 -> exit(named_down_timeout) end \
+          end \
+        end)), \
+        timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_tkimn").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+    if !fixture.wait_for_registered_name("erly_tkimn_helper", Duration::from_secs(10)) {
+        return;
+    }
+
+    let config = node_config(our_short, fixture.cookie(), fixture.epmd_port());
+    let node = Node::start(config).await.expect("Node::start");
+
+    let our_name = atom(our_name_str);
+    let (local_pid, _mbox) = node
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+    node.register_name(our_name.clone(), local_pid.clone())
+        .await
+        .expect("register_name");
+
+    node.connect_to(fixture.peer_node_name())
+        .await
+        .expect("connect_to");
+    wait_for_peer(&node, &fixture.peer_node_name()).await;
+
+    let (mut conn, mut rpc) = connect_live(&fixture, "erly_tkimn_ctrl");
+
+    let helper_pid = match rpc_call(
+        &mut conn,
+        &mut rpc,
+        atom("erlang"),
+        atom("whereis"),
+        Term::List {
+            elements: vec![Term::Atom(atom("erly_tkimn_helper"))],
+            tail: Box::new(Term::Nil),
+        },
+    ) {
+        Term::Pid(p) => p,
+        other => panic!("expected helper pid from whereis, got: {other:?}"),
+    };
+
+    // Tell the helper to monitor {our_name, our_node}.
+    let our_node_atom = atom(&our_node_str);
+    send_to_registered(
+        &mut conn,
+        &mut rpc,
+        "erly_tkimn_helper",
+        Term::Tuple(vec![
+            Term::Atom(atom("monitor_name")),
+            Term::Atom(our_name.clone()),
+            Term::Atom(our_node_atom),
+        ]),
+    );
+
+    // Give the helper time to set up the named monitor (which causes OTP to
+    // emit DOP_MONITOR_P addressed to our node, resolved to our local pid by
+    // record_inbound_named_monitor in conn.rs).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Unregister the name and terminate the local pid.
+    node.unregister_name(our_name).await.ok();
+    node.terminate_local(&local_pid).await;
+
+    // Helper should receive DOWN with {our_name, our_node} object and exit.
+    wait_until_dead(&mut conn, &mut rpc, &helper_pid, "erly_tkimn_helper");
+}

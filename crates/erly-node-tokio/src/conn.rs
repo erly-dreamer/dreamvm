@@ -367,16 +367,39 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         // observability. Mirrors blocking node.rs:2080-2086 which fires
         // NodeEvent::IncomingGroupLeader.
         DistMessage::GroupLeader { .. } => {}
-        // Op 19: MONITOR_P -- inbound record of a peer monitoring one of our
-        // local pids or names. Deferred: the inbound monitor registry and the
-        // outbound MonitorPExit on local-pid exit are not yet wired. Until they
-        // are, inbound monitors from peers do not fire remote DOWN when our
-        // local pid exits (the connection-drop noconnection DOWN is unaffected).
-        // Mirrors blocking node.rs:1988-2012 which does record the entry.
-        DistMessage::MonitorP { .. } => {}
-        // Op 20: DEMONITOR_P -- Deferred: no inbound monitor registry to remove
-        // from (matched with MonitorP deferral above).
-        DistMessage::DemonitorP { .. } => {}
+        // Op 19: MONITOR_P -- a peer is monitoring one of our local pids or
+        // names. Record in the monitor registry so that when the local pid exits
+        // the peer receives a MONITOR_P_EXIT / PAYLOAD_MONITOR_P_EXIT (fired by
+        // fire_monitor_down_for_pid). Mirrors blocking node.rs:1988-2012.
+        DistMessage::MonitorP { from, to, ref_ } => {
+            use erly_erldist::MonitorTarget;
+            match to {
+                MonitorTarget::Name(name) => {
+                    // OTP resolves the name to a local pid at monitor creation
+                    // (dist.c:2369, erts_whereis_name_to_id) and records the
+                    // monitor on that pid, so a DOWN fires when the resolved
+                    // pid dies. The name is kept for the DOWN object {Name, Node}.
+                    if let Some(resolved) = core.named_processes.whereis(&name) {
+                        core.record_inbound_named_monitor(ref_, from, name, resolved);
+                    } else {
+                        // Unresolvable name: OTP replies noproc immediately
+                        // (dist.c:2405-2408) and records nothing. We record
+                        // nothing actionable; the immediate noproc wire-reply is
+                        // out of scope for this chunk (matches blocking's comment).
+                        core.record_inbound_monitor(ref_, from, MonitorTarget::Name(name));
+                    }
+                }
+                pid_target => {
+                    core.record_inbound_monitor(ref_, from, pid_target);
+                }
+            }
+        }
+        // Op 20: DEMONITOR_P -- remove the inbound monitor registry entry so
+        // the peer's DOWN is suppressed if our local pid exits later.
+        // Mirrors blocking node.rs:2014-2016.
+        DistMessage::DemonitorP { ref_, .. } => {
+            core.remove_inbound_monitor(&ref_);
+        }
         // DistMessage is #[non_exhaustive]: future OTP opcodes decoded by
         // erly-erldist will surface here. Until explicit arms are added they
         // are silently dropped, matching the historic behaviour.
