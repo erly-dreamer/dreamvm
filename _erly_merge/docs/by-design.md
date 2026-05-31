@@ -1774,3 +1774,44 @@ For observability today, consumers pattern-match
 `NodeEvent::NetKernelQuery { from, query }` directly out of the node's
 `poll` / `take_pending_events` stream -- the same shape a host's
 `handle_node_events` would have produced, with no intermediate copy.
+
+## Tokio host-bridge methods serialise through `node.substrate().await`
+
+Every async method on a tokio host bridge that touches the substrate
+(`whereis_name`, `register_name`, `send`, ...) acquires
+`node.substrate().await -> NodeSubstrateGuard<'_>`, which is a
+`tokio::sync::Mutex` guard on `NodeCore`. So N concurrent tasks calling
+`whereis_name` (a pure read of the host's own registry) serialise through
+the node lock. Why?
+
+**Answer.** The `NodeSubstrate` seam (ADR 0034) is intentionally a
+synchronous trait: every op (`send`, `spawn_local`, `is_process_alive`,
+`is_local_pid`, ...) takes `&mut self` or `&self` on a single owner. On the
+blocking node that ownership is direct (`impl NodeSubstrate for Node`); on
+the tokio node it is a brief lock guard over an `Arc<Mutex<NodeCore>>` so
+the synchronous trait composes with an async runtime. The trade-off the
+seam takes:
+
+- **Wins:** the same host code (`erly-pg-host-core`, `erly-global-host-core`,
+  `erly-supervisor-host-core`, ...) runs unchanged across the blocking
+  node, the tokio node, and any future BYO substrate (DREAM). One
+  implementation, three runtimes -- ADR 0034's stated payoff.
+- **Trade:** the tokio node serialises through the mutex. For hosts whose
+  per-call work is small (a hash-map read on the host's own state, two
+  cheap substrate queries), wall-clock is dominated by lock-acquire +
+  release, and N concurrent callers do not parallelise.
+
+This is *seam shape*, not a host-bridge bug: the host's own registry is
+not the contention point; the node-core mutex is. A finer-grained shape
+(an `RwLock` for read-only ops, a per-host registry mutex separate from
+the node mutex, a sharded node core) would parallelise reads at the cost
+of seam complexity. None of those is justified by an observed
+contention-on-read workload pre-1.0.
+
+If a future consumer surfaces sustained read-heavy contention on a host's
+registry, the right unlock is to split the host's pure-registry ops out of
+the substrate-touching path (`whereis_name` could read its own `HashMap`
+without `node.substrate()` at all -- the liveness check needs the substrate,
+but a non-liveness-aware peek doesn't), so the slow path stays serialised
+and the fast path doesn't. That is a future host-API tightening, not a
+seam evolution.

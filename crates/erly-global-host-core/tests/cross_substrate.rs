@@ -1,12 +1,13 @@
 //! The global registry logic runs on a FOREIGN substrate (ADR 0034).
 //!
 //! The payoff of the seam for the global host: the same register / whereis /
-//! send / liveness logic the blocking driver runs over a concrete
-//! `erly-node-blocking` `Node` runs unchanged over the spike's in-memory
-//! `StubSubstrate` -- the DREAM shape in miniature. No `Node`.
+//! send / liveness logic the bridge crates run over a concrete
+//! `erly-node-blocking` / `erly-node-tokio` `Node` runs unchanged over the
+//! spike's in-memory `StubSubstrate` -- the DREAM shape in miniature. No
+//! `Node`.
 //!
-//! This host is the first to drive a seam extension: it queries the substrate
-//! for pid liveness (`is_process_alive`, the OTP `global:where/1` gate) and
+//! This host drove a seam extension: it queries the substrate for pid
+//! liveness (`is_process_alive`, the OTP `global:where/1` gate) and
 //! local/remote classification (`is_local_pid`, the `send` routing). These
 //! tests prove both queries behave correctly over a foreign substrate.
 
