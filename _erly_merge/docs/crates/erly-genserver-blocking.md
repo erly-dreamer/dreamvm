@@ -1,22 +1,41 @@
 # erly-genserver-blocking
 
-**Status:** ready
+Status: ready
+Release: v0.1
+Layer: 8
 
-**Layer:** 8 (depends on `erly-genserver-core` at layer 8, same-layer DAG per
-ADR 0009; depends on `erly-node-blocking` at layer 7 for the concrete drive loop)
+## What this crate is
 
-**Purpose:** Thin blocking bridge over `erly-genserver-core`. Adds
-[`run_drive_loop`] -- the concrete blocking convenience driver that owns the
-wait (`Mailbox::recv`) against `erly-node-blocking`'s `Node` -- and
-re-exports the full `erly-genserver-core` surface so existing consumers keep
-working unchanged.
+Thin blocking-runtime bridge over `erly-genserver-core`. See
+`docs/crates/erly-genserver-core.md` for the full behaviour, scope, and design
+notes.
 
-The substrate-generic gen_server model (the [`GenServer`] trait, reply enums,
-[`dispatch_event`], [`apply_outcome`], [`spawn_genserver`], [`classify`] and
-the `outcome_from_*` mappers, `Outcome`, `ApplyResult`, `GenServerError`) lives
-in `erly-genserver-core`. This crate adds only what the blocking runtime
-forces: `run_drive_loop`, which drives the model over a concrete
-`erly-node-blocking` `Node`. A bring-your-own-runtime consumer (DREAM) links
+**Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
+`erly-genserver-core` (8) and `erly-node-blocking` (7) for the concrete drive
+loop; also depends on `erly-node-substrate` (6) for `SubstrateEvent`.
+
+**Dependencies:** `erly-genserver-core` (the substrate-generic gen_server
+model; re-exported in full), `erly-node-blocking` (concrete `Node` + `Mailbox`
+for `run_drive_loop` and `handle_node_event`), `erly-node-substrate`
+(`SubstrateEvent` for the `From<MailboxEvent>` conversion in `run_drive_loop`).
+
+`erly-genserver-blocking` is a thin convenience layer. It adds two concrete
+pieces on top of the substrate-generic model and re-exports the full
+`erly-genserver-core` surface so consumers need only one dependency:
+
+- **`run_drive_loop`** -- the blocking convenience driver that owns the wait
+  (`Mailbox::recv`) against `erly-node-blocking`'s `Node`. Each iteration calls
+  `Node::poll(10ms)` first to drive I/O and dispatch peer connect/disconnect
+  events through the gen_server callbacks, then `Mailbox::recv(10ms)` for the
+  next inbound message. Without the `poll` step, no I/O is driven and
+  `SubstrateEvent::NodeUp` / `NodeDown` dispatch arms are unreachable.
+- **`handle_node_event`** -- the per-event BYO-loop helper for consumers that
+  drive the poll loop themselves.
+
+The substrate-generic gen_server model (the `GenServer` trait, reply enums,
+`dispatch_event`, `apply_outcome`, `spawn_genserver`, `classify` and the
+`outcome_from_*` mappers, `Outcome`, `ApplyResult`, `GenServerError`) lives in
+`erly-genserver-core`. A bring-your-own-runtime consumer (DREAM) links
 `erly-genserver-core` directly; `erly-genserver-tokio` is the async sibling.
 
 ---
@@ -62,15 +81,6 @@ forces: `run_drive_loop`, which drives the model over a concrete
   kill, `terminate` receives the killed mailbox's real exit reason (`shutdown`,
   `killed`, or a crash term) verbatim, matching OTP's gen_server passing the
   parent EXIT's reason through (gen_server.erl:2377-2379).
-- `handle_node_event::<G>(&mut node, state, event: NodeEvent) -> ApplyResult<G::State>`
-  -- the **per-event BYO-loop helper**: maps `NodeEvent::PeerConnected` to
-  `SubstrateEvent::NodeUp` and `NodeEvent::PeerDisconnected` to
-  `SubstrateEvent::NodeDown` (with the typed `NodeDownCause` lowered to its
-  OTP `nodedown_reason` atom term via the same mapping as `pg-host-blocking`).
-  All other `NodeEvent` variants are silently ignored (`ApplyResult::Continue`
-  with state unchanged). Use from a BYO poll loop alongside the mailbox drain;
-  a foreign substrate writes its own loop over `dispatch_event` +
-  `apply_outcome` instead.
 - `SubstrateEvent` routing (in `dispatch_event`):
   - `GenCall { envelope }` routes to `handle_call`; reply via
     `apply_outcome` -> `reply_gen_call` (fire-and-forget; a disconnected peer
@@ -110,54 +120,66 @@ forces: `run_drive_loop`, which drives the model over a concrete
   Generic over the substrate error so the same enum serves the blocking caller
   (`GenServerError<NodeError>`) and any foreign substrate.
 
+### Free-function driver helper
+
+- `handle_node_event::<G>(&mut node, state, event: NodeEvent) -> ApplyResult<G::State>`
+  -- the **per-event BYO-loop helper**: maps `NodeEvent::PeerConnected` to
+  `SubstrateEvent::NodeUp` and `NodeEvent::PeerDisconnected` to
+  `SubstrateEvent::NodeDown` (with the typed `NodeDownCause` lowered to its OTP
+  `nodedown_reason` atom term via the same mapping as `pg-host-blocking`).
+  All other `NodeEvent` variants are silently ignored (`ApplyResult::Continue`
+  with state unchanged). Use from a BYO poll loop alongside the mailbox drain;
+  a foreign substrate writes its own loop over `dispatch_event` +
+  `apply_outcome` instead.
+
 ### Out of scope
 
-- **Non-`process` monitor type tags** (deferred-with-engineering-reason): the
-  5-tuple `'DOWN'` always stamps `process` as the type. OTP also emits `port`
-  and `time_offset` monitor downs; wiring those requires `MailboxEvent::
-  MonitorDown` to carry the monitor type from `erly-node-blocking`. Trigger: a
-  consumer monitoring ports or the time offset.
-- **Panic-to-exit translation** (deferred-with-engineering-reason): callbacks
-  that panic currently unwind the worker thread; the pid's mailbox becomes
-  dead-letter and peer-side links fire a DOWN/EXIT with reason `killed`. OTP
-  gen_server traps the callback exception and exits with `{Reason, Stack}`.
-  Adding `catch_unwind` around each callback dispatch is mechanical but
-  requires deciding the exit-reason shape (`{erlang_error, Reason}` vs
-  `killed` vs other); deferred until a consumer needs structured callback
-  panics for supervisor restart classification.
-- **`trap_exit` opt-in from `spawn_genserver`** (deferred-with-engineering-
-  reason): `spawn_genserver` hard-codes `trap_exit = false`. Consumers that
-  want to trap exits must subscribe a custom mailbox via
-  `node.spawn_local_named` directly and wire the drive loop manually.
-  Trigger: a consumer building a supervisor-style genserver that needs to
-  observe linked-child exits.
-- **`continue` callback** (deferred-with-engineering-reason): OTP added
-  `{noreply, State, {continue, Term}}` and a `handle_continue/2` callback for
-  fire-and-forget post-init work in OTP 21. Trigger: a consumer porting an
-  Elixir / Erlang gen_server that uses `handle_continue`.
-- **`code_change/3`** (out-of-domain): hot code reload coordination belongs
-  to `erly-appup` and related machinery, not the per-process callback
-  surface. A Rust-side gen_server does not reload its own Rust code while
-  running.
-- **`format_status/1`** (deferred-with-engineering-reason): OTP gen_servers
-  customise `sys:get_status` output via `format_status/1`. The current
-  `handle_sys` surface delegates the entire reply term to the consumer, so
-  formatting can be done by hand inside `handle_sys`. A dedicated callback
-  earns its place once a consumer wants the OTP-standard split. Trigger: a
-  consumer that wants `sys:get_status` output to match OTP's exact shape
-  without writing the dispatch by hand.
-- **Thread ownership** (out-of-domain): `spawn_genserver` does not own or
-  spawn threads. The consumer-supplied `thread_fn` decides where the drive
-  loop runs (current thread, a dedicated worker, a thread pool). This
-  preserves the project's "the runtime is the consumer's" discipline
-  (`erly-node-blocking` owns no executor; gen_server inherits).
-- **Automatic name unregistration on stop** (deferred-with-engineering-
-  reason): when the drive loop exits via a `Stop` reply, the pid's mailbox
-  closes but the registered name stays bound to the now-dead pid. Consumers
-  that need auto-unregister should call `node.unregister_name(name)` from
-  `terminate`. Threading the name into the drive loop is straightforward but
-  requires a stable choice for what to do when `terminate` panics; deferred
-  until a consumer asks.
+#### Out of domain
+
+- **`code_change/3`**: hot code reload coordination belongs to `erly-appup` and
+  related machinery, not the per-process callback surface. A Rust-side
+  gen_server does not reload its own Rust code while running.
+- **Thread ownership**: `spawn_genserver` does not own or spawn threads. The
+  consumer-supplied `thread_fn` decides where the drive loop runs (current
+  thread, a dedicated worker, a thread pool). This preserves the project's
+  "the runtime is the consumer's" discipline (`erly-node-blocking` owns no
+  executor; gen_server inherits).
+
+#### Deferred (with engineering reason)
+
+- **Non-`process` monitor type tags**: the 5-tuple `'DOWN'` always stamps
+  `process` as the type. OTP also emits `port` and `time_offset` monitor
+  downs; wiring those requires `MailboxEvent::MonitorDown` to carry the monitor
+  type from `erly-node-blocking`. Trigger: a consumer monitoring ports or the
+  time offset.
+- **Panic-to-exit translation**: callbacks that panic currently unwind the
+  worker thread; the pid's mailbox becomes dead-letter and peer-side links fire
+  a DOWN/EXIT with reason `killed`. OTP gen_server traps the callback exception
+  and exits with `{Reason, Stack}`. Adding `catch_unwind` around each callback
+  dispatch is mechanical but requires deciding the exit-reason shape
+  (`{erlang_error, Reason}` vs `killed` vs other); deferred until a consumer
+  needs structured callback panics for supervisor restart classification.
+- **`trap_exit` opt-in from `spawn_genserver`**: `spawn_genserver` hard-codes
+  `trap_exit = false`. Consumers that want to trap exits must subscribe a custom
+  mailbox via `node.spawn_local_named` directly and wire the drive loop
+  manually. Trigger: a consumer building a supervisor-style genserver that needs
+  to observe linked-child exits.
+- **`continue` callback**: OTP added `{noreply, State, {continue, Term}}` and a
+  `handle_continue/2` callback for fire-and-forget post-init work in OTP 21.
+  Trigger: a consumer porting an Elixir / Erlang gen_server that uses
+  `handle_continue`.
+- **`format_status/1`**: OTP gen_servers customise `sys:get_status` output via
+  `format_status/1`. The current `handle_sys` surface delegates the entire reply
+  term to the consumer, so formatting can be done by hand inside `handle_sys`.
+  A dedicated callback earns its place once a consumer wants the OTP-standard
+  split. Trigger: a consumer that wants `sys:get_status` output to match OTP's
+  exact shape without writing the dispatch by hand.
+- **Automatic name unregistration on stop**: when the drive loop exits via a
+  `Stop` reply, the pid's mailbox closes but the registered name stays bound to
+  the now-dead pid. Consumers that need auto-unregister should call
+  `node.unregister_name(name)` from `terminate`. Threading the name into the
+  drive loop is straightforward but requires a stable choice for what to do when
+  `terminate` panics; deferred until a consumer asks.
 
 ---
 
@@ -209,12 +231,75 @@ EXIT's reason through (gen_server.erl:2377-2379) -- it does not synthesise
 
 ---
 
+## Runtime stance
+
+Blocking bridge. Pairs with `erly-node-blocking` (and any other
+`NodeSubstrate` impl). No async.
+
+---
+
+## Definition of done
+
+v0.1 ships:
+
+- `run_drive_loop` concrete blocking driver over `erly-node-blocking` `Node`
+  and `Mailbox`.
+- `handle_node_event` free-function BYO-loop helper.
+- Re-exports of the full `erly-genserver-core` public surface: `GenServer`,
+  `Dispatch`, `ApplyResult`, `Outcome`, `CallReply`, `CastReply`, `InfoReply`,
+  `SysReply`, `GenServerError`, `apply_outcome`, `classify`, `dispatch_event`,
+  `outcome_from_call_reply`, `outcome_from_cast_reply`, `outcome_from_info_reply`,
+  `outcome_from_sys_reply`, `spawn_genserver`.
+- Integration tests in `tests/drive_loop.rs` against a real
+  `erly-node-blocking` `Node` covering the killed-mailbox path, sys reply
+  shapes, init-failure teardown, and `handle_node_event` routing.
+
+---
+
 ## Performance budget
 
-- Cold path: no measurements required; the drive loop is mailbox-bound
-  (10ms recv timeout). Callback dispatch overhead is dominated by user
-  code.
-- Deferred benchmarks per ADR 0015.
+Inherits `erly-genserver-core`'s budget -- cold-path, mailbox-bound
+(10ms recv timeout), callback dispatch overhead dominated by user code.
+Deferred benchmarks per ADR 0015.
+
+---
+
+## Test strategy
+
+**ADR-0036 N/A posture** (inherits from `erly-genserver-core`): the callback-
+dispatch state machine has no remote OTP `gen_server` component to differential
+against at this tier in isolation. See `erly-genserver-core.md` `## ADR-0008
+oracle posture` for the full rationale. Live differential testing against real
+OTP gen_server peers is provided by composition into higher-level integration
+tests.
+
+`tests/drive_loop.rs` -- 8 integration tests against a real
+`erly-node-blocking` `Node` over an in-process dist handshake (no mock adapter;
+genuine Node + mailbox + dist connection):
+
+- `killed_mailbox_forwards_real_reason_to_terminate` -- the killed mailbox's
+  real reason (`shutdown`) reaches `terminate`, not a synthesised `normal`
+  (gen_server.erl:2377-2379).
+- `sys_suspend_replies_bare_ok` / `sys_get_status_replies_status_term_unwrapped`
+  / `sys_get_state_replies_single_ok_wrap` -- per-command sys reply shape, no
+  spurious `{ok, _}` wrap.
+- `failed_init_frees_mailbox_slot` -- `spawn_genserver`'s OTP-faithful
+  init-failure teardown: on `G::init -> Err` it surfaces
+  `GenServerError::InitFailed` and calls `NodeSubstrate::terminate_local`,
+  freeing the mailbox slot (subscribed-pid count returns to baseline; name
+  unregistered).
+- `handle_node_event_peer_connected_dispatches_nodeup_to_handle_info` --
+  `NodeEvent::PeerConnected` is routed through `handle_node_event` to
+  `SubstrateEvent::NodeUp` and surfaces as `{nodeup, NodeAtom}` in
+  `handle_info`.
+- `handle_node_event_peer_disconnected_dispatches_nodedown_to_handle_info` --
+  `NodeEvent::PeerDisconnected` routes to `SubstrateEvent::NodeDown` and
+  surfaces as `{nodedown, NodeAtom}` in `handle_info`.
+- `handle_node_event_other_variants_are_silently_ignored` -- all other
+  `NodeEvent` variants produce `ApplyResult::Continue` with state unchanged.
+
+Callback-level unit tests and the cross-substrate seam payoff tests live in
+`erly-genserver-core/tests/`.
 
 ---
 
@@ -223,8 +308,8 @@ EXIT's reason through (gen_server.erl:2377-2379) -- it does not synthesise
 | Crate | Layer | Role |
 |-------|-------|------|
 | `erly-genserver-core` | 8 | The substrate-generic gen_server model; re-exported in full (same-layer DAG, ADR 0009) |
-| `erly-node-blocking` | 7 | Concrete `Node` + `Mailbox` for `run_drive_loop` only |
-| `erly-node-substrate` | 6 | `SubstrateEvent` for the `from(MailboxEvent)` conversion in `run_drive_loop` |
+| `erly-node-blocking` | 7 | Concrete `Node` + `Mailbox` for `run_drive_loop` and `handle_node_event` |
+| `erly-node-substrate` | 6 | `SubstrateEvent` for the `From<MailboxEvent>` conversion in `run_drive_loop` |
 
 Dev: `erly-node-substrate-conformance` -- `StubSubstrate` (foreign-scheduler
 substrate, used in `erly-genserver-core`'s cross-substrate tests). `erly-otp-harness`
@@ -232,36 +317,6 @@ substrate, used in `erly-genserver-core`'s cross-substrate tests). `erly-otp-har
 
 ---
 
-## Test coverage
+## Open questions
 
-`tests/callback_dispatch.rs` and `tests/cross_substrate.rs` have moved to
-`erly-genserver-core/tests/` (they exercise only the substrate-generic surface).
-
-`tests/drive_loop.rs` -- integration tests against a real
-`erly-node-blocking` `Node` over an in-process dist handshake (no mock
-adapter; genuine Node + mailbox + dist connection):
-
-- `killed_mailbox_forwards_real_reason_to_terminate` -- the killed
-  mailbox's real reason (`shutdown`) reaches `terminate`, not a synthesised
-(echo via `Reply`, cast `Continue` accumulation, `CallReply::Stop`,
-`tests/drive_loop.rs` -- integration tests against a real
-`erly-node-blocking` `Node` over an in-process dist handshake (no mock
-adapter; genuine Node + mailbox + dist connection):
-
-- `killed_mailbox_forwards_real_reason_to_terminate` -- the killed
-  mailbox's real reason (`shutdown`) reaches `terminate`, not a synthesised
-  `normal` (gen_server.erl:2377-2379).
-- `sys_suspend_replies_bare_ok` / `sys_get_status_replies_status_term_unwrapped`
-  / `sys_get_state_replies_single_ok_wrap` -- per-command sys reply shape,
-  no spurious `{ok, _}` wrap.
-- `failed_init_frees_mailbox_slot` -- `spawn_genserver`'s own OTP-faithful
-  init-failure teardown: on `G::init -> Err` it surfaces
-  `GenServerError::InitFailed` and calls `NodeSubstrate::terminate_local`,
-  freeing the mailbox slot (subscribed-pid count returns to baseline; name
-  unregistered) -- not just an `unregister` that would leak the slot.
-
-Callback-level unit tests and the cross-substrate seam payoff tests live in
-`erly-genserver-core/tests/` (they exercise only the substrate-generic surface).
-
-Live differential testing against real OTP gen_server peers is provided by
-composition into higher-level integration tests.
+None.
