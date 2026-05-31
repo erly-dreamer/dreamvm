@@ -88,17 +88,20 @@ one-line forward references). `erly-file-host-core` was stale at
 `anticipated` despite the bridges sitting at `ready candidate`; flipped
 directly to `ready`.
 
-The two deferred-with-trigger items the walk surfaced were both signed off
-as principled host-crate analogues of ADR 0016. `erly-supervisor-host-core`
-reclassified its ADR-0008 differential oracle from "must-build-before-ready"
-to "deferred-with-engineering-reason" (the real-OTP-as-client host harness
-shape per `docs/design/06-concurrency-direction.md` has not landed); the
-cross-substrate state-machine tests, the `is_clean_shutdown` truth table,
-and the bridge integration tests pin behaviour in the interim. The same
-shape (matching `erly-file-host-core` and `erly-code-host-core` already in
-this posture) makes the sign-off a fleet-coherent decision rather than a
-per-crate one. The supervisor's `substrate.exit` fire-and-forget path
-(`pump_next` / `escalate_in_flight`) was documented as out-of-domain:
+The two deferred-with-trigger items the walk surfaced surfaced the need for
+a principled host-crate carve-out from ADR 0008 (the four scope docs first
+reached for "host-crate analogue of ADR 0016"; review found that
+overreaches -- ADR 0016 is scoped to adapter crates with no behavioural
+choice, and hosts have behavioural choice). The chunk closed with ADR 0036
+(host-crate oracle carve-out: deferred-until-harness) as the parallel to
+ADR 0010 (view crates) and ADR 0016 (adapter crates), naming the three
+postures (deferred / owns / N/A) and the current host-fleet exemplars.
+`erly-supervisor-host-core` reclassified its ADR-0008 differential oracle
+from "must-build-before-ready" to "deferred-with-engineering-reason" under
+ADR 0036; the cross-substrate state-machine tests, the
+`is_clean_shutdown` truth table, and the bridge integration tests pin
+behaviour in the interim. The supervisor's `substrate.exit` fire-and-forget
+path (`pump_next` / `escalate_in_flight`) was documented as out-of-domain:
 OTP's `exit/2` is fire-and-forget by contract, the shipped substrates are
 infallible at that op, and foreign-substrate consumers (DREAM) own their
 own recovery path. `erly-global-host-core` named its ADR-0008 oracle "N/A
@@ -113,9 +116,9 @@ still showed `anticipated` after the NodeSubstrate retrofit landed.
 A small pg-host probe doc-comment pointing at a stale test path was fixed
 in passing.
 
-Tests: `cargo test -p` across the twelve crates green (8+8+91 for
-file-host, 47+3+5 for pg-host, 16+5+72+6 for supervisor-host, 4+22+17 for
-global-host). Preflight green.
+Tests: `cargo test -p` across the twelve crates green (75/8/8 for
+file-host {core,blocking,tokio}; 47/3/5 for pg-host; 11/50/16 for
+supervisor-host; 4/22/17 for global-host). Preflight green.
 
 ## Recent discoveries
 

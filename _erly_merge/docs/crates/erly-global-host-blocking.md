@@ -102,7 +102,7 @@ consumer with a measured name-resolution latency concern.
 
 Blocking bridge -- pure re-export over `erly-global-host-core`. Pairs with
 `erly-node-blocking` (which implements `NodeSubstrate` directly per ADR
-0035).
+0034).
 
 ---
 

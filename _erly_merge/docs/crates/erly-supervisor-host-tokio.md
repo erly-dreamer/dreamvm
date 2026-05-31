@@ -142,6 +142,20 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
 - `escalate_in_flight(&Node) -> impl Future<Output = Result<(), _>>` --
   acquires substrate, calls core `escalate_in_flight`.
 
+#### Free-function driver helper
+
+- `handle_node_event(&mut SupervisorHost, &Node, NodeEvent) -> impl Future<Output = Result<(), _>>`
+  -- maps `NodeEvent::PeerConnected` to `SubstrateEvent::NodeUp` and
+  `NodeEvent::PeerDisconnected` to `SubstrateEvent::NodeDown` (with the typed
+  `NodeDownCause` lowered to its OTP `nodedown_reason` atom term), then awaits
+  `host.handle_event`. All other `NodeEvent` variants are silently ignored
+  (`Ok(())`). Drive from the `select!` loop alongside the mailbox drain (see
+  drive-loop sketch below). The supervisor core ignores `NodeUp` / `NodeDown`
+  for its own state machine, but the routing is provided so the same drive-loop
+  pattern applies uniformly across all tokio host crates -- symmetric with the
+  blocking sibling's `handle_node_event` (see
+  `docs/crates/erly-supervisor-host-blocking.md`).
+
 #### Type aliases and re-exports
 
 - `SupervisorHostError` type alias: `erly_supervisor_host_core::SupervisorHostError<NodeError>`.

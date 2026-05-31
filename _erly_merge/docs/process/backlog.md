@@ -61,7 +61,8 @@ this doc becomes a graveyard.
     template-conformed (ADR-0005 header block, Out-of-scope classified,
     explicit DoD / Performance budget / Runtime stance / Open questions),
     coherently flipped to `Status: ready (v0.1)`. Two deferred-with-trigger
-    items sign-off as host-crate analogues of ADR 0016: supervisor-host's
+    items sign-off under ADR 0036 (host-crate oracle carve-out:
+    deferred-until-harness; landed in this chunk): supervisor-host's
     differential oracle (reclassified from must-build-before-ready) and the
     `substrate.exit` fire-and-forget path (documented as out-of-domain;
     OTP-faithful for `exit/2`, shipped substrates infallible).
@@ -72,7 +73,7 @@ this doc becomes a graveyard.
     `erly-genserver-tokio` (blocking already `ready`). Same template walk,
     coherent flip to `ready (v0.1)`. Likely findings (per wave 1 pattern):
     same missing DoD / Performance budget / Runtime stance sections;
-    deferred-oracle reclassification for code-host as ADR 0016 analogue;
+    deferred-oracle reclassification for code-host under ADR 0036;
     genserver's reply-mapping classify/outcome split already documented in
     `-core`.
   - **Wave 3 -- pending after wave 2.** `erly-io-host-{core,blocking,tokio}`

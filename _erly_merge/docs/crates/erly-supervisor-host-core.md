@@ -432,8 +432,9 @@ Tests are split by concern:
   our state machine is validated against OTP behaviour. **Deferred-with-
   engineering-reason** until the "real-OTP-as-client" host harness shape
   lands (`06-concurrency-direction.md`); the cross-substrate + bridge
-  integration tests pin the wire shape in the interim. This carve-out is
-  the host-crate analogue of ADR 0016.
+  integration tests + hand-ported `is_clean_shutdown` truth table pin
+  behaviour in the interim. The carve-out is ADR 0036 (host-crate oracle
+  carve-out: deferred-until-harness).
 
 ---
 
@@ -442,5 +443,7 @@ Tests are split by concern:
 1. **Differential oracle trigger.** The ADR-0008 oracle against a real OTP
    `supervisor` is deferred until the real-OTP-as-client host harness shape
    lands (`docs/design/06-concurrency-direction.md`). Once the harness
-   exists, run `cargo xtask gen-supervisor-host-oracle` to generate the
-   fixture corpus and add `tests/realotp.rs`.
+   exists, the follow-up work is to add a `cargo xtask gen-supervisor-host
+   -oracle` target (does not exist yet -- shapes alongside the harness
+   gain), generate the fixture corpus, and add `tests/realotp.rs`. The
+   carve-out covering the deferral is ADR 0036.

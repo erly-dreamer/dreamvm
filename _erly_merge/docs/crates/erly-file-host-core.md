@@ -227,12 +227,12 @@ the `{error, Posix}` reply, never stringified.
 
 v0.1 ships:
 
-- **Read surface**: all seven non-streaming read verbs (`read_file`,
-  `read_file_info`, `read_link_info`, `read_link`, `read_link_all`,
-  `list_dir`, `list_dir_all`, `get_cwd`, `altname`) routed and answered.
-- **Write surface**: all five write verbs (`write_file`, `make_dir`,
-  `del_dir`, `delete`, `rename`, `make_symlink`, `make_link`) behind
-  `FileHostConfig` opt-in; disabled by default.
+- **Read surface**: the non-streaming read verbs routed and answered
+  (`read_file`, `read_file_info`, `read_link_info`, `read_link`,
+  `read_link_all`, `list_dir`, `list_dir_all`, `get_cwd`, `altname`).
+- **Write surface** behind `FileHostConfig` opt-in, disabled by default:
+  `write_file`, `make_dir`, `del_dir`, `delete`, `rename`, `make_symlink`,
+  `make_link`.
 - **`FileRoot`** and **`FileHostConfig`**: sandbox root + read/write opt-in.
 - **Typed errors**: `FileHostError<E>` with `Substrate(E)` variant and
   `std::io::Error` -> `PosixError` -> `{error, Atom}` mapping; no
@@ -293,7 +293,8 @@ request is a capability the consumer must enable deliberately.
   `file_server`. **Deferred-with-engineering-reason** until the
   "real-OTP-as-client" host harness shape lands
   (`06-concurrency-direction.md`); the codec round-trip pins the wire shape in
-  the interim. This carve-out is the host-crate analogue of ADR 0016.
+  the interim. The carve-out is ADR 0036 (host-crate oracle carve-out:
+  deferred-until-harness).
 
 ## Design notes
 
@@ -334,6 +335,6 @@ measurable problem).
    consumer needs it.
 4. **Differential oracle** -- deferred-with-engineering-reason until the
    real-OTP-as-client host harness shape lands
-   (`docs/design/06-concurrency-direction.md`); this is the host-crate analogue
-   of ADR 0016. Codec round-trip + `StubSubstrate` unit tests pin the wire
-   shape in the interim.
+   (`docs/design/06-concurrency-direction.md`); the carve-out is ADR 0036
+   (host-crate oracle carve-out: deferred-until-harness). Codec round-trip
+   + `StubSubstrate` unit tests pin the wire shape in the interim.
