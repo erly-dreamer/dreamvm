@@ -1,7 +1,8 @@
 # 0008: Differential testing and committed oracles
 
 Status: Accepted (amended by ADR 0010 for view crates;
-amended by ADR 0016 for adapter crates)
+amended by ADR 0016 for adapter crates;
+amended by ADR 0036 for host crates)
 Date: 2026-05-07
 
 ## Context

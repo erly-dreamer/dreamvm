@@ -210,6 +210,15 @@ one that links the old.
   replaced by the event model (public `SpawnHandler` /
   `SpawnDecision` / `NodeConfig::spawn_handler` removed).
   Retrofits `erly-erpc-host-blocking`.
+- [0036](0036-host-crate-oracle-carve-out.md) -- Amends ADR 0008
+  for host crates (parallel to ADR 0010 for view crates and ADR
+  0016 for adapter crates). Host crates that answer OTP wire
+  requests defer their differential oracle with the
+  real-OTP-as-client harness as the trigger; interim pinning via
+  `StubSubstrate` + bridge integration + codec round-trip.
+  Exemplars: code-host-core, file-host-core,
+  supervisor-host-core. Pg-host-core "owns" (oracle built);
+  global-host-core "N/A" (HashMap state).
 
 ### Concurrency direction (2026-05)
 
