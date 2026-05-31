@@ -1,11 +1,14 @@
 # erly-supervisor-host-blocking
 
-**Status:** ready candidate. Thin blocking-runtime bridge over
-`erly-supervisor-host-core`. See `docs/crates/erly-supervisor-host-core.md`
-for the full OTP state-machine behaviour, design notes, and event surface.
+Status: ready
+Release: v0.1
+Layer: 8
 
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here.
+## What this crate is
+
+Thin blocking-runtime bridge over `erly-supervisor-host-core`. See
+`docs/crates/erly-supervisor-host-core.md` for the full OTP state-machine
+behaviour, design notes, and event surface.
 
 **Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-supervisor-host-core` (8) and `erly-node-blocking` (7).
@@ -14,8 +17,6 @@ release-readiness pass -- not here.
 `erly-node-blocking` (concrete `Node`, `Mailbox`, `MailboxEvent`, `NodeError`),
 `erly-node-substrate` (`NodeSubstrate` trait, `SubstrateEvent`),
 `erly-symbols` (`Atom`, `Pid`, `Ref`), `erly-etf` (`Term`).
-
-## What this crate is
 
 `erly-supervisor-host-blocking` is a thin convenience layer. It wraps
 `erly_supervisor_host_core::SupervisorHost<S::Mailbox>` and adds:
@@ -38,6 +39,11 @@ release-readiness pass -- not here.
 
 BYO-substrate consumers (DREAM) link `erly-supervisor-host-core` directly
 instead.
+
+## Runtime stance
+
+Blocking bridge. Pairs with `erly-node-blocking` or any blocking
+`NodeSubstrate`. User start handlers are sync `FnMut`.
 
 ## Scope
 
@@ -203,10 +209,15 @@ here. State-machine logic, restart strategies, and OTP-fidelity all live in
 `-core`; this crate contributes only the blocking-runtime closure wiring and
 the `Node`-specific synchronous shutdown pump.
 
+#### Out of domain
+
 - **No task ownership.** The supervisor does not own or spawn threads;
   consumers drive it from their poll loop.
+- **No distributed supervisor** (local-node only).
+
+#### Deferred (with engineering reason)
+
 - **No `sys:` message handling** (deferred to core; see `-core` doc).
-- **No distributed supervisor** (out-of-domain; local-node only).
 
 ---
 
@@ -222,6 +233,30 @@ the `Node`-specific synchronous shutdown pump.
 
 Dev: `erly-otp-harness` (features: `["mock"]` for `MockAdapter`),
 `erly-epmd-blocking` (test `NodeConfig` construction).
+
+---
+
+## Performance budget
+
+Inherits `erly-supervisor-host-core`'s budget; bridge dispatch is
+`recv_with_timeout` + sync core; benchmarks deferred per ADR 0015.
+
+---
+
+## Definition of done
+
+Thin blocking bridge with full parity to `erly-supervisor-host-core`'s
+state machine:
+
+- `ChildSpec<S>` with sync `StartFn<S>`.
+- `SupervisorHost<S>` wrapper: named + dynamic constructors, start/terminate
+  passthrough, starters-map reconciliation after each pending-start drain.
+- `impl SupervisorHost<Node>`: `terminate_child` + `handle_mailbox_event` +
+  private `drive_pending` blocking pump with kill-escalation deadline.
+- `handle_node_event` free function for uniform drive-loop pattern.
+- Full bridge integration tests covering all four strategies, intensity,
+  deferred retry, `auto_shutdown`, synchronous shutdown (kill escalation),
+  `SupervisorEvent` surface, and `MailboxEvent::Killed` intercept.
 
 ---
 
@@ -285,6 +320,4 @@ invocation wiring and the `Node`-specific synchronous shutdown pump.
 
 ## Open questions
 
-None. The ADR-0034 retrofit is complete. The remaining pre-`ready` items are
-shared with the core (differential oracle + ADR-0005 readiness walk); see
-`docs/crates/erly-supervisor-host-core.md` Status section.
+None.

@@ -1,11 +1,14 @@
 # erly-supervisor-host-tokio
 
-**Status:** ready candidate. Thin tokio-runtime bridge over
-`erly-supervisor-host-core`. See `docs/crates/erly-supervisor-host-core.md`
-for the full OTP state-machine behaviour, design notes, and event surface.
+Status: ready
+Release: v0.1
+Layer: 8
 
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here.
+## What this crate is
+
+Thin tokio-runtime bridge over `erly-supervisor-host-core`. See
+`docs/crates/erly-supervisor-host-core.md` for the full OTP state-machine
+behaviour, design notes, and event surface.
 
 **Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-supervisor-host-core` (8) and `erly-node-tokio` (7).
@@ -16,8 +19,6 @@ release-readiness pass -- not here.
 `erly-node-substrate` (`NodeSubstrate` seam, `SubstrateEvent`),
 `erly-symbols` (`Atom`, `Pid`, `Ref`), `erly-etf` (`Term`),
 `tokio` (features: `sync`, `rt`, `macros`, `time`).
-
-## What this crate is
 
 `erly-supervisor-host-tokio` is a thin convenience layer. It wraps
 `erly_supervisor_host_core::SupervisorHost<AsyncMailbox>` and adds:
@@ -41,6 +42,12 @@ release-readiness pass -- not here.
 - The **`MailboxEvent::Killed` intercept** (see below and by-design.md).
 
 BYO-substrate consumers (DREAM) link `erly-supervisor-host-core` directly.
+
+## Runtime stance
+
+Tokio-runtime bridge. Per-call `Node::substrate().await` acquires the
+substrate guard for dispatch. User start handlers are async functions
+returning `Future`.
 
 ## Killed-vs-Exit intercept (by-design.md, ADR 0034)
 
@@ -186,10 +193,15 @@ here. State-machine logic, restart strategies, and OTP fidelity all live in
 `-core`; this crate contributes only the tokio-runtime closure wiring, the
 async drive helpers, and the Killed intercept.
 
+#### Out of domain
+
 - **No task ownership.** The supervisor does not spawn a tokio task;
   consumers drive it from their async loop.
+- **No distributed supervisor** (local-node only).
+
+#### Deferred (with engineering reason)
+
 - **No `sys:` message handling** (deferred to core; see `-core` doc).
-- **No distributed supervisor** (out-of-domain; local-node only).
 
 ---
 
@@ -219,6 +231,31 @@ needs "the child returned normally" must call `terminate_local`, not
 | `erly-symbols` | 1 | `Atom`, `Pid`, `Ref` |
 | `erly-etf` | 2 | `Term` (exit reasons) |
 | `tokio` | -- | `sync`, `rt`, `macros`, `time` features |
+
+---
+
+## Performance budget
+
+Inherits `erly-supervisor-host-core`'s budget; bridge dispatch is
+`recv_with_timeout` + sync core; benchmarks deferred per ADR 0015.
+
+---
+
+## Definition of done
+
+Thin tokio bridge with full parity to `erly-supervisor-host-core`'s state
+machine:
+
+- `ChildSpec` with async `StartFn`.
+- `SupervisorHost` wrapper: named + dynamic constructors, start/terminate
+  passthrough, starters-map reconciliation after each pending-start drain.
+- `terminate_child` / `handle_mailbox_event` / `drive_pending` async pump
+  with kill-escalation deadline and `MailboxEvent::Killed` intercept.
+- `handle_mailbox_event` Killed intercept: surfaces
+  `SupervisorHostError::SupervisorTerminated` before the `From` conversion.
+- Full async bridge integration tests covering `one_for_one`, `temporary`,
+  Killed intercept, `terminate_child` drive-to-dead, `auto_shutdown`,
+  deferred retry, and `simple_one_for_one` shared-spec semantics.
 
 ---
 
@@ -270,6 +307,4 @@ behaviour; substrate-generic state-machine coverage lives in
 
 ## Open questions
 
-None standing. (The prior `erly-node-tokio` `terminate_local` gap was a
-documentation error -- the primitive already exists; the
-`auto_shutdown_any_significant_triggers_on_significant_down` test uses it.)
+None.

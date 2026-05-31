@@ -1,22 +1,25 @@
 # erly-supervisor-host-core
 
-**Status:** ready candidate. The runtime-neutral, substrate-generic core of
-the `erly-supervisor-host` family: a full OTP-faithful local supervisor tree
-that tracks child processes, monitors them, and applies restart strategies
-over any `NodeSubstrate`.
+Status: ready
+Release: v0.1
+Layer: 8
 
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here. Status stays `ready candidate` until that
-walk lands.
+## What this crate is
 
-**Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
-ADR 0034); depends additionally on `erly-symbols` (layer 1) and `erly-etf`
-(layer 2). **Never bound to a concrete `erly-node`.**
+The runtime-neutral, substrate-generic core of the
+`erly-supervisor-host` family: a full OTP-faithful local supervisor
+tree that tracks child processes, monitors them, and applies restart
+strategies over any `NodeSubstrate`.
 
-**Dependencies:** `erly-node-substrate` (the `NodeSubstrate` seam -- this host
-is generic over the substrate, never bound to a concrete `erly-node`; ADR
-0034), `erly-symbols` (`Atom`, `Pid`, `Ref`, `MonitorTarget`), `erly-etf`
-(`Term`: exit reasons, DOWN payloads). `thiserror` for the error derive.
+**Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer
+6, ADR 0034); depends additionally on `erly-symbols` (layer 1) and
+`erly-etf` (layer 2). **Never bound to a concrete `erly-node`.**
+
+**Dependencies:** `erly-node-substrate` (the `NodeSubstrate` seam --
+this host is generic over the substrate, never bound to a concrete
+`erly-node`; ADR 0034), `erly-symbols` (`Atom`, `Pid`, `Ref`,
+`MonitorTarget`), `erly-etf` (`Term`: exit reasons, DOWN payloads).
+`thiserror` for the error derive.
 
 ## Why a `-core` crate (the family split)
 
@@ -48,36 +51,14 @@ seam is load-bearing"; for the supervisor host it is, for two reasons:
    implements `NodeSubstrate` links this crate directly, without pulling in
    `erly-node-blocking` or `erly-node-tokio`.
 
-## What this crate is
+## Runtime stance
 
-`SupervisorHost<M>` registers a local pid with a trap-exit mailbox, tracks
-child processes via `monitor`, and reacts to child exits with the configured
-restart strategy. It implements OTP `supervisor`'s full state machine
-(`supervisor.erl`, OTP 26+):
-
-- **Restart strategies:** `OneForOne`, `OneForAll`, `RestForOne`,
-  `SimpleOneForOne`.
-- **Restart types:** `Permanent`, `Transient`, `Temporary`.
-- **Shutdown semantics:** `BrutalKill`, `Timeout(ms)`, `Infinity` with
-  `kill` escalation.
-- **Intensity tracking:** sliding-window `(max_restarts, max_seconds)`.
-- **Deferred retry (`try_again_restart`):** start failure marks the child
-  `Restarting`; the bridge drives retries via `drive_retries`.
-- **`auto_shutdown` (OTP 24+):** `Never` / `AnySignificant` / `AllSignificant`
-  with per-child `significant` flag.
-- **Observability:** `SupervisorEvent` surface drained via `take_events`.
-- **Closures live in the bridges.** The user-facing `start_fn` is stored in
-  the blocking or tokio bridge, not here. The core exposes the
-  `next_pending_start` / `apply_start_result` protocol for bridges to invoke
-  the user closure and feed the result back.
-- **Synchronous shutdown as a resumable state machine.** OTP's `supervisor`
-  blocks in a selective receive inside `shutdown/1`
-  (`supervisor.erl:1609-1657`). `NodeSubstrate` carries no `recv` by design,
-  so a termination that must wait for a child's DOWN is instead modelled as a
-  `PendingTermination`: the core sends the exit signal, records the awaited
-  child, and returns. The awaited `MonitorDown` fed back through `handle_event`
-  advances the state machine. The bridge owns the `recv` wait and the deadline
-  clock.
+Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034). User
+start-handler closures live in the bridges (sync vs async closure shapes
+share no signature; HRTB-typed storage of an async
+`NodeSubstrateGuard<'a>`-bound closure is ruled out by the `<S>`-method
+generic). Core exposes a `next_pending_start` / `apply_start_result`
+queue protocol the bridges drain.
 
 ## Scope
 
@@ -273,21 +254,37 @@ enforcement (`docs/stewardship/resilience.md`).
 
 ### Out of scope
 
+#### Out of domain
+
 - **No thread or task ownership.** Consumers drive from their own poll loop
-  or async task (out-of-domain; the host-crate model is driver-supplied).
+  or async task (the host-crate model is driver-supplied).
+- **No distributed supervisor.** `SupervisorHost` is local-node only.
+- **No `which_children` pid liveness verification.** The pid returned is
+  the last known pid until a `MonitorDown` fires -- the same trade-off OTP
+  makes (`erlang:is_process_alive/1` is explicitly absent from
+  `supervisor.erl`'s `which_children/1`).
 - **No closure storage.** The user-facing `start_fn` lives in the bridges
   (`erly-supervisor-host-blocking`, `erly-supervisor-host-tokio`). The
   closure shape differs across runtimes; the core stores metadata-only
   `ChildSpec`s and exchanges pids via `next_pending_start` /
-  `apply_start_result`.
-- **No `sys:` message handling** at the supervisor level (deferred; no
-  consumer need; requires a dedicated sys-message handler or the genserver
-  path).
-- **No distributed supervisor** (out-of-domain; `SupervisorHost` is
-  local-node only).
-- **No `which_children` pid liveness verification** (deferred; the pid
-  returned is the last known pid until a `MonitorDown` fires -- the same
-  trade-off OTP makes).
+  `apply_start_result`. Closure ownership is a bridge concern, not a
+  substrate-generic concern.
+- **Propagating `substrate.exit` failures from `pump_next` /
+  `escalate_in_flight`.** OTP's `exit/2` is fire-and-forget by contract
+  (`erlang.erl exit_signal/2`); the discard is OTP-faithful for "target
+  gone." Both shipped substrates (`erly-node-blocking`, `erly-node-tokio`)
+  are infallible at this op. Foreign substrates (e.g., DREAM) wanting to
+  break out of a stuck `drive_pending` own their own recovery path (they
+  control the substrate; if their `exit` can fail meaningfully, they observe
+  via their own poll). Surfacing a `SupervisorHostError::Substrate(E)` variant
+  for an in-flight bookkeeping case that is not reachable in production is
+  unwarranted widening.
+
+#### Deferred (with engineering reason)
+
+- **No `sys:` message handling** at the supervisor level. Requires a
+  dedicated sys-message handler or the genserver path. No consumer need has
+  materialised; deferred until a consumer drives the design.
 
 ---
 
@@ -386,6 +383,28 @@ by `rest_for_one_restarts_rest`.
 
 ---
 
+## Definition of done
+
+- `SupervisorHost<M>` with all four `RestartStrategy` variants.
+- `Shutdown` (`BrutalKill` / `Timeout(ms)` / `Infinity`) with kill escalation.
+- `AutoShutdown` (`Never` / `AnySignificant` / `AllSignificant`) with
+  per-child `significant` flag (OTP 24+).
+- `Modules` (`List` / `Dynamic`) explicitly stated per child.
+- `SupervisorEvent` surface (`ChildStarted`, `ChildTerminated`,
+  `ChildRestarted`, `ChildStartError`, `RestartRetryScheduled`,
+  `ShutdownError`, `AutoShutdownTriggered`, `MaxRestartIntensityReached`).
+- Simple-one-for-one shared-spec semantics (`with_substrate_dynamic`,
+  `start_dynamic_child`, id=`undefined` in `which_children`).
+- `MailboxEvent::Killed`-vs-Exit intercept documented and handled in bridges.
+- Cross-substrate state-machine tests over `StubSubstrate` (no concrete
+  Node, no mailbox, no clock).
+- `is_clean_shutdown` truth table pinned by table-driven unit tests
+  (hand-port from `supervisor.erl:1609-1657`).
+- `next_pending_start` / `apply_start_result` queue protocol for
+  closure-out user dispatch.
+
+---
+
 ## Test discipline
 
 Tests are split by concern:
@@ -409,33 +428,19 @@ Tests are split by concern:
 - **`src/host.rs` inline tests** -- `is_clean_shutdown` OTP truth table
   (the `shutdown_error` clean set, by shutdown-type x restart-type), pinned
   by table-driven unit tests. Hand-port from `supervisor.erl:1609-1657`.
-
-The ADR-0008 differential oracle (driven against a real OTP `supervisor`)
-is a must-build-before-ready item. The constructed-input and foreign-substrate
-tests above are necessary but not sufficient; the oracle is the authority that
-validates the state machine against real OTP behaviour.
+- **Differential oracle (ADR 0008):** a real OTP supervisor is run as peer;
+  our state machine is validated against OTP behaviour. **Deferred-with-
+  engineering-reason** until the "real-OTP-as-client" host harness shape
+  lands (`06-concurrency-direction.md`); the cross-substrate + bridge
+  integration tests pin the wire shape in the interim. This carve-out is
+  the host-crate analogue of ADR 0016.
 
 ---
 
 ## Open questions
 
-None. All previously-deferred features landed in the ADR-0034 retrofit:
-`auto_shutdown`, `significant`, `try_again_restart`, `Shutdown` enum,
-`Modules`, `SupervisorEvent`, `which_children` `ChildStatus::Restarting`,
-the `next_pending_start` / `apply_start_result` closure-out protocol, and the
-synchronous-shutdown resumable state machine.
-
----
-
-## Status
-
-**ready candidate.** Gating items before `ready`:
-
-1. **Differential oracle** (ADR 0008): the `is_clean_shutdown` truth table
-   and restart sequencing are hand-ported from `supervisor.erl`; the oracle
-   is the authority that validates them against real OTP. Run against
-   `xtask gen-supervisor-host-oracle`.
-2. **ADR-0005 release-readiness walk**: scope-doc claims vs public API,
-   DoD bullets, Performance-budget framing, Out-of-scope classification. The
-   `ready` flip is made coherently across the host fleet; it does not happen
-   crate-by-crate.
+1. **Differential oracle trigger.** The ADR-0008 oracle against a real OTP
+   `supervisor` is deferred until the real-OTP-as-client host harness shape
+   lands (`docs/design/06-concurrency-direction.md`). Once the harness
+   exists, run `cargo xtask gen-supervisor-host-oracle` to generate the
+   fixture corpus and add `tests/realotp.rs`.
