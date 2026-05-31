@@ -69,6 +69,15 @@ loop.
   plain variants (ops 3 / 8 / 21) cover non-default or older peers.
 - Inbound `LINK` (op 1) records to the `LinkRegistry` (`record_inbound_link`).
 - Inbound `UNLINK_ID` (op 35) removes the link and sends back the `UNLINK_ID_ACK`.
+- Inbound `MONITOR_P` (op 19) records the entry in the monitor registry
+  (`record_inbound_monitor` / `record_inbound_named_monitor`). Pid targets are
+  indexed directly; Name targets are resolved via `named_processes.whereis` and
+  indexed by the resolved pid in a secondary `inbound_named_by_pid` map so
+  `fire_monitor_down_for_pid` fires on that pid's death. `DemonitorP` (op 20)
+  removes the entry via `remove_inbound_monitor`. Mirrors blocking node.rs:1988-2016.
+- Outbound EXIT on local pid death: `propagate_links_on_death` now sends
+  `DistMessage::Exit` (op 3) to the peer for each remote linked pid. Mirrors
+  `erly-node-blocking`'s `propagate_exit_from_kill` remote branch.
 - `From<MailboxEvent> for SubstrateEvent` (`substrate_event.rs`) -- the
   driver-supplied bridge lifting a drained `MailboxEvent` into the
   substrate-neutral `SubstrateEvent` a generic host consumes. `Killed` maps to
@@ -139,39 +148,36 @@ intake and `AsyncAdapter::poll().await`.
   `Node::link` / `Node::unlink`, `terminate_local`, EXIT propagation
   for local exits with the OTP `normal`-from-link rule -- a
   non-trapping process linked to one exiting `normal` is NOT killed).
-  Inbound `LINK` and `UNLINK_ID` are now handled (recording /
-  acking). What remains deferred is the **outbound** half: `Link` /
-  `UnlinkId` wire-sends to peers are not emitted (mirroring the
-  outbound `MonitorP` deferral below), and nodedown link EXIT
-  (`{'EXIT', Pid, noconnection}` to local pids linked to a dropped peer)
-  is not yet delivered. `erly-node-blocking` has both halves complete;
-  the tokio node should mirror the outbound half when the outbound
-  `MonitorP` wire-send lands.
+  Inbound `LINK` and `UNLINK_ID` are handled (recording / acking).
+  Outbound EXIT on local pid death is now wired (`propagate_links_on_death`
+  sends `DistMessage::Exit` to the peer). What remains deferred is the
+  **outbound link establishment** half: `Link` / `UnlinkId` wire-sends to
+  peers are not emitted (mirroring the outbound `MonitorP` deferral below).
+  Nodedown link EXIT (`{'EXIT', Pid, noconnection}` to local pids linked to
+  a dropped peer) is also not yet delivered. `erly-node-blocking` has both
+  halves complete; the tokio node should mirror the outbound link wire-send
+  when the outbound `MonitorP` wire-send lands.
 - **Monitor / link wire-send (outbound)**: `Node::monitor` /
   `Node::monitor_named` record the monitor locally but do not emit
   `MonitorP` / `DemonitorP` to the peer (`erly-node-blocking` sends
   `MonitorP` to a connected peer); likewise outbound `Link` / `UnlinkId`
-  are not emitted. Monitor *disconnect cleanup* IS wired: `on_peer_disconnect`
-  fires pid and `{Name, Node}` `DOWN`s with reason `noconnection`, and
-  inbound / accepted-spawn monitors emit remote `DOWN` when a local pid
-  exits. Inbound `MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT` are now
-  routed to `MailboxEvent::MonitorDown`. **Consequence**: until the
-  outbound `MonitorP` wire-send lands, a remote monitor (`Node::monitor`
-  of a remote pid, or `Node::monitor_named({Name, Node})`) fires its
-  `DOWN` only when the *peer node disconnects* (the `on_peer_disconnect`
-  path) -- never when the remote *process* exits while the node stays up.
-  The peer is never told we are monitoring (no `MonitorP` sent means no
-  `MONITOR_P_EXIT` received), so the only `DOWN` a remote monitor can
-  produce today is the `noconnection` one on nodedown.
+  are not emitted (the `Link` wire-send remains deferred). Monitor
+  *disconnect cleanup* IS wired: `on_peer_disconnect` fires pid and
+  `{Name, Node}` `DOWN`s with reason `noconnection`, and inbound /
+  accepted-spawn monitors emit remote `DOWN` when a local pid exits.
+  Inbound `MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT` are routed to
+  `MailboxEvent::MonitorDown`. Inbound `MONITOR_P` (op 19) and
+  `DEMONITOR_P` (op 20) are now recorded / removed (see In scope above).
+  **Consequence**: until the outbound `MonitorP` wire-send lands, a remote
+  monitor (`Node::monitor` of a remote pid, or
+  `Node::monitor_named({Name, Node})`) fires its `DOWN` only when the
+  *peer node disconnects* (`on_peer_disconnect` path) -- never when the
+  remote *process* exits while the node stays up. The peer is never told we
+  are monitoring (no `MonitorP` sent means no `MONITOR_P_EXIT` received).
 - **`GroupLeader` inbound (op 7)**: silently dropped. Routing it requires
   a new `NodeEvent::IncomingGroupLeader` variant (public API addition).
   **Trigger**: a consumer that needs cross-node `group_leader/2` setup
   observability. Mirrors `erly-node-blocking`'s `NodeEvent::IncomingGroupLeader`.
-- **Inbound `MONITOR_P` (op 19)**: silently dropped. The peer monitoring
-  one of our local pids or names is not recorded; until the outbound
-  `MonitorPExit` wire-send on local-pid exit is also wired, recording
-  the entry would be inert. Lands together with the outbound monitor
-  wire-send work.
 - **Local-name monitor DOWN on local exit**: `monitor(from, Name(n))`
   for a *locally* registered name does not fire a `DOWN` when that local
   process exits -- `fire_monitor_down_for_pid` only resolves pid targets
@@ -234,6 +240,15 @@ intake and `AsyncAdapter::poll().await`.
   truncates heap sizes greater than `i32::MAX`. This mirrors
   `erly-node-blocking`'s handling. No consumer reads `SpawnOpts::other`
   today; revisit when process-options passthrough is wired end-to-end.
+
+**Open question -- dflag-aware link EXIT outbound**:
+`propagate_links_on_death` sends plain `DistMessage::Exit` (op 3) for
+remote linked pids regardless of the peer's `DFlag::ExitPayload`
+negotiation. `erly-node-blocking` has the same limitation in its
+`propagate_exit_from_kill` remote branch. The fix (send `PayloadExit`
+for `ExitPayload` peers) is a parallel change to both nodes; trigger is
+when the outbound link wire-send (`Link` / `UnlinkId`) lands and the
+link subsystem is fully wired end-to-end.
 
 ## Design notes
 
