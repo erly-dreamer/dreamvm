@@ -40,24 +40,18 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** The bridge-tier realotp coverage audit and
-the latent-OTP-fidelity-gaps follow-up both closed this session. The
-inbound MonitorP / DemonitorP wiring + outbound link-EXIT on local death
-brought tokio to behavioural parity with blocking for cross-node link /
-monitor semantics (within the dflag-unaware-link-EXIT carve-out
-documented as a small parallel-fix Open Q for both nodes). Pull the
+**No active *Now* item.** The dflag-aware link-EXIT parallel-fix closed
+this session -- both nodes now honour `DFlag::ExitPayload` at the outbound
+link-EXIT call site, mirroring `send_remote_monitor_down`'s existing
+shape. The Open Q that the prior chunk surfaced is removed; both nodes
+are at OTP-fidelity parity for cross-node link / monitor wire semantics
+(within the small follow-up items grouped in `backlog.md`). Pull the
 next item into *Now* from `backlog.md` when work begins on it.
 
 ## Up next
 
 Items in `backlog.md`, in priority order:
 
-- **Parallel-fix: dflag-aware outbound link-EXIT in both nodes** (small;
-  blocking `node.rs:3133` and tokio `core.rs::send_remote_link_exit` both
-  send plain `DistMessage::Exit` regardless of `DFlag::ExitPayload`
-  negotiation. Trigger: a peer negotiated without `ExitPayload` -- rare in
-  practice; the parallel fix is a small mirror of `send_remote_monitor_down`'s
-  dflag check).
 - **`erly-io-lib` consolidation sweep** (cross-cutting; pursue where it
   improves clarity per the 3rd-use rule).
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
@@ -65,6 +59,9 @@ Items in `backlog.md`, in priority order:
   ready`).
 - **MSRV CI gate** (cargo +1.88 check / cargo-msrv).
 - **Scheduled deep lattice proptest run** for `erly-types`.
+- **Small follow-ups group** (stale name-monitor registry entries;
+  xtask block-comment edge case; realotp false-pass periodic sweep --
+  see `backlog.md` for the grouped entry).
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -72,85 +69,36 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Latent OTP-fidelity gaps closed: inbound MonitorP/DemonitorP wiring +
-outbound link-EXIT on local death; xtask heuristic tightened; review
-finds false-pass tests, rewritten to fail on unfixed code.** The prior
-routing-fix chunk closed the wire-receive class of silent-drops; this
-chunk closes the three remaining "deferred-but-load-bearing" gaps the
-audit flagged.
+**Dflag-aware outbound link-EXIT (parallel fix for both nodes).**
+`erly-node-blocking::propagate_exit_from_kill`'s remote-pid branch and
+`erly-node-tokio::send_remote_link_exit` now both check
+`entry.dflags.contains(DFlag::ExitPayload)` and send `DistMessage::PayloadExit`
+when the peer negotiated the flag, falling back to plain `DistMessage::Exit`
+otherwise. Mirrors `send_remote_monitor_down`'s existing dflag-aware
+shape on each node. Mode-B regression tests on each node
+(`link_exit_outbound_uses_payload_exit_when_dflag_set` +
+`_plain_exit_when_dflag_unset`) verified via revert-and-restore: with
+the dflag check reverted to unconditional plain `Exit`, the
+PayloadExit test fails with "expected PayloadExit (op 24) for
+ExitPayload peer; got plain Exit (op 3)". Restored, both pass. The Open
+Q the prior chunk surfaced on `docs/crates/erly-node-tokio.md` is
+removed; tokio scope doc now describes the closed gap. Tests: blocking
+80 passed, tokio lib 23 passed; `just preflight` green.
 
-- **Inbound `MonitorP` / `DemonitorP` wired** through the tokio monitor
-  registry: a remote OTP peer doing `monitor(process, OurLocalPid)` or
-  `monitor(process, {OurName, OurNode})` now correctly receives a `DOWN`
-  message when our local pid exits, via the existing dflag-aware
-  `send_remote_monitor_down` path. Pid-target via
-  `monitor_registry.add`; name-target resolves through
-  `named_processes.whereis` and indexes by resolved pid via a new
-  `inbound_named_by_pid` secondary index in `NodeCore`; `DemonitorP`
-  removes. Peer-disconnect Case 3 evicts the secondary index to prevent
-  a leak.
+**Prior chunk -- Latent OTP-fidelity gaps closed: inbound MonitorP /
+DemonitorP wiring + outbound link-EXIT on local death; xtask heuristic
+tightened; review found false-pass tests rewritten to fail on unfixed
+code.** Detail in git log (commits 75a226c6..24334847). This section
+overwrites on chunk completion per the loop's update protocol.
 
-- **Outbound `Exit` to remote linked peer on local pid death** wired in
-  `propagate_links_on_death`: the previously silent else-branch for
-  remote pids now calls a new `send_remote_link_exit` helper sending
-  `DistMessage::Exit` (mirrors blocking `node.rs:3130-3140`). The OTP
-  peer's trap-exit'd watcher now receives `{'EXIT', LocalPid, Reason}`
-  when our linked pid dies.
+**Prior-prior chunk -- Bridge-tier realotp coverage audit (node-tokio
+routing fixes).** Detail in git log; collapsed per the overwrite rule.
 
-- **One Open Q surfaced and recorded** in `erly-node-tokio.md`: the
-  outbound link-EXIT path is **dflag-unaware** (sends plain `Exit`
-  unconditionally), matching blocking's same gap at `node.rs:3133`. Both
-  nodes ideally honour `DFlag::ExitPayload` like `send_remote_monitor_down`
-  does. The parallel-fix scope is named with the trigger ("a consumer
-  whose peer was negotiated without `ExitPayload`").
+**Prior chunks before that -- Status-accuracy + readiness fleet pass.**
+The host-tier readiness sweep finished across waves 1-4; ADR 0036
+(host-crate oracle carve-out) landed and its exemplar table covers
+every shipped host crate's posture.
 
-- **Three real-OTP regression tests** in `tests/realotp_inbound_monitor.rs`
-  for the three closed gaps -- BUT fresh-eyes review found they
-  false-passed: the OTP-side helpers exited regardless of whether the
-  expected signal arrived (matched success branch *or* 5s timeout
-  branch), and the test's only assertion was `wait_until_dead`. So a
-  revert of the fix code left the tests still green. Rewrite: helpers
-  now `persistent_term:put({test_outcome, Key}, Atom)` on each branch
-  (success vs timeout); test RPC-reads the key and asserts the success
-  atom. Verified by hand-revert: the rewritten tests fail on unfixed
-  code with a precise "expected inbound dist signal never arrived"
-  panic message pointing at conn.rs / core.rs. Restored fix code makes
-  them pass again.
-
-- **xtask `check-scope-docs` test-count heuristic tightened** to strip
-  `//`-prefixed lines before counting `#[test]`. The earlier `pg-host-core`
-  scope-doc test-count drift was a false positive from a doc-comment
-  mention of the literal `#[test]`; the heuristic now ignores that case.
-
-- **Process memory update (PM-side discipline, not in git):** added
-  `feedback_audit_briefs_state_premise` -- PM-dispatched audit briefs
-  should include a one-sentence "Premise to test" so the auditor flags
-  reframings as finding #1 rather than discovering them silently mid-
-  execution. The two reframings this session (wave 3 audit; bridge-tier
-  audit) consumed cycles that could have been saved by stating the
-  premise explicitly.
-
-Tests: 80+ in `erly-node-tokio` green (all six realotp regressions
-across two test files cover the SendSender, payload-exit/exit2/
-monitor-exit, inbound-monitor pid/name, and outbound link-EXIT paths).
-`just preflight` green.
-
-**Prior chunk -- Bridge-tier realotp coverage audit (node-tokio routing
-fixes).** Walked the `DistMessage` variant matrix; surfaced HIGH-severity
-silent-drops (PayloadExit / PayloadExit2 / PayloadMonitorPExit on the
-default `DFlag::ExitPayload` path -- every `gen_server:call` across nodes
-silently broke); fixed via new arms + `deliver_inbound_monitor_down`
-helper; structural replacement of catch-all `_ => {}` with explicit
-per-variant arms prevents the next variant from silently regressing.
-Three realotp regression tests in `tests/realotp_exit_signals.rs`.
-`GroupLeader` (op 7) remained the only deferred variant. Detail in `git
-log` (commits 49da482e..2b3a7ede); this section overwrites on chunk
-completion per the loop's update protocol.
-
-**Prior chunk -- Status-accuracy + readiness fleet pass.** Host-tier
-readiness sweep finished across waves 1-4; ADR 0036 (host-crate oracle
-carve-out) landed and its exemplar table covers every shipped host
-crate's posture.
 
 ## Recent discoveries
 

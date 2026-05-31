@@ -110,18 +110,45 @@ this doc becomes a graveyard.
     `anticipated`-with-`src/` audit. The CI-gate enhancement (cross-check
     `Status: anticipated` against non-stub `src/`) would land here.
 
-- **Dflag-aware outbound link-EXIT (parallel fix for both nodes).** Both
-  `erly-node-blocking::node.rs:3133` and `erly-node-tokio::core.rs::send_remote_link_exit`
-  send plain `DistMessage::Exit` regardless of whether the peer negotiated
-  `DFlag::ExitPayload`. They should mirror the dflag-aware shape of
-  `send_remote_monitor_down` (already correct on both nodes): send
-  `PayloadExit` when ExitPayload is negotiated, plain `Exit` otherwise.
-  *Why:* OTP-fidelity for peers negotiated without ExitPayload (rare in
-  practice but real -- e.g., older OTP peers, tools that clear the flag).
-  *Trigger:* before consumers run against non-default-flag peers, or as
-  a periodic-audit sweep alongside `send_remote_monitor_down` consistency.
-  Reference: `send_remote_monitor_down` at `erly-node-tokio/src/core.rs:1183`
-  and `erly-node-blocking/src/node.rs:3201`.
+- **Dflag-aware outbound link-EXIT (parallel fix for both nodes) -- DONE.**
+  `erly-node-blocking::propagate_exit_from_kill`'s remote-pid branch and
+  `erly-node-tokio::send_remote_link_exit` now both check
+  `entry.dflags.contains(DFlag::ExitPayload)` and send `PayloadExit` /
+  plain `Exit` accordingly -- mirroring `send_remote_monitor_down`'s
+  existing dflag-aware shape on each node. Mode-B regression tests on
+  each node (`link_exit_outbound_uses_payload_exit_when_dflag_set` +
+  `_plain_exit_when_dflag_unset`) verified via revert-and-restore that
+  they fail on unfixed code with a precise "expected PayloadExit; got
+  plain Exit" message. Open Q on `erly-node-tokio.md` removed.
+
+- **Small follow-ups surfaced during the MonitorP/Link chunk.** Grouped
+  here because each is too small to earn its own backlog entry; sweep
+  together when a forcing function appears.
+  - *Stale inbound named-monitor registry entries on both nodes.* When
+    an inbound `MonitorP` for a name target arrives and the name does
+    not resolve (whereis returns None), both nodes record an entry with
+    the bare name and no resolved pid. OTP itself replies noproc
+    immediately and records nothing. The recorded entry is unreachable
+    for firing (no `inbound_named_by_pid` index entry without a resolved
+    pid). It's a minor memory class -- entries accumulate per noproc-
+    monitor request -- not a correctness gap. Worth periodic-cleanup
+    sweep alongside peer-disconnect Case 3 or a noproc-reply implementation.
+    Reference: `erly-node-blocking::node.rs:2000-2007` and
+    `erly-node-tokio::src/conn.rs` MonitorP arm name-target branch.
+  - *xtask `check-scope-docs` block-comment edge case.* The test-count
+    heuristic now strips `//`-prefixed lines, but block-comment
+    occurrences of `#[test]` (e.g. inside `/* ... */`) would still
+    inflate. No instances currently in the tree; revisit if any test
+    file gains a block-commented `#[test]` reference.
+  - *Periodic audit: scan realotp tests for the false-pass shape.* One
+    instance was found this session in
+    `crates/erly-node-tokio/tests/realotp_inbound_monitor.rs` (helper
+    exited in both branches; only helper-death was asserted). Quick
+    sweep didn't find others (`grep -l "after [0-9]\+ -> exit"` over
+    realotp files). The convention worth recording: realotp tests that
+    observe a SIGNAL on the OTP side should `persistent_term:put` the
+    success path and assert the recorded atom -- not rely on helper-
+    death as the only positive signal.
 
 - **Bridge-tier realotp coverage audit -- DONE (root-cause at the node-
   tokio routing layer).** The premise the audit was originally framed around
