@@ -2568,6 +2568,12 @@ fn cmd_check_layers() -> Result<(), String> {
 /// Closes ADR 0033's recommended follow-up: the floor was previously
 /// asserted in `[workspace.package]` but never enforced, which is how
 /// the 1.85 -> 1.88 drift went unnoticed until ADR 0034.
+///
+/// Assumes rustup's proxy shims are on `PATH` so `cargo +<msrv>` routes
+/// through them (true under both bare invocation and `mise exec --
+/// cargo xtask check-msrv`, since `mise.toml` does not manage Rust). If
+/// `+<msrv>` ever fails for a reason that looks toolchain-related, the
+/// fallback error message says to confirm rustup proxies are reachable.
 fn cmd_check_msrv() -> Result<(), String> {
     let metadata = MetadataCommand::new()
         .exec()

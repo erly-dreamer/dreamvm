@@ -1048,14 +1048,14 @@ impl NodeCore {
     /// reference.
     pub(crate) fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
-        match &target {
+        match target {
             MonitorTarget::Pid(to_pid) => {
                 if let Some(node) = to_pid.node_as_node_name()
                     && let Some(entry) = self.peer_registry.get_mut(&node)
                 {
                     let msg = DistMessage::MonitorP {
                         from: from.clone(),
-                        to: target.clone(),
+                        to: MonitorTarget::Pid(to_pid.clone()),
                         ref_: ref_.clone(),
                     };
                     entry
@@ -1064,12 +1064,41 @@ impl NodeCore {
                         .map_err(|e| NodeError::DispatchFailed { reason: e })?;
                 }
                 // Local pids: record only, no dist message needed.
+                self.monitor_registry
+                    .add(ref_.clone(), from, MonitorTarget::Pid(to_pid));
             }
-            MonitorTarget::Name(_) => {
-                // Named targets are always local; no dist message.
+            MonitorTarget::Name(name) => {
+                // `MonitorTarget::Name` on this entry point is always a LOCAL
+                // registered name (remote-named monitoring is the off-trait
+                // `monitor_named` path). OTP `bif.c` (the `monitor/2` BIF):
+                // resolve the name to the target pid at monitor-creation time;
+                // if unregistered, fire an immediate `noproc` DOWN to the
+                // caller and record nothing. If registered, index the monitor
+                // by the resolved pid so a subsequent exit on that pid fires
+                // DOWN -- and the DOWN object carries `{Name, node()}`, not
+                // the resolved pid, because the monitor is conceptually on the
+                // name (`erl_bif_info.c:1810-1814`).
+                if let Some(resolved) = self.named_processes.whereis(&name) {
+                    self.monitor_registry
+                        .add_inbound_named(ref_.clone(), from, name, resolved);
+                } else if self.mailbox_manager.is_subscribed(&from) {
+                    let target_term =
+                        monitor_target_to_term(&MonitorTarget::Name(name), Some(&self.name));
+                    let event = MailboxEvent::MonitorDown {
+                        ref_: ref_.clone(),
+                        target: target_term,
+                        reason: Term::Atom(
+                            Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8"),
+                        ),
+                    };
+                    let _ = self.mailbox_manager.enqueue(&from, event, None);
+                }
+                // If the unresolved-name caller has no subscribed mailbox,
+                // drop the noproc DOWN; matches OTP's "send DOWN to caller's
+                // mailbox" -- a process with no live mailbox can observe
+                // nothing.
             }
         }
-        self.monitor_registry.add(ref_.clone(), from, target);
         Ok(ref_)
     }
 
@@ -3180,9 +3209,15 @@ impl NodeCore {
             if let Some(entry) = self.monitor_registry.remove(ref_) {
                 if self.is_local_pid(&entry.from) {
                     if self.mailbox_manager.is_subscribed(&entry.from) {
+                        // For a name-target monitor the DOWN object is
+                        // `{Name, Node}`, not the resolved pid (OTP
+                        // `erl_bif_info.c:1810-1814` and erlang.erl monitor/2
+                        // docs); for a pid-target monitor it is the pid.
+                        // `monitor_target_to_term` handles both.
+                        let target_term = monitor_target_to_term(&entry.target, Some(&self.name));
                         let event = MailboxEvent::MonitorDown {
                             ref_: ref_.clone(),
-                            target: Term::Pid(killed_pid.clone()),
+                            target: target_term,
                             reason: reason.clone(),
                         };
                         let _ = self.mailbox_manager.enqueue(&entry.from, event, None);

@@ -2405,9 +2405,13 @@ fn process_info_monitors_named_target_includes_node() {
     let watcher = node.local_pid();
     let _ = node.subscribe(watcher.clone());
 
-    // Monitor a named process (the name does not need to exist for the
-    // monitor registry to record the target).
+    // Register the name to a live pid -- OTP's `erlang:monitor(process,
+    // Name)` fires an immediate noproc DOWN (and records nothing) when the
+    // name is unregistered, so the monitor must point at a registered pid
+    // for `process_info(Pid, monitors)` to surface it at all.
     let target_name = atom("some_service");
+    node.register_name(target_name.clone(), watcher.clone())
+        .expect("register target name");
     node.monitor(watcher.clone(), MonitorTarget::Name(target_name.clone()))
         .expect("monitor");
 

@@ -138,6 +138,21 @@ this doc becomes a graveyard.
     Name branch + `tests/unit.rs::inbound_monitor_p_unresolvable_name_records_nothing`;
     `erly-node-tokio::src/conn.rs` ditto +
     `tests/mode_bc.rs::mode_b_inbound_monitor_p_unresolvable_name_records_nothing`.
+  - *Inbound `DistMessage::Link` records on a dead local pid (both
+    nodes).* When a peer sends `LINK` and the local `to` pid does not
+    exist (or has been terminated), both nodes unconditionally call
+    `link_registry.add(from, to)`, leaving an orphan link entry. OTP
+    instead replies with an immediate `EXIT(noproc)` signal back to the
+    peer's linking pid and records nothing (`erl_proc_sig_queue.c`).
+    The leak is bounded by peer link attempts per active connection
+    (peer-disconnect cleanup removes them), so the steady-state class
+    is smaller than the unfixed monitor case, but the *peer-side*
+    consequence is real: the remote linking pid never receives the
+    noproc EXIT and the link is silently orphaned on its side. Worth
+    folding in alongside an `inbound MonitorP` noproc-reply
+    implementation when that lands. Reference:
+    `erly-node-blocking::node.rs` DistMessage::Link arm and the tokio
+    sibling on `erly-node-tokio::src/conn.rs`.
   - *xtask `check-scope-docs` block-comment edge case.* The test-count
     heuristic now strips `//`-prefixed lines, but block-comment
     occurrences of `#[test]` (e.g. inside `/* ... */`) would still

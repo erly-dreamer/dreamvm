@@ -40,13 +40,17 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** Three backlog items landed this session:
-the MSRV CI gate (`cargo xtask check-msrv`, wired into preflight),
-the scheduled deep lattice proptest stage
-(`ERLY_TYPES_PROPTEST_CASES=20000` in `preflight-matrix`), and the
-stale inbound named-monitor registry entries fix on both nodes
-(both now match OTP's "record nothing on noproc"). Pull the next
-item into *Now* from `backlog.md` when work begins on it.
+**No active *Now* item.** This session landed: MSRV CI gate,
+deep lattice proptest stage in `preflight-matrix`, the inbound
+MonitorP stale-named-monitor entries fix on both nodes, the
+**substrate-API `monitor(from, Name(...))` correctness fix on
+both nodes** (3-bug class -- noproc DOWN now fires, indexing by
+resolved pid restored, DOWN target term carries `{Name, Node}`),
+new conformance battery scenarios pinning those rules cross-
+substrate, an inbound `DistMessage::Link` audit finding now in
+backlog, plus a `MonitorRegistry` asymmetry by-design entry and
+the xtask MSRV PATH-assumption note. Pull the next item into
+*Now* from `backlog.md` when work begins on it.
 
 ## Up next
 
@@ -68,31 +72,70 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Stale inbound named-monitor registry entries closed on both
-nodes.** `erly-node-blocking::node.rs` and
-`erly-node-tokio::src/conn.rs` MonitorP arms now match OTP
-(`dist.c:2405-2408`): an inbound `MonitorP` for a name that does not
-resolve records nothing. Previously each leaked one HashMap slot per
-noproc-monitor request via an inert `MonitorTarget::Name` entry that
-was never indexed for firing. A new `_test_monitor_registry_len`
-seam on each Node powers Mode-B regression tests
-(`inbound_monitor_p_unresolvable_name_records_nothing` on each
-side); both fail with the precise "size 0 -> 1" message on the
-pre-fix code path (verified via revert-and-restore). The noproc
-wire-reply itself remains deferred -- a separate, larger item with
-no current consumer pull.
+**Substrate-API monitor-by-name 3-bug class closed on both nodes
++ conformance battery scenarios pinned the rules.** A cross-cutting
+audit triggered by the prior chunk's inbound MonitorP fix surfaced
+three silent-hang bugs in `NodeCore::monitor(from,
+MonitorTarget::Name(...))` on each node:
+  - **A**: unregistered name returned `Ok(ref)` without firing the
+    immediate `DOWN(noproc)` OTP delivers per
+    `erl_bif_monitor.c` -- a host could `await DOWN` forever.
+  - **B**: registered name recorded the entry indexed by `ref_`
+    only, never `by_target_pid` / `inbound_named_by_pid`, so a
+    subsequent exit on the resolved pid fired no DOWN.
+  - **C** (blocking only): the local-watcher DOWN-firing path
+    hardcoded `target: Term::Pid(killed_pid)` instead of `{Name,
+    Node}` for name-target monitors (tokio's
+    `fire_local_monitor_down` was already correct).
 
-**Prior chunk -- scheduled deep lattice proptest stage in
-`preflight-matrix`.** `ERLY_TYPES_PROPTEST_CASES=20000 cargo test
--p erly-types --test lattice_proptest` runs between the canonical
-preflight and the per-row live OTP tests (~18 s). Detail in git
-log; collapsed per the overwrite rule.
+Both nodes now resolve the name at monitor creation: if
+unregistered, fire `DOWN(noproc)` with `{Name, node()}` target
+immediately to the caller's mailbox and don't record; if
+registered, index by the resolved pid via the existing
+`add_inbound_named` / `record_inbound_named_monitor` path (same
+shape as the inbound MonitorP case). The blocking
+`dispatch_exit_to_local` local-watcher arm now uses
+`monitor_target_to_term(&entry.target, Some(&self.name))` to
+build the right DOWN object for both pid- and name-target
+monitors.
 
-**Prior-prior chunk -- MSRV CI gate.** `cargo xtask check-msrv`
-parses `[workspace.package].rust-version`, verifies the matching
-rustup toolchain, runs `cargo +<msrv> check --workspace --exclude
-xtask`; wired into `cmd_preflight`. ADR 0033 amended. Detail in git
-log; collapsed per the overwrite rule.
+The conformance battery (`erly-node-substrate-conformance`)
+gained three scenarios closing the docstring's named follow-up:
+`monitor_by_unregistered_name_fires_noproc`,
+`monitor_by_registered_name_fires_down_on_target_exit`,
+`demonitor_by_name_stops_down`. The battery's identity-free
+`Observed` vocabulary strips the DOWN object (substrate-mints-
+differing identity), so bug C still needs per-node coverage --
+preserved by the updated
+`process_info_monitors_named_target_includes_node` test on
+blocking (now exercises the resolved case, since the unregistered
+case noproc-fires before `process_info` can run).
+
+Verified via revert-and-restore: the new conformance scenarios
+fail on the pre-fix code with "monitor(self, Name(unregistered))
+must fire DOWN(noproc) immediately" on both nodes; restored,
+green. Inbound `DistMessage::Link` audit finding (peer LINK to a
+dead local pid silently records, OTP fires EXIT(noproc) back and
+records nothing) recorded as a deferred backlog item -- smaller
+blast-radius than the monitor case (steady-state leak bounded by
+peer-disconnect cleanup) and naturally pairs with the inbound
+MonitorP noproc-reply implementation.
+
+Two doc-only follow-ups in the same chunk: `by-design.md` gained
+a `MonitorRegistry`-asymmetry paragraph explaining the
+deliberately-divergent shapes between the two nodes, and the
+`xtask check-msrv` docstring gained a one-line note about its
+rustup-proxy PATH assumption.
+
+**Prior chunk -- inbound MonitorP stale named-monitor entries
+closed.** Both MonitorP arms now record nothing for unresolvable
+names (per OTP `dist.c:2405-2408`). Detail in git log; collapsed
+per the overwrite rule.
+
+**Prior-prior chunks -- scheduled deep lattice proptest stage
+(`ERLY_TYPES_PROPTEST_CASES=20000` in `preflight-matrix`) and MSRV
+CI gate (`cargo xtask check-msrv`, wired into `cmd_preflight`).**
+Detail in git log; collapsed per the overwrite rule.
 
 **Prior chunks before that -- dflag-aware outbound link-EXIT
 parallel fix; inbound MonitorP/DemonitorP wiring + outbound

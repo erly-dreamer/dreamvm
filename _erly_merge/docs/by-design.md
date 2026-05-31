@@ -879,6 +879,25 @@ code is next touched. DREAM does not share them either (its own
 pid generator, per-process link sets), so even that dedup is a
 two-sibling tidy-up, not an architectural move.
 
+The monitor registry is in the same category with one twist: not
+quite byte-identical. `erly-node-blocking` factors the state into
+a `MonitorRegistry` struct (`monitors` / `by_target_pid` /
+`named_target_node`); `erly-node-tokio` keeps the equivalent
+maps as fields directly on `NodeCore` (`monitor_registry` /
+`inbound_named_by_pid` / `named_target_node`). The structural
+divergence is real -- the blocking `by_target_pid` indexes
+pid-target *and* resolved-name-target monitors in one bucket map,
+while tokio splits the resolved-name case into a dedicated
+`inbound_named_by_pid` and scans the registry linearly for
+pid-target monitors at exit time (O(N) on monitor count, fine for
+the toolbox-grade scale). The same in-and-out bug fixes touch
+both sides without forcing convergence (today's
+`MonitorTarget::Name` noproc-DOWN fix is the worked example: same
+rule, two near-symmetric edits). A future structural refactor
+would converge them, but the trigger is a third consumer wanting
+the same shape (DREAM's monitor implementation is its own thing
+and would not, by itself, pull this), not "we touched it again."
+
 ## What does the `NodeSubstrate` seam abstract -- and what stays off it?
 
 The seam (ADR 0034) exists so an OTP-service host -- supervisor,

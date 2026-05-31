@@ -135,10 +135,10 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
 /// The signal tier covers the full OTP exit-signal rule set -- `normal`
 /// (ignored by a non-trapping target), `kill` (untrappable, rewritten to
 /// `killed`), and arbitrary reasons -- across both direct `exit` and link
-/// propagation, plus monitor `DOWN` and the trap-exit message path. Not yet
-/// exercised (engineering-bounded follow-up, see the scope doc): `send` /
-/// `reply_gen_call` / `reply_spawn_request` round-trips and monitor-by-name
-/// (`MonitorTarget::Name`).
+/// propagation, plus monitor `DOWN` (by pid and by local registered name)
+/// and the trap-exit message path. Not yet exercised
+/// (engineering-bounded follow-up, see the scope doc): `send` /
+/// `reply_gen_call` / `reply_spawn_request` round-trips.
 pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_down_on_terminate(subject);
     monitor_down_on_exit(subject);
@@ -151,6 +151,9 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     link_to_trapping_delivers_exit(subject);
     unlink_stops_propagation(subject);
     demonitor_stops_down(subject);
+    monitor_by_unregistered_name_fires_noproc(subject);
+    monitor_by_registered_name_fires_down_on_target_exit(subject);
+    demonitor_by_name_stops_down(subject);
 }
 
 /// The full battery: identity tier then signal tier. The entry point a real
@@ -389,6 +392,85 @@ fn unlink_stops_propagation<C: ConformanceSubject>(subject: &mut C) {
         C::observe(&mut ub),
         vec![],
         "an unlinked process must observe nothing"
+    );
+}
+
+/// `monitor(self, Name(unregistered))` fires an immediate `DOWN(noproc)` to the
+/// caller's mailbox: OTP `bif.c` / `erl_bif_monitor.c` resolves the name at
+/// monitor-creation time and, if no pid is registered under that atom, delivers
+/// the noproc DOWN synchronously rather than leaving a dangling monitor. The
+/// DOWN `Object` is `{Name, node()}` (which `Observed` strips); the OTP-
+/// observable contract the battery pins is "the DOWN fires" and "the reason is
+/// noproc."
+fn monitor_by_unregistered_name_fires_noproc<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    let unregistered = atom("conformance_no_such_name");
+    s.monitor(watcher, MonitorTarget::Name(unregistered))
+        .expect("monitor unregistered name");
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![Observed::Down {
+            reason: reason("noproc")
+        }],
+        "monitor(self, Name(unregistered)) must fire DOWN(noproc) immediately"
+    );
+}
+
+/// `monitor(self, Name(registered_pid))` records the monitor indexed by the
+/// resolved pid, so a subsequent exit on that pid fires `DOWN(Reason)` to the
+/// watcher: OTP captures the pid at monitor creation and the DOWN object stays
+/// `{Name, node()}` even if the name later re-registers. (`Observed` strips the
+/// object; this scenario pins only "DOWN fires" and the reason.)
+fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, _tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    let name = atom("conformance_by_name_target");
+    s.register(name.clone(), target.clone())
+        .expect("register target name");
+    s.monitor(watcher, MonitorTarget::Name(name))
+        .expect("monitor target by name");
+    s.exit(target, reason("shutdown")).expect("exit target");
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![Observed::Down {
+            reason: reason("shutdown")
+        }],
+        "an exit on the resolved pid of a name-target monitor must fire DOWN \
+         carrying the reason"
+    );
+}
+
+/// `demonitor` after a name-resolved monitor stops the `DOWN`: the watcher
+/// receives nothing when the target later dies. Same contract as the pid-target
+/// `demonitor_stops_down` scenario, but exercises the name-resolution path.
+fn demonitor_by_name_stops_down<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (target, _tb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn target");
+    let (watcher, mut wb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn watcher");
+    let name = atom("conformance_by_name_demonitor");
+    s.register(name.clone(), target.clone())
+        .expect("register target name");
+    let mref = s
+        .monitor(watcher.clone(), MonitorTarget::Name(name))
+        .expect("monitor target by name");
+    s.demonitor(watcher, mref).expect("demonitor");
+    s.terminate_local(&target);
+    assert_eq!(
+        C::observe(&mut wb),
+        vec![],
+        "a demonitored name-target watcher must receive no DOWN"
     );
 }
 

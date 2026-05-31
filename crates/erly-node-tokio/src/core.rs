@@ -837,10 +837,45 @@ impl NodeCore {
     /// Allocates a reference and records the entry in the monitor registry.
     /// At v0.1 (Mode A) the wire-send for remote monitors is deferred; only
     /// local-pid monitors fire `MonitorDown` events (via `exit`).
+    ///
+    /// For `MonitorTarget::Name`: the name is always a LOCAL registered name
+    /// here (remote-named monitoring is the off-trait `monitor_named` path).
+    /// OTP `bif.c` (the `monitor/2` BIF): resolve the name at monitor-creation
+    /// time; if unregistered, fire an immediate noproc DOWN to the caller and
+    /// record nothing. If registered, index the monitor by the resolved pid so
+    /// a subsequent exit on that pid fires DOWN -- the DOWN object carries
+    /// `{Name, node()}`, built by `fire_local_monitor_down` from the stored
+    /// `MonitorTarget::Name` (the same shape inbound named monitors take).
     pub(crate) fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
-        self.monitor_registry
-            .insert(ref_.clone(), MonitorEntry { from, target });
+        match target {
+            MonitorTarget::Pid(to) => {
+                self.monitor_registry.insert(
+                    ref_.clone(),
+                    MonitorEntry {
+                        from,
+                        target: MonitorTarget::Pid(to),
+                    },
+                );
+            }
+            MonitorTarget::Name(name) => {
+                if let Some(resolved) = self.named_processes.whereis(&name) {
+                    self.record_inbound_named_monitor(ref_.clone(), from, name, resolved);
+                } else {
+                    // Unregistered name: fire immediate noproc DOWN. Reuse
+                    // `fire_local_monitor_down` so the `{Name, Node}` target
+                    // term is built by the same helper that handles the
+                    // resolved-then-exited case; semantics stay in lockstep.
+                    self.fire_local_monitor_down(
+                        &from,
+                        ref_.clone(),
+                        MonitorTarget::Name(name),
+                        None,
+                        Term::Atom(Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8")),
+                    );
+                }
+            }
+        }
         Ok(ref_)
     }
 
@@ -1691,10 +1726,11 @@ mod tests {
     #[test]
     fn local_name_monitor_not_fired_by_unrelated_peer_disconnect() {
         // A local-name monitor (recorded via `monitor` with a bare
-        // `MonitorTarget::Name`, no recorded target node) must NOT be fired or
-        // stamped with the peer node when an unrelated peer disconnects: it is
-        // not an outbound named-remote monitor (case 2) and its `from` is local
-        // (not the peer, so not inbound case 3). It stays in the registry.
+        // `MonitorTarget::Name`, no recorded target node) must NOT be fired
+        // when an unrelated peer disconnects: it is not an outbound
+        // named-remote monitor (case 2) and its `from` is local (not the peer,
+        // so not inbound case 3). The monitor's target is a LOCAL resolved
+        // pid, which is unaffected by a remote peer's lifecycle.
         let mut core = core();
         let peer = node_name("peer@127.0.0.1");
         let watcher = core.local_pid();
@@ -1705,7 +1741,13 @@ mod tests {
                 trap_exit: false,
             },
         );
+        // Register the name to a live local pid so `monitor` records the entry
+        // (an unregistered name fires immediate noproc per OTP and is gone
+        // before the disconnect can be exercised).
         let name = Atom::from_utf8(b"local_service").expect("valid atom");
+        let target = core.local_pid();
+        core.register_name(name.clone(), target)
+            .expect("register name");
         core.monitor(watcher, MonitorTarget::Name(name))
             .expect("monitor local name");
 
