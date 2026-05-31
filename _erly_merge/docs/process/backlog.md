@@ -356,10 +356,16 @@ this doc becomes a graveyard.
   `erly-node-blocking`. **Trigger:** before promoting the blocking pool to
   `Status: ready`.
 
-- **MSRV CI gate.** MSRV was bumped 1.85 -> 1.88 (ADR 0033 amendment) for the
-  workspace's let-chain use, but no CI lane enforces it (`just preflight`
-  builds on the dev toolchain). Add a `cargo +1.88 check` / `cargo-msrv` lane
-  so the floor is enforced, not just asserted.
+- **MSRV CI gate -- DONE.** `cargo xtask check-msrv` parses
+  `[workspace.package].rust-version` from the workspace `Cargo.toml`, verifies
+  the matching rustup toolchain is installed (exits with a clear `rustup
+  toolchain install ...` hint otherwise), and runs `cargo +<msrv> check
+  --workspace --exclude xtask`. Wired into `cmd_preflight` as a stage and
+  exposed as `just check-msrv`. `xtask` is the single exemption: its
+  `cargo_metadata` dep tracks the current stable rustc, and xtask is
+  build-time tooling not part of the published surface. ADR 0033 amended
+  with a follow-up note recording that the floor is now enforced, not
+  asserted.
 
 - **Scheduled deep lattice proptest run.** `ERLY_TYPES_PROPTEST_CASES` exists
   but no high-count run exercises the long-standing atoms (Function / Map) at

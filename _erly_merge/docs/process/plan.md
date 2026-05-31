@@ -40,13 +40,11 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** The dflag-aware link-EXIT parallel-fix closed
-this session -- both nodes now honour `DFlag::ExitPayload` at the outbound
-link-EXIT call site, mirroring `send_remote_monitor_down`'s existing
-shape. The Open Q that the prior chunk surfaced is removed; both nodes
-are at OTP-fidelity parity for cross-node link / monitor wire semantics
-(within the small follow-up items grouped in `backlog.md`). Pull the
-next item into *Now* from `backlog.md` when work begins on it.
+**No active *Now* item.** The MSRV CI gate landed this session -- the
+floor declared in `[workspace.package].rust-version` is now enforced
+via `cargo xtask check-msrv` as a preflight stage, closing the
+follow-up ADR 0033's amendment had named. Pull the next item into
+*Now* from `backlog.md` when work begins on it.
 
 ## Up next
 
@@ -57,7 +55,6 @@ Items in `backlog.md`, in priority order:
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
   ready`).
-- **MSRV CI gate** (cargo +1.88 check / cargo-msrv).
 - **Scheduled deep lattice proptest run** for `erly-types`.
 - **Small follow-ups group** (stale name-monitor registry entries;
   xtask block-comment edge case; realotp false-pass periodic sweep --
@@ -69,35 +66,35 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Dflag-aware outbound link-EXIT (parallel fix for both nodes).**
-`erly-node-blocking::propagate_exit_from_kill`'s remote-pid branch and
-`erly-node-tokio::send_remote_link_exit` now both check
-`entry.dflags.contains(DFlag::ExitPayload)` and send `DistMessage::PayloadExit`
-when the peer negotiated the flag, falling back to plain `DistMessage::Exit`
-otherwise. Mirrors `send_remote_monitor_down`'s existing dflag-aware
-shape on each node. Mode-B regression tests on each node
-(`link_exit_outbound_uses_payload_exit_when_dflag_set` +
-`_plain_exit_when_dflag_unset`) verified via revert-and-restore: with
-the dflag check reverted to unconditional plain `Exit`, the
-PayloadExit test fails with "expected PayloadExit (op 24) for
-ExitPayload peer; got plain Exit (op 3)". Restored, both pass. The Open
-Q the prior chunk surfaced on `docs/crates/erly-node-tokio.md` is
-removed; tokio scope doc now describes the closed gap. Tests: blocking
-80 passed, tokio lib 23 passed; `just preflight` green.
+**MSRV CI gate.** `cargo xtask check-msrv` parses
+`[workspace.package].rust-version` from the workspace `Cargo.toml`,
+verifies the matching rustup toolchain is installed (clear install
+hint otherwise), and runs `cargo +<msrv> check --workspace --exclude
+xtask`. Wired into `cmd_preflight` as a new stage and exposed as
+`just check-msrv`. `xtask` is the single exemption: its
+`cargo_metadata` dep tracks the current stable rustc, so xtask
+carries no MSRV obligation (it is build-time tooling, not part of
+the published surface). The floor declared in `Cargo.toml` is now
+enforced, not just asserted -- closing the recommended follow-up
+ADR 0033's amendment had named after the 1.85 -> 1.88 drift was
+discovered post-hoc. Verified: `cargo xtask check-msrv` green
+against 1.88; the negative path (missing toolchain) exits with the
+clear `rustup toolchain install ...` hint. ADR 0033 amended with a
+"Follow-up: MSRV gate landed" note.
 
-**Prior chunk -- Latent OTP-fidelity gaps closed: inbound MonitorP /
-DemonitorP wiring + outbound link-EXIT on local death; xtask heuristic
-tightened; review found false-pass tests rewritten to fail on unfixed
-code.** Detail in git log (commits 75a226c6..24334847). This section
-overwrites on chunk completion per the loop's update protocol.
+**Prior chunk -- dflag-aware outbound link-EXIT parallel fix.**
+Both nodes (`erly-node-blocking::propagate_exit_from_kill`'s
+remote-pid branch and `erly-node-tokio::send_remote_link_exit`) now
+honour `DFlag::ExitPayload` at the outbound link-EXIT call site,
+mirroring `send_remote_monitor_down`'s existing shape. Mode-B
+regression tests on each node verified via revert-and-restore.
+Detail in git log; collapsed per the overwrite rule.
 
-**Prior-prior chunk -- Bridge-tier realotp coverage audit (node-tokio
-routing fixes).** Detail in git log; collapsed per the overwrite rule.
-
-**Prior chunks before that -- Status-accuracy + readiness fleet pass.**
-The host-tier readiness sweep finished across waves 1-4; ADR 0036
-(host-crate oracle carve-out) landed and its exemplar table covers
-every shipped host crate's posture.
+**Prior chunks before that -- inbound MonitorP/DemonitorP wiring +
+outbound link-EXIT on local death; bridge-tier realotp coverage audit
+(node-tokio routing fixes); status-accuracy + readiness fleet pass
+(waves 1-4 + ADR 0036).** Detail in git log; collapsed per the
+overwrite rule.
 
 
 ## Recent discoveries

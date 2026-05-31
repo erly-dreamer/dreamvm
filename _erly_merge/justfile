@@ -53,6 +53,13 @@ test-deps:
 check-layers:
     cargo xtask check-layers
 
+# MSRV gate: build the workspace under the declared `rust-version` toolchain.
+# Requires `rustup toolchain install <msrv> --profile minimal` once. `xtask` is
+# excluded -- it is build-time tooling, not part of the published surface.
+# See ADR 0033.
+check-msrv:
+    cargo xtask check-msrv
+
 # Compile-check all hand-rolled source fixtures against the pinned toolchain.
 check-fixtures-compile:
     cargo xtask check-fixtures-compile

@@ -12,6 +12,12 @@
 //!   check-layers               Verify no crate depends upward on a higher-layer
 //!                              workspace crate. Same-layer DAGs are allowed per
 //!                              ADR 0009. The layer map below is authoritative.
+//!   check-msrv                 Enforce the workspace-declared MSRV by running
+//!                              `cargo +<rust-version> check --workspace --exclude xtask`.
+//!                              The toolchain must be installed via rustup; xtask
+//!                              is excluded because it is build-time tooling not
+//!                              part of the published surface. Part of `preflight`.
+//!                              See ADR 0033.
 //!   check-roadmap-status       Verify every scope doc's Status: line matches
 //!                              the at-a-glance table in docs/design/02-roadmap.md,
 //!                              AND that no `ready` crate still lists pending
@@ -426,6 +432,7 @@ fn main() {
         Some("preflight-matrix") => exit_on_err(cmd_preflight_matrix()),
         Some("check-otp-matrix") => exit_on_err(otp_matrix::check()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
+        Some("check-msrv") => exit_on_err(cmd_check_msrv()),
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
         Some("check-deferrals") => exit_on_err(cmd_check_deferrals()),
         Some("check-scope-docs") => exit_on_err(cmd_check_scope_docs()),
@@ -515,7 +522,7 @@ fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
         "available: preflight, preflight-matrix, check-otp-matrix, \
-         check-layers, check-roadmap-status, check-deferrals, \
+         check-layers, check-msrv, check-roadmap-status, check-deferrals, \
          check-scope-docs, check-badrpc-discipline, check-fixtures-compile, \
          sync-fixture-cache, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
@@ -572,6 +579,7 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-fixtures-compile"],
         ),
         ("xtask check-layers", &["xtask", "check-layers"]),
+        ("xtask check-msrv", &["xtask", "check-msrv"]),
         (
             "xtask check-companion-beams",
             &["xtask", "check-companion-beams"],
@@ -2516,6 +2524,106 @@ fn cmd_check_layers() -> Result<(), String> {
         }
         Err(format!("{} layer violation(s)", errors.len()))
     }
+}
+
+/// Enforce the workspace-declared MSRV by building under that exact
+/// toolchain. The `rust-version` field in the workspace `Cargo.toml`
+/// is the authority; this gate fails if either (a) the toolchain is
+/// not installed via rustup, or (b) any workspace crate other than
+/// `xtask` fails to compile under it.
+///
+/// `xtask` is exempt because its `cargo_metadata` dep tracks the
+/// current stable rustc; xtask is build-time tooling, not part of
+/// the published surface, so it has no MSRV obligation.
+///
+/// Closes ADR 0033's recommended follow-up: the floor was previously
+/// asserted in `[workspace.package]` but never enforced, which is how
+/// the 1.85 -> 1.88 drift went unnoticed until ADR 0034.
+fn cmd_check_msrv() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+    let root = Path::new(metadata.workspace_root.as_str());
+    let cargo_toml_path = root.join("Cargo.toml");
+    let cargo_toml = std::fs::read_to_string(&cargo_toml_path)
+        .map_err(|e| format!("cannot read {}: {e}", cargo_toml_path.display()))?;
+    let msrv = parse_workspace_msrv(&cargo_toml).ok_or_else(|| {
+        format!(
+            "cannot find `rust-version` under [workspace.package] in {}",
+            cargo_toml_path.display()
+        )
+    })?;
+
+    eprintln!("check-msrv: workspace declares rust-version = {msrv}");
+
+    let probe = Command::new("rustup")
+        .args(["run", &msrv, "rustc", "--version"])
+        .output()
+        .map_err(|e| format!("failed to spawn rustup (required for the MSRV gate): {e}"))?;
+    if !probe.status.success() {
+        return Err(format!(
+            "rust {msrv} toolchain not installed; install with:\n  \
+             rustup toolchain install {msrv} --profile minimal\n\
+             (rustup stderr: {})",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ));
+    }
+
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args([
+            &format!("+{msrv}"),
+            "check",
+            "--workspace",
+            "--exclude",
+            "xtask",
+        ])
+        .status()
+        .map_err(|e| format!("failed to spawn cargo +{msrv}: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "`cargo +{msrv} check --workspace --exclude xtask` failed (exit {}); \
+             if the failure looks like a missing toolchain rather than a real \
+             build break, confirm that rustup proxies are on PATH (the `+{msrv}` \
+             syntax routes through them)",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    eprintln!("check-msrv: ok");
+    Ok(())
+}
+
+/// Extract the `rust-version` string from a workspace `Cargo.toml`'s
+/// `[workspace.package]` table. Returns `None` if the section is
+/// absent or the key is missing.
+///
+/// A hand-written parser is enough for the one structured fact we
+/// need; pulling a TOML parser dependency in just for this would be
+/// disproportionate to the use case.
+fn parse_workspace_msrv(cargo_toml: &str) -> Option<String> {
+    let mut in_workspace_pkg = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_workspace_pkg = trimmed == "[workspace.package]";
+            continue;
+        }
+        if !in_workspace_pkg {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("rust-version") {
+            // Require the literal `key = "value"` shape; anything looser is
+            // a malformed Cargo.toml entry we should fail-fast on rather than
+            // silently accept (a missing closing quote, for instance).
+            let rest = rest.trim_start().strip_prefix('=')?.trim();
+            let value = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+            if value.is_empty() {
+                return None;
+            }
+            return Some(value.to_string());
+        }
+    }
+    None
 }
 
 /// Checks two scope-doc invariants:
