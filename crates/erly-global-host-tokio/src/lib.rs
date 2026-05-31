@@ -102,8 +102,8 @@ impl GlobalHost {
         name: Term,
         pid: Pid,
     ) -> Result<(), GlobalHostError> {
-        let guard = node.substrate().await;
-        self.core.register_name(name, pid, &guard)
+        let sub = node.substrate().await;
+        self.core.register_name(name, pid, &sub)
     }
 
     /// Remove the registration for `name`.
@@ -120,8 +120,8 @@ impl GlobalHost {
     ///
     /// See [`erly_global_host_core::GlobalHost::whereis_name`].
     pub async fn whereis_name(&self, node: &Node, name: &Term) -> Option<Pid> {
-        let guard = node.substrate().await;
-        self.core.whereis_name(&guard, name)
+        let sub = node.substrate().await;
+        self.core.whereis_name(&sub, name)
     }
 
     /// Send `message` to the pid registered under `name`.
@@ -133,8 +133,8 @@ impl GlobalHost {
         name: &Term,
         message: Term,
     ) -> Result<(), GlobalHostError> {
-        let mut guard = node.substrate().await;
-        self.core.send(&mut guard, name, message)
+        let mut sub = node.substrate().await;
+        self.core.send(&mut sub, name, message)
     }
 
     /// Return the number of locally-registered names.
