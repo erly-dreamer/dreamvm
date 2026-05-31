@@ -241,15 +241,6 @@ intake and `AsyncAdapter::poll().await`.
   `erly-node-blocking`'s handling. No consumer reads `SpawnOpts::other`
   today; revisit when process-options passthrough is wired end-to-end.
 
-**Open question -- dflag-aware link EXIT outbound**:
-`propagate_links_on_death` sends plain `DistMessage::Exit` (op 3) for
-remote linked pids regardless of the peer's `DFlag::ExitPayload`
-negotiation. `erly-node-blocking` has the same limitation in its
-`propagate_exit_from_kill` remote branch. The fix (send `PayloadExit`
-for `ExitPayload` peers) is a parallel change to both nodes; trigger is
-when the outbound link wire-send (`Link` / `UnlinkId`) lands and the
-link subsystem is fully wired end-to-end.
-
 ## Design notes
 
 ### Ownership model (ADR 0028)
