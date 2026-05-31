@@ -40,41 +40,33 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**Status-accuracy + readiness fleet pass -- wave 3** (top-of-`backlog.md`).
-Waves 1 and 2 of the fleet pass are closed:
-- Wave 1: `erly-file-host-{core,blocking,tokio}`,
-  `erly-pg-host-{core,blocking,tokio}`,
-  `erly-supervisor-host-{core,blocking,tokio}`,
-  `erly-global-host-{core,blocking,tokio}` flipped together;
-  ADR 0036 landed as the host-crate oracle carve-out.
-- Wave 2: `erly-code-host-{core,blocking,tokio}` and
-  `erly-genserver-{core,tokio}` flipped (blocking was already `ready`).
-  Code-host adopted the ADR-0036 deferred posture; genserver picked the
-  ADR-0036 N/A posture (callback-dispatch state machine, no remote
-  reference impl to differential against).
-
-Wave 3 covers `erly-io-host-{core,blocking,tokio}` (currently `anticipated`
-on the roadmap despite shipped `src/`; needs its first ADR-0005 walkthrough,
-then flips to `ready (v0.1)` in the same chunk like file-host-core did in
-wave 1) and `erly-erpc-host-{blocking,tokio}` (still `anticipated`; the
-backlog matrix says they were retrofitted onto `NodeSubstrate`, so the
-walkthrough should be similar to wave 2).
+**Status-accuracy + readiness fleet pass -- wave 4 (polish)**
+(top-of-`backlog.md`). The host-tier `ready` sweep is now coherent across
+the workspace: waves 1-3 flipped every `ready candidate` /
+`anticipated`-with-shipped-`src/` host crate to `ready (v0.1)`. Wave 4 is
+the polish sweep -- bringing `erly-genserver-blocking` (the only
+pre-fleet-pass host-tier `ready` doc that stayed on the older template) and
+any sibling pre-fleet-pass `ready` host-tier docs found in the same shape
+into ADR-0005 template conformance, without a Status change.
 
 ## Up next
 
 Items behind *Now*, all in `backlog.md`:
 
-- **Status-accuracy + readiness fleet pass -- wave 3** (next): the
-  remaining host-tier `anticipated`-with-shipped-`src/` crates --
-  `erly-io-host-{core,blocking,tokio}` and `erly-erpc-host-{blocking,tokio}`
-  -- walk ADR-0005's release-readiness checklist and flip to `ready
-  (v0.1)`. Wave 2 closed (`code-host` trio + `genserver-core` /
-  `genserver-tokio` flipped).
-- **Sweep `erly-genserver-blocking`** (deferred from wave 2): the only
-  pre-fleet-pass `Status: ready` host-tier scope doc still on the old
+- **Status-accuracy + readiness fleet pass -- wave 4 polish** (next): sweep
+  `erly-genserver-blocking` into ADR-0005 template conformance (no Status
+  change; it already ships `ready`). Walk a small audit alongside it: any
+  other pre-fleet-pass host-tier `ready` scope doc carrying the older
   template (no explicit `## Definition of done` / `## Performance budget` /
-  `## Runtime stance` headings). Brought into template conformance in a
-  polish commit; no Status change.
+  `## Runtime stance` headings) joins the polish commit -- coherence over
+  piecemeal.
+- **Periodic cross-cutting audit standing item.** With the host fleet now
+  uniformly `ready (v0.1)` at template-conformant scope docs, the next axis
+  worth sweeping (per `feedback_periodic_cross_cutting_audits`) is the
+  bridge-tier realotp coverage matrix: wave-3 surfaced an io-host-tokio
+  realotp gap that hid a silent `DistMessage::SendSender` drop in
+  `erly-node-tokio`. Confirm no other tokio bridge silently ships without
+  the realotp coverage its blocking sibling carries.
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -82,37 +74,46 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Status-accuracy + readiness fleet pass -- wave 2: code-host trio +
-genserver core/tokio flip to `ready (v0.1)`.** Built on wave 1's template
-(ADR-0005 header block, Out-of-scope classified into Out-of-domain /
-Deferred subsections, explicit `## Definition of done`, `## Performance
-budget`, `## Runtime stance`, `## Open questions` sections), wave 2 added:
-- `erly-code-host-{core,blocking,tokio}` flipped; `-core` adopted the
-  ADR-0036 deferred-with-trigger posture (real-OTP-as-client harness
-  shape, host harness deferral); interim pinning is `StubSubstrate`
-  cross-substrate tests + bridge integration tests against the blocking
-  and tokio nodes.
-- `erly-genserver-core` and `erly-genserver-tokio` flipped; `-core`
-  adopted the ADR-0036 N/A posture (callback-dispatch state machine has
-  no remote OTP `gen_server` to differential against at this tier; the
-  matching `erly-global-host-core` framing). The tokio sibling gained the
-  `Free-function driver helper` subsection for `handle_node_event` to
-  match the blocking sibling's coverage and the supervisor-host-tokio
-  wave-1 review-fix.
+**Status-accuracy + readiness fleet pass -- wave 3: io-host trio +
+erpc-host pair flip to `ready (v0.1)`, with a real bug fix surfaced.**
+Wave 3 closed the host-tier sweep -- every `ready candidate` and
+`anticipated`-with-shipped-`src/` host crate now ships `ready (v0.1)`.
 
-The roadmap at-a-glance table consolidated the `genserver` rows
-(previously split blocking/tokio, both `anticipated`) and `code-host`
-rows into single `erly-<family>-{core,blocking,tokio}` entries at
-`ready (v0.1)`, mirroring the wave-1 sweep.
+- `erly-io-host-{core,blocking,tokio}` flipped together; all three
+  scope docs walked through the ADR-0005 readiness checklist (Status
+  header, Out-of-scope classified, explicit `## Definition of done` /
+  `## Performance budget` / `## Runtime stance` / `## Test strategy` /
+  `## Open questions`). ADR-0036 oracle posture: **"Owns"** -- there is
+  no `erly-io` codec sibling, so the wire-shape pin lives in
+  `tests/realotp.rs` on both bridges. The tokio sibling gained the
+  realotp test it had been missing (mirroring the blocking sibling's
+  coverage), closing the bridge-tier differential gap and surfacing a
+  real bug.
+- **Bug fix (`erly-node-tokio`):** the new io-host-tokio realotp test
+  exposed a silent silent-drop of `DistMessage::SendSender` in
+  `crates/erly-node-tokio/src/conn.rs::route_message`. OTP 25+ uses
+  `DOP_SEND_SENDER` for plain `!` sends when `DFLAG_SEND_SENDER` is
+  negotiated (the default); every inbound message from a modern OTP
+  peer was being dropped. The blocking sibling already routed
+  `SendSender` and `Send` the same way; the tokio fix brings parity.
+  Root cause; not a workaround. Routed by `to`, ignoring `from`.
+- `erly-erpc-host-{blocking,tokio}` flipped together; both already
+  carried realotp coverage. ADR-0036 oracle posture: **"Owns"** -- the
+  host-built `{Ref, return | error | erpc_panic, ...}` exit-reason
+  envelope is not codec-owned, so the live differential against real
+  OTP `erpc:call/4` IS the oracle. The historical
+  `## Substrate seam retrofit (ADR 0035)` block in the blocking scope
+  doc moved to `docs/by-design.md` (load-bearing asymmetry future
+  readers will need to grok; not pure git-log history).
 
-`erly-genserver-blocking` shipped `Status: ready` pre-fleet-pass; its
-scope doc was left on the older template (no explicit DoD / Perf-budget /
-Runtime-stance headings) for a follow-up polish commit -- queued in
-*Up next*.
+Roadmap at-a-glance table updated: `erly-io-host-{core,blocking,tokio}`
+and `erly-erpc-host-{blocking,tokio}` rows both flipped to `ready
+(v0.1)`. The host fleet is now uniformly `ready (v0.1)` on the table.
 
-Tests: `cargo test -p` across the five flipped crates green
-(13/11/11 code-host {core,blocking,tokio}; 13/17 genserver {core,tokio};
-0 failed). `just preflight` green.
+Tests: green across the five flipped crates -- io-host {core/blocking/
+tokio}, erpc-host {blocking/tokio}. The new io-host-tokio realotp test
+runs (not skipped) when the BEAM toolchain is present. `just preflight`
+green.
 
 ## Recent discoveries
 

@@ -77,18 +77,32 @@ this doc becomes a graveyard.
     `global-host-core`'s N/A framing). The tokio sibling gained the
     `handle_node_event` driver-helper subsection to match the blocking
     sibling, mirroring the wave-1 supervisor-host-tokio fix.
-  - **Wave 3 -- pending.** `erly-io-host-{core,blocking,tokio}` is
-    currently `anticipated` despite shipped `src/` -- needs its first
-    ADR-0005 walkthrough (Status flip `anticipated` -> `ready (v0.1)` in
-    one pass, like file-host-core in wave 1). `erly-erpc-host-{blocking,
-    tokio}` is also still `anticipated` despite the matrix saying the
-    NodeSubstrate retrofit landed; walkthrough + flip together.
+  - **Wave 3 -- DONE.** `erly-io-host-{core,blocking,tokio}` and
+    `erly-erpc-host-{blocking,tokio}` flipped together; both adopted the
+    ADR-0036 "Owns" posture (no codec sibling for the wire shape; the
+    realotp tests in the bridge crates ARE the oracle). The io-host-tokio
+    realotp test was the missing piece -- mirroring the blocking sibling
+    closed the bridge-tier differential gap **and surfaced a real bug**:
+    `erly-node-tokio::conn::route_message` silently dropped
+    `DistMessage::SendSender` (OTP-25+ plain `!` sends via
+    `DFLAG_SEND_SENDER`). Fixed in the same commit; blocking sibling
+    already had parity. The erpc-host scope doc's historical
+    `## Substrate seam retrofit (ADR 0035)` block moved to `by-design.md`
+    per the route-to-natural-docs discipline.
   - **Wave 4 (polish) -- pending.** `erly-genserver-blocking` shipped
     `Status: ready` pre-fleet-pass; its scope doc is still on the older
     template (no explicit `## Definition of done` / `## Performance budget`
     / `## Runtime stance`). Bring into template conformance in a single
     polish commit; no Status change. Worth widening the polish sweep to
     other pre-fleet-pass `ready` host-tier docs found in the same state.
+  - **Cross-cutting follow-up: bridge-tier realotp coverage audit.**
+    Wave 3 surfaced an io-host-tokio realotp gap that hid a real bug. The
+    pattern "blocking sibling has realotp, tokio sibling doesn't" might
+    recur. Sweep the existing `erly-*-host-tokio` bridges (file-host,
+    code-host, pg-host, supervisor-host, global-host, genserver) to
+    confirm parity coverage, and add missing realotp tests where the
+    blocking sibling already carries one. Worth scheduling alongside the
+    next periodic audit.
   - **Subsequent waves.** Anything else surfaced by the
     `anticipated`-with-`src/` audit. The CI-gate enhancement (cross-check
     `Status: anticipated` against non-stub `src/`) would land here.
