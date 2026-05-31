@@ -18,7 +18,7 @@ Test-only: `erly-node-blocking`, `erly-epmd-blocking`, `erly-etf`,
 
 ## Why a thin bridge
 
-The blocking node implements `NodeSubstrate` directly (ADR 0035), so every
+The blocking node implements `NodeSubstrate` directly (ADR 0034), so every
 method on `erly_global_host_core::GlobalHost` -- which already accepts
 `&S: NodeSubstrate` or `&mut S` -- composes against an
 `erly_node_blocking::Node` with no wrapping. This crate exists as the

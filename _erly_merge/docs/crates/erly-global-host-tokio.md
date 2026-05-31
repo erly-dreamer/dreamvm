@@ -19,7 +19,7 @@ per ADR 0009; pairs with `erly-node-tokio` at layer 7).
 
 The tokio node exposes a synchronous `NodeSubstrate` surface via
 `NodeSubstrateGuard`, obtained as
-`Node::substrate().await -> NodeSubstrateGuard<'_>` (ADR 0034/0035). This
+`Node::substrate().await -> NodeSubstrateGuard<'_>` (ADR 0034). This
 bridge owns:
 
 - The per-call shim: each operation that touches the substrate acquires the

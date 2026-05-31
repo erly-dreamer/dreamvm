@@ -32,7 +32,7 @@
 //! See `docs/crates/erly-global-host-blocking.md` for full scope. The crate
 //! ships no concrete-Node wrapper logic: every method on [`GlobalHost`]
 //! already accepts `&S: NodeSubstrate` (or `&mut S`), and the blocking
-//! `erly_node_blocking::Node` implements that trait directly (ADR 0035), so
+//! `erly_node_blocking::Node` implements that trait directly (ADR 0034), so
 //! no bridge helpers are needed.
 //!
 //! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
