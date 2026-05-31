@@ -4,20 +4,21 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Local supervisor tree hosted by erly-node-tokio: restart strategies, intensity, child types, shutdown timeouts (async)."
+description = "Tokio-runtime bridge for erly-supervisor-host-core: wires the substrate-generic supervisor onto erly-node-tokio with async start_fn closures and an awaitable shutdown pump."
 
-# Layer 8: depends on erly-node-tokio (layer 7). Provides SupervisorHost
-# with OneForOne / OneForAll / RestForOne / SimpleOneForOne restart strategies,
-# permanent / transient / temporary child types, and restart intensity limiting.
-# The supervisor is a tokio task; child start functions are async.
-# Surface declared in `docs/crates/erly-supervisor-host-tokio.md`.
+# Layer 8: thin bridge over erly-supervisor-host-core (8, same-layer DAG per
+# ADR 0009) that wires the substrate-generic supervisor onto erly-node-tokio
+# (layer 7) -- ChildSpec with an async start_fn closure, a closure-storage
+# layer, and the concrete async drive loop. Surface declared in
+# `docs/crates/erly-supervisor-host-tokio.md`.
 
 [dependencies]
+erly-supervisor-host-core = { path = "../erly-supervisor-host-core" }
+erly-node-substrate = { path = "../erly-node-substrate" }
 erly-node-tokio = { path = "../erly-node-tokio" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
-thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -1,184 +1,259 @@
 # erly-supervisor-host-tokio
 
-**Status:** anticipated (Wave 7 of the concurrency buildout)
+**Status:** ready candidate. Thin tokio-runtime bridge over
+`erly-supervisor-host-core`. See `docs/crates/erly-supervisor-host-core.md`
+for the full OTP state-machine behaviour, design notes, and event surface.
 
-**Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
+Note: the `ready` flip will be made coherently across the host fleet in the
+release-readiness pass -- not here.
 
-> **Substrate seam (ADR 0034) -- non-negotiable.** This host MUST be
-> generic over the `NodeSubstrate` trait (`erly-node-substrate`), never
-> bound to a concrete `erly-node-tokio` `Node`. The same host logic then serves
-> `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
-> cooperative scheduler (e.g. DREAM). The Node operations this host calls
-> (spawn / send / monitor / link / exit / register / `reply_gen_call`
-> and the driver-fed `MailboxEvent` stream) are exactly the coarse,
-> non-blocking `NodeSubstrate` surface; bind to the trait, not the
-> concrete type. Pre-1.0 there is no backcompat cost to doing this right
-> now. See ADR 0034.
+**Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
+`erly-supervisor-host-core` (8) and `erly-node-tokio` (7).
 
-**Purpose:** Local supervisor tree hosted by `erly-node-tokio`. The tokio
-sibling of `erly-supervisor-host-blocking`.
+**Dependencies:** `erly-supervisor-host-core` (the host machinery),
+`erly-node-tokio` (concrete `Node`, `AsyncMailbox`, `MailboxEvent`,
+`MailboxOptions`, `MailboxOverflowPolicy`, `NodeError`),
+`erly-node-substrate` (`NodeSubstrate` seam, `SubstrateEvent`),
+`erly-symbols` (`Atom`, `Pid`, `Ref`), `erly-etf` (`Term`),
+`tokio` (features: `sync`, `rt`, `macros`, `time`).
 
----
+## What this crate is
+
+`erly-supervisor-host-tokio` is a thin convenience layer. It wraps
+`erly_supervisor_host_core::SupervisorHost<AsyncMailbox>` and adds:
+
+- A user-facing **`ChildSpec`** that bundles the metadata-only core spec with
+  an async `StartFn` closure
+  (`Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<Pid, _>>>`).
+- A **`SupervisorHost`** wrapper that stores each child's `start_fn` in a
+  `HashMap` keyed by spec id (plus a `dynamic_starter` slot for
+  `SimpleOneForOne`). After every core operation that may queue starts, the
+  wrapper drains `next_pending_start`, awaits the right closure, and feeds the
+  result back via `apply_start_result`.
+- **Async drive helpers** -- `handle_mailbox_event`, `terminate_child`, and
+  `drive_pending` -- that own the `AsyncMailbox::recv` await and the shutdown
+  deadline clock so tokio consumers see `terminate_child` return only once the
+  child is dead.
+- The **`MailboxEvent::Killed` intercept** (see below and by-design.md).
+
+BYO-substrate consumers (DREAM) link `erly-supervisor-host-core` directly.
+
+## Killed-vs-Exit intercept (by-design.md, ADR 0034)
+
+`handle_mailbox_event` intercepts `MailboxEvent::Killed` **before** the
+`From<MailboxEvent>` conversion. The `From` impl maps `Killed -> Exit`, which
+would tell the supervisor "a linked process died" when in fact the
+supervisor's own mailbox is gone. On `Killed` the method returns `Ok(())` and
+the consumer observes the condition on the next `mailbox().recv()` call
+(which also returns a closed/killed signal). The supervisor's state is left
+consistent; subsequent calls fail gracefully.
+
+The same intercept fires inside `drive_pending` when the mailbox closes mid-
+wait: `MailboxEvent::Killed` and a closed-channel return from
+`AsyncMailbox::recv` both synthesise the awaited DOWN as `killed` (via
+`killed_term()`) so the pending-termination sequence completes rather than
+spinning. Identical logic to the blocking bridge's `MailboxError::Killed`
+fallback path.
 
 ## Scope
 
-> **Provisional pre-ADR-0034 sketch.** The current concrete
-> implementation predates both the maturity of
-> `erly-supervisor-host-blocking` (the canonical OTP-faithful host) and
-> the `NodeSubstrate` seam (ADR 0034). It binds to a concrete
-> `erly-node-tokio` `Node` and mirrors an early cut of the blocking
-> host; it does **not** carry the blocking sibling's full OTP-fidelity
-> surface (see "Deferred to the ADR-0034 generic rebuild" below). Per
-> the substrate-seam note at the top of this doc, this host is rebuilt
-> generic over `NodeSubstrate`, at which point the OTP-service logic is
-> written **once** and the tokio host inherits the blocking sibling's
-> behaviour rather than maintaining a divergent concrete port. The
-> behaviours listed as deferred below are therefore not built into this
-> concrete crate: doing so would duplicate logic the generic rebuild
-> discards. The blocking sibling
-> (`docs/crates/erly-supervisor-host-blocking.md`) is the reference for
-> the target behaviour.
-
 ### In scope
 
-- `SupervisorHost::with_node(&Node, RestartStrategy, max_restarts, max_seconds)` --
-  async constructor; allocates a local pid and subscribes a `trap_exit = true`
-  mailbox via `Node::spawn_local`.
-- `RestartStrategy`: `OneForOne`, `OneForAll`, `RestForOne`, `SimpleOneForOne`.
-- `ChildSpec` -- `id: Atom`, `start_fn: StartFn` (Arc'd async closure returning
-  `Pid`), `restart_type: RestartType`, `shutdown_timeout_ms: u64`,
-  `child_type: ChildType`.
-- `RestartType`: `Permanent`, `Transient`, `Temporary`.
-- `ChildType`: `Worker`, `Supervisor`.
-- `start_child` -- named child start (async); rejected for `SimpleOneForOne`.
-- `start_dynamic_child` -- dynamic child start for `SimpleOneForOne` (async).
-- `terminate_child` -- send exit + demonitor + remove entry (async).
-- `which_children` -- snapshot of `(id, pid, child_type, restart_type)`.
-- `count_children` -- `specs / workers / supervisors / active` counts.
-- Restart intensity: `IntensityTracker` sliding-window tracker over
-  `(max_restarts, max_seconds)`; returns
-  `Err(SupervisorHostError::MaxRestartIntensityExceeded)` when exceeded.
-- `handle_mailbox_event(MailboxEvent, &Node)` -- consumer drives the host from
-  their async event loop; handles `MonitorDown` (primary child-down signal) and
-  `Exit` variants.
-- `SupervisorHostError`: `Node`, `ChildAlreadyRegistered`, `ChildNotFound`,
-  `ChildStartFailed`, `MaxRestartIntensityExceeded`,
-  `SimpleOneForOneRequiresDynamic`.
-- `StartFn` type alias: `Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a,
-  Result<Pid, SupervisorHostError>> + Send + Sync + 'static>`.
+#### `ChildSpec` -- the user-facing async spec
+
+- `id: Atom`
+- `start_fn: StartFn` -- `Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<Pid, _>> + Send + Sync + 'static>`.
+  The closure receives `&Node` (immutable; `Node` is `Arc`-backed in the tokio
+  runtime) and must allocate and subscribe a local pid.
+- `restart_type: RestartType`, `shutdown: Shutdown`, `child_type: ChildType`,
+  `modules: Modules`, `significant: bool` -- re-exported from
+  `erly-supervisor-host-core`. Same semantics as the blocking sibling.
+
+#### `SupervisorHost` -- the tokio wrapper
+
+- `with_node(&Node, RestartStrategy, max_restarts, max_seconds) -> impl Future<Output = Result<Self, _>>`
+  -- async constructor; acquires a `NodeSubstrateGuard` via
+  `node.substrate().await`, calls `SupervisorHost::with_substrate`, returns.
+- All read-only passthrough delegates: `self_pid()`, `mailbox()`,
+  `take_events()`, `which_children()`, `count_children()`,
+  `has_pending_termination()`, `pending_await()`, `has_pending_retries()`.
+- `set_auto_shutdown(AutoShutdown) -> Result<(), _>` -- OTP 24+
+  `auto_shutdown` flag.
+- `start_child(&Node, ChildSpec) -> impl Future<Output = Result<Pid, _>>`
+  -- validates, awaits the start closure, registers the pid with the core,
+  drains pending starts.
+- `start_dynamic_child(&Node, ChildSpec) -> impl Future<Output = Result<Pid, _>>`
+  -- dynamic variant for `SimpleOneForOne`.
+- `request_terminate_child(&Node, &Atom) -> impl Future<Output = Result<(), _>>`
+  -- sends the exit signal and records the `PendingTermination`, then returns.
+  Not blocking; use `terminate_child` for the await-to-dead variant.
+- `handle_event(&Node, SubstrateEvent) -> impl Future<Output = Result<(), _>>`
+  -- substrate-neutral event dispatch (lower-level than `handle_mailbox_event`;
+  for consumers constructing events from a custom source). Drains pending
+  starts after.
+- `handle_mailbox_event(MailboxEvent, &Node) -> impl Future<Output = Result<(), _>>`
+  -- **Killed intercept** (see above), then converts to `SubstrateEvent` via
+  `From<MailboxEvent>`, dispatches, drains pending starts. Does NOT call
+  `drive_pending`; the caller's outer loop drives the mailbox. Use
+  `terminate_child` when synchronous-to-completion is needed.
+- `terminate_child(&Node, &Atom) -> impl Future<Output = Result<(), _>>`
+  -- calls `request_terminate_child`, then `drive_pending`. Returns once the
+  child is confirmed dead. The caller's outer loop must not race the mailbox
+  concurrently with this call; `drive_pending` reads the supervisor's mailbox
+  internally.
+- `drive_pending(&Node) -> impl Future<Output = Result<(), _>>` (public) --
+  the async pump:
+  - While `pending_await()` returns `Some(info)`:
+    - Arms `tokio::time::timeout` when `info.shutdown == Timeout(ms) && !info.escalated`.
+    - Awaits `recv_with_timeout(mailbox, duration)` -> `RecvOutcome`
+      (`Event(Box<MailboxEvent>)` / `Closed` / `Timeout`).
+    - On `Event(Killed)` or `Closed`: synthesises the awaited DOWN as
+      `killed` and dispatches (sequence completes).
+    - On `Event(other)`: dispatches via `handle_event`.
+    - On `Timeout` (slice elapsed): loops to re-check the deadline.
+    - Once deadline elapses for a `Timeout` child: calls
+      `escalate_in_flight`.
+  - Once `pending_await()` is `None`: drains buffered events via
+    `next_buffered()` + `handle_event`.
+- `drive_retries(&Node) -> impl Future<Output = Result<(), _>>` -- retries
+  every `restarting` child; drains pending starts after.
+- `escalate_in_flight(&Node) -> impl Future<Output = Result<(), _>>` --
+  acquires substrate, calls core `escalate_in_flight`.
+
+#### Type aliases and re-exports
+
+- `SupervisorHostError` type alias: `erly_supervisor_host_core::SupervisorHostError<NodeError>`.
+- `BoxFuture<'a, T>`: `Pin<Box<dyn Future<Output = T> + Send + 'a>>`.
+- `StartFn`: the async start-closure alias.
+- Re-exports from `erly-supervisor-host-core`: `AutoShutdown`, `ChildCounts`,
+  `ChildStatus`, `ChildType`, `Modules`, `PendingAwait`, `RestartStrategy`,
+  `RestartType`, `Shutdown`, `SupervisorEvent`, `WhichChild`.
+
+### Drive-loop sketch
+
+```ignore
+use erly_supervisor_host_tokio::{SupervisorHost, RestartStrategy, ChildSpec, ChildType, Shutdown, RestartType, Modules};
+use std::sync::Arc;
+
+let node = Node::new(config)?;
+let mut sup = SupervisorHost::with_node(
+    &node, RestartStrategy::OneForOne, 5, 5,
+).await?;
+
+sup.start_child(&node, ChildSpec {
+    id: atom("worker"),
+    start_fn: Arc::new(|node| Box::pin(async move {
+        let (pid, _mb) = node.spawn_local(opts).await;
+        Ok(pid)
+    })),
+    restart_type: RestartType::Permanent,
+    shutdown: Shutdown::Timeout(5_000),
+    child_type: ChildType::Worker,
+    modules: Modules::Dynamic,
+    significant: false,
+}).await?;
+
+loop {
+    match sup.mailbox().recv().await {
+        Some(ev) => sup.handle_mailbox_event(ev, &node).await?,
+        None => break,
+    }
+    if sup.has_pending_retries() {
+        sup.drive_retries(&node).await?;
+    }
+}
+```
 
 ### Out of scope
 
-- **No task ownership**: the supervisor does not spawn a tokio task; consumers
-  drive it from their own async loop (out-of-domain; same discipline as the
-  blocking sibling).
-- **No `sys:` message handling** at the supervisor level (deferred; no consumer
-  need yet; `erly-node-tokio` would need a dedicated sys-message path).
-- **No distributed supervisor** (out-of-domain; `SupervisorHost` is local-node
-  only).
-- **No `which_children` pid liveness verification** (deferred; same trade-off
-  as the blocking sibling: pid is last-known until a `MonitorDown` fires).
-- **Local children only**: `Node::monitor` fires `MonitorDown` for local-pid
-  targets when `Node::exit` is called. Remote-pid monitor wire sends remain
-  deferred, so the supervisor works correctly for local-pid children only.
+Everything in `erly-supervisor-host-core`'s Out of scope section applies
+here. State-machine logic, restart strategies, and OTP fidelity all live in
+`-core`; this crate contributes only the tokio-runtime closure wiring, the
+async drive helpers, and the Killed intercept.
 
-#### Deferred to the ADR-0034 generic rebuild
+- **No task ownership.** The supervisor does not spawn a tokio task;
+  consumers drive it from their async loop.
+- **No `sys:` message handling** (deferred to core; see `-core` doc).
+- **No distributed supervisor** (out-of-domain; local-node only).
 
-These are in-domain OTP supervisor behaviours that the canonical
-blocking sibling (`erly-supervisor-host-blocking`) already implements
-and that a tool builder hosting a supervisor tree expects. They are
-**not** built into this concrete crate, and the reason is an engineering
-one, not "no consumer yet": the supervisor host logic is lifted to
-generic-over-`NodeSubstrate` per ADR 0034, written once with the
-blocking host as the reference. Implementing them in the concrete tokio
-port now produces a divergent second copy the generic rebuild discards.
-The gate to building them here is the ADR-0034 seam landing and the
-supervisor host being rebuilt generic; until then the concrete crate is
-not hardened toward `ready`.
+---
 
-- **Structured shutdown enforcement (`do_terminate_one`).** OTP
-  `shutdown/1` (`supervisor.erl:1609-1657`) sets a monitor, sends the
-  configured exit reason, and blocks until the child's `DOWN` arrives,
-  escalating `shutdown -> kill` on timeout. This crate's
-  `do_terminate_one` sends `exit(pid, shutdown)` and clears `pid`
-  immediately -- fire-and-forget, no wait, no escalation, so a child
-  that ignores `shutdown` is leaked (its `pid` is cleared and monitor
-  dropped before it is confirmed dead). The blocking sibling's landed
-  synchronous shutdown (monitor-and-wait + `brutal_kill` / `Timeout` /
-  `Infinity` escalation, pid cleared only after the `DOWN` is consumed)
-  is the target shape.
-- **The `Shutdown` shape (`brutal_kill | timeout() | infinity`).** OTP's
-  per-child `shutdown` is `brutal_kill | non_neg_integer() | infinity`
-  with `worker => 5000` and `supervisor => infinity` defaults
-  (`supervisor.erl:2177-2180`). This crate carries a bare
-  `shutdown_timeout_ms: u64` field that no method reads and a
-  `ChildType` that termination ignores; the blocking sibling models the
-  full `Shutdown` enum and honours it. The dead `shutdown_timeout_ms`
-  field and decorative `ChildType` are replaced by that enum in the
-  rebuild, not patched in place here.
-- **`simple_one_for_one` shared-spec semantics.** OTP keys dynamic
-  children by pid against one shared `#child{}` record:
-  `which_children` reports `undefined` as the id
-  (`supervisor.erl:1162-1167`) and `terminate_child` requires a pid,
-  rejecting an atom id with `{error, simple_one_for_one}`
-  (`supervisor.erl:1099-1101`). This crate stores a per-child
-  `ChildEntry` and terminates / lists by `id`. The blocking sibling's
-  `undefined`-id reporting and `SimpleOneForOneTerminateByPid` are the
-  target shape.
-- **`try_again_restart` deferred retry.** On a (re-)start failure during
-  a group restart, OTP marks the child `{restarting, _}`, reports the
-  error, and casts `try_again_restart` to self
-  (`supervisor.erl:1550-1569`) rather than tearing the supervisor down.
-  This crate returns `Err(ChildStartFailed)` immediately. The blocking
-  sibling's consumer-driven `has_pending_retries()` / `drive_retries`
-  and `ChildStatus::Restarting` are the target shape.
-- **`auto_shutdown` / `significant` (OTP 24+).** OTP's
-  `do_auto_shutdown/2` (`supervisor.erl:1446-1470`) terminates the
-  supervisor when significant children exit under
-  `any_significant` / `all_significant`. This crate has neither the
-  `significant` child flag nor the `auto_shutdown` policy. The blocking
-  sibling's `AutoShutdown` + `ChildSpec::significant` +
-  `validSignificant` / `validAutoShutdownForStrategy` validation is the
-  target shape.
-- **Intensity off-by-one.** `IntensityTracker::record_restart` pushes
-  the new restart before checking the limit, so the exceeding restart is
-  recorded; OTP's `add_restart/1` (`supervisor.erl:2273-2281`) does not
-  prepend on the `{terminate, State}` branch. Zero observable impact
-  (the supervisor stops on exceed either way), but the blocking
-  sibling's check-then-push (`len() >= max_restarts` before `push_back`)
-  is the faithful form the rebuild adopts.
+## Known coupling (latent node behaviour)
+
+The tokio test suite does not exercise `auto_shutdown` end-to-end beyond the
+spec-validation rejection. The full trigger path requires a significant child
+to exit normally (its `permanent`/`transient` restart policy decides "no
+restart" -> `auto_shutdown` fires). In the tokio node, driving a normal exit
+today relies on `node.exit(pid, normal)`, which per OTP is a no-op for a
+non-trapping process (an external `exit(pid, normal)` does not kill the
+target). The `auto_shutdown_any_significant_triggers_on_significant_down`
+test was omitted from the tokio suite for this reason; it would need to call
+`node.terminate_local(&pid)` (which `erly-node-tokio` does not yet expose),
+the OTP-correct mechanism for "a process completed with reason R -> fires
+`DOWN(R)` to monitors".
+
+The substrate-generic `auto_shutdown` logic is exercised by:
+- `erly-supervisor-host-blocking/tests/strategies.rs` (`auto_shutdown`
+  section, using `node.terminate_local`).
+- `erly-supervisor-host-core/tests/cross_substrate.rs` (foreign substrate,
+  full `auto_shutdown` state machine without a concrete node).
+
+When `erly-node-tokio` gains a `terminate_local` primitive (backlog), the
+tokio strategies test can be extended to cover the full trigger path.
 
 ---
 
 ## Dependencies
 
-- `erly-node-tokio` (layer 7) -- `Node`, `AsyncMailbox`, `MailboxEvent`,
-  `MonitorTarget`.
-- `erly-symbols` -- `Atom`, `Pid`, `Ref`.
-- `erly-etf` -- `Term`.
-- `thiserror` -- error derive.
-- `tokio` (features: `sync`, `rt`, `macros`).
+| Crate | Layer | Role |
+|-------|-------|------|
+| `erly-supervisor-host-core` | 8 | The substrate-generic host state machine |
+| `erly-node-substrate` | 6 | `NodeSubstrate` trait, `SubstrateEvent` |
+| `erly-node-tokio` | 7 | Concrete tokio driver: `Node`, `AsyncMailbox`, `MailboxEvent`, `NodeError` |
+| `erly-symbols` | 1 | `Atom`, `Pid`, `Ref` |
+| `erly-etf` | 2 | `Term` (exit reasons) |
+| `tokio` | -- | `sync`, `rt`, `macros`, `time` features |
 
 ---
 
-## Performance budget
+## Test coverage
 
-- Cold path: no measurements required; the drive loop is I/O-bound (awaiting
-  mailbox events); restart dispatch overhead is negligible.
-- Deferred benchmarks per ADR 0015.
+`tests/strategies.rs` -- async integration tests (`#[tokio::test]`) against
+a real `erly-node-tokio` node. These focus on tokio-bridge-specific
+behaviour; substrate-generic state-machine coverage lives in
+`erly-supervisor-host-core/tests/cross_substrate.rs`.
 
-## Known coupling (latent node bug)
+- `with_node_allocates_supervisor_pid` -- constructor round-trip; supervisor
+  gets a unique local pid.
+- `start_child_registers_and_returns_pid` -- named start; child appears in
+  `which_children` and `count_children`.
+- `start_child_duplicate_id_fails` -- `ChildAlreadyRegistered` on duplicate.
+- `count_children_reflects_specs_and_active` -- worker/supervisor counts.
+- `one_for_one_restarts_on_async_down` -- permanent child crash fires a
+  `MonitorDown` through `handle_mailbox_event`; child is restarted.
+- `temporary_child_not_restarted_on_async_exit` -- temporary child exits;
+  no restart; spec removed.
+- `killed_event_intercepted_not_routed_as_exit` -- a synthesised
+  `MailboxEvent::Killed` is intercepted before the `From` conversion; the
+  supervisor returns `Ok(())` and no restart logic fires (the Killed-vs-Exit
+  intercept pinned by test).
+- `terminate_child_completes_synchronously_via_drive_pending` -- `terminate_child`
+  returns only after the child's DOWN is consumed.
+- `significant_under_never_rejected_at_spec_validation` -- `auto_shutdown`
+  validation: a significant child under `Never` is rejected.
+- `start_failure_defers_retry_via_drive_retries` -- a start_fn failure during
+  restart marks the child `ChildStatus::Restarting`; `has_pending_retries`
+  holds.
+- `simple_one_for_one_rejects_start_child` -- named `start_child` rejected.
+- `simple_one_for_one_dynamic_children_share_starter` -- `start_dynamic_child`
+  succeeds; `which_children` reports `id = undefined`.
+- `simple_one_for_one_terminate_child_by_id_rejected` -- `terminate_child`
+  by id on `SimpleOneForOne` returns `SimpleOneForOneTerminateByPid`.
 
-The normal-exit tests drive a child's *normal completion* via
-`node.exit(pid, normal)`. That is an OTP-incorrect stand-in -- a process exits
-`normal` by RETURNING (firing `DOWN(normal)` to monitors), not by an external
-`exit/2` -- and it only works because `erly-node-tokio`'s `Node::exit`
-currently (buggily) kills on `exit(pid, normal)`. erly-node has no real "local
-process completed with reason R -> `DOWN(R)`" primitive yet (`terminate_local`
-only unregisters names). When the `Node::exit` signal-rule bug is fixed (which
-makes `exit(pid, normal)` a no-op per OTP), these tests AND this host's whole
-normal-exit path must move onto a new process-normal-completion primitive.
-Tracked together in `docs/process/backlog.md` (Known bugs -- "`Node::exit`
-exit-signal kill/normal rules + the missing normal-completion primitive").
-Note this also gates the host-fleet retrofit of `erly-supervisor-host-tokio`
-onto `NodeSubstrate` (it is still concrete `with_node(&Node)`).
+---
+
+## Open questions
+
+The `erly-node-tokio` `terminate_local` gap (see Known coupling above).
+When that primitive lands, extend the tokio strategies test to cover the full
+`auto_shutdown` trigger path and close this note.
