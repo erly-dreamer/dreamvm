@@ -1,4 +1,4 @@
-//! Error type for `erly-genserver-blocking`.
+//! Error type for `erly-genserver-core`.
 
 use thiserror::Error;
 

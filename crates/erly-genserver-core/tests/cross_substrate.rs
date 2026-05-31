@@ -8,7 +8,7 @@
 //! asserts it landed.
 
 use erly_etf::Term;
-use erly_genserver_blocking::{
+use erly_genserver_core::{
     ApplyResult, CallReply, CastReply, GenServer, GenServerError, InfoReply, apply_outcome,
     dispatch_event, spawn_genserver,
 };
@@ -84,7 +84,7 @@ fn gen_call(request: Term) -> SubstrateEvent {
 /// Drive one event through the generic surface, returning the next state.
 fn step<S: NodeSubstrate>(substrate: &mut S, event: SubstrateEvent, state: i64) -> i64 {
     let outcome = dispatch_event::<Counter>(event, state);
-    match apply_outcome::<Counter, S>(substrate, outcome) {
+    match apply_outcome(substrate, outcome) {
         ApplyResult::Continue(next) => next,
         ApplyResult::Stop { state, .. } => state,
     }

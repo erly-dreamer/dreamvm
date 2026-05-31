@@ -2365,6 +2365,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-node-blocking", 7),
         ("erly-node-tokio", 7),
         // Layer 8: host crates (genserver, supervisor-host, pg-host, erpc-host, code-host).
+        // erly-genserver-core: substrate-generic gen_server model (ADR 0031
+        // -host-core pattern); the blocking and tokio bridges depend on it
+        // (same-layer DAG, ADR 0009). DREAM consumes -core directly as a BYO
+        // substrate. -core depends only on erly-node-substrate (6).
+        ("erly-genserver-core", 8),
         ("erly-genserver-blocking", 8),
         ("erly-supervisor-host-blocking", 8),
         ("erly-genserver-tokio", 8),

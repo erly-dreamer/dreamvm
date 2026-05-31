@@ -1,0 +1,41 @@
+//! Runtime-neutral gen_server core for Rust-side BEAM processes.
+//!
+//! `erly-genserver-core` is the substrate-generic, sans-io heart of the
+//! `erly-genserver` family. A bring-your-own-runtime consumer (DREAM) links
+//! directly here; `erly-genserver-blocking` and `erly-genserver-tokio` are
+//! thin bridges that wire this crate onto the two shipped node runtimes.
+//!
+//! The crate holds everything that is genuinely runtime-neutral:
+//!
+//! - The [`GenServer`] callback trait and reply enums
+//!   ([`CallReply`], [`CastReply`], [`InfoReply`], [`SysReply`]).
+//! - [`Outcome`] and [`ApplyResult`] -- the dispatch product and apply result.
+//! - [`GenServerError`] -- generic over the substrate error `E`.
+//! - [`classify`] -- the routing decision (which callback an event drives and
+//!   with what argument), plus the `outcome_from_*` mappers. Pure; no I/O.
+//! - [`dispatch_event`] -- the ready-made sync dispatch surface over
+//!   [`classify`] + the mappers.
+//! - [`spawn_genserver`] -- the OTP-faithful `gen_server:init_it/6` sequence
+//!   over any [`NodeSubstrate`](erly_node_substrate::NodeSubstrate).
+//! - [`apply_outcome`] -- performs reply I/O via the substrate seam and
+//!   reports loop continuation. Generic over `St` (not a callback trait) so
+//!   both runtimes call it.
+//!
+//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends only on
+//! `erly-node-substrate` (6), `erly-symbols` (1), `erly-etf` (2). See
+//! `docs/crates/erly-genserver-core.md` for full scope.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod callback;
+mod dispatch;
+mod error;
+
+pub use callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
+pub use dispatch::{
+    ApplyResult, Dispatch, Outcome, apply_outcome, classify, dispatch_event,
+    outcome_from_call_reply, outcome_from_cast_reply, outcome_from_info_reply,
+    outcome_from_sys_reply, spawn_genserver,
+};
+pub use error::GenServerError;

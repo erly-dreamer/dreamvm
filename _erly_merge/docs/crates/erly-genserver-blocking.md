@@ -1,35 +1,23 @@
 # erly-genserver-blocking
 
-**Status:** anticipated (Wave 5 of the concurrency buildout)
+**Status:** ready
 
-**Layer:** 8 (depends on `erly-node-blocking` at layer 7; ADR 0031)
+**Layer:** 8 (depends on `erly-genserver-core` at layer 8, same-layer DAG per
+ADR 0009; depends on `erly-node-blocking` at layer 7 for the concrete drive loop)
 
-> **Substrate seam (ADR 0034) -- non-negotiable.** This host is generic
-> over the `NodeSubstrate` trait (`erly-node-substrate`), never bound to a
-> concrete `erly-node-blocking` `Node`. The same host logic then serves
-> `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
-> cooperative scheduler (e.g. DREAM). The Node operations this host calls
-> (spawn / send / `reply_gen_call` and the driver-fed `SubstrateEvent`
-> stream) are exactly the coarse, non-blocking `NodeSubstrate` surface; it
-> binds to the trait, not the concrete type. Pre-1.0 there is no
-> backcompat cost to doing this right now. See ADR 0034.
->
-> **Retrofit (done -- this crate is the pilot).** This host originally
-> landed bound to a concrete Node. It is the **pilot** for re-targeting
-> the already-built host fleet onto `NodeSubstrate` (ADR 0034
-> Wave-5-prerequisite seam work). The substrate-neutral surface
-> (`spawn_genserver` + `dispatch_event` + `apply_outcome`, all generic
-> over `NodeSubstrate`) is split from the concrete blocking driver
-> (`run_drive_loop`, which owns the wait against `erly-node-blocking`'s
-> `Node`). Sibling hosts (`erly-supervisor-host-blocking`, the `-host-*`
-> family) follow the same split.
+**Purpose:** Thin blocking bridge over `erly-genserver-core`. Adds
+[`run_drive_loop`] -- the concrete blocking convenience driver that owns the
+wait (`Mailbox::recv`) against `erly-node-blocking`'s `Node` -- and
+re-exports the full `erly-genserver-core` surface so existing consumers keep
+working unchanged.
 
-**Purpose:** Blocking gen_server callback model for Rust-side BEAM processes
-hosted by `erly-node-blocking`. A consumer-supplied [`GenServer`]
-implementation drives a mailbox loop on a worker thread, dispatching inbound
-gen_call / gen_cast / arbitrary messages / sys-protocol calls / link-and-
-monitor signals to the appropriate callback. The blocking sibling of
-`erly-genserver-tokio`.
+The substrate-generic gen_server model (the [`GenServer`] trait, reply enums,
+[`dispatch_event`], [`apply_outcome`], [`spawn_genserver`], [`classify`] and
+the `outcome_from_*` mappers, `Outcome`, `ApplyResult`, `GenServerError`) lives
+in `erly-genserver-core`. This crate adds only what the blocking runtime
+forces: `run_drive_loop`, which drives the model over a concrete
+`erly-node-blocking` `Node`. A bring-your-own-runtime consumer (DREAM) links
+`erly-genserver-core` directly; `erly-genserver-tokio` is the async sibling.
 
 ---
 
@@ -224,27 +212,28 @@ EXIT's reason through (gen_server.erl:2377-2379) -- it does not synthesise
 
 | Crate | Layer | Role |
 |-------|-------|------|
-| `erly-node-substrate` | 6 | The `NodeSubstrate` seam: `SubstrateEvent`, `GenCallEnvelope`, `SystemMessage`, `SpawnOptions`, `terminate_local`; the generic surface binds here |
-| `erly-node-blocking` | 7 | Concrete `Node` for `run_drive_loop` only (the blocking driver); implements `NodeSubstrate` |
-| `erly-symbols` | 1 | `Atom`, `Pid` |
-| `erly-etf` | 2 | `Term` (reply terms, cast envelope decoding) |
-| `thiserror` | -- | `GenServerError<E>` derive |
+| `erly-genserver-core` | 8 | The substrate-generic gen_server model; re-exported in full (same-layer DAG, ADR 0009) |
+| `erly-node-blocking` | 7 | Concrete `Node` + `Mailbox` for `run_drive_loop` only |
+| `erly-node-substrate` | 6 | `SubstrateEvent` for the `from(MailboxEvent)` conversion in `run_drive_loop` |
 
 Dev: `erly-node-substrate-conformance` -- `StubSubstrate` (foreign-scheduler
-substrate) for the cross-substrate test proving the callback model runs
-off a concrete `Node`. `erly-otp-harness` (features = `["mock"]`) --
-`MockAdapter` for live-wire drive-loop tests.
+substrate, used in `erly-genserver-core`'s cross-substrate tests). `erly-otp-harness`
+(features = `["mock"]`) -- `MockAdapter` for live-wire drive-loop tests.
 
 ---
 
 ## Test coverage
 
-`tests/callback_dispatch.rs` -- callback-level unit tests exercising
-`handle_call` / `handle_cast` / `handle_sys` reply variants in isolation
-(echo via `Reply`, cast `Continue` accumulation, `CallReply::Stop`,
-`handle_sys` Reply / selective Ignore / default Ignore, envelope `Clone`
-for `Defer` storage).
+`tests/callback_dispatch.rs` and `tests/cross_substrate.rs` have moved to
+`erly-genserver-core/tests/` (they exercise only the substrate-generic surface).
 
+`tests/drive_loop.rs` -- integration tests against a real
+`erly-node-blocking` `Node` over an in-process dist handshake (no mock
+adapter; genuine Node + mailbox + dist connection):
+
+- `killed_mailbox_forwards_real_reason_to_terminate` -- the killed
+  mailbox's real reason (`shutdown`) reaches `terminate`, not a synthesised
+(echo via `Reply`, cast `Continue` accumulation, `CallReply::Stop`,
 `tests/drive_loop.rs` -- integration tests against a real
 `erly-node-blocking` `Node` over an in-process dist handshake (no mock
 adapter; genuine Node + mailbox + dist connection):
@@ -261,17 +250,8 @@ adapter; genuine Node + mailbox + dist connection):
   freeing the mailbox slot (subscribed-pid count returns to baseline; name
   unregistered) -- not just an `unregister` that would leak the slot.
 
-`tests/cross_substrate.rs` -- the seam payoff (the gen_server model runs on
-a foreign substrate via the spike's `StubSubstrate`, no `Node`, no I/O):
-
-- `counter_runs_on_foreign_stub_substrate` -- `spawn_genserver` runs the
-  full spawn+init sequence, then a `Counter` `GenServer` is driven through
-  the generic `dispatch_event` + `apply_outcome` surface; the stub records
-  the `reply_gen_call` ops the callback model emitted, and `terminate_local`
-  frees the process slot. Proves the model is substrate-neutral.
-- `failing_init_frees_slot_on_foreign_substrate` -- `spawn_genserver`'s
-  init-failure teardown is substrate-neutral too: on `G::init -> Err` it
-  calls `NodeSubstrate::terminate_local`, freeing the stub's process slot.
+Callback-level unit tests and the cross-substrate seam payoff tests live in
+`erly-genserver-core/tests/` (they exercise only the substrate-generic surface).
 
 Live differential testing against real OTP gen_server peers is provided by
 composition into higher-level integration tests.

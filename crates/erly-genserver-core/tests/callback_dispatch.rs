@@ -3,8 +3,8 @@
 //! testable in isolation against a stub mailbox).
 
 use erly_etf::Term;
-use erly_genserver_blocking::{CallReply, CastReply, GenServer, InfoReply, SysReply};
-use erly_node_blocking::{GenCallEnvelope, GenCallTag, SystemMessage};
+use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply, SysReply};
+use erly_node_substrate::{GenCallEnvelope, GenCallTag, SystemMessage};
 use erly_symbols::{Atom, Pid, Ref};
 
 // ---------------------------------------------------------------------------

@@ -63,6 +63,7 @@ members = [
     "crates/erly-node-substrate-conformance",
     "crates/erly-node-blocking",
     "crates/erly-node-tokio",
+    "crates/erly-genserver-core",
     "crates/erly-genserver-blocking",
     "crates/erly-supervisor-host-blocking",
     "crates/erly-genserver-tokio",
