@@ -3,34 +3,17 @@
 use std::future::Future;
 
 use erly_etf::Term;
-use erly_node_tokio::{
-    AsyncMailbox, GenCallEnvelope, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node,
-    decode_gen_call,
+use erly_genserver_core::{
+    ApplyResult, CallReply, CastReply, Dispatch, GenServerError, InfoReply, Outcome, SysReply,
+    apply_outcome, classify, outcome_from_call_reply, outcome_from_cast_reply,
+    outcome_from_info_reply, outcome_from_sys_reply,
 };
+use erly_node_substrate::{GenCallEnvelope, SubstrateEvent, SystemMessage};
+use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node};
 use erly_symbols::{Atom, Pid};
-
-use crate::callback::{CallReply, CastReply, InfoReply};
-use crate::error::GenServerError;
-
-fn gen_cast_atom() -> Atom {
-    Atom::from_utf8(b"$gen_cast").expect("static atom")
-}
 
 fn normal_atom() -> Term {
     Term::Atom(Atom::from_utf8(b"normal").expect("static atom"))
-}
-
-/// Try to decode a `{'$gen_cast', Msg}` envelope.
-fn try_decode_cast(term: &Term) -> Option<Term> {
-    let els = match term {
-        Term::Tuple(e) if e.len() == 2 => e,
-        _ => return None,
-    };
-    match &els[0] {
-        Term::Atom(a) if a == &gen_cast_atom() => {}
-        _ => return None,
-    }
-    Some(els[1].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -42,14 +25,31 @@ fn try_decode_cast(term: &Term) -> Option<Term> {
 /// Implement this trait and call [`spawn_genserver`] to host the process as a
 /// tokio task. The drive loop calls these callbacks for each inbound event.
 ///
-/// # gen_call detection
+/// # Event routing
 ///
-/// Inbound dist `'$gen_call'` messages arrive pre-decoded as
-/// `MailboxEvent::GenCall { envelope }` and route directly to `handle_call`.
-/// For local-delivery paths that arrive as a raw `MailboxEvent::Message`, the
-/// drive loop calls [`decode_gen_call`] to detect `'$gen_call'` envelopes; on
-/// match, `handle_call` is invoked. Non-matching messages fall through to
-/// `handle_cast` (if `{'$gen_cast', _}`) or `handle_info`.
+/// Inbound events are routed through `erly-genserver-core`'s [`classify`]
+/// function onto the appropriate callback:
+///
+/// - `MailboxEvent::GenCall { envelope }` and `SubstrateEvent::GenCall` ->
+///   [`handle_call`](Self::handle_call)
+/// - `{'$gen_cast', Msg}` decoded from `MailboxEvent::Message` ->
+///   [`handle_cast`](Self::handle_cast)
+/// - All other messages (raw term, synthesised `{'EXIT',_,_}`,
+///   `{'DOWN',_,_,_,_}`, `{nodeup,_}`, `{nodedown,_}`) ->
+///   [`handle_info`](Self::handle_info)
+/// - `SubstrateEvent::SysCall` -> [`handle_sys`](Self::handle_sys)
+///
+/// The `decode_gen_call` fallback for raw `MailboxEvent::Message` is dropped:
+/// the node now delivers inbound `'$gen_call'` as the structured
+/// `MailboxEvent::GenCall`, so re-decoding is redundant.
+///
+/// # Killed mailbox
+///
+/// `MailboxEvent::Killed` is intercepted before the `SubstrateEvent::from`
+/// conversion (which would map it to `Exit`). When the mailbox is killed,
+/// `terminate` is called with the real exit reason and the drive loop exits
+/// immediately. This matches OTP's `gen_server` behaviour (gen_server.erl:
+/// 2377-2379: `{'EXIT',Parent,Reason} -> terminate(..., Reason, ...)`).
 ///
 /// # EXIT signals
 ///
@@ -72,8 +72,8 @@ pub trait AsyncGenServer: Send + 'static {
     /// Initialise the server state from `args`.
     ///
     /// Called once before the drive loop starts. Return `Ok(state)` to start
-    /// the loop or `Err(reason)` to abort (the pid is unregistered and the
-    /// task exits).
+    /// the loop or `Err(reason)` to abort (the pid is terminated via
+    /// `terminate_local` and the task exits).
     fn init(args: Term) -> impl Future<Output = Result<Self::State, Term>> + Send
     where
         Self: Sized;
@@ -98,7 +98,8 @@ pub trait AsyncGenServer: Send + 'static {
         Self: Sized;
 
     /// Handle any other inbound message (including EXIT signals converted to
-    /// `{'EXIT', From, Reason}` tuples when `trap_exit` is active).
+    /// `{'EXIT', From, Reason}` tuples when `trap_exit` is active, and
+    /// synthesised `{'DOWN',_,_,_,_}`, `{nodeup,_}`, `{nodedown,_}` tuples).
     fn handle_info(
         state: Self::State,
         msg: Term,
@@ -106,7 +107,25 @@ pub trait AsyncGenServer: Send + 'static {
     where
         Self: Sized;
 
-    /// Called when the server is stopping.
+    /// Handle an inbound `sys`-protocol message.
+    ///
+    /// Default: ignore all sys messages (the peer's `sys:` call times out).
+    /// Override to answer `sys:get_state`, `sys:get_status`, etc. Mirrors the
+    /// blocking [`GenServer::handle_sys`](erly_genserver_core::GenServer::handle_sys)
+    /// default.
+    fn handle_sys(
+        state: Self::State,
+        _message: SystemMessage,
+    ) -> impl Future<Output = SysReply<Self::State>> + Send
+    where
+        Self: Sized,
+    {
+        async { SysReply::Ignore { state } }
+    }
+
+    /// Called when the server is stopping. `reason` is the stop reason
+    /// (e.g., `atom("normal")` for a clean exit, `atom("shutdown")` for a
+    /// supervisor-initiated stop, or any term from a `Stop` reply variant).
     ///
     /// Default: no-op.
     fn terminate(_reason: Term, _state: Self::State) -> impl Future<Output = ()> + Send
@@ -123,12 +142,15 @@ pub trait AsyncGenServer: Send + 'static {
 
 /// Spawn a hosted async gen_server process.
 ///
-/// 1. Allocates a fresh local pid and registers it under `name` atomically via
-///    `Node::spawn_local_named`.
-/// 2. Calls `G::init(init_args)`. On failure, unregisters the name and returns
-///    `Err(GenServerError::InitFailed)`.
+/// 1. Acquires a substrate guard and allocates a fresh local pid, registered
+///    under `name` atomically via `NodeSubstrate::spawn_local_named`.
+/// 2. Calls `G::init(init_args)`. On failure, tears the process down via
+///    `substrate.terminate_local(&pid)` (which unregisters the name AND frees
+///    the mailbox slot, matching OTP's `gen_server:init_it/6`) and returns
+///    `Err(GenServerError::InitFailed)`. A bare `unregister` would leak the
+///    mailbox slot per failed init under a supervisor restart loop.
 /// 3. Spawns the drive loop as a tokio task. The task runs until a `Stop`
-///    callback variant fires or the mailbox channel is closed.
+///    callback variant fires or the mailbox channel is killed or closed.
 ///
 /// # Tokio runtime
 ///
@@ -144,17 +166,25 @@ pub async fn spawn_genserver<G: AsyncGenServer>(
     node: &Node,
     name: Atom,
     init_args: Term,
-) -> Result<Pid, GenServerError> {
-    let options = MailboxOptions {
-        policy: MailboxOverflowPolicy::Unbounded,
-        trap_exit: false,
+) -> Result<Pid, GenServerError<erly_node_tokio::NodeError>> {
+    use erly_node_substrate::{NodeSubstrate, SpawnOptions};
+
+    let options = SpawnOptions { trap_exit: false };
+    let (pid, mailbox) = {
+        let mut sub = node.substrate().await;
+        sub.spawn_local_named(name, options)
+            .map_err(GenServerError::Substrate)?
     };
-    let (pid, mailbox) = node.spawn_local_named(name.clone(), options).await?;
 
     let state = match G::init(init_args).await {
         Ok(s) => s,
         Err(reason) => {
-            let _ = node.unregister_name(name).await;
+            // OTP's gen_server:init_it/6 exits the process on init failure
+            // (gen_server.erl:2249-2272), freeing the mailbox.
+            // `terminate_local` does both unregister + mailbox free; a bare
+            // `unregister` would leak one process slot per failed init.
+            let mut sub = node.substrate().await;
+            sub.terminate_local(&pid);
             return Err(GenServerError::InitFailed { reason });
         }
     };
@@ -171,26 +201,34 @@ pub async fn spawn_genserver<G: AsyncGenServer>(
 // Drive loop internals
 // ---------------------------------------------------------------------------
 
-/// Outcomes from dispatching one mailbox event.
-enum Outcome<S> {
-    Continue(S),
-    Stop {
-        reason: Term,
-        state: S,
-    },
-    Reply {
-        envelope: GenCallEnvelope,
-        reply_term: Term,
-        state: S,
-    },
-    StopWithReply {
-        envelope: GenCallEnvelope,
-        reply_term: Term,
-        reason: Term,
-        state: S,
-    },
-    /// Mailbox killed: `terminate` was already called in `dispatch_event`.
-    Killed,
+/// Async dispatch: route one [`SubstrateEvent`] through the [`AsyncGenServer`]
+/// callbacks into an [`Outcome`].
+///
+/// Mirrors the sync `dispatch_event` in `erly-genserver-core` exactly, with
+/// `.await` on each callback. The routing decision comes from core's [`classify`]
+/// so no routing logic is duplicated here.
+///
+/// Not part of the public API: the convenience driver is spawned internally by
+/// [`spawn_genserver`]. A BYO async loop may call this directly from within the
+/// crate.
+pub(crate) async fn dispatch_async<G: AsyncGenServer>(
+    event: SubstrateEvent,
+    state: G::State,
+) -> Outcome<G::State> {
+    match classify(event) {
+        Dispatch::Call(envelope) => {
+            let reply_envelope = envelope.clone();
+            outcome_from_call_reply(G::handle_call(state, envelope).await, reply_envelope)
+        }
+        Dispatch::Cast(msg) => outcome_from_cast_reply(G::handle_cast(state, msg).await),
+        Dispatch::Info(msg) => outcome_from_info_reply(G::handle_info(state, msg).await),
+        Dispatch::Sys {
+            from_pid,
+            tag,
+            message,
+        } => outcome_from_sys_reply(G::handle_sys(state, message).await, from_pid, tag),
+        Dispatch::Ignore => Outcome::Continue(state),
+    }
 }
 
 async fn run_drive_loop<G: AsyncGenServer>(
@@ -199,161 +237,43 @@ async fn run_drive_loop<G: AsyncGenServer>(
     mut state: G::State,
 ) {
     loop {
-        let event = match mailbox.recv().await {
-            Ok(ev) => ev,
+        // Intercept Killed BEFORE the From<MailboxEvent> conversion.
+        // A killed mailbox is DEAD -- terminate with the real exit reason and
+        // exit the loop. Routing it through SubstrateEvent::from would map
+        // Killed -> Exit and send it to handle_info on a dead mailbox.
+        // OTP gen_server.erl:2377-2379:
+        //   `{'EXIT',Parent,Reason} -> terminate(..., Reason, ...)`
+        let substrate_event = match mailbox.recv().await {
+            Ok(MailboxEvent::Killed { reason, .. }) => {
+                G::terminate(reason, state).await;
+                return;
+            }
+            Ok(ev) => SubstrateEvent::from(ev),
             Err(_closed) => {
                 G::terminate(normal_atom(), state).await;
                 return;
             }
         };
 
-        let outcome = dispatch_event::<G>(event, state).await;
-        match outcome {
-            Outcome::Continue(next) => {
-                state = next;
-            }
-            Outcome::Stop { reason, state: s } => {
-                G::terminate(reason, s).await;
-                return;
-            }
-            Outcome::Reply {
-                envelope,
-                reply_term,
-                state: next,
+        let outcome = dispatch_async::<G>(substrate_event, state).await;
+
+        // Apply via a transient substrate guard; apply_outcome is sync.
+        // Acquire and drop the guard inside a block -- never hold it across
+        // an await.
+        let applied = {
+            let mut sub = node.substrate().await;
+            apply_outcome(&mut sub, outcome)
+        };
+
+        match applied {
+            ApplyResult::Continue(next) => state = next,
+            ApplyResult::Stop {
+                reason,
+                state: stopped,
             } => {
-                let _ = node.reply_gen_call(&envelope, reply_term).await;
-                state = next;
-            }
-            Outcome::StopWithReply {
-                envelope,
-                reply_term,
-                reason,
-                state: s,
-            } => {
-                let _ = node.reply_gen_call(&envelope, reply_term).await;
-                G::terminate(reason, s).await;
-                return;
-            }
-            Outcome::Killed => {
-                // terminate was already called in dispatch_event.
+                G::terminate(reason, stopped).await;
                 return;
             }
         }
-    }
-}
-
-async fn dispatch_event<G: AsyncGenServer>(
-    event: MailboxEvent,
-    state: G::State,
-) -> Outcome<G::State> {
-    match event {
-        MailboxEvent::Message(term) => {
-            // Check for gen_call first.
-            if let Some(envelope) = decode_gen_call(&term) {
-                let reply_envelope = envelope.clone();
-                match G::handle_call(state, envelope).await {
-                    CallReply::Reply { reply_term, state } => Outcome::Reply {
-                        envelope: reply_envelope,
-                        reply_term,
-                        state,
-                    },
-                    CallReply::Defer { envelope: _, state } => Outcome::Continue(state),
-                    CallReply::Stop {
-                        reply_term,
-                        reason,
-                        state,
-                    } => Outcome::StopWithReply {
-                        envelope: reply_envelope,
-                        reply_term,
-                        reason,
-                        state,
-                    },
-                }
-            } else if let Some(cast_msg) = try_decode_cast(&term) {
-                match G::handle_cast(state, cast_msg).await {
-                    CastReply::Continue { state } => Outcome::Continue(state),
-                    CastReply::Stop { reason, state } => Outcome::Stop { reason, state },
-                }
-            } else {
-                handle_info_to_outcome::<G>(state, term).await
-            }
-        }
-
-        MailboxEvent::Exit { from, reason } => {
-            // Deliver as {'EXIT', From, Reason} to handle_info.
-            let msg = Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(b"EXIT").expect("static")),
-                Term::Pid(from),
-                reason,
-            ]);
-            handle_info_to_outcome::<G>(state, msg).await
-        }
-
-        MailboxEvent::Killed { from: _, reason } => {
-            // The mailbox was killed externally. Call terminate immediately;
-            // the outer loop receives Killed and exits without a second call.
-            G::terminate(reason, state).await;
-            Outcome::Killed
-        }
-
-        MailboxEvent::MonitorDown {
-            ref_,
-            target,
-            reason,
-        } => {
-            // Surface as the canonical OTP shape
-            // `{'DOWN', MonitorRef, Type, Object, Reason}` per
-            // `erlang.erl:4546-4560`. `target` is already the `Object`
-            // term built at the node layer (`Pid` for pid monitors,
-            // `{Name, Node}` for named monitors). Type is always
-            // `process` at v0.1.
-            let msg = Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(b"DOWN").expect("static")),
-                Term::Reference(ref_),
-                Term::Atom(Atom::from_utf8(b"process").expect("static")),
-                target,
-                reason,
-            ]);
-            handle_info_to_outcome::<G>(state, msg).await
-        }
-
-        MailboxEvent::GenCall { envelope } => {
-            // The node decoded the gen_call envelope before mailbox delivery.
-            // Route directly to handle_call without re-decoding.
-            let reply_envelope = envelope.clone();
-            match G::handle_call(state, envelope).await {
-                CallReply::Reply { reply_term, state } => Outcome::Reply {
-                    envelope: reply_envelope,
-                    reply_term,
-                    state,
-                },
-                CallReply::Defer { envelope: _, state } => Outcome::Continue(state),
-                CallReply::Stop {
-                    reply_term,
-                    reason,
-                    state,
-                } => Outcome::StopWithReply {
-                    envelope: reply_envelope,
-                    reply_term,
-                    reason,
-                    state,
-                },
-            }
-        }
-
-        // SysCall: sys-protocol message handling is deferred for the tokio
-        // genserver (the blocking genserver has handle_sys; adding the same
-        // to AsyncGenServer is follow-on work). Drop silently for now.
-        MailboxEvent::SysCall { .. } => Outcome::Continue(state),
-    }
-}
-
-async fn handle_info_to_outcome<G: AsyncGenServer>(
-    state: G::State,
-    msg: Term,
-) -> Outcome<G::State> {
-    match G::handle_info(state, msg).await {
-        InfoReply::Continue { state } => Outcome::Continue(state),
-        InfoReply::Stop { reason, state } => Outcome::Stop { reason, state },
     }
 }

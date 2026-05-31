@@ -1516,9 +1516,10 @@ name = "erly-genserver-tokio"
 version = "0.0.0"
 dependencies = [
  "erly-etf",
+ "erly-genserver-core",
+ "erly-node-substrate",
  "erly-node-tokio",
  "erly-symbols",
- "thiserror",
  "tokio",
 ]
 

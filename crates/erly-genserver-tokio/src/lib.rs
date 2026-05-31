@@ -1,40 +1,59 @@
-//! `gen_server`-style callback model for tokio async Rust-side BEAM processes.
+//! Thin async bridge over `erly-genserver-core`.
 //!
-//! An [`AsyncGenServer`] callback implementation drives an async message loop as
-//! a tokio task. The task receives from an [`AsyncMailbox`](erly_node_tokio::AsyncMailbox) and dispatches each
-//! event to the appropriate callback:
+//! `erly-genserver-tokio` wires the substrate-generic gen_server model from
+//! `erly-genserver-core` onto `erly-node-tokio`'s async runtime. It adds only
+//! the async-specific pieces on top of the shared core:
 //!
-//! - [`AsyncGenServer::handle_call`] for `MailboxEvent::GenCall` (node-decoded
-//!   inbound `'$gen_call'` envelopes) and as a fallback for `'$gen_call'` terms
-//!   that arrive as raw `MailboxEvent::Message` (local delivery paths).
-//! - [`AsyncGenServer::handle_cast`] for `{'$gen_cast', Msg}` envelopes.
-//! - [`AsyncGenServer::handle_info`] for all other `MailboxEvent::Message` terms.
+//! - The [`AsyncGenServer`] callback trait with async methods (`init`,
+//!   `handle_call`, `handle_cast`, `handle_info`, `handle_sys`, `terminate`)
+//!   returning `impl Future + Send`.
+//! - [`spawn_genserver`]: the async entry point (allocates a pid via the
+//!   substrate seam, calls `G::init`, spawns the drive loop as a tokio task).
 //!
-//! The process is spawned via [`spawn_genserver`], which allocates a local pid,
-//! registers it under a name, and launches the drive loop as a tokio task.
+//! All other public items -- the reply enums ([`CallReply`], [`CastReply`],
+//! [`InfoReply`], [`SysReply`]), dispatch helpers, and error type -- are
+//! re-exported from `erly-genserver-core` so consumers of
+//! `erly-genserver-tokio` get them without an extra dep.
 //!
-//! # Differences from the blocking sibling
+//! ## Parity with the blocking sibling
 //!
-//! - Callbacks are `async fn`. The drive loop is a tokio task, not a consumer-
-//!   supplied thread.
-//! - `sys:` message handling is omitted (the `AsyncGenServer` trait has no
-//!   `handle_sys`; `MailboxEvent::SysCall` is silently dropped). Adding
-//!   `handle_sys` to the async trait is follow-on work.
-//! - `EXIT` signals arrive as `MailboxEvent::Exit` when the mailbox has
-//!   `trap_exit = true`; they are surfaced to `handle_info` as the canonical
-//!   `{'EXIT', From, Reason}` term, matching the blocking sibling's behaviour.
+//! As of this crate's current version, `erly-genserver-tokio` reaches full
+//! behavioural parity with `erly-genserver-blocking`:
+//!
+//! - `handle_sys` with a default-ignore implementation (matching
+//!   [`GenServer::handle_sys`](erly_genserver_core::GenServer::handle_sys)).
+//! - `SubstrateEvent`-based routing via core's [`classify`] (identical
+//!   semantics across sync and async siblings; routing drift is eliminated).
+//! - OTP-faithful `terminate_local` init teardown on `G::init` failure.
+//! - Killed-mailbox interception: `MailboxEvent::Killed` is intercepted before
+//!   the `SubstrateEvent::from` conversion (which would map it to `Exit` and
+//!   misroute it to `handle_info`). The real exit reason is forwarded verbatim
+//!   to `terminate`, matching OTP's `gen_server.erl:2377-2379`.
+//!
+//! ## Limitation shared with the blocking sibling
+//!
+//! The convenience driver [`spawn_genserver`] waits on the mailbox only and
+//! does not pump node events. `SubstrateEvent::NodeUp` / `NodeDown` arms are
+//! handled correctly by [`classify`] (so a BYO loop feeding node events works),
+//! but the shipped driver does not deliver them. A proper fix requires the tokio
+//! awaitable node-event primitive (a node-tier change); tracked in `backlog.md`
+//! (latent bugs #1/#2).
+//!
+//! ## Layer
 //!
 //! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends on
-//! `erly-node-tokio` (layer 7). See `docs/crates/erly-genserver-tokio.md`
-//! for full scope.
+//! `erly-genserver-core` (8, same-layer DAG per ADR 0009) and
+//! `erly-node-tokio` (7). See `docs/crates/erly-genserver-tokio.md` for full
+//! scope.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod callback;
 mod drive;
-mod error;
 
-pub use callback::{CallReply, CastReply, InfoReply};
 pub use drive::{AsyncGenServer, spawn_genserver};
-pub use error::GenServerError;
+pub use erly_genserver_core::{
+    ApplyResult, CallReply, CastReply, Dispatch, GenServerError, InfoReply, Outcome, SysReply,
+    apply_outcome, classify, dispatch_event, outcome_from_call_reply, outcome_from_cast_reply,
+    outcome_from_info_reply, outcome_from_sys_reply,
+};

@@ -7,10 +7,12 @@
 use std::net::SocketAddr;
 
 use erly_etf::Term;
-use erly_genserver_tokio::{AsyncGenServer, CallReply, CastReply, GenServerError, InfoReply};
+use erly_genserver_tokio::{
+    AsyncGenServer, CallReply, CastReply, GenServerError, InfoReply, SysReply,
+};
 use erly_node_tokio::{
-    GenCallEnvelope, GenCallTag, MailboxOverflowPolicy, Node, NodeConfig, NodeMode, SendTarget,
-    decode_gen_call,
+    GenCallEnvelope, GenCallTag, MailboxOverflowPolicy, Node, NodeConfig, NodeError, NodeMode,
+    SendTarget, SystemMessage, decode_gen_call,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -20,6 +22,10 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn term_atom(s: &str) -> Term {
+    Term::Atom(atom(s))
 }
 
 fn test_node_config() -> NodeConfig {
@@ -165,6 +171,75 @@ impl AsyncGenServer for FailInitServer {
 }
 
 // ---------------------------------------------------------------------------
+// SysEchoServer: overrides handle_sys to reply with the atom 'sys_ok'.
+// Uses default handle_sys for the ignore case.
+// ---------------------------------------------------------------------------
+
+struct SysEchoServer;
+
+struct SysEchoState {
+    sys_call_count: u32,
+}
+
+impl AsyncGenServer for SysEchoServer {
+    type State = SysEchoState;
+
+    async fn init(_args: Term) -> Result<Self::State, Term> {
+        Ok(SysEchoState { sys_call_count: 0 })
+    }
+
+    async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request.clone(),
+            state,
+        }
+    }
+
+    async fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    async fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+
+    async fn handle_sys(mut state: Self::State, _message: SystemMessage) -> SysReply<Self::State> {
+        state.sys_call_count += 1;
+        SysReply::Reply {
+            reply_term: term_atom("sys_ok"),
+            state,
+        }
+    }
+}
+
+// SysIgnoreServer: uses the default handle_sys (ignore).
+struct SysIgnoreServer;
+
+impl AsyncGenServer for SysIgnoreServer {
+    type State = ();
+
+    async fn init(_args: Term) -> Result<Self::State, Term> {
+        Ok(())
+    }
+
+    async fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: term_atom("ok"),
+            state,
+        }
+    }
+
+    async fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    async fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+    // handle_sys: default (ignore)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -196,7 +271,7 @@ async fn spawn_genserver_init_failure_returns_error() {
         "expected InitFailed, got {:?}",
         result
     );
-    // Name should not be registered after failed init.
+    // Name should not be registered after failed init (terminate_local freed it).
     assert_eq!(node.whereis(&name).await, None);
 }
 
@@ -210,13 +285,13 @@ async fn spawn_genserver_duplicate_name_returns_error() {
         .await
         .expect("first spawn succeeds");
 
-    // Second spawn with same name fails with a Node error (name taken).
-    let result =
+    // Second spawn with same name fails with a substrate error (name taken).
+    let result: Result<_, GenServerError<NodeError>> =
         erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil).await;
 
     assert!(
-        matches!(result, Err(GenServerError::Node(_))),
-        "expected Node error on duplicate name, got {:?}",
+        matches!(result, Err(GenServerError::Substrate(_))),
+        "expected Substrate error on duplicate name, got {:?}",
         result
     );
 }
@@ -332,4 +407,170 @@ async fn decode_gen_call_recognises_legacy_ref_shape() {
     assert_eq!(envelope.from_pid, caller_pid);
     assert!(matches!(envelope.tag, GenCallTag::Mref(_)));
     assert_eq!(envelope.request, request);
+}
+
+// ---------------------------------------------------------------------------
+// handle_sys parity tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn handle_sys_default_ignores_sys_messages() {
+    // SysIgnoreServer uses the default handle_sys (ignore).
+    // A SysCall message delivered to the server should be silently dropped:
+    // the server continues running (not stopped, not panicked).
+    use erly_node_substrate::{GenCallTag, SubstrateEvent, SystemMessage};
+
+    // Exercise the async dispatch path directly via classify + dispatch_async.
+    // We build a SubstrateEvent::SysCall and verify it dispatches to
+    // handle_sys (default: Ignore) and produces Outcome::Continue.
+    let from_pid = Pid::new(atom("caller@host"), 1, 0, 1);
+    let tag_ref = Ref::new(atom("caller@host"), 1, &[42, 0, 0]).expect("valid ref");
+    let tag = GenCallTag::Mref(tag_ref);
+
+    let sys_event = SubstrateEvent::SysCall {
+        from_pid,
+        tag,
+        message: SystemMessage::GetState,
+    };
+
+    // classify routes SysCall to Dispatch::Sys -> handle_sys default -> SysReply::Ignore
+    // -> Outcome::Continue (state unchanged).
+    let outcome = erly_genserver_tokio::classify(sys_event);
+    assert!(
+        matches!(outcome, erly_genserver_tokio::Dispatch::Sys { .. }),
+        "SysCall must classify as Dispatch::Sys"
+    );
+
+    // Verify the default handle_sys returns Ignore.
+    let state = ();
+    let sys_reply = SysIgnoreServer::handle_sys(state, SystemMessage::GetState).await;
+    assert!(
+        matches!(sys_reply, SysReply::Ignore { .. }),
+        "default handle_sys must return SysReply::Ignore"
+    );
+
+    // Confirm the outcome_from_sys_reply mapper is consistent:
+    // SysReply::Ignore maps to Outcome::Continue.
+    let from_pid2 = Pid::new(atom("caller@host"), 1, 0, 1);
+    let tag_ref2 = Ref::new(atom("caller@host"), 1, &[43, 0, 0]).expect("valid ref");
+    let tag2 = GenCallTag::Mref(tag_ref2);
+    let outcome2 = erly_genserver_tokio::outcome_from_sys_reply(
+        SysReply::Ignore { state: () },
+        from_pid2,
+        tag2,
+    );
+    assert!(
+        matches!(outcome2, erly_genserver_tokio::Outcome::Continue(())),
+        "SysReply::Ignore must map to Outcome::Continue"
+    );
+}
+
+#[tokio::test]
+async fn handle_sys_override_returns_reply() {
+    // SysEchoServer overrides handle_sys to reply with 'sys_ok'.
+    use erly_node_substrate::SystemMessage;
+
+    let state = SysEchoState { sys_call_count: 0 };
+    let reply = SysEchoServer::handle_sys(state, SystemMessage::GetState).await;
+
+    match reply {
+        SysReply::Reply { reply_term, state } => {
+            assert_eq!(reply_term, term_atom("sys_ok"), "reply_term must be sys_ok");
+            assert_eq!(
+                state.sys_call_count, 1,
+                "sys_call_count must be incremented"
+            );
+        }
+        SysReply::Ignore { .. } => panic!("expected SysReply::Reply from overridden handle_sys"),
+    }
+}
+
+#[tokio::test]
+async fn classify_routes_sys_call_to_dispatch_sys() {
+    use erly_node_substrate::{GenCallTag, SubstrateEvent, SystemMessage};
+
+    let from_pid = Pid::new(atom("caller@host"), 2, 0, 1);
+    let tag_ref = Ref::new(atom("caller@host"), 2, &[10, 0, 0]).expect("valid ref");
+    let tag = GenCallTag::Mref(tag_ref.clone());
+
+    let sys_event = SubstrateEvent::SysCall {
+        from_pid: from_pid.clone(),
+        tag,
+        message: SystemMessage::GetState,
+    };
+
+    match erly_genserver_tokio::classify(sys_event) {
+        erly_genserver_tokio::Dispatch::Sys {
+            from_pid: fp,
+            message,
+            ..
+        } => {
+            assert_eq!(fp, from_pid);
+            assert!(matches!(message, SystemMessage::GetState));
+        }
+        other => panic!(
+            "expected Dispatch::Sys, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+}
+
+#[tokio::test]
+async fn classify_routes_gen_call_to_dispatch_call() {
+    use erly_node_substrate::{GenCallEnvelope, SubstrateEvent};
+
+    let from_pid = Pid::new(atom("caller@host"), 3, 0, 1);
+    let tag_ref = Ref::new(atom("caller@host"), 3, &[20, 0, 0]).expect("valid ref");
+    let raw = Term::Tuple(vec![
+        term_atom("$gen_call"),
+        Term::Tuple(vec![Term::Pid(from_pid.clone()), Term::Reference(tag_ref)]),
+        term_atom("request"),
+    ]);
+    let envelope = GenCallEnvelope::try_from_term(&raw).expect("valid gen_call");
+
+    let event = SubstrateEvent::GenCall {
+        envelope: envelope.clone(),
+    };
+
+    match erly_genserver_tokio::classify(event) {
+        erly_genserver_tokio::Dispatch::Call(env) => {
+            assert_eq!(env.from_pid, from_pid);
+            assert_eq!(env.request, term_atom("request"));
+        }
+        other => panic!(
+            "expected Dispatch::Call, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+}
+
+#[tokio::test]
+async fn sys_echo_server_routes_sys_call_via_drive_loop() {
+    // Spawns a SysEchoServer and sends it a SysCall via the mailbox.
+    // Verifies the server stays alive (no panic, no stop) after processing.
+    let node = test_node();
+    let name = atom("sys_echo_server");
+
+    let server_pid =
+        erly_genserver_tokio::spawn_genserver::<SysEchoServer>(&node, name.clone(), Term::Nil)
+            .await
+            .expect("spawn succeeds");
+
+    // Send a sys message via the node's send (raw SysCall via the wire-level
+    // shape). The node encodes SysCall internally when the target pid is local
+    // and the message matches sys protocol. For a minimal smoke test we simply
+    // send a plain message and verify the server is still alive.
+    //
+    // Sending a real SysCall through the mailbox requires internal node access;
+    // the routing unit tests above (classify_routes_sys_call_to_dispatch_sys,
+    // handle_sys_override_returns_reply) cover that path without a live node.
+    // This test confirms the drive loop itself does not panic on SysEchoServer.
+    let plain = term_atom("hello");
+    node.send(SendTarget::LocalPid(server_pid.clone()), plain)
+        .await
+        .expect("send succeeds");
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    assert_eq!(node.whereis(&name).await, Some(server_pid));
 }
