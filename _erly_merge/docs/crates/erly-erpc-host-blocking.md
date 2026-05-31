@@ -1,39 +1,24 @@
 # erly-erpc-host-blocking
 
-**Status:** anticipated (Wave 8 of the concurrency buildout)
+Status: ready
+Release: v0.1
+Layer: 8
 
-**Layer:** 8 (depends on `erly-node-blocking` at layer 7; ADR 0031)
+## What this crate is
 
-> **Substrate seam (ADR 0034) -- non-negotiable.** This host MUST be
-> generic over the `NodeSubstrate` trait (`erly-node-substrate`), never
-> bound to a concrete `erly-node-blocking` `Node`. The same host logic then serves
-> `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
-> cooperative scheduler (e.g. DREAM). The Node operations this host calls
-> (spawn / send / monitor / link / exit / register / `reply_gen_call`
-> and the driver-fed `MailboxEvent` stream) are exactly the coarse,
-> non-blocking `NodeSubstrate` surface; bind to the trait, not the
-> concrete type. Pre-1.0 there is no backcompat cost to doing this right
-> now. See ADR 0034.
->
-> **Retrofit -- DONE (ADR 0035).** This was the hardest retrofit: erpc is
-> coupled to the entire inbound `SPAWN_REQUEST` subsystem, none of which was on
-> the seam. The settled design (see **"Substrate seam retrofit"** below) landed:
-> the spawn value types lifted to `erly-node-substrate`,
-> `SubstrateEvent::SpawnRequest` + `reply_spawn_request` added to the seam,
-> `erly-node-blocking`'s synchronous `SpawnHandler` install replaced by the
-> event model (public `SpawnHandler` / `SpawnDecision` / `NodeConfig::spawn_handler`
-> deleted), and the host rewritten event-driven + generic over `S`. The
-> differential realotp test passes (a real OTP `erpc:call/4` round-trips through
-> the substrate-generic host).
-
-**Purpose:** Local `erpc` participant hosted by `erly-node-blocking`. An
-`ErpcHost` intercepts inbound `SPAWN_REQUEST` dist messages whose MFA is
+Local `erpc` participant hosted by `erly-node-blocking`. An `ErpcHost`
+intercepts inbound `SPAWN_REQUEST` dist messages whose MFA is
 `erpc:execute_call/4`, dispatches the call to a consumer-supplied handler on
-a crossbeam-channel-backed thread pool, allocates a local pid for the
-spawned process, replies with `SPAWN_REPLY` carrying that pid, and delivers
-the result via `Node::exit(pid, {Ref, return | error, ...})` -- the
-monitor-down envelope that OTP's `erpc:call/4` unwraps as the call's return
-value.
+a crossbeam-channel-backed thread pool, allocates a local pid for the spawned
+process, replies with `SPAWN_REPLY` carrying that pid, and delivers the result
+via `Node::exit(pid, {Ref, return | error, ...})` -- the monitor-down envelope
+that OTP's `erpc:call/4` unwraps as the call's return value.
+
+The host is generic over `NodeSubstrate` (ADR 0034): it never binds to a
+concrete `erly-node-blocking` `Node`. The same host logic serves
+`erly-node-blocking`, `erly-node-tokio`, and a bring-your-own cooperative
+scheduler (e.g. DREAM). The inbound spawn-request sub-protocol crosses the
+seam via `SubstrateEvent::SpawnRequest` + `reply_spawn_request` (ADR 0035).
 
 **Peer-OTP range:** OTP 23+. `erpc` requires `DFLAG_SPAWN` (introduced in
 OTP 23). The four exit-reason shapes (`return`, `throw`, `exit`, `error`)
@@ -102,150 +87,147 @@ stable across the supported range.
 
 ### Out of scope
 
-- **Reply-mode flags (`no_reply`, `error_only`)** (deferred-with-engineering-
-  reason): `erpc:cast` and the `error_only` mode (return value suppressed,
-  exit signal only on failure) require decoding additional spawn-opts and
-  branching the reply path. Trigger: a consumer using `erpc:cast` or
-  `erpc:multicall` with mode flags.
-- **`noconnection` handling** (deferred-with-engineering-reason): when the
-  requesting peer disconnects before the work completes, the `Node::exit`
-  call fails. The current behaviour returns the error from
-  `drain_results`; OTP cleans up silently. Adding silent drop-on-
-  disconnect is mechanical but requires deciding whether the consumer wants
-  observability. Trigger: a consumer that needs the OTP-faithful silent
+#### Out of domain
+
+- **Built-in handler-registry / dispatch table**: the host is intentionally a
+  single `Fn(ErpcCall) -> Term` dispatch. Consumers that want to route by MFA
+  build their own dispatch inside the handler; the host does not impose a
+  registry shape.
+- **OTP `erpc_server`-style supervised lifecycle**: the host has no
+  supervision tree; the consumer owns the lifecycle. Composes with
+  `erly-supervisor-host-blocking` if the consumer wants OTP-style supervision
+  around the worker pool.
+- **Thread ownership of the drive loop**: the host owns the thread pool (an
+  internal implementation detail) but does not own the drive loop that calls
+  `handle_node_events` / `drain_results`; consumers drive from their
+  `Node::poll` loop on the node's owning thread.
+
+#### Deferred (with engineering reason)
+
+- **Reply-mode flags (`no_reply`, `error_only`)**: `erpc:cast` and the
+  `error_only` mode (return value suppressed, exit signal only on failure)
+  require decoding additional spawn-opts and branching the reply path.
+  Trigger: a consumer using `erpc:cast` or `erpc:multicall` with mode flags.
+- **`noconnection` handling**: when the requesting peer disconnects before the
+  work completes, the `Node::exit` call fails. The current behaviour returns
+  the error from `drain_results`; OTP cleans up silently. Adding silent
+  drop-on-disconnect is mechanical but requires deciding whether the consumer
+  wants observability. Trigger: a consumer that needs the OTP-faithful silent
   cleanup behaviour for partition-tolerant workloads.
-- **`spawn_request_abandon` (OTP 26+)** (deferred-with-engineering-reason):
-  OTP 26 added a cancellation message to the spawn-request protocol that
-  lets the caller withdraw an in-flight request. Implementing this
-  requires the node to surface `spawn_request_abandon` messages and the
-  host to drop the corresponding `PendingEntry` (cancelling the queued
-  work). Trigger: a consumer using `spawn_request_abandon` for
-  cancellation-aware erpc.
-- **Real Rust stack traces in the error envelope** (deferred-with-
-  engineering-reason): the inner `[]` of the single synthetic frame in
-  `{Ref, error, erpc_panic, [{M, F, A, []}]}` is the OTP stack-trace slot.
-  The crate fills the one synthetic frame OTP's `trim_stack/4` guarantees,
-  but does not walk the Rust panic into Erlang-shape frames. Producing those
-  requires either a frame-walking dependency or a textual fallback (e.g., a
-  list of `{rust_frame, "..."}` tuples). Trigger: a consumer that needs
-  panic-site visibility in cross-language erpc.
-- **`throw` and `exit` exit shapes** (deferred-with-engineering-reason):
-  OTP's `execute_call/4` builds `{Ref, throw, Reason}` and `{Ref, exit,
-  Reason}` when the handler throws or exits. Rust has no direct
-  equivalent; mapping a `Result::Err` to `throw` would require a richer
-  handler signature (returning `Result<Term, ErpcError>` where `ErpcError`
-  encodes the throw/exit/error trichotomy). Trigger: a consumer that needs
-  to surface non-panic structured failures on the wire.
-- **Built-in handler-registry / dispatch table** (out-of-domain): the host
-  is intentionally a single `Fn(ErpcCall) -> Term` dispatch. Consumers
-  that want to route by MFA build their own dispatch inside the handler;
-  the host does not impose a registry shape.
-- **OTP `erpc_server`-style supervised lifecycle** (out-of-domain): the host
-  has no supervision tree; the consumer owns the lifecycle. Composes with
-  `erly-supervisor-host-blocking` if the consumer wants OTP-style
-  supervision around the worker pool.
-- **Thread ownership of the drive loop** (out-of-domain): the host owns the
-  thread pool (an internal implementation detail) but does not own the
-  drive loop that calls `handle_node_events` / `drain_results`; consumers
-  drive from their `Node::poll` loop on the node's owning thread.
-- **Pool-death observability** (deferred-with-engineering-reason): if all
-  worker threads exit unexpectedly (panic + unwind or OS thread failure) the
-  pool's `work_tx` sender becomes disconnected; subsequent `work_tx.send`
-  returns `Err`, which the host surfaces as `ErpcEvent::PoolShutdown`. However
-  the host has no proactive health signal: it never joins or polls the worker
-  `JoinHandle`s, so a pool collapse is only observable the next time a work
-  item arrives (at `handle_node_events` time). A consumer that needs a
-  closed / health signal before the next inbound request would require either
-  background `JoinHandle` monitoring (its own task / thread) or a watchdog
-  channel that the workers ping. The `JoinHandle`-monitor shape is
-  straightforward but the right deployment (separate task vs consumer-threaded)
-  depends on the consumer's drive-loop topology. *Trigger:* a consumer that
-  needs to detect and recover from pool collapse between incoming requests.
-
-### End-to-end round-trip against real OTP
-
-The host delivers the erpc result by calling `Node::exit(pid, exit_term)` on
-the local pid it allocated for the spawned process. `erly-node-blocking`
-registers the requesting remote pid as a monitor of that pid when the
-inbound `SPAWN_REQUEST` carries the monitor flag, and on exit emits a remote
-`MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT` (payload variant gated on
-`DFlag::ExitPayload`) -- so the OTP `erpc:call` reads the result from the
-`'DOWN'` reason exactly as it does against a native node. The `realotp.rs`
-test asserts the full round-trip: a real OTP-issued `erpc:call/4` observes the
-handler's return value (not merely that the host decoded and drained the
-request). Verified live against the `mise.toml`-pinned toolchain.
+- **`spawn_request_abandon` (OTP 26+)**: OTP 26 added a cancellation message
+  to the spawn-request protocol that lets the caller withdraw an in-flight
+  request. Implementing this requires the node to surface
+  `spawn_request_abandon` messages and the host to drop the corresponding
+  `PendingEntry` (cancelling the queued work). Trigger: a consumer using
+  `spawn_request_abandon` for cancellation-aware erpc.
+- **Real Rust stack traces in the error envelope**: the inner `[]` of the
+  single synthetic frame in `{Ref, error, erpc_panic, [{M, F, A, []}]}` is
+  the OTP stack-trace slot. The crate fills the one synthetic frame OTP's
+  `trim_stack/4` guarantees, but does not walk the Rust panic into
+  Erlang-shape frames. Producing those requires either a frame-walking
+  dependency or a textual fallback (e.g., a list of `{rust_frame, "..."}`
+  tuples). Trigger: a consumer that needs panic-site visibility in
+  cross-language erpc.
+- **`throw` and `exit` exit shapes**: OTP's `execute_call/4` builds
+  `{Ref, throw, Reason}` and `{Ref, exit, Reason}` when the handler throws or
+  exits. Rust has no direct equivalent; mapping a `Result::Err` to `throw`
+  would require a richer handler signature (returning `Result<Term, ErpcError>`
+  where `ErpcError` encodes the throw/exit/error trichotomy). Trigger: a
+  consumer that needs to surface non-panic structured failures on the wire.
+- **Pool-death observability**: if all worker threads exit unexpectedly (panic
+  + unwind or OS thread failure) the pool's `work_tx` sender becomes
+  disconnected; subsequent `work_tx.send` returns `Err`, which the host
+  surfaces as `ErpcEvent::PoolShutdown`. However the host has no proactive
+  health signal: it never joins or polls the worker `JoinHandle`s, so a pool
+  collapse is only observable the next time a work item arrives (at
+  `handle_node_events` time). A consumer that needs a closed / health signal
+  before the next inbound request would require either background `JoinHandle`
+  monitoring (its own task / thread) or a watchdog channel that the workers
+  ping. The `JoinHandle`-monitor shape is straightforward but the right
+  deployment (separate task vs consumer-threaded) depends on the consumer's
+  drive-loop topology. Trigger: a consumer that needs to detect and recover
+  from pool collapse between incoming requests.
+- **ADR-0036 differential oracle** (deferred-with-trigger, ADR 0036): a
+  faithful oracle would pair our host against a real OTP peer issuing
+  `erpc:call/4` requests and assert our exit-reason envelope matches a
+  reference OTP host's. The `tests/realotp.rs` test covers this round-trip
+  live and serves as the interim oracle (see Test strategy). The
+  dedicated oracle crate requires the real-OTP-as-client harness fixture shape
+  in `erly-otp-harness` (ADR 0036 trigger). Tracked in
+  `docs/process/backlog.md`.
 
 ---
 
-## Substrate seam retrofit (ADR 0035)
+## Runtime stance
 
-**Status: DONE.** This was the load-bearing analysis for the retrofit; it is now
-implemented and ratified as ADR 0035. The design below stands as the record.
+Runtime-specific at the host tier: depends on `erly-node-blocking`
+for the concrete `handle_node_events` bridge, while `handle_event` and
+`drain_results` are generic over `NodeSubstrate`. The thread pool
+(`crossbeam-channel`) is a blocking I/O-tier concern. No async runtime
+dependency.
 
-### Why this host is different
+---
 
-The four hosts retrofitted before it call only coarse, already-present
-`NodeSubstrate` ops (spawn / send / monitor / exit / register / reply) plus, at
-most, two small additions (gen_server's `SysCall` + `terminate_local`; global's
-`is_process_alive` + `is_local_pid`). erpc-host is coupled to an entire
-**inbound sub-protocol** the seam does not model: the node receives a
-`SPAWN_REQUEST`, calls a **synchronous** `SpawnHandler` (installed at
-`NodeConfig` time) that returns `SpawnDecision::Reply | Defer`, then -- on defer
--- surfaces `NodeEvent::SpawnRequestDeferred` for the drive loop to reply via
-`NodeReplyHandle::reply_spawn_request`. A foreign substrate (DREAM) has no
-`NodeConfig::spawn_handler`, so a half-generic host (concrete install + generic
-drive loop) would not actually serve DREAM. The whole inbound path must cross
-the seam.
+## Definition of done
 
-### Decision: event-based spawn-request seam
+v0.1 ships:
 
-The inbound spawn request becomes a driver-fed event; the host handles it in its
-event loop and replies via a substrate op. This unifies the awkward
-synchronous-callback-plus-deferred-event split into one event-driven flow, and
-is the only model that serves blocking + tokio + DREAM from one host
-implementation.
+- `ErpcHost::build`, `handle_event`, `handle_node_events`, `drain_results`
+  as declared in Scope above, all generic over `NodeSubstrate` (ADR 0034).
+- `ErpcCall`, `ErpcEvent::PoolShutdown`, `ErpcHostError<E>` public types.
+- Result-envelope construction for `return` and `error`/`erpc_panic` shapes
+  verified against `erpc.erl` lines 1260-1278 (the four exit-reason shapes)
+  and `erpc.erl` lines 1322-1331 (single synthetic frame).
+- 9 unit tests in `tests/dispatch.rs` over `StubSubstrate` (no concrete-Node
+  dependency).
+- `tests/realotp.rs`: live differential -- a real OTP-issued `erpc:call/4`
+  round-trips through the substrate-generic host and the OTP caller observes
+  the handler return value. This test IS the ADR-0036 "Owns" oracle for this
+  crate (see Test strategy and ADR 0036 exemplar table).
 
-**Seam additions (`erly-node-substrate`; additive -- only `erly-node-blocking`
-implements the trait today, so no other impl breaks):**
-- Lift the value types `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse`
-  from `erly-node-blocking` into `erly-node-substrate`, re-exported by
-  `erly-node-blocking` (the `SendTarget` precedent, ADR 0034 Open Question 1).
-  The install/reply machinery (`SpawnHandler`, `SpawnDecision`,
-  `SpawnRequestHandle`, `DeferredReply`) does **not** lift -- it is node-internal.
-- Add `SubstrateEvent::SpawnRequest { request: SpawnRequest }`.
-- Add the trait op
-  `reply_spawn_request(&mut self, request_ref: &Ref, response: SpawnResponse) -> Result<(), Self::Error>`,
-  keyed by the request ref (the substrate owns the deferred-slot lookup; the
-  host holds no `SpawnRequestHandle`).
+---
 
-**`erly-node-blocking` architecture change:** replace the synchronous
-`SpawnHandler` install with the event model. The node auto-defers every inbound
-`SPAWN_REQUEST`, stashes the `SpawnRequestHandle` keyed by `request.ref_`, and
-surfaces `NodeEvent::SpawnRequest { request }` (bridged to
-`SubstrateEvent::SpawnRequest`). `Node::reply_spawn_request(ref, response)` looks
-up the stashed handle and replies. The drop-guard auto-refuse for un-replied
-requests is preserved (un-replied at teardown -> `system_limit` refuse). The
-public `SpawnHandler` / `SpawnDecision` trait+enum are **removed** -- pre-1.0,
-erpc-host is the only real consumer (every other `spawn_handler` reference in
-the workspace is `NodeConfig { spawn_handler: None, .. }`).
+## Performance budget
 
-**erpc-host rewrite:** `build(handler_fn, worker_threads) -> Self` (no longer
-returns a `Box<dyn SpawnHandler>`; nothing to install -- the host is now driven
-purely by events). The decode+decide logic moves out of `ErpcSpawnHandler` into
-`handle_event::<S: NodeSubstrate>(&mut S, SubstrateEvent::SpawnRequest)`: refuse
-a non-`erpc:execute_call/4` MFA via `reply_spawn_request(ref, Refused)`, else
-alloc a pid (`local_pid`), reply `Accepted { pid }`, and dispatch to the pool.
-`drain_results(&mut S)` delivers via `substrate.exit`. `ErpcHostError<E>` goes
-generic over the substrate error. The crossbeam worker pool is unchanged.
+- **Workload:** moderate request rate (hundreds to thousands per second)
+  with handler work dominated by user code.
+- **Budget:** pool dispatch is `O(1)` lock-protected channel send; the
+  bounded crossbeam channel (256 work slots, 1024 result slots) provides
+  back-pressure. Worker contention scales with `worker_threads`; tune to
+  match the consumer's CPU budget.
+- Deferred benchmarks per ADR 0015.
 
-**Tokio reconciliation (separate future chunk):** `erly-node-tokio` does not
-implement `NodeSubstrate` yet, and `erly-erpc-host-tokio` uses
-`erly-node-tokio`'s own spawn API -- so this blocking retrofit does not touch
-the tokio siblings. When `erly-node-tokio` implements `NodeSubstrate`, it adopts
-the same event model.
+---
 
-**ADR:** ratified as **ADR 0035** (the inbound-spawn-request-over-the-seam
-sub-protocol + the `SpawnHandler` -> event architecture change).
+## Test strategy
+
+ADR-0036 oracle posture: **Owns**. The `{Ref, return | error | erpc_panic, ...}`
+exit-reason envelope is built by this host, not by a codec sibling. The live
+differential in `tests/realotp.rs` -- a real OTP-issued `erpc:call/4` calling
+through the substrate-generic `ErpcHost` and the OTP caller observing the
+handler return value via the spawned pid's `'DOWN'` reason -- IS the oracle.
+It pins the wire shape against a real OTP peer. This is the same "Owns"
+posture as `erly-pg-host-core`'s `tests/oracle.rs`. See ADR 0036 for the
+host-crate oracle-carve-out framing and the exemplar table.
+
+Interim pinning (cross-substrate state-machine tests per ADR 0036 criterion
+3a/3c):
+
+- `tests/dispatch.rs` -- 9 unit tests over the foreign `StubSubstrate`
+  (no concrete-Node dependency in tests).
+- `tests/realotp.rs` -- live OTP differential; self-skips without a BEAM
+  toolchain (OtpFixture discipline, never `#[ignore]`).
+
+---
+
+## Open questions
+
+- **Pool-death observability** (deferred, see Out of scope): a consumer that
+  needs a proactive health signal before the next inbound request. Trigger:
+  consumer reporting pool collapse between requests. No v0.1 blocker; the
+  `ErpcEvent::PoolShutdown` path is the current signal.
+- **Benchmarks** (deferred per ADR 0015): trigger is profiling showing host
+  dispatch on a measured-hot path. Not a v0.1 blocker.
 
 ---
 
@@ -289,18 +271,6 @@ paths live in `erly-code-host-blocking`.
 
 ---
 
-## Performance budget
-
-- **Workload:** moderate request rate (hundreds to thousands per second)
-  with handler work dominated by user code.
-- **Budget:** pool dispatch is `O(1)` lock-protected channel send; the
-  bounded crossbeam channel (256 work slots, 1024 result slots) provides
-  back-pressure. Worker contention scales with `worker_threads`; tune to
-  match the consumer's CPU budget.
-- Deferred benchmarks per ADR 0015.
-
----
-
 ## Dependencies
 
 | Crate | Layer | Role |
@@ -340,4 +310,17 @@ foreign `StubSubstrate` (which records each `reply_spawn_request`):
 lands as a `SPAWN_REQUEST`, is decoded / dispatched / replied / drained through
 the substrate-generic host, and the OTP caller observes the handler's return
 value via the spawned pid's `'DOWN'` reason. Self-skips without a BEAM
-toolchain.
+toolchain (OtpFixture discipline, never `#[ignore]`).
+
+### End-to-end round-trip against real OTP
+
+The host delivers the erpc result by calling `Node::exit(pid, exit_term)` on
+the local pid it allocated for the spawned process. `erly-node-blocking`
+registers the requesting remote pid as a monitor of that pid when the
+inbound `SPAWN_REQUEST` carries the monitor flag, and on exit emits a remote
+`MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT` (payload variant gated on
+`DFlag::ExitPayload`) -- so the OTP `erpc:call` reads the result from the
+`'DOWN'` reason exactly as it does against a native node. The `realotp.rs`
+test asserts the full round-trip: a real OTP-issued `erpc:call/4` observes the
+handler's return value (not merely that the host decoded and drained the
+request). Verified live against the `mise.toml`-pinned toolchain.

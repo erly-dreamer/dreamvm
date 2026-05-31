@@ -1,15 +1,21 @@
 # erly-erpc-host-tokio
 
-**Status:** anticipated (Wave 8 of the concurrency buildout)
+Status: ready
+Release: v0.1
+Layer: 8
 
-**Layer:** 8 (depends on `erly-node-tokio` at layer 7; ADR 0031)
+## What this crate is
 
-**Purpose:** Local `erpc` participant hosted by `erly-node-tokio`. Async
-sibling of `erly-erpc-host-blocking`. An `ErpcHost` intercepts inbound
-`SPAWN_REQUEST` messages whose MFA is `erpc:execute_call/4`, dispatches the
-call to a consumer-supplied async handler on a tokio task, allocates a local
-pid for the spawned process, replies with `SPAWN_REPLY` carrying that pid,
-and delivers the result via `substrate.exit(pid, result_term)`.
+Local `erpc` participant hosted by `erly-node-tokio`. Async sibling of
+`erly-erpc-host-blocking`. An `ErpcHost` intercepts inbound `SPAWN_REQUEST`
+messages whose MFA is `erpc:execute_call/4`, dispatches the call to a
+consumer-supplied async handler on a tokio task, allocates a local pid for
+the spawned process, replies with `SPAWN_REPLY` carrying that pid, and
+delivers the result via `substrate.exit(pid, result_term)`.
+
+The host is generic over `NodeSubstrate` (ADR 0034), driven entirely by
+`SubstrateEvent::SpawnRequest` events (ADR 0035 event model). There is no
+`SpawnHandler` to install.
 
 **Peer-OTP range:** OTP 23+. See `docs/crates/erly-erpc-host-blocking.md`
 for the protocol contract.
@@ -58,27 +64,99 @@ for the protocol contract.
 
 ### Out of scope
 
-Same axes as `erly-erpc-host-blocking`:
+#### Out of domain
 
-- **Alias-reply pattern (OTP 24+)** (deferred-with-engineering-reason; same
-  as blocking sibling).
-- **Reply-mode flags (`no_reply`, `error_only`)** (deferred-with-engineering-
-  reason; same as blocking sibling).
-- **`noconnection` handling** (deferred-with-engineering-reason; same as
-  blocking sibling).
-- **`spawn_request_abandon` (OTP 26+)** (deferred-with-engineering-reason;
-  same as blocking sibling).
-- **Real Rust stack traces in the error envelope** (deferred-with-
-  engineering-reason; same as blocking sibling).
-- **`throw` and `exit` exit shapes** (deferred-with-engineering-reason; same
-  as blocking sibling).
-- **Built-in handler-registry / dispatch table** (out-of-domain; same as
-  blocking sibling).
-- **OTP `erpc_server`-style supervised lifecycle** (out-of-domain; same as
-  blocking sibling).
-- **Task ownership of the drive loop** (out-of-domain): consumers drive from
-  their async loop, calling `handle_node_events` / `drain_results` from their
-  own `tokio::select!` / `loop { node.substrate().await; ... }` structure.
+- **Built-in handler-registry / dispatch table**: the host is intentionally a
+  single `Fn(ErpcCall) -> Fut` dispatch. Consumers that want to route by MFA
+  build their own dispatch inside the handler; the host does not impose a
+  registry shape.
+- **OTP `erpc_server`-style supervised lifecycle**: the host has no
+  supervision tree; the consumer owns the lifecycle.
+- **Task ownership of the drive loop**: consumers drive from their async loop,
+  calling `handle_node_events` / `drain_results` from their own
+  `tokio::select!` / `loop { node.substrate().await; ... }` structure.
+
+#### Deferred (with engineering reason)
+
+- **Alias-reply pattern (OTP 24+)**: same as blocking sibling.
+- **Reply-mode flags (`no_reply`, `error_only`)**: same as blocking sibling.
+- **`noconnection` handling**: same as blocking sibling.
+- **`spawn_request_abandon` (OTP 26+)**: same as blocking sibling.
+- **Real Rust stack traces in the error envelope**: same as blocking sibling.
+- **`throw` and `exit` exit shapes**: same as blocking sibling.
+- **ADR-0036 differential oracle** (deferred-with-trigger, ADR 0036): same
+  framing as the blocking sibling. The live differential in `tests/realotp.rs`
+  covers the full round-trip and serves as the interim oracle (see Test
+  strategy). The dedicated oracle crate requires the real-OTP-as-client
+  harness fixture shape in `erly-otp-harness` (ADR 0036 trigger). Tracked in
+  `docs/process/backlog.md`.
+
+## Runtime stance
+
+Runtime-specific at the host tier: depends on `erly-node-tokio` for the
+concrete `handle_node_events` bridge, while `handle_event` and `drain_results`
+are generic over `NodeSubstrate`. Task dispatch uses `tokio::spawn`; results
+are delivered over a `tokio::sync::mpsc::UnboundedSender`.
+
+## Definition of done
+
+v0.1 ships:
+
+- `ErpcHost::build`, `handle_event`, `handle_node_events`, `drain_results`
+  as declared in Scope above, all generic over `NodeSubstrate` (ADR 0034).
+- `ErpcCall`, `ErpcHostError<E>` public types (no `ErpcEvent` -- no pool to
+  collapse).
+- Result-envelope construction for `return` and `error`/`erpc_panic` shapes
+  matching the blocking sibling's wire shape.
+- 8 unit tests in `tests/dispatch.rs` over `StubSubstrate` (no
+  concrete-Node dependency; tokio tests use `#[tokio::test]`).
+- `tests/realotp.rs`: live differential -- a real OTP-issued `erpc:call/4`
+  round-trips through the substrate-generic host via a tokio `Node` and the
+  OTP caller observes the async handler return value. This test IS the
+  ADR-0036 "Owns" oracle for this crate (see Test strategy and ADR 0036
+  exemplar table).
+
+## Performance budget
+
+Same as the blocking sibling: moderate request rate, dispatch dominated by
+user code. Deferred benchmarks per ADR 0015.
+
+## Test strategy
+
+ADR-0036 oracle posture: **Owns**. The `{Ref, return | error | erpc_panic, ...}`
+exit-reason envelope is built by this host, not by a codec sibling. The live
+differential in `tests/realotp.rs` -- a real OTP-issued `erpc:call/4` calling
+through the substrate-generic `ErpcHost` via a tokio `Node` and the OTP caller
+observing the async handler return value via the spawned pid's `'DOWN'` reason
+-- IS the oracle. See ADR 0036 for the host-crate oracle-carve-out framing and
+the exemplar table.
+
+Interim pinning (cross-substrate state-machine tests per ADR 0036 criterion
+3a/3c):
+
+- `tests/dispatch.rs` -- 8 unit tests over the foreign `StubSubstrate`
+  (no concrete-Node dependency; uses `#[tokio::test]`).
+- `tests/realotp.rs` -- live OTP differential; self-skips without a BEAM
+  toolchain (OtpFixture discipline, never `#[ignore]`).
+
+## Open questions
+
+- **Benchmarks** (deferred per ADR 0015): trigger is profiling showing host
+  dispatch on a measured-hot path. Not a v0.1 blocker.
+
+## Dependencies
+
+- `erly-node-substrate` (layer 6): `NodeSubstrate`, `SubstrateEvent::SpawnRequest`,
+  spawn value types.
+- `erly-node-tokio` (layer 7): `NodeEvent::SpawnRequest` bridge for
+  `handle_node_events`.
+- `erly-symbols` (layer 1): `Atom`, `Ref`, `Pid`.
+- `erly-etf` (layer 2): `Term` for args decoding and exit-reason construction.
+- `thiserror`: error derive.
+- `tokio`: `sync`, `rt`, `macros`; `mpsc::unbounded_channel` for results.
+
+Dev: `tokio` (`rt-multi-thread`, `macros`) for `#[tokio::test]`;
+`erly-otp-harness` (realotp differential).
 
 ## Design notes
 
@@ -120,29 +198,10 @@ host delegates task lifecycle to the tokio runtime.
 async state (e.g., a tokio mutex on a shared dispatch table, an async database
 client) without bouncing off a dispatch thread.
 
-## Performance budget
-
-Same as the blocking sibling: moderate request rate, dispatch dominated by
-user code. Deferred benchmarks per ADR 0015.
-
-## Dependencies
-
-- `erly-node-substrate` (layer 6): `NodeSubstrate`, `SubstrateEvent::SpawnRequest`,
-  spawn value types.
-- `erly-node-tokio` (layer 7): `NodeEvent::SpawnRequest` bridge for
-  `handle_node_events`.
-- `erly-symbols` (layer 1): `Atom`, `Ref`, `Pid`.
-- `erly-etf` (layer 2): `Term` for args decoding and exit-reason construction.
-- `thiserror`: error derive.
-- `tokio`: `sync`, `rt`, `macros`; `mpsc::unbounded_channel` for results.
-
-Dev: `tokio` (`rt-multi-thread`, `macros`) for `#[tokio::test]`;
-`erly-otp-harness` (realotp differential).
-
 ## Test coverage
 
-`tests/spawn_handler.rs` covers handler filtering, deferred dispatch, result
-draining, and panic translation:
+`tests/dispatch.rs` -- 8 unit tests, driving the generic `handle_event`
+and related methods over the foreign `StubSubstrate`:
 
 - `non_erpc_mfa_is_refused`: handler rejects non-erpc MFAs.
 - `erpc_execute_call_is_accepted`: valid `erpc:execute_call/4` is decoded,
@@ -155,9 +214,11 @@ draining, and panic translation:
 - `panicking_handler_closure_still_drains_error_result`: synchronous panic
   translation also yields a completed result for `drain_results`.
 - `drain_results_is_noop_when_empty`: empty result channel returns 0.
+- One additional dispatch test covering the concrete `Node` bridge path.
 
 `tests/realotp.rs` covers a real OTP `erpc:call/4` caller reaching a visible
 tokio node and receiving the async handler result. The drive loop uses
 `node.substrate().await` to obtain a `NodeSubstrateGuard` and calls
 `handle_node_events` / `drain_results` on it, exercising the full
-`NodeSubstrate`-generic path against live OTP.
+`NodeSubstrate`-generic path against live OTP. Self-skips without a BEAM
+toolchain (OtpFixture discipline, never `#[ignore]`).

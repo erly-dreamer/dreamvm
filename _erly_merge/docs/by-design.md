@@ -1228,6 +1228,49 @@ rather than routing through `Mfa`. The byte-equality parity
 tests in `crates/erly-dialect/tests/` deliberately use
 multi-segment module names to avoid this asymmetry.
 
+## Why did `erly-erpc-host` require a new spawn-request seam (ADR 0035), not just new ops?
+
+The four host-crate retrofits before erpc-host (genserver, pg, file, code) each
+added only coarse, already-natural `NodeSubstrate` ops: spawn / send / monitor
+/ exit / register / `reply_gen_call`, plus at most two small additions (gen_server's
+`SysCall` + `terminate_local`; global's `is_process_alive` + `is_local_pid`).
+erpc-host could not follow that pattern because it is coupled to an entire
+**inbound sub-protocol** the seam did not model.
+
+Before ADR 0035, the node received a `SPAWN_REQUEST` and called a **synchronous**
+`SpawnHandler` (installed at `NodeConfig` time, not on the seam) that returned
+`SpawnDecision::Reply | Defer`. A foreign substrate (DREAM) has no
+`NodeConfig::spawn_handler`, so a half-generic host (concrete install + generic
+drive loop) would not actually serve DREAM. The whole inbound path had to cross
+the seam.
+
+**ADR 0035 decision: event-based spawn-request seam.** The inbound spawn
+request becomes a driver-fed event; the host handles it in its event loop and
+replies via a substrate op. This unifies the awkward synchronous-callback-plus-
+deferred-event split into one event-driven flow, and is the only model that
+serves blocking + tokio + DREAM from one host implementation.
+
+The seam additions to `erly-node-substrate` were additive (only
+`erly-node-blocking` implemented the trait at that point):
+
+- Value types `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse` lifted
+  from `erly-node-blocking` into `erly-node-substrate` and re-exported by
+  `erly-node-blocking` (the `SendTarget` precedent).
+- `SubstrateEvent::SpawnRequest { request: SpawnRequest }`.
+- Trait op `reply_spawn_request(&mut self, request_ref: &Ref, response: SpawnResponse) -> Result<(), Self::Error>`.
+
+`erly-node-blocking` was changed to auto-defer every inbound `SPAWN_REQUEST`,
+stash the `SpawnRequestHandle` keyed by `request.ref_`, and surface
+`NodeEvent::SpawnRequest` (bridged to `SubstrateEvent::SpawnRequest`). The
+public `SpawnHandler` / `SpawnDecision` trait+enum were removed -- erpc-host
+was the only real consumer (every other `spawn_handler` reference in the
+workspace was `NodeConfig { spawn_handler: None, .. }`).
+
+The result: `ErpcHost::build` no longer returns a `Box<dyn SpawnHandler>`;
+nothing to install. The host is driven purely by events. See ADR 0035 for the
+full rationale and `docs/crates/erly-erpc-host-blocking.md` for the current
+design.
+
 ## `erly-erldist-tls-blocking`'s `MutualAuth` is asymmetric across initiator and acceptor
 
 Why is `TlsClientMode::MutualAuth.additional_verifier` an `Option`

@@ -477,7 +477,7 @@ when the crate actually lands. Scope docs at
 | `erly-genserver-{core,blocking,tokio}` | 8 | 5,7 | ready (v0.1) |
 | `erly-supervisor-host-{core,blocking,tokio}` | 8 | 5,7 | ready (v0.1) |
 | `erly-pg-host-{core,blocking,tokio}` | 8 | 8     | ready (v0.1) |
-| `erly-erpc-host-{blocking,tokio}` | 8 | 8    | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
+| `erly-erpc-host-{blocking,tokio}` | 8 | 8    | ready (v0.1) |
 | `erly-global-host-{core,blocking,tokio}` | 8 | 9 | ready (v0.1) |
 | `erly-code-host-{core,blocking,tokio}` | 8 | 8 | ready (v0.1) |
 | `erly-io-host-{blocking,tokio}` | 8  | 9     | anticipated (generic over NodeSubstrate) |
