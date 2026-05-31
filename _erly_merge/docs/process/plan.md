@@ -74,41 +74,58 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**`supervisor-host` tokio `-core` retrofit -- `erly-supervisor-host-core`
-extracted; both runtime crates are thin bridges; tokio reaches blocking parity.**
-New crate `erly-supervisor-host-core` (layer 8, sans-io, generic over
-`NodeSubstrate` and parameterized by mailbox type `M` per the by-design rule
-for mailbox-owning hosts) holds the full OTP-supervisor state machine: restart
-strategies, intensity tracker, `AutoShutdown` policy + `significant` children,
-the resumable shutdown state machine (`PendingTermination` / `pending_await` /
-`escalate_in_flight`), deferred retry (`has_pending_retries` / `drive_retries`),
-buffered selective-receive, and `SupervisorEvent` observability. Design choice:
-**closures live in the bridges, not in core** (the sync vs async closure shapes
-have no shared signature; the substrate-generic `<S>`-method generic also rules
-out HRTB-typed storage of an async `NodeSubstrateGuard<'a>`-bound closure). The
-core exposes a `validate_for_start` + `register_started_child` initial-start
-pair and a `next_pending_start` / `spec_at` / `apply_start_result` restart-pump
-the bridges drain. `erly-supervisor-host-blocking` reduced to a thin bridge
-with the user-facing `ChildSpec<S>` + sync `StartFn<S>`, a closure-storage
-layer (per-id map plus a `dynamic_starter` slot for `simple_one_for_one`), and
-the concrete `Node`-specific `drive_pending` / `terminate_child` /
-`handle_mailbox_event` synchronous-shutdown pump. `erly-supervisor-host-tokio`
-rebuilt as a thin bridge bringing tokio to parity with blocking: the full
-`Shutdown` enum, `Modules`, `significant`, `AutoShutdown`, `SupervisorEvent`,
-`PendingAwait`, `drive_retries`, `request_terminate_child`, `simple_one_for_one`
-shared-spec semantics, AND the **Killed-vs-Exit intercept** (per
-`by-design.md`): `handle_mailbox_event` drops `MailboxEvent::Killed` before
-the `SubstrateEvent::from` conversion would mis-route it as `Exit`. Tests:
-core holds the cross-substrate suite (4 tests over `StubSubstrate` exercising
-the closure-out protocol); blocking keeps its 36-test strategies + events
-suites (passed unchanged through the bridge); tokio gained a focused 13-test
-suite for the async-specific paths (`with_node` + async start_fn, async
-restart-on-down, Killed intercept, sync `terminate_child` via `drive_pending`,
-async deferred-retry, `simple_one_for_one` shared starter, validation).
-Fresh-eyes review clean (no blockers; two doc-tightening nits applied:
-`AsyncMailbox::recv()` returns `Result` not `Option` in the drive-loop
-sketch; `apply_start_result` doc-comment now correctly says it emits
-`ChildRestarted` only -- `ChildStarted` lives on `register_started_child`).
+**`supervisor-host` tokio `-core` retrofit (initial + follow-ups) --
+`erly-supervisor-host-core` extracted; both runtime crates are thin bridges;
+tokio reaches blocking parity; five self-review follow-ups landed.** Core
+`erly-supervisor-host-core` (layer 8, sans-io, generic over `NodeSubstrate`,
+parameterized by mailbox type `M`) holds the full OTP-supervisor state
+machine: restart strategies, intensity, `AutoShutdown` + `significant`
+children, resumable shutdown, deferred retry, buffered selective-receive,
+`SupervisorEvent` observability. **Closures live in the bridges, not in
+core** (sync vs async closure shapes share no signature; `<S>`-method
+generic rules out HRTB-typed storage of a tokio `NodeSubstrateGuard<'a>`
+closure). Core exposes `validate_for_start` + `register_started_child` for
+initial starts and `next_pending_start` / `spec_at` / `apply_start_result`
+for the restart pump; bridges drain it. Both bridges are thin wrappers;
+blocking adds the `Node`-specific `drive_pending` / `terminate_child` /
+`handle_mailbox_event` synchronous-shutdown pump. Tokio rebuilt to full
+parity: the `Shutdown` enum, `Modules`, `significant`, `AutoShutdown`,
+`SupervisorEvent`, `PendingAwait`, `drive_retries`,
+`request_terminate_child`, the **Killed-vs-Exit intercept** (by-design.md),
+and `simple_one_for_one` shared-spec semantics.
+
+Five follow-up fixes (separate commit): (1) `SimpleOneForOne` shared-spec
+API redesign -- per-call spec was a real OTP divergence (dynamic child A's
+restart silently used child B's most-recent closure); fixed with
+`with_substrate_dynamic` / `with_node_dynamic` constructors that pin the
+shared spec at construction, mirroring OTP's single `#child{}` record;
+`start_dynamic_child` takes no spec arg. (2) `SupervisorTerminated { reason
+}` error variant; both bridges surface it from `handle_mailbox_event` /
+`drive_pending` on Killed / Closed instead of silently returning `Ok`. The
+`drain_in_flight_on_death` helper loops `pending_await` -> synthesise DOWN
+so a group-restart strategy's multi-child termination drains cleanly
+(fresh-eyes review caught the infinite-loop blocker here for
+`OneForAll`/`RestForOne` with a buffered sibling DOWN; regression test
+`killed_during_one_for_all_group_restart_drains_cleanly` pins it). The
+helper drives `core` directly (not through the bridge wrapper) so user
+closures don't run on a dying supervisor. (3) Restored
+`auto_shutdown_any_significant_triggers_on_significant_down` tokio test
+using `node.terminate_local` (the OTP-correct "process returned from its
+loop" primitive; the prior "missing primitive" framing in the scope doc
+was wrong -- `terminate_local` was already public on the tokio Node).
+(4) Defensive `ensure_idle` gate on `apply_start_result` (enforce framework
+invariant rather than rely on the call-graph). (5) Minor cleanups: dropped
+the unused-import const-hack in the tokio bridge; corrected the doc-loop
+sketch to use `Ok/Err` (not `Some/None`) for `AsyncMailbox::recv`; fixed
+the `apply_start_result` doc to say only `ChildRestarted` is emitted;
+de-duplicated a double `to_core()` call.
+
+Tests: core holds the cross-substrate suite (4 tests over `StubSubstrate`
+exercising the closure-out protocol); blocking keeps its 36-test
+strategies + 11-test events suites (passed unchanged through the bridge,
+adapted only for the new `SimpleOneForOne` constructor); tokio gained a
+focused 16-test suite for the async-specific paths plus the OneForAll
+group-restart drain-on-death regression. Both fresh-eyes reviews clean.
 All three crates flipped to `Status: ready candidate` (the `ready` flip
 rides the host-fleet readiness pass). Preflight green.
 
