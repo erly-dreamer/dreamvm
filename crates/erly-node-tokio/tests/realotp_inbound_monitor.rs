@@ -246,8 +246,11 @@ fn assert_persistent_term_outcome(
         }
         Term::Atom(a) if a.as_str() == timeout_atom => {
             panic!(
-                "inbound MonitorP arm dropped the request for {label}: \
-                 helper hit 5s timeout (recorded '{timeout_atom}')"
+                "expected inbound dist signal never arrived at {label}: \
+                 helper hit 5s timeout (recorded '{timeout_atom}'). \
+                 Likely cause: the matching route_message arm or the \
+                 outbound propagation path is silently dropping the wire \
+                 frame -- check the relevant fix in src/conn.rs / src/core.rs."
             );
         }
         Term::Atom(a) if a.as_str() == "undefined" => {
@@ -362,7 +365,8 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
 
     // Assert the helper recorded the success atom, not the timeout atom.
     // If the MonitorP fix is reverted the helper hits 5s timeout and this
-    // panics: "inbound MonitorP arm dropped the request for erly_tkimp_helper".
+    // panics with "expected inbound dist signal never arrived at
+    // erly_tkimp_helper".
     assert_persistent_term_outcome(
         &mut conn,
         &mut rpc,
@@ -490,7 +494,8 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
     // Assert the success atom. "received_named_down" means the DOWN pattern
     // {'DOWN', Ref, process, {N, Node}, _} matched, confirming both that the
     // signal was delivered AND the object shape was {Name, Node}.
-    // On timeout: "inbound MonitorP arm dropped the request for erly_tkimn_helper".
+    // On timeout: "expected inbound dist signal never arrived at
+    // erly_tkimn_helper".
     assert_persistent_term_outcome(
         &mut conn,
         &mut rpc,
@@ -603,8 +608,10 @@ async fn link_remote_receives_exit_on_local_death_tokio() {
     // Helper receives EXIT and exits normally.
     wait_until_dead(&mut conn, &mut rpc, &helper_pid, "erly_tklde_helper");
 
-    // Assert the success atom. "received_exit" means {'EXIT', P, _} matched.
-    // On timeout: "inbound MonitorP arm dropped the request for erly_tkimp_link_helper".
+    // Assert the success atom. "received_exit" means {'EXIT', P, _} matched
+    // -- confirming `propagate_links_on_death` sent the outbound `Exit` wire
+    // frame to the remote peer. On timeout: "expected inbound dist signal
+    // never arrived at erly_tkimp_link_helper".
     assert_persistent_term_outcome(
         &mut conn,
         &mut rpc,
