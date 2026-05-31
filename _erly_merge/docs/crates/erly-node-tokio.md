@@ -59,6 +59,16 @@ loop.
   tag, message }` before mailbox delivery (mirroring `erly-node-blocking`);
   unsubscribed pids fall through to a raw `MailboxEvent::Message`. The shared
   decode helpers live in `erly-node-substrate`.
+- Inbound exit-signal routing: all six Exit and MonitorPExit opcodes are
+  routed. `Exit` (op 3), `Exit2` (op 8), `PayloadExit` (op 24),
+  `PayloadExit2` (op 26) all dispatch via `deliver_inbound_exit` (the
+  OTP uniform exit-signal rule). `MonitorPExit` (op 21) and
+  `PayloadMonitorPExit` (op 28) dispatch via `deliver_inbound_monitor_down`.
+  `DFLAG_EXIT_PAYLOAD` is set by default, so a default-configured OTP
+  peer exclusively uses the Payload variants (ops 24 / 26 / 28); the
+  plain variants (ops 3 / 8 / 21) cover non-default or older peers.
+- Inbound `LINK` (op 1) records to the `LinkRegistry` (`record_inbound_link`).
+- Inbound `UNLINK_ID` (op 35) removes the link and sends back the `UNLINK_ID_ACK`.
 - `From<MailboxEvent> for SubstrateEvent` (`substrate_event.rs`) -- the
   driver-supplied bridge lifting a drained `MailboxEvent` into the
   substrate-neutral `SubstrateEvent` a generic host consumes. `Killed` maps to
@@ -129,9 +139,10 @@ intake and `AsyncAdapter::poll().await`.
   `Node::link` / `Node::unlink`, `terminate_local`, EXIT propagation
   for local exits with the OTP `normal`-from-link rule -- a
   non-trapping process linked to one exiting `normal` is NOT killed).
-  What remains deferred is the **outbound** half: `Link` / `UnlinkId`
-  wire-sends to peers are not emitted (mirroring the outbound
-  `MonitorP` deferral below), and nodedown link EXIT
+  Inbound `LINK` and `UNLINK_ID` are now handled (recording /
+  acking). What remains deferred is the **outbound** half: `Link` /
+  `UnlinkId` wire-sends to peers are not emitted (mirroring the
+  outbound `MonitorP` deferral below), and nodedown link EXIT
   (`{'EXIT', Pid, noconnection}` to local pids linked to a dropped peer)
   is not yet delivered. `erly-node-blocking` has both halves complete;
   the tokio node should mirror the outbound half when the outbound
@@ -139,18 +150,28 @@ intake and `AsyncAdapter::poll().await`.
 - **Monitor / link wire-send (outbound)**: `Node::monitor` /
   `Node::monitor_named` record the monitor locally but do not emit
   `MonitorP` / `DemonitorP` to the peer (`erly-node-blocking` sends
-  `MonitorP` to a connected peer); likewise `Link` / `UnlinkId` are not
-  emitted. Monitor *disconnect cleanup* IS wired: `on_peer_disconnect`
+  `MonitorP` to a connected peer); likewise outbound `Link` / `UnlinkId`
+  are not emitted. Monitor *disconnect cleanup* IS wired: `on_peer_disconnect`
   fires pid and `{Name, Node}` `DOWN`s with reason `noconnection`, and
   inbound / accepted-spawn monitors emit remote `DOWN` when a local pid
-  exits. **Consequence**: until the outbound `MonitorP` wire-send lands,
-  a remote monitor (`Node::monitor` of a remote pid, or
-  `Node::monitor_named({Name, Node})`) fires its `DOWN` only when the
-  *peer node disconnects* (the `on_peer_disconnect` path) -- never when
-  the remote *process* exits while the node stays up. The peer is never
-  told we are monitoring (no `MonitorP` sent means no `MONITOR_P_EXIT`
-  received), so the only `DOWN` a remote monitor can produce today is the
-  `noconnection` one on nodedown.
+  exits. Inbound `MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT` are now
+  routed to `MailboxEvent::MonitorDown`. **Consequence**: until the
+  outbound `MonitorP` wire-send lands, a remote monitor (`Node::monitor`
+  of a remote pid, or `Node::monitor_named({Name, Node})`) fires its
+  `DOWN` only when the *peer node disconnects* (the `on_peer_disconnect`
+  path) -- never when the remote *process* exits while the node stays up.
+  The peer is never told we are monitoring (no `MonitorP` sent means no
+  `MONITOR_P_EXIT` received), so the only `DOWN` a remote monitor can
+  produce today is the `noconnection` one on nodedown.
+- **`GroupLeader` inbound (op 7)**: silently dropped. Routing it requires
+  a new `NodeEvent::IncomingGroupLeader` variant (public API addition).
+  **Trigger**: a consumer that needs cross-node `group_leader/2` setup
+  observability. Mirrors `erly-node-blocking`'s `NodeEvent::IncomingGroupLeader`.
+- **Inbound `MONITOR_P` (op 19)**: silently dropped. The peer monitoring
+  one of our local pids or names is not recorded; until the outbound
+  `MonitorPExit` wire-send on local-pid exit is also wired, recording
+  the entry would be inert. Lands together with the outbound monitor
+  wire-send work.
 - **Local-name monitor DOWN on local exit**: `monitor(from, Name(n))`
   for a *locally* registered name does not fire a `DOWN` when that local
   process exits -- `fire_monitor_down_for_pid` only resolves pid targets
