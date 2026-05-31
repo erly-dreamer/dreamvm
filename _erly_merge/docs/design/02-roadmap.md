@@ -480,7 +480,7 @@ when the crate actually lands. Scope docs at
 | `erly-erpc-host-{blocking,tokio}` | 8 | 8    | ready (v0.1) |
 | `erly-global-host-{core,blocking,tokio}` | 8 | 9 | ready (v0.1) |
 | `erly-code-host-{core,blocking,tokio}` | 8 | 8 | ready (v0.1) |
-| `erly-io-host-{blocking,tokio}` | 8  | 9     | anticipated (generic over NodeSubstrate) |
+| `erly-io-host-{core,blocking,tokio}` | 8 | 9   | ready (v0.1) |
 | `erly-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `erly-cover-types`            | 4    | 9     | ready (v0.1) |
 | `erly-erl-rewrite`            | 3    | 6     | ready (v0.1) |

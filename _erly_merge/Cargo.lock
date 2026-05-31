@@ -1684,10 +1684,13 @@ dependencies = [
 name = "erly-io-host-tokio"
 version = "0.0.0"
 dependencies = [
+ "erly-erldist-blocking",
  "erly-etf",
  "erly-io-host-core",
  "erly-node-substrate",
  "erly-node-tokio",
+ "erly-otp-harness",
+ "erly-rpc",
  "erly-symbols",
  "tokio",
 ]

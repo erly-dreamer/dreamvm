@@ -17,6 +17,9 @@ erly-node-substrate = { path = "../erly-node-substrate" }
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-etf = { path = "../erly-etf" }
+erly-otp-harness = { path = "../erly-otp-harness" }
+erly-rpc = { path = "../erly-rpc" }
 erly-symbols = { path = "../erly-symbols" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

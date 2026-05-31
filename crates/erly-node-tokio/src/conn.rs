@@ -217,6 +217,12 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         DistMessage::Send { to, message, .. } => {
             route_pid_message(core, to, message);
         }
+        // Op 22 / 23: SEND_SENDER / SEND_SENDER_TT (OTP 25+, DFLAG_SEND_SENDER).
+        // Same routing as Send; the `from` field carries the sender pid (not
+        // used for routing on the receiving side -- we route by `to`).
+        DistMessage::SendSender { to, message, .. } => {
+            route_pid_message(core, to, message);
+        }
         DistMessage::RegSend {
             to_name, message, ..
         } => {

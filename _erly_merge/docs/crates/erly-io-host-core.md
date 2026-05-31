@@ -1,14 +1,8 @@
 # erly-io-host-core
 
-**Status:** anticipated. The runtime-neutral, substrate-generic core of the
-`erly-io-host` family: an io_protocol group-leader host that decodes inbound
-`{io_request, From, MRef, Request}` messages and dispatches them to a
-consumer-supplied `IoSink` over any `NodeSubstrate`.
-
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here.
-
-**Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
+Status: ready
+Release: v0.1
+Layer: 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
 ADR 0034); depends additionally on `erly-symbols` (layer 1), `erly-etf`
 (layer 2), and `erly-io-lib` (layer 2). **Never bound to a concrete `erly-node`.**
 
@@ -35,6 +29,13 @@ The three-crate split mirrors `erly-code-host`, `erly-pg-host`, and
 dispatch between runtimes (like code-host -- no gen_call handling needed, no
 peer lifecycle: just plain message decode + send). The -core holds all the
 protocol logic; the bridges are glue only.
+
+## What this crate is
+
+`erly-io-host-core` is the runtime-neutral, substrate-generic core of the
+`erly-io-host` family: an io_protocol group-leader host that decodes inbound
+`{io_request, From, MRef, Request}` messages and dispatches them to a
+consumer-supplied `IoSink` over any `NodeSubstrate`.
 
 ## Public surface
 
@@ -109,20 +110,67 @@ the pattern every mailbox-owning substrate-generic host must use; see
 - `{requests, [...]}` batch: decoded recursively; sink receives one `Requests`
   event.
 
-### Out of scope
+## Out of scope
 
-- **`get_chars` / `get_until` / `get_line`** (deferred): input-mode io requests.
-  Trigger: a consumer needs interactive REPL-style IO redirect.
-- **Async IoSink** (deferred): `IoSink::handle` is synchronous to avoid
+### Out of domain
+
+- **Structured format-argument access** -- out-of-domain.
+- **Thread / task ownership** -- out-of-domain: the host drives no threads.
+
+### Deferred (with engineering reason)
+
+- **`get_chars` / `get_until` / `get_line`** -- deferred: input-mode io
+  requests. Trigger: a consumer needs interactive REPL-style IO redirect.
+- **Async IoSink** -- deferred: `IoSink::handle` is synchronous to avoid
   executor coupling. A future `AsyncIoSink` variant would be `async fn handle`.
   Trigger: a consumer with a slow async sink that blocks the host task.
-- **Multiple group leaders per node** (deferred; architecture question).
-- **Structured format-argument access** (out-of-domain).
-- **Thread / task ownership** (out-of-domain): the host drives no threads.
-- **Terminal option semantics for `{setopts, ...}` / `{getopts, ...}`**
-  (deferred): unsupported requests receive `{error, request}`.
+- **Multiple group leaders per node** -- deferred; architecture question.
+- **Terminal option semantics for `{setopts, ...}` / `{getopts, ...}`** --
+  deferred: unsupported requests receive `{error, request}`.
 
 ---
+
+## Definition of done
+
+v0.1 ships:
+
+- **`IoHost<M, S>` and `IoHostError<E>`** public API as declared above.
+- **`IoSink` trait** and **`IoRequest` enum**.
+- **Chardata decoding** for all OTP-standard `put_chars` shapes.
+- **`{requests, [...]}` batch** decoded recursively.
+- **`IoRequest::Other(Term)`** for unrecognised requests (replied `{error, request}`).
+- **Unit tests** covering all request shapes, deep iolists, latin1, shutdown
+  and re-registration (tests live in `erly-io-host-blocking` and
+  `erly-io-host-tokio`; the core has no concrete-node test dependency).
+
+## Performance budget
+
+**Workload.** Hot logging path: many `io:format/2` calls per second from a
+peer application. **Budget:** "don't be embarrassing" -- the bottleneck is
+the network, not the host plumbing. No benchmark required at v0.1 (ADR 0015
+deferred-with-trigger: a consumer reporting measurable overhead from io_protocol
+dispatch in a high-throughput logging scenario).
+
+## Runtime stance
+
+Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034).
+
+## Test strategy
+
+- **Unit tests** in `erly-io-host-blocking/tests/io_host.rs` and
+  `erly-io-host-tokio/tests/io_host.rs`: all request shapes, deep iolists,
+  latin1, shutdown/re-registration; driven via `MockMailbox` / `AsyncMailbox`
+  without a dist connection.
+- **Real-OTP bridge integration tests** in
+  `erly-io-host-blocking/tests/realotp.rs` and
+  `erly-io-host-tokio/tests/realotp.rs`: real OTP node issues `io_request`
+  messages into the host via the gleader-RPC mechanism; host replies `{io_reply,
+  ..., ok}`; sink text is asserted. These are the ADR-0036 "owns" oracle (below).
+- **ADR-0036 oracle posture: "Owns"** -- there is no `erly-io` sans-io codec
+  crate whose round-trip tests could pin the `{io_request, ...}` wire shape.
+  The oracle ships in the bridge integration tests (`realotp.rs` in both
+  runtime crates). Per ADR 0036, this is the "owns" posture (parallel to
+  `erly-pg-host-core`). No deferred-until-harness carve-out applies here.
 
 ## Design notes
 
@@ -141,14 +189,6 @@ target processes' group leader at this pid on the OTP side
 The `io_protocol` wire shape is stable since OTP R12. OTP 29 adds ANSI-oriented
 requests (`{put_ansi, ...}`); v0.1 does not render ANSI directly but replies
 `{error, request}`, allowing OTP to fall back to ordinary character output.
-
----
-
-## Benchmarks
-
-Cold-path, "don't be embarrassing". Deferred per ADR 0015; trigger: a consumer
-reporting measurable overhead from io_protocol dispatch in a high-throughput
-logging scenario.
 
 ---
 

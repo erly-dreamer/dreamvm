@@ -1,13 +1,8 @@
 # erly-io-host-tokio
 
-**Status:** anticipated. Thin tokio-runtime bridge over `erly-io-host-core`.
-See `docs/crates/erly-io-host-core.md` for the full behaviour, scope, and
-design notes.
-
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here.
-
-**Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
+Status: ready
+Release: v0.1
+Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-io-host-core` (8), `erly-node-tokio` (7), and `erly-node-substrate` (6).
 
 **Dependencies:** `erly-io-host-core` (the host machinery), `erly-node-tokio`
@@ -85,6 +80,14 @@ loop {
 # }
 ```
 
+## `handle_node_event` driver helper
+
+This crate does not expose a `handle_node_event` helper: the io host has no
+peer-lifecycle behaviour. Node events (`PeerConnected` / `PeerDisconnected`)
+do not need to be routed into the io host; only `{io_request, ...}` plain
+messages matter, and those arrive on the host's own mailbox. This matches the
+blocking bridge; both bridges are purely mailbox-driven.
+
 ## Shutdown
 
 `Drop` does **not** unregister the `group_leader` name -- async teardown is
@@ -107,18 +110,59 @@ All functionality in `docs/crates/erly-io-host-core.md`. This crate adds
 only the concrete type alias, the async `handle_mailbox_event` bridge helper,
 and the `erly-node-tokio` wiring.
 
-### Out of scope
+## Out of scope
 
-Same as `docs/crates/erly-io-host-core.md`.
+### Out of domain
+
+Everything in `erly-io-host-core`'s Out of domain section applies here.
+
+### Deferred (with engineering reason)
+
+Same deferred items as `erly-io-host-core.md`.
 
 ---
 
-## Benchmarks
+## Definition of done
 
-Deferred per ADR 0015. Same trigger and budget as `erly-io-host-core`.
+v0.1 ships:
 
----
+- **`IoHost<S>` type alias** bound to `erly_node_tokio::AsyncMailbox`.
+- **`handle_mailbox_event`**: maps `MailboxEvent::Message(t)` ->
+  `SubstrateEvent::Message(t)`, acquires `NodeSubstrateGuard`, dispatches; all
+  other event types ignored.
+- **Re-exports**: `IoHostError`, `IoRequest`, `IoSink` from `erly-io-host-core`.
+- **Unit tests** in `tests/io_host.rs`: all request shapes, deep iolists,
+  latin1, shutdown/re-registration against a real `erly-node-tokio` `Node`.
+- **Real-OTP integration test** in `tests/realotp.rs`: OTP node issues
+  `io_request` via the gleader-RPC mechanism; sink text asserted. ADR-0036
+  "owns" posture.
+
+## Performance budget
+
+Inherits `erly-io-host-core`'s budget; "don't be embarrassing" framing per
+ADR 0015 (deferred-with-trigger: measurable overhead in a high-throughput
+logging scenario).
+
+## Runtime stance
+
+Tokio-runtime bridge over `erly-io-host-core`. Drive-loop on the consumer's
+tokio task.
+
+## Test strategy
+
+- **Unit tests** (`tests/io_host.rs`): request shapes, deep iolists, latin1,
+  shutdown/re-registration via a real `erly-node-tokio` `Node`.
+- **Real-OTP differential** (`tests/realotp.rs`): real OTP peer issues
+  `io_request` via `io:format/2` with the Rust io host as group-leader (gleader-
+  RPC mechanism, stable across the full supported OTP range). The sink text
+  is asserted. ADR-0036 "owns" posture -- see `erly-io-host-core.md` Test
+  strategy for the full rationale.
+- A companion `erly_erldist_blocking::DistConnection` drives the RPC
+  control path; the tokio `Node` drives the io_request receipt and io_reply
+  routing. The two-thread `#[tokio::test]` runtime ensures the blocking
+  `conn.poll` on one thread does not stall the async io_reply flush on the
+  other.
 
 ## Open questions
 
-None.
+None beyond those tracked in `erly-io-host-core.md`.
