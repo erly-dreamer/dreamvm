@@ -114,8 +114,10 @@ impl PgHostHandle {
             })?;
             let pg = {
                 let mut sub = node.substrate().await;
-                PgHost::with_substrate(&mut sub, scope).map_err(|e| HostRuntimeError::NodeBuild {
-                    reason: e.to_string(),
+                PgHost::with_substrate(&mut sub, scope).map_err(|e| {
+                    HostRuntimeError::NodeBuild {
+                        reason: e.to_string(),
+                    }
                 })?
             };
             Ok::<_, HostRuntimeError>((node, pg))

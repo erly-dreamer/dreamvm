@@ -45,7 +45,10 @@ use std::collections::HashMap;
 use std::sync::mpsc::Sender as StdSender;
 
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{CapturedMessage, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeError, NodeSubstrate};
+use erly_node_tokio::{
+    CapturedMessage, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeError,
+    NodeSubstrate,
+};
 use erly_pg_host_tokio::{PgHost, PgHostError};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::UnboundedReceiver;
