@@ -1,4 +1,4 @@
-//! Error type for `erly-global-host-blocking`.
+//! Error type for [`GlobalHost`](crate::GlobalHost).
 
 use erly_etf::Term;
 use erly_symbols::Pid;
@@ -10,10 +10,10 @@ use erly_symbols::Pid;
 /// binaries are equally legal.
 ///
 /// Generic over the substrate's error `E` (`NodeSubstrate::Error`, ADR 0034):
-/// the blocking driver (`S = Node`) gets `GlobalHostError<NodeError>`; a foreign
-/// substrate gets `GlobalHostError<its own error>`. The typed substrate error is
-/// preserved as the source, not stringified (resilience: keep the typed source
-/// chain).
+/// the blocking and tokio bridges both reach `S = Node` so each gets
+/// `GlobalHostError<NodeError>`; a foreign substrate gets
+/// `GlobalHostError<its own error>`. The typed substrate error is preserved
+/// as the source, not stringified (resilience: keep the typed source chain).
 #[derive(Debug, thiserror::Error)]
 pub enum GlobalHostError<E> {
     /// The underlying substrate operation failed (e.g. a `send`). The typed

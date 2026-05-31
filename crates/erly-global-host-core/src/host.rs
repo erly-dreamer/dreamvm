@@ -1,4 +1,4 @@
-//! [`GlobalHost`]: the local global name registry, generic over the
+//! [`GlobalHost`]: the local `global` name registry, generic over the
 //! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (ADR 0034).
 
 use std::collections::HashMap;
@@ -40,7 +40,7 @@ type SubErr<S> = GlobalHostError<<S as NodeSubstrate>::Error>;
 /// `whereis_name` only returns locally-registered pids; `send` only delivers
 /// to locally-registered pids. Remote registrations are not visible.
 ///
-/// See `docs/crates/erly-global-host-blocking.md` Out-of-scope for the
+/// See `docs/crates/erly-global-host-core.md` Out-of-scope for the
 /// deferred trigger.
 ///
 /// # OTP reference

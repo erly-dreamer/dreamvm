@@ -40,22 +40,24 @@ this doc becomes a graveyard.
 - **Status-accuracy + readiness fleet pass.** Three facets of one
   workspace-wide concern: (a) several crates carry `Status: anticipated`
   despite having real `src/` (observed: `erly-global-tokio`,
-  `erly-global-host-{blocking,tokio}`, `erly-genserver-blocking`; likely
-  more); (b) each needs the full ADR-0005 readiness-checklist walk (DoD,
-  oracle, scope-doc accuracy, performance framing) to flip to `ready` -- NOT
-  a bulk status flip; (c) the sibling completeness audit -- verify each
-  `ready` crate actually covers its declared domain (over-claimed), and which
-  `anticipated`-with-`src/` crates are mid-buildout vs complete-but-mislabeled.
+  `erly-genserver-blocking`; likely more); (b) each needs the full ADR-0005
+  readiness-checklist walk (DoD, oracle, scope-doc accuracy, performance
+  framing) to flip to `ready` -- NOT a bulk status flip; (c) the sibling
+  completeness audit -- verify each `ready` crate actually covers its
+  declared domain (over-claimed), and which `anticipated`-with-`src/`
+  crates are mid-buildout vs complete-but-mislabeled.
   `check-roadmap-status` validates ready/must-build coherence but does not
   flag anticipated-but-implemented; an enhancement that cross-checks
   `Status: anticipated` against a non-stub `src/` would catch the class.
   **DREAM-consumed crates are the sharp edge:** crates DREAM links
   (`erly-erldist-tokio`, `erly-pg-host-{core,blocking,tokio}`,
-  `erly-global-host-*`, `erly-genserver-blocking`, `erly-erpc-host-*`) must have
-  a Status that reflects reality. The three `erly-pg-host-{core,blocking,tokio}`
-  crates shipped `Status: ready candidate` (like the `code-host` / `file-host`
-  `-core` families) and join this pass for the deliberate `ready` flip; do it
-  coherently across the host fleet, not piecemeal.
+  `erly-global-host-*`, `erly-genserver-blocking`, `erly-erpc-host-*`) must
+  have a Status that reflects reality. The three
+  `erly-pg-host-{core,blocking,tokio}` and three
+  `erly-global-host-{core,blocking,tokio}` crates shipped `Status: ready
+  candidate` (like the `code-host` / `file-host` `-core` families) and join
+  this pass for the deliberate `ready` flip; do it coherently across the
+  host fleet, not piecemeal.
   `docs/process/periodic-audit.md` is the natural runner.
 
 - **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
@@ -93,11 +95,11 @@ this doc becomes a graveyard.
   `NodeSubstrate` so a BYO runtime (DREAM) consumes them by implementing the
   trait once. Only part of the fleet got there. Current matrix (verified by
   grepping `NodeSubstrate` in each `*-host-*/src`):
-  - **Generic (done):** `erly-erpc-host-{blocking,tokio}`,
-    `erly-global-host-blocking`, the `erly-genserver` and
-    `erly-supervisor-host` families (`-core` + `-blocking`/`-tokio` thin
-    bridges), and the `erly-file-host`, `erly-code-host`, and `erly-pg-host`
-    families (logic in a generic `-core`; the runtime crates are thin bridges).
+  - **Generic (done):** `erly-erpc-host-{blocking,tokio}`, and the
+    `erly-genserver`, `erly-supervisor-host`, `erly-file-host`,
+    `erly-code-host`, `erly-pg-host`, `erly-io-host`, and `erly-global-host`
+    families (logic in a generic `-core`; the runtime crates are thin
+    bridges).
     `code-host` was the first fleet retrofit after `file-host` -- it proved
     the `-core` pattern generalises. `pg-host` was the third (and first
     DREAM-pull-sequenced) -- it proved the `-core` extraction can *reconcile
@@ -121,26 +123,23 @@ this doc becomes a graveyard.
     `AutoShutdown`, `SupervisorEvent`, `PendingAwait`, `drive_retries`,
     `request_terminate_child`, `simple_one_for_one` shared-spec semantics,
     and the by-design.md Killed-vs-Exit intercept).
-  - **Still concrete `&Node` (need retrofit):** `erly-global-host-tokio`
-    (still `with_node(&Node, ...)`); plus
+  - **Still concrete `&Node` (need retrofit):**
     `erly-net-kernel-host-{blocking,tokio}` (concrete on *both* sides, never
-    retrofitted). The `global-host` blocking side is generic but its tokio
-    sibling may carry runtime-specific behaviour the blocking side lacks, so
-    the `-core` extraction there must reconcile that divergence -- a design
-    pass, not a mechanical lift (as `pg-host`, `genserver`, and
-    `supervisor-host` proved). **Closure-out lesson from the
-    `supervisor-host` retrofit:** when a host stores user-provided closures
-    (like `supervisor-host`'s `start_fn`), keep the closures in the bridges
-    via a `next_pending_start` / `apply_start_result` core-side queue protocol
-    -- the sync vs async closure shapes have no shared signature, and the
-    `<S>`-method generic rules out HRTB-typed storage of a tokio
-    `NodeSubstrateGuard<'a>`-bound closure. `global-host` has no per-spec
-    closures so this likely does not apply.
-  - **`io-host` -- DONE (this session).** `erly-io-host-core` extracted
-    (sans-io, generic over `NodeSubstrate`); `-blocking`/`-tokio` are thin
-    bridges. It was the clean `-core` candidate (plain-message group-leader
-    host, no gen_call, no divergent dispatch) and proved out like `code-host`;
-    the blocking-vs-tokio divergence (flat vs deep-iolist/latin1 chardata
+    retrofitted; see the carve-out note below).
+  - **`global-host` -- DONE (this session).** `erly-global-host-core`
+    extracted (sans-io, generic over `NodeSubstrate`); both runtime crates
+    are thin bridges (blocking is a re-export -- the blocking node implements
+    `NodeSubstrate` directly per ADR 0035; tokio is an async shim acquiring
+    `NodeSubstrateGuard` via `Node::substrate().await`). The tokio side had
+    drifted to a degraded surface (Atom-only names, no liveness gating, no
+    `PidAlreadyRegistered`, non-idempotent unregister) and reconciled up to
+    blocking parity in the rebuild. `GlobalHost` holds no per-spec closures,
+    so the supervisor-host closure-out protocol did not apply.
+  - **`io-host` -- DONE.** `erly-io-host-core` extracted (sans-io, generic
+    over `NodeSubstrate`); `-blocking`/`-tokio` are thin bridges. It was the
+    clean `-core` candidate (plain-message group-leader host, no gen_call,
+    no divergent dispatch) and proved out like `code-host`; the
+    blocking-vs-tokio divergence (flat vs deep-iolist/latin1 chardata
     decoding) folded to the OTP-faithful superset in `-core`.
   - **`net-kernel-host` is NOT a clean `-core` candidate** (correcting the
     earlier "clean, like code-host" framing). It is a *stateless `NodeEvent`
@@ -187,11 +186,18 @@ this doc becomes a graveyard.
      an async `NodeSubstrateGuard<'a>`-bound closure). The core exposes a
      `next_pending_start` / `apply_start_result` queue protocol the bridges
      drain.
-  4. `io-host` -- DONE this session (see the matrix above). `net-kernel-host`
-     remains, but is NOT a mechanical `-core` lift (it is a stateless
-     `NodeEvent` classifier with a stubbed tokio side -- see the matrix entry);
-     it needs the seam-extension-vs-ADR-0034-carve-out decision first, and
-     carries no DREAM pull, so it sits lowest.
+  4. `io-host` **-- DONE.** See the matrix entry above.
+  5. `global-host` **-- DONE this session.** `erly-global-host-core`
+     extracted (sans-io, generic over `NodeSubstrate`); blocking is a thin
+     re-export, tokio is an async shim acquiring `NodeSubstrateGuard` per
+     call. The tokio side had drifted to a degraded surface (Atom-only
+     names, no liveness gating, no `PidAlreadyRegistered`, non-idempotent
+     unregister); reconciled to blocking parity in the rebuild. See the
+     matrix entry above for the rest.
+  6. `net-kernel-host` remains, but is NOT a mechanical `-core` lift (it is
+     a stateless `NodeEvent` classifier with a stubbed tokio side -- see the
+     matrix entry); it needs the seam-extension-vs-ADR-0034-carve-out
+     decision first, and carries no DREAM pull, so it sits lowest.
   **Approach:** two shapes are proven -- erpc-style per-crate generic
   (non-generic struct, methods generic over `S`), and the file-host `-core`
   pattern (generic core + thin runtime bridges). Pick per crate; `-core` fits the
@@ -202,8 +208,9 @@ this doc becomes a graveyard.
   free-function based (`dispatch_event`/`apply_outcome` take `&mut S` per call),
   not a struct holding a mailbox. `supervisor-host` DID hit the `<M>` shape
   (struct-based, mailbox-owning) -- mirrored `pg-host-core`'s `PgHost<M>`.
-  **Trigger:** active -- `pg-host`, `genserver`, and `supervisor-host` done;
-  `global-host` tokio retrofit is next.
+  **Trigger:** the remaining retrofit (`net-kernel-host`) is gated on the
+  seam-extension-vs-ADR-0034-carve-out decision; queued, not blocking
+  DREAM.
   - **`pg-host-core` extraction -- DONE.** `erly-pg-host-core` shipped: the
     full OTP-29 `data_publisher` peer-broadcast folded into a sans-io
     `PgHost<M>` generic over `S: NodeSubstrate<Mailbox = M>` (mailbox type, not

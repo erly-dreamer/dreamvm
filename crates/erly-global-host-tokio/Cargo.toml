@@ -4,20 +4,19 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Local global name registry hosted by erly-node-tokio. Provides register_name/unregister_name/whereis_name/send with local-node state. Cluster-wide lock-set protocol deferred."
+description = "Tokio-runtime bridge for erly-global-host-core: async wrappers around the substrate-generic local global registry, dispatched via Node::substrate().await on erly-node-tokio."
 
-# Layer 8: depends on erly-node-tokio (layer 7). Provides GlobalHost with
-# local register_name/unregister_name/whereis_name/send surface per OTP global
-# semantics. Cluster-wide lock-set protocol deferred; see
-# docs/crates/erly-global-host-tokio.md Out-of-scope section.
-# Surface declared in `docs/crates/erly-global-host-tokio.md`.
+# Layer 8: depends on erly-global-host-core (layer 8, same-layer DAG per
+# ADR 0009) + erly-node-tokio (layer 7). All registry logic lives in
+# erly-global-host-core (substrate-generic, sans-io); this crate adds the
+# async surface and acquires the NodeSubstrateGuard. Surface declared in
+# `docs/crates/erly-global-host-tokio.md`.
 
 [dependencies]
+erly-global-host-core = { path = "../erly-global-host-core" }
 erly-node-tokio = { path = "../erly-node-tokio" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
-thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -2400,6 +2400,12 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-code-host-core", 8),
         ("erly-code-host-blocking", 8),
         ("erly-code-host-tokio", 8),
+        // erly-global-host: -core holds the substrate-generic local registry
+        // (ADR 0031 -host-core; DREAM consumes -core directly as a BYO
+        // substrate). -core depends only on erly-node-substrate (6) +
+        // erly-symbols + erly-etf; the runtime bridges depend on -core
+        // (same-layer DAG, ADR 0009) + their node (7).
+        ("erly-global-host-core", 8),
         ("erly-global-host-blocking", 8),
         ("erly-global-host-tokio", 8),
         // erly-io-host: -core holds the substrate-generic host logic (ADR 0031

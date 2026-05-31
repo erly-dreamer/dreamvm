@@ -11,7 +11,7 @@
 //! tests prove both queries behave correctly over a foreign substrate.
 
 use erly_etf::Term;
-use erly_global_host_blocking::{GlobalHost, GlobalHostError};
+use erly_global_host_core::{GlobalHost, GlobalHostError};
 use erly_node_substrate::{NodeSubstrate, SpawnOptions};
 use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, Pid};

@@ -1566,7 +1566,16 @@ version = "0.0.0"
 dependencies = [
  "erly-epmd-blocking",
  "erly-etf",
+ "erly-global-host-core",
  "erly-node-blocking",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-global-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
  "erly-node-substrate",
  "erly-node-substrate-conformance",
  "erly-symbols",
@@ -1578,9 +1587,9 @@ name = "erly-global-host-tokio"
 version = "0.0.0"
 dependencies = [
  "erly-etf",
+ "erly-global-host-core",
  "erly-node-tokio",
  "erly-symbols",
- "thiserror",
  "tokio",
 ]
 

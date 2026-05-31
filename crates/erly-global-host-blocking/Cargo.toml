@@ -4,22 +4,19 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Local global name registry hosted by erly-node-blocking. Provides register_name/unregister_name/whereis_name/send with local-node state. Cluster-wide lock-set protocol deferred."
+description = "Blocking-runtime bridge for erly-global-host-core: re-exports GlobalHost / GlobalHostError for consumers pairing the substrate-generic local global registry with erly-node-blocking."
 
-# Layer 8: depends on erly-node-blocking (layer 7). Provides GlobalHost with
-# local register_name/unregister_name/whereis_name/send surface per OTP global
-# semantics. The cluster-wide lock-set protocol (new_nodes, lock_set,
-# async_del_name, collision resolution) is deferred with engineering reasons;
-# see docs/crates/erly-global-host-blocking.md Out-of-scope section.
-# Surface declared in `docs/crates/erly-global-host-blocking.md`.
+# Layer 8: depends on erly-global-host-core (layer 8, same-layer DAG per
+# ADR 0009) + erly-node-blocking (layer 7) in tests. All registry logic lives
+# in erly-global-host-core (substrate-generic, sans-io); this crate is a thin
+# convenience re-export. Surface declared in
+# `docs/crates/erly-global-host-blocking.md`.
 
 [dependencies]
-erly-node-substrate = { path = "../erly-node-substrate" }
-erly-symbols = { path = "../erly-symbols" }
-erly-etf = { path = "../erly-etf" }
-thiserror.workspace = true
+erly-global-host-core = { path = "../erly-global-host-core" }
 
 [dev-dependencies]
 erly-node-blocking = { path = "../erly-node-blocking" }
-erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-etf = { path = "../erly-etf" }
+erly-symbols = { path = "../erly-symbols" }
