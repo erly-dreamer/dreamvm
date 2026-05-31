@@ -53,6 +53,18 @@ loop.
   local name, remote pid, or remote registered name.
 - `Node::reply_gen_call(envelope, reply)` -- reply to a decoded
   `'$gen_call'` message.
+- Structured inbound decode: `'$gen_call'` and `{system, ...}` messages
+  addressed to a subscribed local pid are decoded at the dist boundary into
+  `MailboxEvent::GenCall { envelope }` / `MailboxEvent::SysCall { from_pid,
+  tag, message }` before mailbox delivery (mirroring `erly-node-blocking`);
+  unsubscribed pids fall through to a raw `MailboxEvent::Message`. The shared
+  decode helpers live in `erly-node-substrate`.
+- `From<MailboxEvent> for SubstrateEvent` (`substrate_event.rs`) -- the
+  driver-supplied bridge lifting a drained `MailboxEvent` into the
+  substrate-neutral `SubstrateEvent` a generic host consumes. `Killed` maps to
+  `Exit` (OTP's kill signal is the same `{'EXIT', From, Reason}` 3-tuple);
+  peer lifecycle is delivered on the separate `NodeEvent` stream, not the
+  mailbox, so there are no `NodeUp` / `NodeDown` arms.
 - `Node::monitor(from, target)`: allocates ref; remote wire-send
   remains deferred to the monitor-registry work.
 - `Node::take_pending_events()` -- drain consumer-facing lifecycle

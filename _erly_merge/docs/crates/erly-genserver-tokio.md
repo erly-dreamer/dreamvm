@@ -34,10 +34,12 @@ processes hosted by `erly-node-tokio`. The tokio sibling of
   `Node::spawn_local_named`, calls `G::init`, and spawns the drive loop as a
   tokio task. Returns `Pid` on success, `GenServerError` on failure.
 - Drive loop event routing:
-  - `decode_gen_call` detection from `MailboxEvent::Message` routes to
-    `handle_call`. Because `erly-node-tokio`'s `MailboxEvent` has no
-    dedicated `GenCall` variant, the drive loop applies `decode_gen_call` to
-    every `Message` and falls through on non-match.
+  - Inbound dist `'$gen_call'` messages arrive pre-decoded as
+    `MailboxEvent::GenCall { envelope }` (the node decodes them at the dist
+    boundary) and route directly to `handle_call`. For local-delivery paths
+    that arrive as a raw `MailboxEvent::Message`, the drive loop also applies
+    `decode_gen_call` to detect a `'$gen_call'` envelope and falls through on
+    non-match.
   - `{'$gen_cast', Msg}` envelope stripping routes to `handle_cast`.
   - All other `Message` terms route to `handle_info`.
   - `MailboxEvent::Exit { from, reason }` surfaces as
@@ -50,10 +52,11 @@ processes hosted by `erly-node-tokio`. The tokio sibling of
 
 ### Out of scope
 
-- **No `sys:` message handling**: `erly-node-tokio`'s `MailboxEvent` has no
-  `SysCall` variant. sys support is deferred until the node gains a dedicated
-  sys-message routing path (out-of-scope deferred; the blocking sibling has
-  this via its `SysCall` variant).
+- **No `sys:` message handling**: `erly-node-tokio` now delivers inbound sys
+  messages as `MailboxEvent::SysCall`, but `AsyncGenServer` has no `handle_sys`
+  callback yet, so the drive loop drops `SysCall` events. sys support is
+  deferred until `handle_sys` lands on the async trait (out-of-scope deferred;
+  the blocking sibling routes `SysCall` to its `handle_sys`).
 - **No automatic name unregistration on stop**: the drive loop does not call
   `node.unregister_name` when the server stops via a `Stop` reply. The pid's
   mailbox closes but the name stays registered; consumers that need auto-

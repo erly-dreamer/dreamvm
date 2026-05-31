@@ -44,11 +44,12 @@ fn try_decode_cast(term: &Term) -> Option<Term> {
 ///
 /// # gen_call detection
 ///
-/// `erly-node-tokio`'s `MailboxEvent::Message` carries all inbound terms.
-/// The drive loop calls [`decode_gen_call`] on each message to detect
-/// `'$gen_call'` envelopes; on match, `handle_call` is invoked. Non-matching
-/// messages fall through to `handle_cast` (if `{'$gen_cast', _}`) or
-/// `handle_info`.
+/// Inbound dist `'$gen_call'` messages arrive pre-decoded as
+/// `MailboxEvent::GenCall { envelope }` and route directly to `handle_call`.
+/// For local-delivery paths that arrive as a raw `MailboxEvent::Message`, the
+/// drive loop calls [`decode_gen_call`] to detect `'$gen_call'` envelopes; on
+/// match, `handle_call` is invoked. Non-matching messages fall through to
+/// `handle_cast` (if `{'$gen_cast', _}`) or `handle_info`.
 ///
 /// # EXIT signals
 ///
