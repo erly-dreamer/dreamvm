@@ -17,8 +17,15 @@ pub enum PeerDirection {
 }
 
 /// Why a peer node disconnected.
+///
+/// Consumer-facing node-level disconnect reason. Byte-identical sibling lives
+/// in `erly_node_tokio`; if you change one, change the other.
+///
+/// Distinct from `erly_erldist::NodeDownReason` (the wire-level enum whose
+/// variant names mirror OTP's `nodedown_reason` atom vocabulary). The wire
+/// type maps onto this type at the node boundary via `From`.
 #[derive(Debug, Clone)]
-pub enum NodeDownReason {
+pub enum NodeDownCause {
     /// Clean TCP close.
     Closed,
     /// Peer stopped responding to ticks.
@@ -31,16 +38,16 @@ pub enum NodeDownReason {
     Error(Arc<dyn std::error::Error + Send + Sync + 'static>),
 }
 
-impl From<erly_erldist::NodeDownReason> for NodeDownReason {
+impl From<erly_erldist::NodeDownReason> for NodeDownCause {
     /// Map the wire-level (`erly-erldist`) disconnect reason onto the
     /// consumer-facing event reason, preserving OTP's `nodedown_reason`
-    /// fidelity (ADR 0026) at the `erly-node-blocking-blocking` boundary rather than
+    /// fidelity (ADR 0026) at the `erly-node-blocking` boundary rather than
     /// coarsening every disconnect to `Closed`.
     fn from(reason: erly_erldist::NodeDownReason) -> Self {
         use erly_erldist::NodeDownReason as Wire;
         match reason {
-            Wire::ConnectionClosed => NodeDownReason::Closed,
-            Wire::NetTickTimeout => NodeDownReason::TickTimeout,
+            Wire::ConnectionClosed => NodeDownCause::Closed,
+            Wire::NetTickTimeout => NodeDownCause::TickTimeout,
             // SendNetTickFailed is a transport-write failure. Wrap the OTP
             // reason name as a static string error so the Arc<dyn Error>
             // source chain carries the cause without losing the typed shape.
@@ -53,30 +60,30 @@ impl From<erly_erldist::NodeDownReason> for NodeDownReason {
                     }
                 }
                 impl std::error::Error for SendNetTickFailed {}
-                NodeDownReason::Error(Arc::new(SendNetTickFailed))
+                NodeDownCause::Error(Arc::new(SendNetTickFailed))
             }
         }
     }
 }
 
-/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
+/// Lower a typed [`NodeDownCause`] to its OTP `nodedown_reason` atom term.
 ///
 /// The mapping mirrors OTP's `net_kernel:nodedown_reason/0`:
-/// - [`NodeDownReason::Closed`] -> `connection_closed`
-/// - [`NodeDownReason::TickTimeout`] / [`NodeDownReason::PeerNotResponding`]
+/// - [`NodeDownCause::Closed`] -> `connection_closed`
+/// - [`NodeDownCause::TickTimeout`] / [`NodeDownCause::PeerNotResponding`]
 ///   -> `net_tick_timeout`
-/// - [`NodeDownReason::Error`] -> `send_net_tick_failed`
+/// - [`NodeDownCause::Error`] -> `send_net_tick_failed`
 ///
-/// Host crates that re-surface a [`NodeDownReason`] inside a
+/// Host crates that re-surface a [`NodeDownCause`] inside a
 /// [`SubstrateEvent::NodeDown`](erly_node_substrate::SubstrateEvent::NodeDown)
 /// (whose `reason` field is a `Term`) call this to produce the canonical OTP
 /// atom. The function is the single canonical home for the lowering -- prior
 /// to consolidation, every host crate had its own copy.
-pub fn node_down_reason_term(reason: &NodeDownReason) -> Term {
+pub fn node_down_reason_term(reason: &NodeDownCause) -> Term {
     let name = match reason {
-        NodeDownReason::Closed => "connection_closed",
-        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
-        NodeDownReason::Error(_) => "send_net_tick_failed",
+        NodeDownCause::Closed => "connection_closed",
+        NodeDownCause::TickTimeout | NodeDownCause::PeerNotResponding => "net_tick_timeout",
+        NodeDownCause::Error(_) => "send_net_tick_failed",
     };
     Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
@@ -138,7 +145,7 @@ pub enum NodeEvent {
         /// The peer's node name.
         node: NodeName,
         /// Why it disconnected.
-        reason: NodeDownReason,
+        reason: NodeDownCause,
     },
     /// An inbound dist handshake failed before the peer identity was established.
     InboundHandshakeFailed {
@@ -228,24 +235,24 @@ pub enum NodeEvent {
 
 #[cfg(test)]
 mod node_down_reason_tests {
-    use super::NodeDownReason;
+    use super::NodeDownCause;
 
     #[test]
     fn maps_wire_reason_faithfully() {
         use erly_erldist::NodeDownReason as Wire;
         assert!(matches!(
-            NodeDownReason::from(Wire::ConnectionClosed),
-            NodeDownReason::Closed
+            NodeDownCause::from(Wire::ConnectionClosed),
+            NodeDownCause::Closed
         ));
         assert!(matches!(
-            NodeDownReason::from(Wire::NetTickTimeout),
-            NodeDownReason::TickTimeout
+            NodeDownCause::from(Wire::NetTickTimeout),
+            NodeDownCause::TickTimeout
         ));
-        let r = NodeDownReason::from(Wire::SendNetTickFailed);
-        if let NodeDownReason::Error(arc) = r {
+        let r = NodeDownCause::from(Wire::SendNetTickFailed);
+        if let NodeDownCause::Error(arc) = r {
             assert_eq!(arc.to_string(), "send_net_tick_failed");
         } else {
-            panic!("expected NodeDownReason::Error for SendNetTickFailed");
+            panic!("expected NodeDownCause::Error for SendNetTickFailed");
         }
     }
 }

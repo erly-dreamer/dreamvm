@@ -12,7 +12,7 @@ release-readiness pass -- not here.
 `erly-node-substrate` (6) for `SubstrateEvent`.
 
 **Dependencies:** `erly-pg-host-core` (the host machinery), `erly-node-blocking`
-(concrete `Node`, `Mailbox`, `MailboxEvent`, `NodeEvent`, `NodeDownReason`,
+(concrete `Node`, `Mailbox`, `MailboxEvent`, `NodeEvent`, `NodeDownCause`,
 `NodeError`), `erly-node-substrate` (`SubstrateEvent`), `erly-etf` + `erly-symbols`
 (the `nodedown_reason` term lowering in `handle_node_event`).
 
@@ -30,7 +30,7 @@ release-readiness pass -- not here.
   member-departure monitor-downs (`MonitorDown`).
 - A **`handle_node_event`** free function that maps a `NodeEvent` from
   `Node::poll` -- `PeerConnected`/`PeerDisconnected` -> `SubstrateEvent::NodeUp`/
-  `NodeDown` -- into the host, with the typed `NodeDownReason` lowered to its OTP
+  `NodeDown` -- into the host, with the typed `NodeDownCause` lowered to its OTP
   `nodedown_reason` atom term. This carries peer lifecycle (see below).
 - An **`enable_peer_broadcast`** free function that collects `node.peers()`
   (an immutable borrow) then calls `PgHost::enable_peer_broadcast` with `node`

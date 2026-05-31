@@ -65,7 +65,7 @@ forces: `run_drive_loop`, which drives the model over a concrete
 - `handle_node_event::<G>(&mut node, state, event: NodeEvent) -> ApplyResult<G::State>`
   -- the **per-event BYO-loop helper**: maps `NodeEvent::PeerConnected` to
   `SubstrateEvent::NodeUp` and `NodeEvent::PeerDisconnected` to
-  `SubstrateEvent::NodeDown` (with the typed `NodeDownReason` lowered to its
+  `SubstrateEvent::NodeDown` (with the typed `NodeDownCause` lowered to its
   OTP `nodedown_reason` atom term via the same mapping as `pg-host-blocking`).
   All other `NodeEvent` variants are silently ignored (`ApplyResult::Continue`
   with state unchanged). Use from a BYO poll loop alongside the mailbox drain;

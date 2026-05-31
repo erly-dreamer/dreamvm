@@ -102,7 +102,7 @@ pub fn handle_mailbox_event(
 ///   sends `discover` to the newly connected peer (when broadcast is enabled).
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`]: the core
 ///   drops the peer and removes its contributed members, with the typed
-///   [`erly_node_blocking::NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
+///   [`erly_node_blocking::NodeDownCause`] lowered to its OTP `nodedown_reason` atom term.
 /// - All other [`NodeEvent`] variants are ignored by the pg host.
 ///
 /// Drive this from the poll loop alongside the mailbox drain:

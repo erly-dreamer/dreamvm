@@ -43,7 +43,7 @@ pub use conn::PeerConnError;
 pub use erly_erldist_blocking::DistConnection;
 pub use error::NodeError;
 pub use events::{
-    HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownReason, NodeEvent, PeerDirection,
+    HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownCause, NodeEvent, PeerDirection,
     node_down_reason_term,
 };
 pub use gen_call::{GenCallEnvelope, GenCallTag};

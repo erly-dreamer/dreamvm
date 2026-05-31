@@ -22,7 +22,7 @@ use std::time::Duration;
 use erly_etf::Term;
 use erly_node_blocking::{
     GlobalStrategy, MailboxEvent, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig,
-    NodeDownReason, NodeEvent, NodeMode, PeerDirection,
+    NodeDownCause, NodeEvent, NodeMode, PeerDirection,
 };
 use erly_pg_host_blocking::{PgHost, handle_mailbox_event, handle_node_event};
 use erly_symbols::{Atom, NodeName, Pid};
@@ -196,7 +196,7 @@ fn peer_disconnect_via_node_event_removes_its_members() {
         &mut node,
         NodeEvent::PeerDisconnected {
             node: NodeName::parse("peer@127.0.0.1").unwrap(),
-            reason: NodeDownReason::Closed,
+            reason: NodeDownCause::Closed,
         },
     )
     .expect("peer-disconnected handled");

@@ -476,7 +476,7 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
 ///
 /// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with the
-///   typed [`erly_node_blocking::NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
+///   typed [`erly_node_blocking::NodeDownCause`] lowered to its OTP `nodedown_reason` atom term.
 /// - All other [`NodeEvent`] variants are silently ignored (`Ok(())`).
 ///
 /// Drive this from the poll loop alongside the mailbox drain:

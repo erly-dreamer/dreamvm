@@ -66,16 +66,6 @@ this doc becomes a graveyard.
   where it improves clarity (3rd-use rule, not a forced migration). Also the
   `~p`/`~P` multi-line layout work if separate from this sweep.
 
-- **`NodeDownCause` rename.** `erly-node-blocking` and `erly-node-tokio` each
-  define a byte-identical node-level `NodeDownReason` (plus identical
-  `From<erly_erldist::NodeDownReason>` and an inline `SendNetTickFailed`
-  struct); three types share the name `NodeDownReason` (these two + the
-  distinct dist-level one), a readability hazard. **Decision:** rename the
-  node-level type in both to `NodeDownCause`, leaving
-  `erly-erldist::NodeDownReason` as-is. The two node crates are siblings; a
-  shared crate for one enum trips the shapeless-new-crates non-goal, so the
-  accepted shape is intentional duplication with a disambiguated name. Public
-  -API rename; workspace-tested; pre-1.0 churn is free.
 
 - ~~**Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>`.**~~
   **DONE.** `erly-node-tokio` now decodes inbound `'$gen_call'` and

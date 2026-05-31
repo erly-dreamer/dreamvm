@@ -705,12 +705,12 @@ pub enum MailboxEvent {
     Exit { from: Pid, reason: Term },              // link broken
     MonitorDown { ref_: Reference, target: Term, reason: Term },
     NodeUp(NodeName),                              // if subscribed
-    NodeDown { node: NodeName, reason: NodeDownReason },
+    NodeDown { node: NodeName, reason: NodeDownCause },
 }
 
 pub enum NodeEvent {
     PeerConnected { node: NodeName, direction: PeerDirection },
-    PeerDisconnected { node: NodeName, reason: NodeDownReason },
+    PeerDisconnected { node: NodeName, reason: NodeDownCause },
     InboundHandshakeFailed { peer: Option<NodeName>, error: String },
     /// An inbound `SPAWN_REQUEST` arrived (e.g. an `erpc:call`).
     /// The node has already stashed a reply slot keyed by
@@ -794,9 +794,7 @@ pub enum GlobalPhaseKind {
 
 pub enum PeerDirection { Inbound, Outbound }
 
-// Planned rename to NodeDownCause to disambiguate from
-// erly-erldist::NodeDownReason; deferred to a future session.
-pub enum NodeDownReason {
+pub enum NodeDownCause {
     Closed,
     PeerNotResponding,
     TickTimeout,
@@ -1356,7 +1354,7 @@ existing patterns:
 
 - **Peer-down notification.** Call `Node::monitor` against the
   peer pid or peer node before sending. A peer-down condition
-  fires `MailboxEvent::MonitorDown { reason: NodeDownReason
+  fires `MailboxEvent::MonitorDown { reason: NodeDownCause
   }`; the consumer observes the down event and decides
   whether to retry, fail the request, or surface the failure
   upward.

@@ -872,7 +872,7 @@ sibling differential, which by construction passes when both
 siblings share a bug.)
 
 The pure leaf data structures with no behaviour (`LinkRegistry`,
-`NamedProcessRegistry`, `NodeDownReason`, `decode_spawn_opts`) are
+`NamedProcessRegistry`, `NodeDownCause`, `decode_spawn_opts`) are
 a separate, smaller question: byte-near-identical between the two
 erly nodes, they may be deduplicated under identity-once when that
 code is next touched. DREAM does not share them either (its own

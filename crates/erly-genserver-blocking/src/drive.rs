@@ -104,7 +104,7 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
 ///
 /// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with the
-///   typed [`erly_node_blocking::NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
+///   typed [`erly_node_blocking::NodeDownCause`] lowered to its OTP `nodedown_reason` atom term.
 /// - All other [`NodeEvent`] variants are silently ignored (`ApplyResult::Continue`).
 ///
 /// Use this from a BYO drive loop alongside the mailbox drain:

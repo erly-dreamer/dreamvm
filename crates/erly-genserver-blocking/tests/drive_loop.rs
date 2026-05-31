@@ -21,7 +21,7 @@ use erly_genserver_blocking::{
 };
 use erly_node_blocking::{
     DistConnection, GlobalStrategy, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
-    NodeConfig, NodeDownReason, NodeEvent, NodeMode, PeerDirection, SendTarget, SystemMessage,
+    NodeConfig, NodeDownCause, NodeEvent, NodeMode, PeerDirection, SendTarget, SystemMessage,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -578,7 +578,7 @@ fn handle_node_event_peer_disconnected_dispatches_nodedown_to_handle_info() {
     let peer = node_name("gone_peer@127.0.0.1");
     let ev = NodeEvent::PeerDisconnected {
         node: peer.clone(),
-        reason: NodeDownReason::Closed,
+        reason: NodeDownCause::Closed,
     };
 
     let state = ();

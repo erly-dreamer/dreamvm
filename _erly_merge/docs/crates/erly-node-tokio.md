@@ -97,8 +97,7 @@ loop.
   `is_connected()`.
 - `AsyncMailbox` -- per-pid async receive handle; `recv().await`,
   `try_recv()`.
-- `NodeConfig`, `NodeMode`, `NodeError`, `NodeEvent`, `NodeDownReason`
-  (planned rename to `NodeDownCause`; see plan.md NodeDownReason decision),
+- `NodeConfig`, `NodeMode`, `NodeError`, `NodeEvent`, `NodeDownCause`,
   `SendTarget`, `MailboxEvent`, `MailboxOptions`, `MailboxOverflowPolicy`,
   `GenCallEnvelope`, `GenCallTag`, `decode_gen_call`,
   `SpawnRequest`, `SpawnResponse`, `SpawnMfa`, `SpawnOpts`,

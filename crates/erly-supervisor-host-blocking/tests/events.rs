@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeDownReason,
+    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeDownCause,
     NodeError, NodeEvent, NodeMode, PeerDirection,
 };
 use erly_supervisor_host_blocking::{
@@ -686,7 +686,7 @@ fn handle_node_event_peer_disconnected_returns_ok() {
 
     let ev = NodeEvent::PeerDisconnected {
         node: node_name_helper("gone_peer@127.0.0.1"),
-        reason: NodeDownReason::Closed,
+        reason: NodeDownCause::Closed,
     };
 
     let result = handle_node_event(&mut sup, &mut node, ev);

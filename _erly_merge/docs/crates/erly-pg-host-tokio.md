@@ -12,8 +12,8 @@ release-readiness pass -- not here.
 
 **Dependencies:** `erly-pg-host-core` (the host machinery), `erly-node-tokio`
 (concrete `Node`, `AsyncMailbox`, `NodeSubstrateGuard`, `MailboxEvent`,
-`NodeEvent`, `NodeError`, `NodeDownReason`), `erly-node-substrate`
-(`SubstrateEvent`), `erly-etf` (`Term` for the `NodeDownReason` lowering),
+`NodeEvent`, `NodeError`, `NodeDownCause`), `erly-node-substrate`
+(`SubstrateEvent`), `erly-etf` (`Term` for the `NodeDownCause` lowering),
 `erly-symbols` (`Atom`).
 
 ## What this crate is
@@ -70,7 +70,7 @@ dedicated `handle_node_event` is required. It maps:
 - `NodeEvent::PeerDisconnected { node: peer, reason }` ->
   `SubstrateEvent::NodeDown { node: peer, reason: <otp_atom_term> }`: the core
   drops that peer and removes its contribution from the overlay. The
-  `NodeDownReason` is lowered to its OTP `nodedown_reason` atom term (ADR 0026:
+  `NodeDownCause` is lowered to its OTP `nodedown_reason` atom term (ADR 0026:
   `ConnectionClosed` -> `connection_closed`, `NetTickTimeout` /
   `PeerNotResponding` -> `net_tick_timeout`, `Error` ->
   `send_net_tick_failed`). The pg core ignores the reason payload, but it is

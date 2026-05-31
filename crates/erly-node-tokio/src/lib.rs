@@ -36,7 +36,7 @@ pub mod substrate_impl;
 pub use config::{NodeConfig, NodeMode};
 pub use conn::PeerConnError;
 pub use error::NodeError;
-pub use events::{NodeDownReason, NodeEvent, PeerDirection, node_down_reason_term};
+pub use events::{NodeDownCause, NodeEvent, PeerDirection, node_down_reason_term};
 pub use gen_call::{GenCallEnvelope, GenCallTag, decode_gen_call};
 pub use mailbox::{
     AsyncMailbox, MailboxError, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,

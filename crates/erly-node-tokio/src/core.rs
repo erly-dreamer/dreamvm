@@ -28,7 +28,7 @@ struct MonitorEntry {
 
 use crate::config::NodeMode;
 use crate::error::NodeError;
-use crate::events::{NodeDownReason, NodeEvent, PeerDirection};
+use crate::events::{NodeDownCause, NodeEvent, PeerDirection};
 use crate::identity::ProcessRegistry;
 use crate::links::LinkRegistry;
 use crate::mailbox::{
@@ -302,7 +302,7 @@ impl NodeCore {
 
         if let Some(old) = self.peer_senders.remove(&name) {
             old.abort_task();
-            self.push_peer_disconnected(name.clone(), NodeDownReason::Closed);
+            self.push_peer_disconnected(name.clone(), NodeDownCause::Closed);
             self.pending_spawn_requests.retain(|_, h| h.peer != name);
             self.on_peer_disconnect(&name);
         }
@@ -340,7 +340,7 @@ impl NodeCore {
     }
 
     /// Deregister a peer that closed or errored. Called by the drive task.
-    pub(crate) fn deregister_peer(&mut self, name: &NodeName, token: u64, reason: NodeDownReason) {
+    pub(crate) fn deregister_peer(&mut self, name: &NodeName, token: u64, reason: NodeDownCause) {
         let Some(current) = self.peer_senders.get(name) else {
             return;
         };
@@ -354,7 +354,7 @@ impl NodeCore {
         }
     }
 
-    fn push_peer_disconnected(&mut self, node: NodeName, reason: crate::events::NodeDownReason) {
+    fn push_peer_disconnected(&mut self, node: NodeName, reason: crate::events::NodeDownCause) {
         self.pending_events
             .push_back(crate::events::NodeEvent::PeerDisconnected { node, reason });
         self.events_notify.notify_one();

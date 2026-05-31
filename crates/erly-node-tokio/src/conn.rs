@@ -20,7 +20,7 @@ use erly_symbols::{NodeName, Pid as ErlPid};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::core::NodeCore;
-use crate::events::NodeDownReason;
+use crate::events::NodeDownCause;
 use crate::gen_call::GenCallEnvelope;
 use crate::mailbox::MailboxEvent;
 
@@ -63,7 +63,7 @@ pub(crate) async fn run_peer_task<A>(
                             &core,
                             &peer_name,
                             peer_token,
-                            NodeDownReason::Closed,
+                            NodeDownCause::Closed,
                         )
                         .await;
                         return;
@@ -73,7 +73,7 @@ pub(crate) async fn run_peer_task<A>(
                             return;
                         }
                         if let Err(e) = adapter.send(msg).await {
-                            let reason = NodeDownReason::Error(Arc::new(e));
+                            let reason = NodeDownCause::Error(Arc::new(e));
                             deregister_peer(&core, &peer_name, peer_token, reason).await;
                             return;
                         }
@@ -85,7 +85,7 @@ pub(crate) async fn run_peer_task<A>(
             result = adapter.poll() => {
                 match result {
                     Err(e) => {
-                        let reason = NodeDownReason::Error(Arc::new(e));
+                        let reason = NodeDownCause::Error(Arc::new(e));
                         deregister_peer(&core, &peer_name, peer_token, reason).await;
                         return;
                     }
@@ -127,7 +127,7 @@ async fn deregister_peer(
     core: &Weak<Mutex<NodeCore>>,
     peer_name: &NodeName,
     peer_token: u64,
-    reason: NodeDownReason,
+    reason: NodeDownCause,
 ) {
     let Some(core) = core.upgrade() else {
         return;
@@ -141,13 +141,13 @@ fn should_stop(events: &[DistEvent]) -> bool {
     events.iter().any(|e| matches!(e, DistEvent::Closed { .. }))
 }
 
-fn extract_close_reason(events: &[DistEvent]) -> NodeDownReason {
+fn extract_close_reason(events: &[DistEvent]) -> NodeDownCause {
     for e in events {
         if let DistEvent::Closed { reason } = e {
-            return NodeDownReason::from(*reason);
+            return NodeDownCause::from(*reason);
         }
     }
-    NodeDownReason::Closed
+    NodeDownCause::Closed
 }
 
 /// Route a batch of inbound dist events into `NodeCore`.

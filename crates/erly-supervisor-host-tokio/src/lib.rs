@@ -665,7 +665,7 @@ async fn recv_with_timeout(mb: &mut AsyncMailbox, dur: Duration) -> RecvOutcome 
 /// - [`NodeEvent::PeerConnected`] -> `SubstrateEvent::NodeUp(peer)`: routes
 ///   to the supervisor core, which may trigger group-restart logic on nodeup.
 /// - [`NodeEvent::PeerDisconnected`] -> `SubstrateEvent::NodeDown { .. }`:
-///   the typed [`erly_node_tokio::NodeDownReason`] is lowered to its OTP `nodedown_reason` atom
+///   the typed [`erly_node_tokio::NodeDownCause`] is lowered to its OTP `nodedown_reason` atom
 ///   term. Routes to the supervisor core.
 /// - All other variants (SpawnRequest, InboundHandshakeFailed) are silently
 ///   ignored.

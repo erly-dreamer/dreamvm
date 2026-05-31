@@ -15,24 +15,33 @@ pub enum PeerDirection {
 }
 
 /// Why a peer node disconnected.
+///
+/// Consumer-facing node-level disconnect reason. Byte-identical sibling lives
+/// in `erly_node_blocking`; if you change one, change the other.
+///
+/// Distinct from `erly_erldist::NodeDownReason` (the wire-level enum whose
+/// variant names mirror OTP's `nodedown_reason` atom vocabulary). The wire
+/// type maps onto this type at the node boundary via `From`.
 #[derive(Debug, Clone)]
-pub enum NodeDownReason {
+pub enum NodeDownCause {
     /// Clean TCP close.
     Closed,
     /// Peer stopped responding to ticks.
     PeerNotResponding,
     /// Tick timeout expired.
     TickTimeout,
-    /// I/O or protocol error.
+    /// I/O or protocol error. The typed source is preserved so callers can
+    /// downcast via [`std::error::Error::source`] rather than reading a
+    /// stringified summary. `Arc` is used for `Clone` compatibility.
     Error(Arc<dyn std::error::Error + Send + Sync + 'static>),
 }
 
-impl From<erly_erldist::NodeDownReason> for NodeDownReason {
+impl From<erly_erldist::NodeDownReason> for NodeDownCause {
     fn from(reason: erly_erldist::NodeDownReason) -> Self {
         use erly_erldist::NodeDownReason as Wire;
         match reason {
-            Wire::ConnectionClosed => NodeDownReason::Closed,
-            Wire::NetTickTimeout => NodeDownReason::TickTimeout,
+            Wire::ConnectionClosed => NodeDownCause::Closed,
+            Wire::NetTickTimeout => NodeDownCause::TickTimeout,
             Wire::SendNetTickFailed => {
                 #[derive(Debug)]
                 struct SendNetTickFailed;
@@ -42,30 +51,30 @@ impl From<erly_erldist::NodeDownReason> for NodeDownReason {
                     }
                 }
                 impl std::error::Error for SendNetTickFailed {}
-                NodeDownReason::Error(Arc::new(SendNetTickFailed))
+                NodeDownCause::Error(Arc::new(SendNetTickFailed))
             }
         }
     }
 }
 
-/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
+/// Lower a typed [`NodeDownCause`] to its OTP `nodedown_reason` atom term.
 ///
 /// The mapping mirrors OTP's `net_kernel:nodedown_reason/0`:
-/// - [`NodeDownReason::Closed`] -> `connection_closed`
-/// - [`NodeDownReason::TickTimeout`] / [`NodeDownReason::PeerNotResponding`]
+/// - [`NodeDownCause::Closed`] -> `connection_closed`
+/// - [`NodeDownCause::TickTimeout`] / [`NodeDownCause::PeerNotResponding`]
 ///   -> `net_tick_timeout`
-/// - [`NodeDownReason::Error`] -> `send_net_tick_failed`
+/// - [`NodeDownCause::Error`] -> `send_net_tick_failed`
 ///
-/// Host crates that re-surface a [`NodeDownReason`] inside a
+/// Host crates that re-surface a [`NodeDownCause`] inside a
 /// [`SubstrateEvent::NodeDown`](erly_node_substrate::SubstrateEvent::NodeDown)
 /// (whose `reason` field is a `Term`) call this to produce the canonical OTP
 /// atom. The function is the single canonical home for the lowering -- prior
 /// to consolidation, every host crate had its own copy.
-pub fn node_down_reason_term(reason: &NodeDownReason) -> Term {
+pub fn node_down_reason_term(reason: &NodeDownCause) -> Term {
     let name = match reason {
-        NodeDownReason::Closed => "connection_closed",
-        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
-        NodeDownReason::Error(_) => "send_net_tick_failed",
+        NodeDownCause::Closed => "connection_closed",
+        NodeDownCause::TickTimeout | NodeDownCause::PeerNotResponding => "net_tick_timeout",
+        NodeDownCause::Error(_) => "send_net_tick_failed",
     };
     Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
@@ -84,7 +93,7 @@ pub enum NodeEvent {
         /// The peer node name.
         node: NodeName,
         /// Why it disconnected.
-        reason: NodeDownReason,
+        reason: NodeDownCause,
     },
     /// An inbound handshake failed.
     ///
@@ -93,7 +102,7 @@ pub enum NodeEvent {
         /// Peer name if known at handshake-failure time.
         peer: Option<NodeName>,
         /// The typed handshake failure, preserved as a source-chainable error
-        /// (mirrors `NodeDownReason::Error`; never a stringified copy).
+        /// (mirrors `NodeDownCause::Error`; never a stringified copy).
         error: Arc<dyn std::error::Error + Send + Sync + 'static>,
     },
     /// An inbound `SPAWN_REQUEST` arrived from a peer (e.g. an `erpc:call`).

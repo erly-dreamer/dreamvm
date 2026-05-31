@@ -172,7 +172,7 @@ API in `docs/crates/erly-node-blocking.md`):
   `reply_spawn_request`; ADR 0035), `NodeUp(NodeName)`, and
   `NodeDown { node, reason }`. `NodeDown`'s
   `reason` is a substrate-neutral `Term`: the Node driver maps its typed
-  `NodeDownReason` onto a term so the host stays decoupled from any one
+  `NodeDownCause` onto a term so the host stays decoupled from any one
   substrate's error model. The trait specifies the *event type* the host
   handles; it does NOT own a blocking `recv` that produces them. The
   consumer's loop produces events (by blocking, awaiting, or yielding on

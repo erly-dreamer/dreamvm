@@ -3156,7 +3156,7 @@ fn dispatch_failed_preserves_typed_peer_conn_error_source_chain() {
 // ---------------------------------------------------------------------------
 
 /// When a peer sends `DistEvent::Closed`, `route_dist_event` must trigger
-/// `peer_down_cleanup` with `NodeDownReason::Closed` so a `PeerDisconnected`
+/// `peer_down_cleanup` with `NodeDownCause::Closed` so a `PeerDisconnected`
 /// event fires and monitors are cleaned.
 ///
 /// Before the fix: `route_dist_event` only matched `DistEvent::Message`;
@@ -3204,7 +3204,7 @@ fn dist_event_closed_via_route_produces_peer_disconnected() {
             matches!(
                 e,
                 NodeEvent::PeerDisconnected {
-                    reason: erly_node_blocking::NodeDownReason::Closed,
+                    reason: erly_node_blocking::NodeDownCause::Closed,
                     ..
                 }
             )

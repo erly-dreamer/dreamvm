@@ -27,7 +27,7 @@ use crate::conn::{PeerConn, PeerConnError};
 use crate::config::{NetKernelStrategy, NodeConfig, NodeMode};
 use crate::error::NodeError;
 use crate::events::{
-    HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownReason, NodeEvent, PeerDirection,
+    HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownCause, NodeEvent, PeerDirection,
 };
 use crate::gen_call::{GenCallEnvelope, GenCallTag, alias_atom};
 use crate::global::{GlobalHandler, GlobalPhase, GlobalPhaseKind, GlobalResponse, GlobalStrategy};
@@ -1241,7 +1241,7 @@ impl NodeCore {
                     if self.peer_registry.contains(&node_name) {
                         self.pending_events.push_back(NodeEvent::PeerDisconnected {
                             node: node_name.clone(),
-                            reason: NodeDownReason::Closed,
+                            reason: NodeDownCause::Closed,
                         });
                         self.on_peer_disconnect(&node_name);
                     }
@@ -1313,7 +1313,7 @@ impl NodeCore {
                 Ok(events) => PollResult::Events(events),
                 Err(e) if e.is_peer_not_responding() => PollResult::PeerNotResponding,
                 // Preserve the typed PeerConnError rather than stringifying it
-                // so callers can downcast the Arc via NodeDownReason::Error.
+                // so callers can downcast the Arc via NodeDownCause::Error.
                 Err(e) => PollResult::Error(Arc::new(e)),
             }
         } else {
@@ -1329,7 +1329,7 @@ impl NodeCore {
             PollResult::PeerNotResponding => {
                 self.pending_events.push_back(NodeEvent::PeerDisconnected {
                     node: name.clone(),
-                    reason: NodeDownReason::PeerNotResponding,
+                    reason: NodeDownCause::PeerNotResponding,
                 });
                 self.peer_registry.remove(name);
                 self.on_peer_disconnect(name);
@@ -1337,7 +1337,7 @@ impl NodeCore {
             PollResult::Error(source) => {
                 self.pending_events.push_back(NodeEvent::PeerDisconnected {
                     node: name.clone(),
-                    reason: NodeDownReason::Error(source),
+                    reason: NodeDownCause::Error(source),
                 });
                 self.peer_registry.remove(name);
                 self.on_peer_disconnect(name);
@@ -1392,12 +1392,12 @@ impl NodeCore {
             Some(entry) => match entry.connection.poll(timeout) {
                 Ok(events) => events,
                 Err(e) if e.is_peer_not_responding() => {
-                    self.peer_down_cleanup(peer, NodeDownReason::PeerNotResponding);
+                    self.peer_down_cleanup(peer, NodeDownCause::PeerNotResponding);
                     return vec![client_closed()];
                 }
                 Err(e) => {
                     // Preserve the typed PeerConnError rather than stringifying.
-                    self.peer_down_cleanup(peer, NodeDownReason::Error(std::sync::Arc::new(e)));
+                    self.peer_down_cleanup(peer, NodeDownCause::Error(std::sync::Arc::new(e)));
                     return vec![client_closed()];
                 }
             },
@@ -1420,7 +1420,7 @@ impl NodeCore {
                     for_client.push(ev);
                 }
                 DistEvent::BadFrame { .. } => {
-                    self.peer_down_cleanup(peer, NodeDownReason::Closed);
+                    self.peer_down_cleanup(peer, NodeDownCause::Closed);
                     for_client.push(client_closed());
                 }
                 // Everything else (peer-side IO and other sends to self_pid,
@@ -1435,7 +1435,7 @@ impl NodeCore {
     /// Tear down a peer that went down under a hosted client's poll: emit the
     /// consumer-facing `PeerDisconnected` event and run the disconnect cleanup.
     /// Mirrors the disconnect handling in [`Self::poll_peer`].
-    fn peer_down_cleanup(&mut self, peer: &NodeName, reason: NodeDownReason) {
+    fn peer_down_cleanup(&mut self, peer: &NodeName, reason: NodeDownCause) {
         self.pending_events.push_back(NodeEvent::PeerDisconnected {
             node: peer.clone(),
             reason,
@@ -1885,7 +1885,7 @@ impl NodeCore {
             Some(_entry) => {
                 self.pending_events.push_back(NodeEvent::PeerDisconnected {
                     node: peer.clone(),
-                    reason: NodeDownReason::Closed,
+                    reason: NodeDownCause::Closed,
                 });
                 // Clean up links and monitors targeting pids on the disconnected
                 // peer so EXIT / DOWN noconnection signals fire, matching every
@@ -2578,7 +2578,7 @@ impl NodeCore {
                 self.on_peer_disconnect(from_peer);
                 self.pending_events.push_back(NodeEvent::PeerDisconnected {
                     node: from_peer.clone(),
-                    reason: NodeDownReason::Closed,
+                    reason: NodeDownCause::Closed,
                 });
             }
             GlobalAction::Panic {
@@ -2599,7 +2599,7 @@ impl NodeCore {
                 self.on_peer_disconnect(from_peer);
                 self.pending_events.push_back(NodeEvent::PeerDisconnected {
                     node: from_peer.clone(),
-                    reason: NodeDownReason::Closed,
+                    reason: NodeDownCause::Closed,
                 });
             }
         }

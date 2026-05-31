@@ -16,7 +16,7 @@ use erly_genserver_tokio::{
     AsyncGenServer, CallReply, CastReply, InfoReply, SysReply, handle_node_event,
 };
 use erly_node_tokio::{
-    GenCallEnvelope, MailboxOverflowPolicy, Node, NodeConfig, NodeDownReason, NodeEvent, NodeMode,
+    GenCallEnvelope, MailboxOverflowPolicy, Node, NodeConfig, NodeDownCause, NodeEvent, NodeMode,
     PeerDirection, SystemMessage,
 };
 use erly_symbols::{Atom, NodeName};
@@ -128,7 +128,7 @@ async fn peer_connected_dispatches_nodeup() {
 
 /// `PeerDisconnected` -> `handle_info({nodedown, NodeName})`.
 ///
-/// The NodeDownReason is lowered to its OTP nodedown_reason atom; the
+/// The NodeDownCause is lowered to its OTP nodedown_reason atom; the
 /// info message is `{nodedown, NodeName}` (matching SubstrateEvent::NodeDown
 /// dispatch, which carries the full reason but classify routes it as
 /// `{nodedown, NodeName}` to handle_info per OTP gen_server semantics).
@@ -139,7 +139,7 @@ async fn peer_disconnected_dispatches_nodedown() {
 
     let event = NodeEvent::PeerDisconnected {
         node: peer_name("peer@127.0.0.1"),
-        reason: NodeDownReason::Closed,
+        reason: NodeDownCause::Closed,
     };
 
     let result = handle_node_event::<RecordingServer>(&node, state, event).await;

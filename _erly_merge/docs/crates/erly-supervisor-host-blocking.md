@@ -113,7 +113,7 @@ instead.
 - `handle_node_event(&mut SupervisorHost<Node>, &mut Node, NodeEvent) -> Result<(), _>`
   -- maps `NodeEvent::PeerConnected` to `SubstrateEvent::NodeUp` and
   `NodeEvent::PeerDisconnected` to `SubstrateEvent::NodeDown` (with the typed
-  `NodeDownReason` lowered to its OTP `nodedown_reason` atom term), then calls
+  `NodeDownCause` lowered to its OTP `nodedown_reason` atom term), then calls
   `host.handle_event`. All other `NodeEvent` variants are silently ignored
   (`Ok(())`). Drive from the poll loop alongside the mailbox drain (see
   drive-loop sketch below). The supervisor core ignores `NodeUp` / `NodeDown`

@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 
 use erly_etf::Term;
 use erly_node_tokio::{
-    MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeDownReason,
+    MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeDownCause,
     NodeEvent, NodeMode, PeerDirection,
 };
 use erly_pg_host_tokio::{
@@ -230,7 +230,7 @@ async fn handle_node_event_peer_disconnected_drops_members() {
     // handle_node_event -- the tokio-specific path.
     let disconnect = NodeEvent::PeerDisconnected {
         node: NodeName::parse("n1@h").expect("valid node name"),
-        reason: NodeDownReason::Closed,
+        reason: NodeDownCause::Closed,
     };
     handle_node_event(&mut host, &node, disconnect)
         .await

@@ -239,7 +239,7 @@ pub(crate) async fn dispatch_async<G: AsyncGenServer>(
 ///
 /// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with
-///   the typed [`erly_node_tokio::NodeDownReason`] lowered to its OTP `nodedown_reason` atom
+///   the typed [`erly_node_tokio::NodeDownCause`] lowered to its OTP `nodedown_reason` atom
 ///   term.
 /// - All other variants (SpawnRequest, InboundHandshakeFailed) are silently
 ///   ignored (`ApplyResult::Continue`).

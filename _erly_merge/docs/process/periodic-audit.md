@@ -119,7 +119,7 @@ template-propagated classes surface; prune ones that stop recurring.
    `pub use` from `erly-etf`; per-crate client/driver structs that
    should share a base; same-named twin types across a dependency edge
    (e.g. `erly_erldist::NodeDownReason` vs
-   `erly_node_blocking::events::NodeDownReason` -- legitimately distinct, but
+   `erly_node_blocking::events::NodeDownCause` -- legitimately distinct, but
    needing an explicit mapping, not silent coarsening).
 
 6. **ADR-0010 misapplication.** Sweep for source-text scanner crates
