@@ -89,23 +89,49 @@ this doc becomes a graveyard.
     already had parity. The erpc-host scope doc's historical
     `## Substrate seam retrofit (ADR 0035)` block moved to `by-design.md`
     per the route-to-natural-docs discipline.
-  - **Wave 4 (polish) -- pending.** `erly-genserver-blocking` shipped
-    `Status: ready` pre-fleet-pass; its scope doc is still on the older
-    template (no explicit `## Definition of done` / `## Performance budget`
-    / `## Runtime stance`). Bring into template conformance in a single
-    polish commit; no Status change. Worth widening the polish sweep to
-    other pre-fleet-pass `ready` host-tier docs found in the same state.
-  - **Cross-cutting follow-up: bridge-tier realotp coverage audit.**
-    Wave 3 surfaced an io-host-tokio realotp gap that hid a real bug. The
-    pattern "blocking sibling has realotp, tokio sibling doesn't" might
-    recur. Sweep the existing `erly-*-host-tokio` bridges (file-host,
-    code-host, pg-host, supervisor-host, global-host, genserver) to
-    confirm parity coverage, and add missing realotp tests where the
-    blocking sibling already carries one. Worth scheduling alongside the
-    next periodic audit.
+  - **Wave 4 (polish) -- DONE.** `erly-genserver-blocking` brought into
+    ADR-0005 template conformance (Status header in canonical form;
+    What/Runtime/DoD/Open-questions/Test-strategy sections added;
+    `handle_node_event` free function gained a `### Free-function driver
+    helper` subsection mirroring the supervisor-host pattern; a garbled
+    duplicate paragraph in the prior test listing repaired). No Status
+    change (already `ready`). The wave-3 review-fix landed alongside:
+    `erly-erpc-host-{blocking,tokio}` had a contradictory
+    "deferred-with-trigger" Out-of-scope entry against the "Owns"
+    Test-strategy declaration -- deleted; ADR-0036 exemplar table gained
+    rows for `erly-genserver-core` (N/A), `erly-io-host-core` (Owns), and
+    `erly-erpc-host-{blocking,tokio}` (Owns) so the audit-trail table
+    covers every shipped host crate.
+  - **Pass complete.** The host-tier readiness sweep is closed; every
+    `ready candidate` and `anticipated`-with-shipped-`src/` host crate
+    ships at `Status: ready (v0.1)` with ADR-0005-conformant scope docs;
+    the ADR-0036 exemplar table reflects every host crate's posture.
   - **Subsequent waves.** Anything else surfaced by the
     `anticipated`-with-`src/` audit. The CI-gate enhancement (cross-check
     `Status: anticipated` against non-stub `src/`) would land here.
+
+- **Bridge-tier realotp coverage audit** (current *Now* per `plan.md`).
+  Wave 3 of the just-closed readiness fleet pass surfaced an
+  `erly-io-host-tokio` realotp gap that hid a silent
+  `DistMessage::SendSender` drop in `erly-node-tokio`. The pattern
+  "blocking sibling has `tests/realotp.rs`, tokio sibling doesn't" might
+  recur across the host fleet; the audit:
+  1. Walks every `erly-*-host-tokio` against its blocking sibling to
+     confirm parity coverage (file-host, code-host, pg-host,
+     supervisor-host, global-host, genserver).
+  2. For each gap, adds a parallel realotp test mirroring the blocking
+     sibling's coverage shape.
+  3. Investigates any failures the new tests surface against the OTP
+     differential -- the SendSender drop was an OTP-fidelity bug the
+     existing test corpus didn't catch.
+  4. For each bug found, fix in the same chunk (root-cause; not
+     symptom-patches).
+  Discipline pointer: `feedback_realotp_no_ignore_gate` (OtpFixture
+  self-skip, not `#[ignore]` gates); `feedback_realotp_peer_side_workload`
+  (drive workload via `OtpNodeSpec.eval` rather than a second dist
+  connection); `feedback_differential_drift_vs_shared_bugs` (a sibling
+  differential catches DRIFT not SHARED bugs -- the realotp pair is the
+  only way to surface shared-with-OTP bugs).
 
 - **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
   `write` renderer exists, sweep hand-rolled partial term-formatters
