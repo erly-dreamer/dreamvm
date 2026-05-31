@@ -158,9 +158,11 @@ impl<S: NodeSubstrate> ChildSpec<S> {
 /// Wraps [`erly_supervisor_host_core::SupervisorHost<S::Mailbox>`] with the
 /// user-facing closure-bearing [`ChildSpec<S>`]. The wrapper stores each
 /// child's `start_fn` in a starter map keyed by spec id; for
-/// [`RestartStrategy::SimpleOneForOne`] the shared dynamic spec's starter is
-/// held separately (the OTP shared-spec semantics: every dynamic child uses
-/// the same starter).
+/// [`RestartStrategy::SimpleOneForOne`] the **shared** dynamic spec is set
+/// once at construction via [`with_substrate_dynamic`](Self::with_substrate_dynamic)
+/// and used for every [`start_dynamic_child`](Self::start_dynamic_child) call
+/// (OTP keeps a single shared `#child{}` record for all dynamic children,
+/// `supervisor.erl:2249-2272`).
 ///
 /// For `S = Node`, the wrapper additionally provides the synchronous shutdown
 /// ergonomics ([`terminate_child`](Self::terminate_child) /
@@ -171,21 +173,37 @@ pub struct SupervisorHost<S: NodeSubstrate> {
     /// Starter closures keyed by spec id. For named children (every strategy
     /// except `SimpleOneForOne`).
     starters: HashMap<Atom, StartFn<S>>,
-    /// The shared dynamic spec's starter under `SimpleOneForOne`. Set on the
-    /// first `start_dynamic_child` call (OTP keeps a single shared child-spec
-    /// record for all dynamic children).
-    dynamic_starter: Option<StartFn<S>>,
+    /// The shared dynamic spec + starter under `SimpleOneForOne`. Set
+    /// **once** at construction via
+    /// [`with_substrate_dynamic`](Self::with_substrate_dynamic); each
+    /// [`start_dynamic_child`](Self::start_dynamic_child) call spawns a new
+    /// instance using the same metadata + closure (OTP shared-spec
+    /// semantics). `None` for non-`SimpleOneForOne` supervisors.
+    dynamic_spec: Option<(erly_supervisor_host_core::ChildSpec, StartFn<S>)>,
 }
 
 impl<S: NodeSubstrate> SupervisorHost<S> {
-    /// Create a new `SupervisorHost` over `substrate`. See
-    /// [`erly_supervisor_host_core::SupervisorHost::with_substrate`].
+    /// Create a new `SupervisorHost` over `substrate`.
+    ///
+    /// Use this for `OneForOne` / `OneForAll` / `RestForOne` strategies.
+    /// For `SimpleOneForOne`, use
+    /// [`with_substrate_dynamic`](Self::with_substrate_dynamic) instead --
+    /// that strategy needs a shared spec set at construction.
+    ///
+    /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
+    /// `strategy` is `SimpleOneForOne` (every dynamic child shares one
+    /// `#child{}` record per OTP `supervisor.erl:2249-2272`; storing per-call
+    /// specs would let dynamic child A's restart silently use child B's
+    /// closure).
     pub fn with_substrate(
         substrate: &mut S,
         strategy: RestartStrategy,
         max_restarts: u32,
         max_seconds: u64,
     ) -> Result<Self, SubErr<S>> {
+        if strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
+        }
         Ok(Self {
             core: erly_supervisor_host_core::SupervisorHost::with_substrate(
                 substrate,
@@ -194,7 +212,43 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
                 max_seconds,
             )?,
             starters: HashMap::new(),
-            dynamic_starter: None,
+            dynamic_spec: None,
+        })
+    }
+
+    /// Create a new `SimpleOneForOne` `SupervisorHost`, stashing the shared
+    /// child spec used for every dynamic child.
+    ///
+    /// OTP `simple_one_for_one` (`supervisor.erl:2249-2272`) keeps a single
+    /// shared `#child{}` record set at supervisor init; each dynamic child
+    /// instance is spawned from that one spec. On restart, OTP re-uses the
+    /// same spec for the failed child. This constructor mirrors that:
+    /// `shared_spec` is the one-and-only child template, and every
+    /// [`start_dynamic_child`](Self::start_dynamic_child) call spawns a new
+    /// instance via the shared `start_fn`. For per-instance differentiation,
+    /// encode it via the closure's captured state (e.g.
+    /// `Arc<AtomicU64>` for a counter).
+    pub fn with_substrate_dynamic(
+        substrate: &mut S,
+        max_restarts: u32,
+        max_seconds: u64,
+        shared_spec: ChildSpec<S>,
+    ) -> Result<Self, SubErr<S>> {
+        let core = erly_supervisor_host_core::SupervisorHost::with_substrate(
+            substrate,
+            RestartStrategy::SimpleOneForOne,
+            max_restarts,
+            max_seconds,
+        )?;
+        // Validate the shared spec's significant/auto_shutdown combination
+        // up front (we cannot defer to per-call validate because by then we
+        // would already have queued starts).
+        let core_spec = shared_spec.to_core();
+        core.validate_for_dynamic_start(&core_spec)?;
+        Ok(Self {
+            core,
+            starters: HashMap::new(),
+            dynamic_spec: Some((core_spec, shared_spec.start_fn)),
         })
     }
 
@@ -263,23 +317,28 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
         Ok(pid)
     }
 
-    /// Add a dynamic child to a `SimpleOneForOne` supervisor.
-    pub fn start_dynamic_child(
-        &mut self,
-        substrate: &mut S,
-        spec: ChildSpec<S>,
-    ) -> Result<Pid, SubErr<S>> {
-        let core_spec = spec.to_core();
+    /// Spawn a fresh dynamic child instance under a `SimpleOneForOne`
+    /// supervisor.
+    ///
+    /// Uses the shared spec stashed at
+    /// [`with_substrate_dynamic`](Self::with_substrate_dynamic) time;
+    /// per-instance state must be encoded via the closure's captures (an
+    /// `Arc<AtomicU64>` counter, an `Arc<Mutex<Args>>`, etc.). On restart,
+    /// the same shared closure is re-invoked for the dead child.
+    ///
+    /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
+    /// this supervisor was constructed via
+    /// [`with_substrate`](Self::with_substrate) (not `with_substrate_dynamic`),
+    /// because no shared spec is stored.
+    pub fn start_dynamic_child(&mut self, substrate: &mut S) -> Result<Pid, SubErr<S>> {
+        let (core_spec, start_fn) = self
+            .dynamic_spec
+            .as_ref()
+            .ok_or(SupervisorHostError::SimpleOneForOneRequiresDynamic)?
+            .clone();
         self.core.validate_for_dynamic_start(&core_spec)?;
         let id = core_spec.id.clone();
-        let start_fn = spec.start_fn;
         let pid = invoke_starter::<S>(&start_fn, substrate, &id)?;
-        // OTP keeps a single shared child-spec record for all
-        // simple_one_for_one children; the starter is the same closure each
-        // call. Store on the first call (subsequent calls overwrite with the
-        // same logical closure; storing per-id would risk drift if the
-        // consumer passes a slightly different closure each time).
-        self.dynamic_starter = Some(start_fn);
         self.core
             .register_dynamic_started_child(substrate, core_spec, pid.clone())?;
         self.drain_pending_starts(substrate)?;
@@ -343,11 +402,11 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// Resolve the starter closure to use for a given child id.
     ///
     /// For `SimpleOneForOne`, every dynamic child shares the single starter
-    /// stashed at `start_dynamic_child` time; for the other strategies, the
-    /// starter is keyed by spec id.
+    /// stashed in `dynamic_spec` at construction time; for the other
+    /// strategies, the starter is keyed by spec id.
     fn lookup_starter(&self, id: &Atom) -> Option<StartFn<S>> {
         if self.core.strategy() == RestartStrategy::SimpleOneForOne {
-            self.dynamic_starter.clone()
+            self.dynamic_spec.as_ref().map(|(_, sf)| sf.clone())
         } else {
             self.starters.get(id).cloned()
         }
@@ -398,6 +457,34 @@ impl SupervisorHost<Node> {
         self.drive_pending(node)
     }
 
+    /// On supervisor death: synthesise the awaited DOWN(s) so the in-flight
+    /// `PendingTermination` does not leak, then drain buffered re-dispatch
+    /// events. The supervisor is dying, so we deliberately drive `self.core`
+    /// directly rather than through the bridge's `handle_event` wrapper --
+    /// the wrapper would call `drain_pending_starts`, invoking user closures
+    /// to spawn fresh children for a dying supervisor. Errors are ignored.
+    ///
+    /// For a group-restart strategy (`OneForAll` / `RestForOne`), `pump_next`
+    /// sets one awaiting child per remaining-to-terminate child, so we loop
+    /// `pending_await` -> synthesise -> dispatch until the whole group
+    /// sequence completes. Without the loop, a buffered child-DOWN re-fed
+    /// via `next_buffered` while a new `pending_termination` is set
+    /// re-buffers itself indefinitely.
+    fn drain_in_flight_on_death(&mut self, node: &mut Node) {
+        while let Some(info) = self.core.pending_await() {
+            let down = SubstrateEvent::MonitorDown {
+                ref_: info.mon_ref,
+                target: Term::Pid(info.pid),
+                reason: killed_term(),
+            };
+            let _ = self.core.handle_event(node, down);
+        }
+        while let Some(event) = self.core.next_buffered() {
+            let _ = self.core.handle_event(node, event);
+        }
+        while self.core.next_pending_start().is_some() {}
+    }
+
     /// Pump the supervisor's own mailbox until no termination is in flight and
     /// no buffered events remain.
     fn drive_pending(&mut self, node: &mut Node) -> Result<(), SupervisorHostError<NodeError>> {
@@ -432,16 +519,12 @@ impl SupervisorHost<Node> {
                         Ok(None) => {
                             // Slice elapsed with no event; re-check the deadline.
                         }
-                        Err(MailboxError::Killed { .. }) => {
+                        Err(MailboxError::Killed { reason }) => {
                             // The supervisor's own subscription was torn down;
-                            // synthesise the awaited DOWN as `killed` so the
-                            // sequence completes rather than spinning forever.
-                            let down = SubstrateEvent::MonitorDown {
-                                ref_: info.mon_ref.clone(),
-                                target: Term::Pid(info.pid.clone()),
-                                reason: killed_term(),
-                            };
-                            self.handle_event(node, down)?;
+                            // drain the in-flight termination cleanly, then
+                            // surface SupervisorTerminated so the caller stops.
+                            self.drain_in_flight_on_death(node);
+                            return Err(SupervisorHostError::SupervisorTerminated { reason });
                         }
                     }
                 }

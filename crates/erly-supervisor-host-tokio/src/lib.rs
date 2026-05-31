@@ -74,9 +74,7 @@ use std::time::{Duration, Instant};
 
 use erly_etf::Term;
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{
-    AsyncMailbox, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeError,
-};
+use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError};
 use erly_supervisor_host_core::killed_term;
 use erly_symbols::{Atom, Pid, Ref};
 
@@ -173,8 +171,15 @@ impl ChildSpec {
 /// [`drive_retries`](Self::drive_retries).
 pub struct SupervisorHost {
     core: erly_supervisor_host_core::SupervisorHost<AsyncMailbox>,
+    /// Starter closures keyed by spec id (every strategy except
+    /// `SimpleOneForOne`).
     starters: HashMap<Atom, StartFn>,
-    dynamic_starter: Option<StartFn>,
+    /// The shared dynamic spec + starter under `SimpleOneForOne`. Set
+    /// **once** at construction via [`Self::with_node_dynamic`]; each
+    /// [`Self::start_dynamic_child`] spawns a new instance using the same
+    /// metadata + closure (OTP shared-spec semantics). `None` for
+    /// non-`SimpleOneForOne` supervisors.
+    dynamic_spec: Option<(erly_supervisor_host_core::ChildSpec, StartFn)>,
 }
 
 /// How long [`SupervisorHost::drive_pending`] waits per `recv` slice while
@@ -184,13 +189,26 @@ const DRIVE_SLICE: Duration = Duration::from_millis(50);
 
 impl SupervisorHost {
     /// Create a new `SupervisorHost` hosted by `node`. Allocates a local pid
-    /// with a trap-exit mailbox via [`Node::substrate`](erly_node_tokio::Node::substrate).
+    /// with a trap-exit mailbox via [`Node::substrate`].
+    ///
+    /// Use this for `OneForOne` / `OneForAll` / `RestForOne` strategies. For
+    /// `SimpleOneForOne`, use [`Self::with_node_dynamic`] instead -- that
+    /// strategy needs a shared spec set at construction.
+    ///
+    /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
+    /// `strategy` is `SimpleOneForOne` (every dynamic child shares one
+    /// `#child{}` record per OTP `supervisor.erl:2249-2272`; storing per-call
+    /// specs would let dynamic child A's restart silently use child B's
+    /// closure).
     pub async fn with_node(
         node: &Node,
         strategy: RestartStrategy,
         max_restarts: u32,
         max_seconds: u64,
     ) -> Result<Self, SupervisorHostError> {
+        if strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
+        }
         let mut sub = node.substrate().await;
         let core = erly_supervisor_host_core::SupervisorHost::with_substrate(
             &mut sub,
@@ -201,7 +219,40 @@ impl SupervisorHost {
         Ok(Self {
             core,
             starters: HashMap::new(),
-            dynamic_starter: None,
+            dynamic_spec: None,
+        })
+    }
+
+    /// Create a new `SimpleOneForOne` `SupervisorHost`, stashing the shared
+    /// child spec used for every dynamic child.
+    ///
+    /// OTP `simple_one_for_one` (`supervisor.erl:2249-2272`) keeps a single
+    /// shared `#child{}` record set at supervisor init; each dynamic child
+    /// instance is spawned from that one spec. On restart, OTP re-uses the
+    /// same spec for the failed child. This constructor mirrors that:
+    /// `shared_spec` is the one-and-only child template, and every
+    /// [`Self::start_dynamic_child`] call spawns a new instance via the
+    /// shared `start_fn`. For per-instance differentiation, encode it via
+    /// the closure's captured state (e.g. `Arc<AtomicU64>` for a counter).
+    pub async fn with_node_dynamic(
+        node: &Node,
+        max_restarts: u32,
+        max_seconds: u64,
+        shared_spec: ChildSpec,
+    ) -> Result<Self, SupervisorHostError> {
+        let mut sub = node.substrate().await;
+        let core = erly_supervisor_host_core::SupervisorHost::with_substrate(
+            &mut sub,
+            RestartStrategy::SimpleOneForOne,
+            max_restarts,
+            max_seconds,
+        )?;
+        let core_spec = shared_spec.to_core();
+        core.validate_for_dynamic_start(&core_spec)?;
+        Ok(Self {
+            core,
+            starters: HashMap::new(),
+            dynamic_spec: Some((core_spec, shared_spec.start_fn)),
         })
     }
 
@@ -278,18 +329,26 @@ impl SupervisorHost {
         Ok(pid)
     }
 
-    /// Add a dynamic child to a `SimpleOneForOne` supervisor.
-    pub async fn start_dynamic_child(
-        &mut self,
-        node: &Node,
-        spec: ChildSpec,
-    ) -> Result<Pid, SupervisorHostError> {
-        let core_spec = spec.to_core();
+    /// Spawn a fresh dynamic child instance under a `SimpleOneForOne`
+    /// supervisor.
+    ///
+    /// Uses the shared spec stashed at [`Self::with_node_dynamic`] time;
+    /// per-instance state must be encoded via the closure's captures (an
+    /// `Arc<AtomicU64>` counter, an `Arc<Mutex<Args>>`, etc.). On restart,
+    /// the same shared closure is re-invoked for the dead child.
+    ///
+    /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
+    /// this supervisor was constructed via [`Self::with_node`] (not
+    /// `with_node_dynamic`), because no shared spec is stored.
+    pub async fn start_dynamic_child(&mut self, node: &Node) -> Result<Pid, SupervisorHostError> {
+        let (core_spec, start_fn) = self
+            .dynamic_spec
+            .as_ref()
+            .ok_or(SupervisorHostError::SimpleOneForOneRequiresDynamic)?
+            .clone();
         self.core.validate_for_dynamic_start(&core_spec)?;
         let id = core_spec.id.clone();
-        let start_fn = spec.start_fn;
         let pid = invoke_starter(&start_fn, node, &id).await?;
-        self.dynamic_starter = Some(start_fn);
         {
             let mut sub = node.substrate().await;
             self.core
@@ -337,24 +396,58 @@ impl SupervisorHost {
     /// [`MailboxEvent::Killed`], the supervisor's own mailbox is gone --
     /// the supervisor cannot continue. The Killed event is **not** forwarded
     /// to the core (which would map it to a substrate `Exit` and falsely
-    /// trigger restart logic on the now-dead supervisor); the consumer is
-    /// expected to observe the error and tear the supervisor down. We return
-    /// `Ok(())` and leave the core in a state where subsequent calls will
-    /// fail gracefully (the mailbox is dead, so `recv` will return Killed
-    /// again).
+    /// trigger restart logic on the now-dead supervisor). Instead we surface
+    /// [`SupervisorHostError::SupervisorTerminated`] so the consumer's `?`
+    /// propagates the death; first we drain any in-flight termination so the
+    /// state machine does not leak a dangling `PendingTermination`. The
+    /// surviving child pids stay in [`Self::which_children`] for the
+    /// consumer to terminate before dropping the host.
     pub async fn handle_mailbox_event(
         &mut self,
         event: MailboxEvent,
         node: &Node,
     ) -> Result<(), SupervisorHostError> {
-        if matches!(event, MailboxEvent::Killed { .. }) {
-            // Killed-vs-Exit intercept: the supervisor's own mailbox is dead;
-            // the From<MailboxEvent> conversion would misroute this to Exit
-            // (per by-design.md "Killed-vs-Exit on the substrate seam"). Drop
-            // the event; the consumer observes via the next mailbox.recv().
-            return Ok(());
+        if let MailboxEvent::Killed { reason, .. } = event {
+            self.drain_in_flight_on_death(node).await;
+            return Err(SupervisorHostError::SupervisorTerminated { reason });
         }
         self.handle_event(node, SubstrateEvent::from(event)).await
+    }
+
+    /// On supervisor death: synthesise the awaited DOWN(s) so the in-flight
+    /// `PendingTermination` does not leak, then drain buffered re-dispatch
+    /// events. The supervisor is dying, so we deliberately drive `core`
+    /// directly rather than through the bridge's `handle_event` wrapper --
+    /// the wrapper would call `drain_pending_starts`, invoking user closures
+    /// to spawn fresh children for a dying supervisor. Errors are ignored.
+    ///
+    /// For a group-restart strategy (`OneForAll` / `RestForOne`), `pump_next`
+    /// sets one awaiting child per remaining-to-terminate child, so we loop
+    /// `pending_await` -> synthesise -> dispatch until the whole group
+    /// sequence completes. Without the loop, a buffered child-DOWN re-fed via
+    /// `next_buffered` while a new `pending_termination` is set re-buffers
+    /// itself indefinitely.
+    async fn drain_in_flight_on_death(&mut self, node: &Node) {
+        while let Some(info) = self.pending_await() {
+            let down = SubstrateEvent::MonitorDown {
+                ref_: info.mon_ref,
+                target: Term::Pid(info.pid),
+                reason: killed_term(),
+            };
+            let mut sub = node.substrate().await;
+            let _ = self.core.handle_event(&mut sub, down);
+        }
+        // Drain buffered events with the core directly (no closure invocation).
+        // These dispatch via `dispatch_idle` (pending_termination is now None);
+        // they may queue pending starts which we then drop below.
+        while let Some(event) = self.core.next_buffered() {
+            let mut sub = node.substrate().await;
+            let _ = self.core.handle_event(&mut sub, event);
+        }
+        // Drop any pending starts the drain queued: the supervisor is dying;
+        // there is nobody to run them. Leaving the queue non-empty would
+        // resurface on the next operation as a stale request.
+        while self.core.next_pending_start().is_some() {}
     }
 
     /// Retry deferred (re-)starts of every `restarting` child.
@@ -415,30 +508,25 @@ impl SupervisorHost {
                     };
                     match recv_outcome {
                         RecvOutcome::Event(boxed) => match *boxed {
-                            MailboxEvent::Killed { .. } => {
-                                // Supervisor's own mailbox is gone; synthesise
-                                // the awaited DOWN as `killed` so the sequence
-                                // completes.
-                                let down = SubstrateEvent::MonitorDown {
-                                    ref_: info.mon_ref.clone(),
-                                    target: Term::Pid(info.pid.clone()),
-                                    reason: killed_term(),
-                                };
-                                self.handle_event(node, down).await?;
+                            MailboxEvent::Killed { reason, .. } => {
+                                // Supervisor's own mailbox is gone; drain the
+                                // in-flight termination cleanly, then surface
+                                // SupervisorTerminated so the caller stops.
+                                self.drain_in_flight_on_death(node).await;
+                                return Err(SupervisorHostError::SupervisorTerminated { reason });
                             }
                             other => {
                                 self.handle_event(node, SubstrateEvent::from(other)).await?;
                             }
                         },
                         RecvOutcome::Closed => {
-                            // Same fallback as Killed: synthesise the awaited
-                            // DOWN as `killed` so we don't spin.
-                            let down = SubstrateEvent::MonitorDown {
-                                ref_: info.mon_ref.clone(),
-                                target: Term::Pid(info.pid.clone()),
+                            // Mailbox closed without an explicit kill reason;
+                            // treat as the same supervisor-death event with a
+                            // synthetic `killed` reason.
+                            self.drain_in_flight_on_death(node).await;
+                            return Err(SupervisorHostError::SupervisorTerminated {
                                 reason: killed_term(),
-                            };
-                            self.handle_event(node, down).await?;
+                            });
                         }
                         RecvOutcome::Timeout => {
                             // Slice elapsed with no event; re-check the deadline.
@@ -474,7 +562,7 @@ impl SupervisorHost {
 
     fn lookup_starter(&self, id: &Atom) -> Option<StartFn> {
         if self.core.strategy() == RestartStrategy::SimpleOneForOne {
-            self.dynamic_starter.clone()
+            self.dynamic_spec.as_ref().map(|(_, sf)| sf.clone())
         } else {
             self.starters.get(id).cloned()
         }
@@ -512,11 +600,3 @@ async fn invoke_starter(
         }
     })
 }
-
-// Silence unused-import warning for items only used in the public StartFn
-// closure body of test-side examples.
-#[allow(dead_code)]
-const _: MailboxOptions = MailboxOptions {
-    policy: MailboxOverflowPolicy::Unbounded,
-    trap_exit: false,
-};

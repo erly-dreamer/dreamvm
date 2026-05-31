@@ -23,10 +23,11 @@ release-readiness pass -- not here.
 - A user-facing **`ChildSpec<S>`** that bundles the metadata-only core spec
   with a sync `StartFn<S>` closure (`Arc<dyn Fn(&mut S) -> Result<Pid, _>>`).
 - A **`SupervisorHost<S>`** wrapper that stores each child's `start_fn` in a
-  `HashMap` keyed by spec id (plus a `dynamic_starter` slot for
-  `SimpleOneForOne`). After every core operation that may queue starts, the
-  wrapper drains `next_pending_start`, invokes the right closure, and feeds
-  the result back via `apply_start_result`.
+  `HashMap` keyed by spec id (plus a `dynamic_spec` slot holding the shared
+  `(metadata, start_fn)` pair for `SimpleOneForOne`, set once at
+  construction via `with_substrate_dynamic`). After every core operation
+  that may queue starts, the wrapper drains `next_pending_start`, invokes
+  the right closure, and feeds the result back via `apply_start_result`.
 - For the concrete `S = Node`: **synchronous shutdown ergonomics** --
   `terminate_child`, `handle_mailbox_event`, and a private `drive_pending`
   pump that owns the `Mailbox::recv` wait and the shutdown deadline clock so
@@ -58,7 +59,15 @@ instead.
 #### `SupervisorHost<S: NodeSubstrate>` -- the blocking wrapper
 
 - `with_substrate(&mut S, RestartStrategy, max_restarts, max_seconds) -> Result<Self, _>` --
-  creates the core host and initialises the starter map.
+  creates the core host and initialises the starter map. Rejects
+  `SimpleOneForOne` with `SimpleOneForOneRequiresDynamic` (that strategy
+  requires the shared-spec constructor below; storing per-call specs would
+  let dynamic child A's restart silently use child B's closure).
+- `with_substrate_dynamic(&mut S, max_restarts, max_seconds, shared_spec) -> Result<Self, _>` --
+  the `SimpleOneForOne` constructor. The shared spec is set once at
+  construction, mirroring OTP `supervisor.erl:2249-2272`'s single
+  `#child{}` record; per-instance differentiation is encoded via the
+  closure's captured state (`Arc<AtomicU64>` counter, etc.).
 - All read-only passthrough delegates: `self_pid()`, `mailbox()`,
   `take_events()`, `which_children()`, `count_children()`,
   `has_pending_termination()`, `pending_await()`, `has_pending_retries()`,
@@ -69,9 +78,13 @@ instead.
 - `start_child(&mut S, ChildSpec<S>) -> Result<Pid, _>` -- validates,
   invokes the start closure, registers the pid with the core, drains pending
   starts. Rejected for `SimpleOneForOne`.
-- `start_dynamic_child(&mut S, ChildSpec<S>) -> Result<Pid, _>` -- dynamic
-  variant for `SimpleOneForOne`. Stores the start closure in `dynamic_starter`
-  (OTP's shared-spec semantics: all dynamic children share one starter).
+- `start_dynamic_child(&mut S) -> Result<Pid, _>` -- spawns a fresh dynamic
+  child instance under a `SimpleOneForOne` supervisor using the shared spec
+  stashed at `with_substrate_dynamic` time. Takes NO spec arg: OTP semantics
+  give every dynamic child the same `#child{}` record, and per-instance
+  state is encoded via the closure's captures. Rejected with
+  `SimpleOneForOneRequiresDynamic` on supervisors not constructed via
+  `with_substrate_dynamic`.
 - `request_terminate_child(&mut S, &Atom) -> Result<(), _>` -- the
   substrate-neutral half: sends the exit signal and records the
   `PendingTermination`, then returns. Not blocking; use `terminate_child` on
@@ -97,9 +110,13 @@ instead.
     - Calls `self.mailbox().recv(duration)`.
     - On `Ok(Some(event))`: dispatches via `handle_event`.
     - On `Ok(None)` (slice elapsed): loops to re-check the deadline.
-    - On `Err(MailboxError::Killed)`: synthesises the awaited DOWN as `killed`
-      via `killed_term()` and dispatches (so the sequence completes rather
-      than spinning; matches the tokio bridge's fallback handling).
+    - On `Err(MailboxError::Killed { reason })`: drains the in-flight
+      termination cleanly (synthesises the awaited DOWN as `killed`, then
+      replays buffered events) and surfaces
+      `SupervisorHostError::SupervisorTerminated { reason }` so the caller
+      stops. The surviving child pids stay in `which_children` for the
+      consumer to terminate before dropping the host. Matches the tokio
+      bridge's `RecvOutcome::Closed` handling.
     - Once the deadline elapses for a `Timeout` child: calls
       `escalate_in_flight`.
   - Once `pending_await()` is `None`: drains buffered events via

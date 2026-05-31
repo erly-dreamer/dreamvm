@@ -157,9 +157,7 @@ fn start_child_produces_child_started_event() {
 #[test]
 fn start_dynamic_child_produces_child_started_event() {
     let mut node = test_node();
-    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
-
-    let spec = ChildSpec {
+    let shared = ChildSpec {
         id: atom("dyn"),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
@@ -168,7 +166,9 @@ fn start_dynamic_child_produces_child_started_event() {
         modules: test_modules(),
         significant: false,
     };
-    let pid = sup.start_dynamic_child(&mut node, spec).unwrap();
+    let mut sup = SupervisorHost::with_substrate_dynamic(&mut node, 5, 60, shared)
+        .expect("Node spawn is infallible");
+    let pid = sup.start_dynamic_child(&mut node).unwrap();
 
     let events = sup.take_events();
     assert_eq!(events.len(), 1);

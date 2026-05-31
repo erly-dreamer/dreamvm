@@ -21,8 +21,8 @@ use std::time::Duration;
 use erly_etf::Term;
 use erly_node_tokio::{MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
 use erly_supervisor_host_tokio::{
-    ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
-    SupervisorEvent, SupervisorHost, SupervisorHostError,
+    AutoShutdown, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType,
+    Shutdown, StartFn, SupervisorEvent, SupervisorHost, SupervisorHostError,
 };
 use erly_symbols::{Atom, NodeName};
 
@@ -345,18 +345,112 @@ async fn killed_event_intercepted_not_routed_as_exit() {
         reason: Term::Atom(atom("killed")),
     };
     let result = sup.handle_mailbox_event(killed, &node).await;
-    assert!(result.is_ok(), "Killed intercept returns Ok");
-    // No phantom restart happened.
+    assert!(
+        matches!(
+            result,
+            Err(SupervisorHostError::SupervisorTerminated { reason: Term::Atom(ref a) })
+                if a.as_str() == "killed"
+        ),
+        "Killed surfaces SupervisorTerminated; got {result:?}"
+    );
+    // No phantom restart happened (the Killed never reached the restart
+    // dispatch arms).
     assert_eq!(
         *counter.lock().unwrap(),
         1,
         "Killed intercept must not trigger restart logic"
     );
+    // The child is still in which_children so the consumer can clean it up.
+    assert_eq!(sup.which_children().len(), 1);
 }
 
 // ---------------------------------------------------------------------------
 // Synchronous terminate_child (drive_pending pump)
 // ---------------------------------------------------------------------------
+
+/// Regression: a `Killed` arriving mid-group-restart with a buffered sibling
+/// DOWN does not infinite-loop the drain. The drain must synthesise DOWNs for
+/// every still-awaited child in the group (`pump_next` queues them in
+/// sequence on `OneForAll` / `RestForOne`), not just the first one --
+/// otherwise the buffered sibling DOWN keeps re-buffering against the new
+/// awaited child forever.
+#[tokio::test]
+async fn killed_during_one_for_all_group_restart_drains_cleanly() {
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForAll, 5, 60)
+        .await
+        .expect("with_node");
+
+    let pid_a = sup
+        .start_child(
+            &node,
+            child_spec("a", simple_start_fn(), RestartType::Permanent),
+        )
+        .await
+        .expect("start a");
+    let pid_b = sup
+        .start_child(
+            &node,
+            child_spec("b", simple_start_fn(), RestartType::Permanent),
+        )
+        .await
+        .expect("start b");
+    let pid_c = sup
+        .start_child(
+            &node,
+            child_spec("c", simple_start_fn(), RestartType::Permanent),
+        )
+        .await
+        .expect("start c");
+    let _ = sup.take_events();
+
+    // Trigger group restart via A's exit. The supervisor terminates the
+    // remaining alive siblings in reverse start order [C, B]; awaiting C first.
+    node.exit(pid_a, abnormal_reason()).await.expect("exit a");
+    let event = sup.mailbox().recv().await.expect("mailbox alive");
+    sup.handle_mailbox_event(event, &node)
+        .await
+        .expect("handle a's exit");
+    assert!(sup.has_pending_termination());
+
+    // Also exit B. Its DOWN arrives while waiting for C and gets buffered to
+    // pending_redispatch.
+    node.exit(pid_b, abnormal_reason()).await.expect("exit b");
+    let buffered = sup.mailbox().recv().await.expect("mailbox alive");
+    sup.handle_mailbox_event(buffered, &node)
+        .await
+        .expect("buffer b's down");
+    assert!(
+        sup.has_pending_termination(),
+        "still terminating; b buffered"
+    );
+
+    // Now kill the supervisor itself. drain_in_flight_on_death must:
+    //   - Synthesise C's DOWN (advances termination -> pump_next sets awaiting B)
+    //   - Synthesise B's DOWN (advances termination -> completion runs)
+    //   - Drain the still-buffered events (none after above)
+    //   - Drop the pending starts the group-restart completion queued.
+    // Without the loop, B's buffered DOWN would re-buffer indefinitely.
+    let killed = erly_node_tokio::MailboxEvent::Killed {
+        from: sup.self_pid().clone(),
+        reason: Term::Atom(atom("killed")),
+    };
+    let result = sup.handle_mailbox_event(killed, &node).await;
+    assert!(
+        matches!(
+            result,
+            Err(SupervisorHostError::SupervisorTerminated { .. })
+        ),
+        "got {result:?}"
+    );
+    assert!(
+        !sup.has_pending_termination(),
+        "termination drained on death"
+    );
+    // C and the now-dead supervisor leave A and C in which_children for the
+    // user to clean up (the live pids before death).
+    let _ = pid_c;
+}
 
 #[tokio::test]
 async fn terminate_child_completes_synchronously_via_drive_pending() {
@@ -392,6 +486,53 @@ async fn terminate_child_completes_synchronously_via_drive_pending() {
 // ---------------------------------------------------------------------------
 // AutoShutdown (significant children)
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn auto_shutdown_any_significant_triggers_on_significant_down() {
+    // OTP `do_auto_shutdown/2` (`supervisor.erl:1446-1470`): under
+    // AnySignificant, a significant child that exits without restart trips
+    // the supervisor. Drive the child's normal-completion via
+    // `node.terminate_local`, which fires `DOWN(normal)` (the OTP-faithful
+    // "process returned from its loop" primitive). `node.exit(pid, normal)`
+    // is NOT a stand-in -- OTP silently ignores `normal` exit signals.
+    let node = test_node();
+    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::OneForOne, 5, 60)
+        .await
+        .expect("with_node");
+    sup.set_auto_shutdown(AutoShutdown::AnySignificant)
+        .expect("set policy");
+
+    let mut spec = child_spec("sig", simple_start_fn(), RestartType::Transient);
+    spec.significant = true;
+    let pid = sup.start_child(&node, spec).await.expect("start sig");
+
+    // A second, non-significant child must NOT trigger anything.
+    sup.start_child(
+        &node,
+        child_spec("plain", simple_start_fn(), RestartType::Transient),
+    )
+    .await
+    .expect("start plain");
+    let _ = sup.take_events();
+
+    // Significant child exits normally (Transient + normal -> no restart).
+    node.terminate_local(&pid).await;
+    let event = sup.mailbox().recv().await.expect("mailbox alive");
+    let result = sup.handle_mailbox_event(event, &node).await;
+    assert!(
+        matches!(result, Err(SupervisorHostError::AutoShutdownTriggered)),
+        "auto_shutdown triggered, got {result:?}"
+    );
+
+    let events = sup.take_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SupervisorEvent::AutoShutdownTriggered { trigger_id } if *trigger_id == atom("sig")
+        )),
+        "events: {events:?}"
+    );
+}
 
 #[tokio::test]
 async fn significant_under_never_rejected_at_spec_validation() {
@@ -498,11 +639,28 @@ async fn start_failure_defers_retry_via_drive_retries() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn simple_one_for_one_rejects_plain_with_node() {
+    // The plain `with_node` constructor rejects SimpleOneForOne -- the
+    // shared spec must be set at construction via `with_node_dynamic`.
+    let node = test_node();
+    let result = SupervisorHost::with_node(&node, RestartStrategy::SimpleOneForOne, 5, 60).await;
+    assert!(
+        matches!(
+            result,
+            Err(SupervisorHostError::SimpleOneForOneRequiresDynamic)
+        ),
+        "expected SimpleOneForOneRequiresDynamic, got {:?}",
+        result.as_ref().err()
+    );
+}
+
+#[tokio::test]
 async fn simple_one_for_one_rejects_start_child() {
     let node = test_node();
-    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::SimpleOneForOne, 5, 60)
+    let shared = child_spec("x", simple_start_fn(), RestartType::Permanent);
+    let mut sup = SupervisorHost::with_node_dynamic(&node, 5, 60, shared)
         .await
-        .expect("with_node");
+        .expect("with_node_dynamic");
     let result = sup
         .start_child(
             &node,
@@ -519,18 +677,17 @@ async fn simple_one_for_one_rejects_start_child() {
 async fn simple_one_for_one_dynamic_children_share_starter() {
     let node = test_node();
     let counter = Arc::new(Mutex::new(0u32));
-    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::SimpleOneForOne, 5, 60)
+    let shared = child_spec(
+        "tmpl",
+        counting_start_fn(Arc::clone(&counter)),
+        RestartType::Permanent,
+    );
+    let mut sup = SupervisorHost::with_node_dynamic(&node, 5, 60, shared)
         .await
-        .expect("with_node");
+        .expect("with_node_dynamic");
 
-    let starter = counting_start_fn(Arc::clone(&counter));
-    sup.start_dynamic_child(
-        &node,
-        child_spec("a", starter.clone(), RestartType::Permanent),
-    )
-    .await
-    .expect("first dynamic");
-    sup.start_dynamic_child(&node, child_spec("b", starter, RestartType::Permanent))
+    sup.start_dynamic_child(&node).await.expect("first dynamic");
+    sup.start_dynamic_child(&node)
         .await
         .expect("second dynamic");
     assert_eq!(*counter.lock().unwrap(), 2);
@@ -546,15 +703,11 @@ async fn simple_one_for_one_dynamic_children_share_starter() {
 #[tokio::test]
 async fn simple_one_for_one_terminate_child_by_id_rejected() {
     let node = test_node();
-    let mut sup = SupervisorHost::with_node(&node, RestartStrategy::SimpleOneForOne, 5, 60)
+    let shared = child_spec("x", simple_start_fn(), RestartType::Permanent);
+    let mut sup = SupervisorHost::with_node_dynamic(&node, 5, 60, shared)
         .await
-        .expect("with_node");
-    sup.start_dynamic_child(
-        &node,
-        child_spec("x", simple_start_fn(), RestartType::Permanent),
-    )
-    .await
-    .expect("start dynamic");
+        .expect("with_node_dynamic");
+    sup.start_dynamic_child(&node).await.expect("start dynamic");
     let result = sup.request_terminate_child(&node, &atom("x")).await;
     assert!(matches!(
         result,

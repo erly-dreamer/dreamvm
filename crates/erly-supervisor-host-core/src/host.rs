@@ -517,6 +517,12 @@ impl<M> SupervisorHost<M> {
     where
         S: NodeSubstrate<Mailbox = M>,
     {
+        // Fail fast on framework invariant: pending_starts is only filled by
+        // run_completion / on_child_down (idle paths), so apply_start_result
+        // is unreachable while a termination is in flight. Enforce rather
+        // than rely on the call-graph (cheap defense; the path is a bridge
+        // contract that future evolutions could break silently).
+        self.ensure_idle()?;
         let id = self.children[idx].spec.id.clone();
         match result {
             Ok(pid) => {

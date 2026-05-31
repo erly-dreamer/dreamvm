@@ -111,4 +111,28 @@ pub enum SupervisorHostError<E> {
     /// should tear down the supervisor (terminate its remaining children).
     #[error("auto_shutdown triggered: a significant child terminated")]
     AutoShutdownTriggered,
+
+    /// The supervisor's own mailbox died (the supervisor pid received a
+    /// non-trapped exit signal, or its subscription was otherwise torn down).
+    ///
+    /// OTP semantics: a supervisor that receives a kill signal stops, and its
+    /// children become orphans of *its* supervisor (or of the application
+    /// master) -- since this host runs as a single supervisor on a user-owned
+    /// substrate, "orphan" means "the children's pids are still alive but no
+    /// longer monitored by this host." On this error the consumer should
+    /// inspect [`SupervisorHost::which_children`](crate::SupervisorHost::which_children)
+    /// for the surviving pids and decide whether to terminate them.
+    ///
+    /// Surfaced by the bridges when a `MailboxEvent::Killed` arrives via
+    /// `handle_mailbox_event` (the by-design.md "Killed-vs-Exit on the
+    /// substrate seam" rule prevents the event from being misrouted as
+    /// `Exit`), or when the bridge's blocking `drive_pending` / async drive
+    /// loop hits a Killed / Closed mailbox mid-await.
+    #[error("supervisor terminated: own mailbox died")]
+    SupervisorTerminated {
+        /// The exit reason carried by the kill signal (or a synthetic
+        /// `killed` term if the supervisor's mailbox closed without an
+        /// explicit reason).
+        reason: erly_etf::Term,
+    },
 }

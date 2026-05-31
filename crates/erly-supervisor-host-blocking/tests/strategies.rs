@@ -78,6 +78,18 @@ fn with_node(
         .expect("Node spawn is infallible")
 }
 
+/// Construct a `SimpleOneForOne` `SupervisorHost<Node>` with a shared dynamic
+/// spec (test-only convenience over `with_substrate_dynamic`).
+fn with_dynamic_node(
+    node: &mut Node,
+    max_restarts: u32,
+    max_seconds: u64,
+    shared_spec: ChildSpec<Node>,
+) -> SupervisorHost<Node> {
+    SupervisorHost::with_substrate_dynamic(node, max_restarts, max_seconds, shared_spec)
+        .expect("Node spawn is infallible")
+}
+
 /// A `start_fn` that allocates a local pid and returns it.
 fn simple_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
     let pid = node.local_pid();
@@ -535,12 +547,26 @@ fn rest_for_one_restarts_rest() {
 // simple_one_for_one: dynamic children
 // ---------------------------------------------------------------------------
 
-/// `simple_one_for_one`: `start_child` is rejected; `start_dynamic_child` works.
+/// `simple_one_for_one`: constructor must be `with_substrate_dynamic`; the
+/// plain `with_substrate` rejects the strategy. Once constructed,
+/// `start_child` (the named-child entry point) is also rejected.
 #[test]
 fn simple_one_for_one_rejects_start_child() {
     let mut node = test_node();
-    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    // The plain constructor rejects SimpleOneForOne.
+    let plain = SupervisorHost::with_substrate(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    assert!(
+        matches!(
+            plain,
+            Err(SupervisorHostError::SimpleOneForOneRequiresDynamic)
+        ),
+        "expected SimpleOneForOneRequiresDynamic from with_substrate, got {:?}",
+        plain.as_ref().err()
+    );
 
+    // Construct via with_substrate_dynamic, then verify start_child is rejected.
+    let shared = permanent_spec("worker");
+    let mut sup = with_dynamic_node(&mut node, 5, 60, shared);
     let err = sup
         .start_child(&mut node, permanent_spec("worker"))
         .unwrap_err();
@@ -550,14 +576,14 @@ fn simple_one_for_one_rejects_start_child() {
     );
 }
 
-/// `simple_one_for_one`: dynamic child restarts independently.
+/// `simple_one_for_one`: dynamic child restarts independently. The shared
+/// spec is set at construction; each `start_dynamic_child` spawns a new
+/// instance via the shared closure.
 #[test]
 fn simple_one_for_one_dynamic_child_restarts() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
-    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
-
-    let spec = ChildSpec {
+    let shared = ChildSpec {
         id: atom("dyn_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Permanent,
@@ -566,7 +592,8 @@ fn simple_one_for_one_dynamic_child_restarts() {
         modules: test_modules(),
         significant: false,
     };
-    sup.start_dynamic_child(&mut node, spec).unwrap();
+    let mut sup = with_dynamic_node(&mut node, 5, 60, shared);
+    sup.start_dynamic_child(&mut node).unwrap();
     assert_eq!(*counter.lock().unwrap(), 1);
 
     let which = sup.which_children();
@@ -883,9 +910,7 @@ fn rest_for_one_temporary_after_failed_removed_not_restarted() {
 #[test]
 fn simple_one_for_one_terminate_child_by_id_rejected() {
     let mut node = test_node();
-    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
-
-    let spec = ChildSpec {
+    let shared = ChildSpec {
         id: atom("dyn_worker"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
@@ -894,7 +919,8 @@ fn simple_one_for_one_terminate_child_by_id_rejected() {
         modules: test_modules(),
         significant: false,
     };
-    sup.start_dynamic_child(&mut node, spec).unwrap();
+    let mut sup = with_dynamic_node(&mut node, 5, 60, shared);
+    sup.start_dynamic_child(&mut node).unwrap();
 
     let err = sup
         .terminate_child(&mut node, &atom("dyn_worker"))
@@ -980,9 +1006,7 @@ fn closure_child_without_static_modules_reports_dynamic() {
 #[test]
 fn simple_one_for_one_which_children_id_is_undefined() {
     let mut node = test_node();
-    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
-
-    let spec = ChildSpec {
+    let shared = ChildSpec {
         id: atom("dyn_worker"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
@@ -991,7 +1015,8 @@ fn simple_one_for_one_which_children_id_is_undefined() {
         modules: test_modules(),
         significant: false,
     };
-    sup.start_dynamic_child(&mut node, spec).unwrap();
+    let mut sup = with_dynamic_node(&mut node, 5, 60, shared);
+    sup.start_dynamic_child(&mut node).unwrap();
 
     let which = sup.which_children();
     assert_eq!(which.len(), 1);
@@ -1343,7 +1368,8 @@ fn significant_permanent_child_rejected() {
 #[test]
 fn auto_shutdown_rejected_for_simple_one_for_one() {
     let mut node = test_node();
-    let mut sup = with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+    let shared = permanent_spec("dyn_worker");
+    let mut sup = with_dynamic_node(&mut node, 5, 60, shared);
     assert!(matches!(
         sup.set_auto_shutdown(AutoShutdown::AnySignificant),
         Err(SupervisorHostError::InvalidChildSpec { .. })

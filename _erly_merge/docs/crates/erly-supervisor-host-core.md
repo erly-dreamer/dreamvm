@@ -248,14 +248,20 @@ stringified.
 | `InvalidChildSpec { reason }` | Rejected `significant` / `auto_shutdown` combination (`supervisor.erl:2080-2083`, `2207-2210`). |
 | `TerminationInProgress` | Mutating op called while a termination sequence is in flight. |
 | `AutoShutdownTriggered` | `auto_shutdown` policy fired. Consumer tears the tree down. |
+| `SupervisorTerminated { reason }` | The supervisor's own mailbox died (the supervisor pid received a non-trapped exit signal). Surfaced by the bridges from `handle_mailbox_event` / `drive_pending` on `MailboxEvent::Killed` or a closed mailbox. The core itself never raises this -- it is a bridge-only outcome but the variant lives on the core's error enum so both bridges share it. |
 
 #### Idle precondition on mutating ops
 
 `validate_for_start`, `validate_for_dynamic_start`,
-`request_terminate_child`, and `drive_retries` require the supervisor to be
-idle (`!has_pending_termination()`) and return `Err(TerminationInProgress)`
-otherwise. `handle_event`, `escalate_in_flight`, `pending_await`, and the
-read-only accessors are safe to call mid-termination.
+`request_terminate_child`, `drive_retries`, and `apply_start_result` require
+the supervisor to be idle (`!has_pending_termination()`) and return
+`Err(TerminationInProgress)` otherwise. `handle_event`,
+`escalate_in_flight`, `pending_await`, and the read-only accessors are safe
+to call mid-termination. The `apply_start_result` gate is defensive: by
+construction `pending_starts` is only filled by paths that already require
+an idle supervisor, so reaching `apply_start_result` mid-termination
+indicates a bridge bug; failing fast is the framework-level invariant
+enforcement (`docs/stewardship/resilience.md`).
 
 ### Out of scope
 

@@ -43,17 +43,19 @@ BYO-substrate consumers (DREAM) link `erly-supervisor-host-core` directly.
 `handle_mailbox_event` intercepts `MailboxEvent::Killed` **before** the
 `From<MailboxEvent>` conversion. The `From` impl maps `Killed -> Exit`, which
 would tell the supervisor "a linked process died" when in fact the
-supervisor's own mailbox is gone. On `Killed` the method returns `Ok(())` and
-the consumer observes the condition on the next `mailbox().recv()` call
-(which also returns a closed/killed signal). The supervisor's state is left
-consistent; subsequent calls fail gracefully.
+supervisor's own mailbox is gone. On `Killed` the method drains any
+in-flight termination cleanly (synthesises the awaited DOWN as `killed`,
+then replays buffered events) and returns
+`Err(SupervisorHostError::SupervisorTerminated { reason })` carrying the
+exit reason. The user's `?` propagates the death so their event loop
+breaks; surviving child pids remain in `which_children` for the consumer
+to terminate before dropping the host.
 
-The same intercept fires inside `drive_pending` when the mailbox closes mid-
-wait: `MailboxEvent::Killed` and a closed-channel return from
-`AsyncMailbox::recv` both synthesise the awaited DOWN as `killed` (via
-`killed_term()`) so the pending-termination sequence completes rather than
-spinning. Identical logic to the blocking bridge's `MailboxError::Killed`
-fallback path.
+The same intercept fires inside `drive_pending` when the mailbox closes
+mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
+`killed` reason (via `killed_term()`) and surfaces the same
+`SupervisorTerminated` error. The blocking bridge mirrors this path on
+`MailboxError::Killed`.
 
 ## Scope
 
@@ -74,6 +76,13 @@ fallback path.
 - `with_node(&Node, RestartStrategy, max_restarts, max_seconds) -> impl Future<Output = Result<Self, _>>`
   -- async constructor; acquires a `NodeSubstrateGuard` via
   `node.substrate().await`, calls `SupervisorHost::with_substrate`, returns.
+  Rejects `SimpleOneForOne` with `SimpleOneForOneRequiresDynamic` (that
+  strategy requires the shared-spec constructor below).
+- `with_node_dynamic(&Node, max_restarts, max_seconds, shared_spec)
+  -> impl Future<Output = Result<Self, _>>` -- the `SimpleOneForOne`
+  constructor. The shared spec is set once at construction, mirroring OTP
+  `supervisor.erl:2249-2272`'s single `#child{}` record; per-instance
+  differentiation is encoded via the closure's captured state.
 - All read-only passthrough delegates: `self_pid()`, `mailbox()`,
   `take_events()`, `which_children()`, `count_children()`,
   `has_pending_termination()`, `pending_await()`, `has_pending_retries()`.
@@ -82,8 +91,10 @@ fallback path.
 - `start_child(&Node, ChildSpec) -> impl Future<Output = Result<Pid, _>>`
   -- validates, awaits the start closure, registers the pid with the core,
   drains pending starts.
-- `start_dynamic_child(&Node, ChildSpec) -> impl Future<Output = Result<Pid, _>>`
-  -- dynamic variant for `SimpleOneForOne`.
+- `start_dynamic_child(&Node) -> impl Future<Output = Result<Pid, _>>`
+  -- spawns a fresh dynamic child instance under a `SimpleOneForOne`
+  supervisor using the shared spec stashed at `with_node_dynamic` time.
+  Takes NO spec arg.
 - `request_terminate_child(&Node, &Atom) -> impl Future<Output = Result<(), _>>`
   -- sends the exit signal and records the `PendingTermination`, then returns.
   Not blocking; use `terminate_child` for the await-to-dead variant.
@@ -178,28 +189,19 @@ async drive helpers, and the Killed intercept.
 
 ---
 
-## Known coupling (latent node behaviour)
+## Driving normal-completion in tests
 
-The tokio test suite does not exercise `auto_shutdown` end-to-end beyond the
-spec-validation rejection. The full trigger path requires a significant child
-to exit normally (its `permanent`/`transient` restart policy decides "no
-restart" -> `auto_shutdown` fires). In the tokio node, driving a normal exit
-today relies on `node.exit(pid, normal)`, which per OTP is a no-op for a
-non-trapping process (an external `exit(pid, normal)` does not kill the
-target). The `auto_shutdown_any_significant_triggers_on_significant_down`
-test was omitted from the tokio suite for this reason; it would need to call
-`node.terminate_local(&pid)` (which `erly-node-tokio` does not yet expose),
-the OTP-correct mechanism for "a process completed with reason R -> fires
-`DOWN(R)` to monitors".
-
-The substrate-generic `auto_shutdown` logic is exercised by:
-- `erly-supervisor-host-blocking/tests/strategies.rs` (`auto_shutdown`
-  section, using `node.terminate_local`).
-- `erly-supervisor-host-core/tests/cross_substrate.rs` (foreign substrate,
-  full `auto_shutdown` state machine without a concrete node).
-
-When `erly-node-tokio` gains a `terminate_local` primitive (backlog), the
-tokio strategies test can be extended to cover the full trigger path.
+OTP's "process exits `normal` by returning from its loop, firing `DOWN(normal)`
+to monitors" maps to `Node::terminate_local(pid)` on both nodes; the
+unified exit-signal helper makes `Node::exit(pid, normal)` a no-op for
+non-trapping pids (the OTP-correct behaviour for an external exit signal,
+per `erlang.erl exit_signal/2`). The
+`auto_shutdown_any_significant_triggers_on_significant_down` test uses
+`node.terminate_local(&pid).await` to drive the significant child's normal
+completion -- the same primitive `erly-supervisor-host-blocking/tests/strategies.rs`
+already uses for its normal-completion paths. Any tokio-side test that
+needs "the child returned normally" must call `terminate_local`, not
+`node.exit(pid, normal)`.
 
 ---
 
@@ -235,18 +237,28 @@ behaviour; substrate-generic state-machine coverage lives in
   no restart; spec removed.
 - `killed_event_intercepted_not_routed_as_exit` -- a synthesised
   `MailboxEvent::Killed` is intercepted before the `From` conversion; the
-  supervisor returns `Ok(())` and no restart logic fires (the Killed-vs-Exit
-  intercept pinned by test).
+  bridge returns `Err(SupervisorTerminated { reason })` and no restart logic
+  fires. The dead supervisor leaves its children in `which_children` for the
+  caller to clean up. Pins the Killed-vs-Exit intercept + SupervisorTerminated
+  surfacing.
 - `terminate_child_completes_synchronously_via_drive_pending` -- `terminate_child`
   returns only after the child's DOWN is consumed.
+- `auto_shutdown_any_significant_triggers_on_significant_down` --
+  significant transient child exits normally via `node.terminate_local`;
+  `handle_mailbox_event` returns `Err(AutoShutdownTriggered)` and the
+  `AutoShutdownTriggered` observability event is emitted.
 - `significant_under_never_rejected_at_spec_validation` -- `auto_shutdown`
   validation: a significant child under `Never` is rejected.
 - `start_failure_defers_retry_via_drive_retries` -- a start_fn failure during
   restart marks the child `ChildStatus::Restarting`; `has_pending_retries`
   holds.
-- `simple_one_for_one_rejects_start_child` -- named `start_child` rejected.
-- `simple_one_for_one_dynamic_children_share_starter` -- `start_dynamic_child`
-  succeeds; `which_children` reports `id = undefined`.
+- `simple_one_for_one_rejects_plain_with_node` -- `with_node` rejects
+  `SimpleOneForOne` (requires `with_node_dynamic`).
+- `simple_one_for_one_rejects_start_child` -- named `start_child` rejected on
+  a `with_node_dynamic`-constructed supervisor.
+- `simple_one_for_one_dynamic_children_share_starter` -- multiple
+  `start_dynamic_child(&node)` calls all use the shared spec stashed at
+  `with_node_dynamic` time; `which_children` reports `id = undefined`.
 - `simple_one_for_one_terminate_child_by_id_rejected` -- `terminate_child`
   by id on `SimpleOneForOne` returns `SimpleOneForOneTerminateByPid`.
 
@@ -254,6 +266,6 @@ behaviour; substrate-generic state-machine coverage lives in
 
 ## Open questions
 
-The `erly-node-tokio` `terminate_local` gap (see Known coupling above).
-When that primitive lands, extend the tokio strategies test to cover the full
-`auto_shutdown` trigger path and close this note.
+None standing. (The prior `erly-node-tokio` `terminate_local` gap was a
+documentation error -- the primitive already exists; the
+`auto_shutdown_any_significant_triggers_on_significant_down` test uses it.)
