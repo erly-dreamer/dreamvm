@@ -184,18 +184,55 @@ this doc becomes a graveyard.
     the name entry pointing at the now-dead pid). Tokio has no
     analogous path -- only `terminate_local` reaches teardown there,
     and it already unregisters_pid first.
-  - *Pre-existing: `register_name` does not reject the `undefined`
-    atom.* OTP's `register/2` (`erts_register_name` in `register.c`)
-    rejects four cases; today's chunk implements three of them
-    (PidNotLocal / ProcessNotAlive / PidAlreadyRegistered) plus the
-    pre-existing NameAlreadyRegistered. The fourth -- rejecting
-    `undefined` as the name -- is a pre-existing gap (atoms can be
-    `undefined` in our Rust type system; OTP treats this atom
-    specially). Small fix: an extra `if name.as_str() == "undefined"
-    { return Err(NodeError::InvalidName) }` on both nodes plus a
-    matching conformance scenario. Engineering reason for parking:
-    not in scope of today's audit; small enough to bundle into the
-    next register-tier touch.
+  - *`register_name` `undefined`-atom rejection -- DONE.* Fourth
+    OTP `register/2` rule landed on both nodes plus the stub
+    (`NodeError::InvalidName`); pinned by the conformance
+    `register_undefined_name_fails` scenario. The rule set now
+    matches OTP `register.c::erts_register_name` exactly.
+  - *Audit "invariants the recent fixes rely on" for other
+    violators.* The `unregister_client_pid` find this session was a
+    real one -- it violated the "registered => subscribed"
+    invariant the OTP-fidelity `register_name` alive-check
+    introduced. Suggests a focused ~30-minute sweep: grep for
+    direct inserts/removes that bypass public helpers for (a)
+    `monitor_registry.insert` outside `add_*_targeted` (could
+    leave entries unindexed in `by_target_pid` /
+    `name_targeted_by_pid`), (b) `named_processes.map.insert`
+    outside `register_name` (would bypass the OTP rules), (c)
+    `mailbox_manager.unsubscribe` outside `terminate_local` /
+    `unregister_client_pid` (both fixed). Closes the class of
+    "internal API bypassed the public invariant" bugs the
+    `unregister_client_pid` find represented.
+  - *`subscribe()` overwrites silently on double-subscribe.*
+    Today's chunk documented the footgun in the docstring (both
+    nodes); the OTP-fidelity move is to reject with
+    `NodeError::AlreadySubscribed` instead. Small fix on both nodes
+    (~5 lines each) plus test updates wherever double-subscribe was
+    accidentally relied on. Trigger: next subscribe-tier touch, or
+    when a consumer surfaces a real double-subscribe bug.
+  - *Conformance battery `find_name_for_pid` O(N) per
+    `register_name`.* Toolbox-scale fine; quadratic for a host
+    that registers many children with explicit names (e.g. a
+    supervisor with 100 named children -> 100*100/2 = 5000 atom
+    compares). Add a `pid -> name` reverse map to
+    `NamedProcessRegistry` if anyone surfaces a scaling concern.
+    No current consumer.
+  - *Conformance battery is one big test (`*_conforms_to_the_substrate_battery`).*
+    All 24 pinned scenarios run in `run_all`; first failing
+    assertion stops the whole battery. Future ergonomics:
+    per-scenario test methods so failures surface individually.
+    Bigger refactor -- either macro-based test generation, or
+    hand-rolled per-scenario wrappers in each per-node
+    `tests/conformance.rs`. Trigger: a chunk where a battery
+    failure obscures multiple unrelated regressions.
+  - *Conformance battery as a stewardship-tier spec doc.* The
+    battery now pins 24 OTP-cited rules cross-substrate; it is the
+    de facto OTP-fidelity baseline for `NodeSubstrate`
+    implementors (the two nodes + DREAM post-v0.5). Worth
+    elevating in `docs/stewardship/` as "the conformance battery
+    is the spec; new substrate implementors must pass it."
+    Writing task; no forcing function yet (the DREAM bring-up
+    will be it).
   - *Periodic audit: scan realotp tests for the false-pass shape.* One
     instance was found this session in
     `crates/erly-node-tokio/tests/realotp_inbound_monitor.rs` (helper
