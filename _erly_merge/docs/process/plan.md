@@ -42,15 +42,18 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`genserver` / `supervisor-host` tokio `-core` retrofit.** The host-fleet
-`NodeSubstrate` retrofit continues now that the tokio-node structured-GenCall
-enabler has landed (see *Last completed*). The next DREAM consumers are the
-gen_call hosts -- `erly-genserver-tokio` and `erly-supervisor-host-tokio` --
-whose tokio bridges can now call `SubstrateEvent::from(event)` without
-re-decoding (the blocker has been removed). Both crates currently bind to a
-concrete `&Node` (`with_node`); the retrofit extracts a generic `-core` (sans-io,
-generic over `NodeSubstrate`) and makes the runtime crates thin bridges, exactly
-as `pg-host` proved. Detail in `backlog.md` (the host-fleet item, step 2).
+**`supervisor-host` tokio `-core` retrofit.** The genserver half of the
+gen_call-host retrofit is done (see *Last completed*); `supervisor-host`
+remains. Extract `erly-supervisor-host-core` (sans-io, generic over
+`NodeSubstrate`), reduce `erly-supervisor-host-blocking` to a thin bridge, and
+reconcile `erly-supervisor-host-tokio` (still `with_node`-bound) up to parity --
+the same `-core` + classify/reconcile shape the genserver chunk and `pg-host`
+proved. Note: `erly-supervisor-host-blocking` already consumes
+`erly-genserver-blocking` (verified -- check how it composes the gen_server
+model before extracting, so the supervisor `-core` reuses `erly-genserver-core`
+rather than forking dispatch). `supervisor-host` is bigger than genserver
+(`host.rs` ~1437 lines blocking, ~516 tokio); budget the dispatch accordingly.
+Detail in `backlog.md` (the host-fleet item, step 2).
 
 ## Up next
 
@@ -72,26 +75,29 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>` bridge --
-the enabler for the `genserver` / `supervisor-host` tokio `-core` retrofits.**
-`erly-node-tokio` now decodes inbound `'$gen_call'` and `{system,...}` messages
-into structured `MailboxEvent::GenCall` / `MailboxEvent::SysCall` variants before
-mailbox delivery (for subscribed pids), mirroring `erly-node-blocking`. The
-sys-message decode helpers (`try_decode_system_message` /
-`classify_system_message` / `SystemMessageEnvelope`) were lifted from
-`erly-node-blocking`'s private `node.rs` to `erly-node-substrate` (layer 6,
-shared by both node siblings). `erly-node-tokio` gained `substrate_event.rs`
-with `From<MailboxEvent> for SubstrateEvent` (six arms; `Killed` -> `Exit` with
-a one-line rationale; no `NodeUp`/`NodeDown` because those ride the separate
-`NodeEvent` stream). The tokio bridges (`erly-file-host-tokio`,
-`erly-code-host-tokio`) now call `SubstrateEvent::from(event)` without
-re-decoding, symmetric with the blocking bridges. The stale "asymmetry vs
-blocking" doc sections are removed. `erly-genserver-tokio` gained a `GenCall`
-arm (direct handle_call dispatch, no re-decode). The `by-design.md` section is
-reframed (historical gap closed; dist-peer-only invariant preserved).
-Unit tests: 4 decode-hook tests in `conn.rs`, 5 `From` tests in
-`substrate_event.rs`, and a new end-to-end `mode_b_inbound_gen_call_decodes_to_structured_variant`
-integration test in `tests/mode_bc.rs`.
+**`genserver` tokio `-core` retrofit -- `erly-genserver-core` extracted; both
+runtime crates are thin bridges; tokio reaches blocking parity.** New crate
+`erly-genserver-core` (layer 8, sans-io, generic over `NodeSubstrate`) holds the
+substrate-generic gen_server model: the sync `GenServer` trait, the reply enums,
+`Outcome`/`ApplyResult`, `GenServerError<E>`, sync `spawn_genserver` /
+`dispatch_event`, and `apply_outcome` made GENERIC OVER STATE (`<St, S>`) so the
+tokio sibling shares it. The dispatch is decomposed into `classify(SubstrateEvent)
+-> Dispatch` (routing + cast-decode + EXIT/DOWN/nodeup/nodedown info-message
+synthesis) and `outcome_from_{call,cast,info,sys}_reply` mappers -- both runtimes
+build their dispatch over these, so the reply-mapping cannot drift between sync
+and async. `erly-genserver-blocking` reduced to `run_drive_loop` + re-exports.
+`erly-genserver-tokio` rewired off the core seam (async dispatch over `classify`
++ mappers, `apply_outcome` via a transient `node.substrate().await` guard) and
+brought to parity: added `handle_sys`, switched to `SubstrateEvent` routing,
+fixed the init-failure teardown to `terminate_local` (was a slot-leaking
+`unregister_name`), dropped the now-redundant `decode_gen_call` fallback, and
+intercepts `MailboxEvent::Killed` before the `SubstrateEvent::from` conversion
+(which maps `Killed -> Exit`). Fresh-eyes review clean (behaviour-identity of the
+refactor verified arm-by-arm). Tests: core holds the cross-substrate +
+callback-dispatch suites; tokio gained async parity tests (handle_sys,
+MonitorDown/Exit info-synthesis routing). `erly-genserver-tokio` flipped to
+`ready candidate` (the `ready` flip rides the host-fleet readiness pass).
+Preflight green.
 
 ## Recent discoveries
 
