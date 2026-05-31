@@ -770,10 +770,14 @@ impl<M> SupervisorHost<M> {
                 *v -= 1;
             }
         }
-        // Pending-start indices shift too -- if the bridge already started
-        // draining, this is defensive (a removal mid-drain only happens via
-        // `remove_child_at` paths whose pending_starts queue is empty), but
-        // keeping the queue in sync makes the invariant easier to reason about.
+        // Pending-start queue: drop the removed child's own entry first
+        // (it will never run -- the child is gone), THEN shift the rest.
+        // Reachable when an earlier drain aborted via Substrate(_) from
+        // `apply_start_result`, leaving idx in the queue; a subsequent
+        // `request_terminate_child` for that child hits the pid=None
+        // short-circuit here, and without the retain the stale idx would
+        // refer to the next-up child after the Vec shrinks.
+        self.pending_starts.retain(|&q_idx| q_idx != idx);
         for q_idx in self.pending_starts.iter_mut() {
             if *q_idx > idx {
                 *q_idx -= 1;

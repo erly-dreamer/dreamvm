@@ -413,3 +413,70 @@ fn mutating_ops_rejected_mid_termination_over_foreign_substrate() {
     // via the start path above.
     let _ = (start_dynamic_child as fn(_, _, _, _, _) -> _,);
 }
+
+/// Regression: `remove_child_at` must drop the removed child's own entry
+/// from `pending_starts`, not just shift higher entries. Reachable when a
+/// drain aborted mid-way (Substrate error from `apply_start_result`) leaves
+/// the failed idx queued and the user then calls `request_terminate_child`
+/// for that child, hitting the pid=None short-circuit. Without the drop,
+/// the stale idx would refer to the next-up child after the Vec shrinks,
+/// and the next drain would invoke the wrong starter.
+#[test]
+fn remove_child_at_drops_self_from_pending_starts() {
+    let mut stub = StubSubstrate::new("sup@stub");
+    let mut sup =
+        Sup::with_substrate(&mut stub, RestartStrategy::OneForOne, 10, 60).expect("supervisor");
+    let mut starters = Starters::new();
+
+    let starts = Arc::new(Mutex::new(0u32));
+    let pid_a = start_child(
+        &mut sup,
+        &mut starters,
+        &mut stub,
+        spec("a", Shutdown::BrutalKill),
+        counting_start_fn(Arc::clone(&starts)),
+    )
+    .expect("start a");
+    start_child(
+        &mut sup,
+        &mut starters,
+        &mut stub,
+        spec("b", Shutdown::BrutalKill),
+        counting_start_fn(Arc::clone(&starts)),
+    )
+    .expect("start b");
+    let _ = sup.take_events();
+
+    // Crash A. on_child_down clears its pid and queues a single restart;
+    // pending_starts = [idx_A=0]. We do NOT drain (simulating a bridge that
+    // aborted mid-drain via a Substrate error from apply_start_result).
+    sup.handle_event(
+        &mut stub,
+        SubstrateEvent::Exit {
+            from: pid_a,
+            reason: atom_term("crash"),
+        },
+    )
+    .expect("handle A's exit");
+    assert!(
+        !sup.has_pending_termination(),
+        "OneForOne queues a single restart, no group termination"
+    );
+
+    // User cleans up by terminating A (now pid=None). The short-circuit
+    // calls remove_child_at(0).
+    sup.request_terminate_child(&mut stub, &atom("a"))
+        .expect("terminate non-running a");
+
+    // After the fix: pending_starts is empty (A's queued restart was
+    // dropped along with A). Before the fix: pending_starts still contained
+    // [0], now referring to B's slot (B shifted from idx 1 to idx 0). The
+    // next drain would invoke A's starter against B -- wrong starter for
+    // the wrong child. Verified by next_pending_start returning None.
+    assert!(
+        sup.next_pending_start().is_none(),
+        "pending_starts must drop the removed child's queued restart"
+    );
+    // B's pid is unchanged.
+    assert_eq!(sup.count_children().active, 1);
+}
