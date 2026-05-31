@@ -40,17 +40,27 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** This session landed: MSRV CI gate,
-deep lattice proptest stage in `preflight-matrix`, the inbound
-MonitorP stale-named-monitor entries fix on both nodes, the
-**substrate-API `monitor(from, Name(...))` correctness fix on
-both nodes** (3-bug class -- noproc DOWN now fires, indexing by
-resolved pid restored, DOWN target term carries `{Name, Node}`),
-new conformance battery scenarios pinning those rules cross-
-substrate, an inbound `DistMessage::Link` audit finding now in
-backlog, plus a `MonitorRegistry` asymmetry by-design entry and
-the xtask MSRV PATH-assumption note. Pull the next item into
-*Now* from `backlog.md` when work begins on it.
+**No active *Now* item.** This session landed two large
+correctness chunks plus several smaller cleanups. The chunks:
+(1) the inbound MonitorP stale-named-monitor entries fix on both
+nodes, and (2) the substrate-API `monitor(from, Name(...))`
+3-bug class fix on both nodes. Sweeps: `monitor_target_to_term`
+lifted to `erly-node-substrate` (single home); the
+`add_inbound_named` / `record_inbound_named_monitor` methods
+renamed to drop the now-misleading "inbound" prefix; the
+substrate `register(name, pid)` API gained OTP-fidelity checks
+(`PidNotLocal` / `ProcessNotAlive` / `PidAlreadyRegistered`) and
+matching conformance scenarios; `Observed::Down` extended with a
+`DownTarget::{Pid, Name { name }}` structural-shape enum so the
+conformance battery now pins bug C cross-substrate (atoms are
+stable, pid identity stripped); the SPAWN_REQUEST inbound arm
+audited (no new bugs; `spawn_defer_timeout` deferred item
+unchanged); inbound `DistMessage::Link` record-defensively
+finding recorded in backlog; by-design entry for
+`MonitorRegistry` asymmetry; xtask MSRV PATH-assumption note;
+and the now-dead `SystemMessageHandler` name-routed fallback
+recorded in backlog for a future cleanup. Pull the next item
+into *Now* from `backlog.md` when work begins on it.
 
 ## Up next
 
@@ -72,10 +82,54 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Substrate-API monitor-by-name 3-bug class closed on both nodes
-+ conformance battery scenarios pinned the rules.** A cross-cutting
-audit triggered by the prior chunk's inbound MonitorP fix surfaced
-three silent-hang bugs in `NodeCore::monitor(from,
+**Substrate-tier monitor / register sweep + conformance battery
+extensions.** Followed on from the prior chunk's substrate-API
+monitor-by-name fix with a wider cleanup pass:
+
+- `monitor_target_to_term` is now a single function in
+  `erly-node-substrate::value_types` (was byte-duplicated across
+  both Node siblings); both nodes import the shared helper.
+- `add_inbound_named` / `record_inbound_named_monitor` renamed
+  to `add_name_targeted` / `record_name_targeted_monitor`; the
+  `inbound_named_by_pid` field is now `name_targeted_by_pid`.
+  The "inbound" prefix lied after the prior chunk's outbound-
+  local-name reuse landed. Docstrings updated to name both call
+  sites.
+- `NodeCore::register_name` on both nodes now enforces the three
+  OTP-fidelity rules from `bif.c` `register_2`: pid must be
+  local (`PidNotLocal`), pid must be alive (`ProcessNotAlive`),
+  pid must not already hold a name (`PidAlreadyRegistered`). New
+  `NamedProcessRegistry::find_name_for_pid` reverse lookup
+  (O(N), toolbox-scale fine) backs the third rule. Existing
+  tests adapted to subscribe before register; the one
+  `system_message_handler_get_state` realotp test that relied on
+  registering an unsubscribed pid was deleted (the precondition
+  is now unreachable through public API; the
+  `SystemMessageHandler` config option remains, only its
+  name-routed dispatch fallback is now dead code -- recorded as
+  a backlog follow-up).
+- Conformance battery: `run_identity` extended with three
+  `register/2` rejection scenarios pinning the rules cross-
+  substrate; `Observed::Down` extended with a `DownTarget::{Pid,
+  Name { name }}` structural-shape enum so bug C from the prior
+  chunk (DOWN object shape on name-target monitors) is now
+  pinned cross-substrate, not just per-node. The shape is
+  identity-free: atoms are stable across substrates (preserved),
+  pids are substrate-minted (stripped) -- the design tension was
+  resolved in favour of preserving structural shape while
+  retaining the identity-stripping principle for pids. Each
+  per-node `tests/conformance.rs` gained a small
+  `classify_down_target` helper.
+- SPAWN_REQUEST inbound arm auditing: no new findings; the arm
+  is OTP-faithful, peer-disconnect cleanup is correct, and the
+  `reply_spawn_request` best-effort-send semantics match
+  consumer expectations. The known `spawn_defer_timeout`
+  deferred item stays in scope as is.
+
+**Prior chunk -- substrate-API monitor-by-name 3-bug class
+closed on both nodes + first cross-substrate conformance pin.**
+A cross-cutting audit triggered by the inbound MonitorP fix
+surfaced three silent-hang bugs in `NodeCore::monitor(from,
 MonitorTarget::Name(...))` on each node:
   - **A**: unregistered name returned `Ok(ref)` without firing the
     immediate `DOWN(noproc)` OTP delivers per

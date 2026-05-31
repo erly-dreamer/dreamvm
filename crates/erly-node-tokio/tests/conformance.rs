@@ -18,7 +18,8 @@
 
 use std::time::Duration;
 
-use erly_node_substrate_conformance::{ConformanceSubject, Observed, run_all};
+use erly_etf::Term;
+use erly_node_substrate_conformance::{ConformanceSubject, DownTarget, Observed, run_all};
 use erly_node_tokio::{
     AsyncMailbox, MailboxError, MailboxEvent, MailboxOverflowPolicy, Node, NodeConfig, NodeMode,
     NodeSubstrateGuard,
@@ -51,8 +52,11 @@ impl<'a> ConformanceSubject for TokioSubject<'a> {
                 Ok(Some(MailboxEvent::Killed { reason, .. })) => {
                     out.push(Observed::Killed { reason })
                 }
-                Ok(Some(MailboxEvent::MonitorDown { reason, .. })) => {
-                    out.push(Observed::Down { reason })
+                Ok(Some(MailboxEvent::MonitorDown { reason, target, .. })) => {
+                    out.push(Observed::Down {
+                        reason,
+                        target: classify_down_target(&target),
+                    })
                 }
                 // GenCall / SysCall do not appear in the conformance battery
                 // (it tests base mailbox semantics, not the decode hook).
@@ -63,6 +67,24 @@ impl<'a> ConformanceSubject for TokioSubject<'a> {
         }
         out
     }
+}
+
+/// Classify the `target` term of a `MailboxEvent::MonitorDown` into the
+/// identity-free [`DownTarget`] shape: `Term::Pid` -> `DownTarget::Pid`
+/// (identity stripped); `Term::Tuple([Atom(Name), Atom(Node)])` ->
+/// `DownTarget::Name { name }` (the atom is stable across substrates, so
+/// it is preserved); anything else -> `DownTarget::Pid` (best-effort
+/// fallback that loses information rather than panicking, since the
+/// battery's assertion will then surface the mismatch).
+fn classify_down_target(target: &Term) -> DownTarget {
+    if let Term::Tuple(elems) = target
+        && elems.len() == 2
+        && let Term::Atom(name) = &elems[0]
+        && matches!(elems[1], Term::Atom(_))
+    {
+        return DownTarget::Name { name: name.clone() };
+    }
+    DownTarget::Pid
 }
 
 fn config() -> NodeConfig {

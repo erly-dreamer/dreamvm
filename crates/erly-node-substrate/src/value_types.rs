@@ -7,7 +7,7 @@
 //! (`erly_node_blocking::SendTarget`, etc.).
 
 use erly_etf::Term;
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 
 /// The target of a substrate `send` call.
 pub enum SendTarget {
@@ -109,6 +109,32 @@ impl GenCallEnvelope {
             tag,
             request,
         })
+    }
+}
+
+/// Render a [`MonitorTarget`] as the `Object` term carried in a `'DOWN'`
+/// message, parameterized by the node the monitored entity lives on.
+///
+/// A pid-target monitor's object is the bare pid; a name-target monitor's
+/// object is the `{Name, Node}` 2-tuple OTP `erl_bif_info.c:1810-1814` (and
+/// the `erlang:monitor/2` docs) prescribe. `node` is *which* node the
+/// monitored entity lives on: the local node sysname for an inbound or
+/// outbound-local-name monitor, the peer's node name for an outbound
+/// named-remote monitor.
+///
+/// Lifted from `erly-node-blocking` and `erly-node-tokio` (byte-identical
+/// helpers); single home so the two siblings stay in lockstep when the
+/// rendering rule evolves (e.g. if OTP ever adds an alias-target DOWN
+/// object).
+pub fn monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term {
+    match target {
+        MonitorTarget::Pid(pid) => Term::Pid(pid.clone()),
+        MonitorTarget::Name(name) => Term::Tuple(vec![
+            Term::Atom(name.clone()),
+            Term::Atom(
+                Atom::from_utf8(node.as_str().as_bytes()).expect("node name is always valid UTF-8"),
+            ),
+        ]),
     }
 }
 

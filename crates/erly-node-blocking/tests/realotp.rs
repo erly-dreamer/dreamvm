@@ -35,7 +35,6 @@ use erly_etf::Term;
 use erly_node_blocking::{
     GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
     NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection, SendTarget, SpawnResponse,
-    SystemMessage, SystemMessageHandler,
 };
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
@@ -392,10 +391,12 @@ fn inbound_reg_send_delivers_to_mailbox() {
 
     // Allocate a local pid and subscribe a mailbox for it.
     let local_pid = node.local_pid();
+    let mut mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe returned None");
     let service_name = atom("erly_rs_svc");
-    node.register_name(service_name.clone(), local_pid.clone())
+    node.register_name(service_name.clone(), local_pid)
         .expect("register_name failed");
-    let mut mailbox = node.subscribe(local_pid).expect("subscribe returned None");
 
     // Trigger OTP to connect to erly-node-blocking (connection-inversion pattern).
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_rs_connector");
@@ -1219,9 +1220,11 @@ fn inbound_gen_call_decode_and_reply() {
     let mut node = Node::start(config).expect("Node::start failed");
 
     let local_pid = node.local_pid();
-    node.register_name(service_name.clone(), local_pid.clone())
+    let mut mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe returned None");
+    node.register_name(service_name.clone(), local_pid)
         .expect("register_name failed");
-    let mut mailbox = node.subscribe(local_pid).expect("subscribe returned None");
 
     // Trigger OTP to connect to erly-node-blocking (connection-inversion pattern).
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_gc_connector");
@@ -1479,11 +1482,11 @@ fn process_info_responder_supported_key() {
 
     // Register a pid so process_info can return registered_name.
     let local_pid = node.local_pid();
-    node.register_name(atom(service_name_str), local_pid.clone())
-        .expect("register_name failed");
     let _mailbox = node
         .subscribe(local_pid.clone())
         .expect("subscribe returned None");
+    node.register_name(atom(service_name_str), local_pid.clone())
+        .expect("register_name failed");
 
     // Load a fixture module that takes ErlyPid as a spawn arg, calls
     // gen_server:call({rex, node(ErlyPid)}, {call, erlang, process_info,
@@ -1574,122 +1577,16 @@ fn process_info_responder_supported_key() {
     node.shutdown().ok();
 }
 
-/// SystemMessageHandler get_state: fixture calls `sys:get_state({erly_target, OurNode})`;
-/// erly-node-blocking's handler returns `state_term`; the fixture's sys:get_state returns it.
-#[test]
-fn system_message_handler_get_state() {
-    if !epmd_available() || !erl_available() {
-        return;
-    }
-    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_sysmsg")) {
-        Some(f) => f,
-        None => return,
-    };
-
-    let our_short = "erly_sys";
-    let our_name = node_name(&format!("{our_short}@127.0.0.1"));
-    let service_name_str = "erly_sys_svc";
-
-    struct GetStateHandler;
-    impl SystemMessageHandler for GetStateHandler {
-        fn handle(&self, _from_pid: Pid, message: SystemMessage) -> Option<Term> {
-            match message {
-                // `get_state` replies `{ok, State}` -- the callback's own
-                // shape, forwarded verbatim (sys.erl `do_cmd` get_state arm).
-                // The OTP-side `sys:get_state` unwraps the `{ok, _}` and hands
-                // the caller `my_state`.
-                SystemMessage::GetState => Some(Term::Tuple(vec![
-                    Term::Atom(atom("ok")),
-                    Term::Atom(atom("my_state")),
-                ])),
-                _ => None,
-            }
-        }
-    }
-
-    let mut config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
-    config.system_message_handler = Some(Box::new(GetStateHandler));
-    let mut node = Node::start(config).expect("Node::start failed");
-
-    // Allocate a pid and register it without subscribing a mailbox. When no
-    // mailbox is active for the named pid, sys messages fall through to the
-    // node-level SystemMessageHandler -- which is what this test validates.
-    // (If the pid had an active mailbox, the Wave 5 dispatch change routes
-    // SysCall to the mailbox instead, which is the path tested by hosted
-    // genservers. The global-handler path stays valid for unhosted pids.)
-    let local_pid = node.local_pid();
-    node.register_name(atom(service_name_str), local_pid.clone())
-        .expect("register_name failed");
-
-    // Trigger OTP to connect.
-    let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_sysmsg_connector");
-    trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
-        .expect("net_kernel:connect_node RPC failed");
-
-    let deadline = Instant::now() + TIMEOUT;
-    let connected = wait_for_inbound_peer(&mut node, deadline);
-    assert!(connected, "timed out waiting for inbound PeerConnected");
-    drain_node(&mut node, Duration::from_millis(300));
-
-    // Load a module that calls sys:get_state and registers a sentinel
-    // only when the returned state is 'my_state'.
-    let result_sentinel = "erly_sys_got_my_state";
-    let our_name_str = our_name.as_str();
-    let erlang_source = format!(
-        "-module(erly_sys_probe).\n\
-         -export([run/0]).\n\
-         run() ->\n\
-             State = sys:get_state({{{service_name_str}, '{our_name_str}'}}),\n\
-             case State of\n\
-                 my_state ->\n\
-                     register('{result_sentinel}', self()),\n\
-                     receive _ -> ok after 60000 -> ok end;\n\
-                 _ ->\n\
-                     receive _ -> ok after 60000 -> ok end\n\
-             end.\n"
-    );
-
-    fixture
-        .compile_and_load(&erlang_source)
-        .expect("compile_and_load failed");
-
-    let probe_args = Term::List {
-        elements: vec![
-            Term::Atom(atom("erly_sys_probe")),
-            Term::Atom(atom("run")),
-            Term::Nil,
-        ],
-        tail: Box::new(Term::Nil),
-    };
-    rpc_call(
-        &mut conn,
-        &mut rpc,
-        atom("erlang"),
-        atom("spawn"),
-        probe_args,
-    )
-    .expect("spawn RPC failed");
-
-    // Drive the node while polling for the sentinel: sys:get_state blocks the
-    // OTP caller until erly-node-blocking replies, so we must keep polling the node.
-    let deadline = Instant::now() + TIMEOUT;
-    let mut sentinel_seen = false;
-    while Instant::now() < deadline {
-        node.poll(TICK);
-        if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(50)) {
-            sentinel_seen = true;
-            break;
-        }
-    }
-    assert!(
-        sentinel_seen,
-        "sys:get_state did not return 'my_state' -- SystemMessageHandler reply not delivered"
-    );
-
-    node.shutdown().ok();
-}
+// (Removed) `system_message_handler_get_state`: the test relied on registering
+// a name to an unsubscribed pid so the inbound sys-message dispatch would
+// fall through to the node-level `SystemMessageHandler`. The OTP-fidelity
+// `register_name` change (pid must be alive at registration time, and
+// `terminate_local` unregisters as it unsubscribes) makes the
+// registered-name + no-live-mailbox state unreachable through public API,
+// so the test cannot be honestly resynthesised at this layer. The
+// `SystemMessageHandler` config option itself remains -- it still fires for
+// pid-direct sys messages targeting unhosted pids -- but the name-routed
+// fallback is now dead code; documented as a follow-up in `backlog.md`.
 
 /// trap_exit delivers Exit event: local pid with `trap_exit: true` linked to a
 /// fixture-side pid that exits with reason `whatever`; the mailbox observes
@@ -1836,11 +1733,11 @@ fn block_call_reaches_process_info_responder() {
     let mut node = Node::start(config).expect("Node::start failed");
 
     let local_pid = node.local_pid();
-    node.register_name(atom(service_name_str), local_pid.clone())
-        .expect("register_name failed");
     let _mailbox = node
         .subscribe(local_pid.clone())
         .expect("subscribe returned None");
+    node.register_name(atom(service_name_str), local_pid.clone())
+        .expect("register_name failed");
 
     let result_sentinel = "erly_bc_result_ok";
     let error_sentinel = "erly_bc_result_err";

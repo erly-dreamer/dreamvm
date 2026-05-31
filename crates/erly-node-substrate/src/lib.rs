@@ -42,4 +42,6 @@ pub use substrate::NodeSubstrate;
 pub use system::{
     SystemMessage, SystemMessageEnvelope, classify_system_message, try_decode_system_message,
 };
-pub use value_types::{GenCallEnvelope, GenCallTag, LinkTarget, SendTarget};
+pub use value_types::{
+    GenCallEnvelope, GenCallTag, LinkTarget, SendTarget, monitor_target_to_term,
+};

@@ -378,6 +378,9 @@ fn node_start_no_epmd_composes_registries() {
     let r1 = node.local_ref();
     assert_ne!(r0, r1);
 
+    // Subscribe before register: OTP `erlang:register/2` rejects a dead pid
+    // with `badarg`; in erly, "alive" = "has a subscribed mailbox."
+    let _mb = node.subscribe(p.clone()).expect("subscribe");
     let name = atom("svc");
     node.register_name(name.clone(), p.clone()).unwrap();
     assert_eq!(node.whereis(&name), Some(p));
@@ -820,9 +823,9 @@ fn mailbox_recv_returns_none_on_timeout() {
 fn send_to_local_name_delivers_message() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
     let pid = node.local_pid();
+    let mut mailbox = node.subscribe(pid.clone()).unwrap();
     let name = atom("myservice");
     node.register_name(name.clone(), pid.clone()).unwrap();
-    let mut mailbox = node.subscribe(pid).unwrap();
 
     let msg = Term::SmallInteger(99);
     node.send(SendTarget::LocalName(name), msg.clone()).unwrap();
@@ -3418,10 +3421,12 @@ fn altact_sig_send_name_target_delivers_to_named_process() {
     );
 
     let local_pid = node.local_pid();
+    let mut mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe local pid");
     let service_name = atom("my_altact_service");
     node.register_name(service_name.clone(), local_pid.clone())
         .expect("register name");
-    let mut mailbox = node.subscribe(local_pid).expect("subscribe local pid");
 
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let msg = Term::SmallInteger(77);
@@ -3575,12 +3580,12 @@ fn monitored_by_lists_name_targeted_inbound_monitor() {
 
     // Register a local pid under a name; the peer will monitor that name.
     let local_pid = node.local_pid();
-    let service_name = atom("my_monitored_service");
-    node.register_name(service_name.clone(), local_pid.clone())
-        .expect("register name");
     let _mailbox = node
         .subscribe(local_pid.clone())
         .expect("subscribe local pid");
+    let service_name = atom("my_monitored_service");
+    node.register_name(service_name.clone(), local_pid.clone())
+        .expect("register name");
 
     let watcher = make_pid_for_peer(peer_name_str, 7);
     let mref = make_ref_for_peer(peer_name_str);

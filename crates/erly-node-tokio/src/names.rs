@@ -57,6 +57,18 @@ impl NamedProcessRegistry {
         self.names.get(name).cloned()
     }
 
+    /// Reverse lookup: return the name registered to `pid`, if any.
+    ///
+    /// O(N) scan over the registry; toolbox-grade scale (tens of registered
+    /// names per node) makes this fine. Called by `NodeCore::register_name`
+    /// to enforce OTP's "a pid holds at most one name" rule.
+    pub fn find_name_for_pid(&self, pid: &Pid) -> Option<Atom> {
+        self.names
+            .iter()
+            .find(|(_, registered)| *registered == pid)
+            .map(|(name, _)| name.clone())
+    }
+
     pub fn registered_names(&self) -> Vec<Atom> {
         let mut names: Vec<Atom> = self.names.keys().cloned().collect();
         names.sort_by(|a, b| a.as_str().cmp(b.as_str()));

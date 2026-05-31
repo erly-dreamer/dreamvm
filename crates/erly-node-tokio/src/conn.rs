@@ -380,7 +380,7 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
                     // monitor on that pid, so a DOWN fires when the resolved
                     // pid dies. The name is kept for the DOWN object {Name, Node}.
                     if let Some(resolved) = core.named_processes.whereis(&name) {
-                        core.record_inbound_named_monitor(ref_, from, name, resolved);
+                        core.record_name_targeted_monitor(ref_, from, name, resolved);
                     }
                     // Unresolvable name: OTP replies noproc immediately and
                     // records nothing (dist.c:2405-2408); we mirror the

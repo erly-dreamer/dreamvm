@@ -25,6 +25,18 @@ use crate::{ConformanceSubject, Observed};
 pub enum StubError {
     /// A name was already registered to another pid.
     NameAlreadyRegistered(Atom),
+    /// Tried to register a non-local pid (OTP `bif.c` `register_2`).
+    PidNotLocal(Pid),
+    /// Tried to register a pid that is not alive (OTP `bif.c` `register_2`).
+    ProcessNotAlive(Pid),
+    /// Tried to register a pid that already holds another name (OTP
+    /// `bif.c` `register_2`).
+    PidAlreadyRegistered {
+        /// The pid already holding a name.
+        pid: Pid,
+        /// The existing name the pid is registered under.
+        existing: Atom,
+    },
 }
 
 impl fmt::Display for StubError {
@@ -32,6 +44,16 @@ impl fmt::Display for StubError {
         match self {
             StubError::NameAlreadyRegistered(name) => {
                 write!(f, "name already registered: {}", name.as_str())
+            }
+            StubError::PidNotLocal(pid) => write!(f, "pid not local: {pid:?}"),
+            StubError::ProcessNotAlive(pid) => write!(f, "pid not alive: {pid:?}"),
+            StubError::PidAlreadyRegistered { pid, existing } => {
+                write!(
+                    f,
+                    "pid already registered as {}: {:?}",
+                    existing.as_str(),
+                    pid
+                )
             }
         }
     }
@@ -256,6 +278,19 @@ impl NodeSubstrate for StubSubstrate {
     }
 
     fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
+        // Mirror the Node siblings' OTP-fidelity `register/2` rules.
+        if !self.is_local_pid(&pid) {
+            return Err(StubError::PidNotLocal(pid));
+        }
+        if !self.is_process_alive(&pid) {
+            return Err(StubError::ProcessNotAlive(pid));
+        }
+        if let Some((existing, _)) = self.names.iter().find(|(_, p)| *p == &pid) {
+            return Err(StubError::PidAlreadyRegistered {
+                pid,
+                existing: existing.clone(),
+            });
+        }
         if self.names.contains_key(&name) {
             return Err(StubError::NameAlreadyRegistered(name));
         }

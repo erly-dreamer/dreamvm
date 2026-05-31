@@ -386,8 +386,8 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
 /// process exits.
 ///
 /// Verifies:
-/// - `record_inbound_named_monitor` indexes the entry by the resolved pid
-/// - `fire_monitor_down_for_pid` fires via `inbound_named_by_pid`
+/// - `record_name_targeted_monitor` indexes the entry by the resolved pid
+/// - `fire_monitor_down_for_pid` fires via `name_targeted_by_pid`
 /// - The DOWN object is `{Name, Node}` (OTP's `erts_dist_msig` requirement)
 ///
 /// The helper records `received_named_down` on the success path (meaning the
@@ -481,7 +481,7 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
 
     // Give the helper time to set up the named monitor (which causes OTP to
     // emit DOP_MONITOR_P addressed to our node, resolved to our local pid by
-    // record_inbound_named_monitor in conn.rs).
+    // record_name_targeted_monitor in conn.rs).
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Unregister the name and terminate the local pid.

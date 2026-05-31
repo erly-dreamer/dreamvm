@@ -29,6 +29,6 @@ mod subject;
 
 pub use battery::{run_all, run_identity, run_signals};
 pub use host::EchoHost;
-pub use observe::Observed;
+pub use observe::{DownTarget, Observed};
 pub use stub::{StubError, StubOpLog, StubSubstrate, StubSubstrateOp};
 pub use subject::ConformanceSubject;

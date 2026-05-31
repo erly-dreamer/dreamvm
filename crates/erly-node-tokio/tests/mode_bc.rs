@@ -616,7 +616,7 @@ async fn mode_b_inbound_monitor_p_unresolvable_name_records_nothing() {
     //
     // Before the fix: the inbound MonitorP arm recorded a
     // `MonitorTarget::Name` entry with no resolved pid. That entry was
-    // unreachable for firing (`inbound_named_by_pid` was never populated)
+    // unreachable for firing (`name_targeted_by_pid` was never populated)
     // and just leaked one HashMap slot per noproc-monitor request.
     let server = Node::start_no_epmd(test_config("erly-noproc-mon-server@127.0.0.1"))
         .await

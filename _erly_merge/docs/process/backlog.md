@@ -158,6 +158,33 @@ this doc becomes a graveyard.
     occurrences of `#[test]` (e.g. inside `/* ... */`) would still
     inflate. No instances currently in the tree; revisit if any test
     file gains a block-commented `#[test]` reference.
+  - *Node-level `SystemMessageHandler` fallback for name-routed sys
+    messages is now dead code.* Post the OTP-fidelity `register_name`
+    fix, the "registered name with no live mailbox" state is
+    unreachable through public API (register requires alive,
+    `terminate_local` unregisters as it unsubscribes). The dispatch
+    path that fell through to the node-level `SystemMessageHandler`
+    for that state can never fire on the name-routed branch; it can
+    still fire for pid-direct sys messages targeting unhosted pids
+    (a narrower-but-real case, exercised by
+    `unit.rs::system_message_suspend_replies_bare_ok`). Worth a
+    cleanup pass to either delete the unreachable branch or document
+    its remaining narrow purpose. Reference: `erly-node-blocking`
+    config `system_message_handler` field + the dispatch path on
+    inbound `Send`/`RegSend`. Deleted test:
+    `realotp.rs::system_message_handler_get_state`.
+  - *Pre-existing: `register_name` does not reject the `undefined`
+    atom.* OTP's `register/2` (`erts_register_name` in `register.c`)
+    rejects four cases; today's chunk implements three of them
+    (PidNotLocal / ProcessNotAlive / PidAlreadyRegistered) plus the
+    pre-existing NameAlreadyRegistered. The fourth -- rejecting
+    `undefined` as the name -- is a pre-existing gap (atoms can be
+    `undefined` in our Rust type system; OTP treats this atom
+    specially). Small fix: an extra `if name.as_str() == "undefined"
+    { return Err(NodeError::InvalidName) }` on both nodes plus a
+    matching conformance scenario. Engineering reason for parking:
+    not in scope of today's audit; small enough to bundle into the
+    next register-tier touch.
   - *Periodic audit: scan realotp tests for the false-pass shape.* One
     instance was found this session in
     `crates/erly-node-tokio/tests/realotp_inbound_monitor.rs` (helper

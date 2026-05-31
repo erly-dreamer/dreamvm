@@ -84,6 +84,8 @@ async fn ref_allocation_monotonic() {
 async fn register_and_whereis() {
     let node = Node::new(test_config("erly-names@127.0.0.1")).unwrap();
     let pid = node.local_pid().await;
+    // Subscribe so the pid is alive for OTP-fidelity `register_name`.
+    let _mb = node.subscribe(pid.clone()).await.expect("subscribe");
     let name = Atom::from_utf8(b"my_server").unwrap();
 
     node.register_name(name.clone(), pid.clone()).await.unwrap();
@@ -96,6 +98,8 @@ async fn duplicate_registration_fails() {
     let node = Node::new(test_config("erly-dup@127.0.0.1")).unwrap();
     let pid1 = node.local_pid().await;
     let pid2 = node.local_pid().await;
+    let _mb1 = node.subscribe(pid1.clone()).await.expect("subscribe 1");
+    let _mb2 = node.subscribe(pid2.clone()).await.expect("subscribe 2");
     let name = Atom::from_utf8(b"singleton").unwrap();
 
     node.register_name(name.clone(), pid1).await.unwrap();
@@ -110,6 +114,7 @@ async fn duplicate_registration_fails() {
 async fn unregister_then_whereis_none() {
     let node = Node::new(test_config("erly-unreg@127.0.0.1")).unwrap();
     let pid = node.local_pid().await;
+    let _mb = node.subscribe(pid.clone()).await.expect("subscribe");
     let name = Atom::from_utf8(b"temp").unwrap();
 
     node.register_name(name.clone(), pid).await.unwrap();
@@ -120,8 +125,10 @@ async fn unregister_then_whereis_none() {
 #[tokio::test]
 async fn registered_names_sorted() {
     let node = Node::new(test_config("erly-sorted@127.0.0.1")).unwrap();
+    let mut mailboxes = Vec::new();
     for n in ["zoo", "alpha", "middle"] {
         let pid = node.local_pid().await;
+        mailboxes.push(node.subscribe(pid.clone()).await.expect("subscribe"));
         node.register_name(Atom::from_utf8(n.as_bytes()).unwrap(), pid)
             .await
             .unwrap();
@@ -262,6 +269,7 @@ async fn clone_shares_core() {
     let node2 = node.clone();
 
     let pid = node.local_pid().await;
+    let _mb = node.subscribe(pid.clone()).await.expect("subscribe");
     let name = Atom::from_utf8(b"shared").unwrap();
     node.register_name(name.clone(), pid.clone()).await.unwrap();
 

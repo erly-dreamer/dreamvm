@@ -43,7 +43,8 @@ use crate::send_target::{LinkTarget, SendTarget};
 use crate::spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnRequestHandle, SpawnResponse};
 use crate::system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
 use erly_node_substrate::{
-    SystemMessageEnvelope, classify_system_message, try_decode_system_message,
+    SystemMessageEnvelope, classify_system_message, monitor_target_to_term,
+    try_decode_system_message,
 };
 
 /// Listener abstraction holding a plaintext or TLS dist listener.
@@ -798,6 +799,19 @@ impl NodeCore {
     }
 
     pub(crate) fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), NodeError> {
+        // OTP `erlang:register/2` (`bif.c` `register_2`) rejects with `badarg`
+        // for: a non-local pid, a dead pid (no live process), or a pid that
+        // already holds another name. Enforce all three before delegating to
+        // the registry's name-collision check.
+        if !self.is_local_pid(&pid) {
+            return Err(NodeError::PidNotLocal { pid });
+        }
+        if !self.is_process_alive(&pid) {
+            return Err(NodeError::ProcessNotAlive { pid });
+        }
+        if let Some(existing) = self.named_processes.find_name_for_pid(&pid) {
+            return Err(NodeError::PidAlreadyRegistered { pid, existing });
+        }
         self.named_processes.register_name(name, pid)
     }
 
@@ -1080,10 +1094,10 @@ impl NodeCore {
                 // name (`erl_bif_info.c:1810-1814`).
                 if let Some(resolved) = self.named_processes.whereis(&name) {
                     self.monitor_registry
-                        .add_inbound_named(ref_.clone(), from, name, resolved);
+                        .add_name_targeted(ref_.clone(), from, name, resolved);
                 } else if self.mailbox_manager.is_subscribed(&from) {
                     let target_term =
-                        monitor_target_to_term(&MonitorTarget::Name(name), Some(&self.name));
+                        monitor_target_to_term(&MonitorTarget::Name(name), &self.name);
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
                         target: target_term,
@@ -2035,7 +2049,7 @@ impl NodeCore {
                         // The name is kept for the DOWN object {Name, Node}.
                         if let Some(resolved) = self.named_processes.whereis(&name) {
                             self.monitor_registry
-                                .add_inbound_named(ref_, from, name, resolved);
+                                .add_name_targeted(ref_, from, name, resolved);
                         }
                         // Unresolvable name: OTP replies noproc immediately
                         // and records nothing (dist.c:2405-2408); we mirror
@@ -2092,7 +2106,7 @@ impl NodeCore {
                 // target, the Object in the DOWN message is `{Name, Node}`
                 // where Node is the peer that sent us this dist message.
                 if self.mailbox_manager.is_subscribed(&to) {
-                    let target_term = monitor_target_to_term(&from, Some(from_peer));
+                    let target_term = monitor_target_to_term(&from, from_peer);
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
                         target: target_term,
@@ -2109,7 +2123,7 @@ impl NodeCore {
                 reason,
             } => {
                 if self.mailbox_manager.is_subscribed(&to) {
-                    let target_term = monitor_target_to_term(&from, Some(from_peer));
+                    let target_term = monitor_target_to_term(&from, from_peer);
                     let event = MailboxEvent::MonitorDown {
                         ref_: ref_.clone(),
                         target: target_term,
@@ -3214,7 +3228,7 @@ impl NodeCore {
                         // `erl_bif_info.c:1810-1814` and erlang.erl monitor/2
                         // docs); for a pid-target monitor it is the pid.
                         // `monitor_target_to_term` handles both.
-                        let target_term = monitor_target_to_term(&entry.target, Some(&self.name));
+                        let target_term = monitor_target_to_term(&entry.target, &self.name);
                         let event = MailboxEvent::MonitorDown {
                             ref_: ref_.clone(),
                             target: target_term,
@@ -3519,33 +3533,6 @@ fn map_bind_error(e: DistBlockingError) -> NodeError {
     match e {
         DistBlockingError::Bind { addr, source } => NodeError::BindFailed { addr, io: source },
         other => NodeError::HandshakeFailed { source: other },
-    }
-}
-
-/// Build the `Object` term carried in the `{'DOWN', Ref, Type, Object,
-/// Reason}` message per `erlang.erl:4546-4560`.
-///
-/// - For `MonitorTarget::Pid`, the pid itself is the Object (the pid's node
-///   is already encoded in the pid; `target_node` is ignored).
-/// - For `MonitorTarget::Name`, OTP delivers `{RegisteredName, Node}` -- a
-///   2-tuple. The node is the node where the registered name was looked up
-///   (the local node for inbound named monitors, the remote peer's node for
-///   outbound named monitors). If `target_node` is `None`, falls back to
-///   the bare atom; that branch should be unreachable for valid named
-///   monitors and exists only so callers without a known node still produce
-///   a syntactically valid term.
-fn monitor_target_to_term(target: &MonitorTarget, target_node: Option<&NodeName>) -> Term {
-    match target {
-        MonitorTarget::Pid(pid) => Term::Pid(pid.clone()),
-        MonitorTarget::Name(name) => match target_node {
-            Some(node) => Term::Tuple(vec![
-                Term::Atom(name.clone()),
-                Term::Atom(
-                    Atom::from_utf8(node.as_str().as_bytes()).expect("node name is valid UTF-8"),
-                ),
-            ]),
-            None => Term::Atom(name.clone()),
-        },
     }
 }
 

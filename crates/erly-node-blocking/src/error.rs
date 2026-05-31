@@ -54,6 +54,26 @@ pub enum NodeError {
         name: Atom,
     },
 
+    /// Attempted to `register_name` a pid that is not alive (no subscribed
+    /// mailbox). OTP `erlang:register/2` rejects this with `badarg`
+    /// (`bif.c` `BIF_RETTYPE register_2`).
+    #[error("pid not alive: {pid:?}")]
+    ProcessNotAlive {
+        /// The dead-or-never-subscribed pid.
+        pid: Pid,
+    },
+
+    /// Attempted to `register_name` a pid that already holds a name. OTP
+    /// `erlang:register/2` rejects this with `badarg`: a pid may hold at
+    /// most one registered name.
+    #[error("pid already registered as {existing}: {pid:?}")]
+    PidAlreadyRegistered {
+        /// The pid that already holds a name.
+        pid: Pid,
+        /// The existing name the pid is registered under.
+        existing: Atom,
+    },
+
     /// Operation requires a connected peer that is not present.
     #[error("peer not connected: {node}")]
     PeerNotConnected {

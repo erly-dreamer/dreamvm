@@ -137,17 +137,22 @@ impl MonitorRegistry {
         );
     }
 
-    /// Record an inbound name-targeted monitor (`DOP_MONITOR_P` with an atom
-    /// target) from a remote `from`, where `resolved` is the local pid the
+    /// Record a name-targeted monitor where `resolved` is the local pid the
     /// registered name currently points to.
     ///
-    /// OTP resolves the name to a pid at monitor creation
-    /// (`dist.c:2369`, `erts_whereis_name_to_id`) and records the monitor on
-    /// that pid. We mirror that: the entry keeps the `Name` target (so a DOWN
-    /// carries `{Name, Node}`) but is indexed by `resolved` in
-    /// `by_target_pid`, making it visible to `monitored_by` and firing on the
-    /// resolved pid's death.
-    pub(crate) fn add_inbound_named(
+    /// Two call sites:
+    /// 1. **Inbound** `DOP_MONITOR_P` with an atom target -- `from` is a
+    ///    remote pid (the peer's watcher).
+    /// 2. **Outbound-local** `Node::monitor(from, MonitorTarget::Name(...))`
+    ///    -- `from` is a local pid monitoring a local registered name.
+    ///
+    /// Both share the same OTP rule (`dist.c:2369`,
+    /// `erts_whereis_name_to_id`): resolve the name to a pid at monitor
+    /// creation and record the monitor on that pid. The entry keeps the
+    /// `Name` target (so a DOWN carries `{Name, Node}`) but is indexed by
+    /// `resolved` in `by_target_pid`, making it visible to `monitored_by`
+    /// and firing on the resolved pid's death.
+    pub(crate) fn add_name_targeted(
         &mut self,
         ref_: Ref,
         from: Pid,
@@ -181,7 +186,7 @@ impl MonitorRegistry {
                     }
                 }
             }
-            // Name target: an inbound name monitor (`add_inbound_named`) is
+            // Name target: an inbound name monitor (`add_name_targeted`) is
             // indexed in `by_target_pid` under the resolved pid, which the
             // entry does not record. Scan buckets to evict the ref. Local /
             // outbound name monitors are absent from the index, so the scan

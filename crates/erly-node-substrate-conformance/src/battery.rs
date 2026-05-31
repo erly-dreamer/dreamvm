@@ -22,7 +22,7 @@ use erly_etf::Term;
 use erly_node_substrate::{LinkTarget, NodeSubstrate, SpawnOptions};
 use erly_symbols::{Atom, MonitorTarget, Pid};
 
-use crate::{ConformanceSubject, Observed};
+use crate::{ConformanceSubject, DownTarget, Observed};
 
 pub(crate) fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -120,6 +120,40 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
         Some(named_pid),
         "spawn_local_named must atomically register the name"
     );
+
+    // register/2 OTP-fidelity rejections (`bif.c` `register_2` -> `badarg`):
+    //
+    // 1. A dead pid cannot be registered.
+    let (dead, dead_mb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn dead-pid candidate");
+    drop(dead_mb);
+    s.terminate_local(&dead);
+    assert!(
+        s.register(atom("conformance_dead"), dead.clone()).is_err(),
+        "register(name, dead_pid) must fail"
+    );
+
+    // 2. A pid that already holds a name cannot be re-registered under another
+    //    name. The first register stays in force.
+    let (one_pid, _one_mb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn one-name pid");
+    s.register(atom("conformance_first"), one_pid.clone())
+        .expect("first name");
+    assert!(
+        s.register(atom("conformance_second"), one_pid.clone())
+            .is_err(),
+        "register(second, pid_that_already_has_first) must fail"
+    );
+
+    // 3. A non-local pid cannot be registered (`erlang:register/2` rejects a
+    //    pid that does not belong to this node).
+    let foreign = Pid::new(atom("foreign@host"), 1, 0, own_creation);
+    assert!(
+        s.register(atom("conformance_foreign"), foreign).is_err(),
+        "register(name, foreign_pid) must fail"
+    );
 }
 
 /// Exit / link / monitor / terminate conformance, observed through mailbox
@@ -180,7 +214,8 @@ fn monitor_down_on_terminate<C: ConformanceSubject>(subject: &mut C) {
     assert_eq!(
         C::observe(&mut wb),
         vec![Observed::Down {
-            reason: reason("normal")
+            reason: reason("normal"),
+            target: DownTarget::Pid,
         }],
         "terminate_local must fire DOWN(normal) to a monitoring process"
     );
@@ -202,7 +237,8 @@ fn monitor_down_on_exit<C: ConformanceSubject>(subject: &mut C) {
     assert_eq!(
         C::observe(&mut wb),
         vec![Observed::Down {
-            reason: reason("shutdown")
+            reason: reason("shutdown"),
+            target: DownTarget::Pid,
         }],
         "an exit to a monitored process must fire DOWN carrying the reason"
     );
@@ -274,7 +310,8 @@ fn exit_kill_rewrites_reason_to_killed<C: ConformanceSubject>(subject: &mut C) {
     assert_eq!(
         C::observe(&mut wb),
         vec![Observed::Down {
-            reason: reason("killed")
+            reason: reason("killed"),
+            target: DownTarget::Pid,
         }],
         "exit(Pid, kill) must rewrite the DOWN reason to `killed`"
     );
@@ -395,35 +432,38 @@ fn unlink_stops_propagation<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// `monitor(self, Name(unregistered))` fires an immediate `DOWN(noproc)` to the
-/// caller's mailbox: OTP `bif.c` / `erl_bif_monitor.c` resolves the name at
-/// monitor-creation time and, if no pid is registered under that atom, delivers
-/// the noproc DOWN synchronously rather than leaving a dangling monitor. The
-/// DOWN `Object` is `{Name, node()}` (which `Observed` strips); the OTP-
-/// observable contract the battery pins is "the DOWN fires" and "the reason is
-/// noproc."
+/// `monitor(self, Name(unregistered))` fires an immediate `DOWN(noproc)` to
+/// the caller's mailbox: OTP `bif.c` (the `monitor/2` BIF) resolves the name
+/// at monitor-creation time and, if no pid is registered under that atom,
+/// delivers the noproc DOWN synchronously rather than leaving a dangling
+/// monitor. The DOWN `Object` is `{Name, node()}`; `DownTarget::Name { name }`
+/// preserves the atom (atoms are stable across substrates) so this scenario
+/// pins both "the DOWN fires" and "its shape is name-target, not pid-target."
 fn monitor_by_unregistered_name_fires_noproc<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (watcher, mut wb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn watcher");
     let unregistered = atom("conformance_no_such_name");
-    s.monitor(watcher, MonitorTarget::Name(unregistered))
+    s.monitor(watcher, MonitorTarget::Name(unregistered.clone()))
         .expect("monitor unregistered name");
     assert_eq!(
         C::observe(&mut wb),
         vec![Observed::Down {
-            reason: reason("noproc")
+            reason: reason("noproc"),
+            target: DownTarget::Name { name: unregistered },
         }],
-        "monitor(self, Name(unregistered)) must fire DOWN(noproc) immediately"
+        "monitor(self, Name(unregistered)) must fire DOWN(noproc) immediately \
+         with a name-target object"
     );
 }
 
 /// `monitor(self, Name(registered_pid))` records the monitor indexed by the
 /// resolved pid, so a subsequent exit on that pid fires `DOWN(Reason)` to the
-/// watcher: OTP captures the pid at monitor creation and the DOWN object stays
-/// `{Name, node()}` even if the name later re-registers. (`Observed` strips the
-/// object; this scenario pins only "DOWN fires" and the reason.)
+/// watcher: OTP captures the pid at monitor creation and the DOWN object
+/// stays `{Name, node()}` (not the resolved pid) even if the name later
+/// re-registers -- the monitor is conceptually on the name. `DownTarget::Name`
+/// pins the structural shape (atom-stable across substrates).
 fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
@@ -435,16 +475,17 @@ fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(s
     let name = atom("conformance_by_name_target");
     s.register(name.clone(), target.clone())
         .expect("register target name");
-    s.monitor(watcher, MonitorTarget::Name(name))
+    s.monitor(watcher, MonitorTarget::Name(name.clone()))
         .expect("monitor target by name");
     s.exit(target, reason("shutdown")).expect("exit target");
     assert_eq!(
         C::observe(&mut wb),
         vec![Observed::Down {
-            reason: reason("shutdown")
+            reason: reason("shutdown"),
+            target: DownTarget::Name { name },
         }],
         "an exit on the resolved pid of a name-target monitor must fire DOWN \
-         carrying the reason"
+         carrying the reason and a name-target object (not a pid)"
     );
 }
 

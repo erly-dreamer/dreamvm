@@ -13,7 +13,7 @@ use erly_erldist::{
     DFlag, DFlags, DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult,
 };
 use erly_etf::Term;
-use erly_node_substrate::SendTarget;
+use erly_node_substrate::{SendTarget, monitor_target_to_term};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -124,18 +124,20 @@ pub(crate) struct NodeCore {
     /// local watcher when that peer disconnects. Mirrors
     /// `erly-node-blocking`'s `MonitorRegistry::named_target_node`.
     named_target_node: HashMap<Ref, NodeName>,
-    /// Reverse index for inbound named monitors: resolved_pid -> Vec<Ref>.
+    /// Reverse index for name-targeted monitors: resolved_pid -> Vec<Ref>.
     ///
-    /// An inbound `MONITOR_P` with a `Name` target is recorded in
-    /// `monitor_registry` as `MonitorTarget::Name(name)` (so the DOWN object
-    /// carries `{Name, Node}` per OTP), but `fire_monitor_down_for_pid` filters
-    /// by `MonitorTarget::Pid`. This side-map lets `fire_monitor_down_for_pid`
-    /// also fire for inbound named monitors when their resolved pid exits.
+    /// A `MONITOR_P` with a `Name` target -- whether *inbound* from a peer
+    /// or *outbound-local* via `Node::monitor(from,
+    /// MonitorTarget::Name(...))` -- is recorded in `monitor_registry` as
+    /// `MonitorTarget::Name(name)` (so the DOWN object carries `{Name,
+    /// Node}` per OTP), but `fire_monitor_down_for_pid` filters by
+    /// `MonitorTarget::Pid`. This side-map lets `fire_monitor_down_for_pid`
+    /// also fire for name-targeted monitors when their resolved pid exits.
     ///
-    /// Mirrors `erly-node-blocking`'s `MonitorRegistry::by_target_pid` for the
-    /// inbound-named case. Populated by `record_inbound_named_monitor`;
+    /// Mirrors `erly-node-blocking`'s `MonitorRegistry::by_target_pid` for
+    /// the name-targeted case. Populated by `record_name_targeted_monitor`;
     /// pruned by `remove_inbound_monitor` and `on_peer_disconnect`.
-    inbound_named_by_pid: HashMap<Pid, Vec<Ref>>,
+    name_targeted_by_pid: HashMap<Pid, Vec<Ref>>,
     /// Stashed reply contexts for inbound `SPAWN_REQUEST`s, keyed by the
     /// request ref. Populated in `dispatch_spawn_request`; consumed in
     /// `reply_spawn_request`. Pruned when the owning peer disconnects.
@@ -174,7 +176,7 @@ impl NodeCore {
             events_notify,
             monitor_registry: HashMap::new(),
             named_target_node: HashMap::new(),
-            inbound_named_by_pid: HashMap::new(),
+            name_targeted_by_pid: HashMap::new(),
             pending_spawn_requests: HashMap::new(),
             links: LinkRegistry::new(),
             outbound_capture: None,
@@ -275,6 +277,19 @@ impl NodeCore {
     // -----------------------------------------------------------------------
 
     pub(crate) fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), NodeError> {
+        // OTP `erlang:register/2` (`bif.c` `register_2`) rejects with `badarg`
+        // for: a non-local pid, a dead pid (no live process), or a pid that
+        // already holds another name. Enforce all three before delegating to
+        // the registry's name-collision check.
+        if !self.is_local_pid(&pid) {
+            return Err(NodeError::PidNotLocal { pid });
+        }
+        if !self.is_process_alive(&pid) {
+            return Err(NodeError::ProcessNotAlive { pid });
+        }
+        if let Some(existing) = self.named_processes.find_name_for_pid(&pid) {
+            return Err(NodeError::PidAlreadyRegistered { pid, existing });
+        }
         self.named_processes.register_name(name, pid)
     }
 
@@ -394,22 +409,28 @@ impl NodeCore {
         self.monitor_registry.len()
     }
 
-    /// Record an inbound `MONITOR_P` with a resolved named target.
+    /// Record a name-targeted monitor with a resolved local pid.
     ///
-    /// `from` is the remote watcher pid, `name` is the registered atom name
-    /// (kept so the DOWN object is `{Name, Node}`), and `resolved` is the local
-    /// pid the name currently points to (indexed in `inbound_named_by_pid` so
-    /// `fire_monitor_down_for_pid` fires when `resolved` exits).
+    /// Two call sites:
+    /// 1. **Inbound** `DOP_MONITOR_P` with an atom target -- `from` is a
+    ///    remote pid (the peer's watcher).
+    /// 2. **Outbound-local** `NodeCore::monitor` with `MonitorTarget::Name`
+    ///    -- `from` is a local pid monitoring a local registered name.
     ///
-    /// Mirrors `erly-node-blocking`'s `MonitorRegistry::add_inbound_named`.
-    pub(crate) fn record_inbound_named_monitor(
+    /// `name` is the registered atom (kept so the DOWN object is `{Name,
+    /// Node}`); `resolved` is the local pid the name currently points to
+    /// (indexed in `name_targeted_by_pid` so `fire_monitor_down_for_pid`
+    /// fires when `resolved` exits).
+    ///
+    /// Mirrors `erly-node-blocking`'s `MonitorRegistry::add_name_targeted`.
+    pub(crate) fn record_name_targeted_monitor(
         &mut self,
         ref_: Ref,
         from: Pid,
         name: Atom,
         resolved: Pid,
     ) {
-        self.inbound_named_by_pid
+        self.name_targeted_by_pid
             .entry(resolved)
             .or_default()
             .push(ref_.clone());
@@ -425,14 +446,14 @@ impl NodeCore {
     /// Remove an inbound monitor by reference (from `DEMONITOR_P`).
     ///
     /// Removes the entry from both `monitor_registry` and
-    /// `inbound_named_by_pid` (for named entries). Mirrors
+    /// `name_targeted_by_pid` (for named entries). Mirrors
     /// `erly-node-blocking`'s `MonitorRegistry::remove`.
     pub(crate) fn remove_inbound_monitor(&mut self, ref_: &Ref) {
         if let Some(entry) = self.monitor_registry.remove(ref_)
             && matches!(entry.target, MonitorTarget::Name(_))
         {
             // Scan the reverse index for this ref and evict it.
-            self.inbound_named_by_pid.retain(|_, refs| {
+            self.name_targeted_by_pid.retain(|_, refs| {
                 refs.retain(|r| r != ref_);
                 !refs.is_empty()
             });
@@ -511,11 +532,11 @@ impl NodeCore {
                         .is_ok_and(|node| node == *peer)
                     {
                         // Case 3: inbound named monitor; clean up silently.
-                        // Also evict from the inbound_named_by_pid reverse index.
+                        // Also evict from the name_targeted_by_pid reverse index.
                         self.named_target_node.remove(&ref_);
                         self.monitor_registry.remove(&ref_);
                         let r = &ref_;
-                        self.inbound_named_by_pid.retain(|_, refs| {
+                        self.name_targeted_by_pid.retain(|_, refs| {
                             refs.retain(|x| x != r);
                             !refs.is_empty()
                         });
@@ -860,7 +881,7 @@ impl NodeCore {
             }
             MonitorTarget::Name(name) => {
                 if let Some(resolved) = self.named_processes.whereis(&name) {
-                    self.record_inbound_named_monitor(ref_.clone(), from, name, resolved);
+                    self.record_name_targeted_monitor(ref_.clone(), from, name, resolved);
                 } else {
                     // Unregistered name: fire immediate noproc DOWN. Reuse
                     // `fire_local_monitor_down` so the `{Name, Node}` target
@@ -1292,10 +1313,10 @@ impl NodeCore {
             .collect();
 
         // Also collect refs for inbound named monitors whose resolved pid is
-        // exited_pid (recorded in inbound_named_by_pid by
-        // record_inbound_named_monitor). These entries have
+        // exited_pid (recorded in name_targeted_by_pid by
+        // record_name_targeted_monitor). These entries have
         // MonitorTarget::Name(name) and their watcher is a remote pid.
-        if let Some(named_refs) = self.inbound_named_by_pid.remove(exited_pid) {
+        if let Some(named_refs) = self.name_targeted_by_pid.remove(exited_pid) {
             firing.extend(named_refs);
         }
 
@@ -1400,28 +1421,6 @@ impl Drop for NodeCore {
         for sender in self.peer_senders.values() {
             sender.abort_task();
         }
-    }
-}
-
-/// Build the `Object` field of a `'DOWN'` 5-tuple for `target`.
-///
-/// For a pid monitor the object is the pid itself. For a registered-name
-/// monitor OTP builds a `{Name, Node}` 2-tuple, never a bare atom
-/// (`erl_proc_sig_queue.c` `TUPLE2(name, node)`; `erlang.erl` builds the same
-/// shape for the local DOWN). `node` is the node atom that fills the second
-/// element: the recorded peer (from `monitor_named`) for an outbound
-/// named-remote monitor, the local node for a local-name monitor. Mirrors
-/// `erly-node-blocking::node::monitor_target_to_term`, except tokio always
-/// supplies a node (it never emits the bare-atom legacy form).
-fn monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term {
-    match target {
-        MonitorTarget::Pid(pid) => Term::Pid(pid.clone()),
-        MonitorTarget::Name(name) => Term::Tuple(vec![
-            Term::Atom(name.clone()),
-            Term::Atom(
-                Atom::from_utf8(node.as_str().as_bytes()).expect("node name is always valid UTF-8"),
-            ),
-        ]),
     }
 }
 
@@ -1743,9 +1742,17 @@ mod tests {
         );
         // Register the name to a live local pid so `monitor` records the entry
         // (an unregistered name fires immediate noproc per OTP and is gone
-        // before the disconnect can be exercised).
+        // before the disconnect can be exercised). `register_name` requires
+        // the pid to be alive (subscribed), so subscribe first.
         let name = Atom::from_utf8(b"local_service").expect("valid atom");
         let target = core.local_pid();
+        let _target_mb = core.mailbox_manager.subscribe(
+            target.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
         core.register_name(name.clone(), target)
             .expect("register name");
         core.monitor(watcher, MonitorTarget::Name(name))
