@@ -30,13 +30,6 @@
 //! worker threads the other thread continues running the io_reply flush. This
 //! is safe with a multi-thread runtime (`flavor = "multi_thread"`).
 //!
-//! ## Wire-level note: DOP_SEND_SENDER
-//!
-//! OTP 25+ uses `DOP_SEND_SENDER` (op 22, `DFLAG_SEND_SENDER`) for plain
-//! `!` sends when the peer negotiated the flag. This test confirmed that
-//! `erly-node-tokio` must handle `DistMessage::SendSender` in `route_message`
-//! (the original code only handled `DistMessage::Send`).
-//!
 //! ## Asymmetry vs the blocking sibling
 //!
 //! The blocking test gates on OTP release 29 to exercise `io_ansi:fwrite`
@@ -280,4 +273,16 @@ async fn real_otp_io_format_via_gleader_rpc_reaches_tokio_io_host() {
         output.contains("tokio_io"),
         "sink should contain 'tokio_io', got: {output:?}"
     );
+
+    // Model the documented shutdown contract: `Drop` cannot unregister the
+    // `group_leader` name (async teardown isn't possible in `Drop`); a real
+    // consumer that intends to reuse the node or re-register the name must
+    // call `IoHost::shutdown` explicitly. See `crates/erly-io-host-tokio/src
+    // /lib.rs` `## Shutdown`. The test fixture is torn down after this point,
+    // so the call is documentary -- but mirroring the contract here keeps the
+    // realotp test a usable reference example.
+    {
+        let mut sub = node.substrate().await;
+        io.shutdown(&mut sub).expect("io host shutdown");
+    }
 }
