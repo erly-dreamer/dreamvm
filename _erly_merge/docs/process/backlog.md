@@ -110,6 +110,19 @@ this doc becomes a graveyard.
     `anticipated`-with-`src/` audit. The CI-gate enhancement (cross-check
     `Status: anticipated` against non-stub `src/`) would land here.
 
+- **Dflag-aware outbound link-EXIT (parallel fix for both nodes).** Both
+  `erly-node-blocking::node.rs:3133` and `erly-node-tokio::core.rs::send_remote_link_exit`
+  send plain `DistMessage::Exit` regardless of whether the peer negotiated
+  `DFlag::ExitPayload`. They should mirror the dflag-aware shape of
+  `send_remote_monitor_down` (already correct on both nodes): send
+  `PayloadExit` when ExitPayload is negotiated, plain `Exit` otherwise.
+  *Why:* OTP-fidelity for peers negotiated without ExitPayload (rare in
+  practice but real -- e.g., older OTP peers, tools that clear the flag).
+  *Trigger:* before consumers run against non-default-flag peers, or as
+  a periodic-audit sweep alongside `send_remote_monitor_down` consistency.
+  Reference: `send_remote_monitor_down` at `erly-node-tokio/src/core.rs:1183`
+  and `erly-node-blocking/src/node.rs:3201`.
+
 - **Bridge-tier realotp coverage audit -- DONE (root-cause at the node-
   tokio routing layer).** The premise the audit was originally framed around
   ("blocking sibling has `tests/realotp.rs`, tokio sibling doesn't, recur
