@@ -474,13 +474,12 @@ when the crate actually lands. Scope docs at
 | `erly-node-tokio`             | 7    | 6     | anticipated (Mode A/B/C substrate live; release-readiness pending) |
 | `erly-file-host-{core,blocking,tokio}` | 8 | 4.8 | ready (v0.1) |
 | `erly-app-control-{blocking,tokio}` | 8 | 8   | anticipated (application:load/start/stop host; sibling of erly-app-runtime codec) |
-| `erly-genserver-blocking`     | 8    | 5     | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
-| `erly-genserver-tokio`        | 8    | 7     | anticipated (Wave 7 of the concurrency buildout; generic over NodeSubstrate) |
+| `erly-genserver-{core,blocking,tokio}` | 8 | 5,7 | ready (v0.1) |
 | `erly-supervisor-host-{core,blocking,tokio}` | 8 | 5,7 | ready (v0.1) |
 | `erly-pg-host-{core,blocking,tokio}` | 8 | 8     | ready (v0.1) |
 | `erly-erpc-host-{blocking,tokio}` | 8 | 8    | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
 | `erly-global-host-{core,blocking,tokio}` | 8 | 9 | ready (v0.1) |
-| `erly-code-host-{blocking,tokio}` | 8 | 8    | anticipated (generic over NodeSubstrate) |
+| `erly-code-host-{core,blocking,tokio}` | 8 | 8 | ready (v0.1) |
 | `erly-io-host-{blocking,tokio}` | 8  | 9     | anticipated (generic over NodeSubstrate) |
 | `erly-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `erly-cover-types`            | 4    | 9     | ready (v0.1) |

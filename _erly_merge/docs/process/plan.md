@@ -40,30 +40,41 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**Status-accuracy + readiness fleet pass -- wave 2** (top-of-`backlog.md`).
-The first wave -- `erly-file-host-{core,blocking,tokio}`,
-`erly-pg-host-{core,blocking,tokio}`,
-`erly-supervisor-host-{core,blocking,tokio}`,
-`erly-global-host-{core,blocking,tokio}` -- shipped `ready (v0.1)` together.
-The remaining host-tier `ready candidate` siblings -- `erly-code-host-*` and
-`erly-genserver-core` / `erly-genserver-tokio` (where blocking already shipped
-`ready`) -- ride the next walk through ADR-0005's release-readiness
-checklist, coherent across the fleet. The `erly-io-host-*` trio shipped
-`anticipated` and needs its first walkthrough before joining; that is wave 3
-of the pass.
+**Status-accuracy + readiness fleet pass -- wave 3** (top-of-`backlog.md`).
+Waves 1 and 2 of the fleet pass are closed:
+- Wave 1: `erly-file-host-{core,blocking,tokio}`,
+  `erly-pg-host-{core,blocking,tokio}`,
+  `erly-supervisor-host-{core,blocking,tokio}`,
+  `erly-global-host-{core,blocking,tokio}` flipped together;
+  ADR 0036 landed as the host-crate oracle carve-out.
+- Wave 2: `erly-code-host-{core,blocking,tokio}` and
+  `erly-genserver-{core,tokio}` flipped (blocking was already `ready`).
+  Code-host adopted the ADR-0036 deferred posture; genserver picked the
+  ADR-0036 N/A posture (callback-dispatch state machine, no remote
+  reference impl to differential against).
+
+Wave 3 covers `erly-io-host-{core,blocking,tokio}` (currently `anticipated`
+on the roadmap despite shipped `src/`; needs its first ADR-0005 walkthrough,
+then flips to `ready (v0.1)` in the same chunk like file-host-core did in
+wave 1) and `erly-erpc-host-{blocking,tokio}` (still `anticipated`; the
+backlog matrix says they were retrofitted onto `NodeSubstrate`, so the
+walkthrough should be similar to wave 2).
 
 ## Up next
 
 Items behind *Now*, all in `backlog.md`:
 
-- **Status-accuracy + readiness fleet pass -- wave 2** (next): the
-  remaining `ready candidate` host-tier crates (`erly-code-host-{core,blocking,tokio}`,
-  `erly-genserver-core`, `erly-genserver-tokio`) walk ADR-0005's
-  release-readiness checklist and flip to `ready (v0.1)` coherently. Wave 1
-  closed (`file-host`, `pg-host`, `supervisor-host`, `global-host` trios all
-  shipped `ready (v0.1)`).
-- **Wave 3 of the pass** (after wave 2): `erly-io-host-{core,blocking,tokio}`
-  (currently `anticipated`; needs its first walkthrough, then flip).
+- **Status-accuracy + readiness fleet pass -- wave 3** (next): the
+  remaining host-tier `anticipated`-with-shipped-`src/` crates --
+  `erly-io-host-{core,blocking,tokio}` and `erly-erpc-host-{blocking,tokio}`
+  -- walk ADR-0005's release-readiness checklist and flip to `ready
+  (v0.1)`. Wave 2 closed (`code-host` trio + `genserver-core` /
+  `genserver-tokio` flipped).
+- **Sweep `erly-genserver-blocking`** (deferred from wave 2): the only
+  pre-fleet-pass `Status: ready` host-tier scope doc still on the old
+  template (no explicit `## Definition of done` / `## Performance budget` /
+  `## Runtime stance` headings). Brought into template conformance in a
+  polish commit; no Status change.
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -71,54 +82,37 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Status-accuracy + readiness fleet pass -- wave 1: four host families flip
-to `ready (v0.1)` together.** `erly-file-host-{core,blocking,tokio}`,
-`erly-pg-host-{core,blocking,tokio}`,
-`erly-supervisor-host-{core,blocking,tokio}`, and
-`erly-global-host-{core,blocking,tokio}` shipped the coherent `ready` flip
-through one ADR-0005 release-readiness walk each.
+**Status-accuracy + readiness fleet pass -- wave 2: code-host trio +
+genserver core/tokio flip to `ready (v0.1)`.** Built on wave 1's template
+(ADR-0005 header block, Out-of-scope classified into Out-of-domain /
+Deferred subsections, explicit `## Definition of done`, `## Performance
+budget`, `## Runtime stance`, `## Open questions` sections), wave 2 added:
+- `erly-code-host-{core,blocking,tokio}` flipped; `-core` adopted the
+  ADR-0036 deferred-with-trigger posture (real-OTP-as-client harness
+  shape, host harness deferral); interim pinning is `StubSubstrate`
+  cross-substrate tests + bridge integration tests against the blocking
+  and tokio nodes.
+- `erly-genserver-core` and `erly-genserver-tokio` flipped; `-core`
+  adopted the ADR-0036 N/A posture (callback-dispatch state machine has
+  no remote OTP `gen_server` to differential against at this tier; the
+  matching `erly-global-host-core` framing). The tokio sibling gained the
+  `Free-function driver helper` subsection for `handle_node_event` to
+  match the blocking sibling's coverage and the supervisor-host-tokio
+  wave-1 review-fix.
 
-Per-crate, all twelve scope docs now carry the ADR-0005 template header
-block (`Status: ready` / `Release: v0.1` / `Layer: 8`) in place of the
-ad-hoc bold-Status lines; `## Out of scope` split into `### Out of domain`
-and `### Deferred (with engineering reason)` subsections; explicit
-`## Definition of done`, `## Performance budget`, `## Runtime stance`, and
-`## Open questions` sections added (bridge crates inherit from `-core` with
-one-line forward references). `erly-file-host-core` was stale at
-`anticipated` despite the bridges sitting at `ready candidate`; flipped
-directly to `ready`.
+The roadmap at-a-glance table consolidated the `genserver` rows
+(previously split blocking/tokio, both `anticipated`) and `code-host`
+rows into single `erly-<family>-{core,blocking,tokio}` entries at
+`ready (v0.1)`, mirroring the wave-1 sweep.
 
-The two deferred-with-trigger items the walk surfaced surfaced the need for
-a principled host-crate carve-out from ADR 0008 (the four scope docs first
-reached for "host-crate analogue of ADR 0016"; review found that
-overreaches -- ADR 0016 is scoped to adapter crates with no behavioural
-choice, and hosts have behavioural choice). The chunk closed with ADR 0036
-(host-crate oracle carve-out: deferred-until-harness) as the parallel to
-ADR 0010 (view crates) and ADR 0016 (adapter crates), naming the three
-postures (deferred / owns / N/A) and the current host-fleet exemplars.
-`erly-supervisor-host-core` reclassified its ADR-0008 differential oracle
-from "must-build-before-ready" to "deferred-with-engineering-reason" under
-ADR 0036; the cross-substrate state-machine tests, the
-`is_clean_shutdown` truth table, and the bridge integration tests pin
-behaviour in the interim. The supervisor's `substrate.exit` fire-and-forget
-path (`pump_next` / `escalate_in_flight`) was documented as out-of-domain:
-OTP's `exit/2` is fire-and-forget by contract, the shipped substrates are
-infallible at that op, and foreign-substrate consumers (DREAM) own their
-own recovery path. `erly-global-host-core` named its ADR-0008 oracle "N/A
-at v0.1" explicitly -- HashMap-backed local registry has no wire format
-to differential against; the cluster-wide synchronisation surface is
-out-of-domain for this crate.
+`erly-genserver-blocking` shipped `Status: ready` pre-fleet-pass; its
+scope doc was left on the older template (no explicit DoD / Perf-budget /
+Runtime-stance headings) for a follow-up polish commit -- queued in
+*Up next*.
 
-The roadmap at-a-glance table consolidated to one row per family
-(`erly-{file,supervisor,pg,global}-host-{core,blocking,tokio}` | layer 8 |
-status `ready (v0.1)`) replacing the earlier split blocking/tokio rows that
-still showed `anticipated` after the NodeSubstrate retrofit landed.
-A small pg-host probe doc-comment pointing at a stale test path was fixed
-in passing.
-
-Tests: `cargo test -p` across the twelve crates green (75/8/8 for
-file-host {core,blocking,tokio}; 47/3/5 for pg-host; 11/50/16 for
-supervisor-host; 4/22/17 for global-host). Preflight green.
+Tests: `cargo test -p` across the five flipped crates green
+(13/11/11 code-host {core,blocking,tokio}; 13/17 genserver {core,tokio};
+0 failed). `just preflight` green.
 
 ## Recent discoveries
 

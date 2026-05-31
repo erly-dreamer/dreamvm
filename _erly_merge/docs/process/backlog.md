@@ -68,20 +68,28 @@ this doc becomes a graveyard.
     OTP-faithful for `exit/2`, shipped substrates infallible).
     `erly-global-host-core`'s ADR-0008 oracle named "N/A at v0.1" -- HashMap
     state, no wire format. Roadmap at-a-glance table consolidated.
-  - **Wave 2 -- pending.** Remaining `ready candidate` host-tier crates:
-    `erly-code-host-{core,blocking,tokio}`, `erly-genserver-core`,
-    `erly-genserver-tokio` (blocking already `ready`). Same template walk,
-    coherent flip to `ready (v0.1)`. Likely findings (per wave 1 pattern):
-    same missing DoD / Performance budget / Runtime stance sections;
-    deferred-oracle reclassification for code-host under ADR 0036;
-    genserver's reply-mapping classify/outcome split already documented in
-    `-core`.
-  - **Wave 3 -- pending after wave 2.** `erly-io-host-{core,blocking,tokio}`
-    is currently `anticipated` despite shipped `src/` -- needs its first
-    ADR-0005 walkthrough (Status flip `anticipated` -> `ready candidate` ->
-    `ready` in one pass, like file-host-core in wave 1).
-  - **Subsequent waves.** `erly-erpc-host-{blocking,tokio}` (still
-    `anticipated` on the roadmap), then anything else surfaced by the
+  - **Wave 2 -- DONE.** `erly-code-host-{core,blocking,tokio}` flipped;
+    `erly-genserver-core` and `erly-genserver-tokio` flipped (blocking was
+    already `ready`). code-host adopted the ADR-0036 deferred-with-trigger
+    posture (interim pinning: `StubSubstrate` + bridge integration);
+    genserver picked the ADR-0036 N/A posture (callback-dispatch state
+    machine, no remote OTP `gen_server` to differential against -- matches
+    `global-host-core`'s N/A framing). The tokio sibling gained the
+    `handle_node_event` driver-helper subsection to match the blocking
+    sibling, mirroring the wave-1 supervisor-host-tokio fix.
+  - **Wave 3 -- pending.** `erly-io-host-{core,blocking,tokio}` is
+    currently `anticipated` despite shipped `src/` -- needs its first
+    ADR-0005 walkthrough (Status flip `anticipated` -> `ready (v0.1)` in
+    one pass, like file-host-core in wave 1). `erly-erpc-host-{blocking,
+    tokio}` is also still `anticipated` despite the matrix saying the
+    NodeSubstrate retrofit landed; walkthrough + flip together.
+  - **Wave 4 (polish) -- pending.** `erly-genserver-blocking` shipped
+    `Status: ready` pre-fleet-pass; its scope doc is still on the older
+    template (no explicit `## Definition of done` / `## Performance budget`
+    / `## Runtime stance`). Bring into template conformance in a single
+    polish commit; no Status change. Worth widening the polish sweep to
+    other pre-fleet-pass `ready` host-tier docs found in the same state.
+  - **Subsequent waves.** Anything else surfaced by the
     `anticipated`-with-`src/` audit. The CI-gate enhancement (cross-check
     `Status: anticipated` against non-stub `src/`) would land here.
 
