@@ -92,7 +92,9 @@ use std::time::{Duration, Instant};
 
 use erly_etf::Term;
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeDownReason, NodeError, NodeEvent};
+use erly_node_tokio::{
+    AsyncMailbox, MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term,
+};
 use erly_supervisor_host_core::killed_term;
 use erly_symbols::{Atom, Pid, Ref};
 
@@ -663,7 +665,7 @@ async fn recv_with_timeout(mb: &mut AsyncMailbox, dur: Duration) -> RecvOutcome 
 /// - [`NodeEvent::PeerConnected`] -> `SubstrateEvent::NodeUp(peer)`: routes
 ///   to the supervisor core, which may trigger group-restart logic on nodeup.
 /// - [`NodeEvent::PeerDisconnected`] -> `SubstrateEvent::NodeDown { .. }`:
-///   the typed [`NodeDownReason`] is lowered to its OTP `nodedown_reason` atom
+///   the typed [`erly_node_tokio::NodeDownReason`] is lowered to its OTP `nodedown_reason` atom
 ///   term. Routes to the supervisor core.
 /// - All other variants (SpawnRequest, InboundHandshakeFailed) are silently
 ///   ignored.
@@ -694,21 +696,6 @@ pub async fn handle_node_event(
         _ => return Ok(()),
     };
     host.handle_event(node, substrate_event).await
-}
-
-/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
-///
-/// Mirrors `erly-supervisor-host-blocking`'s `node_down_reason_term`:
-/// `Closed` -> `connection_closed`,
-/// `TickTimeout` / `PeerNotResponding` -> `net_tick_timeout`,
-/// `Error` -> `send_net_tick_failed`.
-fn node_down_reason_term(reason: &NodeDownReason) -> Term {
-    let name = match reason {
-        NodeDownReason::Closed => "connection_closed",
-        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
-        NodeDownReason::Error(_) => "send_net_tick_failed",
-    };
-    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
 
 /// Invoke a starter closure and wrap any error as `ChildStartFailed`.

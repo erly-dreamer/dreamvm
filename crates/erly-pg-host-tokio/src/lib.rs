@@ -85,10 +85,8 @@ pub use erly_pg_host_core::{
 /// hidden at the bridge tier.
 pub type PgHost = erly_pg_host_core::PgHost<erly_node_tokio::AsyncMailbox>;
 
-use erly_etf::Term;
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{MailboxEvent, Node, NodeError, NodeEvent};
-use erly_symbols::Atom;
+use erly_node_tokio::{MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term};
 
 /// Feed one [`MailboxEvent`] from the host's async mailbox into the host.
 ///
@@ -195,28 +193,4 @@ pub async fn enable_peer_broadcast(
     let peers = node.peers().await;
     let mut sub = node.substrate().await;
     host.enable_peer_broadcast(&mut sub, &peers)
-}
-
-/// Lower a typed [`erly_node_tokio::NodeDownReason`] to its OTP
-/// `nodedown_reason` atom term.
-///
-/// Mirrors `erly-node-blocking/src/substrate_event.rs::node_down_reason_term`.
-/// The atom names are OTP's `nodedown_reason` values (ADR 0026):
-///
-/// - [`NodeDownReason::Closed`] -> `connection_closed`
-/// - [`NodeDownReason::TickTimeout`] | [`NodeDownReason::PeerNotResponding`]
-///   -> `net_tick_timeout`
-/// - [`NodeDownReason::Error`] -> `send_net_tick_failed`
-///
-/// The pg core ignores the reason payload entirely (it only needs the peer
-/// node name from `NodeDown`), but the term is lowered faithfully so any
-/// consumer that forwards the raw `SubstrateEvent` gets the OTP-correct atom.
-fn node_down_reason_term(reason: &erly_node_tokio::NodeDownReason) -> Term {
-    use erly_node_tokio::NodeDownReason;
-    let name = match reason {
-        NodeDownReason::Closed => "connection_closed",
-        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
-        NodeDownReason::Error(_) => "send_net_tick_failed",
-    };
-    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }

@@ -9,7 +9,7 @@ use erly_genserver_core::{
     outcome_from_info_reply, outcome_from_sys_reply,
 };
 use erly_node_substrate::{GenCallEnvelope, SubstrateEvent, SystemMessage};
-use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeDownReason, NodeEvent};
+use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeEvent, node_down_reason_term};
 use erly_symbols::{Atom, Pid};
 
 fn normal_atom() -> Term {
@@ -239,7 +239,7 @@ pub(crate) async fn dispatch_async<G: AsyncGenServer>(
 ///
 /// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with
-///   the typed [`NodeDownReason`] lowered to its OTP `nodedown_reason` atom
+///   the typed [`erly_node_tokio::NodeDownReason`] lowered to its OTP `nodedown_reason` atom
 ///   term.
 /// - All other variants (SpawnRequest, InboundHandshakeFailed) are silently
 ///   ignored (`ApplyResult::Continue`).
@@ -280,21 +280,6 @@ pub async fn handle_node_event<G: AsyncGenServer>(
     let outcome = dispatch_async::<G>(substrate_event, state).await;
     let mut sub = node.substrate().await;
     apply_outcome(&mut sub, outcome)
-}
-
-/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
-///
-/// Mirrors `erly-genserver-blocking`'s `node_down_reason_term`:
-/// `Closed` -> `connection_closed`,
-/// `TickTimeout` / `PeerNotResponding` -> `net_tick_timeout`,
-/// `Error` -> `send_net_tick_failed`.
-fn node_down_reason_term(reason: &NodeDownReason) -> Term {
-    let name = match reason {
-        NodeDownReason::Closed => "connection_closed",
-        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
-        NodeDownReason::Error(_) => "send_net_tick_failed",
-    };
-    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
 
 async fn run_drive_loop<G: AsyncGenServer>(

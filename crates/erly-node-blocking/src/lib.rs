@@ -44,6 +44,7 @@ pub use erly_erldist_blocking::DistConnection;
 pub use error::NodeError;
 pub use events::{
     HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownReason, NodeEvent, PeerDirection,
+    node_down_reason_term,
 };
 pub use gen_call::{GenCallEnvelope, GenCallTag};
 pub use global::{GlobalHandler, GlobalPhase, GlobalPhaseKind, GlobalResponse, GlobalStrategy};

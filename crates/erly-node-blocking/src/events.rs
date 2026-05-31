@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use erly_symbols::{NodeName, Pid};
+use erly_etf::Term;
+use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::global::GlobalPhase;
 use crate::global::GlobalPhaseKind;
@@ -56,6 +57,28 @@ impl From<erly_erldist::NodeDownReason> for NodeDownReason {
             }
         }
     }
+}
+
+/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
+///
+/// The mapping mirrors OTP's `net_kernel:nodedown_reason/0`:
+/// - [`NodeDownReason::Closed`] -> `connection_closed`
+/// - [`NodeDownReason::TickTimeout`] / [`NodeDownReason::PeerNotResponding`]
+///   -> `net_tick_timeout`
+/// - [`NodeDownReason::Error`] -> `send_net_tick_failed`
+///
+/// Host crates that re-surface a [`NodeDownReason`] inside a
+/// [`SubstrateEvent::NodeDown`](erly_node_substrate::SubstrateEvent::NodeDown)
+/// (whose `reason` field is a `Term`) call this to produce the canonical OTP
+/// atom. The function is the single canonical home for the lowering -- prior
+/// to consolidation, every host crate had its own copy.
+pub fn node_down_reason_term(reason: &NodeDownReason) -> Term {
+    let name = match reason {
+        NodeDownReason::Closed => "connection_closed",
+        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
+        NodeDownReason::Error(_) => "send_net_tick_failed",
+    };
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
 
 /// Which consumer-supplied handler callback panicked.

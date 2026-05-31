@@ -13,8 +13,8 @@ description = "pg scope host for erly-node-blocking: join/leave/members with pee
 erly-pg-host-core = { path = "../erly-pg-host-core" }
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-node-substrate = { path = "../erly-node-substrate" }
-erly-etf = { path = "../erly-etf" }
 erly-symbols = { path = "../erly-symbols" }
 
 [dev-dependencies]
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+erly-etf = { path = "../erly-etf" }

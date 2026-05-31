@@ -16,10 +16,8 @@
 
 use std::time::Duration;
 
-use erly_etf::Term;
-use erly_node_blocking::{Mailbox, MailboxError, Node, NodeDownReason, NodeEvent};
+use erly_node_blocking::{Mailbox, MailboxError, Node, NodeEvent, node_down_reason_term};
 use erly_node_substrate::SubstrateEvent;
-use erly_symbols::Atom;
 
 use erly_genserver_core::{ApplyResult, GenServer, apply_outcome, dispatch_event};
 
@@ -106,7 +104,7 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
 ///
 /// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with the
-///   typed [`NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
+///   typed [`erly_node_blocking::NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
 /// - All other [`NodeEvent`] variants are silently ignored (`ApplyResult::Continue`).
 ///
 /// Use this from a BYO drive loop alongside the mailbox drain:
@@ -140,23 +138,4 @@ pub fn handle_node_event<G: GenServer>(
     };
     let outcome = dispatch_event::<G>(substrate_event, state);
     apply_outcome::<G::State, Node>(node, outcome)
-}
-
-/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
-///
-/// Mirrors the blocking node's own `From<MailboxEvent>` lowering:
-/// `Closed` -> `connection_closed`,
-/// `TickTimeout` / `PeerNotResponding` -> `net_tick_timeout`,
-/// `Error` -> `send_net_tick_failed`.
-///
-/// Copied from `erly-pg-host-blocking`; three sites copying this 5-line helper
-/// is acceptable pre-1.0 per the simplicity discipline (the 3rd-use rule
-/// applies but is not yet satisfied for genericisation).
-fn node_down_reason_term(reason: &NodeDownReason) -> Term {
-    let name = match reason {
-        NodeDownReason::Closed => "connection_closed",
-        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
-        NodeDownReason::Error(_) => "send_net_tick_failed",
-    };
-    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }

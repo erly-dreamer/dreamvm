@@ -74,7 +74,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use erly_etf::Term;
-use erly_node_blocking::{MailboxError, MailboxEvent, Node, NodeDownReason, NodeError, NodeEvent};
+use erly_node_blocking::{
+    MailboxError, MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term,
+};
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent};
 use erly_supervisor_host_core::killed_term;
 use erly_symbols::{Atom, Pid, Ref};
@@ -474,7 +476,7 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
 ///
 /// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with the
-///   typed [`NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
+///   typed [`erly_node_blocking::NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
 /// - All other [`NodeEvent`] variants are silently ignored (`Ok(())`).
 ///
 /// Drive this from the poll loop alongside the mailbox drain:
@@ -506,25 +508,6 @@ pub fn handle_node_event(
         _ => return Ok(()),
     };
     host.handle_event(node, substrate_event)
-}
-
-/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
-///
-/// Mirrors the blocking node's own `From<MailboxEvent>` lowering:
-/// `Closed` -> `connection_closed`,
-/// `TickTimeout` / `PeerNotResponding` -> `net_tick_timeout`,
-/// `Error` -> `send_net_tick_failed`.
-///
-/// Copied from `erly-pg-host-blocking`; three sites copying this 5-line helper
-/// is acceptable pre-1.0 per the simplicity discipline (the 3rd-use rule
-/// applies but is not yet satisfied for genericisation).
-fn node_down_reason_term(reason: &NodeDownReason) -> Term {
-    let name = match reason {
-        NodeDownReason::Closed => "connection_closed",
-        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
-        NodeDownReason::Error(_) => "send_net_tick_failed",
-    };
-    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
 
 /// Invoke a starter closure and wrap any error as `ChildStartFailed`,

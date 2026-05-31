@@ -14,9 +14,8 @@ description = "Thin tokio-runtime bridge over erly-pg-host-core: wires PgHost<As
 erly-pg-host-core = { path = "../erly-pg-host-core" }
 erly-node-tokio = { path = "../erly-node-tokio" }
 erly-node-substrate = { path = "../erly-node-substrate" }
-erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }
 
 [dev-dependencies]
 erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

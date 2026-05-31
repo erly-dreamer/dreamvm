@@ -66,22 +66,6 @@ this doc becomes a graveyard.
   where it improves clarity (3rd-use rule, not a forced migration). Also the
   `~p`/`~P` multi-line layout work if separate from this sweep.
 
-- **`node_down_reason_term` genericisation (6 copies).** The 5-line helper
-  that lowers a typed `NodeDownReason`
-  (`Closed` / `TickTimeout`/`PeerNotResponding` / `Error`) to the OTP
-  `nodedown_reason` atom term (`connection_closed` / `net_tick_timeout` /
-  `send_net_tick_failed`) is now duplicated across six host crates:
-  `erly-pg-host-{blocking,tokio}`, `erly-genserver-{blocking,tokio}`,
-  `erly-supervisor-host-{blocking,tokio}`. The first three landed under the
-  3rd-use rule ("acceptable, monitor"); the global-host retrofit and the
-  tokio node-event-signal commit pushed the count past the point where
-  consolidation earns its place. **Approach:** lift to a `pub fn` on
-  `erly-node-{blocking,tokio}` next to `NodeDownReason` (each type owner is
-  the natural home for its canonical OTP lowering; the shared-crate option
-  would trip shapeless-new-crates). **Trigger:** the next host-fleet
-  readiness pass touch -- delete the duplicates while the readiness walk
-  is open.
-
 - **`NodeDownCause` rename.** `erly-node-blocking` and `erly-node-tokio` each
   define a byte-identical node-level `NodeDownReason` (plus identical
   `From<erly_erldist::NodeDownReason>` and an inline `SendNetTickFailed`

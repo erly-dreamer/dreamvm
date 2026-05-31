@@ -60,10 +60,8 @@ pub use erly_pg_host_core::{
 /// is hidden at the bridge tier.
 pub type PgHost = erly_pg_host_core::PgHost<erly_node_blocking::Mailbox>;
 
-use erly_etf::Term;
-use erly_node_blocking::{MailboxEvent, Node, NodeDownReason, NodeError, NodeEvent};
+use erly_node_blocking::{MailboxEvent, Node, NodeError, NodeEvent, node_down_reason_term};
 use erly_node_substrate::SubstrateEvent;
-use erly_symbols::Atom;
 
 /// Feed one drained [`MailboxEvent`] into the host on a blocking [`Node`].
 ///
@@ -105,7 +103,7 @@ pub fn handle_mailbox_event(
 ///   sends `discover` to the newly connected peer (when broadcast is enabled).
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`]: the core
 ///   drops the peer and removes its contributed members, with the typed
-///   [`NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
+///   [`erly_node_blocking::NodeDownReason`] lowered to its OTP `nodedown_reason` atom term.
 /// - All other [`NodeEvent`] variants are ignored by the pg host.
 ///
 /// Drive this from the poll loop alongside the mailbox drain:
@@ -137,21 +135,6 @@ pub fn handle_node_event(
         _ => return Ok(()),
     };
     host.handle_event(node, substrate_event)
-}
-
-/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term,
-/// mirroring the blocking node's own `From<MailboxEvent>` lowering: `Closed`
-/// -> `connection_closed`, `TickTimeout` / `PeerNotResponding` ->
-/// `net_tick_timeout`, `Error` -> `send_net_tick_failed`. The pg core ignores
-/// the reason payload (it drops the peer regardless), but the term is lowered
-/// faithfully so a consumer inspecting the event sees the OTP-shaped reason.
-fn node_down_reason_term(reason: &NodeDownReason) -> Term {
-    let name = match reason {
-        NodeDownReason::Closed => "connection_closed",
-        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
-        NodeDownReason::Error(_) => "send_net_tick_failed",
-    };
-    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
 
 /// Register the host in the cross-node overlay using the node's current
