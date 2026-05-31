@@ -84,13 +84,6 @@ for the protocol contract.
 - **`spawn_request_abandon` (OTP 26+)**: same as blocking sibling.
 - **Real Rust stack traces in the error envelope**: same as blocking sibling.
 - **`throw` and `exit` exit shapes**: same as blocking sibling.
-- **ADR-0036 differential oracle** (deferred-with-trigger, ADR 0036): same
-  framing as the blocking sibling. The live differential in `tests/realotp.rs`
-  covers the full round-trip and serves as the interim oracle (see Test
-  strategy). The dedicated oracle crate requires the real-OTP-as-client
-  harness fixture shape in `erly-otp-harness` (ADR 0036 trigger). Tracked in
-  `docs/process/backlog.md`.
-
 ## Runtime stance
 
 Runtime-specific at the host tier: depends on `erly-node-tokio` for the

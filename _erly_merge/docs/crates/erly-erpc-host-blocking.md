@@ -147,15 +147,6 @@ stable across the supported range.
   deployment (separate task vs consumer-threaded) depends on the consumer's
   drive-loop topology. Trigger: a consumer that needs to detect and recover
   from pool collapse between incoming requests.
-- **ADR-0036 differential oracle** (deferred-with-trigger, ADR 0036): a
-  faithful oracle would pair our host against a real OTP peer issuing
-  `erpc:call/4` requests and assert our exit-reason envelope matches a
-  reference OTP host's. The `tests/realotp.rs` test covers this round-trip
-  live and serves as the interim oracle (see Test strategy). The
-  dedicated oracle crate requires the real-OTP-as-client harness fixture shape
-  in `erly-otp-harness` (ADR 0036 trigger). Tracked in
-  `docs/process/backlog.md`.
-
 ---
 
 ## Runtime stance

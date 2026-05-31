@@ -103,13 +103,16 @@ A host crate does **not** qualify for this carve-out when:
 
 ### Current exemplars
 
-| Crate                       | Posture            | Interim pinning |
-| --------------------------- | ------------------ | --------------- |
-| `erly-code-host-core`       | Deferred           | `StubSubstrate` unit tests + bridge integration against blocking and tokio nodes. |
-| `erly-file-host-core`       | Deferred           | `StubSubstrate` unit tests + codec round-trip (`read_file`, `list_dir`, `read_file_info`) + posix-mapping coverage. |
-| `erly-supervisor-host-core` | Deferred           | `StubSubstrate` state-machine tests + hand-ported `is_clean_shutdown` truth table + bridge integration. |
-| `erly-global-host-core`     | N/A                | HashMap state, no wire format to differential against; cluster-wide synchronisation surface lives in a future `erly-global-distributed`. |
-| `erly-pg-host-core`         | Owns               | ADR-0008 oracle built in `tests/oracle.rs`; OTP-29 `data_publisher` capture pinned in `tests/fixtures/pg_host_oracle.toml`. The peer-broadcast surface has a wire shape the codec doesn't own, so the oracle ships on the host. |
+| Crate                          | Posture  | Interim / oracle pinning |
+| ------------------------------ | -------- | ------------------------ |
+| `erly-code-host-core`          | Deferred | `StubSubstrate` unit tests + bridge integration against blocking and tokio nodes. |
+| `erly-file-host-core`          | Deferred | `StubSubstrate` unit tests + codec round-trip (`read_file`, `list_dir`, `read_file_info`) + posix-mapping coverage. |
+| `erly-supervisor-host-core`    | Deferred | `StubSubstrate` state-machine tests + hand-ported `is_clean_shutdown` truth table + bridge integration. |
+| `erly-genserver-core`          | N/A      | Callback-dispatch state machine; the wire shape (`'$gen_call'` / `'$gen_cast'` / `sys:`) is owned by `erly-node-substrate`, not deferred from this tier. Coverage: `StubSubstrate` cross-substrate tests + bridge integration. |
+| `erly-global-host-core`        | N/A      | HashMap state, no wire format to differential against; cluster-wide synchronisation surface lives in a future `erly-global-distributed`. |
+| `erly-io-host-core`            | Owns     | No `erly-io` codec sibling; the `{io_request, From, MRef, Request}` wire shape is host-owned. `tests/realotp.rs` in both bridge crates (blocking and tokio) IS the oracle. |
+| `erly-pg-host-core`            | Owns     | ADR-0008 oracle built in `tests/oracle.rs`; OTP-29 `data_publisher` capture pinned in `tests/fixtures/pg_host_oracle.toml`. The peer-broadcast surface has a wire shape the codec doesn't own, so the oracle ships on the host. |
+| `erly-erpc-host-{blocking,tokio}` | Owns  | Host-built `{Ref, return \| error \| erpc_panic, ...}` exit-reason envelope; not codec-owned. `tests/realotp.rs` in each bridge crate IS the oracle. |
 
 The exemplar table is the audit trail. Future host crates
 either match an existing posture (deferred-with-trigger, N/A,
