@@ -64,11 +64,11 @@ mailbox.
      peer and removes its contribution from the overlay.
 
 Peer lifecycle does **not** ride the mailbox: `erly-node-blocking` surfaces
-peer connect/disconnect in the `Vec<NodeEvent>` returned by `Node::poll` (the
-same node-level stream the tokio node exposes via `take_pending_events`), and
-does not emit the `MailboxEvent::NodeUp` / `NodeDown` variants at all. The
-consumer must drive both helpers in its loop -- `for ev in node.poll(..)` ->
-`handle_node_event`, then drain `host.mailbox()` -> `handle_mailbox_event`.
+peer connect/disconnect in the `Vec<NodeEvent>` returned by `Node::poll`
+(the same node-level stream the tokio node exposes via
+`take_pending_events`). The consumer must drive both helpers in its loop --
+`for ev in node.poll(..)` -> `handle_node_event`, then drain
+`host.mailbox()` -> `handle_mailbox_event`.
 
 ## Out of scope
 

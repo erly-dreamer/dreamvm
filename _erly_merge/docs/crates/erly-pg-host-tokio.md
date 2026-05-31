@@ -39,9 +39,9 @@ release-readiness pass -- not here.
 
 Inbound arrives on two independent streams, so the bridge has two helpers.
 This is NOT a per-runtime quirk: both nodes deliver peer lifecycle on a
-node-level event stream, not the per-process mailbox. (The blocking node has
-`MailboxEvent::NodeUp` / `NodeDown` variants but never emits them; the tokio
-`MailboxEvent` has no such variants at all.)
+node-level event stream, not the per-process mailbox. Peer connect/disconnect
+is not addressed to any specific host pid and has no `From<{Node,Pid,Ref}>`
+shape, so neither `MailboxEvent` carries it.
 
 - **Mailbox** (`host.mailbox().recv().await`) -- delivers `MailboxEvent::Message`
   (inbound protocol terms) and `MailboxEvent::MonitorDown` (local member

@@ -75,8 +75,7 @@ use erly_node_substrate::SubstrateEvent;
 /// **Peer lifecycle does NOT arrive here.** Peer connect/disconnect is a
 /// node-level event the blocking node surfaces in the `Vec<NodeEvent>`
 /// returned by [`Node::poll`], not in any mailbox -- drive those through
-/// [`handle_node_event`]. (`MailboxEvent::NodeUp` / `NodeDown` exist in the
-/// enum but the blocking node does not emit them.)
+/// [`handle_node_event`].
 ///
 /// # Errors
 ///

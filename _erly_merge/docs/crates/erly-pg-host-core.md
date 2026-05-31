@@ -43,10 +43,10 @@ The `erly-pg-host` family ships as **three** crates, not the usual two:
 Both bridges carry **peer lifecycle on a node-level event stream**, not the
 mailbox: each maps `NodeEvent::PeerConnected`/`PeerDisconnected`
 (`Node::poll` for blocking, `take_pending_events` for tokio) to
-`SubstrateEvent::NodeUp`/`NodeDown` in a `handle_node_event` helper. (The
-blocking `MailboxEvent::NodeUp`/`NodeDown` variants exist but are never emitted
-by the node; the tokio `MailboxEvent` has no such variants. The remaining
-per-runtime bridge difference is gen_call delivery, which pg does not use.)
+`SubstrateEvent::NodeUp`/`NodeDown` in a `handle_node_event` helper. Neither
+node enqueues peer lifecycle on a mailbox -- it has no `From<{Node,Pid,Ref}>`
+shape and is not addressed to any specific host pid. The remaining per-runtime
+bridge difference is gen_call delivery, which pg does not use.
 
 The split mirrors `erly-file-host-core` and `erly-code-host-core`. ADR 0031
 provides for `erly-<capability>-host-core` "if the seam is load-bearing"; for

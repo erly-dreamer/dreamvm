@@ -142,8 +142,8 @@ fn monitor_down_auto_removes_member_from_all_groups() {
 ///
 /// This pins the bridge's peer-lifecycle channel: the blocking node delivers
 /// peer connect/disconnect on the `Vec<NodeEvent>` returned by `poll`, NOT the
-/// mailbox (`MailboxEvent::NodeUp` / `NodeDown` are never emitted), so the
-/// overlay-cleanup path runs only via `handle_node_event`. A peer is seeded
+/// mailbox, so the overlay-cleanup path runs only via `handle_node_event`. A
+/// peer is seeded
 /// with members through an inbound `local_data` (which registers it without any
 /// outbound send), then a synthesised disconnect drops its contribution.
 #[test]

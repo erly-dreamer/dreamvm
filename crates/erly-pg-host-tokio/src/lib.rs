@@ -5,9 +5,10 @@
 //! operate the host and provides a concrete [`PgHost`] type alias (hiding the
 //! mailbox type parameter) plus async helper functions.
 //!
-//! ## Mailbox-vs-NodeEvent asymmetry
+//! ## Two streams: mailbox + node events
 //!
-//! The tokio node splits inbound events across two independent streams:
+//! The tokio node splits inbound events across two independent streams (the
+//! same split the blocking sibling now uses):
 //!
 //! - **Mailbox** (`host.mailbox().recv().await`) -- protocol messages
 //!   delivered as `MailboxEvent::Message`, plus local monitor-down events as
@@ -16,11 +17,10 @@
 //!   `NodeEvent::PeerConnected` and `NodeEvent::PeerDisconnected`. Feed into
 //!   [`handle_node_event`].
 //!
-//! `erly-node-tokio`'s [`MailboxEvent`] has no peer-lifecycle variants, so a
-//! second `handle_node_event` helper routes those separately. (Both nodes
-//! actually deliver peer lifecycle on a node-level event stream; the blocking
-//! node's `MailboxEvent::NodeUp` / `NodeDown` variants exist but are never
-//! emitted -- see the blocking bridge.)
+//! Peer lifecycle deliberately stays off the mailbox: it is not addressed to
+//! any specific host pid, it has no `From<{Node,Pid,Ref}>` shape, and a
+//! mailbox-only host (no node-event interest) should pay no decode cost for
+//! events it never reads.
 //!
 //! ## Drive-loop sketch
 //!
