@@ -666,9 +666,11 @@ const LIVE_ELIXIR_NEXTEST_FILTER: &str = "test(/fp_elixir_/)";
 
 /// Release-readiness gate for the supported peer-OTP matrix.
 ///
-/// Runs normal preflight once, validates the matrix, then runs all live OTP
-/// test binaries once for every matrix row. This is intentionally heavier than
-/// `preflight`; use before releases rather than before every commit.
+/// Runs normal preflight once, validates the matrix, runs a deep
+/// lattice proptest stress (20000 cases vs the default 4096), then
+/// runs all live OTP test binaries once for every matrix row. This
+/// is intentionally heavier than `preflight`; use before releases
+/// rather than before every commit.
 fn cmd_preflight_matrix() -> Result<(), String> {
     let total_start = Instant::now();
 
@@ -680,6 +682,33 @@ fn cmd_preflight_matrix() -> Result<(), String> {
 
     eprintln!("preflight-matrix: check-companion-beams ...");
     oracle::check_companion_beams()?;
+
+    // Deep lattice proptest stress. The default 4096-case run lives in
+    // `just preflight`'s test stage; this 20000-case override is the
+    // periodic deep coverage that ADR 0008 N/A-status crates (`erly-types`
+    // has no OTP differential because the lattice is our own analysis
+    // construct) earn instead. Two `ImproperList` soundness bugs hid
+    // below 2000 cases historically, so a sub-2000 default would have
+    // missed both; the 20000-case matrix stage hardens the correctness
+    // spine against a similar long-tail bug landing during the next
+    // lattice extension.
+    eprintln!("preflight-matrix: deep lattice proptest (20000 cases) ...");
+    let stage_start = Instant::now();
+    let status = Command::new("cargo")
+        .env("ERLY_TYPES_PROPTEST_CASES", "20000")
+        .args(["test", "-p", "erly-types", "--test", "lattice_proptest"])
+        .status()
+        .map_err(|e| format!("failed to spawn cargo test for deep lattice proptest: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "deep lattice proptest failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    eprintln!(
+        "preflight-matrix: deep lattice proptest ok ({:.1}s)",
+        stage_start.elapsed().as_secs_f32()
+    );
 
     let matrix = otp_matrix::load()?;
     for row in &matrix.erlang_rows {

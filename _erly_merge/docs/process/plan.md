@@ -40,10 +40,10 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** The MSRV CI gate landed this session -- the
-floor declared in `[workspace.package].rust-version` is now enforced
-via `cargo xtask check-msrv` as a preflight stage, closing the
-follow-up ADR 0033's amendment had named. Pull the next item into
+**No active *Now* item.** Two backlog items landed this session: the
+MSRV CI gate (`cargo xtask check-msrv`, wired into preflight), then
+the scheduled deep lattice proptest run (`ERLY_TYPES_PROPTEST_CASES=20000`
+wired into `preflight-matrix` as a stage). Pull the next item into
 *Now* from `backlog.md` when work begins on it.
 
 ## Up next
@@ -55,7 +55,6 @@ Items in `backlog.md`, in priority order:
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
   ready`).
-- **Scheduled deep lattice proptest run** for `erly-types`.
 - **Small follow-ups group** (stale name-monitor registry entries;
   xtask block-comment edge case; realotp false-pass periodic sweep --
   see `backlog.md` for the grouped entry).
@@ -66,32 +65,28 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**MSRV CI gate.** `cargo xtask check-msrv` parses
-`[workspace.package].rust-version` from the workspace `Cargo.toml`,
-verifies the matching rustup toolchain is installed (clear install
-hint otherwise), and runs `cargo +<msrv> check --workspace --exclude
-xtask`. Wired into `cmd_preflight` as a new stage and exposed as
-`just check-msrv`. `xtask` is the single exemption: its
-`cargo_metadata` dep tracks the current stable rustc, so xtask
-carries no MSRV obligation (it is build-time tooling, not part of
-the published surface). The floor declared in `Cargo.toml` is now
-enforced, not just asserted -- closing the recommended follow-up
-ADR 0033's amendment had named after the 1.85 -> 1.88 drift was
-discovered post-hoc. Verified: `cargo xtask check-msrv` green
-against 1.88; the negative path (missing toolchain) exits with the
-clear `rustup toolchain install ...` hint. ADR 0033 amended with a
-"Follow-up: MSRV gate landed" note.
+**Scheduled deep lattice proptest stage in `preflight-matrix`.**
+`cmd_preflight_matrix` now runs
+`ERLY_TYPES_PROPTEST_CASES=20000 cargo test -p erly-types --test
+lattice_proptest` between the canonical preflight and the per-row
+live OTP tests (~18 s wall-clock on a typical dev machine). The
+default 4096-case run remains in `just preflight`'s test stage; the
+20000-case override is the periodic deep coverage the
+ADR-0008-N/A lattice earns in lieu of an OTP differential.
+`erly-types` scope doc Test-strategy section updated; the
+deferred-list entry deleted (no longer deferred).
 
-**Prior chunk -- dflag-aware outbound link-EXIT parallel fix.**
-Both nodes (`erly-node-blocking::propagate_exit_from_kill`'s
-remote-pid branch and `erly-node-tokio::send_remote_link_exit`) now
-honour `DFlag::ExitPayload` at the outbound link-EXIT call site,
-mirroring `send_remote_monitor_down`'s existing shape. Mode-B
-regression tests on each node verified via revert-and-restore.
-Detail in git log; collapsed per the overwrite rule.
+**Prior chunk -- MSRV CI gate.** `cargo xtask check-msrv` parses
+`[workspace.package].rust-version`, verifies the matching rustup
+toolchain is installed, runs `cargo +<msrv> check --workspace
+--exclude xtask`; wired into `cmd_preflight` and exposed as
+`just check-msrv`. ADR 0033 amended with a "follow-up landed" note;
+floor now enforced, not asserted. Detail in git log; collapsed per
+the overwrite rule.
 
-**Prior chunks before that -- inbound MonitorP/DemonitorP wiring +
-outbound link-EXIT on local death; bridge-tier realotp coverage audit
+**Prior chunks before that -- dflag-aware outbound link-EXIT
+parallel fix; inbound MonitorP/DemonitorP wiring + outbound
+link-EXIT on local death; bridge-tier realotp coverage audit
 (node-tokio routing fixes); status-accuracy + readiness fleet pass
 (waves 1-4 + ADR 0036).** Detail in git log; collapsed per the
 overwrite rule.

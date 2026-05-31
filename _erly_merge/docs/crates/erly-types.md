@@ -235,13 +235,6 @@ rendering is `erly-dialect`'s job, not this crate's.
   proptests (4096+ cases) surface violations. *Trigger:* the parallel
   lattice solver or any consumer that constructs `TypeCtx` BDD nodes
   directly (not through the public constructor API).
-- **Scheduled deep lattice proptest run.** Two `ImproperList` soundness
-  bugs surfaced only above 2000 cases; the default 4096-case run exercises
-  known-deep atoms but no extended run covers `Function` / `Map` at depth
-  in CI. Adding a periodic or `preflight-matrix` deep run
-  (`ERLY_TYPES_PROPTEST_CASES=20000`) would harden the correctness spine
-  further. *Trigger:* before promoting `erly-types` to a post-1.0 release
-  or before wiring a parallel solver that exercises novel BDD paths.
 
 ## Definition of done for v0.1
 
@@ -302,7 +295,9 @@ prior-art BDD bench as the starting point.
   measured at ~3.5 s). The 64-case predecessor missed two ImproperList
   soundness bugs that only surfaced at 2000-10000 cases. Set
   `ERLY_TYPES_PROPTEST_CASES` to any u32 to override for deep-stress runs
-  (e.g. `ERLY_TYPES_PROPTEST_CASES=20000`).
+  (e.g. `ERLY_TYPES_PROPTEST_CASES=20000`); `just preflight-matrix` runs
+  the 20000-case override automatically as a periodic deep-stress stage,
+  which the ADR-0008-N/A lattice earns in lieu of an OTP differential.
 - **Per-kind unit tests:** integer-range gcd intersection, tuple
   arity-disjointness, cons / proper-list structure, map required /
   optional / rest, Frisch arrow emptiness, opaque D-OPAQUE-VIEW. Port

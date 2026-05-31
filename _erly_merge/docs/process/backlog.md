@@ -367,10 +367,13 @@ this doc becomes a graveyard.
   with a follow-up note recording that the floor is now enforced, not
   asserted.
 
-- **Scheduled deep lattice proptest run.** `ERLY_TYPES_PROPTEST_CASES` exists
-  but no high-count run exercises the long-standing atoms (Function / Map) at
-  depth -- two `ImproperList` soundness bugs hid below 2000 cases. Add a
-  periodic / `preflight-matrix` deep run.
+- **Scheduled deep lattice proptest run -- DONE.** `cmd_preflight_matrix` now
+  runs `ERLY_TYPES_PROPTEST_CASES=20000 cargo test -p erly-types --test
+  lattice_proptest` as a stage between the canonical preflight and the
+  per-row live OTP tests; ~18s wall-clock on a typical dev machine.
+  The default 4096-case run remains in `just preflight`; the 20000-case
+  override is the periodic deep coverage the ADR-0008-N/A lattice earns
+  in lieu of an OTP differential.
 
 - **DREAM coordination (post-tokio-retrofit).** The retrofit deleted the
   `SpawnHandler` / `SpawnDecision` / `NodeReplyHandle` /
