@@ -1,19 +1,17 @@
 # erly-genserver-tokio
 
-**Status:** ready candidate -- parity reached; the `ready` flip rides the
-host-fleet readiness pass (tracked in `backlog.md`), coherent across the
-`-core` family, not piecemeal.
+Status: ready
+Release: v0.1
+Layer: 8
+
+Thin async bridge over `erly-genserver-core`. Wires the substrate-generic
+gen_server model onto `erly-node-tokio`'s async runtime. The tokio sibling
+of `erly-genserver-blocking`, at full behavioural parity.
 
 **Layer:** 8 (depends on `erly-genserver-core` at layer 8 same-layer DAG,
 `erly-node-tokio` at layer 7; ADR 0009, ADR 0031)
 
-**Purpose:** Thin async bridge over `erly-genserver-core`. Wires the
-substrate-generic gen_server model onto `erly-node-tokio`'s async runtime.
-The tokio sibling of `erly-genserver-blocking`, at full behavioural parity.
-
----
-
-## What this crate adds
+## What this crate is
 
 Everything shared with the blocking sibling lives in `erly-genserver-core`
 (reply enums, `Outcome`, `ApplyResult`, `GenServerError<E>`, `classify`,
@@ -33,10 +31,22 @@ pieces:
   core's `classify` + mappers; routing logic is not duplicated.
 - **`run_drive_loop`** (private) -- the async convenience driver, owned
   internally by `spawn_genserver`.
+- **`handle_node_event`** -- free-function driver helper; see below.
 
 All other public items are re-exported from `erly-genserver-core`.
 
----
+### Free-function driver helper
+
+- `handle_node_event<G: AsyncGenServer>(&Node, state, NodeEvent) ->
+  impl Future<Output = ApplyResult<G::State>>` -- maps
+  `NodeEvent::PeerConnected` to `SubstrateEvent::NodeUp` and
+  `NodeEvent::PeerDisconnected` to `SubstrateEvent::NodeDown` (with the
+  typed `NodeDownCause` lowered to its OTP `nodedown_reason` atom term),
+  then calls `dispatch_async` + `apply_outcome`. All other `NodeEvent`
+  variants are silently ignored (`ApplyResult::Continue`). Drive from the
+  `select!` loop alongside the mailbox drain. Symmetric with the blocking
+  sibling's `handle_node_event`
+  (see `docs/crates/erly-genserver-blocking.md`).
 
 ## Scope
 
@@ -74,16 +84,26 @@ All other public items are re-exported from `erly-genserver-core`.
 - `GenServerError<NodeError>` re-exported from core: `Substrate(NodeError)`
   on pid allocation / name registration failure; `InitFailed { reason }`
   on init failure.
+- `handle_node_event` -- free-function peer-lifecycle driver; see "What
+  this crate is" above.
 
 ### Out of scope
 
-- **No automatic name unregistration on stop** (deferred, same trade-off as
-  the blocking sibling): the drive loop does not call `unregister` when the
-  server stops via a `Stop` reply. Consumers that need auto-unregister
+#### Out of domain
+
+Inherits `erly-genserver-core`'s out-of-domain entries: concrete drive
+loops over foreign runtimes, `AsyncGenServer` has no sync analogue here,
+and `supervisor` behaviour belongs to `erly-supervisor-host-*`.
+
+#### Deferred (with engineering reason)
+
+- **No automatic name unregistration on stop** (deferred, same trade-off
+  as the blocking sibling): the drive loop does not call `unregister` when
+  the server stops via a `Stop` reply. Consumers that need auto-unregister
   should call it from `terminate`.
 - **No `trap_exit` opt-in from `spawn_genserver`** (deferred; low consumer
-  demand): the default mailbox uses `trap_exit = false`. Consumers that want
-  to trap exits must subscribe a custom mailbox and wire the drive loop
+  demand): the default mailbox uses `trap_exit = false`. Consumers that
+  want to trap exits must subscribe a custom mailbox and wire the drive loop
   manually.
 - **NodeUp / NodeDown delivery from the convenience driver** (deferred,
   engineering-bounded): the shipped `run_drive_loop` waits on the mailbox
@@ -93,7 +113,17 @@ All other public items are re-exported from `erly-genserver-core`.
   them. A proper fix requires the tokio awaitable node-event primitive (a
   node-tier change). Tracked in `backlog.md` (latent bugs #1/#2).
 
----
+## ADR-0008 oracle posture
+
+**N/A** (citing ADR 0036, host-crate oracle carve-out).
+
+As a thin async bridge over `erly-genserver-core`, this crate introduces
+no new wire decoding and no independent decision rules beyond routing
+callback futures. The N/A posture mirrors `erly-genserver-core`'s
+reasoning: the callback-dispatch state machine has no remote OTP
+`gen_server` component to differential against at this tier. Coverage is
+the bridge integration tests (`tests/callback_dispatch.rs`,
+`tests/handle_node_event.rs`) against a real `erly-node-tokio` node.
 
 ## Dependencies
 
@@ -108,15 +138,17 @@ All other public items are re-exported from `erly-genserver-core`.
 - `erly-etf` -- `Term`.
 - `tokio` (features: `sync`, `rt`, `macros`) -- `tokio::spawn`.
 
----
+## Runtime stance
+
+Tokio-runtime bridge. Per-call `node.substrate().await` acquires the
+substrate guard for `apply_outcome` dispatch. The drive loop runs as a
+tokio task spawned by `spawn_genserver`.
 
 ## Performance budget
 
-Cold path: no measurements required; the drive loop is I/O-bound (awaiting
-`AsyncMailbox::recv`); callback dispatch overhead is negligible. Deferred
-benchmarks per ADR 0015.
-
----
+Inherits `erly-genserver-core`'s budget. The drive loop is I/O-bound
+(awaiting `AsyncMailbox::recv`); callback dispatch overhead is negligible.
+Deferred benchmarks per ADR 0015.
 
 ## Definition of done
 
@@ -133,5 +165,12 @@ benchmarks per ADR 0015.
 - [x] OTP-faithful `terminate_local` init teardown.
 - [x] `GenServerError<E>` from core (typed source preserved, not
       stringified).
-- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (14 tests).
+- [x] `handle_node_event` free-function helper, with 3 tests in
+      `tests/handle_node_event.rs`.
+- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (14
+      callback_dispatch tests + 3 handle_node_event tests).
 - [x] `cargo build --workspace` clean (no downstream breakage).
+
+## Open questions
+
+None.

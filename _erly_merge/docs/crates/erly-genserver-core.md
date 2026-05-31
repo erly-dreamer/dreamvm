@@ -1,6 +1,8 @@
 # erly-genserver-core
 
-Status: ready candidate
+Status: ready
+Release: v0.1
+Layer: 8
 
 `erly-genserver-core` is the runtime-neutral core of the `erly-genserver`
 family: the substrate-generic `gen_server`-style callback model for
@@ -83,22 +85,6 @@ abstraction: there is a real second consumer (tokio), a third on the way
 (DREAM), and a concrete drift hazard. The `Dispatch` sum type names the
 model ("which callback, with what").
 
-## What this crate is NOT (out of scope)
-
-- **The concrete drive loops** (`run_drive_loop`) -- out-of-domain here;
-  they own the runtime-specific wait and live in the bridge crates.
-- **The async `AsyncGenServer` trait** -- out-of-domain here; it lives in
-  `erly-genserver-tokio` (the sync/async split is irreducible).
-- **Node-event delivery to the convenience drivers.** The seam's
-  `SubstrateEvent::NodeUp` / `NodeDown` arms are handled by
-  `classify`/`dispatch_event` (so a BYO loop feeding node events works),
-  but the shipped convenience drivers wait on the mailbox only and do not
-  pump node events. *Deferred* (engineering-bounded): a proper fix needs
-  the tokio awaitable node-event primitive (a node-tier change); tracked
-  in `backlog.md` (latent bugs #1/#2).
-- **A `supervisor` behaviour** -- that is `erly-supervisor-host-*`. The
-  gen_server / supervisor scope boundary is unchanged by this extraction.
-
 ## Public API surface
 
 ```text
@@ -131,6 +117,48 @@ fn apply_outcome<St, S: NodeSubstrate>(&mut S, Outcome<St>) -> ApplyResult<St>
 enum GenServerError<E> { Substrate(#[source] E), InitFailed { reason: Term } }
 ```
 
+## Out of scope
+
+### Out of domain
+
+- **The concrete drive loops** (`run_drive_loop`) -- the runtime-specific
+  wait loop is irreducibly runtime-bound and lives in the bridge crates.
+- **The async `AsyncGenServer` trait** -- the sync/async split is
+  irreducible; the async trait lives in `erly-genserver-tokio`.
+- **A `supervisor` behaviour** -- that is `erly-supervisor-host-*`. The
+  gen_server / supervisor scope boundary is unchanged by this extraction.
+
+### Deferred (with engineering reason)
+
+- **Node-event delivery from the convenience drivers.** The seam's
+  `SubstrateEvent::NodeUp` / `NodeDown` arms are handled by
+  `classify`/`dispatch_event` (so a BYO loop feeding node events works),
+  but the shipped convenience drivers wait on the mailbox only and do not
+  pump node events. A proper fix needs the tokio awaitable node-event
+  primitive (a node-tier change); tracked in `backlog.md` (latent bugs
+  #1/#2).
+
+## ADR-0008 oracle posture
+
+**N/A** (citing ADR 0036, host-crate oracle carve-out).
+
+genserver-core is a pure callback-dispatch state machine: it routes
+inbound `SubstrateEvent`s to consumer callbacks, maps reply variants to
+outcomes, and applies outcomes through the substrate seam. The
+`'$gen_call'` / `sys:` wire decoding lives in `erly-node-substrate`
+(which carries the ADR 0008 discipline at its tier). There is no remote
+OTP `gen_server` component to differential against at the callback-
+routing layer in isolation -- the `gen_server.erl` reference
+implementation lives in the concrete node, not in a standalone codec or
+state-machine that a peer calls into.
+
+This is the same posture as `erly-global-host-core` (HashMap registry,
+no wire format to differential): the behaviour is fully described by an
+in-process state machine with no OTP-side reference implementation at
+this tier. Coverage is the `cross_substrate` behaviour tests
+(`tests/cross_substrate.rs` via `StubSubstrate`) plus the bridge crates'
+integration tests against real nodes.
+
 ## Performance budget
 
 Cold-path / "don't be embarrassing": the dispatch surface allocates only
@@ -139,6 +167,12 @@ retain the reply tag (one clone per inbound call, unavoidable -- the
 callback consumes the request, the reply path needs the tag). No
 per-message heap churn beyond that. No benchmark gate at v0.1; the work
 is bounded by term size, set by the peer.
+
+## Runtime stance
+
+Sans-io. Generic over `NodeSubstrate`. No concrete `erly-node` dependency;
+no runtime primitives. Both the blocking and tokio bridge crates depend on
+this crate; neither requires that this crate know about their runtimes.
 
 ## Definition of done
 
@@ -157,9 +191,6 @@ is bounded by term size, set by the peer.
 - [x] `cargo xtask check-layers` accepts `erly-genserver-core` at layer 8.
 - [x] `just preflight` green.
 
-No differential oracle: this crate runs no format/protocol wire codec of
-its own (the `'$gen_call'` / `sys:` decode lives in `erly-node-substrate`,
-which carries that discipline). Coverage is the `cross_substrate`
-behaviour tests plus the bridge crates' integration tests. The `ready`
-flip rides the host-fleet readiness pass (`backlog.md`), coherent across
-the `-core` family, not piecemeal.
+## Open questions
+
+None.
