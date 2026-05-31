@@ -94,34 +94,48 @@ this doc becomes a graveyard.
   trait once. Only part of the fleet got there. Current matrix (verified by
   grepping `NodeSubstrate` in each `*-host-*/src`):
   - **Generic (done):** `erly-erpc-host-{blocking,tokio}`,
-    `erly-global-host-blocking`, the `erly-genserver` family (`-core` +
-    `-blocking`/`-tokio` thin bridges), and the `erly-file-host`,
-    `erly-code-host`, and `erly-pg-host` families (logic in a generic `-core`;
-    the runtime crates are thin bridges). `code-host` was the first fleet
-    retrofit after `file-host` -- it proved the `-core` pattern generalises.
-    `pg-host` was the third (and first DREAM-pull-sequenced) -- it proved the
-    `-core` extraction can *reconcile divergent runtime behaviour* (the tokio
-    side's full OTP-29 `data_publisher` peer-broadcast folded into the sans-io
-    core, the blocking side's missing peer-broadcast gained), not just lift
-    uniform dispatch. `genserver` was the fourth -- `erly-genserver-core`
-    extracted (the blocking side was already substrate-generic; only
-    `run_drive_loop` was concrete), and the previously-behind
-    `erly-genserver-tokio` reconciled up to parity (added `handle_sys`,
-    `SubstrateEvent` routing, `terminate_local` init teardown). Shared
-    `classify` + `outcome_from_*` mappers kill sync/async reply-mapping drift.
-  - **Still concrete `&Node` (need retrofit):** the *tokio* siblings of the
-    retrofitted blocking hosts -- `erly-supervisor-host-tokio`,
-    `erly-global-host-tokio` (both still `with_node(&Node, ...)`); plus
+    `erly-global-host-blocking`, the `erly-genserver` and
+    `erly-supervisor-host` families (`-core` + `-blocking`/`-tokio` thin
+    bridges), and the `erly-file-host`, `erly-code-host`, and `erly-pg-host`
+    families (logic in a generic `-core`; the runtime crates are thin bridges).
+    `code-host` was the first fleet retrofit after `file-host` -- it proved
+    the `-core` pattern generalises. `pg-host` was the third (and first
+    DREAM-pull-sequenced) -- it proved the `-core` extraction can *reconcile
+    divergent runtime behaviour* (the tokio side's full OTP-29
+    `data_publisher` peer-broadcast folded into the sans-io core, the blocking
+    side's missing peer-broadcast gained), not just lift uniform dispatch.
+    `genserver` was the fourth -- `erly-genserver-core` extracted (the
+    blocking side was already substrate-generic; only `run_drive_loop` was
+    concrete), and the previously-behind `erly-genserver-tokio` reconciled up
+    to parity (added `handle_sys`, `SubstrateEvent` routing, `terminate_local`
+    init teardown). Shared `classify` + `outcome_from_*` mappers kill
+    sync/async reply-mapping drift. `supervisor-host` was the fifth --
+    `erly-supervisor-host-core` extracted (a `SupervisorHost<M>` mailbox-
+    parameterized core, with **closures lifted out to the bridges** via a
+    `next_pending_start` / `apply_start_result` protocol -- the sync vs async
+    closure shapes have no shared signature, and the substrate-generic
+    `<S>`-method generic also rules out HRTB-typed storage of an async
+    `NodeSubstrateGuard<'a>`-bound closure); the previously-behind
+    `erly-supervisor-host-tokio` reconciled to full blocking parity in one
+    rebuild (added the `Shutdown` enum, `Modules`, `significant`,
+    `AutoShutdown`, `SupervisorEvent`, `PendingAwait`, `drive_retries`,
+    `request_terminate_child`, `simple_one_for_one` shared-spec semantics,
+    and the by-design.md Killed-vs-Exit intercept).
+  - **Still concrete `&Node` (need retrofit):** `erly-global-host-tokio`
+    (still `with_node(&Node, ...)`); plus
     `erly-net-kernel-host-{blocking,tokio}` (concrete on *both* sides, never
-    retrofitted). **Note the harder cases:** the `supervisor-host` /
-    `global-host` blocking sides are generic but their tokio siblings may carry
-    runtime-specific behaviour the blocking side lacks, so the `-core`
-    extraction there must reconcile that divergence -- a design pass, not a
-    mechanical lift (as `pg-host` and `genserver` proved).
-    **`erly-supervisor-host-blocking` consumes `erly-genserver-blocking`**
-    (verified): before extracting `erly-supervisor-host-core`, check how it
-    composes the gen_server model so the supervisor `-core` reuses
-    `erly-genserver-core` rather than forking dispatch.
+    retrofitted). The `global-host` blocking side is generic but its tokio
+    sibling may carry runtime-specific behaviour the blocking side lacks, so
+    the `-core` extraction there must reconcile that divergence -- a design
+    pass, not a mechanical lift (as `pg-host`, `genserver`, and
+    `supervisor-host` proved). **Closure-out lesson from the
+    `supervisor-host` retrofit:** when a host stores user-provided closures
+    (like `supervisor-host`'s `start_fn`), keep the closures in the bridges
+    via a `next_pending_start` / `apply_start_result` core-side queue protocol
+    -- the sync vs async closure shapes have no shared signature, and the
+    `<S>`-method generic rules out HRTB-typed storage of a tokio
+    `NodeSubstrateGuard<'a>`-bound closure. `global-host` has no per-spec
+    closures so this likely does not apply.
   - **`io-host` -- DONE (this session).** `erly-io-host-core` extracted
     (sans-io, generic over `NodeSubstrate`); `-blocking`/`-tokio` are thin
     bridges. It was the clean `-core` candidate (plain-message group-leader
@@ -158,33 +172,22 @@ this doc becomes a graveyard.
   2. `genserver` **-- DONE.** `erly-genserver-core` extracted (sans-io, generic
      over `NodeSubstrate`); `-blocking`/`-tokio` are thin bridges; tokio
      reconciled to parity. Shared `classify` + `outcome_from_*` mappers prevent
-     sync/async drift. `supervisor-host` is the remaining gen_call host (the
-     current *Now* in `plan.md`) -- note it consumes `erly-genserver-blocking`,
-     so its `-core` should reuse `erly-genserver-core`.
-     **Supervisor-core chunk pre-scoping (verified this session):**
-     `erly-supervisor-host-blocking` is already `SupervisorHost<S: NodeSubstrate>`
-     (struct-based, with its own restart state machine + concrete `drive_pending`
-     blocking driver -- it does NOT consume genserver's dispatch). The *tokio*
-     sibling is still `with_node`-bound AND materially behind -- the `-core`
-     extraction is a reconcile-with-gaps, not a lift. Concrete gaps tokio is
-     MISSING vs blocking (from the pub-fn surface): `AutoShutdown` /
-     `set_auto_shutdown` (significant children, OTP 24), `SupervisorEvent` /
-     `take_events` (observability), shutdown-timeout->kill escalation
-     (`PendingAwait` / `escalate_in_flight` / `has_pending_termination`), the
-     restart retry queue (`drive_retries` / `has_pending_retries`),
-     `request_terminate_child`. The `-core` extraction folds these in by
-     construction (one impl). Two more notes: (a) supervisor is STRUCT-based, so
-     it hits the mailbox-`<M>` parameterization (transient tokio
-     `NodeSubstrateGuard`) that free-function genserver dodged -- mirror
-     `pg-host-core`'s `PgHost<M>` shape; (b) restart-intensity semantics were
-     verified OTP-faithful in BOTH existing siblings (blocking `>= max_restarts`
-     pre-record and tokio `> max_restarts` post-record are algebraically
-     equivalent and match OTP `supervisor.erl::add_restart` -- terminate on the
-     (max_restarts+1)th in-window restart); NOT a bug, just preserve the
-     threshold in the unified core. (c) the tokio driver MUST intercept
-     `MailboxEvent::Killed` before the `From` conversion (see the Killed-vs-Exit
-     `by-design.md` rule).
-  3. `io-host` -- DONE this session (see the matrix above). `net-kernel-host`
+     sync/async drift.
+  3. `supervisor-host` **-- DONE.** `erly-supervisor-host-core` extracted as
+     a mailbox-parameterized `SupervisorHost<M>` (mailbox-owning host, so the
+     `<M>` shape mirrored `pg-host-core`); `-blocking`/`-tokio` are thin
+     bridges; tokio reconciled to full blocking parity in one rebuild
+     (`AutoShutdown` / `significant`, `SupervisorEvent` / `take_events`,
+     `PendingAwait` + `escalate_in_flight`, `drive_retries` /
+     `has_pending_retries`, `request_terminate_child`, the `Shutdown` enum,
+     `Modules`, `simple_one_for_one` shared-spec semantics, and the
+     by-design.md Killed-vs-Exit intercept). User closures live in the
+     bridges, not the core (the sync vs async closure shapes share no
+     signature; the `<S>`-method generic also rules out HRTB-typed storage of
+     an async `NodeSubstrateGuard<'a>`-bound closure). The core exposes a
+     `next_pending_start` / `apply_start_result` queue protocol the bridges
+     drain.
+  4. `io-host` -- DONE this session (see the matrix above). `net-kernel-host`
      remains, but is NOT a mechanical `-core` lift (it is a stateless
      `NodeEvent` classifier with a stubbed tokio side -- see the matrix entry);
      it needs the seam-extension-vs-ADR-0034-carve-out decision first, and
@@ -197,9 +200,10 @@ this doc becomes a graveyard.
   parameterizes by the mailbox type `M`, not `S` (see `by-design.md`; the tokio
   guard is transient). Note `genserver` did NOT hit the `<M>` shape -- it is
   free-function based (`dispatch_event`/`apply_outcome` take `&mut S` per call),
-  not a struct holding a mailbox; `supervisor-host` may differ, check first.
-  **Trigger:** active -- `pg-host` and `genserver` done; `supervisor-host`
-  tokio retrofit is next (the current *Now*).
+  not a struct holding a mailbox. `supervisor-host` DID hit the `<M>` shape
+  (struct-based, mailbox-owning) -- mirrored `pg-host-core`'s `PgHost<M>`.
+  **Trigger:** active -- `pg-host`, `genserver`, and `supervisor-host` done;
+  `global-host` tokio retrofit is next.
   - **`pg-host-core` extraction -- DONE.** `erly-pg-host-core` shipped: the
     full OTP-29 `data_publisher` peer-broadcast folded into a sans-io
     `PgHost<M>` generic over `S: NodeSubstrate<Mailbox = M>` (mailbox type, not
@@ -378,10 +382,14 @@ this doc becomes a graveyard.
   own timeout); the stale "anticipated Wave-5 gaps" scope-doc section (accuracy
   pass -- frames as anticipated work that has since landed). Detail:
   `docs/crates/erly-node-blocking.md` Deferred.
-- **`erly-supervisor-host-blocking`:** buildout to `ready`. Behaviour
-  must-builds all landed; remaining gate is the ADR-0008 differential oracle
-  vs OTP `supervisor`, then the ADR-0005 readiness walk. Detail:
-  `docs/crates/erly-supervisor-host-blocking.md` "Must build before ready".
+- **`erly-supervisor-host-{core,blocking,tokio}`:** buildout to `ready`. All
+  three currently `ready candidate`; behaviour must-builds and the ADR-0034
+  retrofit landed. Remaining gate is the ADR-0008 differential oracle
+  vs OTP `supervisor` (lives on `-core`, exercised across both bridges) plus
+  the ADR-0005 readiness walk per crate. Detail:
+  `docs/crates/erly-supervisor-host-core.md`,
+  `docs/crates/erly-supervisor-host-blocking.md`,
+  `docs/crates/erly-supervisor-host-tokio.md`.
 - **`erly-erpc-host-blocking`:** pool-death observability (if all worker
   threads exit, the host accepts + refuses forever with no signal;
   `JoinHandle`s never observed). Detail:

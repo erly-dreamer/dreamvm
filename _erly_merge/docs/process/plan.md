@@ -42,18 +42,16 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`supervisor-host` tokio `-core` retrofit.** The genserver half of the
-gen_call-host retrofit is done (see *Last completed*); `supervisor-host`
-remains. Extract `erly-supervisor-host-core` (sans-io, generic over
-`NodeSubstrate`), reduce `erly-supervisor-host-blocking` to a thin bridge, and
-reconcile `erly-supervisor-host-tokio` (still `with_node`-bound) up to parity --
-the same `-core` + classify/reconcile shape the genserver chunk and `pg-host`
-proved. Note: `erly-supervisor-host-blocking` already consumes
-`erly-genserver-blocking` (verified -- check how it composes the gen_server
-model before extracting, so the supervisor `-core` reuses `erly-genserver-core`
-rather than forking dispatch). `supervisor-host` is bigger than genserver
-(`host.rs` ~1437 lines blocking, ~516 tokio); budget the dispatch accordingly.
-Detail in `backlog.md` (the host-fleet item, step 2).
+**`global-host` tokio `-core` retrofit** (the next host-fleet item, per
+`backlog.md`). The supervisor half just landed (see *Last completed*);
+`erly-global-host-tokio` and `erly-net-kernel-host` remain as the still-concrete
+tokio hosts. `global-host` is next in DREAM-pull order: extract
+`erly-global-host-core` (sans-io, generic over `NodeSubstrate`), reduce the
+blocking sibling to a thin bridge, and reconcile the tokio sibling (still
+`with_node`-bound) up to parity. `net-kernel-host` is a stateless `NodeEvent`
+classifier and sits behind a seam-extension-vs-ADR-0034-carve-out decision (see
+`backlog.md`'s matrix entry); leave it last. Detail in `backlog.md` (host-fleet
+item, "Still concrete `&Node` (need retrofit)").
 
 ## Up next
 
@@ -62,9 +60,10 @@ Items behind *Now*, all in `backlog.md`:
 - **Status-accuracy + readiness fleet pass** (existing top-of-backlog item),
   including the three `erly-file-host-{core,blocking,tokio}` crates (`Status:
   anticipated`, awaiting the ADR-0005 readiness walk + deferred-oracle sign-off)
-  and now the three `erly-pg-host-{core,blocking,tokio}` crates (shipped as
-  `Status: ready candidate`, like the code-host / file-host `-core` family --
-  the deliberate `ready` flip happens here, coherently across the host fleet, not
+  and now the three `erly-pg-host-{core,blocking,tokio}` crates plus the three
+  `erly-supervisor-host-{core,blocking,tokio}` crates (all shipped as `Status:
+  ready candidate`, like the code-host / file-host `-core` family -- the
+  deliberate `ready` flip happens here, coherently across the host fleet, not
   piecemeal). The newly-graduated `erly-node-substrate-conformance` shipped its
   scope doc `ready` (test-only infra, like `erly-otp-harness`), so it is NOT
   part of this pass.
@@ -75,29 +74,43 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**`genserver` tokio `-core` retrofit -- `erly-genserver-core` extracted; both
-runtime crates are thin bridges; tokio reaches blocking parity.** New crate
-`erly-genserver-core` (layer 8, sans-io, generic over `NodeSubstrate`) holds the
-substrate-generic gen_server model: the sync `GenServer` trait, the reply enums,
-`Outcome`/`ApplyResult`, `GenServerError<E>`, sync `spawn_genserver` /
-`dispatch_event`, and `apply_outcome` made GENERIC OVER STATE (`<St, S>`) so the
-tokio sibling shares it. The dispatch is decomposed into `classify(SubstrateEvent)
--> Dispatch` (routing + cast-decode + EXIT/DOWN/nodeup/nodedown info-message
-synthesis) and `outcome_from_{call,cast,info,sys}_reply` mappers -- both runtimes
-build their dispatch over these, so the reply-mapping cannot drift between sync
-and async. `erly-genserver-blocking` reduced to `run_drive_loop` + re-exports.
-`erly-genserver-tokio` rewired off the core seam (async dispatch over `classify`
-+ mappers, `apply_outcome` via a transient `node.substrate().await` guard) and
-brought to parity: added `handle_sys`, switched to `SubstrateEvent` routing,
-fixed the init-failure teardown to `terminate_local` (was a slot-leaking
-`unregister_name`), dropped the now-redundant `decode_gen_call` fallback, and
-intercepts `MailboxEvent::Killed` before the `SubstrateEvent::from` conversion
-(which maps `Killed -> Exit`). Fresh-eyes review clean (behaviour-identity of the
-refactor verified arm-by-arm). Tests: core holds the cross-substrate +
-callback-dispatch suites; tokio gained async parity tests (handle_sys,
-MonitorDown/Exit info-synthesis routing). `erly-genserver-tokio` flipped to
-`ready candidate` (the `ready` flip rides the host-fleet readiness pass).
-Preflight green.
+**`supervisor-host` tokio `-core` retrofit -- `erly-supervisor-host-core`
+extracted; both runtime crates are thin bridges; tokio reaches blocking parity.**
+New crate `erly-supervisor-host-core` (layer 8, sans-io, generic over
+`NodeSubstrate` and parameterized by mailbox type `M` per the by-design rule
+for mailbox-owning hosts) holds the full OTP-supervisor state machine: restart
+strategies, intensity tracker, `AutoShutdown` policy + `significant` children,
+the resumable shutdown state machine (`PendingTermination` / `pending_await` /
+`escalate_in_flight`), deferred retry (`has_pending_retries` / `drive_retries`),
+buffered selective-receive, and `SupervisorEvent` observability. Design choice:
+**closures live in the bridges, not in core** (the sync vs async closure shapes
+have no shared signature; the substrate-generic `<S>`-method generic also rules
+out HRTB-typed storage of an async `NodeSubstrateGuard<'a>`-bound closure). The
+core exposes a `validate_for_start` + `register_started_child` initial-start
+pair and a `next_pending_start` / `spec_at` / `apply_start_result` restart-pump
+the bridges drain. `erly-supervisor-host-blocking` reduced to a thin bridge
+with the user-facing `ChildSpec<S>` + sync `StartFn<S>`, a closure-storage
+layer (per-id map plus a `dynamic_starter` slot for `simple_one_for_one`), and
+the concrete `Node`-specific `drive_pending` / `terminate_child` /
+`handle_mailbox_event` synchronous-shutdown pump. `erly-supervisor-host-tokio`
+rebuilt as a thin bridge bringing tokio to parity with blocking: the full
+`Shutdown` enum, `Modules`, `significant`, `AutoShutdown`, `SupervisorEvent`,
+`PendingAwait`, `drive_retries`, `request_terminate_child`, `simple_one_for_one`
+shared-spec semantics, AND the **Killed-vs-Exit intercept** (per
+`by-design.md`): `handle_mailbox_event` drops `MailboxEvent::Killed` before
+the `SubstrateEvent::from` conversion would mis-route it as `Exit`. Tests:
+core holds the cross-substrate suite (4 tests over `StubSubstrate` exercising
+the closure-out protocol); blocking keeps its 36-test strategies + events
+suites (passed unchanged through the bridge); tokio gained a focused 13-test
+suite for the async-specific paths (`with_node` + async start_fn, async
+restart-on-down, Killed intercept, sync `terminate_child` via `drive_pending`,
+async deferred-retry, `simple_one_for_one` shared starter, validation).
+Fresh-eyes review clean (no blockers; two doc-tightening nits applied:
+`AsyncMailbox::recv()` returns `Result` not `Option` in the drive-loop
+sketch; `apply_start_result` doc-comment now correctly says it emits
+`ChildRestarted` only -- `ChildStarted` lives on `register_started_child`).
+All three crates flipped to `Status: ready candidate` (the `ready` flip
+rides the host-fleet readiness pass). Preflight green.
 
 ## Recent discoveries
 
