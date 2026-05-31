@@ -6,6 +6,7 @@
 //! `.await` points in the drive loop.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use erly_erldist::{
@@ -105,6 +106,11 @@ pub(crate) struct NodeCore {
     pub(crate) peer_senders: HashMap<NodeName, PeerSender>,
     /// Consumer-facing events queued during routing (disconnects, etc.).
     pub(crate) pending_events: VecDeque<crate::events::NodeEvent>,
+    /// Wakes any consumer awaiting [`crate::Node::pending_events_notified`]
+    /// when a `NodeEvent` is enqueued. `Arc`-shared so push sites inside
+    /// `NodeCore` (called while the mutex is held) can call `notify_one()`
+    /// without needing an extra reference to the outer `Node`.
+    pub(crate) events_notify: Arc<tokio::sync::Notify>,
     /// Active monitors: ref -> (from_pid, target). Keyed by the monitor ref
     /// returned to the caller. `MonitorDown` events are fired here when
     /// a local pid is removed via `exit`.
@@ -139,6 +145,7 @@ impl NodeCore {
         creation: u32,
         mode: NodeMode,
         mailbox_overflow_default: MailboxOverflowPolicy,
+        events_notify: Arc<tokio::sync::Notify>,
     ) -> Self {
         let node_atom =
             Atom::from_utf8(name.as_str().as_bytes()).expect("NodeName is always valid UTF-8");
@@ -152,6 +159,7 @@ impl NodeCore {
             mailbox_overflow_default,
             peer_senders: HashMap::new(),
             pending_events: VecDeque::new(),
+            events_notify,
             monitor_registry: HashMap::new(),
             named_target_node: HashMap::new(),
             pending_spawn_requests: HashMap::new(),
@@ -305,6 +313,7 @@ impl NodeCore {
                 node: name,
                 direction,
             });
+        self.events_notify.notify_one();
         RegisterPeer::Inserted
     }
 
@@ -348,6 +357,7 @@ impl NodeCore {
     fn push_peer_disconnected(&mut self, node: NodeName, reason: crate::events::NodeDownReason) {
         self.pending_events
             .push_back(crate::events::NodeEvent::PeerDisconnected { node, reason });
+        self.events_notify.notify_one();
     }
 
     /// Deliver monitor DOWN signals when a peer node disconnects.
@@ -568,6 +578,7 @@ impl NodeCore {
         self.pending_events.push_back(NodeEvent::SpawnRequest {
             request: Box::new(request),
         });
+        self.events_notify.notify_one();
     }
 
     /// Reply to a stashed inbound `SPAWN_REQUEST`, identified by its request ref.
@@ -1249,6 +1260,7 @@ mod tests {
             1,
             NodeMode::Hidden,
             MailboxOverflowPolicy::Unbounded,
+            Arc::new(tokio::sync::Notify::new()),
         )
     }
 

@@ -30,14 +30,14 @@
 //!   misroute it to `handle_info`). The real exit reason is forwarded verbatim
 //!   to `terminate`, matching OTP's `gen_server.erl:2377-2379`.
 //!
-//! ## Limitation shared with the blocking sibling
+//! ## Node events in the convenience driver
 //!
-//! The convenience driver [`spawn_genserver`] waits on the mailbox only and
-//! does not pump node events. `SubstrateEvent::NodeUp` / `NodeDown` arms are
-//! handled correctly by [`classify`] (so a BYO loop feeding node events works),
-//! but the shipped driver does not deliver them. A proper fix requires the tokio
-//! awaitable node-event primitive (a node-tier change); tracked in `backlog.md`
-//! (latent bugs #1/#2).
+//! [`spawn_genserver`]'s built-in drive loop pumps node events (peer
+//! connect/disconnect) via [`handle_node_event`] on every iteration, using
+//! `Node::pending_events_notified` so the `select!` wakes promptly without
+//! a polling tick. `SubstrateEvent::NodeUp` / `NodeDown` are delivered to
+//! `handle_info` as `{nodeup, NodeName}` / `{nodedown, NodeName}` terms,
+//! matching OTP gen_server behaviour.
 //!
 //! ## Layer
 //!
@@ -51,7 +51,7 @@
 
 mod drive;
 
-pub use drive::{AsyncGenServer, spawn_genserver};
+pub use drive::{AsyncGenServer, handle_node_event, spawn_genserver};
 pub use erly_genserver_core::{
     ApplyResult, CallReply, CastReply, Dispatch, GenServerError, InfoReply, Outcome, SysReply,
     apply_outcome, classify, dispatch_event, outcome_from_call_reply, outcome_from_cast_reply,

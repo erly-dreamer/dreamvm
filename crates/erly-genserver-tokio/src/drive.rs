@@ -9,7 +9,7 @@ use erly_genserver_core::{
     outcome_from_info_reply, outcome_from_sys_reply,
 };
 use erly_node_substrate::{GenCallEnvelope, SubstrateEvent, SystemMessage};
-use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node};
+use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeDownReason, NodeEvent};
 use erly_symbols::{Atom, Pid};
 
 fn normal_atom() -> Term {
@@ -231,48 +231,146 @@ pub(crate) async fn dispatch_async<G: AsyncGenServer>(
     }
 }
 
+/// Feed one [`NodeEvent`] (from [`Node::pending_events_notified`] + drain)
+/// through the gen_server callbacks, routing peer lifecycle onto
+/// `SubstrateEvent::NodeUp` / `NodeDown`.
+///
+/// Symmetric to `erly-genserver-blocking::handle_node_event`:
+///
+/// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
+/// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with
+///   the typed [`NodeDownReason`] lowered to its OTP `nodedown_reason` atom
+///   term.
+/// - All other variants (SpawnRequest, InboundHandshakeFailed) are silently
+///   ignored (`ApplyResult::Continue`).
+///
+/// Use this from a BYO async drive loop alongside the mailbox drain:
+///
+/// ```ignore
+/// loop {
+///     let notified = node.pending_events_notified(); // arm BEFORE drain
+///     for ev in node.take_pending_events().await {
+///         match handle_node_event::<MyServer>(&node, state, ev).await {
+///             ApplyResult::Continue(next) => state = next,
+///             ApplyResult::Stop { reason, state } => { MyServer::terminate(reason, state).await; return; }
+///         }
+///     }
+///     tokio::select! {
+///         _ = notified => {}
+///         ev = mailbox.recv() => { /* dispatch mailbox event */ }
+///     }
+/// }
+/// ```
+///
+/// The `node` reference is needed by [`apply_outcome`] to send gen_call / sys
+/// replies triggered by the gen_server callback.
+pub async fn handle_node_event<G: AsyncGenServer>(
+    node: &Node,
+    state: G::State,
+    event: NodeEvent,
+) -> ApplyResult<G::State> {
+    let substrate_event = match event {
+        NodeEvent::PeerConnected { node: peer, .. } => SubstrateEvent::NodeUp(peer),
+        NodeEvent::PeerDisconnected { node: peer, reason } => SubstrateEvent::NodeDown {
+            node: peer,
+            reason: node_down_reason_term(&reason),
+        },
+        _ => return ApplyResult::Continue(state),
+    };
+    let outcome = dispatch_async::<G>(substrate_event, state).await;
+    let mut sub = node.substrate().await;
+    apply_outcome(&mut sub, outcome)
+}
+
+/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
+///
+/// Mirrors `erly-genserver-blocking`'s `node_down_reason_term`:
+/// `Closed` -> `connection_closed`,
+/// `TickTimeout` / `PeerNotResponding` -> `net_tick_timeout`,
+/// `Error` -> `send_net_tick_failed`.
+fn node_down_reason_term(reason: &NodeDownReason) -> Term {
+    let name = match reason {
+        NodeDownReason::Closed => "connection_closed",
+        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
+        NodeDownReason::Error(_) => "send_net_tick_failed",
+    };
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
+}
+
 async fn run_drive_loop<G: AsyncGenServer>(
     node: Node,
     mut mailbox: AsyncMailbox,
     mut state: G::State,
 ) {
     loop {
-        // Intercept Killed BEFORE the From<MailboxEvent> conversion.
-        // A killed mailbox is DEAD -- terminate with the real exit reason and
-        // exit the loop. Routing it through SubstrateEvent::from would map
-        // Killed -> Exit and send it to handle_info on a dead mailbox.
-        // OTP gen_server.erl:2377-2379:
-        //   `{'EXIT',Parent,Reason} -> terminate(..., Reason, ...)`
-        let substrate_event = match mailbox.recv().await {
-            Ok(MailboxEvent::Killed { reason, .. }) => {
-                G::terminate(reason, state).await;
-                return;
+        // Arm the node-event notifier BEFORE draining so a push that arrives
+        // between the drain and the select! still wakes us. See
+        // `Node::pending_events_notified` for the canonical wakeup-window
+        // pattern.
+        let notified = node.pending_events_notified();
+
+        // Drain accumulated node events (peer connect/disconnect) first so
+        // peer lifecycle reaches the gen_server before the mailbox slice
+        // begins -- mirrors the blocking sibling's `node.poll(POLL_SLICE)`
+        // step in `erly-genserver-blocking::run_drive_loop`.
+        for ev in node.take_pending_events().await {
+            match handle_node_event::<G>(&node, state, ev).await {
+                ApplyResult::Continue(next) => state = next,
+                ApplyResult::Stop {
+                    reason,
+                    state: stopped,
+                } => {
+                    G::terminate(reason, stopped).await;
+                    return;
+                }
             }
-            Ok(ev) => SubstrateEvent::from(ev),
-            Err(_closed) => {
-                G::terminate(normal_atom(), state).await;
-                return;
+        }
+
+        // Wait for either a mailbox event or a new node event -- no polling,
+        // no tick-based latency floor.
+        tokio::select! {
+            result = mailbox.recv() => {
+                // Intercept Killed BEFORE the From<MailboxEvent> conversion.
+                // A killed mailbox is DEAD -- terminate with the real exit reason and
+                // exit the loop. Routing it through SubstrateEvent::from would map
+                // Killed -> Exit and send it to handle_info on a dead mailbox.
+                // OTP gen_server.erl:2377-2379:
+                //   `{'EXIT',Parent,Reason} -> terminate(..., Reason, ...)`
+                let substrate_event = match result {
+                    Ok(MailboxEvent::Killed { reason, .. }) => {
+                        G::terminate(reason, state).await;
+                        return;
+                    }
+                    Ok(ev) => SubstrateEvent::from(ev),
+                    Err(_closed) => {
+                        G::terminate(normal_atom(), state).await;
+                        return;
+                    }
+                };
+
+                let outcome = dispatch_async::<G>(substrate_event, state).await;
+
+                // Apply via a transient substrate guard; apply_outcome is sync.
+                // Acquire and drop the guard inside a block -- never hold it across
+                // an await.
+                let applied = {
+                    let mut sub = node.substrate().await;
+                    apply_outcome(&mut sub, outcome)
+                };
+
+                match applied {
+                    ApplyResult::Continue(next) => state = next,
+                    ApplyResult::Stop {
+                        reason,
+                        state: stopped,
+                    } => {
+                        G::terminate(reason, stopped).await;
+                        return;
+                    }
+                }
             }
-        };
-
-        let outcome = dispatch_async::<G>(substrate_event, state).await;
-
-        // Apply via a transient substrate guard; apply_outcome is sync.
-        // Acquire and drop the guard inside a block -- never hold it across
-        // an await.
-        let applied = {
-            let mut sub = node.substrate().await;
-            apply_outcome(&mut sub, outcome)
-        };
-
-        match applied {
-            ApplyResult::Continue(next) => state = next,
-            ApplyResult::Stop {
-                reason,
-                state: stopped,
-            } => {
-                G::terminate(reason, stopped).await;
-                return;
+            _ = notified => {
+                // A NodeEvent was pushed; loop back to drain + dispatch.
             }
         }
     }

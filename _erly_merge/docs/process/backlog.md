@@ -267,22 +267,15 @@ this doc becomes a graveyard.
   `NodeDown` dispatch arms are now reachable through the blocking convenience
   drivers.
 
-- **`erly-node-tokio` has no awaitable node-event signal, so a tokio host that
-  needs BOTH mailbox messages and node events promptly must poll on a tick.**
-  `Node::take_pending_events()` is a non-blocking drain; there is no `Notify` /
-  channel / `select!`-able primitive that wakes a consumer when a `NodeEvent`
-  (`PeerConnected` / `PeerDisconnected` / `SpawnRequest` / `NetKernelQuery`)
-  becomes ready. A drive loop that `await`s `mailbox.recv()` between drains
-  therefore starves node-event processing whenever the mailbox is quiet -- for
-  pg-host-tokio that delays peer-disconnect overlay cleanup indefinitely on a
-  stable-membership scope; for **`erly-erpc-host-tokio`** it delays inbound
-  `SpawnRequest` handling (its whole purpose), a sharper case. Current workaround
-  (now documented in the pg-host-tokio drive-loop sketch): bound the mailbox wait
-  with `tokio::time::timeout(tick, recv)`. **Proper fix:** give `erly-node-tokio`
-  an awaitable node-event primitive (a `tokio::sync::Notify` woken on enqueue, or
-  an mpsc `NodeEvent` receiver) so consumers `select!` over mailbox + node events
-  with no polling and no latency floor. Affects every tokio host. **Trigger:**
-  the tokio host retrofits, or any consumer needing sub-tick node-event latency.
+- ~~**`erly-node-tokio` has no awaitable node-event signal, so a tokio host
+  that needs BOTH mailbox messages and node events promptly must poll on a
+  tick.**~~ **RESOLVED.** `Node::pending_events_notified()` (`Arc<Notify>`
+  woken at every `pending_events.push_back` call) was added to
+  `erly-node-tokio`; consumers `select!` over mailbox + `notified()` with no
+  polling. `erly-genserver-tokio` drive loop, `erly-pg-host-tokio` and
+  `erly-supervisor-host-tokio` doc sketches updated; `handle_node_event`
+  added to `erly-genserver-tokio` and `erly-supervisor-host-tokio` (symmetric
+  to their blocking siblings). `erly-erpc-host-tokio` doc sketch updated.
 
 - **Blocking `is_process_alive` reports `true` for a killed-but-undrained slot.**
   The exit-signal kill/normal rules themselves are now FIXED (the unified

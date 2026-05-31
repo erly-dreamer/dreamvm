@@ -24,16 +24,10 @@
 //!
 //! ## Drive-loop sketch
 //!
-//! **Do not block solely on the mailbox.** `node.take_pending_events()` is a
-//! non-blocking drain -- there is no awaitable "node event ready" signal -- so
-//! a loop that `await`s `host.mailbox().recv()` between drains will not process
-//! a `PeerDisconnected` (or any `NodeEvent`) until the *next* mailbox message.
-//! On a quiet scope (stable membership exchanges no protocol traffic) that
-//! starves peer-disconnect cleanup indefinitely. Bound the mailbox wait with a
-//! tick so node events are drained promptly:
+//! Use `Node::pending_events_notified` (arm before drain) so `select!` wakes
+//! on either a mailbox message or a `NodeEvent` with no polling tick:
 //!
 //! ```ignore
-//! use std::time::Duration;
 //! use erly_pg_host_tokio::{PgHost, PgHostError, handle_mailbox_event,
 //!                          handle_node_event, enable_peer_broadcast};
 //! use erly_node_tokio::{Node, NodeConfig};
@@ -47,28 +41,28 @@
 //!
 //! enable_peer_broadcast(&mut host, &node).await?;
 //!
-//! let tick = Duration::from_millis(100); // bounds peer-disconnect latency
 //! loop {
+//!     // Arm BEFORE drain so a push between arm and drain wakes us next.
+//!     let notified = node.pending_events_notified();
+//!
 //!     // Drain peer lifecycle from the NodeEvent stream every iteration.
 //!     for ev in node.take_pending_events().await {
 //!         handle_node_event(&mut host, &node, ev).await?;
 //!     }
-//!     // Wait for a mailbox message, but never longer than `tick`, so the
-//!     // NodeEvent drain above runs even when no protocol traffic arrives.
-//!     match tokio::time::timeout(tick, host.mailbox().recv()).await {
-//!         Ok(Ok(event)) => handle_mailbox_event(&mut host, &node, event).await?,
-//!         Ok(Err(_closed)) => break, // mailbox closed: host torn down
-//!         Err(_elapsed) => {}        // tick: loop back to drain node events
+//!
+//!     // select! wakes on either a mailbox message or a new NodeEvent --
+//!     // no polling and no latency floor.
+//!     tokio::select! {
+//!         result = host.mailbox().recv() => match result {
+//!             Ok(event) => handle_mailbox_event(&mut host, &node, event).await?,
+//!             Err(_closed) => break, // mailbox closed: host torn down
+//!         },
+//!         _ = notified => {} // new NodeEvent ready; loop back to drain
 //!     }
 //! }
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! The `tick` bound is a workaround for a node-tier gap: `erly-node-tokio` has
-//! no awaitable node-event primitive to `select!` on. See the backlog item for
-//! the planned `Notify`/channel signal that would let consumers wake on a node
-//! event without polling.
 //!
 //! See `docs/crates/erly-pg-host-tokio.md` for full scope.
 //!

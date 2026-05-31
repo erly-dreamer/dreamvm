@@ -340,6 +340,7 @@ mod decode_hook_tests {
             1,
             crate::config::NodeMode::Hidden,
             MailboxOverflowPolicy::Unbounded,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
         )
     }
 

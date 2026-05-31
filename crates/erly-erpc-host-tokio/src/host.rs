@@ -50,12 +50,18 @@ type HandlerFn = dyn Fn(ErpcCall) -> HandlerFuture + Send + Sync;
 ///
 /// # Drive loop integration (tokio Node)
 ///
+/// Use `Node::pending_events_notified` (arm before drain) so the loop wakes
+/// promptly on an inbound `SpawnRequest` without a polling tick:
+///
 /// ```ignore
 /// let mut host = ErpcHost::build(|call| async move {
 ///     Term::Atom(atom("ok"))
 /// });
 ///
 /// loop {
+///     // Arm BEFORE drain so a push between arm and drain wakes us next.
+///     let notified = node.pending_events_notified();
+///
 ///     let events = node.take_pending_events().await;
 ///     {
 ///         let mut sub = node.substrate().await;
@@ -65,7 +71,9 @@ type HandlerFn = dyn Fn(ErpcCall) -> HandlerFuture + Send + Sync;
 ///         let mut sub = node.substrate().await;
 ///         host.drain_results(&mut sub).expect("drain");
 ///     }
-///     tokio::time::sleep(Duration::from_millis(10)).await;
+///
+///     // Wait for a new NodeEvent (SpawnRequest, etc.) without polling.
+///     notified.await;
 /// }
 /// ```
 ///

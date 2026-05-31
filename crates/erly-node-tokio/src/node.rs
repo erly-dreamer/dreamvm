@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
+use tokio::sync::Notify;
+
 use erly_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole, MonitorTarget};
 use erly_erldist_tokio::{
     AcceptDecision, AcceptOptions, ConnectOptions, DistConnection, DistListener,
@@ -65,6 +67,8 @@ pub struct Node {
     pending_outbounds: Arc<StdMutex<std::collections::HashMap<NodeName, usize>>>,
     /// Shared routing + registry state.
     core: Arc<Mutex<NodeCore>>,
+    /// Wakes consumers awaiting [`Node::pending_events_notified`] on push.
+    events_notify: Arc<Notify>,
     /// Aborts the accept loop when the last `Node` clone drops.
     _accept_task: Option<Arc<AcceptTaskAbort>>,
 }
@@ -86,11 +90,13 @@ impl Node {
     pub fn new(config: NodeConfig) -> Result<Self, NodeError> {
         config.validate()?;
         let dflags = mode_dflags(config.mode);
+        let events_notify = Arc::new(Notify::new());
         let core = NodeCore::new(
             config.name.clone(),
             config.creation,
             config.mode,
             config.mailbox_overflow_default,
+            Arc::clone(&events_notify),
         );
         Ok(Self {
             name: config.name,
@@ -102,6 +108,7 @@ impl Node {
             listen_addr: None,
             pending_outbounds: Arc::new(StdMutex::new(std::collections::HashMap::new())),
             core: Arc::new(Mutex::new(core)),
+            events_notify,
             _accept_task: None,
         })
     }
@@ -400,12 +407,50 @@ impl Node {
     }
 
     // -----------------------------------------------------------------------
-    // Pending events (polling API)
+    // Pending events (polling + awaitable API)
     // -----------------------------------------------------------------------
 
     /// Drain and return any queued consumer-facing events.
     pub async fn take_pending_events(&self) -> Vec<NodeEvent> {
         self.core.lock().await.take_pending_events()
+    }
+
+    /// Return a `Notified` future that resolves the next time a `NodeEvent` is
+    /// enqueued.
+    ///
+    /// **Canonical wakeup-window pattern** -- arm `notified()` *before*
+    /// draining, so a push that arrives between the drain and the re-arm is
+    /// never missed:
+    ///
+    /// ```ignore
+    /// loop {
+    ///     // Arm BEFORE drain so any push during or after the drain wakes us.
+    ///     let notified = node.pending_events_notified();
+    ///
+    ///     // Drain whatever is already queued.
+    ///     for ev in node.take_pending_events().await {
+    ///         process(ev);
+    ///     }
+    ///
+    ///     // select! wakes on a new event OR a mailbox message -- no polling.
+    ///     tokio::select! {
+    ///         _ = notified => {}           // new NodeEvent ready
+    ///         ev = mailbox.recv() => { ... }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A push that happens *before* `pending_events_notified()` is called is
+    /// not lost: it is already in the queue and the `take_pending_events` drain
+    /// above will pick it up. The `Notified` future fires only for pushes that
+    /// occur *after* it is created. Because the future is armed first and the
+    /// drain runs second, a push that lands between arm and drain still wakes
+    /// the *next* iteration's `notified().await`.
+    ///
+    /// Multiple calls without an intervening `await` return separate futures;
+    /// only the first `notify_one()` after arm resolves one of them.
+    pub fn pending_events_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.events_notify.notified()
     }
 
     // -----------------------------------------------------------------------
@@ -528,11 +573,13 @@ impl Node {
     ) -> Result<Self, NodeError> {
         config.validate()?;
         let dflags = mode_dflags(config.mode);
+        let events_notify = Arc::new(Notify::new());
         let core = Arc::new(Mutex::new(NodeCore::new(
             config.name.clone(),
             config.creation,
             config.mode,
             config.mailbox_overflow_default,
+            Arc::clone(&events_notify),
         )));
         let pending_outbounds = Arc::new(StdMutex::new(std::collections::HashMap::new()));
         let identity = HandshakeIdentity::new(
@@ -573,7 +620,8 @@ impl Node {
             AsyncNodeListener::NoEpmd(listener)
         };
         let listen_addr = listener.local_addr();
-        let accept_task = spawn_accept_loop(listener, Arc::clone(&core));
+        let accept_task =
+            spawn_accept_loop(listener, Arc::clone(&core), Arc::clone(&events_notify));
 
         Ok(Self {
             name: config.name,
@@ -585,6 +633,7 @@ impl Node {
             listen_addr: Some(listen_addr),
             pending_outbounds,
             core,
+            events_notify,
             _accept_task: Some(Arc::new(AcceptTaskAbort { task: accept_task })),
         })
     }
@@ -670,12 +719,14 @@ impl Drop for AcceptTaskAbort {
 fn spawn_accept_loop(
     mut listener: AsyncNodeListener,
     core: Arc<Mutex<NodeCore>>,
+    events_notify: Arc<Notify>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match listener.accept_handshake().await {
                 Ok(handshake) => {
                     let core = Arc::downgrade(&core);
+                    let notify = Arc::clone(&events_notify);
                     tokio::spawn(async move {
                         match handshake.complete().await {
                             Ok(conn) => {
@@ -690,17 +741,23 @@ fn spawn_accept_loop(
                                     PeerDirection::Inbound,
                                 )
                                 .await;
+                                // PeerConnected notify is fired inside register_peer
+                                // via NodeCore::events_notify. No extra notify here.
                             }
                             Err(error) => {
                                 let Some(core) = core.upgrade() else {
                                     return;
                                 };
-                                let mut core = core.lock().await;
-                                core.pending_events
-                                    .push_back(NodeEvent::InboundHandshakeFailed {
-                                        peer: None,
-                                        error: Arc::new(error),
-                                    });
+                                {
+                                    let mut core = core.lock().await;
+                                    core.pending_events.push_back(
+                                        NodeEvent::InboundHandshakeFailed {
+                                            peer: None,
+                                            error: Arc::new(error),
+                                        },
+                                    );
+                                }
+                                notify.notify_one();
                             }
                         }
                     });
@@ -717,6 +774,7 @@ fn spawn_accept_loop(
                                 error: Arc::new(error),
                             });
                     }
+                    events_notify.notify_one();
                     time::sleep(Duration::from_millis(10)).await;
                 }
             }

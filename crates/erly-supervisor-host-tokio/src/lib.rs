@@ -26,8 +26,13 @@
 //!
 //! ## Drive-loop sketch
 //!
+//! Use `Node::pending_events_notified` (arm before drain) so `select!` wakes
+//! on either a mailbox event or a peer lifecycle `NodeEvent`. Feed peer
+//! connect/disconnect through [`handle_node_event`].
+//!
 //! ```ignore
-//! use erly_supervisor_host_tokio::{SupervisorHost, RestartStrategy, ChildSpec, ChildType, Shutdown, RestartType, Modules};
+//! use erly_supervisor_host_tokio::{SupervisorHost, RestartStrategy, ChildSpec,
+//!     ChildType, Shutdown, RestartType, Modules, handle_node_event};
 //! use std::sync::Arc;
 //!
 //! let node = Node::new(config)?;
@@ -49,10 +54,23 @@
 //! }).await?;
 //!
 //! loop {
-//!     match sup.mailbox().recv().await {
-//!         Ok(ev) => sup.handle_mailbox_event(ev, &node).await?,
-//!         Err(_closed) => break,
+//!     // Arm BEFORE drain so a push between arm and drain wakes us next.
+//!     let notified = node.pending_events_notified();
+//!
+//!     // Drain peer lifecycle events.
+//!     for ev in node.take_pending_events().await {
+//!         handle_node_event(&mut sup, &node, ev).await?;
 //!     }
+//!
+//!     // select! wakes on a mailbox event or a new NodeEvent.
+//!     tokio::select! {
+//!         result = sup.mailbox().recv() => match result {
+//!             Ok(ev) => sup.handle_mailbox_event(ev, &node).await?,
+//!             Err(_closed) => break,
+//!         },
+//!         _ = notified => {} // new NodeEvent ready; loop back to drain
+//!     }
+//!
 //!     if sup.has_pending_retries() {
 //!         sup.drive_retries(&node).await?;
 //!     }
@@ -74,7 +92,7 @@ use std::time::{Duration, Instant};
 
 use erly_etf::Term;
 use erly_node_substrate::SubstrateEvent;
-use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeError};
+use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeDownReason, NodeError, NodeEvent};
 use erly_supervisor_host_core::killed_term;
 use erly_symbols::{Atom, Pid, Ref};
 
@@ -632,6 +650,65 @@ async fn recv_with_timeout(mb: &mut AsyncMailbox, dur: Duration) -> RecvOutcome 
         Ok(Err(_closed)) => RecvOutcome::Closed,
         Err(_elapsed) => RecvOutcome::Timeout,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+/// Feed one [`NodeEvent`] from the node's event stream into the supervisor.
+///
+/// Symmetric to `erly-supervisor-host-blocking::handle_node_event`:
+///
+/// - [`NodeEvent::PeerConnected`] -> `SubstrateEvent::NodeUp(peer)`: routes
+///   to the supervisor core, which may trigger group-restart logic on nodeup.
+/// - [`NodeEvent::PeerDisconnected`] -> `SubstrateEvent::NodeDown { .. }`:
+///   the typed [`NodeDownReason`] is lowered to its OTP `nodedown_reason` atom
+///   term. Routes to the supervisor core.
+/// - All other variants (SpawnRequest, InboundHandshakeFailed) are silently
+///   ignored.
+///
+/// Use from a drive loop alongside the mailbox drain:
+///
+/// ```ignore
+/// for ev in node.take_pending_events().await {
+///     handle_node_event(&mut sup, &node, ev).await?;
+/// }
+/// ```
+///
+/// # Errors
+///
+/// Returns [`SupervisorHostError::Substrate`] if a substrate `send`,
+/// `monitor`, or `demonitor` call fails while processing the event.
+pub async fn handle_node_event(
+    host: &mut SupervisorHost,
+    node: &Node,
+    event: NodeEvent,
+) -> Result<(), SupervisorHostError> {
+    let substrate_event = match event {
+        NodeEvent::PeerConnected { node: peer, .. } => SubstrateEvent::NodeUp(peer),
+        NodeEvent::PeerDisconnected { node: peer, reason } => SubstrateEvent::NodeDown {
+            node: peer,
+            reason: node_down_reason_term(&reason),
+        },
+        _ => return Ok(()),
+    };
+    host.handle_event(node, substrate_event).await
+}
+
+/// Lower a typed [`NodeDownReason`] to its OTP `nodedown_reason` atom term.
+///
+/// Mirrors `erly-supervisor-host-blocking`'s `node_down_reason_term`:
+/// `Closed` -> `connection_closed`,
+/// `TickTimeout` / `PeerNotResponding` -> `net_tick_timeout`,
+/// `Error` -> `send_net_tick_failed`.
+fn node_down_reason_term(reason: &NodeDownReason) -> Term {
+    let name = match reason {
+        NodeDownReason::Closed => "connection_closed",
+        NodeDownReason::TickTimeout | NodeDownReason::PeerNotResponding => "net_tick_timeout",
+        NodeDownReason::Error(_) => "send_net_tick_failed",
+    };
+    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
 }
 
 /// Invoke a starter closure and wrap any error as `ChildStartFailed`.
