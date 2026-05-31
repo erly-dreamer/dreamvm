@@ -384,9 +384,19 @@ this doc becomes a graveyard.
   `docs/crates/erly-node-blocking.md` Deferred.
 - **`erly-supervisor-host-{core,blocking,tokio}`:** buildout to `ready`. All
   three currently `ready candidate`; behaviour must-builds and the ADR-0034
-  retrofit landed. Remaining gate is the ADR-0008 differential oracle
-  vs OTP `supervisor` (lives on `-core`, exercised across both bridges) plus
-  the ADR-0005 readiness walk per crate. Detail:
+  retrofit landed. Remaining gates: (a) the ADR-0008 differential oracle
+  vs OTP `supervisor` (lives on `-core`, exercised across both bridges);
+  (b) the ADR-0005 readiness walk per crate; (c) **decide how
+  `substrate.exit` failures should propagate from `pump_next` /
+  `escalate_in_flight`** -- currently `let _ = substrate.exit(...)`
+  (fire-and-forget per OTP's `exit/2` semantics, which is correct for
+  "target gone" but discards "substrate machinery broke"); the bridges'
+  `drive_pending` would then spin via `DRIVE_SLICE` timeouts forever.
+  Reachable only for foreign substrates (the shipped nodes are infallible
+  here); propagating Err would let `drive_pending` bail rather than spin.
+  Recommend during the readiness walk: a new `SupervisorHostError::Substrate`-
+  surfacing variant from these paths, or a documented design decision that
+  the discard is intentional. Detail:
   `docs/crates/erly-supervisor-host-core.md`,
   `docs/crates/erly-supervisor-host-blocking.md`,
   `docs/crates/erly-supervisor-host-tokio.md`.

@@ -309,6 +309,15 @@ impl SupervisorHost {
     }
 
     /// Add a child to the supervisor and start it immediately.
+    ///
+    /// On a `register_started_child` failure the bridge calls
+    /// `node.terminate_local(&pid).await` to tear down the just-spawned pid;
+    /// **any side effects the `start_fn` closure performed beyond
+    /// `node.spawn_local` are NOT undone** (a `tokio::spawn`ed task the
+    /// closure started, an external-service registration, a sender added to
+    /// a global channel). Best-effort cleanup. Reachable only for foreign
+    /// substrates whose `monitor` can fail; the shipped `erly-node-tokio`
+    /// `Node` is infallible here.
     pub async fn start_child(
         &mut self,
         node: &Node,

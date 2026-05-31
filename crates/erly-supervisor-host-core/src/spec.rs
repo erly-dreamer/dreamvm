@@ -132,6 +132,13 @@ pub struct ChildSpec {
     /// - `significant: true` with `restart_type: Permanent` is rejected (a
     ///   permanent child is always restarted, so it can never *trigger* a
     ///   shutdown).
+    ///
+    /// **Effectively dead on `SimpleOneForOne`.** OTP rejects
+    /// `auto_shutdown: any_significant | all_significant` outright on
+    /// `simple_one_for_one` (`supervisor.erl:2080-2083`), so the policy
+    /// stays `Never`, and `significant: true` against `Never` is rejected
+    /// per the rule above. A `SimpleOneForOne` shared spec can therefore
+    /// never carry `significant: true`; leave it `false`.
     pub significant: bool,
 }
 

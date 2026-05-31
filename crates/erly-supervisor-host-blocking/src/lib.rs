@@ -304,6 +304,15 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     }
 
     /// Add a child to the supervisor and start it immediately.
+    ///
+    /// On a `register_started_child` failure the bridge calls
+    /// `substrate.terminate_local(&pid)` to tear down the just-spawned pid;
+    /// **any side effects the `start_fn` closure performed beyond
+    /// `substrate.spawn_local` are NOT undone** (e.g. a `std::thread::spawn`
+    /// the closure started, an external-service registration, a sender
+    /// added to a global channel). Best-effort cleanup. Reachable only for
+    /// foreign substrates whose `monitor` can fail; the shipped
+    /// `erly-node-blocking` `Node` is infallible here.
     pub fn start_child(&mut self, substrate: &mut S, spec: ChildSpec<S>) -> Result<Pid, SubErr<S>> {
         let core_spec = spec.to_core();
         self.core.validate_for_start(&core_spec)?;
