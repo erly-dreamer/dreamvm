@@ -604,3 +604,58 @@ async fn mode_c_registers_with_epmd_and_accepts_lookup_connect() {
     wait_for_peer(&server, &local.node_name).await;
     conn.close().await.expect("close client conn");
 }
+
+#[tokio::test]
+async fn mode_b_inbound_monitor_p_unresolvable_name_records_nothing() {
+    // A remote peer sending `DOP_MONITOR_P` with an atom target that does not
+    // resolve to any local pid must NOT add an entry to the monitor registry.
+    //
+    // OTP behaviour (`dist.c:2405-2408`): immediate `noproc` reply, nothing
+    // recorded. We do not (yet) send the noproc wire-reply, but the
+    // "record nothing" half is faithful.
+    //
+    // Before the fix: the inbound MonitorP arm recorded a
+    // `MonitorTarget::Name` entry with no resolved pid. That entry was
+    // unreachable for firing (`inbound_named_by_pid` was never populated)
+    // and just leaked one HashMap slot per noproc-monitor request.
+    let server = Node::start_no_epmd(test_config("erly-noproc-mon-server@127.0.0.1"))
+        .await
+        .expect("server start_no_epmd");
+    let client = Node::new(test_config("erly-noproc-mon-client@127.0.0.1")).expect("client new");
+    let server_name = server.name().clone();
+
+    let handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+
+    let baseline = server._test_monitor_registry_len().await;
+
+    handle
+        .send_raw(DistMessage::MonitorP {
+            from: test_pid("erly-noproc-mon-client@127.0.0.1", 11),
+            to: MonitorTarget::Name(atom("no_such_name")),
+            ref_: test_ref("erly-noproc-mon-client@127.0.0.1", 1),
+        })
+        .expect("send MonitorP for unregistered name");
+
+    // Allow the server's drive task to process the inbound message.
+    for _ in 0..25 {
+        if server._test_monitor_registry_len().await != baseline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let after = server._test_monitor_registry_len().await;
+    assert_eq!(
+        after, baseline,
+        "inbound MonitorP for an unregistered name must record nothing (OTP \
+         dist.c:2405-2408 -- noproc + record nothing); got registry size {} -> {}",
+        baseline, after,
+    );
+}

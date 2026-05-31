@@ -1782,6 +1782,16 @@ impl Node {
         self.core.borrow().subscribed_pid_count()
     }
 
+    /// Test seam: number of entries currently in the monitor registry.
+    ///
+    /// Lets tests assert that paths which should record nothing (e.g. an
+    /// inbound `MonitorP` for an unresolvable name, mirroring OTP's
+    /// noproc-and-record-nothing behaviour) do not leak entries.
+    #[doc(hidden)]
+    pub fn _test_monitor_registry_len(&self) -> usize {
+        self.core.borrow().monitor_registry.all_refs().len()
+    }
+
     /// Disconnect from `peer`.
     pub fn disconnect(&mut self, peer: &NodeName) -> Result<(), NodeError> {
         self.core.borrow_mut().disconnect(peer)
@@ -1997,14 +2007,17 @@ impl NodeCore {
                         if let Some(resolved) = self.named_processes.whereis(&name) {
                             self.monitor_registry
                                 .add_inbound_named(ref_, from, name, resolved);
-                        } else {
-                            // Unresolvable name: OTP replies noproc immediately
-                            // (dist.c:2405-2408) and records nothing. We record
-                            // nothing; the peer's monitor wire-reply handling
-                            // is out of the current inbound scope.
-                            self.monitor_registry
-                                .add(ref_, from, MonitorTarget::Name(name));
                         }
+                        // Unresolvable name: OTP replies noproc immediately
+                        // and records nothing (dist.c:2405-2408); we mirror
+                        // the "record nothing" half. The peer-side noproc
+                        // wire-reply itself is a separate deferred item.
+                        // Recording a `MonitorTarget::Name` entry with no
+                        // resolved pid (as we did historically) was
+                        // unreachable for firing -- `by_target_pid` was
+                        // never populated, so `monitored_by` never found
+                        // it -- and just leaked memory per noproc-monitor
+                        // request.
                     }
                     pid_target => {
                         self.monitor_registry.add(ref_, from, pid_target);

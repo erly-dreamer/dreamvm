@@ -381,13 +381,14 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
                     // pid dies. The name is kept for the DOWN object {Name, Node}.
                     if let Some(resolved) = core.named_processes.whereis(&name) {
                         core.record_inbound_named_monitor(ref_, from, name, resolved);
-                    } else {
-                        // Unresolvable name: OTP replies noproc immediately
-                        // (dist.c:2405-2408) and records nothing. We record
-                        // nothing actionable; the immediate noproc wire-reply is
-                        // out of scope for this chunk (matches blocking's comment).
-                        core.record_inbound_monitor(ref_, from, MonitorTarget::Name(name));
                     }
+                    // Unresolvable name: OTP replies noproc immediately and
+                    // records nothing (dist.c:2405-2408); we mirror the
+                    // "record nothing" half. The peer-side noproc wire-reply
+                    // itself is a separate deferred item. Recording a
+                    // `MonitorTarget::Name` entry with no resolved pid (as we
+                    // did historically) was unreachable for firing and just
+                    // leaked memory per noproc-monitor request.
                 }
                 pid_target => {
                     core.record_inbound_monitor(ref_, from, pid_target);

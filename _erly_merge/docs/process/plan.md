@@ -40,11 +40,13 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** Two backlog items landed this session: the
-MSRV CI gate (`cargo xtask check-msrv`, wired into preflight), then
-the scheduled deep lattice proptest run (`ERLY_TYPES_PROPTEST_CASES=20000`
-wired into `preflight-matrix` as a stage). Pull the next item into
-*Now* from `backlog.md` when work begins on it.
+**No active *Now* item.** Three backlog items landed this session:
+the MSRV CI gate (`cargo xtask check-msrv`, wired into preflight),
+the scheduled deep lattice proptest stage
+(`ERLY_TYPES_PROPTEST_CASES=20000` in `preflight-matrix`), and the
+stale inbound named-monitor registry entries fix on both nodes
+(both now match OTP's "record nothing on noproc"). Pull the next
+item into *Now* from `backlog.md` when work begins on it.
 
 ## Up next
 
@@ -55,9 +57,10 @@ Items in `backlog.md`, in priority order:
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
   ready`).
-- **Small follow-ups group** (stale name-monitor registry entries;
-  xtask block-comment edge case; realotp false-pass periodic sweep --
-  see `backlog.md` for the grouped entry).
+- **Small follow-ups group** (xtask block-comment edge case;
+  realotp false-pass periodic sweep -- see `backlog.md` for the
+  grouped entry; the stale named-monitor entries item closed this
+  session).
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -65,24 +68,31 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Scheduled deep lattice proptest stage in `preflight-matrix`.**
-`cmd_preflight_matrix` now runs
-`ERLY_TYPES_PROPTEST_CASES=20000 cargo test -p erly-types --test
-lattice_proptest` between the canonical preflight and the per-row
-live OTP tests (~18 s wall-clock on a typical dev machine). The
-default 4096-case run remains in `just preflight`'s test stage; the
-20000-case override is the periodic deep coverage the
-ADR-0008-N/A lattice earns in lieu of an OTP differential.
-`erly-types` scope doc Test-strategy section updated; the
-deferred-list entry deleted (no longer deferred).
+**Stale inbound named-monitor registry entries closed on both
+nodes.** `erly-node-blocking::node.rs` and
+`erly-node-tokio::src/conn.rs` MonitorP arms now match OTP
+(`dist.c:2405-2408`): an inbound `MonitorP` for a name that does not
+resolve records nothing. Previously each leaked one HashMap slot per
+noproc-monitor request via an inert `MonitorTarget::Name` entry that
+was never indexed for firing. A new `_test_monitor_registry_len`
+seam on each Node powers Mode-B regression tests
+(`inbound_monitor_p_unresolvable_name_records_nothing` on each
+side); both fail with the precise "size 0 -> 1" message on the
+pre-fix code path (verified via revert-and-restore). The noproc
+wire-reply itself remains deferred -- a separate, larger item with
+no current consumer pull.
 
-**Prior chunk -- MSRV CI gate.** `cargo xtask check-msrv` parses
-`[workspace.package].rust-version`, verifies the matching rustup
-toolchain is installed, runs `cargo +<msrv> check --workspace
---exclude xtask`; wired into `cmd_preflight` and exposed as
-`just check-msrv`. ADR 0033 amended with a "follow-up landed" note;
-floor now enforced, not asserted. Detail in git log; collapsed per
-the overwrite rule.
+**Prior chunk -- scheduled deep lattice proptest stage in
+`preflight-matrix`.** `ERLY_TYPES_PROPTEST_CASES=20000 cargo test
+-p erly-types --test lattice_proptest` runs between the canonical
+preflight and the per-row live OTP tests (~18 s). Detail in git
+log; collapsed per the overwrite rule.
+
+**Prior-prior chunk -- MSRV CI gate.** `cargo xtask check-msrv`
+parses `[workspace.package].rust-version`, verifies the matching
+rustup toolchain, runs `cargo +<msrv> check --workspace --exclude
+xtask`; wired into `cmd_preflight`. ADR 0033 amended. Detail in git
+log; collapsed per the overwrite rule.
 
 **Prior chunks before that -- dflag-aware outbound link-EXIT
 parallel fix; inbound MonitorP/DemonitorP wiring + outbound

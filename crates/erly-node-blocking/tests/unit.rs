@@ -3620,6 +3620,71 @@ fn monitored_by_lists_name_targeted_inbound_monitor() {
 }
 
 // ---------------------------------------------------------------------------
+// Inbound MonitorP for an unresolvable name records nothing (OTP parity)
+// ---------------------------------------------------------------------------
+
+/// A remote peer sending `DOP_MONITOR_P` with an atom target that does not
+/// resolve to any local pid must NOT add an entry to the monitor registry.
+///
+/// OTP behaviour (`dist.c:2405-2408`): immediate `noproc` reply, nothing
+/// recorded. We do not (yet) send the noproc wire-reply, but the "record
+/// nothing" half is faithful.
+///
+/// Before the fix: the inbound `MonitorP` arm recorded a `MonitorTarget::Name`
+/// entry with no resolved pid. That entry was unreachable for firing
+/// (`by_target_pid` was never populated, so `monitored_by` never found it)
+/// but each request leaked one HashMap slot.
+#[test]
+fn inbound_monitor_p_unresolvable_name_records_nothing() {
+    use erly_erldist::MonitorTarget;
+
+    let cookie = "noproc_mon_cookie";
+    let node_name_str = "noprocnode@127.0.0.1";
+    let peer_name_str = "noprocpeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let baseline = node._test_monitor_registry_len();
+
+    let watcher = make_pid_for_peer(peer_name_str, 11);
+    let mref = make_ref_for_peer(peer_name_str);
+    let unregistered = atom("no_such_name");
+
+    peer_conn
+        .send(DistMessage::MonitorP {
+            from: watcher,
+            to: MonitorTarget::Name(unregistered),
+            ref_: mref,
+        })
+        .expect("send MonitorP for unregistered name");
+
+    // Drive both sides long enough for the message to route into the node.
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+    }
+
+    let after = node._test_monitor_registry_len();
+    assert_eq!(
+        after, baseline,
+        "inbound MonitorP for an unregistered name must record nothing (OTP \
+         dist.c:2405-2408 -- noproc + record nothing); got registry size {} -> {}",
+        baseline, after,
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // HonestStub init_connect_ack (global.erl:1849-1855 / 1597-1612)
 // ---------------------------------------------------------------------------
 

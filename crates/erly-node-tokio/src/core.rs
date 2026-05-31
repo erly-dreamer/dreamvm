@@ -377,14 +377,21 @@ impl NodeCore {
     ///
     /// `from` is the remote watcher pid, `target` is what is being watched
     /// (`MonitorTarget::Pid(local_pid)` or `MonitorTarget::Name(name)` when the
-    /// name could not be resolved). For the unresolvable-name case the entry is
-    /// inert (no DOWN will fire on local pid death); it is kept so
-    /// `remove_inbound_monitor` can clean up on `DEMONITOR_P`.
+    /// name resolved). Unresolvable names are NOT recorded -- mirroring OTP
+    /// (`dist.c:2405-2408`), which replies `noproc` immediately and records
+    /// nothing; an unresolvable-name entry would be inert (no DOWN can fire)
+    /// and just leaks one HashMap slot per noproc-monitor request.
     ///
     /// Mirrors `erly-node-blocking`'s `MonitorRegistry::add`.
     pub(crate) fn record_inbound_monitor(&mut self, ref_: Ref, from: Pid, target: MonitorTarget) {
         self.monitor_registry
             .insert(ref_, MonitorEntry { from, target });
+    }
+
+    /// Test seam: number of entries currently in the monitor registry.
+    /// See `Node::_test_monitor_registry_len`.
+    pub(crate) fn monitor_registry_len(&self) -> usize {
+        self.monitor_registry.len()
     }
 
     /// Record an inbound `MONITOR_P` with a resolved named target.

@@ -124,17 +124,20 @@ this doc becomes a graveyard.
 - **Small follow-ups surfaced during the MonitorP/Link chunk.** Grouped
   here because each is too small to earn its own backlog entry; sweep
   together when a forcing function appears.
-  - *Stale inbound named-monitor registry entries on both nodes.* When
-    an inbound `MonitorP` for a name target arrives and the name does
-    not resolve (whereis returns None), both nodes record an entry with
-    the bare name and no resolved pid. OTP itself replies noproc
-    immediately and records nothing. The recorded entry is unreachable
-    for firing (no `inbound_named_by_pid` index entry without a resolved
-    pid). It's a minor memory class -- entries accumulate per noproc-
-    monitor request -- not a correctness gap. Worth periodic-cleanup
-    sweep alongside peer-disconnect Case 3 or a noproc-reply implementation.
-    Reference: `erly-node-blocking::node.rs:2000-2007` and
-    `erly-node-tokio::src/conn.rs` MonitorP arm name-target branch.
+  - *Stale inbound named-monitor registry entries on both nodes --
+    DONE.* Both nodes now match OTP (`dist.c:2405-2408`): an inbound
+    `MonitorP` for a name that does not resolve records nothing
+    (previously each leaked one HashMap slot per noproc-monitor
+    request via an inert `MonitorTarget::Name` entry that was never
+    indexed for firing). A `_test_monitor_registry_len` test seam
+    plus Mode-B regression tests on each node guard the behaviour;
+    both fail with the precise "size 0 -> 1" message on the
+    pre-fix code path. The noproc wire-reply itself remains
+    deferred -- a separate, larger item with no current consumer
+    pull. Reference: `erly-node-blocking::node.rs` MonitorP arm
+    Name branch + `tests/unit.rs::inbound_monitor_p_unresolvable_name_records_nothing`;
+    `erly-node-tokio::src/conn.rs` ditto +
+    `tests/mode_bc.rs::mode_b_inbound_monitor_p_unresolvable_name_records_nothing`.
   - *xtask `check-scope-docs` block-comment edge case.* The test-count
     heuristic now strips `//`-prefixed lines, but block-comment
     occurrences of `#[test]` (e.g. inside `/* ... */`) would still

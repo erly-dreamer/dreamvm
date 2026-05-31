@@ -394,6 +394,16 @@ impl Node {
         self.core.lock().await.terminate_local(pid)
     }
 
+    /// Test seam: number of entries currently in the monitor registry.
+    ///
+    /// Lets tests assert that paths which should record nothing (e.g. an
+    /// inbound `MonitorP` for an unresolvable name, mirroring OTP's
+    /// noproc-and-record-nothing behaviour) do not leak entries.
+    #[doc(hidden)]
+    pub async fn _test_monitor_registry_len(&self) -> usize {
+        self.core.lock().await.monitor_registry_len()
+    }
+
     /// Acquire a synchronous [`NodeSubstrate`](crate::NodeSubstrate) guard.
     ///
     /// Awaits the core lock and returns a [`crate::NodeSubstrateGuard`] that
