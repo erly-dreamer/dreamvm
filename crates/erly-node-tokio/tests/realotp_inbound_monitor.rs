@@ -22,9 +22,17 @@
 //! Each test uses a real OTP fixture. The OTP node is started with an `-eval`
 //! expression that registers a helper process. The helper process waits for an
 //! Erlang message telling it which local pid/name to monitor or link, then
-//! waits for the expected signal (`DOWN` / `EXIT`). After we kill the local
-//! tokio-side pid via `terminate_local`, the helper exits normally. We verify
-//! the helper is gone (is_process_alive = false) within a 8-second window.
+//! waits for the expected signal (`DOWN` / `EXIT`). On success the helper
+//! writes `received_down` / `received_named_down` / `received_exit` to a
+//! `persistent_term` key unique to each test, then exits normally. On the
+//! 5-second timeout path it writes the timeout atom first, then calls
+//! `exit(timeout_atom)`.
+//!
+//! After `wait_until_dead`, the test does an RPC read of the `persistent_term`
+//! key and asserts the success atom. If the fix code is absent (the MonitorP
+//! arm dropped silently), the helper hits its 5-second timeout, records the
+//! timeout atom, and the test panics with the documented message -- proving
+//! that the test is a true regression gate.
 //!
 //! Tests self-skip when the BEAM toolchain is absent; no `#[ignore]` gates.
 
@@ -202,6 +210,56 @@ fn wait_until_dead(
     }
 }
 
+/// Read a `persistent_term` key `{test_outcome, KeyAtom}` from the peer via
+/// RPC and assert it equals `expected_atom`. Panics with `fail_msg` if the
+/// outcome is the timeout atom or `fail_msg_undefined` if the key was never
+/// set.
+fn assert_persistent_term_outcome(
+    conn: &mut erly_erldist_blocking::DistConnection,
+    rpc: &mut Rpc,
+    key_atom: &str,
+    expected_atom: &str,
+    timeout_atom: &str,
+    label: &str,
+) {
+    // Key is the tuple {test_outcome, key_atom}.
+    let key = Term::Tuple(vec![
+        Term::Atom(atom("test_outcome")),
+        Term::Atom(atom(key_atom)),
+    ]);
+    // Default is `undefined` so a never-set key returns that rather than
+    // crashing with badarg.
+    let default = Term::Atom(atom("undefined"));
+    let outcome = rpc_call(
+        conn,
+        rpc,
+        atom("persistent_term"),
+        atom("get"),
+        Term::List {
+            elements: vec![key, default],
+            tail: Box::new(Term::Nil),
+        },
+    );
+    match &outcome {
+        Term::Atom(a) if a.as_str() == expected_atom => {
+            // pass: helper recorded success
+        }
+        Term::Atom(a) if a.as_str() == timeout_atom => {
+            panic!(
+                "inbound MonitorP arm dropped the request for {label}: \
+                 helper hit 5s timeout (recorded '{timeout_atom}')"
+            );
+        }
+        Term::Atom(a) if a.as_str() == "undefined" => {
+            panic!(
+                "helper for {label} never recorded an outcome \
+                 (eval not run? wait_for_registered_name should have caught this)"
+            );
+        }
+        other => panic!("unexpected persistent_term outcome for {label}: {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: inbound MonitorP (pid target) fires DOWN on local exit.
 // ---------------------------------------------------------------------------
@@ -214,7 +272,9 @@ fn wait_until_dead(
 /// and blocks until `{'DOWN', ...}` arrives (5-second OTP-side timeout ->
 /// `exit(down_timeout)`). We send it the local pid via RPC, then call
 /// `terminate_local`. The helper exits normally on DOWN. We verify via
-/// `is_process_alive` polling.
+/// `is_process_alive` polling, then assert the `persistent_term` outcome is
+/// `received_down` (not `down_timeout`). If the MonitorP fix is absent the
+/// helper hits its timeout and the test panics.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
     if !epmd_available() || !erl_available() {
@@ -223,13 +283,18 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
     let _lock = TEST_SERIAL_LOCK.lock().await;
 
     // Eval: register a helper that waits for {monitor_pid, Pid}, then monitors
-    // and blocks for DOWN. Exits normally on DOWN; down_timeout after 5s.
+    // and blocks for DOWN. On DOWN: record received_down, exit normal.
+    // On 5s timeout: record down_timeout, exit(down_timeout).
     let eval = "\
         register(erly_tkimp_helper, spawn(fun() -> \
           receive {monitor_pid, P} -> \
             Ref = erlang:monitor(process, P), \
-            receive {'DOWN', Ref, process, _, _} -> ok \
-            after 5000 -> exit(down_timeout) end \
+            receive {'DOWN', Ref, process, _, _} -> \
+              persistent_term:put({test_outcome, erly_tkimp_helper}, received_down) \
+            after 5000 -> \
+              persistent_term:put({test_outcome, erly_tkimp_helper}, down_timeout), \
+              exit(down_timeout) \
+            end \
           end \
         end)), \
         timer:sleep(infinity).";
@@ -294,6 +359,18 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
 
     // The helper should receive DOWN and exit normally.
     wait_until_dead(&mut conn, &mut rpc, &helper_pid, "erly_tkimp_helper");
+
+    // Assert the helper recorded the success atom, not the timeout atom.
+    // If the MonitorP fix is reverted the helper hits 5s timeout and this
+    // panics: "inbound MonitorP arm dropped the request for erly_tkimp_helper".
+    assert_persistent_term_outcome(
+        &mut conn,
+        &mut rpc,
+        "erly_tkimp_helper",
+        "received_down",
+        "down_timeout",
+        "erly_tkimp_helper",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +385,11 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
 /// - `record_inbound_named_monitor` indexes the entry by the resolved pid
 /// - `fire_monitor_down_for_pid` fires via `inbound_named_by_pid`
 /// - The DOWN object is `{Name, Node}` (OTP's `erts_dist_msig` requirement)
+///
+/// The helper records `received_named_down` on the success path (meaning the
+/// pattern `{'DOWN', Ref, process, {N, Node}, _}` matched, proving the DOWN
+/// object shape is correct). On timeout it records `named_down_timeout` and
+/// panics the test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
     if !epmd_available() || !erl_available() {
@@ -321,12 +403,19 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
 
     // Helper waits for {monitor_name, Name, Node}, sets up named monitor,
     // and waits for DOWN with {Name, Node} object.
+    // On success: record received_named_down (the pattern matched, so the
+    // DOWN object shape {N, Node} is confirmed).
+    // On 5s timeout: record named_down_timeout, exit(named_down_timeout).
     let eval = "\
         register(erly_tkimn_helper, spawn(fun() -> \
           receive {monitor_name, N, Node} -> \
             Ref = erlang:monitor(process, {N, Node}), \
-            receive {'DOWN', Ref, process, {N, Node}, _} -> ok \
-            after 5000 -> exit(named_down_timeout) end \
+            receive {'DOWN', Ref, process, {N, Node}, _} -> \
+              persistent_term:put({test_outcome, erly_tkimn_helper}, received_named_down) \
+            after 5000 -> \
+              persistent_term:put({test_outcome, erly_tkimn_helper}, named_down_timeout), \
+              exit(named_down_timeout) \
+            end \
           end \
         end)), \
         timer:sleep(infinity).";
@@ -397,6 +486,19 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
 
     // Helper should receive DOWN with {our_name, our_node} object and exit.
     wait_until_dead(&mut conn, &mut rpc, &helper_pid, "erly_tkimn_helper");
+
+    // Assert the success atom. "received_named_down" means the DOWN pattern
+    // {'DOWN', Ref, process, {N, Node}, _} matched, confirming both that the
+    // signal was delivered AND the object shape was {Name, Node}.
+    // On timeout: "inbound MonitorP arm dropped the request for erly_tkimn_helper".
+    assert_persistent_term_outcome(
+        &mut conn,
+        &mut rpc,
+        "erly_tkimn_helper",
+        "received_named_down",
+        "named_down_timeout",
+        "erly_tkimn_helper",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -410,7 +512,8 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
 /// calls `erlang:link(Pid)`, and then waits for `{'EXIT', Pid, _}` (5-second
 /// OTP-side timeout -> `exit(exit_timeout)`). After `terminate_local` fires,
 /// `propagate_links_on_death` sends `DistMessage::Exit` to the peer; the helper
-/// exits normally. We verify via `is_process_alive` polling.
+/// records `received_exit` and exits normally. We verify via `is_process_alive`
+/// polling, then assert the `persistent_term` outcome.
 ///
 /// Note: plain `DistMessage::Exit` (op 3) is used rather than `PayloadExit`
 /// (op 24) regardless of the peer's `DFlag::ExitPayload` negotiation. This is
@@ -428,8 +531,12 @@ async fn link_remote_receives_exit_on_local_death_tokio() {
           process_flag(trap_exit, true), \
           receive {link_pid, P} -> \
             erlang:link(P), \
-            receive {'EXIT', P, _} -> ok \
-            after 5000 -> exit(exit_timeout) end \
+            receive {'EXIT', P, _} -> \
+              persistent_term:put({test_outcome, erly_tkimp_link_helper}, received_exit) \
+            after 5000 -> \
+              persistent_term:put({test_outcome, erly_tkimp_link_helper}, exit_timeout), \
+              exit(exit_timeout) \
+            end \
           end \
         end)), \
         timer:sleep(infinity).";
@@ -495,4 +602,15 @@ async fn link_remote_receives_exit_on_local_death_tokio() {
 
     // Helper receives EXIT and exits normally.
     wait_until_dead(&mut conn, &mut rpc, &helper_pid, "erly_tklde_helper");
+
+    // Assert the success atom. "received_exit" means {'EXIT', P, _} matched.
+    // On timeout: "inbound MonitorP arm dropped the request for erly_tkimp_link_helper".
+    assert_persistent_term_outcome(
+        &mut conn,
+        &mut rpc,
+        "erly_tkimp_link_helper",
+        "received_exit",
+        "exit_timeout",
+        "erly_tkimp_link_helper",
+    );
 }
