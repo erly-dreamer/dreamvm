@@ -106,15 +106,38 @@ this doc becomes a graveyard.
   - **Still concrete `&Node` (need retrofit):** the *tokio* siblings of the
     retrofitted blocking hosts -- `erly-genserver-tokio`,
     `erly-supervisor-host-tokio`, `erly-global-host-tokio` (all still
-    `with_node(&Node, ...)`); plus `erly-io-host-{blocking,tokio}` and
-    `erly-net-kernel-host-{blocking,tokio}` (concrete on *both* sides, never
-    retrofitted). **Note the harder cases:** the `genserver` /
-    `supervisor-host` / `global-host` blocking sides are generic but their
-    tokio siblings may carry runtime-specific behaviour the blocking side
-    lacks, so the `-core` extraction there must reconcile that divergence -- a
-    design pass, not a mechanical lift (as `pg-host` proved). `io-host` /
-    `net-kernel-host` are the clean `-core` candidates (no divergent dispatch,
-    like `code-host`).
+    `with_node(&Node, ...)`); plus `erly-net-kernel-host-{blocking,tokio}`
+    (concrete on *both* sides, never retrofitted). **Note the harder cases:**
+    the `genserver` / `supervisor-host` / `global-host` blocking sides are
+    generic but their tokio siblings may carry runtime-specific behaviour the
+    blocking side lacks, so the `-core` extraction there must reconcile that
+    divergence -- a design pass, not a mechanical lift (as `pg-host` proved).
+    **`erly-genserver-tokio` is partially touched already:** the tokio-node
+    `GenCall` enabler added a `MailboxEvent::GenCall` arm to its drive loop
+    (routes straight to `handle_call`, no re-decode), but the crate is still
+    `with_node`-bound, not yet on the `-core` seam. The retrofit picks up from
+    that partial state, not a clean slate.
+  - **`io-host` -- DONE (this session).** `erly-io-host-core` extracted
+    (sans-io, generic over `NodeSubstrate`); `-blocking`/`-tokio` are thin
+    bridges. It was the clean `-core` candidate (plain-message group-leader
+    host, no gen_call, no divergent dispatch) and proved out like `code-host`;
+    the blocking-vs-tokio divergence (flat vs deep-iolist/latin1 chardata
+    decoding) folded to the OTP-faithful superset in `-core`.
+  - **`net-kernel-host` is NOT a clean `-core` candidate** (correcting the
+    earlier "clean, like code-host" framing). It is a *stateless `NodeEvent`
+    classifier*: it owns no mailbox, registers no name, and calls **no**
+    `NodeSubstrate` op -- the node (in `Participate` strategy) does the wire
+    replies; the host just maps `NodeEvent::NetKernelQuery` to a typed event
+    for observability. Its tokio side is a stub (Mode A has no inbound
+    queries). The seam carries mailbox-derived events + peer lifecycle, **not**
+    node-level queries, so a substrate-generic `-core` is not expressible today
+    without either (a) adding a `SubstrateEvent::NetKernelQuery` variant (seam
+    growth for one stateless observer), or (b) an ADR-0034 carve-out for
+    observability-only classifier hosts. **This is a decision owed:** the
+    crate's own scope-doc ADR-0034 banner ("MUST be generic over
+    `NodeSubstrate`, non-negotiable") currently contradicts its "stateless,
+    the node handles all replies" body. Lean (b); resolve before the next
+    agent picks this up expecting an io-host-style mechanical lift.
   **Impact + sequencing (DREAM-pull, decided at the DREAM-consumption
   research).** The seam's purpose is to run host *logic* synchronously on a BYO
   scheduler; DREAM is faking that today by wrapping `erly-pg-host-tokio` in a
@@ -131,9 +154,11 @@ this doc becomes a graveyard.
      **unblocked**: the tokio-node structured-`GenCall` enabler landed (the
      former *Now* in `plan.md`). These are gen_call hosts; their tokio bridges
      can now call `SubstrateEvent::from(event)` without re-decoding.
-  3. `io-host` / `net-kernel-host` drop in priority: clean `-core` candidates but
-     no DREAM pull, and the `-core` pattern is already proven (`file-host`,
-     `code-host`, `pg-host`). Do opportunistically.
+  3. `io-host` -- DONE this session (see the matrix above). `net-kernel-host`
+     remains, but is NOT a mechanical `-core` lift (it is a stateless
+     `NodeEvent` classifier with a stubbed tokio side -- see the matrix entry);
+     it needs the seam-extension-vs-ADR-0034-carve-out decision first, and
+     carries no DREAM pull, so it sits lowest.
   **Approach:** two shapes are proven -- erpc-style per-crate generic
   (non-generic struct, methods generic over `S`), and the file-host `-core`
   pattern (generic core + thin runtime bridges). Pick per crate; `-core` fits the
@@ -259,6 +284,25 @@ this doc becomes a graveyard.
   promptly-correct post-kill liveness. When addressing the reap timing, re-check
   `erly-node-blocking/tests/unit.rs::exit_kill_to_trapping_bypasses_trap`, whose
   liveness gate is implicitly coupled to the current lingering-slot behaviour.
+
+- **`Killed -> Exit` in the tokio `From<MailboxEvent>` may erase a distinction
+  a generic host needs (open question, low confidence).** The tokio node's
+  `MailboxEvent::Killed { from, reason }` (mailbox is dead -- non-trapping exit
+  or KillSubscription) maps to `SubstrateEvent::Exit { from, reason }` in the
+  new `substrate_event.rs`. The *wire shape* is faithful (OTP's kill signal is
+  the same `{'EXIT', From, Reason}` 3-tuple per `erl_proc_sig_queue.c`), and
+  fresh-eyes review cleared it on that basis. The unresolved part is
+  *semantic*: a substrate-generic host that receives `SubstrateEvent::Exit` and
+  continues could be holding a reference to a now-dead mailbox (blocking's
+  `Exit` means a trapping process got a signal and is still alive; tokio's
+  `Killed`-mapped-to-`Exit` means the slot is gone). No current consumer is
+  known to draw the wrong conclusion, so this is parked, not scheduled.
+  **Resolution:** one focused pass over the substrate-generic hosts to confirm
+  none mis-reads it, then either a `by-design.md` note saying why it is safe,
+  or a distinct seam variant if a host genuinely needs to tell the two apart.
+  Pin whichever answer is correct in the `erly-node-substrate-conformance`
+  battery. **Trigger:** the genserver / supervisor-host tokio retrofits (which
+  consume this `From` impl), or any host that branches on exit-vs-dead.
 
 ## Wave buildout (concurrency waves, remaining)
 
