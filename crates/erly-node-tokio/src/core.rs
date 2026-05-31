@@ -993,6 +993,29 @@ impl NodeCore {
         self.mailbox_manager.unsubscribe(pid);
     }
 
+    /// Record an inbound `DOP_LINK`: the peer established a link from `from`
+    /// (remote pid) to `to` (local pid).
+    ///
+    /// Mirrors `erly-node-blocking::node.rs:1967-1969`.
+    pub(crate) fn record_inbound_link(&mut self, from: Pid, to: Pid) {
+        self.links.add(from, to);
+    }
+
+    /// Remove the link between `from` and `to` for an inbound `DOP_UNLINK_ID`,
+    /// and return the peer's outbound sender so the caller can send the ack.
+    ///
+    /// Returns `None` if the link was not present or the peer is not connected.
+    /// Mirrors `erly-node-blocking::node.rs:1971-1982`.
+    pub(crate) fn remove_inbound_link_for_unlink_id(
+        &mut self,
+        from: &Pid,
+        to: &Pid,
+        peer: &NodeName,
+    ) -> Option<tokio::sync::mpsc::UnboundedSender<erly_erldist::DistMessage>> {
+        self.links.remove(from, to);
+        self.peer_senders.get(peer).map(|s| s.tx.clone())
+    }
+
     /// Establish a link from `from` to `to`.
     ///
     /// For a local pid target: record in the link registry.

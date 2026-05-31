@@ -332,8 +332,54 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         } => {
             core.deliver_inbound_monitor_down(from, &to, ref_, reason, peer_name);
         }
-        // All other message types (Link, Unlink, MonitorP, etc.) are deferred
-        // until their registries / reply paths are implemented.
+        // Op 1: LINK -- inbound record. The peer established a link from a
+        // remote pid to one of our local pids.
+        // Mirrors blocking node.rs:1967-1970.
+        DistMessage::Link { from, to } => {
+            core.record_inbound_link(from, to);
+        }
+        // Op 35: UNLINK_ID -- remove the link and send the ack.
+        // Mirrors blocking node.rs:1971-1982.
+        DistMessage::UnlinkId { id, from, to } => {
+            if let Some(tx) = core.remove_inbound_link_for_unlink_id(&from, &to, peer_name) {
+                let ack = DistMessage::UnlinkIdAck {
+                    id,
+                    from: to,
+                    to: from,
+                };
+                let _ = tx.send(ack);
+            }
+        }
+        // Op 36: UNLINK_ID_ACK -- ack received; link already removed on our side
+        // when we sent UnlinkId. Nothing more to do.
+        // Mirrors blocking node.rs:1983-1987.
+        DistMessage::UnlinkIdAck { .. } => {}
+        // Op 31 / 32: SPAWN_REPLY / SPAWN_REPLY_TT -- inbound reply to a
+        // SPAWN_REQUEST we sent.
+        // erly-node-tokio is a spawn *receiver* only on this path (inbound
+        // SpawnRequest handled by dispatch_spawn_request above). A SpawnReply
+        // arriving here is unsolicited; no pending table to match against.
+        // Mirrors blocking node.rs:2099-2107.
+        DistMessage::SpawnReply { .. } => {}
+        // Op 7: GROUP_LEADER -- Deferred: needs a new NodeEvent::IncomingGroupLeader
+        // variant on the public API surface to surface to the consumer.
+        // Trigger: a consumer that needs cross-node group_leader/2 setup
+        // observability. Mirrors blocking node.rs:2080-2086 which fires
+        // NodeEvent::IncomingGroupLeader.
+        DistMessage::GroupLeader { .. } => {}
+        // Op 19: MONITOR_P -- inbound record of a peer monitoring one of our
+        // local pids or names. Deferred: the inbound monitor registry and the
+        // outbound MonitorPExit on local-pid exit are not yet wired. Until they
+        // are, inbound monitors from peers do not fire remote DOWN when our
+        // local pid exits (the connection-drop noconnection DOWN is unaffected).
+        // Mirrors blocking node.rs:1988-2012 which does record the entry.
+        DistMessage::MonitorP { .. } => {}
+        // Op 20: DEMONITOR_P -- Deferred: no inbound monitor registry to remove
+        // from (matched with MonitorP deferral above).
+        DistMessage::DemonitorP { .. } => {}
+        // DistMessage is #[non_exhaustive]: future OTP opcodes decoded by
+        // erly-erldist will surface here. Until explicit arms are added they
+        // are silently dropped, matching the historic behaviour.
         _ => {}
     }
 }
