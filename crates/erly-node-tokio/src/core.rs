@@ -1199,24 +1199,21 @@ impl NodeCore {
                     self.propagate_links_on_death(&other, reason.clone());
                 }
             } else {
-                // Remote linked pid: send EXIT to the peer.
-                // Mirrors blocking's propagate_exit_from_kill (node.rs:3130-3140).
-                // Note: plain DistMessage::Exit is used regardless of the peer's
-                // ExitPayload dflag; both nodes will move to dflag-aware sends
-                // together (documented open item).
+                // Remote linked pid: send EXIT / PayloadExit to the peer.
+                // send_remote_link_exit picks the payload variant when the peer
+                // negotiated DFlag::ExitPayload, mirroring send_remote_monitor_down.
                 self.send_remote_link_exit(dead, &other, reason.clone());
             }
         }
     }
 
-    /// Send `DistMessage::Exit` to the peer hosting `remote_pid` to propagate
-    /// a link-broken exit from `dead_pid`.
+    /// Send `DistMessage::Exit` or `DistMessage::PayloadExit` to the peer
+    /// hosting `remote_pid` to propagate a link-broken exit from `dead_pid`.
     ///
-    /// Mirrors `erly-node-blocking::Node::propagate_exit_from_kill`'s remote
-    /// branch (node.rs:3130-3140). Plain `Exit` (op 3) is used rather than
-    /// `PayloadExit` (op 24) regardless of the peer's `DFlag::ExitPayload`
-    /// negotiation; this is a known limitation shared with the blocking node
-    /// and will be fixed for both at the same time.
+    /// Mirrors `send_remote_monitor_down` (line 1312+): send `PayloadExit`
+    /// (op 24) when the peer negotiated `DFlag::ExitPayload`, otherwise plain
+    /// `Exit` (op 3). Also mirrors `erly-node-blocking::propagate_exit_from_kill`'s
+    /// remote branch (node.rs:3130-3150).
     fn send_remote_link_exit(&self, dead_pid: &Pid, remote_pid: &Pid, reason: Term) {
         let Ok(peer) = NodeName::parse(remote_pid.node().as_str()) else {
             return;
@@ -1224,11 +1221,20 @@ impl NodeCore {
         let Some(entry) = self.peer_senders.get(&peer) else {
             return;
         };
-        let msg = DistMessage::Exit {
-            from: dead_pid.clone(),
-            to: remote_pid.clone(),
-            reason,
-            trace_token: None,
+        let msg = if entry.dflags.contains(DFlag::ExitPayload) {
+            DistMessage::PayloadExit {
+                from: dead_pid.clone(),
+                to: remote_pid.clone(),
+                reason,
+                trace_token: None,
+            }
+        } else {
+            DistMessage::Exit {
+                from: dead_pid.clone(),
+                to: remote_pid.clone(),
+                reason,
+                trace_token: None,
+            }
         };
         let _ = entry.tx.send(msg);
     }
@@ -1944,5 +1950,118 @@ mod tests {
             matches!(ev, MailboxEvent::MonitorDown { .. }),
             "watcher expected MonitorDown, got {ev:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Dflag-aware link-EXIT outbound
+    // -----------------------------------------------------------------------
+    //
+    // When a local linked pid exits, send_remote_link_exit must pick
+    // DistMessage::PayloadExit (op 24) for peers that negotiated
+    // DFlag::ExitPayload, and plain DistMessage::Exit (op 3) for those
+    // that did not. Mirrors send_remote_monitor_down's dflag dispatch.
+
+    /// F-DFLAG-LINK-1 (tokio): peer with DFlag::ExitPayload set receives
+    /// DistMessage::PayloadExit (op 24) on a linked local-pid exit.
+    #[test]
+    fn link_exit_outbound_uses_payload_exit_when_dflag_set() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+
+        // Sender with ExitPayload set (DFlags::default() already includes it).
+        let (s, mut rx) = sender(1, PeerDirection::Inbound);
+        assert!(
+            s.dflags.contains(DFlag::ExitPayload),
+            "default dflags must include ExitPayload"
+        );
+        assert!(matches!(
+            core.register_peer(peer.clone(), s),
+            RegisterPeer::Inserted
+        ));
+
+        // Local pid linked to a remote pid on `peer`.
+        let local_pid = core.local_pid();
+        let _mailbox = core.mailbox_manager.subscribe(
+            local_pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let peer_atom = Atom::from_utf8(b"peer@127.0.0.1").expect("valid atom");
+        let remote_pid = Pid::new(peer_atom, 77, 0, 1);
+        core.link(
+            local_pid.clone(),
+            erly_node_substrate::LinkTarget::RemotePid(remote_pid.clone()),
+        )
+        .expect("link");
+
+        let reason = Term::Atom(Atom::from_utf8(b"crash").expect("valid atom"));
+        core.exit(local_pid.clone(), reason.clone()).expect("exit");
+
+        match rx.try_recv().expect("outbound message queued") {
+            DistMessage::PayloadExit {
+                from,
+                to,
+                reason: r,
+                ..
+            } if from == local_pid && to == remote_pid => {
+                assert_eq!(r, reason);
+            }
+            DistMessage::Exit { .. } => {
+                panic!("expected PayloadExit (op 24) for ExitPayload peer; got plain Exit (op 3)")
+            }
+            other => panic!("expected PayloadExit, got {other:?}"),
+        }
+    }
+
+    /// F-DFLAG-LINK-2 (tokio): peer WITHOUT DFlag::ExitPayload receives plain
+    /// DistMessage::Exit (op 3) on a linked local-pid exit.
+    #[test]
+    fn link_exit_outbound_uses_plain_exit_when_dflag_unset() {
+        let mut core = core();
+        let peer = node_name("peer@127.0.0.1");
+
+        // Sender with ExitPayload cleared.
+        let (mut s, mut rx) = sender(1, PeerDirection::Inbound);
+        s.dflags = DFlags::default().clear(DFlag::ExitPayload);
+        assert!(matches!(
+            core.register_peer(peer.clone(), s),
+            RegisterPeer::Inserted
+        ));
+
+        let local_pid = core.local_pid();
+        let _mailbox = core.mailbox_manager.subscribe(
+            local_pid.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        );
+        let peer_atom = Atom::from_utf8(b"peer@127.0.0.1").expect("valid atom");
+        let remote_pid = Pid::new(peer_atom, 77, 0, 1);
+        core.link(
+            local_pid.clone(),
+            erly_node_substrate::LinkTarget::RemotePid(remote_pid.clone()),
+        )
+        .expect("link");
+
+        let reason = Term::Atom(Atom::from_utf8(b"crash").expect("valid atom"));
+        core.exit(local_pid.clone(), reason.clone()).expect("exit");
+
+        match rx.try_recv().expect("outbound message queued") {
+            DistMessage::Exit {
+                from,
+                to,
+                reason: r,
+                ..
+            } if from == local_pid && to == remote_pid => {
+                assert_eq!(r, reason);
+            }
+            DistMessage::PayloadExit { .. } => panic!(
+                "expected plain Exit (op 3) for non-ExitPayload peer; got PayloadExit (op 24)"
+            ),
+            other => panic!("expected Exit, got {other:?}"),
+        }
     }
 }
