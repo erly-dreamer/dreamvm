@@ -20,15 +20,19 @@
 //! `stub_fn/1` whose body is `erlang:nif_error(undef)`. A synthetic native
 //! BIF `d1c_stub:stub_fn/1` is registered in the test's `BifTable` and
 //! returns the atom `native_wins`. A caller module then invokes
-//! `d1c_stub:stub_fn(_)` through each of the six dispatch sites that route
-//! through the BIF-precedence rule:
+//! `d1c_stub:stub_fn(_)` through each precedence-bearing dispatch site:
 //!
-//! - `CallExt`           -- non-tail external call
-//! - `CallExtOnly`       -- tail external call
-//! - `Apply`             -- `Mod:F(X)` via dynamic-module variable
-//! - `ApplyLast`         -- tail variant of the above
-//! - `apply_fun` external -- `fun d1c_stub:stub_fn/1, F(X)`
-//! - `erlang:apply/3`    -- explicit `apply(d1c_stub, stub_fn, [X])`
+//! - `CallExt` -- non-tail external call.
+//! - `CallExtOnly` -- tail external call.
+//! - `Apply` -- `Mod:F(X)` via dynamic-module variable.
+//! - `ApplyLast` -- tail variant of `Apply`.
+//! - `CallFun` external -- direct `F(X)` on `F = fun d1c_stub:stub_fn/1`,
+//!   exercising the external-fun branch of the `call_fun` opcode without a
+//!   HO BIF in between.
+//! - `apply_fun` external -- the same external fun routed through a HO BIF
+//!   (`lists:map/2`), exercising `apply_fun_inner`'s external-fun branch.
+//! - `erlang:apply/3` call -- explicit `apply(d1c_stub, stub_fn, [X])`.
+//! - `erlang:apply/3` tail -- the explicit apply IS the function body.
 //!
 //! Each must return `native_wins`, NOT raise `undef`.
 //!
@@ -288,10 +292,40 @@ fn apply_last_prefers_native_bif_over_stub_body() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `apply_fun` external fun: `fun d1c_stub:stub_fn/1` invoked through a HO
-/// path. We call the external fun via `lists:map/2` to push through the
-/// non-preemptible nested dispatch loop's external-fun branch in CallFun /
-/// CallFun2.
+/// `CallFun` external fun: `fun d1c_stub:stub_fn/1` invoked directly via
+/// the `call_fun` opcode (no HO BIF in between). This exercises the
+/// external-fun branch (`closure.fun_label == u32::MAX`) of the
+/// `CallFun` opcode arm in the main dispatch loop.
+#[test]
+fn call_fun_external_prefers_native_bif_over_stub_body() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("callfun");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(&erlc, &dir, "d1c_stub", D1C_STUB_SRC);
+    compile(
+        &erlc,
+        &dir,
+        "d1c_callfun",
+        "-module(d1c_callfun).\n\
+         -export([run/1]).\n\
+         run(X) ->\n\
+         \x20   F = fun d1c_stub:stub_fn/1,\n\
+         \x20   case F(X) of V -> V end.\n",
+    );
+    let (mut sched, entry) = setup(&dir, "d1c_callfun", 1);
+    expect_native_wins(drive(&mut sched, &entry), "CallFun (external)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `apply_fun` external fun: `fun d1c_stub:stub_fn/1` routed through a HO
+/// BIF. `lists:map/2` is dispatched by the `lists_ho_bif_table`, which
+/// invokes `apply_fun` per element; the closure's external-fun branch
+/// (`closure.fun_label == u32::MAX`) is in `apply_fun_inner`, NOT in the
+/// `call_fun` opcode. This was a latent badfun pre-Phase-0 (no fixture
+/// reached it before).
 #[test]
 fn apply_fun_external_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {

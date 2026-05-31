@@ -76,7 +76,11 @@ fn trace_enabled() -> bool {
 /// `site` is the opcode arm or intercept name (e.g. `"CallExt"`, `"Apply"`,
 /// `"erlang:apply/3 (call)"`); `module`/`function`/`arity` is the target
 /// MFA the dispatch resolved to.
-#[inline]
+///
+/// `#[inline(always)]` so the trace-enabled atomic-load + early-return
+/// folds into each dispatch arm at any opt level; the zero-cost claim
+/// becomes a compiler obligation rather than an optimizer wager.
+#[inline(always)]
 pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: DispatchOutcome) {
     if !trace_enabled() {
         return;
