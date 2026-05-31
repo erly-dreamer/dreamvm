@@ -1,0 +1,88 @@
+//! Env-gated dispatch instrumentation (Phase 0, task #71).
+//!
+//! The empirical OTP/Elixir/Phoenix boot loop (plan Phases 3-5) is a "boot
+//! -> observe next `undef` -> implement -> repeat" cycle; to be tractable
+//! each iteration must name its own next target. This trace surface is the
+//! instrument: when `DREAMVM_TRACE_DISPATCH=1` is set in the environment,
+//! every cross-module dispatch decision emits a single line to stderr with
+//! the dispatch site, the target `M:F/A`, and the outcome
+//! (`bif` / `process_bif` / `user_module` / `autoload` / `undef`).
+//!
+//! Disabled by default: when the env var is unset / empty / `0`, every
+//! `trace(...)` call is an inlined atomic load + early return (no
+//! formatting cost). One reflection-style check at process startup
+//! latches the decision via `OnceLock`.
+//!
+//! Output shape:
+//!
+//! ```text
+//! dreamvm-dispatch CallExt lists:member/2 -> bif
+//! dreamvm-dispatch Apply foo:bar/1 -> autoload
+//! dreamvm-dispatch CallExtOnly missing_mod:nope/0 -> undef
+//! ```
+//!
+//! Why stderr (not `tracing`): the trace is a diagnostic for the
+//! interpreter's hottest path; pulling the `tracing` crate into
+//! `dreamvm-interp` would add a feature-gated dep solely for this. A bare
+//! `eprintln!` keeps the surface contained and the cost zero when the gate
+//! is off.
+
+use std::sync::OnceLock;
+
+/// Dispatch outcome emitted on a trace line.
+#[derive(Debug, Clone, Copy)]
+pub enum DispatchOutcome {
+    /// Dispatched as a `BifTable` BIF (the static registry, e.g. `lists:member/2`).
+    Bif,
+    /// Dispatched as a `ProcessBifTable` BIF (e.g. `erlang:spawn/3`).
+    ProcessBif,
+    /// Dispatched into a loaded user module's body.
+    UserModule,
+    /// Module is absent from the loaded set; auto-load signalled.
+    Autoload,
+    /// Module loaded but the export is missing, OR no auto-load possible.
+    Undef,
+}
+
+impl DispatchOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Bif => "bif",
+            Self::ProcessBif => "process_bif",
+            Self::UserModule => "user_module",
+            Self::Autoload => "autoload",
+            Self::Undef => "undef",
+        }
+    }
+}
+
+/// One-time check of the `DREAMVM_TRACE_DISPATCH` env var.
+///
+/// Truthy values (`1`, `true`, case-insensitive, leading/trailing whitespace
+/// ignored): trace is on. Anything else (including unset): off.
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("DREAMVM_TRACE_DISPATCH") {
+        Ok(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            matches!(s.as_str(), "1" | "true" | "yes" | "on")
+        }
+        Err(_) => false,
+    })
+}
+
+/// Emit a dispatch-trace line if `DREAMVM_TRACE_DISPATCH` is enabled.
+///
+/// `site` is the opcode arm or intercept name (e.g. `"CallExt"`, `"Apply"`,
+/// `"erlang:apply/3 (call)"`); `module`/`function`/`arity` is the target
+/// MFA the dispatch resolved to.
+#[inline]
+pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: DispatchOutcome) {
+    if !trace_enabled() {
+        return;
+    }
+    eprintln!(
+        "dreamvm-dispatch {site} {module}:{function}/{arity} -> {outcome}",
+        outcome = outcome.as_str()
+    );
+}

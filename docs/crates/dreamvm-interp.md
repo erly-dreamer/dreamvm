@@ -693,7 +693,7 @@ it must also replace the stub body of
 The P3 stub raises `apply_fun_not_yet_implemented` until then; the A1 commit
 owns the replacement in a single focused change.
 
-## v0.5 D1b -- cross-module dispatch: auto-load on miss (landed) + BIF precedence (Phase 0, planned)
+## v0.5 D1b -- cross-module dispatch: auto-load on miss (landed) + BIF precedence (Phase 0, landed)
 
 **On-demand auto-load (landed, task #67/D1b).** On a cross-module
 call/apply where the target module is not in the `module_table`, the
@@ -715,22 +715,48 @@ panic). `cur_module` is persisted into `dispatch_module` on a miss so an
 ahead of the auto-load fallback so a `code:*` call does not try to
 auto-load `code.beam`.
 
-**BIF precedence over auto-loaded stubs (planned, Phase 0, task #71).**
-The auto-load path exposes a dispatch-precedence bug: dispatch precedence
-is inconsistent across sites -- `CallExt` checks the BIF registry before
-the `module_table`, but `apply`/`apply_last` check the `module_table`
-first. Once the auto-loader pulls the *real* OTP `.beam` into the table,
-a function whose body is an `erlang:nif_error(undef)` stub (the C-BIF
-shadow) can be executed instead of DREAM's native BIF (verified:
-`lists:member/2` -> `undef` while `lists:seq/2` works). Phase 0 unifies
-the precedence at every site (`Call`/`CallExt`/`CallExtOnly`/`apply`/
-`apply_last`/`apply_fun`) on the BEAM-faithful invariant: **a `bif.tab`
-function's `.beam` stub body is never executed -- the registered native
-BIF wins even after the module is auto-loaded.** Also makes
-`build_bif_table` exhaustive (`dreamvm-bif-pg`/`-jiffy` are currently not
-registered) and adds env-gated dispatch instrumentation (every
-`undef`/shadow with `M:F/A` + site) -- the instrument the empirical
-boot loop (plan Phases 3-5) runs on. See `docs/process/plan.md` Phase 0.
+**BIF precedence over auto-loaded stubs (landed, Phase 0, task #71).**
+The auto-load path exposed a dispatch-precedence asymmetry: `CallExt` /
+`CallExtOnly` checked the BIF registry before the `module_table`, but
+`apply` / `apply_last` / `apply_fun` external / the `erlang:apply/3`
+intercepts / `CallFun` / `CallFun2` external-fun arms checked the
+`module_table` first. Once the auto-loader pulled the *real* OTP `.beam`
+into the table, a function whose body is `erlang:nif_error(undef)` (the
+C-BIF stub shape) would execute through those paths instead of the
+registered native BIF (verified: `lists:member/2` -> `undef` via the
+apply path).
+
+Phase 0 unified the precedence on every site (`CallExt`,
+`CallExtOnly`, `Apply`, `ApplyLast`, `CallFun`, `CallFun2`,
+`apply_fun` external fun, the `erlang:apply/3` intercepts in both
+`CallExt` and `CallExtOnly`) on the BEAM-faithful invariant: **a
+`bif.tab` function's `.beam` stub body is never executed -- the
+registered native BIF wins even after the module is auto-loaded.**
+
+Companion landings:
+
+- `dreamvm::build_bif_table` is the canonical builder, exposed
+  publicly. The daemon (`dreamvm-cli daemon`) and the `inspect ir`
+  subcommand now construct schedulers through it. Bare
+  `BifTable::new()` survives for unit-tests that exercise only the
+  built-in `erlang:*` set. `dreamvm-bif-jiffy` joins the merged table.
+  `dreamvm-bif-pg`'s trait-based dispatch (`PgBifDispatch` /
+  `PgHostBifDispatch`) is intentionally NOT in `build_bif_table` -- it
+  needs a runtime `PgHostHandle` that does not exist until the daemon
+  attaches the supervised host; wiring it requires its own scheduler
+  context slot (parallel to `ProcessBifCtx`), tracked as a follow-up.
+- `dispatch_trace.rs` adds an env-gated trace surface
+  (`DREAMVM_TRACE_DISPATCH=1`): every BIF / process-BIF / user-module /
+  autoload / undef decision emits one line to stderr with site +
+  `M:F/A`. Zero-cost when the gate is off (one atomic load + early
+  return). This is the Phase 3-5 empirical-boot-loop instrument.
+- Regression matrix: `crates/dreamvm-sched/tests/
+  bif_precedence_over_stub.rs` registers a synthetic `d1c_stub:stub_fn/1`
+  native BIF, places a real `.beam` whose body is
+  `erlang:nif_error(undef)` on the code path, and exercises every site
+  (CallExt, CallExtOnly, Apply, ApplyLast, apply_fun external,
+  erlang:apply/3 call + tail). Each must return `native_wins`, never
+  `undef`.
 
 ## Open questions
 

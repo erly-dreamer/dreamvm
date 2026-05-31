@@ -47,16 +47,28 @@ cross-node convergence, and the **G1a** cluster acceptance (formation +
 crash handling across 3 real OS processes over mTLS). The cluster
 acceptance passes.
 
+**Phase 0 dispatch foundation (task #71)** landed: BIF-precedence is
+unified across all cross-module dispatch sites (`CallExt` /
+`CallExtOnly` / `Apply` / `ApplyLast` / `CallFun` / `CallFun2` external
+fun / `apply_fun` external / the `erlang:apply/3` intercepts), so an
+auto-loaded `.beam` whose body is `erlang:nif_error(undef)` (the C-BIF
+stub shape) never shadows a registered native BIF. `dreamvm` exposes
+`build_bif_table` as the canonical builder and the daemon adopts it (so
+`lists:*` / `maps:*` / `crypto:*` / `inet:*` / `ssl:*` / `jiffy:*` /
+`logger:*` are wired in the daemon, not silently absent). Env-gated
+dispatch instrumentation (`DREAMVM_TRACE_DISPATCH=1`) emits
+`bif` / `process_bif` / `user_module` / `autoload` / `undef` decisions
+to stderr -- the Phase 3-5 boot-loop instrument. Regression matrix:
+`crates/dreamvm-sched/tests/bif_precedence_over_stub.rs` exercises all
+seven precedence-bearing sites against a real `.beam` stub fixture
+compiled by the mise-pinned OTP 28.3 `erlc`.
+
 ## What blocks the Phoenix headline (verified)
 
 1. **No file I/O.** `file:read_file` / `file:consult`, `prim_file:*` ->
    `undef`. `application:load/1` reads the `.app` via `file:consult`, so
    `ensure_all_started` dies immediately.
-2. **BIF-dispatch shadowing.** DREAM has native BIFs (`lists:member`
-   etc.), but auto-loading the real OTP `.beam` (whose C-BIF bodies are
-   `erlang:nif_error(undef)` stubs) shadows them on the `apply` /
-   `apply_last` (and Call/CallExt) dispatch paths.
-3. **The Elixir + `:logger` + Phoenix/bandit runtime boot** on top,
+2. **The Elixir + `:logger` + Phoenix/bandit runtime boot** on top,
    iterative: each boot attempt surfaces the next missing OTP/Elixir
    C-BIF.
 
@@ -91,33 +103,6 @@ shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 0 -- Dispatch foundation (task #71).** Native BIF wins over an
-auto-loaded `nif_error` / `undef` stub for registered BIF MFAs, across
-*all* dispatch sites (`Call` / `CallExt` / `CallExtOnly` / `apply` /
-`apply_last` / `apply_fun`). The BEAM-faithful invariant: a `bif.tab`
-function's `.beam` stub body is **never executed** -- the native BIF
-takes precedence even after the module is auto-loaded.
-
-Definition of done:
-
-- Registered-BIF MFAs dispatch to the native BIF at every site, even
-  when the auto-loaded module's body is an `erlang:nif_error(undef)`
-  stub. Regression fixture: auto-load a real OTP module whose exported
-  function is a C-BIF stub, call it through each dispatch site, assert
-  the native result (not `undef`).
-- `build_bif_table` is exhaustive: `dreamvm-bif-pg` and
-  `dreamvm-bif-jiffy` (and any other registered NIF crate) are wired in,
-  not silently absent.
-- Env-gated dispatch instrumentation: every `undef` / shadow logged with
-  M:F/A + dispatch site. This is the Phase 3-5 empirical-loop
-  instrument; it ships here.
-- Gates green.
-
-See `docs/crates/dreamvm-interp.md` (dispatch sites) and
-`docs/crates/dreamvm-bif-erlang.md` / `dreamvm-bif-traits.md` (BIF table).
-
-## Up next
-
 **Phase 1 -- File I/O, erly-first (task #70).** Consume an erly
 `erly-file-host` (the local file-server / `prim_file` host erly does not
 yet have -- built there per the erly-first policy); DREAM adds a thin
@@ -128,6 +113,10 @@ path. Also adopt `erly-io-lib` (delete the `io_format.rs` subset). Prove
 `.app` off disk without `undef`. See
 `docs/crates/dreamvm-bif-file.md` (file I/O consumption + registration)
 and `docs/crates/dreamvm-bif-erlang.md` (io_lib adoption).
+
+## Up next
+
+Phase 1 has no follow-on item before Phase 2; the next chunk is *Soon*.
 
 ## Soon
 
@@ -181,7 +170,7 @@ the foundation ("what already works" above).
 
 | Phase | Open tasks |
 | ----- | ---------- |
-| 0 -- Dispatch foundation | #71 (BIF dispatch wins over stub) |
+| 0 -- Dispatch foundation | (done; #71 closed) |
 | 1 -- File I/O | #70 (file / prim_file + file_server); io_lib adoption |
 | 2 -- Dual-impl + gap-fill | #72 setup (boot executor + selector); survey gap-fill |
 | 3 -- OTP boot | #72 (empirical loop, OTP leg) |
@@ -195,8 +184,9 @@ Notes:
 - **#72** ("boot the Elixir + logger + Phoenix OTP application tree") is
   the empirical loop itself; it spans Phases 3-5 and is not a single
   chunk. Its setup (the OTP path's boot executor + selector) is Phase 2.
-- **#71** is Phase 0 -- the prerequisite for #72 (a shadowed native BIF
-  would derail every boot iteration).
+- **#71** was Phase 0 -- the prerequisite for #72 (a shadowed native
+  BIF would have derailed every boot iteration). Landed; see "what
+  already works" above.
 - **#70** is Phase 1 -- the prerequisite for Phase 3 (`application:load`
   needs `file:consult`).
 - **#35** (async-IO hardening) and **#62** (K1 follow-ups) are not on
