@@ -4082,3 +4082,227 @@ fn node_peer_handle_drop_fires_exit_to_remote_linked_pid() {
 
     node.shutdown().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Dflag-aware link-EXIT outbound (Mode B / synthesized-peer)
+// ---------------------------------------------------------------------------
+//
+// When a local linked pid exits, the outbound wire op depends on the peer's
+// negotiated DFlag::ExitPayload:
+//   - peer HAS ExitPayload  -> DistMessage::PayloadExit (op 24)
+//   - peer lacks ExitPayload -> DistMessage::Exit (op 3)
+//
+// This mirrors `send_remote_monitor_down`'s dflag-aware dispatch and the
+// OTP dist protocol (kernel/dist.erl DOP_PAYLOAD_EXIT vs DOP_EXIT).
+
+/// Helper: connects a synthesized peer to `node` with the supplied dflags.
+/// Returns the accepted `DistConnection`.
+fn connect_peer_with_dflags(
+    node: &mut Node,
+    peer_name: &str,
+    node_name_str: &str,
+    cookie: &str,
+    dflags: DFlags,
+) -> erly_node_blocking::DistConnection {
+    let listen_addr = node.listen_addr();
+    let peer_node = NodeName::parse(peer_name).unwrap();
+    let acceptor_node = NodeName::parse(node_name_str).unwrap();
+    let creation = 3u32;
+    let cookie_str = cookie.to_string();
+
+    let thread = std::thread::spawn(move || {
+        let peer_identity =
+            HandshakeIdentity::new(peer_node, creation, HandshakeRole::Initiator, dflags);
+        connect_at(
+            listen_addr,
+            &peer_identity,
+            &acceptor_node,
+            &cookie_str,
+            &ConnectOptions::default(),
+        )
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let events = node.poll(Duration::from_millis(10));
+        if events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::PeerConnected { .. }))
+        {
+            break;
+        }
+    }
+
+    thread
+        .join()
+        .expect("initiator thread panicked")
+        .expect("connect_at should succeed")
+}
+
+/// F-DFLAG-LINK-1: when the peer negotiated DFlag::ExitPayload, a local
+/// linked-pid exit must produce DistMessage::PayloadExit (op 24) on the wire.
+#[test]
+fn link_exit_outbound_uses_payload_exit_when_dflag_set() {
+    use erly_node_blocking::LinkTarget;
+
+    let cookie = "linkexit_payload_cookie";
+    let node_name_str = "linkexit_payload_node@127.0.0.1";
+    let peer_name_str = "linkexit_payload_peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+
+    // Peer with ExitPayload set (DFlags::default() already includes it).
+    let mut peer_conn = connect_peer_with_dflags(
+        &mut node,
+        peer_name_str,
+        node_name_str,
+        cookie,
+        DFlags::default().clear(DFlag::Published),
+    );
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let peer = node_name(peer_name_str);
+    let (rpc, handle, client_pid, mailbox) = node.start_rpc(&peer, true).expect("start_rpc");
+
+    let remote_pid = make_pid_for_peer(peer_name_str, 99);
+    node.link(
+        client_pid.clone(),
+        LinkTarget::RemotePid(remote_pid.clone()),
+    )
+    .expect("link");
+
+    // Flush the outbound LINK so it doesn't conflate with the EXIT.
+    let _ = drain_until_or_timeout(&mut node, &mut peer_conn, |_| false, 100);
+
+    drop(handle);
+    drop(rpc);
+    drop(mailbox);
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut got_payload_exit = false;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev {
+                match *boxed {
+                    DistMessage::PayloadExit { from, to, .. }
+                        if from == client_pid && to == remote_pid =>
+                    {
+                        got_payload_exit = true;
+                    }
+                    DistMessage::Exit { from, to, .. }
+                        if from == client_pid && to == remote_pid =>
+                    {
+                        panic!(
+                            "expected PayloadExit (op 24) for ExitPayload peer; \
+                             got plain Exit (op 3)"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if got_payload_exit {
+            break;
+        }
+    }
+
+    assert!(
+        got_payload_exit,
+        "peer with DFlag::ExitPayload must receive DistMessage::PayloadExit (op 24)"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// F-DFLAG-LINK-2: when the peer did NOT negotiate DFlag::ExitPayload, a local
+/// linked-pid exit must produce plain DistMessage::Exit (op 3) on the wire.
+#[test]
+fn link_exit_outbound_uses_plain_exit_when_dflag_unset() {
+    use erly_node_blocking::LinkTarget;
+
+    let cookie = "linkexit_plain_cookie";
+    let node_name_str = "linkexit_plain_node@127.0.0.1";
+    let peer_name_str = "linkexit_plain_peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+
+    // Peer WITHOUT ExitPayload.
+    let mut peer_conn = connect_peer_with_dflags(
+        &mut node,
+        peer_name_str,
+        node_name_str,
+        cookie,
+        DFlags::default()
+            .clear(DFlag::Published)
+            .clear(DFlag::ExitPayload),
+    );
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let peer = node_name(peer_name_str);
+    let (rpc, handle, client_pid, mailbox) = node.start_rpc(&peer, true).expect("start_rpc");
+
+    let remote_pid = make_pid_for_peer(peer_name_str, 99);
+    node.link(
+        client_pid.clone(),
+        LinkTarget::RemotePid(remote_pid.clone()),
+    )
+    .expect("link");
+
+    // Flush the outbound LINK.
+    let _ = drain_until_or_timeout(&mut node, &mut peer_conn, |_| false, 100);
+
+    drop(handle);
+    drop(rpc);
+    drop(mailbox);
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut got_plain_exit = false;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev {
+                match *boxed {
+                    DistMessage::Exit { from, to, .. }
+                        if from == client_pid && to == remote_pid =>
+                    {
+                        got_plain_exit = true;
+                    }
+                    DistMessage::PayloadExit { from, to, .. }
+                        if from == client_pid && to == remote_pid =>
+                    {
+                        panic!(
+                            "expected plain Exit (op 3) for non-ExitPayload peer; \
+                             got PayloadExit (op 24)"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if got_plain_exit {
+            break;
+        }
+    }
+
+    assert!(
+        got_plain_exit,
+        "peer without DFlag::ExitPayload must receive DistMessage::Exit (op 3)"
+    );
+
+    node.shutdown().unwrap();
+}

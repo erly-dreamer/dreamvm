@@ -3130,11 +3130,23 @@ impl NodeCore {
             } else if let Some(node) = other.node_as_node_name()
                 && let Some(entry) = self.peer_registry.get_mut(&node)
             {
-                let msg = DistMessage::Exit {
-                    from: killed_pid.clone(),
-                    to: other.clone(),
-                    reason: reason.clone(),
-                    trace_token: None,
+                // Mirror `send_remote_monitor_down` (line 3190+): send the
+                // payload variant when the peer negotiated ExitPayload
+                // (DOP_PAYLOAD_EXIT, op 24), otherwise plain Exit (op 3).
+                let msg = if entry.dflags.contains(DFlag::ExitPayload) {
+                    DistMessage::PayloadExit {
+                        from: killed_pid.clone(),
+                        to: other.clone(),
+                        reason: reason.clone(),
+                        trace_token: None,
+                    }
+                } else {
+                    DistMessage::Exit {
+                        from: killed_pid.clone(),
+                        to: other.clone(),
+                        reason: reason.clone(),
+                        trace_token: None,
+                    }
                 };
                 let _ = entry.connection.send(msg);
             }
