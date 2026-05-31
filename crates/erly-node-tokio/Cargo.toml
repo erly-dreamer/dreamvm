@@ -23,6 +23,8 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+erly-rpc = { path = "../erly-rpc" }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }

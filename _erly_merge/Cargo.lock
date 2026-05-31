@@ -1852,11 +1852,13 @@ name = "erly-node-tokio"
 version = "0.0.0"
 dependencies = [
  "erly-erldist",
+ "erly-erldist-blocking",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-node-substrate",
  "erly-node-substrate-conformance",
  "erly-otp-harness",
+ "erly-rpc",
  "erly-symbols",
  "thiserror",
  "tokio",

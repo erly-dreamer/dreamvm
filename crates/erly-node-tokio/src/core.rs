@@ -935,6 +935,34 @@ impl NodeCore {
         self.propagate_links_on_death(to, kill_reason);
     }
 
+    /// Deliver an inbound `MONITOR_P_EXIT` / `PAYLOAD_MONITOR_P_EXIT` to the
+    /// local watcher pid.
+    ///
+    /// `from` is the monitored entity as it appeared on the wire --
+    /// `MonitorTarget::Pid` for a pid-monitor exit, `MonitorTarget::Name` for a
+    /// named-monitor exit.  `peer` is the node that sent us the signal; it fills
+    /// the second element of the `{Name, Node}` object when `from` is a name.
+    /// `to` is the local watcher pid; `ref_` identifies the monitor.
+    ///
+    /// Mirrors `erly-node-blocking::node.rs:2043-2079` (both `MonitorPExit` and
+    /// `PayloadMonitorPExit` arms share the same logic there; same here).
+    ///
+    /// Silently drops if `to` is not subscribed (OTP would deliver nothing to a
+    /// non-existent watcher).
+    pub(crate) fn deliver_inbound_monitor_down(
+        &mut self,
+        from: MonitorTarget,
+        to: &Pid,
+        ref_: Ref,
+        reason: Term,
+        peer: &NodeName,
+    ) {
+        if self.mailbox_manager.contains(to) {
+            self.fire_local_monitor_down(to, ref_.clone(), from, Some(peer), reason);
+        }
+        self.monitor_registry.remove(&ref_);
+    }
+
     /// Terminate a locally-spawned process.
     ///
     /// Counterpart of `spawn_local` / `spawn_local_named`: unregisters any

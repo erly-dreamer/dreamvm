@@ -281,6 +281,57 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         msg @ DistMessage::SpawnRequest { .. } => {
             core.dispatch_spawn_request(peer_name, msg);
         }
+        // Op 3: EXIT (link-broken path, non-ExitPayload peers).
+        // Uniform OTP exit-signal rule (erl_proc_sig_queue.c:4738-4769).
+        DistMessage::Exit {
+            from, to, reason, ..
+        } => {
+            core.deliver_inbound_exit(&to, from, reason);
+        }
+        // Op 8: EXIT2 (explicit exit signal, non-ExitPayload peers).
+        DistMessage::Exit2 {
+            from, to, reason, ..
+        } => {
+            core.deliver_inbound_exit(&to, from, reason);
+        }
+        // Op 24: PAYLOAD_EXIT (link-broken path, DFLAG_EXIT_PAYLOAD peers).
+        // DFlags::default() sets DFLAG_EXIT_PAYLOAD, so an OTP peer with
+        // default flags ALWAYS uses this op.
+        DistMessage::PayloadExit {
+            from, to, reason, ..
+        } => {
+            core.deliver_inbound_exit(&to, from, reason);
+        }
+        // Op 26: PAYLOAD_EXIT2 (explicit exit, DFLAG_EXIT_PAYLOAD peers).
+        DistMessage::PayloadExit2 {
+            from, to, reason, ..
+        } => {
+            core.deliver_inbound_exit(&to, from, reason);
+        }
+        // Op 21: MONITOR_P_EXIT (non-ExitPayload peers).
+        // A process we were monitoring has exited; fire MonitorDown to the
+        // local watcher. Mirrors blocking node.rs:2043-2062.
+        DistMessage::MonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        } => {
+            core.deliver_inbound_monitor_down(from, &to, ref_, reason, peer_name);
+        }
+        // Op 28: PAYLOAD_MONITOR_P_EXIT (DFLAG_EXIT_PAYLOAD peers).
+        // Same logic as MonitorPExit; only the wire encoding differs.
+        // Mirrors blocking node.rs:2063-2079. DFLAG_EXIT_PAYLOAD is on by
+        // default, so every default-configured OTP peer uses this op for
+        // monitor exits -- including gen_server:call's internal monitor.
+        DistMessage::PayloadMonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        } => {
+            core.deliver_inbound_monitor_down(from, &to, ref_, reason, peer_name);
+        }
         // All other message types (Link, Unlink, MonitorP, etc.) are deferred
         // until their registries / reply paths are implemented.
         _ => {}
