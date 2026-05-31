@@ -1,10 +1,8 @@
 # erly-file-host-tokio
 
-**Status:** ready candidate. Thin tokio-runtime bridge over
-`erly-file-host-core`. See `docs/crates/erly-file-host-core.md` for the
-full behaviour, scope, and design notes.
-
-**Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
+Status: ready
+Release: v0.1
+Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-file-host-core` (8), `erly-node-tokio` (7), and `erly-node-substrate`
 (6).
 
@@ -70,6 +68,45 @@ natural home for an optional `spawn_blocking` offload for `std::fs` calls
 (behind a `FileHostConfig` knob). Deferred-with-trigger: a consumer profile
 where drive-thread file I/O is measurable.
 
+## Definition of done
+
+v0.1 ships:
+
+- **`FileHost` type alias** bound to `erly_node_tokio::AsyncMailbox`.
+- **`handle_mailbox_event`**: decodes raw `MailboxEvent::Message` terms via
+  `decode_gen_call`, acquires `NodeSubstrateGuard`, dispatches; ignores
+  non-gen_call messages (no reply produced).
+- **Re-exports**: `FileHostConfig`, `FileHostError`, `FileRoot` from
+  `erly-file-host-core`.
+- **Integration tests** against a real `erly-node-tokio` `Node`, exercising
+  the async event delivery and reply paths end-to-end.
+- **Deferred carried**: `spawn_blocking` offload deferred-with-trigger per
+  Open question 2.
+
+## Performance budget
+
+Inherits `erly-file-host-core`'s budget; same workload (boot-path file reads,
+hundreds per boot) and "don't be embarrassing" framing per ADR 0015.
+
+## Runtime stance
+
+Tokio-runtime bridge over `erly-file-host-core`. Currently inherits sync
+`std::fs`; `spawn_blocking` offload deferred-with-trigger per Open question 2.
+
 ## Out of scope
 
-Everything in `erly-file-host-core`'s Out of scope section applies here.
+### Deferred (with engineering reason)
+
+- **`spawn_blocking` file-I/O offload** -- deferred-with-trigger: a consumer
+  profile where drive-thread file I/O is measurable. Lands here when triggered.
+  See Open question 2 in `erly-file-host-core.md`.
+
+### Out of domain
+
+Everything in `erly-file-host-core`'s Out of domain section applies here:
+`file:consult/1` term scan, VM-side BIF wiring, Windows-specific surface,
+Salsa.
+
+## Open questions
+
+None beyond those tracked in `erly-file-host-core.md`.

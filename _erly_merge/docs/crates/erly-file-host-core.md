@@ -1,14 +1,10 @@
 # erly-file-host-core
 
-**Status:** anticipated (near-term DREAM unblocker). The runtime-neutral,
-substrate-generic core of the `erly-file-host` family: a *local* file-server
-host -- the missing server-side half of OTP file I/O -- that serves
-`prim_file` / `file_server_2` requests against a sandbox `FileRoot` via
-`std::fs` and replies through any `NodeSubstrate`.
-
-**Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
-ADR 0034); depends additionally on the `erly-file` codec (layer 4) for the
-shared typed shapes. **Never bound to a concrete `erly-node`.**
+Status: ready
+Release: v0.1
+Layer: 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
+ADR 0034); depends additionally on the `erly-file` codec (layer 4) for
+the shared typed shapes. **Never bound to a concrete `erly-node`.**
 
 **Dependencies:** `erly-node-substrate` (the `NodeSubstrate` seam -- this host
 is generic over the substrate, never bound to concrete `erly-node`; ADR 0034),
@@ -36,7 +32,7 @@ The `erly-file-host` family ships as **three** crates, not the usual two:
   blocking-runtime tests.
 - **`erly-file-host-tokio`** -- the same bridge for `erly-node-tokio`'s
   `NodeSubstrateGuard` drive loop, plus tokio-runtime tests. The future
-  `spawn_blocking` offload (Open question 3) lands here.
+  `spawn_blocking` offload (Open question 2) lands here.
 
 This is the first `-host-core` in the fleet, and the split is deliberate.
 ADR 0031 provides for `erly-<capability>-host-core` "if the seam is
@@ -176,7 +172,9 @@ substrate's own error; filesystem failures are mapped from `std::io::Error`
 onto OTP's posix atom set (reusing `erly-file::PosixError`) and encoded into
 the `{error, Posix}` reply, never stringified.
 
-### Out of scope
+## Out of scope
+
+### Deferred (with engineering reason)
 
 - **`{write_file_info, Name, Info}` / `{write_file_info, Name, Info, Opts}`**
   -- **deferred-with-engineering-reason**: setting `atime`/`mtime` requires
@@ -195,6 +193,7 @@ the `{error, Posix}` reply, never stringified.
   `{error, enotsup}` (fail-fast, never dropped) and defers the cwd/root split.
   Trigger: a consumer that needs server-side cwd semantics. (`get_cwd`
   continues to report the fixed root.)
+
 - **Streaming / chunked file handles** (`{open, Name, ModeList}` ->
   `file_io_server` + `file:read/2`'s server-side fd state machine, and the
   `{copy, ...}` request that opens both ends) -- **deferred** with an
@@ -202,7 +201,10 @@ the `{error, Posix}` reply, never stringified.
   `.beam` reads) is whole-file, and the handle state machine is a separate,
   larger protocol. Trigger: a consumer needing server-side
   `file:open`/`pread`/`pwrite`.
-- **`file:consult/1`'s term scan** -- **out-of-domain here.** Resolved Open
+
+### Out of domain
+
+- **`file:consult/1`'s term scan** -- out-of-domain here. Resolved Open
   question: the host serves whole-file `read_file`; the term scan is the
   *consumer's* job, faithful to OTP, where `application_controller:make_appl`
   reads the bytes via `erl_prim_loader:read_file` and scans them client-side
@@ -210,37 +212,42 @@ the `{error, Posix}` reply, never stringified.
   the "We can't use file:consult/1 here. Too bad." comment in
   `application_controller.erl`). The host has no `{consult, ...}` request
   because `file_server_2` has none.
-- **The VM-side BIF / process wiring** (out-of-domain): registering the
+
+- **The VM-side BIF / process wiring** -- out-of-domain: registering the
   `file:` / `prim_file:` BIFs and lazy-loading `file.beam` /
   `file_server.beam` is DREAM's thin wrapper, not this crate. erly provides
   the host; the VM wires it to its dispatch table.
+
 - **Windows-specific surface** (`{get_cwd, DriveLetter}`, `altname`) --
   out-of-domain on the supported platforms.
-- **Salsa** (ADR 0003).
 
-## Design notes
+- **Salsa** (ADR 0003) -- out-of-domain; adapter crates only.
 
-### Generic over `NodeSubstrate` (ADR 0034) -- non-negotiable
+## Definition of done
 
-`FileHost` **must** be generic over `S: NodeSubstrate`, never bound to
-concrete `erly-node`. It allocates and stores its own pid (`spawn_local`),
-registers `file_server_2` (`register`), routes inbound gen_call envelopes, and
-replies (`reply_gen_call`) entirely through the substrate's coarse operation
-surface. A BYO-runtime (DREAM) implements `NodeSubstrate` once and gets this
-host for free. See ADR 0034.
+v0.1 ships:
 
-### Blocking file I/O on the drive thread (a per-crate decision)
-
-A fresh decision for this crate, not a citation. The host performs `std::fs`
-calls synchronously on the thread the consumer drives it from. **This crate
-decides a brief blocking `std::fs` read on the drive thread is acceptable at
-v0.x:** the boot-path workload (a `.app` read, on-demand `.beam` reads) is
-whole-file and infrequent, the host is single-threaded on the owning thread
-anyway (matching the `NodeSubstrate` model), and a non-blocking file backend
-is a sizable addition the boot path does not need. `erly-file-host-tokio` can
-later offload to `spawn_blocking` behind a config knob (Open question 3,
-deferred-with-trigger: a consumer whose profile makes drive-thread file I/O a
-measurable problem).
+- **Read surface**: all seven non-streaming read verbs (`read_file`,
+  `read_file_info`, `read_link_info`, `read_link`, `read_link_all`,
+  `list_dir`, `list_dir_all`, `get_cwd`, `altname`) routed and answered.
+- **Write surface**: all five write verbs (`write_file`, `make_dir`,
+  `del_dir`, `delete`, `rename`, `make_symlink`, `make_link`) behind
+  `FileHostConfig` opt-in; disabled by default.
+- **`FileRoot`** and **`FileHostConfig`**: sandbox root + read/write opt-in.
+- **Typed errors**: `FileHostError<E>` with `Substrate(E)` variant and
+  `std::io::Error` -> `PosixError` -> `{error, Atom}` mapping; no
+  stringification at format boundaries.
+- **No-reply on unrecognised requests**: faithful to `file_server` catch-all.
+- **Unit tests via `StubSubstrate`**: each request shape exercised against a
+  `tempfile`-backed root; reply term asserted without any concrete-Node
+  dependency.
+- **Codec round-trip tests**: for `read_file`, `list_dir`, and
+  `read_file_info` -- encode on the host side, decode with
+  `erly_file::parse_*_reply`, assert value round-trips; this pins the wire
+  shape against the codec as interim differential.
+- **Posix mapping coverage**: `std::io::Error` kinds -> `PosixError` ->
+  atom round-trip (`PosixError::from_atom_str(to_atom_str(p)) == p`);
+  asserted against the documented OTP posix set.
 
 ## Performance budget
 
@@ -249,6 +256,12 @@ on demand), occasional `list_dir` / `read_file_info`. Realistic N:
 tens-to-hundreds per boot. **Budget:** "don't be embarrassing" -- file I/O is
 dominated by the OS, not the host plumbing. No benchmark earned at v0.1
 (ADR 0015 deferred-with-trigger).
+
+## Runtime stance
+
+Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034). Performs
+synchronous `std::fs` calls on the consumer's drive thread (per-crate
+decision documented in Design notes).
 
 ## Trust model
 
@@ -282,6 +295,30 @@ request is a capability the consumer must enable deliberately.
   (`06-concurrency-direction.md`); the codec round-trip pins the wire shape in
   the interim. This carve-out is the host-crate analogue of ADR 0016.
 
+## Design notes
+
+### Generic over `NodeSubstrate` (ADR 0034) -- non-negotiable
+
+`FileHost` **must** be generic over `S: NodeSubstrate`, never bound to
+concrete `erly-node`. It allocates and stores its own pid (`spawn_local`),
+registers `file_server_2` (`register`), routes inbound gen_call envelopes, and
+replies (`reply_gen_call`) entirely through the substrate's coarse operation
+surface. A BYO-runtime (DREAM) implements `NodeSubstrate` once and gets this
+host for free. See ADR 0034.
+
+### Blocking file I/O on the drive thread (a per-crate decision)
+
+A fresh decision for this crate, not a citation. The host performs `std::fs`
+calls synchronously on the thread the consumer drives it from. **This crate
+decides a brief blocking `std::fs` read on the drive thread is acceptable at
+v0.x:** the boot-path workload (a `.app` read, on-demand `.beam` reads) is
+whole-file and infrequent, the host is single-threaded on the owning thread
+anyway (matching the `NodeSubstrate` model), and a non-blocking file backend
+is a sizable addition the boot path does not need. `erly-file-host-tokio` can
+later offload to `spawn_blocking` behind a config knob (Open question 2,
+deferred-with-trigger: a consumer whose profile makes drive-thread file I/O a
+measurable problem).
+
 ## Open questions
 
 1. **Write opt-in shape** -- a `FileHostConfig::read_only` flag (chosen
@@ -295,3 +332,8 @@ request is a capability the consumer must enable deliberately.
    considered at draft time is broken (irreversible sandbox narrowing); a
    faithful impl needs a cwd tracked separately from the root, deferred until a
    consumer needs it.
+4. **Differential oracle** -- deferred-with-engineering-reason until the
+   real-OTP-as-client host harness shape lands
+   (`docs/design/06-concurrency-direction.md`); this is the host-crate analogue
+   of ADR 0016. Codec round-trip + `StubSubstrate` unit tests pin the wire
+   shape in the interim.

@@ -1,10 +1,8 @@
 # erly-file-host-blocking
 
-**Status:** ready candidate. Thin blocking-runtime bridge over
-`erly-file-host-core`. See `docs/crates/erly-file-host-core.md` for the
-full behaviour, scope, and design notes.
-
-**Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
+Status: ready
+Release: v0.1
+Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-file-host-core` (8) and `erly-node-blocking` (7); also depends on
 `erly-node-substrate` (6) for `SubstrateEvent`.
 
@@ -49,11 +47,42 @@ reply over a dist connection. Wire-shape correctness of the reply encoding is
 covered by `erly-file-host-core`'s round-trip tests (which use
 `StubSubstrate` to capture the reply term directly).
 
+## Definition of done
+
+v0.1 ships:
+
+- **`FileHost` type alias** bound to `erly_node_blocking::Mailbox`.
+- **`handle_mailbox_event`**: lifts `MailboxEvent` -> `SubstrateEvent` and
+  dispatches; ignores non-GenCall events (no reply produced).
+- **Re-exports**: `FileHostConfig`, `FileHostError`, `FileRoot` from
+  `erly-file-host-core`.
+- **Integration tests** against a real `erly-node-blocking` `Node`, exercising
+  the event delivery and reply paths end-to-end.
+
+## Performance budget
+
+Inherits `erly-file-host-core`'s budget; same workload (boot-path file reads,
+hundreds per boot) and "don't be embarrassing" framing per ADR 0015.
+
+## Runtime stance
+
+Inherits the blocking node's drive-loop stance; `std::fs` runs on the
+consumer's drive thread.
+
 ## Out of scope
 
-Everything in `erly-file-host-core`'s Out of scope section applies here.
-Additionally:
+### Deferred (with engineering reason)
 
 - The `spawn_blocking` file-I/O offload (deferred-with-trigger) lands in
   `erly-file-host-tokio`, not here. See Open question 2 in
   `erly-file-host-core.md`.
+
+### Out of domain
+
+Everything in `erly-file-host-core`'s Out of domain section applies here:
+`file:consult/1` term scan, VM-side BIF wiring, Windows-specific surface,
+Salsa.
+
+## Open questions
+
+None beyond those tracked in `erly-file-host-core.md`.
