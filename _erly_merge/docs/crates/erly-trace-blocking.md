@@ -482,6 +482,28 @@ disambiguation).
    we ship a separate `erly-match-spec` crate when a consumer
    demands it. v0.1's `PatternAction::Raw(Term)` is the
    escape valve.
+
+   **Footgun -- do NOT use dbg's `c` / `x` / `cx` shorthand
+   atoms.** `dbg.erl` (verified at `dbg.erl:2790-2811` against the
+   mise-pinned OTP toolchain) accepts three pattern-table alias
+   atoms for `dbg:tp/4` whose names do not match the obvious
+   reading:
+   - `c`  -> `[{'_', [], [{message, {caller_line}}]}]` (`caller_trace`)
+   - `x`  -> `[{'_', [], [{exception_trace}]}]`
+   - `cx` -> `[{'_', [], [{exception_trace}, {message, {caller_line}}]}]`
+     (`caller_exception_trace`)
+
+   In particular `c` is **not** "count call only" -- it injects a
+   `{caller_line}` message action, so every traced call carries the
+   caller MFA in the event payload. (`PatternAction::Default` above
+   is the real "count call only", `[{'_', [], []}]`.) These atoms
+   are dbg-internal aliases, not a public match-spec vocabulary;
+   the `PatternAction` variants here encode the **literal**
+   `[{'_', [], <body>}]` match spec rather than relying on them.
+   Anyone extending this crate (or wrapping dbg elsewhere) should
+   do the same -- the literal wire shape is the authority. This
+   bit the first cut of the live tracer (a `c`-means-count
+   assumption), caught at chunk-boundary review.
 7. **One concurrent session per `TraceClient`.** The borrow on
    `TraceSession<'a>` makes this a compile-time constraint.
    Multiplexed sessions land if a consumer surfaces the need;
