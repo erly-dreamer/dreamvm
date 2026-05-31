@@ -5,8 +5,6 @@ use std::time::{Duration, Instant};
 use erly_etf::Term;
 use erly_symbols::{NodeName, Pid, Ref};
 
-use crate::events::NodeDownReason;
-
 /// What to do when a mailbox fills up.
 #[derive(Clone)]
 pub enum MailboxOverflowPolicy {
@@ -173,15 +171,6 @@ pub enum MailboxEvent {
         target: Term,
         /// The down reason.
         reason: Term,
-    },
-    /// A peer node came up (requires `monitor_nodes` subscription).
-    NodeUp(NodeName),
-    /// A peer node went down.
-    NodeDown {
-        /// The node that disconnected.
-        node: NodeName,
-        /// Why it disconnected.
-        reason: NodeDownReason,
     },
     /// An inbound `gen:call` envelope addressed to this pid.
     ///

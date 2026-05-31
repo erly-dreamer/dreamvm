@@ -43,8 +43,8 @@ impl ConformanceSubject for BlockingSubject {
                 Ok(Some(MailboxEvent::MonitorDown { reason, .. })) => {
                     out.push(Observed::Down { reason })
                 }
-                // Other variants (NodeUp / NodeDown / GenCall / SysCall) are not
-                // exercised by the signal battery; ignore any that slip in.
+                // Other variants (GenCall / SysCall) are not exercised by the
+                // signal battery; ignore any that slip in.
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 // A non-trapping kill is a slot-death, not an in-band event.
