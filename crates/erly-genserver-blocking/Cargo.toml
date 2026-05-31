@@ -16,10 +16,10 @@ description = "Thin blocking bridge over erly-genserver-core: adds run_drive_loo
 erly-genserver-core = { path = "../erly-genserver-core" }
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-node-substrate = { path = "../erly-node-substrate" }
-
-[dev-dependencies]
 erly-etf = { path = "../erly-etf" }
 erly-symbols = { path = "../erly-symbols" }
+
+[dev-dependencies]
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-erldist = { path = "../erly-erldist" }

@@ -259,42 +259,13 @@ this doc becomes a graveyard.
 ## Known bugs (latent)
 
 - **`erly-node-blocking` drive loops never poll node events, so node-level
-  peer lifecycle never reaches a mailbox-only consumer.** (The vestigial
-  `MailboxEvent::NodeUp` / `NodeDown` variants -- never emitted, only two
-  `unreachable!()` `From` arms -- were DELETED in the genserver-session cleanup;
-  this entry now covers only the remaining drive-loop half.)
-  Peer connect/disconnect is delivered in the `Vec<NodeEvent>`
-  returned by `Node::poll` (`NodeEvent::PeerConnected` / `PeerDisconnected`, the
-  same node-level stream the tokio node exposes via `take_pending_events`), NOT
-  on any mailbox. **Surfaced by the pg-host-core extraction:** the blocking
-  bridge initially routed peer lifecycle through the dead mailbox path, so
-  peer-disconnect overlay cleanup never fired on a real node; fixed by adding a
-  `handle_node_event` helper (symmetric to the tokio bridge) that maps
-  `NodeEvent::PeerConnected`/`PeerDisconnected` -> `SubstrateEvent::NodeUp`/
-  `NodeDown`. **Fleet audit -- one site VERIFIED mis-wired:**
-  `erly-genserver-blocking`'s `run_drive_loop(node, mailbox, state)` loops on
-  `mailbox.recv()` only and **never calls `node.poll()`**, so its `dispatch_event`
-  arms for `SubstrateEvent::NodeUp` / `NodeDown` are unreachable -- a generic
-  genserver that relies on node up/down never sees it. (The blocking node has no
-  background I/O thread: `mailbox.recv` polls a shared slot with a 1ms sleep;
-  `node.poll()` is the sole I/O pump, driven on a separate thread in the test
-  harness whose returned `NodeEvent`s are discarded.) Fix: the same
-  `handle_node_event`-style channel pg-host now uses, threaded through the drive
-  loop. `erly-supervisor-host-blocking` likely shares the shape -- audit both.
-  **Decision owed:** either delete the vestigial `MailboxEvent::NodeUp`/`NodeDown`
-  variants + their `From` arms (and move all consumers to a node-event helper),
-  or make the blocking node actually emit them to `monitor_nodes`-subscribed
-  mailboxes (OTP-faithful, but needs a subscription op the `NodeSubstrate` seam
-  deliberately lacks). Deleting is the simpler, more honest pre-1.0 move given
-  the node-event stream already carries the truth. **Update (genserver
-  retrofit):** confirmed the same gap exists in BOTH genserver convenience
-  drivers -- `run_drive_loop` (blocking and tokio) waits on the mailbox only, so
-  `classify`'s `NodeUp`/`NodeDown` arms are reachable only via a BYO loop that
-  feeds node events. The genserver retrofit kept this blocking-symmetric (a
-  gen_server's nodeup/nodedown is opt-in `net_kernel:monitor_nodes`, not core to
-  operation) and documented it in `erly-genserver-core.md`'s Out-of-scope; it
-  did NOT fix the underlying gap. **Trigger:** the `supervisor-host` tokio
-  retrofit (which also touches this path), or the readiness fleet pass.
+  peer lifecycle never reaches a mailbox-only consumer.**
+  RESOLVED -- fix: added `Node::poll` to `run_drive_loop` in
+  `erly-genserver-blocking` and added `handle_node_event` free-function helpers
+  to both `erly-genserver-blocking` and `erly-supervisor-host-blocking`,
+  mirroring the `pg-host-blocking` pattern. `SubstrateEvent::NodeUp` /
+  `NodeDown` dispatch arms are now reachable through the blocking convenience
+  drivers.
 
 - **`erly-node-tokio` has no awaitable node-event signal, so a tokio host that
   needs BOTH mailbox messages and node events promptly must poll on a tick.**

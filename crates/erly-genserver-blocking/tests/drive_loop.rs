@@ -16,12 +16,12 @@ use erly_erldist_blocking::{
 };
 use erly_etf::Term;
 use erly_genserver_blocking::{
-    CallReply, CastReply, GenServer, GenServerError, InfoReply, SysReply, run_drive_loop,
-    spawn_genserver,
+    ApplyResult, CallReply, CastReply, GenServer, GenServerError, InfoReply, SysReply,
+    handle_node_event, run_drive_loop, spawn_genserver,
 };
 use erly_node_blocking::{
     DistConnection, GlobalStrategy, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
-    NodeConfig, NodeEvent, NodeMode, SendTarget, SystemMessage,
+    NodeConfig, NodeDownReason, NodeEvent, NodeMode, PeerDirection, SendTarget, SystemMessage,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -469,6 +469,163 @@ fn failed_init_frees_mailbox_slot() {
         node.whereis(&name),
         None,
         "spawn_genserver must leave the name unregistered on init failure"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// handle_node_event: NodeUp / NodeDown dispatch
+//
+// These tests use synthetic NodeEvent values (the variants have public named
+// fields and no private constructor) so no real peer connection is required.
+//
+// The genserver dispatch path maps SubstrateEvent::NodeUp to
+// Dispatch::Info({nodeup, NodeName}) and SubstrateEvent::NodeDown to
+// Dispatch::Info({nodedown, NodeName}), both forwarded to handle_info.
+// The tests confirm the full chain: NodeEvent -> SubstrateEvent ->
+// Dispatch::Info -> handle_info -> state mutation.
+// ---------------------------------------------------------------------------
+
+/// A gen_server that records every `{nodeup, _}` / `{nodedown, _}` message
+/// received via `handle_info`, plus a `stop` message to exit the loop.
+struct NodeLifecycleServer;
+
+thread_local! {
+    static INFO_MSGS: std::cell::RefCell<Vec<Term>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl GenServer for NodeLifecycleServer {
+    type State = ();
+
+    fn init(_args: Term) -> Result<Self::State, Term> {
+        Ok(())
+    }
+
+    fn handle_call(
+        state: Self::State,
+        envelope: erly_node_blocking::GenCallEnvelope,
+    ) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request,
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, msg: Term) -> InfoReply<Self::State> {
+        if matches!(&msg, Term::Atom(a) if a.as_str() == "stop") {
+            InfoReply::Stop {
+                reason: Term::Atom(atom("normal")),
+                state,
+            }
+        } else {
+            INFO_MSGS.with(|v| v.borrow_mut().push(msg));
+            InfoReply::Continue { state }
+        }
+    }
+}
+
+/// `handle_node_event` with `PeerConnected` reaches `handle_info` as
+/// `{nodeup, PeerNodeName}`. Pre-fix: `SubstrateEvent::NodeUp` was unreachable
+/// via any blocking drive helper -- this proves the new helper routes it.
+#[test]
+fn handle_node_event_peer_connected_dispatches_nodeup_to_handle_info() {
+    INFO_MSGS.with(|v| v.borrow_mut().clear());
+
+    let mut node =
+        Node::start_no_epmd(make_config("nodeup@127.0.0.1", "nodeup_cookie")).expect("start");
+
+    let peer = node_name("some_peer@127.0.0.1");
+    let ev = NodeEvent::PeerConnected {
+        node: peer.clone(),
+        direction: PeerDirection::Outbound,
+    };
+
+    let state = ();
+    let result = handle_node_event::<NodeLifecycleServer>(&mut node, state, ev);
+    assert!(
+        matches!(result, ApplyResult::Continue(())),
+        "PeerConnected must continue the loop"
+    );
+
+    let msgs = INFO_MSGS.with(|v| v.borrow().clone());
+    assert_eq!(msgs.len(), 1, "exactly one handle_info call expected");
+    let peer_atom = Term::Atom(Atom::from_utf8(peer.as_str().as_bytes()).unwrap());
+    let expected = Term::Tuple(vec![Term::Atom(atom("nodeup")), peer_atom]);
+    assert_eq!(
+        msgs[0], expected,
+        "handle_info must receive {{nodeup, PeerNodeName}}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// `handle_node_event` with `PeerDisconnected` reaches `handle_info` as
+/// `{nodedown, PeerNodeName}`. Pre-fix: `SubstrateEvent::NodeDown` was
+/// unreachable via any blocking drive helper.
+#[test]
+fn handle_node_event_peer_disconnected_dispatches_nodedown_to_handle_info() {
+    INFO_MSGS.with(|v| v.borrow_mut().clear());
+
+    let mut node =
+        Node::start_no_epmd(make_config("nodedown@127.0.0.1", "nodedown_cookie")).expect("start");
+
+    let peer = node_name("gone_peer@127.0.0.1");
+    let ev = NodeEvent::PeerDisconnected {
+        node: peer.clone(),
+        reason: NodeDownReason::Closed,
+    };
+
+    let state = ();
+    let result = handle_node_event::<NodeLifecycleServer>(&mut node, state, ev);
+    assert!(
+        matches!(result, ApplyResult::Continue(())),
+        "PeerDisconnected must continue the loop"
+    );
+
+    let msgs = INFO_MSGS.with(|v| v.borrow().clone());
+    assert_eq!(msgs.len(), 1, "exactly one handle_info call expected");
+    let peer_atom = Term::Atom(Atom::from_utf8(peer.as_str().as_bytes()).unwrap());
+    let expected = Term::Tuple(vec![Term::Atom(atom("nodedown")), peer_atom]);
+    assert_eq!(
+        msgs[0], expected,
+        "handle_info must receive {{nodedown, PeerNodeName}}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// `handle_node_event` with an unrelated `NodeEvent` variant is a silent
+/// no-op: `ApplyResult::Continue` with no `handle_info` call.
+#[test]
+fn handle_node_event_other_variants_are_silently_ignored() {
+    INFO_MSGS.with(|v| v.borrow_mut().clear());
+
+    let mut node =
+        Node::start_no_epmd(make_config("ignoreev@127.0.0.1", "ignoreev_cookie")).expect("start");
+
+    // Construct a NodeEvent variant that is NOT peer lifecycle. Use
+    // MailboxBackpressureReleased (struct variant, no complex payload).
+    let ev = NodeEvent::MailboxBackpressureReleased {
+        peer: node_name("some_peer@127.0.0.1"),
+    };
+
+    let state = ();
+    let result = handle_node_event::<NodeLifecycleServer>(&mut node, state, ev);
+    assert!(
+        matches!(result, ApplyResult::Continue(())),
+        "non-peer NodeEvent must be silently ignored"
+    );
+
+    let msgs = INFO_MSGS.with(|v| v.borrow().clone());
+    assert!(
+        msgs.is_empty(),
+        "handle_info must not be called for non-peer NodeEvent variants"
     );
 
     node.shutdown().unwrap();

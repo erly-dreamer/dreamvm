@@ -107,6 +107,18 @@ instead.
   the `MailboxEvent` to a `SubstrateEvent` via the existing
   `From<MailboxEvent>` impl in `erly-node-blocking`, dispatches, then calls
   `drive_pending`.
+
+#### Free-function driver helper
+
+- `handle_node_event(&mut SupervisorHost<Node>, &mut Node, NodeEvent) -> Result<(), _>`
+  -- maps `NodeEvent::PeerConnected` to `SubstrateEvent::NodeUp` and
+  `NodeEvent::PeerDisconnected` to `SubstrateEvent::NodeDown` (with the typed
+  `NodeDownReason` lowered to its OTP `nodedown_reason` atom term), then calls
+  `host.handle_event`. All other `NodeEvent` variants are silently ignored
+  (`Ok(())`). Drive from the poll loop alongside the mailbox drain (see
+  drive-loop sketch below). The supervisor core ignores `NodeUp` / `NodeDown`
+  for its own state machine, but the routing is provided so the same drive-loop
+  pattern applies uniformly across all blocking host crates.
 - `drive_pending(&mut Node) -> Result<(), _>` (private) -- the blocking pump:
   - While `pending_await()` returns `Some(info)`:
     - Arms a deadline when `info.shutdown == Timeout(ms) && !info.escalated`.
@@ -149,6 +161,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use erly_supervisor_host_blocking::{
     SupervisorHost, RestartStrategy, ChildSpec, ChildType, Shutdown, Modules, RestartType,
+    handle_node_event,
 };
 
 let mut node = Node::start(config)?;
@@ -170,7 +183,10 @@ sup.start_child(&mut node, ChildSpec {
 })?;
 
 loop {
-    let _ = node.poll(Duration::from_millis(10));
+    // Peer connect/disconnect comes from poll()'s NodeEvent stream.
+    for ev in node.poll(Duration::from_millis(10)) {
+        handle_node_event(&mut sup, &mut node, ev)?;
+    }
     while let Ok(Some(ev)) = sup.mailbox().try_recv() {
         sup.handle_mailbox_event(ev, &mut node)?;
     }

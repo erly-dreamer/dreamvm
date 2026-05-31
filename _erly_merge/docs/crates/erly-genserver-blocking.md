@@ -53,14 +53,24 @@ forces: `run_drive_loop`, which drives the model over a concrete
     (`NodeSubstrate::reply_gen_call`) and reports loop continuation.
 - `run_drive_loop::<G>(&mut node, &mut mailbox, state)` -- the **concrete
   blocking convenience driver** (concrete `&mut Node`, the one place this
-  crate names a concrete type). It owns the wait: blocks on `Mailbox::recv`
-  with a fixed 10ms timeout, converts each `MailboxEvent` into a
-  `SubstrateEvent`, and threads it through `dispatch_event` + `apply_outcome`.
-  Returns when a `Stop` reply fires or the mailbox is killed; on kill,
-  `terminate` receives the killed mailbox's real exit reason (`shutdown`,
+  crate names a concrete type). Each iteration calls `Node::poll(10ms)` first
+  to drive I/O and dispatch peer connect/disconnect events (`NodeEvent::PeerConnected`
+  / `PeerDisconnected`) through the gen_server callbacks, then
+  `Mailbox::recv(10ms)` for the next inbound message. Without the `poll` step,
+  no I/O is driven and `SubstrateEvent::NodeUp` / `NodeDown` dispatch arms are
+  unreachable. Returns when a `Stop` reply fires or the mailbox is killed; on
+  kill, `terminate` receives the killed mailbox's real exit reason (`shutdown`,
   `killed`, or a crash term) verbatim, matching OTP's gen_server passing the
-  parent EXIT's reason through (gen_server.erl:2377-2379). A foreign substrate
-  writes its own loop over `dispatch_event` + `apply_outcome` instead.
+  parent EXIT's reason through (gen_server.erl:2377-2379).
+- `handle_node_event::<G>(&mut node, state, event: NodeEvent) -> ApplyResult<G::State>`
+  -- the **per-event BYO-loop helper**: maps `NodeEvent::PeerConnected` to
+  `SubstrateEvent::NodeUp` and `NodeEvent::PeerDisconnected` to
+  `SubstrateEvent::NodeDown` (with the typed `NodeDownReason` lowered to its
+  OTP `nodedown_reason` atom term via the same mapping as `pg-host-blocking`).
+  All other `NodeEvent` variants are silently ignored (`ApplyResult::Continue`
+  with state unchanged). Use from a BYO poll loop alongside the mailbox drain;
+  a foreign substrate writes its own loop over `dispatch_event` +
+  `apply_outcome` instead.
 - `SubstrateEvent` routing (in `dispatch_event`):
   - `GenCall { envelope }` routes to `handle_call`; reply via
     `apply_outcome` -> `reply_gen_call` (fire-and-forget; a disconnected peer

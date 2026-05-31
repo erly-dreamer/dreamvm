@@ -1,11 +1,18 @@
 //! Thin blocking bridge over `erly-genserver-core`.
 //!
-//! This crate adds one concrete piece on top of the substrate-generic model:
-//! [`run_drive_loop`] -- the blocking convenience driver that owns the wait
-//! (`Mailbox::recv`) against `erly-node-blocking`'s concrete `Node`, converts
-//! each `MailboxEvent` into a `SubstrateEvent`, and threads it through the
-//! substrate-neutral [`dispatch_event`] + [`apply_outcome`] from
-//! `erly-genserver-core`.
+//! This crate adds two concrete pieces on top of the substrate-generic model:
+//!
+//! - [`run_drive_loop`] -- the blocking convenience driver that owns the wait.
+//!   Each iteration drives `Node::poll` first (pumping I/O and dispatching
+//!   peer connect/disconnect events through the gen_server callbacks), then
+//!   `Mailbox::recv`. Without the poll step, remote peer messages never arrive
+//!   and `SubstrateEvent::NodeUp` / `NodeDown` dispatch arms are unreachable.
+//!
+//! - [`handle_node_event`] -- the per-event helper for BYO drive loops: maps
+//!   `NodeEvent::PeerConnected` / `PeerDisconnected` from `Node::poll`'s
+//!   return value onto `SubstrateEvent::NodeUp` / `NodeDown` and dispatches
+//!   through `dispatch_event` + `apply_outcome`. Other `NodeEvent` variants
+//!   are silently ignored.
 //!
 //! All other public items -- the [`GenServer`] trait, reply enums, dispatch
 //! helpers, and error type -- are re-exported from `erly-genserver-core` so
@@ -21,7 +28,7 @@
 
 mod drive;
 
-pub use drive::run_drive_loop;
+pub use drive::{handle_node_event, run_drive_loop};
 pub use erly_genserver_core::{
     ApplyResult, CallReply, CastReply, Dispatch, GenServer, GenServerError, InfoReply, Outcome,
     SysReply, apply_outcome, classify, dispatch_event, outcome_from_call_reply,

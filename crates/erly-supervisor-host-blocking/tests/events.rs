@@ -13,13 +13,14 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_node_blocking::{
-    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeError, NodeMode,
+    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeDownReason,
+    NodeError, NodeEvent, NodeMode, PeerDirection,
 };
 use erly_supervisor_host_blocking::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
-    SupervisorEvent, SupervisorHost, SupervisorHostError,
+    SupervisorEvent, SupervisorHost, SupervisorHostError, handle_node_event,
 };
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, NodeName, Pid};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -613,4 +614,113 @@ fn drive_retries_intensity_exceeded_produces_event() {
         has_event,
         "expected MaxRestartIntensityReached from drive_retries; events: {events:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// handle_node_event: NodeUp / NodeDown routing
+//
+// These tests use synthetic NodeEvent values (public named-field variants).
+// The supervisor core ignores NodeUp / NodeDown for its own state machine
+// (they are not supervisor-protocol events), but the routing must complete
+// without error. These tests confirm:
+//   - PeerConnected -> SubstrateEvent::NodeUp -> Ok(()) (core ignores, no panic)
+//   - PeerDisconnected -> SubstrateEvent::NodeDown -> Ok(()) (same)
+//   - Other NodeEvent variants -> silently ignored -> Ok(())
+// Pre-fix: no handle_node_event existed; NodeUp/NodeDown were unreachable
+// through any blocking drive helper.
+// ---------------------------------------------------------------------------
+
+fn node_name_helper(s: &str) -> NodeName {
+    NodeName::parse(s).expect("valid node name")
+}
+
+fn test_node_for_node_events() -> (Node, SupervisorHost<Node>) {
+    let config = NodeConfig {
+        name: NodeName::parse("nodeevt@127.0.0.1").expect("valid node name"),
+        cookie: "nodeevt_cookie".to_string(),
+        mode: erly_node_blocking::NodeMode::Hidden,
+        bind: "127.0.0.1:0".parse().unwrap(),
+        creation: 1,
+        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Minimal,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: std::time::Duration::from_secs(60),
+        tls: None,
+        tls_connect: None,
+    };
+    let mut node = Node::start_no_epmd(config).expect("node starts");
+    let sup = SupervisorHost::with_substrate(&mut node, RestartStrategy::OneForOne, 5, 60)
+        .expect("Node spawn is infallible");
+    (node, sup)
+}
+
+/// `handle_node_event` with `PeerConnected` completes with `Ok(())`.
+/// Pre-fix: no helper existed; `SubstrateEvent::NodeUp` was unreachable through
+/// any blocking drive helper.
+#[test]
+fn handle_node_event_peer_connected_returns_ok() {
+    let (mut node, mut sup) = test_node_for_node_events();
+
+    let ev = NodeEvent::PeerConnected {
+        node: node_name_helper("some_peer@127.0.0.1"),
+        direction: PeerDirection::Outbound,
+    };
+
+    let result = handle_node_event(&mut sup, &mut node, ev);
+    assert!(
+        result.is_ok(),
+        "PeerConnected must route to SubstrateEvent::NodeUp without error; got {result:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// `handle_node_event` with `PeerDisconnected` completes with `Ok(())`.
+/// Pre-fix: no helper existed; `SubstrateEvent::NodeDown` was unreachable
+/// through any blocking drive helper.
+#[test]
+fn handle_node_event_peer_disconnected_returns_ok() {
+    let (mut node, mut sup) = test_node_for_node_events();
+
+    let ev = NodeEvent::PeerDisconnected {
+        node: node_name_helper("gone_peer@127.0.0.1"),
+        reason: NodeDownReason::Closed,
+    };
+
+    let result = handle_node_event(&mut sup, &mut node, ev);
+    assert!(
+        result.is_ok(),
+        "PeerDisconnected must route to SubstrateEvent::NodeDown without error; got {result:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// `handle_node_event` with an unrelated `NodeEvent` variant returns `Ok(())`
+/// with no side effects: the catch-all arm in `handle_node_event` returns
+/// immediately before calling `handle_event`.
+#[test]
+fn handle_node_event_other_variants_are_silently_ignored() {
+    let (mut node, mut sup) = test_node_for_node_events();
+
+    let ev = NodeEvent::MailboxBackpressureReleased {
+        peer: node_name_helper("some_peer@127.0.0.1"),
+    };
+
+    let result = handle_node_event(&mut sup, &mut node, ev);
+    assert!(
+        result.is_ok(),
+        "non-peer NodeEvent must be silently ignored; got {result:?}"
+    );
+
+    // No child events must have been generated.
+    let events = sup.take_events();
+    assert!(
+        events.is_empty(),
+        "no supervisor events must fire for an ignored NodeEvent; got {events:?}"
+    );
+
+    node.shutdown().unwrap();
 }
