@@ -199,17 +199,23 @@ made executable.
 
 ### Deferred (with engineering reason)
 
-- **Message-tier and monitor-by-name scenarios.** `send` /
-  `reply_gen_call` / `reply_spawn_request` round-trip scenarios
-  and monitor-by-name (`MonitorTarget::Name`) are not yet
-  exercised. *Engineering reason:* engineering-bounded follow-up,
-  not a missing primitive -- run the tool-builder test when
-  extending. Two implementation notes for whoever adds them: the
-  blocking `try_recv` checks the killed slot *before* draining
-  queued events, so a message-then-kill scenario needs care to
-  not lose the queued message; and a message-tier scenario must
-  narrow the blocking `observe` catch-all that currently ignores
-  the GenCall / SysCall / NodeUp / NodeDown mailbox events.
+- **Message-tier scenarios.** `send` / `reply_gen_call` /
+  `reply_spawn_request` round-trip scenarios are not yet exercised.
+  *Engineering reason:* engineering-bounded follow-up, not a missing
+  primitive -- run the tool-builder test when extending. Two
+  implementation notes for whoever adds them: the blocking `try_recv`
+  checks the killed slot *before* draining queued events, so a
+  message-then-kill scenario needs care to not lose the queued
+  message; and a message-tier scenario must narrow the blocking
+  `observe` catch-all that currently ignores the GenCall / SysCall /
+  NodeUp / NodeDown mailbox events.
+
+  Monitor-by-name (`MonitorTarget::Name`) is **covered** -- see the
+  signal-tier table's `monitor_by_unregistered_name_fires_noproc`,
+  `monitor_by_registered_name_fires_down_on_target_exit`, and
+  `demonitor_by_name_stops_down` entries. The prior listing here was
+  scope-doc drift; left as a reminder that the table is the source of
+  truth for what is pinned.
 
 ## Definition of done
 
