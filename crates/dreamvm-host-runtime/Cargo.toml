@@ -21,6 +21,7 @@ dreamvm-distribution = { path = "../dreamvm-distribution" }
 # (Node, AsyncMailbox, MailboxEvent / etf::Term / symbols::Pid|Ref|Atom).
 erly-pg-host-tokio = { workspace = true }
 erly-node-tokio = { workspace = true }
+erly-node-substrate = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Runtime handle + channels for the async<->sync bridge.

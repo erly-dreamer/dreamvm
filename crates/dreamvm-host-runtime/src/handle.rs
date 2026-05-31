@@ -99,17 +99,25 @@ impl PgHostHandle {
         let (outbound_tx, outbound_rx): (StdSender<PgOutbound>, StdReceiver<PgOutbound>) =
             std_channel();
 
-        // Build the node + host on the runtime: PgHost::with_node is async
-        // (it spawns the host's self mailbox), so it must run inside the
-        // executor. block_on is safe here because spawn() is called from the
-        // synchronous setup path, not from within an async task.
+        // Build the node + host on the runtime. PgHost::with_substrate is sync
+        // but requires a substrate guard, which must be acquired inside the
+        // executor (node.substrate() is async). block_on is safe here because
+        // spawn() is called from the synchronous setup path, not from within
+        // an async task.
+        //
+        // with_substrate replaces with_node (erly-pg-host-core/src/host.rs:195).
         let cookie = cookie.to_owned();
         let (node, pg) = runtime.block_on(async move {
             let config = host_node_config(name, cookie);
             let node = Node::new(config).map_err(|e| HostRuntimeError::NodeBuild {
                 reason: e.to_string(),
             })?;
-            let pg = PgHost::with_node(&node, scope).await;
+            let pg = {
+                let mut sub = node.substrate().await;
+                PgHost::with_substrate(&mut sub, scope).map_err(|e| HostRuntimeError::NodeBuild {
+                    reason: e.to_string(),
+                })?
+            };
             Ok::<_, HostRuntimeError>((node, pg))
         })?;
 
@@ -435,6 +443,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
 /// same one the C4c `PidGenerator` resolution owns; see
 /// `docs/crates/dreamvm-node.md` "Added at v0.5 C4c".
 fn host_node_config(name: NodeName, cookie: String) -> NodeConfig {
+    // spawn_handler was removed from NodeConfig (erly-node-tokio/src/config.rs).
     NodeConfig {
         name,
         cookie,
@@ -442,7 +451,6 @@ fn host_node_config(name: NodeName, cookie: String) -> NodeConfig {
         bind: "127.0.0.1:0".parse().expect("static placeholder addr"),
         creation: 1,
         epmd_address: "127.0.0.1:4369".parse().expect("static placeholder addr"),
-        spawn_handler: None,
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: std::time::Duration::from_secs(60),
     }

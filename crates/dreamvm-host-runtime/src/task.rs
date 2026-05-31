@@ -44,7 +44,8 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Sender as StdSender;
 
-use erly_node_tokio::{CapturedMessage, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node};
+use erly_node_substrate::SubstrateEvent;
+use erly_node_tokio::{CapturedMessage, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeError, NodeSubstrate};
 use erly_pg_host_tokio::{PgHost, PgHostError};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -112,7 +113,7 @@ pub(crate) async fn run(
                         // Errors here are protocol decode failures on a single
                         // message; log-free drop keeps the host alive (OTP's
                         // data_publisher drops unrecognised info too).
-                        let _ = pg.handle_mailbox_event(ev, &node).await;
+                        let _ = erly_pg_host_tokio::handle_mailbox_event(&mut pg, &node, ev).await;
                     }
                     // Mailbox closed: the node core is gone. Nothing more can
                     // arrive; end the loop.
@@ -183,10 +184,10 @@ async fn service_command(
             // data_publisher:update over the whole add set after validating
             // locality for every pid (`pg.erl::join/3` lines 236-241,
             // `ensure_local/1` lines 657-668); join_many mirrors that.
+            let mut sub = node.substrate().await;
             let result = pg
-                .join_many(node, group, pids.clone())
-                .await
-                .map_err(|e| map_host_error(e, node, &pids));
+                .join_many(&mut sub, group, pids.clone())
+                .map_err(|e| map_host_error(e, &sub, &pids));
             let _ = reply.send(result);
         }
         HostCommand::Leave { group, pids, reply } => {
@@ -195,17 +196,19 @@ async fn service_command(
             // list-path `not_joined` semantics (`pg.erl::leave/3` lines
             // 259-268). Map NotJoined to Ok(false) (the BIF emits the
             // `not_joined` atom); a non-local pid stays a typed error.
-            let result = match pg.leave_many(node, &group, &pids).await {
+            let mut sub = node.substrate().await;
+            let result = match pg.leave_many(&mut sub, &group, &pids) {
                 Ok(()) => Ok(true),
                 Err(PgHostError::NotJoined { .. }) => Ok(false),
-                Err(e) => Err(map_host_error(e, node, &pids)),
+                Err(e) => Err(map_host_error(e, &sub, &pids)),
             };
             let _ = reply.send(result);
         }
         HostCommand::MonitorScope { subscriber, reply } => {
             // Subscribe the sink, not the DREAM pid: notifications land in the
             // sink mailbox and the Ref maps them back to `subscriber`.
-            let (ref_, snapshot) = pg.monitor_scope(node, sink_pid.clone()).await;
+            let mut sub = node.substrate().await;
+            let (ref_, snapshot) = pg.monitor_scope(&mut sub, sink_pid.clone());
             subscribers.insert(ref_.clone(), subscriber);
             let _ = reply.send((ref_, snapshot));
         }
@@ -214,12 +217,13 @@ async fn service_command(
             subscriber,
             reply,
         } => {
-            let (ref_, members) = pg.monitor(node, group, sink_pid.clone()).await;
+            let mut sub = node.substrate().await;
+            let (ref_, members) = pg.monitor(&mut sub, group, sink_pid.clone());
             subscribers.insert(ref_.clone(), subscriber);
             let _ = reply.send((ref_, members));
         }
         HostCommand::Demonitor { ref_, reply } => {
-            let removed = pg.demonitor(node, ref_.clone()).await;
+            let removed = pg.demonitor(ref_.clone());
             subscribers.remove(&ref_);
             let _ = reply.send(removed);
         }
@@ -243,7 +247,12 @@ async fn service_command(
             // learned via the inbound path. Errors are dropped: a failed register
             // (e.g. a duplicate name) leaves the host local-only, which is the
             // safe degraded mode.
-            let _ = pg.enable_peer_broadcast(node).await;
+            //
+            // Mode-A host node has no distribution peers at enable time; the
+            // empty initial_peers slice is correct. Future peers arrive via
+            // inbound PeerConnected commands (erly-pg-host-core/src/host.rs:368).
+            let mut sub = node.substrate().await;
+            let _ = pg.enable_peer_broadcast(&mut sub, &[]);
         }
         HostCommand::PeerMessage { term } => {
             // An inbound scope message from DREAM's wire (REG_SEND -> scope name
@@ -252,16 +261,22 @@ async fn service_command(
             // mailbox would be. A non-protocol term returns Ok(false); a decode
             // failure on one message is dropped (OTP's data_publisher drops
             // unrecognised info), keeping the host alive.
-            let _ = pg.handle_peer_message(&term, node).await;
+            let mut sub = node.substrate().await;
+            let _ = pg.handle_peer_message(&mut sub, &term);
         }
         HostCommand::PeerConnected { peer_node } => {
+            // handle_peer_connected was removed from PgHost; the equivalent is
+            // handle_event with SubstrateEvent::NodeUp, which sends discover to
+            // the newly-connected peer (erly-pg-host-core/src/host.rs:693-695).
             if let Ok(peer) = NodeName::parse(&peer_node) {
-                let _ = pg.handle_peer_connected(node, &peer).await;
+                let mut sub = node.substrate().await;
+                let _ = pg.handle_event(&mut sub, SubstrateEvent::NodeUp(peer));
             }
         }
         HostCommand::PeerDisconnected { peer_node } => {
             if let Ok(peer) = NodeName::parse(&peer_node) {
-                pg.handle_peer_disconnected(node, &peer).await;
+                let mut sub = node.substrate().await;
+                let _ = pg.handle_peer_disconnected(&mut sub, &peer);
             }
         }
         // Shutdown is handled in the loop (it breaks); reaching here is a
@@ -316,22 +331,26 @@ fn drain_sink(
 /// `lists:foreach` reports as `Bad` in `error:{nolocal, Bad}`
 /// (`pg.erl::ensure_local/1` lines 657-668). That typed pid lets the BIF build
 /// the `{nolocal, Pid}` reason without string-matching a flattened message.
-fn map_host_error(err: PgHostError, node: &Node, pids: &[ErlPid]) -> HostRuntimeError {
+fn map_host_error(
+    err: PgHostError<NodeError>,
+    sub: &erly_node_tokio::NodeSubstrateGuard<'_>,
+    pids: &[ErlPid],
+) -> HostRuntimeError {
     match err {
         PgHostError::PidNotLocal => {
+            // Identify the first non-local pid so the BIF can build the typed
+            // `{nolocal, Pid}` reason (pg.erl::ensure_local/1 lines 657-668).
+            // Use the substrate's `is_local_pid` to match what PgHost checked
+            // (erly-pg-host-core/src/host.rs:783-786).
             let bad = pids
                 .iter()
-                .find(|p| p.node().as_str() != node.name().as_str())
+                .find(|p| !sub.is_local_pid(p))
                 .cloned()
-                // ensure_local only returns PidNotLocal when some pid is
-                // non-local; if the scan somehow finds none, fall back to the
-                // first pid rather than fabricate, so the reason stays a real
-                // input pid.
                 .or_else(|| pids.first().cloned());
             match bad {
                 Some(pid) => HostRuntimeError::PidNotLocal { pid },
                 None => HostRuntimeError::Host {
-                    reason: PgHostError::PidNotLocal.to_string(),
+                    reason: PgHostError::<NodeError>::PidNotLocal.to_string(),
                 },
             }
         }

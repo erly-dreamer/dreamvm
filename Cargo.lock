@@ -680,6 +680,7 @@ dependencies = [
  "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
  "dreamvm-bif-inet",
+ "dreamvm-bif-jiffy",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
  "dreamvm-bif-ssl",
@@ -1084,6 +1085,7 @@ dependencies = [
  "dreamvm-rust-process",
  "dreamvm-term",
  "erly-etf",
+ "erly-node-substrate",
  "erly-node-tokio",
  "erly-pg-host-tokio",
  "erly-symbols",
@@ -1558,12 +1560,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-node-substrate"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
 name = "erly-node-tokio"
 version = "0.0.0"
 dependencies = [
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
+ "erly-node-substrate",
  "erly-symbols",
  "thiserror",
  "tokio",
@@ -1595,14 +1606,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-pg-host-tokio"
+name = "erly-pg-host-core"
 version = "0.0.0"
 dependencies = [
  "erly-etf",
- "erly-node-tokio",
+ "erly-node-substrate",
  "erly-symbols",
  "thiserror",
- "tokio",
+]
+
+[[package]]
+name = "erly-pg-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-node-substrate",
+ "erly-node-tokio",
+ "erly-pg-host-core",
 ]
 
 [[package]]
