@@ -571,6 +571,65 @@ async fn demonitor_clears_name_targeted_by_pid_index() {
     );
 }
 
+/// Two watchers both monitor the same registered name (a common pattern --
+/// e.g. multiple supervisor children monitoring a shared service). When ONE
+/// watcher demonitors, the resolved-pid bucket must keep the OTHER watcher's
+/// ref intact; only the surviving entry should remain. Confirms the inner
+/// `retain` evicts by-ref rather than by-pid (the latter would clobber the
+/// whole bucket).
+#[tokio::test]
+async fn demonitor_with_sibling_monitor_keeps_sibling_ref() {
+    use erly_erldist::MonitorTarget;
+    use erly_node_tokio::MailboxOverflowPolicy;
+
+    let node = Node::new(test_config("erly-demon-sibling@127.0.0.1")).unwrap();
+    let opts = || MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    };
+
+    let (watcher_a, _wa_mb) = node.spawn_local(opts()).await;
+    let (watcher_b, _wb_mb) = node.spawn_local(opts()).await;
+    let target_name = erly_symbols::Atom::from_utf8(b"shared_service").unwrap();
+    let (_target_pid, _target_mb) = node
+        .spawn_local_named(target_name.clone(), opts())
+        .await
+        .expect("spawn_local_named succeeds");
+
+    let ref_a = node
+        .monitor(watcher_a.clone(), MonitorTarget::Name(target_name.clone()))
+        .await
+        .expect("monitor A succeeds");
+    let _ref_b = node
+        .monitor(watcher_b.clone(), MonitorTarget::Name(target_name))
+        .await
+        .expect("monitor B succeeds");
+
+    // Both monitors share the resolved-pid bucket; the index has ONE pid
+    // entry but two refs underneath.
+    assert_eq!(
+        node._test_monitor_registry_len().await,
+        2,
+        "two monitors recorded"
+    );
+
+    // Demonitor watcher A. Watcher B's ref must survive: the bucket retains
+    // its single resolved-pid entry, and the monitor_registry retains B's
+    // entry.
+    node.demonitor(watcher_a, ref_a).await.expect("demonitor A");
+
+    assert_eq!(
+        node._test_monitor_registry_len().await,
+        1,
+        "only B's monitor must remain after A's demonitor"
+    );
+    assert_eq!(
+        node._test_name_targeted_by_pid_len().await,
+        1,
+        "the resolved-pid bucket must remain populated for B"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Killed carries the sender pid
 // ---------------------------------------------------------------------------

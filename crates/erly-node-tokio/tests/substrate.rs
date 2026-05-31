@@ -134,7 +134,15 @@ async fn spawn_local_named_duplicate_rejection_does_not_leak() {
         let mut sub = node.substrate().await;
         NodeSubstrate::spawn_local_named(&mut sub, name.clone(), SpawnOptions::default())
     };
-    assert!(dup.is_err(), "duplicate spawn_local_named must fail");
+    // Through the substrate guard the error is the concrete `NodeError` (the
+    // guard's `Self::Error` is `NodeError`), so we can pin the variant.
+    assert!(
+        matches!(
+            dup,
+            Err(erly_node_tokio::NodeError::NameAlreadyRegistered { .. })
+        ),
+        "duplicate spawn_local_named must return NameAlreadyRegistered"
+    );
     assert_eq!(
         node._test_subscribed_pid_count().await,
         after_first,

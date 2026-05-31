@@ -120,6 +120,7 @@ fn spawn_local_named_rejects_undefined_name_without_leak() {
 
 #[test]
 fn spawn_local_named_duplicate_rejection_does_not_leak() {
+    use erly_node_blocking::NodeError;
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
     let name = atom("singleton");
 
@@ -128,7 +129,10 @@ fn spawn_local_named_duplicate_rejection_does_not_leak() {
     let after_first = node._test_subscribed_pid_count();
 
     let dup = node.spawn_local_named(name.clone(), mb_opts());
-    assert!(dup.is_err(), "duplicate spawn_local_named must fail");
+    assert!(
+        matches!(dup, Err(NodeError::NameAlreadyRegistered { .. })),
+        "duplicate spawn_local_named must return NameAlreadyRegistered"
+    );
     assert_eq!(
         node._test_subscribed_pid_count(),
         after_first,

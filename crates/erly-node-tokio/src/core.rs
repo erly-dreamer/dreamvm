@@ -985,6 +985,12 @@ impl NodeCore {
     /// monitor-then-demonitor on the same long-lived named process.
     pub(crate) fn demonitor(&mut self, _from: Pid, ref_: Ref) -> Result<(), NodeError> {
         self.named_target_node.remove(&ref_);
+        // The removed entry's target tells us whether the reverse index needs
+        // sweeping: pid-targeted monitors never enter `name_targeted_by_pid`,
+        // only the locally-resolved name-targeted form does (see
+        // `record_name_targeted_monitor`). The inner `refs.retain` evicts only
+        // the specific globally-unique ref; sibling refs in the same bucket
+        // (other watchers monitoring the same resolved pid by name) survive.
         if let Some(entry) = self.monitor_registry.remove(&ref_)
             && matches!(entry.target, MonitorTarget::Name(_))
         {
