@@ -107,34 +107,58 @@ Consumers: `erly-node-blocking` and `erly-node-tokio` each run
 `run_all` in their `tests/conformance.rs`; post-v0.5, DREAM runs
 the same battery against its own `NodeSubstrate` impl.
 
-### What the signal tier asserts
+### Coverage summary
 
-The eleven signal scenarios, each pinned to the OTP-faithful
-outcome:
+Each scenario function in `battery.rs` pins one OTP rule, cited to
+OTP source in its docstring. The two tables below list every
+currently-pinned rule by tier; "Source" cites the OTP file the rule
+is faithful to. **Deferred** below the tables names the rules the
+battery does not yet cover and the reason.
 
-- a monitor `DOWN` fires `DOWN(normal)` when the target completes
-  normally via `terminate_local`;
-- a monitor `DOWN` on a non-`kill` exit carries the exit reason;
-- a trapping process receives a non-`kill` exit as an
-  `{'EXIT', From, Reason}` message and survives;
-- `exit(Pid, normal)` to a non-trapping process is a no-op (the
-  target survives, its monitors fire no `DOWN`);
-- `exit(Pid, kill)` rewrites the down reason to `killed`;
-- `kill` is untrappable -- it terminates even a trapping process
-  (with the rewritten `killed` reason) rather than delivering an
-  `{'EXIT', From, kill}` message;
-- the forcing-function rule: a non-trapping process linked to one
-  that exits `normal` *survives* (`normal` does not propagate
-  through a link to a non-trapping process -- the exact drift
-  that shipped and was caught only by review);
-- a non-trapping linked process is killed by a non-`normal` exit,
-  carrying that reason (asserted through the mailbox, not via
-  liveness, since the substrates legitimately differ on when a
-  killed slot is reaped);
-- a trapping linked process receives the cascading exit as a
-  message and survives;
-- `unlink` stops exit propagation;
-- `demonitor` stops the `DOWN`.
+#### Identity tier (`run_identity`) -- observed through return values
+
+| Scenario | Rule | Source |
+| -------- | ---- | ------ |
+| `fresh_spawn_classifies_local_and_alive` | freshly spawned pid is local + alive | substrate contract |
+| `remote_pid_classifies_not_local_but_alive` | remote pid is not-local + reads alive (owning node authoritative) | substrate contract; matches `global:where/1` |
+| `stale_incarnation_classifies_not_local` | same-node-atom + different creation is not local | `external.c:3107` `dec_is_this_node` |
+| `register_whereis_unregister_round_trip` | register / whereis / unregister round-trip on a live pid | `register.c::erts_register_name` |
+| `terminate_local_marks_pid_dead` | `terminate_local` frees the slot; `is_process_alive` -> false | substrate contract |
+| `spawn_local_named_atomically_registers` | atomic named spawn registers and `whereis` resolves | substrate contract |
+| `register_undefined_name_fails` | `register(undefined, _)` -> error (OTP's "no name" sentinel) | `register.c::erts_register_name` |
+| `register_dead_pid_fails` | `register(_, dead_pid)` -> error | `register.c::erts_register_name` |
+| `register_pid_with_existing_name_fails` | a pid may hold at most one name | `register.c::erts_register_name` |
+| `register_non_local_pid_fails` | `register(_, foreign_pid)` -> error | `register.c::erts_register_name` |
+
+#### Signal tier (`run_signals`) -- observed through mailbox delivery
+
+| Scenario | Rule | Source |
+| -------- | ---- | ------ |
+| `monitor_down_on_terminate` | `terminate_local` fires `DOWN(normal)` to monitors | `erl_proc_sig_queue.c` monitor down on exit |
+| `monitor_down_on_exit` | a non-`kill` exit fires `DOWN(Reason)` carrying the reason | `erl_proc_sig_queue.c` |
+| `trap_exit_delivers_signal` | trapping process receives non-`kill` exit as `{'EXIT', From, Reason}` and survives | `erl_proc_sig_queue.c:4738-4769` |
+| `exit_normal_to_non_trapping_is_ignored` | `exit(Pid, normal)` to non-trapping is a no-op | `erlang.erl exit_signal/2`; `erl_proc_sig_queue.c:4758-4762` |
+| `exit_kill_rewrites_reason_to_killed` | `exit(Pid, kill)` rewrites DOWN reason to `killed` | `erl_proc_sig_queue.c:4767-4768` |
+| `kill_is_untrappable` | `kill` bypasses `trap_exit`; target gets `Killed { killed }` | `erl_proc_sig_queue.c:4740` |
+| `link_normal_does_not_propagate` | non-trapping linked process survives a `normal` exit through link | `erl_proc_sig_queue.c` (no `NORMAL_KILLS` flag) |
+| `link_nonnormal_kills` | non-trapping linked process is killed by a non-`normal` exit, carrying the reason | `erl_proc_sig_queue.c` |
+| `link_to_trapping_delivers_exit` | trapping linked process receives cascading exit as a message and survives | `erl_proc_sig_queue.c` |
+| `unlink_stops_propagation` | `unlink` stops exit propagation | `erl_proc_sig_queue.c` |
+| `demonitor_stops_down` | `demonitor` stops the `DOWN` | `erl_proc_sig_queue.c` |
+| `monitor_by_unregistered_name_fires_noproc` | `monitor(self, Name(unregistered))` fires immediate `DOWN(noproc)` | `bif.c` `monitor/2` BIF |
+| `monitor_by_registered_name_fires_down_on_target_exit` | `monitor(self, Name(registered))` fires `DOWN` with the reason on the resolved pid's exit | `bif.c` `monitor/2` BIF |
+| `demonitor_by_name_stops_down` | `demonitor` stops a name-resolved monitor | `bif.c` `demonitor/2` BIF |
+
+#### Deferred
+
+The signal tier does not yet cover `send` / `reply_gen_call` /
+`reply_spawn_request` round-trips. Engineering reason: the existing
+host-crate `cross_substrate` suites exercise these end-to-end against
+`StubSubstrate` via `EchoHost`, and the per-node `realotp.rs` suites
+exercise the wire side, so the round-trip is not flying blind --
+adding it to the battery is value-add rather than gap-closing. Will
+land when a substrate-level shared regression in one of those ops
+makes the case.
 
 ### `StubSubstrate` and `EchoHost`
 

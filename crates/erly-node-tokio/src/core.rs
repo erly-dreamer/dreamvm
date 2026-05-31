@@ -277,10 +277,15 @@ impl NodeCore {
     // -----------------------------------------------------------------------
 
     pub(crate) fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), NodeError> {
-        // OTP `erlang:register/2` (`bif.c` `register_2`) rejects with `badarg`
-        // for: a non-local pid, a dead pid (no live process), or a pid that
-        // already holds another name. Enforce all three before delegating to
+        // OTP `erlang:register/2` (`register.c::erts_register_name`) rejects
+        // with `badarg` for: `undefined` as the name (it is OTP's "no name"
+        // sentinel that `whereis/1` returns to signal absence); a non-local
+        // pid; a dead pid (no live process); or a pid that already holds
+        // another name. Enforce all four in OTP order before delegating to
         // the registry's name-collision check.
+        if name.as_str() == "undefined" {
+            return Err(NodeError::InvalidName);
+        }
         if !self.is_local_pid(&pid) {
             return Err(NodeError::PidNotLocal { pid });
         }

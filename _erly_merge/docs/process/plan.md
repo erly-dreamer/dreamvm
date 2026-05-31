@@ -40,27 +40,21 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** This session landed two large
-correctness chunks plus several smaller cleanups. The chunks:
-(1) the inbound MonitorP stale-named-monitor entries fix on both
-nodes, and (2) the substrate-API `monitor(from, Name(...))`
-3-bug class fix on both nodes. Sweeps: `monitor_target_to_term`
-lifted to `erly-node-substrate` (single home); the
-`add_inbound_named` / `record_inbound_named_monitor` methods
-renamed to drop the now-misleading "inbound" prefix; the
-substrate `register(name, pid)` API gained OTP-fidelity checks
-(`PidNotLocal` / `ProcessNotAlive` / `PidAlreadyRegistered`) and
-matching conformance scenarios; `Observed::Down` extended with a
-`DownTarget::{Pid, Name { name }}` structural-shape enum so the
-conformance battery now pins bug C cross-substrate (atoms are
-stable, pid identity stripped); the SPAWN_REQUEST inbound arm
-audited (no new bugs; `spawn_defer_timeout` deferred item
-unchanged); inbound `DistMessage::Link` record-defensively
-finding recorded in backlog; by-design entry for
-`MonitorRegistry` asymmetry; xtask MSRV PATH-assumption note;
-and the now-dead `SystemMessageHandler` name-routed fallback
-recorded in backlog for a future cleanup. Pull the next item
-into *Now* from `backlog.md` when work begins on it.
+**No active *Now* item.** This session shipped two large
+correctness chunks plus several rounds of follow-up sweeps. The
+latest sweep completed the OTP `register/2` rule set
+(`undefined`-name rejection added on both nodes + stub +
+conformance), fixed a latent `unregister_client_pid` gap that
+left stale `name->pid` entries (would have violated the new
+"registered => subscribed" invariant), refactored the
+`run_identity` register-rejection scenarios to scenario-per-
+function (matching the signal-tier style), polished `local_pid`
++ `subscribe` docstrings to flag the new requirement that pids
+must be subscribed before being registered, and gave the
+`erly-node-substrate-conformance` scope doc a complete coverage-
+summary table (24 pinned scenarios across both tiers, deferred
+items named). Pull the next item into *Now* from `backlog.md`
+when work begins on it.
 
 ## Up next
 
@@ -82,8 +76,48 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Substrate-tier monitor / register sweep + conformance battery
-extensions.** Followed on from the prior chunk's substrate-API
+**`register/2` rule-set completion + conformance battery
+refactor + docstring polish.** A focused follow-up sweep closing
+items the prior chunk surfaced:
+
+- Fourth OTP `register/2` rule landed on both nodes (`undefined`
+  atom name rejected: `NodeError::InvalidName`), mirrored in the
+  `StubSubstrate`, pinned by a new conformance scenario. The
+  rule set is now complete vs OTP `register.c::erts_register_name`.
+- Latent gap fixed: `NodeCore::unregister_client_pid` now calls
+  `named_processes.unregister_pid(pid)` before unsubscribing, so
+  the "registered => subscribed" invariant the prior chunk's
+  alive-check relies on holds across both teardown paths. The
+  bug was surfaced during the `SystemMessageHandler` dead-branch
+  audit (which itself turned out to be a no-op -- documentation
+  correction; the audit verified the fall-through is still
+  reachable for unregistered names, just not for the
+  registered-with-unsubscribed-pid case the prior fix closed).
+- `run_identity` refactored: the three register-rejection
+  scenarios I added inline last chunk now live as named
+  scenario-per-function entries, plus the new `undefined`-name
+  scenario, plus six pre-existing identity assertions also
+  extracted. The tier matches the signal-tier style. Total
+  10 identity scenarios + 14 signal scenarios = 24 pinned
+  rules.
+- Docstring polish on both nodes: `local_pid()` now points at
+  `spawn_local()` / `spawn_local_named()` as the preferred
+  atomic-spawn-and-subscribe entry, with a note that the
+  returned pid is unsubscribed and won't satisfy the OTP-fidelity
+  `register_name` alive-check until subscribed. `subscribe()`
+  docstrings now name both failure modes (foreign pid returns
+  `None`; second-subscribe overwrites the existing slot rather
+  than failing).
+- `erly-node-substrate-conformance` scope doc gained a complete
+  coverage-summary table (identity tier + signal tier, with OTP
+  source citations) plus an explicit "Deferred" section naming
+  the round-trip ops (`send` / `reply_gen_call` /
+  `reply_spawn_request`) the battery does not yet cover. Future
+  readers and DREAM consumers can see at a glance what's pinned
+  and what's not.
+
+**Prior chunk -- substrate-tier monitor / register sweep +
+conformance battery extensions.** Followed on from the
 monitor-by-name fix with a wider cleanup pass:
 
 - `monitor_target_to_term` is now a single function in

@@ -158,21 +158,32 @@ this doc becomes a graveyard.
     occurrences of `#[test]` (e.g. inside `/* ... */`) would still
     inflate. No instances currently in the tree; revisit if any test
     file gains a block-commented `#[test]` reference.
-  - *Node-level `SystemMessageHandler` fallback for name-routed sys
-    messages is now dead code.* Post the OTP-fidelity `register_name`
-    fix, the "registered name with no live mailbox" state is
-    unreachable through public API (register requires alive,
-    `terminate_local` unregisters as it unsubscribes). The dispatch
-    path that fell through to the node-level `SystemMessageHandler`
-    for that state can never fire on the name-routed branch; it can
-    still fire for pid-direct sys messages targeting unhosted pids
-    (a narrower-but-real case, exercised by
-    `unit.rs::system_message_suspend_replies_bare_ok`). Worth a
-    cleanup pass to either delete the unreachable branch or document
-    its remaining narrow purpose. Reference: `erly-node-blocking`
-    config `system_message_handler` field + the dispatch path on
-    inbound `Send`/`RegSend`. Deleted test:
-    `realotp.rs::system_message_handler_get_state`.
+  - *`SystemMessageHandler` fallback narrowed by the `register_name`
+    fix -- but no dead branch to delete.* Audit found this is a
+    documentation correction, not a code change. The
+    `dispatch_reg_send` fall-through to `dispatch_system_message`
+    handles two cases: unregistered name (still reachable) and
+    registered-but-unsubscribed name (was reachable pre-fix, gone
+    post-fix). Both go through the same `else` branch, so there is
+    no separate "now-dead" arm to delete. The `SystemMessageHandler`
+    remains reachable via three paths: pid-direct sys messages to
+    unsubscribed pids (exercised by
+    `unit.rs::system_message_suspend_replies_bare_ok`); name-routed
+    sys messages to unregistered names (untested but reachable code
+    path); and the now-unreachable third case the prior fix closed.
+    Deleted test: `realotp.rs::system_message_handler_get_state`.
+    No follow-up code action needed; this entry is documenting why
+    a previously-claimed cleanup is a no-op.
+  - *`unregister_client_pid` client_host teardown leaked a stale
+    name->pid mapping -- DONE.* `NodeCore::unregister_client_pid` now
+    calls `self.named_processes.unregister_pid(pid)` first so the
+    "registered => subscribed" invariant the OTP-fidelity `register_name`
+    fix relies on holds across both teardown paths
+    (`terminate_local` already did this; `client_host` teardown
+    reaches `unregister_client_pid` directly and previously left
+    the name entry pointing at the now-dead pid). Tokio has no
+    analogous path -- only `terminate_local` reaches teardown there,
+    and it already unregisters_pid first.
   - *Pre-existing: `register_name` does not reject the `undefined`
     atom.* OTP's `register/2` (`erts_register_name` in `register.c`)
     rejects four cases; today's chunk implements three of them

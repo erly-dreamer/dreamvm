@@ -47,9 +47,21 @@ fn trapping() -> SpawnOptions {
 /// [`StubSubstrate`](crate::StubSubstrate), whose signal ops are recorded
 /// no-ops but whose identity / registry table is faithful.
 pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
-    let s = subject.substrate();
+    fresh_spawn_classifies_local_and_alive(subject);
+    remote_pid_classifies_not_local_but_alive(subject);
+    stale_incarnation_classifies_not_local(subject);
+    register_whereis_unregister_round_trip(subject);
+    terminate_local_marks_pid_dead(subject);
+    spawn_local_named_atomically_registers(subject);
+    register_undefined_name_fails(subject);
+    register_dead_pid_fails(subject);
+    register_pid_with_existing_name_fails(subject);
+    register_non_local_pid_fails(subject);
+}
 
-    // A freshly spawned local pid classifies as local and reads as alive.
+/// A freshly spawned local pid classifies as local and reads as alive.
+fn fresh_spawn_classifies_local_and_alive<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
     let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
     assert!(
         s.is_local_pid(&pid),
@@ -59,16 +71,14 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
         s.is_process_alive(&pid),
         "a freshly spawned pid must be alive"
     );
+}
 
-    // Derive this substrate's own (node, creation) identity from the pid it just
-    // minted -- the trait exposes no node-name accessor, but a spawned pid
-    // carries it.
-    let own_node = pid.node().clone();
-    let own_creation = pid.creation();
-
-    // A pid on a deliberately-different node: not local, but reads as alive --
-    // the owning node is authoritative for remote liveness, so the substrate
-    // does not claim a remote process is dead (matching `global:where/1`).
+/// A pid on a deliberately-different node: not local, but reads as alive -- the
+/// owning node is authoritative for remote liveness, so the substrate does not
+/// claim a remote process is dead (matching `global:where/1`).
+fn remote_pid_classifies_not_local_but_alive<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let own_creation = own_creation_of(s);
     let remote = Pid::new(atom("remote_peer@elsewhere"), 1, 0, own_creation);
     assert!(
         !s.is_local_pid(&remote),
@@ -78,22 +88,32 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
         s.is_process_alive(&remote),
         "a remote pid reads as alive (owning node authoritative)"
     );
+}
 
-    // Same node atom, different incarnation (creation): a stale-incarnation pid
-    // is not local (OTP `node(Pid) =:= node()` plus the creation check).
+/// Same node atom, different incarnation (creation): a stale-incarnation pid is
+/// not local (OTP `node(Pid) =:= node()` plus the creation check).
+fn stale_incarnation_classifies_not_local<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (probe_pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn probe");
+    let own_node = probe_pid.node().clone();
+    let own_creation = probe_pid.creation();
     let stale = Pid::new(own_node, 7, 0, own_creation.wrapping_add(1));
     assert!(
         !s.is_local_pid(&stale),
         "a same-node-name pid from a different incarnation must not be local"
     );
+}
 
-    // register / whereis / unregister, keyed on the live spawned pid.
+/// `register` / `whereis` / `unregister` round-trip on a live spawned pid.
+fn register_whereis_unregister_round_trip<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
     let reg = atom("conformance_registered");
     s.register(reg.clone(), pid.clone())
         .expect("register the live pid");
     assert_eq!(
         s.whereis(&reg),
-        Some(pid.clone()),
+        Some(pid),
         "register + whereis must resolve the registered pid"
     );
     s.unregister(reg.clone()).expect("unregister");
@@ -101,18 +121,25 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
         s.whereis(&reg).is_none(),
         "whereis must return None after unregister"
     );
+}
 
-    // Terminate the spawned pid: it frees the process slot, so the pid is no
-    // longer alive.
+/// Terminating a spawned pid frees its process slot, so subsequent
+/// `is_process_alive` reads false.
+fn terminate_local_marks_pid_dead<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
     s.terminate_local(&pid);
     assert!(
         !s.is_process_alive(&pid),
         "a terminated local pid must no longer be alive"
     );
+}
 
-    // An atomic named spawn registers the name, resolvable via whereis.
+/// An atomic named spawn registers the name, resolvable via whereis.
+fn spawn_local_named_atomically_registers<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
     let named = atom("conformance_named");
-    let (named_pid, _mb2) = s
+    let (named_pid, _mb) = s
         .spawn_local_named(named.clone(), SpawnOptions::default())
         .expect("spawn_local_named");
     assert_eq!(
@@ -120,40 +147,71 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
         Some(named_pid),
         "spawn_local_named must atomically register the name"
     );
+}
 
-    // register/2 OTP-fidelity rejections (`bif.c` `register_2` -> `badarg`):
-    //
-    // 1. A dead pid cannot be registered.
+/// `register(undefined, _)` is rejected: OTP `register.c::erts_register_name`
+/// rejects the `undefined` atom specifically -- it is OTP's "no name"
+/// sentinel that `whereis/1` returns to signal absence.
+fn register_undefined_name_fails<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
+    assert!(
+        s.register(atom("undefined"), pid).is_err(),
+        "register(undefined, _) must fail (OTP register/2 rejects this atom)"
+    );
+}
+
+/// `register(_, dead_pid)` is rejected: OTP `register_2` requires the pid be
+/// alive.
+fn register_dead_pid_fails<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
     let (dead, dead_mb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn dead-pid candidate");
     drop(dead_mb);
     s.terminate_local(&dead);
     assert!(
-        s.register(atom("conformance_dead"), dead.clone()).is_err(),
+        s.register(atom("conformance_dead"), dead).is_err(),
         "register(name, dead_pid) must fail"
     );
+}
 
-    // 2. A pid that already holds a name cannot be re-registered under another
-    //    name. The first register stays in force.
+/// A pid that already holds a name cannot be re-registered under a second name.
+/// The first registration stays in force.
+fn register_pid_with_existing_name_fails<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
     let (one_pid, _one_mb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn one-name pid");
     s.register(atom("conformance_first"), one_pid.clone())
         .expect("first name");
     assert!(
-        s.register(atom("conformance_second"), one_pid.clone())
-            .is_err(),
+        s.register(atom("conformance_second"), one_pid).is_err(),
         "register(second, pid_that_already_has_first) must fail"
     );
+}
 
-    // 3. A non-local pid cannot be registered (`erlang:register/2` rejects a
-    //    pid that does not belong to this node).
+/// `register(_, foreign_pid)` is rejected: OTP `register_2` rejects a pid that
+/// does not belong to the local node.
+fn register_non_local_pid_fails<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let own_creation = own_creation_of(s);
     let foreign = Pid::new(atom("foreign@host"), 1, 0, own_creation);
     assert!(
         s.register(atom("conformance_foreign"), foreign).is_err(),
         "register(name, foreign_pid) must fail"
     );
+}
+
+/// Helper: derive the substrate's `creation` by spawning a throwaway local pid
+/// and reading the carrier creation off it. The trait exposes no node-creation
+/// accessor; this is the cheapest portable way for an identity-tier scenario to
+/// get it for foreign-pid construction.
+fn own_creation_of<S: NodeSubstrate>(s: &mut S) -> u32 {
+    let (probe, _mb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn probe for own_creation");
+    probe.creation()
 }
 
 /// Exit / link / monitor / terminate conformance, observed through mailbox

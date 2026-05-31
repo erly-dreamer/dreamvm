@@ -145,6 +145,19 @@ impl Node {
     // -----------------------------------------------------------------------
 
     /// Allocate a fresh local pid.
+    ///
+    /// The pid is **unsubscribed** -- no mailbox slot is created. Use
+    /// [`subscribe`] to attach a mailbox before exercising APIs that
+    /// require liveness (e.g. [`register_name`], which now rejects a
+    /// dead/unsubscribed pid per OTP `register/2`). For the common
+    /// "spawn a process with a mailbox" use case, prefer [`spawn_local`]
+    /// or [`spawn_local_named`], which atomically allocate the pid and
+    /// attach the mailbox.
+    ///
+    /// [`subscribe`]: Self::subscribe
+    /// [`register_name`]: Self::register_name
+    /// [`spawn_local`]: Self::spawn_local
+    /// [`spawn_local_named`]: Self::spawn_local_named
     pub async fn local_pid(&self) -> Pid {
         self.core.lock().await.local_pid()
     }
@@ -237,7 +250,13 @@ impl Node {
 
     /// Subscribe to messages for `pid` using the node's default overflow policy.
     ///
-    /// Returns `None` if `pid` was not allocated by this node (foreign pid).
+    /// `None` is returned in exactly one case: `pid` does not belong to this
+    /// node (different node atom or stale incarnation -- see
+    /// [`is_local_pid`]). A second subscribe on an already-subscribed pid
+    /// **overwrites** the existing mailbox slot rather than failing; the
+    /// prior `AsyncMailbox` handle becomes orphan.
+    ///
+    /// [`is_local_pid`]: Self::is_local_pid
     pub async fn subscribe(&self, pid: Pid) -> Option<AsyncMailbox> {
         self.core.lock().await.subscribe(pid)
     }

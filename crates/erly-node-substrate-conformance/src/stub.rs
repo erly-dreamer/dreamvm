@@ -25,6 +25,9 @@ use crate::{ConformanceSubject, Observed};
 pub enum StubError {
     /// A name was already registered to another pid.
     NameAlreadyRegistered(Atom),
+    /// Tried to register the `undefined` atom as a name (OTP `register.c`
+    /// `erts_register_name`); `undefined` is OTP's "no name" sentinel.
+    InvalidName,
     /// Tried to register a non-local pid (OTP `bif.c` `register_2`).
     PidNotLocal(Pid),
     /// Tried to register a pid that is not alive (OTP `bif.c` `register_2`).
@@ -45,6 +48,7 @@ impl fmt::Display for StubError {
             StubError::NameAlreadyRegistered(name) => {
                 write!(f, "name already registered: {}", name.as_str())
             }
+            StubError::InvalidName => write!(f, "'undefined' is not a valid registered name"),
             StubError::PidNotLocal(pid) => write!(f, "pid not local: {pid:?}"),
             StubError::ProcessNotAlive(pid) => write!(f, "pid not alive: {pid:?}"),
             StubError::PidAlreadyRegistered { pid, existing } => {
@@ -279,6 +283,9 @@ impl NodeSubstrate for StubSubstrate {
 
     fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
         // Mirror the Node siblings' OTP-fidelity `register/2` rules.
+        if name.as_str() == "undefined" {
+            return Err(StubError::InvalidName);
+        }
         if !self.is_local_pid(&pid) {
             return Err(StubError::PidNotLocal(pid));
         }

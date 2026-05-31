@@ -38,6 +38,13 @@ pub enum NodeError {
         pid: Pid,
     },
 
+    /// Attempted to `register_name` with `undefined` as the name. OTP
+    /// `erlang:register/2` rejects this atom specifically
+    /// (`register.c::erts_register_name`); `undefined` is OTP's "no name"
+    /// sentinel, returned by `whereis/1` to signal absence.
+    #[error("'undefined' is not a valid registered name")]
+    InvalidName,
+
     /// Attempted to register a name that is already taken.
     #[error("name already registered: {name} -> {current:?}")]
     NameAlreadyRegistered {

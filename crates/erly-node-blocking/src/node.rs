@@ -453,6 +453,19 @@ impl Node {
     }
 
     /// Allocate a fresh local pid from this node's process registry.
+    ///
+    /// The pid is **unsubscribed** -- no mailbox slot is created. Use
+    /// [`subscribe`] to attach a mailbox before exercising APIs that
+    /// require liveness (e.g. [`register_name`], which now rejects a
+    /// dead/unsubscribed pid per OTP `register/2`). For the common
+    /// "spawn a process with a mailbox" use case, prefer
+    /// [`spawn_local`] or [`spawn_local_named`], which atomically
+    /// allocate the pid and attach the mailbox.
+    ///
+    /// [`subscribe`]: Self::subscribe
+    /// [`register_name`]: Self::register_name
+    /// [`spawn_local`]: Self::spawn_local
+    /// [`spawn_local_named`]: Self::spawn_local_named
     pub fn local_pid(&mut self) -> Pid {
         self.core.borrow_mut().local_pid()
     }
@@ -535,14 +548,22 @@ impl Node {
 
     /// Subscribe to messages for `pid`, using the node's default overflow policy.
     ///
-    /// Returns `None` if `pid` was not allocated by this node (foreign pid).
+    /// `None` is returned in exactly one case: `pid` does not belong to this
+    /// node (different node atom or stale incarnation -- see
+    /// [`is_local_pid`]). A second subscribe on an already-subscribed pid
+    /// **overwrites** the existing mailbox slot rather than failing; the
+    /// prior `Mailbox` handle becomes orphan.
+    ///
+    /// [`is_local_pid`]: Self::is_local_pid
     pub fn subscribe(&mut self, pid: Pid) -> Option<Mailbox> {
         self.core.borrow_mut().subscribe(pid)
     }
 
     /// Subscribe to messages for `pid` with a specific overflow `policy`.
     ///
-    /// Returns `None` if `pid` was not allocated by this node (foreign pid).
+    /// `None` is returned in exactly one case: `pid` does not belong to this
+    /// node (different node atom or stale incarnation). A second subscribe
+    /// on an already-subscribed pid **overwrites** the existing mailbox slot.
     pub fn subscribe_with_policy(
         &mut self,
         pid: Pid,
@@ -799,10 +820,15 @@ impl NodeCore {
     }
 
     pub(crate) fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), NodeError> {
-        // OTP `erlang:register/2` (`bif.c` `register_2`) rejects with `badarg`
-        // for: a non-local pid, a dead pid (no live process), or a pid that
-        // already holds another name. Enforce all three before delegating to
+        // OTP `erlang:register/2` (`register.c::erts_register_name`) rejects
+        // with `badarg` for: `undefined` as the name (it is OTP's "no name"
+        // sentinel that `whereis/1` returns to signal absence); a non-local
+        // pid; a dead pid (no live process); or a pid that already holds
+        // another name. Enforce all four in OTP order before delegating to
         // the registry's name-collision check.
+        if name.as_str() == "undefined" {
+            return Err(NodeError::InvalidName);
+        }
         if !self.is_local_pid(&pid) {
             return Err(NodeError::PidNotLocal { pid });
         }
@@ -1510,6 +1536,14 @@ impl NodeCore {
     /// entries that could mis-fire if the pid were later reused, and remote
     /// peers never learned the process was gone.
     pub(crate) fn unregister_client_pid(&mut self, pid: &Pid) {
+        // Unregister any name the pid held first: the OTP-fidelity
+        // `register_name` check enforces "registered pid is alive
+        // (subscribed)", so leaving a registered-name -> dead-pid
+        // mapping would violate that invariant for any consumer that
+        // walks `whereis` afterwards. `terminate_local` already does
+        // this before calling here; the `client_host` teardown path
+        // reaches us directly and would otherwise leak the mapping.
+        self.named_processes.unregister_pid(pid);
         let normal = Term::Atom(Atom::from_utf8(b"normal").expect("normal is valid UTF-8"));
         self.propagate_exit_from_kill(pid, normal);
         for ref_ in self.monitor_registry.refs_for_source_pid(pid) {
