@@ -117,6 +117,10 @@ For named children (all strategies except `SimpleOneForOne`):
   validation). Bridge calls this before invoking the user closure.
 - `register_started_child(&mut S, ChildSpec, Pid) -> Result<usize, _>` --
   installs the monitor, appends the `ChildEntry`, emits `ChildStarted`.
+  **Atomic on monitor failure**: `substrate.monitor` runs BEFORE mutating
+  `self.children` / `self.monitor_map`, so a `Substrate(E)` error leaves
+  the supervisor in its pre-call state. (The shipped substrate impls are
+  infallible here; the atomicity matters for foreign substrates.)
 
 For dynamic children (`SimpleOneForOne`):
 
@@ -145,10 +149,14 @@ while let Some(idx) = host.next_pending_start() {
   starter lookup.
 - `child_count() -> usize` -- upper bound on a valid child index.
 - `apply_start_result(&mut S, idx, Result<Pid, _>) -> Result<(), _>` -- on
-  `Ok(pid)`: install pid, monitor, emit `ChildStarted` or `ChildRestarted`.
-  On `Err`: emit `ChildStartError` + `RestartRetryScheduled`, set
-  `restarting`, clear the rest of the queue (OTP `start_children`
-  stop-at-first-failure, `supervisor.erl:1550-1561`).
+  `Ok(pid)`: install pid, monitor, emit `ChildRestarted`. **Atomic on
+  monitor failure**: `substrate.monitor` runs BEFORE mutating
+  `self.children` / `self.monitor_map`, so a `Substrate(E)` error leaves
+  the child entry in its pre-call state (typically pid=None, restarting
+  flag preserved -- if the call was from a `drive_retries` retry, the
+  retry can re-attempt cleanly). On `Err`: emit `ChildStartError` +
+  `RestartRetryScheduled`, set `restarting`, clear the rest of the queue
+  (OTP `start_children` stop-at-first-failure, `supervisor.erl:1550-1561`).
 
 #### Event handling
 

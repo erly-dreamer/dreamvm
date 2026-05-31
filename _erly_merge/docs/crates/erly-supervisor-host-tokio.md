@@ -26,10 +26,14 @@ release-readiness pass -- not here.
   an async `StartFn` closure
   (`Arc<dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<Pid, _>>>`).
 - A **`SupervisorHost`** wrapper that stores each child's `start_fn` in a
-  `HashMap` keyed by spec id (plus a `dynamic_starter` slot for
-  `SimpleOneForOne`). After every core operation that may queue starts, the
-  wrapper drains `next_pending_start`, awaits the right closure, and feeds the
-  result back via `apply_start_result`.
+  `HashMap` keyed by spec id (plus a `dynamic_spec` slot holding the shared
+  `(metadata, start_fn)` pair for `SimpleOneForOne`, set once at
+  construction via `with_node_dynamic`). After every core operation that may
+  queue starts, the wrapper drains `next_pending_start`, awaits the right
+  closure, and feeds the result back via `apply_start_result`, then
+  reconciles the starters map against `core.which_children()` so entries
+  left by removed children (Temporary exits, group-restart temp drops,
+  terminate_child completion) do not leak.
 - **Async drive helpers** -- `handle_mailbox_event`, `terminate_child`, and
   `drive_pending` -- that own the `AsyncMailbox::recv` await and the shutdown
   deadline clock so tokio consumers see `terminate_child` return only once the

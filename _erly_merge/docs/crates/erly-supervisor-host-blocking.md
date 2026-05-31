@@ -27,7 +27,10 @@ release-readiness pass -- not here.
   `(metadata, start_fn)` pair for `SimpleOneForOne`, set once at
   construction via `with_substrate_dynamic`). After every core operation
   that may queue starts, the wrapper drains `next_pending_start`, invokes
-  the right closure, and feeds the result back via `apply_start_result`.
+  the right closure, and feeds the result back via `apply_start_result`,
+  then reconciles the starters map against `core.which_children()` so
+  entries left by removed children (Temporary exits, group-restart temp
+  drops, terminate_child completion) do not leak.
 - For the concrete `S = Node`: **synchronous shutdown ergonomics** --
   `terminate_child`, `handle_mailbox_event`, and a private `drive_pending`
   pump that owns the `Mailbox::recv` wait and the shutdown deadline clock so

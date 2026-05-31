@@ -312,6 +312,14 @@ impl<M> SupervisorHost<M> {
     where
         S: NodeSubstrate<Mailbox = M>,
     {
+        // Acquire the monitor BEFORE mutating self.children: a
+        // substrate.monitor failure must leave the supervisor in its
+        // pre-call state (no half-registered child). The shipped substrate
+        // impls (erly-node-blocking, erly-node-tokio) are infallible here;
+        // the atomicity matters for foreign substrates (DREAM, stubs).
+        let ref_ = substrate
+            .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
+            .map_err(SupervisorHostError::Substrate)?;
         let id = spec.id.clone();
         let idx = self.children.len();
         self.children.push(ChildEntry {
@@ -319,7 +327,7 @@ impl<M> SupervisorHost<M> {
             pid: Some(pid.clone()),
             restarting: false,
         });
-        self.set_monitor(substrate, idx)?;
+        self.monitor_map.insert(ref_, idx);
         self.events.push(SupervisorEvent::ChildStarted { id, pid });
         Ok(idx)
     }
@@ -526,11 +534,17 @@ impl<M> SupervisorHost<M> {
         let id = self.children[idx].spec.id.clone();
         match result {
             Ok(pid) => {
-                self.children[idx].pid = Some(pid.clone());
-                self.children[idx].restarting = false;
+                // Acquire the monitor BEFORE mutating self.children: a
+                // substrate.monitor failure must leave the child entry in
+                // its pre-call state (pid=None, restarting flag preserved)
+                // so a subsequent drive_retries can re-attempt cleanly.
+                // The shipped substrate impls are infallible here; the
+                // atomicity matters for foreign substrates.
                 let ref_ = substrate
                     .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
                     .map_err(SupervisorHostError::Substrate)?;
+                self.children[idx].pid = Some(pid.clone());
+                self.children[idx].restarting = false;
                 self.monitor_map.insert(ref_, idx);
                 self.events
                     .push(SupervisorEvent::ChildRestarted { id, pid });
@@ -733,20 +747,6 @@ impl<M> SupervisorHost<M> {
                 .enumerate()
                 .any(|(i, e)| i != idx && e.spec.significant && e.pid.is_some()),
         }
-    }
-
-    /// Establish a monitor from `self_pid` to the child at `idx`.
-    fn set_monitor<S>(&mut self, substrate: &mut S, idx: usize) -> Result<(), SubErr<S>>
-    where
-        S: NodeSubstrate<Mailbox = M>,
-    {
-        if let Some(pid) = self.children[idx].pid.clone() {
-            let ref_ = substrate
-                .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))
-                .map_err(SupervisorHostError::Substrate)?;
-            self.monitor_map.insert(ref_, idx);
-        }
-        Ok(())
     }
 
     /// Remove a child entry at `idx`, updating the monitor map for all entries

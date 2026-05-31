@@ -310,9 +310,20 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
         let id = core_spec.id.clone();
         let start_fn = spec.start_fn;
         let pid = invoke_starter::<S>(&start_fn, substrate, &id)?;
+        // Register with core BEFORE stashing the starter so a failure does
+        // not leave a stale starter entry. On `register_started_child`
+        // failure (substrate.monitor errored -- foreign-substrate only, the
+        // shipped nodes are infallible), terminate the just-spawned pid so
+        // it does not linger as a substrate-side orphan; the user never
+        // sees it (start_child returns the error, no pid).
+        if let Err(e) = self
+            .core
+            .register_started_child(substrate, core_spec, pid.clone())
+        {
+            substrate.terminate_local(&pid);
+            return Err(e);
+        }
         self.starters.insert(id, start_fn);
-        self.core
-            .register_started_child(substrate, core_spec, pid.clone())?;
         self.drain_pending_starts(substrate)?;
         Ok(pid)
     }
@@ -381,9 +392,10 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     }
 
     /// Drain core's pending-start queue, invoking each starter and feeding the
-    /// pid result back. Called after every core operation that might queue
-    /// starts (`handle_event`, `drive_retries`, the post-register completion
-    /// path on initial start_child).
+    /// pid result back, then reconcile the starters map against core's
+    /// current child set. Called after every core operation that might queue
+    /// starts or remove children (`handle_event`, `request_terminate_child`,
+    /// `drive_retries`, the post-register path on initial start_child).
     fn drain_pending_starts(&mut self, substrate: &mut S) -> Result<(), SubErr<S>> {
         while let Some(idx) = self.core.next_pending_start() {
             let id = self.core.spec_at(idx).id.clone();
@@ -396,7 +408,29 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
                 .unwrap_or_else(|| panic!("no starter for restart of child '{id}'"));
             self.core.apply_start_result(substrate, idx, result)?;
         }
+        self.reconcile_starters();
         Ok(())
+    }
+
+    /// Drop starter entries whose child id no longer appears in core.
+    ///
+    /// Without this, the `starters` map grows monotonically with the
+    /// lifetime count of removed `Temporary` children (each exit leaves a
+    /// stale entry). The id is gone from core so the entry is never looked
+    /// up again -- not a correctness bug, but a real memory leak in
+    /// long-running supervisors with many transient temps. Called after
+    /// every `drain_pending_starts` (which itself runs at the end of every
+    /// op that may have removed children). O(N) per call; N is the live
+    /// child count, typically small. No-op for `SimpleOneForOne` (the
+    /// shared `dynamic_spec` is not in this map).
+    fn reconcile_starters(&mut self) {
+        if self.core.strategy() == RestartStrategy::SimpleOneForOne {
+            return;
+        }
+        let live_ids: std::collections::HashSet<Atom> = (0..self.core.child_count())
+            .map(|i| self.core.spec_at(i).id.clone())
+            .collect();
+        self.starters.retain(|id, _| live_ids.contains(id));
     }
 
     /// Resolve the starter closure to use for a given child id.
@@ -483,6 +517,11 @@ impl SupervisorHost<Node> {
             let _ = self.core.handle_event(node, event);
         }
         while self.core.next_pending_start().is_some() {}
+        // No `reconcile_starters` call here: the supervisor is dying and
+        // the struct drops immediately after `SupervisorTerminated` returns,
+        // freeing the starters map along with everything else. (The
+        // contract differs from `drain_pending_starts`, which always
+        // reconciles -- intentional.)
     }
 
     /// Pump the supervisor's own mailbox until no termination is in flight and
