@@ -33,7 +33,7 @@
 %%   local_members_csv -- same shape, get_local_members on B (should be empty:
 %%                        A's members are remote to B).
 %%
-%% The Rust oracle test (crates/erly-pg-host-tokio/tests/oracle.rs) decodes
+%% The Rust oracle test (crates/erly-pg-host-core/tests/oracle.rs) decodes
 %% the captured terms with erly-etf, feeds them through PgHost's state
 %% machine, and asserts PgHost's overlay view matches the captured OTP-B view.
 %%

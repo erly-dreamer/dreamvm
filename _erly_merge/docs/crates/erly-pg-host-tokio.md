@@ -1,11 +1,12 @@
 # erly-pg-host-tokio
 
-**Status:** ready candidate. Thin tokio-runtime bridge over `erly-pg-host-core`.
-See `docs/crates/erly-pg-host-core.md` for the full behaviour, scope, and
-design notes.
+Status: ready
+Release: v0.1
+Layer: 8
 
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here.
+Thin tokio-runtime bridge over `erly-pg-host-core`. See
+`docs/crates/erly-pg-host-core.md` for the full behaviour, scope, and design
+notes.
 
 **Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-pg-host-core` (8), `erly-node-tokio` (7), and `erly-node-substrate` (6).
@@ -50,17 +51,6 @@ shape, so neither `MailboxEvent` carries it.
   `NodeEvent::PeerConnected` and `NodeEvent::PeerDisconnected`. Feed into
   `handle_node_event`.
 
-**Drive-loop hazard.** `take_pending_events` is a non-blocking drain and the
-node exposes no awaitable "node event ready" signal, so a loop that `await`s
-`host.mailbox().recv()` between drains starves `NodeEvent` processing whenever
-the mailbox is quiet -- a stable-membership scope exchanges no protocol
-traffic, so a `PeerDisconnected` then goes unprocessed indefinitely (stale
-overlay members). Bound the mailbox wait with a tick
-(`tokio::time::timeout(tick, host.mailbox().recv())`) so the `NodeEvent` drain
-runs on every iteration; see the crate-doc drive-loop sketch. The `tick`
-workaround disappears once the node grows an awaitable node-event primitive
-(backlog).
-
 `erly-node-tokio`'s `MailboxEvent` has **no** peer-lifecycle variants, so a
 dedicated `handle_node_event` is required. It maps:
 
@@ -85,6 +75,46 @@ host does not use exit signals.
 Everything in `erly-pg-host-core`'s Out of scope section applies here.
 Design, protocol, and group-membership logic all live in `-core`; this crate
 contributes only the tokio-node type wiring and the mailbox/node-event split.
+
+### Out of domain
+
+Inherits `erly-pg-host-core`'s out-of-domain entries: `which_local_groups`,
+pg2, and task ownership.
+
+### Deferred (with engineering reason)
+
+Inherits `erly-pg-host-core`'s deferred entries: outbound `MonitorP` and the
+live DREAM<->OTP interop test.
+
+## Runtime stance
+
+Tokio-runtime bridge. Per-call `Node::substrate().await` acquires the substrate
+guard for dispatch.
+
+## Performance budget
+
+Inherits `erly-pg-host-core`'s budget -- O(n) over the local membership;
+cold-path workload; deferred benchmarks per ADR 0015.
+
+## Definition of done
+
+v0.1 ships:
+
+- `PgHost` type alias over `erly_pg_host_core::PgHost<erly_node_tokio::AsyncMailbox>`.
+- Async `handle_mailbox_event`, `handle_node_event`, `enable_peer_broadcast`.
+- Re-exports of `PgHostError`, `GroupDelta`, `PeerMessage`, `PeerVersion`,
+  `decode_peer_message`.
+- Bridge integration tests in `tests/bridge.rs` against a real
+  `erly-node-tokio` node.
+
+## Open questions
+
+None. The drive-loop tick workaround noted in earlier drafts of this doc --
+bounding `mailbox().recv().await` with a tick to ensure `NodeEvent` draining
+when the mailbox is quiet -- was resolved by the `pending_events_notified()`
+work landed for the tokio node. The awaitable node-event signal is available;
+consumers select on `mailbox().recv()` and `node.pending_events_notified()`
+without a polling tick.
 
 ## Test coverage
 

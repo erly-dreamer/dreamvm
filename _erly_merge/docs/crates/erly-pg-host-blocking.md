@@ -1,11 +1,12 @@
 # erly-pg-host-blocking
 
-**Status:** ready candidate. Thin blocking-runtime bridge over
-`erly-pg-host-core`. See `docs/crates/erly-pg-host-core.md` for the full
-behaviour, scope, and design notes.
+Status: ready
+Release: v0.1
+Layer: 8
 
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here.
+Thin blocking-runtime bridge over `erly-pg-host-core`. See
+`docs/crates/erly-pg-host-core.md` for the full behaviour, scope, and design
+notes.
 
 **Layer:** 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 `erly-pg-host-core` (8) and `erly-node-blocking` (7); also depends on
@@ -75,6 +76,42 @@ peer connect/disconnect in the `Vec<NodeEvent>` returned by `Node::poll`
 Everything in `erly-pg-host-core`'s Out of scope section applies here.
 Design, protocol, and group-membership logic all live in `-core`; this crate
 contributes only the blocking-node type wiring.
+
+### Out of domain
+
+Inherits `erly-pg-host-core`'s out-of-domain entries: `which_local_groups`,
+pg2, and task ownership.
+
+### Deferred (with engineering reason)
+
+Inherits `erly-pg-host-core`'s deferred entries: outbound `MonitorP` and the
+live DREAM<->OTP interop test.
+
+## Runtime stance
+
+Blocking bridge. Pairs with `erly-node-blocking` (and any other `NodeSubstrate`
+impl). No async.
+
+## Performance budget
+
+Inherits `erly-pg-host-core`'s budget -- O(n) over the local membership;
+cold-path workload; deferred benchmarks per ADR 0015.
+
+## Definition of done
+
+v0.1 ships:
+
+- `PgHost` type alias over `erly_pg_host_core::PgHost<erly_node_blocking::Mailbox>`.
+- `handle_mailbox_event`, `handle_node_event`, `enable_peer_broadcast` free
+  functions.
+- Re-exports of `PgHostError`, `GroupDelta`, `PeerMessage`, `PeerVersion`,
+  `decode_peer_message`.
+- Bridge integration tests in `tests/membership.rs` against a real
+  `erly-node-blocking` node.
+
+## Open questions
+
+None.
 
 ## Test coverage
 

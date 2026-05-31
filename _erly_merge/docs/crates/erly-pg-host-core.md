@@ -1,17 +1,13 @@
 # erly-pg-host-core
 
-**Status:** ready candidate. The runtime-neutral, substrate-generic core of
-the `erly-pg-host` family: a `pg` scope host that tracks local process-group
-memberships, monitors member pids, and runs the full OTP `data_publisher`
-peer-broadcast protocol over any `NodeSubstrate`.
+Status: ready
+Release: v0.1
+Layer: 8
 
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here. Status stays `ready candidate` until that
-walk lands.
-
-**Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
-ADR 0034); depends additionally on `erly-symbols` (layer 1) and `erly-etf`
-(layer 2). **Never bound to a concrete `erly-node`.**
+The runtime-neutral, substrate-generic core of the `erly-pg-host`
+family: a `pg` scope host that tracks local process-group
+memberships, monitors member pids, and runs the full OTP
+`data_publisher` peer-broadcast protocol over any `NodeSubstrate`.
 
 **Dependencies:** `erly-node-substrate` (the `NodeSubstrate` seam -- this host
 is generic over the substrate, never bound to a concrete `erly-node`; ADR
@@ -23,6 +19,20 @@ wire codec). `thiserror` for the error derive.
 host (our version, matching OTP 29's `pg:version/0 = 1`) speaks the
 `data_publisher` form to v1 peers and the legacy `sync`/`join`/`leave` form to
 v0 (OTP 23-28) peers. See the Protocol section for the full state machine.
+
+## What this crate is
+
+`PgHost<M>` registers a local pid, tracks process-group memberships, monitors
+member pids for automatic departure detection, and -- after
+`enable_peer_broadcast` -- participates in the cross-node pg overlay. It
+implements the full OTP `data_publisher` peer-broadcast protocol: discover /
+`local_data` / `update` exchange, version negotiation (v0/v1), per-node remote
+membership view, and peer-disconnect-driven removal.
+
+A host stays single-node (`get_members == get_local_members`) until
+`enable_peer_broadcast` is called. After that, `SubstrateEvent::NodeUp` drives
+auto-discovery of newly connected peers; `SubstrateEvent::NodeDown` drives
+removal of a departing peer's entire contribution.
 
 ## Why a `-core` crate (the family split)
 
@@ -64,20 +74,6 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
    table (ADR 0034). It must consume the host machinery *without* pulling in
    `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic crate
    satisfies that.
-
-## What this crate is
-
-`PgHost<M>` registers a local pid, tracks process-group memberships, monitors
-member pids for automatic departure detection, and -- after
-`enable_peer_broadcast` -- participates in the cross-node pg overlay. It
-implements the full OTP `data_publisher` peer-broadcast protocol: discover /
-`local_data` / `update` exchange, version negotiation (v0/v1), per-node remote
-membership view, and peer-disconnect-driven removal.
-
-A host stays single-node (`get_members == get_local_members`) until
-`enable_peer_broadcast` is called. After that, `SubstrateEvent::NodeUp` drives
-auto-discovery of newly connected peers; `SubstrateEvent::NodeDown` drives
-removal of a departing peer's entire contribution.
 
 ## Scope
 
@@ -155,26 +151,30 @@ removal of a departing peer's entire contribution.
   `PeerPidNotRemote { pid: Pid }` (malformed peer pid; typed error, never
   coerced).
 
-### Out of scope
+## Out of scope
 
-- **`which_local_groups`** (out-of-domain): marked `-doc false` / `@private`
-  in `pg.erl` lines 416-426. OTP treats it as an internal API. `which_groups`
-  covers the public surface.
-- **pg2 (legacy) protocol** (out-of-domain): removed in OTP 24.
-- **Task ownership** (out-of-domain): consumers drive from their own task or
-  thread. `PgHost` owns no executor.
-- **Outbound remote `MonitorP` / `DemonitorP` wire-send** (deferred at the
-  node tier, not this crate): the `NodeSubstrate` seam excludes
-  `monitor_named`; cross-node registered-name monitoring is the distribution
-  layer's concern. Peer lifecycle arrives via `SubstrateEvent::NodeUp` /
-  `NodeDown` instead. When the node tier wires outbound `MonitorP`, peer-scope-
-  process exit *without* nodedown would also remove the peer; the host already
-  routes the resulting `MonitorDown` through `handle_peer_disconnected`, so no
-  host change is needed when that lands.
-- **Live DREAM<->OTP pg integration test** (deferred; needs an OTP-interop
-  harness that does not exist yet): the protocol wire form is pinned against
-  OTP source via the differential oracle (`tests/oracle.rs`, captured from a
-  real two-node OTP run by `xtask/oracles/pg-host/probe.erl`) plus the
+### Out of domain
+
+- **`which_local_groups`**: marked `-doc false` / `@private` in `pg.erl` lines
+  416-426. OTP treats it as an internal API. `which_groups` covers the public
+  surface.
+- **pg2 (legacy) protocol**: removed in OTP 24.
+- **Task ownership**: consumers drive from their own task or thread. `PgHost`
+  owns no executor.
+
+### Deferred (with engineering reason)
+
+- **Outbound remote `MonitorP` / `DemonitorP` wire-send**: the `NodeSubstrate`
+  seam excludes `monitor_named`; cross-node registered-name monitoring is the
+  distribution layer's concern. Peer lifecycle arrives via
+  `SubstrateEvent::NodeUp` / `NodeDown` instead. When the node tier wires
+  outbound `MonitorP`, peer-scope-process exit *without* nodedown would also
+  remove the peer; the host already routes the resulting `MonitorDown` through
+  `handle_peer_disconnected`, so no host change is needed when that lands.
+  Deferred at the node tier, not this crate.
+- **Live DREAM<->OTP pg integration test**: the protocol wire form is pinned
+  against OTP source via the differential oracle (`tests/oracle.rs`, captured
+  from a real two-node OTP run by `xtask/oracles/pg-host/probe.erl`) plus the
   `protocol` module's encode/decode round-trip unit tests. What is not yet
   covered is a live end-to-end test where a real C-BEAM node connects to a
   `PgHost`-driven node and exercises pg membership over the wire. That requires
@@ -183,7 +183,50 @@ removal of a departing peer's entire contribution.
   Deferred to a future interop-harness milestone. The encode round-trip + the
   OTP-source-derived oracle are sufficient to pin the wire shape in the
   meantime.
+
+### Also out of scope
+
 - **Salsa** (ADR 0003).
+
+## Runtime stance
+
+Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034).
+
+## Performance budget
+
+- **Workload:** small scope tables (tens of groups, tens of members per group).
+- **Budget:** `O(n)` over group or member count for all paths. No benchmark
+  required pre-v0.1. "Don't be embarrassing" at cold paths.
+- Deferred benchmarks per ADR 0015 (trigger: profiling shows host dispatch on
+  a measured-hot path).
+
+## Definition of done
+
+v0.1 ships:
+
+- Full `protocol::*` surface: `PeerVersion`, `GroupDelta`, `PeerMessage`,
+  `decode_peer_message`, `encode_*`.
+- `PgHost<M>` and `PgHostError<E>` public API as declared in Scope above.
+- OTP 29 `data_publisher` peer-broadcast state machine, including
+  `enable_peer_broadcast`, `handle_event`, `handle_peer_message`,
+  `handle_peer_disconnected`.
+- ADR 0008 differential oracle in `tests/oracle.rs`, OTP 29 capture pinned in
+  `tests/fixtures/pg_host_oracle.toml`, generated by
+  `xtask gen-pg-host-oracle`.
+- Cross-substrate suite over `StubSubstrate` (no concrete-Node dependency in
+  tests): `tests/membership.rs`, `tests/subscriptions.rs`,
+  `tests/peer_broadcast.rs`.
+- Inline protocol encode-side tests in `src/protocol.rs`.
+
+## Open questions
+
+- **Benchmarks** (deferred per ADR 0015): trigger is profiling showing host
+  dispatch on a measured-hot path. Not a v0.1 blocker.
+- **Live DREAM<->OTP interop harness** (deferred): a real C-BEAM node
+  connecting to a `PgHost`-driven node. Trigger is the OTP-as-client interop
+  harness landing. The ADR 0008 oracle covers the wire shape in the interim --
+  this is explicitly different from file-host and supervisor-host, which do not
+  yet have a committed oracle. The pg-host oracle is already built and shipped.
 
 ## Design notes
 
@@ -356,14 +399,6 @@ does not match the substrate's `is_local_pid` check (matching OTP
 their concrete event types to `SubstrateEvent` and dispatch. See the bridge
 crate docs for the full drive-loop sketches.
 
-## Performance budget
-
-- **Workload:** small scope tables (tens of groups, tens of members per group).
-- **Budget:** `O(n)` over group or member count for all paths. No benchmark
-  required pre-v0.1. "Don't be embarrassing" at cold paths.
-- Deferred benchmarks per ADR 0015 (trigger: profiling shows host dispatch on
-  a measured-hot path).
-
 ## Test strategy
 
 - **`erly-pg-host-core/tests/membership.rs`** (16 tests): drive `PgHost`
@@ -377,7 +412,7 @@ crate docs for the full drive-loop sketches.
   remote members), `join_many` batched notification, `leave_many` batched
   notification, monitor-down notification, `demonitor` halt.
 
-- **`erly-pg-host-core/tests/peer_broadcast.rs`** (15 tests): peer-broadcast
+- **`erly-pg-host-core/tests/peer_broadcast.rs`** (14 tests): peer-broadcast
   state machine and codec. Covers v1/v0 decode, legacy `sync`/`join`/`leave`
   normalisation, `local_data` populating the remote view, `update` incremental
   delta, disconnect-race guard (unknown peer), multi-peer overlay merge,
