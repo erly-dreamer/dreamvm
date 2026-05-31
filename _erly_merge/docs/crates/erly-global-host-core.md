@@ -1,13 +1,21 @@
 # erly-global-host-core
 
-**Status:** ready candidate. The runtime-neutral, substrate-generic core of
-the `erly-global-host` family: a local `global` name registry that gates
-register / lookup / send on OTP `global:where/1` liveness and routes a
-`send` by local/remote classification over any `NodeSubstrate`.
+Status: ready
+Release: v0.1
+Layer: 8
 
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here. Status stays `ready candidate` until that
-walk lands.
+## What this crate is
+
+The runtime-neutral, substrate-generic core of the `erly-global-host`
+family: a local `global` name registry that gates register / lookup /
+send on OTP `global:where/1` liveness and routes a `send` by
+local/remote classification over any `NodeSubstrate`.
+
+`GlobalHost` maintains a local name-to-pid registry in the style of OTP's
+`global` module. It is a pure registry: it owns no pid, no mailbox, and no
+self state beyond the name -> pid map. The substrate is passed per operation
+that needs it (`register_name`, `whereis_name`, `send`); `unregister_name`
+and the registry-inspection queries do not.
 
 **Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
 ADR 0034); depends additionally on `erly-symbols` (layer 1) and `erly-etf`
@@ -43,14 +51,6 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
 2. **DREAM consumes `-core` directly.** A BYO cooperative scheduler that
    implements `NodeSubstrate` links this crate directly, without pulling in
    `erly-node-blocking` or `erly-node-tokio`.
-
-## What this crate is
-
-`GlobalHost` maintains a local name-to-pid registry in the style of OTP's
-`global` module. It is a pure registry: it owns no pid, no mailbox, and no
-self state beyond the name -> pid map. The substrate is passed per operation
-that needs it (`register_name`, `whereis_name`, `send`); `unregister_name`
-and the registry-inspection queries do not.
 
 ## Surface
 
@@ -104,37 +104,44 @@ and the registry-inspection queries do not.
 
 ### Out of scope
 
-- **Cluster-wide lock-set protocol** (deferred; engineering-bounded): the
-  full OTP `global` protocol maintains cluster-wide consistency via a
-  distributed lock-set (`new_nodes`, `lock_set`, `async_del_name`,
-  `async_del_lock`) with name-collision resolution. Implementing this
-  requires: (a) `NodeEvent` extensions to expose `GlobalProtocol` phase
-  data to the host, (b) per-node name-list exchange and collision
-  detection, (c) the lock-set quorum logic (`global.erl:1148-1200`), and
-  (d) version negotiation across OTP 23-29 (the `global` protocol changed
-  in OTP 23 with `Names_ext` and again in OTP 25 with `data_publisher`).
-  Engineering cost is substantial. Trigger: a consumer that needs
-  cluster-wide name registration from a Rust-side `global` participant.
-- **`global:register_name/3` with resolve function** (deferred): OTP allows
-  a custom conflict-resolution function. Not available at v0.1 (local-only,
-  no conflicts to resolve).
-- **`global:trans/3,4`** (deferred): the `trans` global lock primitive.
-  Requires the lock-set protocol above.
-- **Monitor-based departure detection** (deferred; follows from cluster
-  deferral): OTP's `global` monitors registered processes and *eagerly*
-  unregisters them on exit. The local-only surface does not monitor
-  processes, so a dead pid's entry is not eagerly removed. It is, however,
-  handled *lazily* on the read/write paths exactly as OTP's `where/1` does:
-  `whereis_name`/`send` skip a dead local pid (return `None` /
-  `NotRegistered`), and `register_name` overwrites a name held by a dead
-  local pid. The remaining gap versus OTP is purely the eager cleanup
+#### Deferred (with engineering reason)
+
+- **Cluster-wide lock-set protocol**: the full OTP `global` protocol
+  maintains cluster-wide consistency via a distributed lock-set
+  (`new_nodes`, `lock_set`, `async_del_name`, `async_del_lock`) with
+  name-collision resolution. Implementing this requires: (a) `NodeEvent`
+  extensions to expose `GlobalProtocol` phase data to the host, (b)
+  per-node name-list exchange and collision detection, (c) the lock-set
+  quorum logic (`global.erl:1148-1200`), and (d) version negotiation across
+  OTP 23-29 (the `global` protocol changed in OTP 23 with `Names_ext` and
+  again in OTP 25 with `data_publisher`). Engineering cost is substantial.
+  Trigger: a consumer that needs cluster-wide name registration from a
+  Rust-side `global` participant.
+- **`global:register_name/3` with resolve function**: OTP allows a custom
+  conflict-resolution function. Not available at v0.1 (local-only, no
+  conflicts to resolve). Trigger: cluster-wide lock-set protocol lands
+  (conflict resolution is only meaningful with cluster-wide state).
+- **`global:trans/3,4`**: the `trans` global lock primitive. Requires the
+  lock-set protocol above.
+- **Monitor-based departure detection**: OTP's `global` monitors registered
+  processes and *eagerly* unregisters them on exit. The local-only surface
+  does not monitor processes, so a dead pid's entry is not eagerly removed.
+  It is, however, handled *lazily* on the read/write paths exactly as OTP's
+  `where/1` does: `whereis_name`/`send` skip a dead local pid (return
+  `None` / `NotRegistered`), and `register_name` overwrites a name held by
+  a dead local pid. The remaining gap versus OTP is purely the eager cleanup
   (`registered_count`/`registered_names` may include a since-dead entry
   until it is overwritten or unregistered). Trigger: cluster-wide protocol
   lands (brings monitoring with it).
-- **`global:send/3` with resolver** (out-of-domain): OTP 23+ `send/3` with
-  a custom resolver is not in scope for a local-only registry.
-- **Thread ownership** (out-of-domain): the host does not own or spawn
-  threads.
+
+#### Out of domain
+
+- **`global:send/3` with resolver**: OTP 23+ `send/3` with a custom
+  resolver is a function-dispatch indirection layer above the registry, not
+  local-registry state. Not part of this crate's concern.
+- **Thread ownership**: the host does not own or spawn threads. Thread-model
+  concerns live at the `-blocking` / `-tokio` bridge tier, not in the
+  substrate-generic core.
 
 ---
 
@@ -178,7 +185,7 @@ will need version negotiation.
 
 ---
 
-## Tests
+## Test strategy
 
 `tests/cross_substrate.rs` runs register / whereis / dead-pid-overwrite /
 remote-pid / send over the spike's foreign `StubSubstrate` from
@@ -186,13 +193,48 @@ remote-pid / send over the spike's foreign `StubSubstrate` from
 unchanged over a real `erly-node-blocking` / `erly-node-tokio` `Node` -- see
 the bridge crates' `tests/registry.rs`.
 
+Differential oracle (ADR 0008): N/A at v0.1 -- local registry is in-memory
+state with no wire format to differential against. The wire-format surface
+-- `global` peer messages for cluster-wide synchronisation -- is
+out-of-domain for this crate per the out-of-scope cluster-protocol entry;
+if a future `erly-global-distributed` crate adds them, the oracle ships
+there.
+
 ---
 
-## Benchmarks
+## Performance budget
 
-Cold-path, "don't be embarrassing". HashMap operations for the local
-registry. Deferred per ADR 0015; trigger: a consumer with a measured
-name-resolution latency concern.
+Workload: local name registration / lookup / unregister on a
+`HashMap<Term, Pid>`. Budget: cold-path "don't be embarrassing" -- HashMap
+operations; no allocation on the hot read path beyond what the key comparison
+requires. Benchmarks deferred per ADR 0015; trigger: a consumer with a
+measured name-resolution latency concern.
+
+---
+
+## Runtime stance
+
+Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034). HashMap-backed
+local registry; no shared state, no thread-ownership model.
+
+---
+
+## Definition of done
+
+- Full local global registry surface (`Term`-keyed names: atoms, tuples,
+  integers, ...) matching `global.erl:399-401`.
+- OTP `where/1` liveness-aware `register_name`: overwrites stale entry whose
+  local pid is dead (`global.erl:454-456`, `global.erl:2070-2082`).
+- `whereis_name` / `send`: return `None` / `NotRegistered` for a dead local
+  pid.
+- Idempotent `unregister_name` matching `global:unregister_name/1`
+  (`global.erl:484-500`).
+- Local/remote `send` routing via `is_local_pid`.
+- `global_multi_name_action = allow` escape hatch via
+  `new_allowing_multi_name`.
+- `GlobalHostError<E>` generic over substrate error.
+- 4-test cross-substrate suite over `StubSubstrate`
+  (`tests/cross_substrate.rs`).
 
 ---
 

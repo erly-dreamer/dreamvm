@@ -1,13 +1,14 @@
 # erly-global-host-tokio
 
-**Status:** ready candidate. Thin tokio-runtime bridge for
-`erly-global-host-core`: async wrappers around the substrate-generic local
-global registry, dispatched via `Node::substrate().await` on
-`erly-node-tokio`.
+Status: ready
+Release: v0.1
+Layer: 8
 
-Note: the `ready` flip will be made coherently across the host fleet in the
-release-readiness pass -- not here. Status stays `ready candidate` until
-that walk lands.
+## What this crate is
+
+Thin tokio-runtime bridge for `erly-global-host-core`: async wrappers
+around the substrate-generic local global registry, dispatched via
+`Node::substrate().await` on `erly-node-tokio`.
 
 **Layer:** 8 (depends on `erly-global-host-core` at layer 8, same-layer DAG
 per ADR 0009; pairs with `erly-node-tokio` at layer 7).
@@ -55,12 +56,29 @@ routing, multi-name opt-in, OTP references).
 
 ## Out of scope
 
-All deferred / out-of-domain items live on `erly-global-host-core`. This
-bridge declares no additional scope.
+All deferred and out-of-domain items live on `erly-global-host-core`:
+
+#### Deferred (with engineering reason)
+
+- Cluster-wide lock-set protocol (substantial engineering cost; trigger:
+  cluster-wide consumer).
+- `global:register_name/3` with resolve function (follows from cluster
+  deferral).
+- `global:trans/3,4` (requires lock-set protocol).
+- Monitor-based departure detection (follows from cluster deferral).
+
+#### Out of domain
+
+- `global:send/3` with resolver (function-dispatch indirection layer, not
+  local-registry state).
+- Thread ownership (async dispatch is the consumer's responsibility via the
+  tokio runtime; this bridge owns only the substrate-guard shim).
+
+This bridge declares no additional scope beyond the core.
 
 ---
 
-## Tests
+## Test strategy
 
 `tests/registry.rs` mirrors the blocking sibling's coverage over a real
 `erly-node-tokio` `Node` (subscribed mailboxes for liveness, dead-pid
@@ -68,11 +86,43 @@ overwrite, remote-pid routing, multi-name opt-in, non-atom term names,
 `send` semantics). The cross-substrate behavioural proof lives in
 `erly-global-host-core/tests/cross_substrate.rs`.
 
+Differential oracle (ADR 0008): N/A at v0.1 -- local registry is in-memory
+state with no wire format to differential against. The wire-format surface
+-- `global` peer messages for cluster-wide synchronisation -- is
+out-of-domain for this crate per the out-of-scope cluster-protocol entry;
+if a future `erly-global-distributed` crate adds them, the oracle ships
+there.
+
 ---
 
-## Benchmarks
+## Performance budget
 
-Deferred per ADR 0015 -- same trigger as `erly-global-host-core`.
+Inherits from `erly-global-host-core`: cold-path HashMap ops; per-call
+guard acquisition adds one tokio mutex acquire/release. Benchmarks deferred
+per ADR 0015; trigger: a consumer with a measured name-resolution latency
+concern.
+
+---
+
+## Runtime stance
+
+Tokio-runtime bridge. Per-call `Node::substrate().await` acquires the
+substrate guard; `unregister_name` / `registered_names` /
+`registered_count` are pure registry ops with no node lock.
+
+---
+
+## Definition of done
+
+- Async-shim bridge reaching blocking parity: `register_name`,
+  `whereis_name`, `send` acquire `NodeSubstrateGuard` per call;
+  `unregister_name`, `registered_names`, `registered_count` are pure
+  registry ops (no guard).
+- Full parity surface vs blocking sibling: liveness gating, dead-pid
+  overwrite, remote routing, multi-name opt-in, non-atom term names,
+  `PidAlreadyRegistered`, idempotent unregister, `NotRegistered` on dead
+  pid send -- all present.
+- 17 parity tests (`tests/registry.rs`).
 
 ---
 
