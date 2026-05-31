@@ -86,6 +86,58 @@ fn spawn_local_named_via_trait_rejects_duplicate_name() {
     node.shutdown().unwrap();
 }
 
+fn mb_opts() -> erly_node_blocking::MailboxOptions {
+    erly_node_blocking::MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    }
+}
+
+#[test]
+fn spawn_local_named_rejects_undefined_name_without_leak() {
+    use erly_node_blocking::NodeError;
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+
+    let before = node._test_subscribed_pid_count();
+    let undefined = atom("undefined");
+    let result = node.spawn_local_named(undefined.clone(), mb_opts());
+    assert!(
+        matches!(result, Err(NodeError::InvalidName)),
+        "spawn_local_named(undefined, _) must return InvalidName"
+    );
+    let after = node._test_subscribed_pid_count();
+    assert_eq!(
+        before, after,
+        "rejected spawn_local_named must not allocate or subscribe a pid"
+    );
+    assert!(
+        node.whereis(&undefined).is_none(),
+        "`undefined` is the absence sentinel; whereis must read it as not registered"
+    );
+
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn spawn_local_named_duplicate_rejection_does_not_leak() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let name = atom("singleton");
+
+    node.spawn_local_named(name.clone(), mb_opts())
+        .expect("first spawn succeeds");
+    let after_first = node._test_subscribed_pid_count();
+
+    let dup = node.spawn_local_named(name.clone(), mb_opts());
+    assert!(dup.is_err(), "duplicate spawn_local_named must fail");
+    assert_eq!(
+        node._test_subscribed_pid_count(),
+        after_first,
+        "duplicate-name rejection must not allocate or subscribe a second pid"
+    );
+
+    node.shutdown().unwrap();
+}
+
 #[test]
 fn spawn_local_via_trait_yields_unnamed_subscribable_pid() {
     let mut node = Node::start_no_epmd(make_config(2)).unwrap();

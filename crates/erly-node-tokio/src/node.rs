@@ -430,6 +430,16 @@ impl Node {
         self.core.lock().await.monitor_registry_len()
     }
 
+    /// Test seam: number of currently-subscribed mailbox slots.
+    ///
+    /// Mirrors `erly-node-blocking::Node::_test_subscribed_pid_count`. Lets
+    /// tests assert that paths which should NOT allocate a slot (e.g. a
+    /// pre-validated `spawn_local_named` rejection) do not leak entries.
+    #[doc(hidden)]
+    pub async fn _test_subscribed_pid_count(&self) -> usize {
+        self.core.lock().await.subscribed_pid_count()
+    }
+
     /// Acquire a synchronous [`NodeSubstrate`](crate::NodeSubstrate) guard.
     ///
     /// Awaits the core lock and returns a [`crate::NodeSubstrateGuard`] that

@@ -414,6 +414,12 @@ impl NodeCore {
         self.monitor_registry.len()
     }
 
+    /// Test seam: number of currently-subscribed mailbox slots.
+    /// See `Node::_test_subscribed_pid_count`.
+    pub(crate) fn subscribed_pid_count(&self) -> usize {
+        self.mailbox_manager.len()
+    }
+
     /// Record a name-targeted monitor with a resolved local pid.
     ///
     /// Two call sites:
@@ -791,11 +797,25 @@ impl NodeCore {
 
     /// Allocate a pid, subscribe a mailbox, and register it under `name` -- all
     /// in one locked call, matching `erly-node-blocking`'s `spawn_local_named`.
+    ///
+    /// Fails with `NodeError::InvalidName` if `name` is `undefined` (OTP's "no
+    /// name" sentinel; matches `register/2` in `register.c::erts_register_name`)
+    /// or with `NodeError::NameAlreadyRegistered` if the name is taken. Both
+    /// checks happen *before* allocation so a rejected call does not leak a
+    /// pid + mailbox slot. The locality and liveness rules `register_name`
+    /// enforces are vacuous here -- a freshly allocated local pid satisfies
+    /// them by construction.
     pub(crate) fn spawn_local_named(
         &mut self,
         name: Atom,
         options: MailboxOptions,
     ) -> Result<(Pid, AsyncMailbox), NodeError> {
+        if name.as_str() == "undefined" {
+            return Err(NodeError::InvalidName);
+        }
+        if let Some(current) = self.named_processes.whereis(&name) {
+            return Err(NodeError::NameAlreadyRegistered { name, current });
+        }
         let pid = self.process_registry.allocate_pid();
         let mailbox = self.mailbox_manager.subscribe(pid.clone(), options);
         self.named_processes.register_name(name, pid.clone())?;

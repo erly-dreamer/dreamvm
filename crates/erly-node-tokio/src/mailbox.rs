@@ -261,6 +261,12 @@ impl MailboxManager {
         self.slots.contains_key(pid)
     }
 
+    /// Number of currently-subscribed mailbox slots. Test observability for
+    /// leak-checks; not part of the production surface.
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
     /// Return whether the mailbox for `pid` has `trap_exit = true`.
     ///
     /// Returns `false` if `pid` is not subscribed.

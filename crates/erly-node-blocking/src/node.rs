@@ -817,12 +817,24 @@ impl NodeCore {
     /// the three steps are already sequentially consistent; the method exists to
     /// make the intent explicit and to keep the interface minimal.
     ///
-    /// Fails with `NodeError::NameAlreadyRegistered` if the name is taken.
+    /// Fails with `NodeError::InvalidName` if `name` is `undefined` (OTP's "no
+    /// name" sentinel; matches `register/2` in `register.c::erts_register_name`)
+    /// or with `NodeError::NameAlreadyRegistered` if the name is taken. Both
+    /// checks happen *before* allocation so a rejected call does not leak a
+    /// pid + mailbox slot. The locality and liveness rules `register_name`
+    /// enforces are vacuous here -- a freshly allocated local pid satisfies
+    /// them by construction.
     pub(crate) fn spawn_local_named(
         &mut self,
         name: Atom,
         options: MailboxOptions,
     ) -> Result<(Pid, Mailbox), NodeError> {
+        if name.as_str() == "undefined" {
+            return Err(NodeError::InvalidName);
+        }
+        if let Some(current) = self.named_processes.whereis(&name) {
+            return Err(NodeError::NameAlreadyRegistered { name, current });
+        }
         let pid = self.process_registry.allocate_pid();
         let (_, mailbox) = self.mailbox_manager.subscribe(pid.clone(), options);
         self.named_processes.register_name(name, pid.clone())?;
