@@ -4,24 +4,21 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Local supervisor tree hosted by erly-node-blocking: restart strategies, intensity, child types, shutdown timeouts."
+description = "Blocking-runtime bridge for erly-supervisor-host-core: wires the substrate-generic supervisor onto erly-node-blocking with sync start_fn closures and a synchronous drive loop."
 
-# Layer 8: generic over the NodeSubstrate trait (erly-node-substrate, layer 6),
-# never bound to a concrete Node (ADR 0034). Depends on erly-node-blocking
-# (layer 7) only for the concrete blocking driver (drive_pending /
-# handle_mailbox_event / terminate_child). Provides SupervisorHost with
-# OneForOne / OneForAll / RestForOne / SimpleOneForOne restart strategies,
-# permanent / transient / temporary child types, and restart intensity limiting.
+# Layer 8: thin bridge over erly-supervisor-host-core (8, same-layer DAG per
+# ADR 0009) that wires the substrate-generic supervisor onto erly-node-blocking
+# (layer 7) -- ChildSpec with a sync start_fn closure, a closure-storage layer,
+# and the concrete `Mailbox::recv`-driven shutdown pump (`drive_pending`).
 # Surface declared in `docs/crates/erly-supervisor-host-blocking.md`.
 
 [dependencies]
+erly-supervisor-host-core = { path = "../erly-supervisor-host-core" }
 erly-node-substrate = { path = "../erly-node-substrate" }
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
-thiserror.workspace = true
 
 [dev-dependencies]
-erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }

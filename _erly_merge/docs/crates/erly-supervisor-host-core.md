@@ -1,0 +1,427 @@
+# erly-supervisor-host-core
+
+**Status:** ready candidate. The runtime-neutral, substrate-generic core of
+the `erly-supervisor-host` family: a full OTP-faithful local supervisor tree
+that tracks child processes, monitors them, and applies restart strategies
+over any `NodeSubstrate`.
+
+Note: the `ready` flip will be made coherently across the host fleet in the
+release-readiness pass -- not here. Status stays `ready candidate` until that
+walk lands.
+
+**Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
+ADR 0034); depends additionally on `erly-symbols` (layer 1) and `erly-etf`
+(layer 2). **Never bound to a concrete `erly-node`.**
+
+**Dependencies:** `erly-node-substrate` (the `NodeSubstrate` seam -- this host
+is generic over the substrate, never bound to a concrete `erly-node`; ADR
+0034), `erly-symbols` (`Atom`, `Pid`, `Ref`, `MonitorTarget`), `erly-etf`
+(`Term`: exit reasons, DOWN payloads). `thiserror` for the error derive.
+
+## Why a `-core` crate (the family split)
+
+The `erly-supervisor-host` family ships as **three** crates:
+
+- **`erly-supervisor-host-core`** (this crate) -- the substrate-generic
+  `SupervisorHost<M>`, the full OTP restart state machine (all four
+  strategies, deferred retry, pending-termination, intensity tracking,
+  auto_shutdown, observability events). No concrete-Node dependency; no
+  closure storage.
+- **`erly-supervisor-host-blocking`** -- thin bridge for `erly-node-blocking`:
+  user-facing `ChildSpec<S>` with sync `StartFn`, closure storage, and the
+  Node-specific synchronous shutdown helpers (`terminate_child` /
+  `handle_mailbox_event` / `drive_pending`).
+- **`erly-supervisor-host-tokio`** -- thin bridge for `erly-node-tokio`:
+  user-facing `ChildSpec` with async `StartFn`, closure storage, async drive
+  helpers, plus the `MailboxEvent::Killed` intercept (see by-design.md).
+
+The split mirrors `erly-genserver-core`, `erly-pg-host-core`, and the rest of
+the host fleet. ADR 0031 provides for `erly-<capability>-host-core` "if the
+seam is load-bearing"; for the supervisor host it is, for two reasons:
+
+1. **No runtime-divergent dispatch.** The restart state machine -- child
+   monitoring, intensity tracking, group restart sequencing, auto_shutdown --
+   is identical across runtimes. The only per-runtime differences are how the
+   `start_fn` is called (sync vs async) and how the shutdown deadline clock
+   is owned; both belong in the bridges, not here.
+2. **DREAM consumes `-core` directly.** A BYO cooperative scheduler that
+   implements `NodeSubstrate` links this crate directly, without pulling in
+   `erly-node-blocking` or `erly-node-tokio`.
+
+## What this crate is
+
+`SupervisorHost<M>` registers a local pid with a trap-exit mailbox, tracks
+child processes via `monitor`, and reacts to child exits with the configured
+restart strategy. It implements OTP `supervisor`'s full state machine
+(`supervisor.erl`, OTP 26+):
+
+- **Restart strategies:** `OneForOne`, `OneForAll`, `RestForOne`,
+  `SimpleOneForOne`.
+- **Restart types:** `Permanent`, `Transient`, `Temporary`.
+- **Shutdown semantics:** `BrutalKill`, `Timeout(ms)`, `Infinity` with
+  `kill` escalation.
+- **Intensity tracking:** sliding-window `(max_restarts, max_seconds)`.
+- **Deferred retry (`try_again_restart`):** start failure marks the child
+  `Restarting`; the bridge drives retries via `drive_retries`.
+- **`auto_shutdown` (OTP 24+):** `Never` / `AnySignificant` / `AllSignificant`
+  with per-child `significant` flag.
+- **Observability:** `SupervisorEvent` surface drained via `take_events`.
+- **Closures live in the bridges.** The user-facing `start_fn` is stored in
+  the blocking or tokio bridge, not here. The core exposes the
+  `next_pending_start` / `apply_start_result` protocol for bridges to invoke
+  the user closure and feed the result back.
+- **Synchronous shutdown as a resumable state machine.** OTP's `supervisor`
+  blocks in a selective receive inside `shutdown/1`
+  (`supervisor.erl:1609-1657`). `NodeSubstrate` carries no `recv` by design,
+  so a termination that must wait for a child's DOWN is instead modelled as a
+  `PendingTermination`: the core sends the exit signal, records the awaited
+  child, and returns. The awaited `MonitorDown` fed back through `handle_event`
+  advances the state machine. The bridge owns the `recv` wait and the deadline
+  clock.
+
+## Scope
+
+### In scope
+
+#### Construction
+
+- `SupervisorHost::with_substrate<S: NodeSubstrate<Mailbox = M>>(&mut S, strategy, max_restarts, max_seconds) -> Result<Self, SubErr<S>>`
+  -- allocates a local pid with a trap-exit mailbox via `spawn_local`, stores
+  the mailbox, initialises the child table and intensity tracker. Generic over
+  `S: NodeSubstrate<Mailbox = M>` (ADR 0034).
+
+#### Restart strategies and types
+
+- `RestartStrategy`: `OneForOne`, `OneForAll`, `RestForOne`,
+  `SimpleOneForOne`. `strategy()` accessor for bridges.
+- `RestartType`: `Permanent`, `Transient`, `Temporary`.
+- `ChildType`: `Worker`, `Supervisor`.
+- `Shutdown`: `BrutalKill`, `Timeout(u64 ms)`, `Infinity`. Drives the
+  per-bridge shutdown deadline and the escalation action
+  (`escalate_in_flight`).
+- `Modules`: `List(Vec<Atom>)`, `Dynamic`. Maps to OTP
+  `modules() = [module()] | dynamic` (`supervisor.erl:351`). Stated
+  explicitly because host children start from an opaque closure with no MFA;
+  OTP's automatic `[M]` derivation (`supervisor.erl:2182-2184`) cannot apply.
+- `AutoShutdown`: `Never` (default), `AnySignificant`, `AllSignificant`.
+  Maps to OTP `supervisor:auto_shutdown()` (`supervisor.erl:340`), OTP 24+.
+- `ChildSpec` (metadata only, no closure): `id`, `restart_type`, `shutdown`,
+  `child_type`, `modules`, `significant`.
+
+#### Initial child start protocol
+
+For named children (all strategies except `SimpleOneForOne`):
+
+- `validate_for_start(&ChildSpec) -> Result<(), _>` -- pre-start checks
+  (idle guard, not `SimpleOneForOne`, no duplicate id, `significant`
+  validation). Bridge calls this before invoking the user closure.
+- `register_started_child(&mut S, ChildSpec, Pid) -> Result<usize, _>` --
+  installs the monitor, appends the `ChildEntry`, emits `ChildStarted`.
+
+For dynamic children (`SimpleOneForOne`):
+
+- `validate_for_dynamic_start(&ChildSpec) -> Result<(), _>` -- analogous
+  pre-start checks (idle guard, requires `SimpleOneForOne`).
+- `register_dynamic_started_child(&mut S, ChildSpec, Pid) -> Result<usize, _>`
+  -- same shape as `register_started_child`; kept as a distinct entry point
+  for symmetry with OTP's two start paths.
+
+#### Pending-start protocol (closure call-points)
+
+After `handle_event`, `request_terminate_child`, and `drive_retries`, the
+bridge drains pending starts in a loop:
+
+```ignore
+while let Some(idx) = host.next_pending_start() {
+    let spec = host.spec_at(idx).clone();
+    let pid_result = bridge_invoke_closure(&spec);
+    host.apply_start_result(sub, idx, pid_result)?;
+}
+```
+
+- `next_pending_start() -> Option<usize>` -- pop the next child index to
+  start.
+- `spec_at(idx: usize) -> &ChildSpec` -- the metadata-only spec for bridge
+  starter lookup.
+- `child_count() -> usize` -- upper bound on a valid child index.
+- `apply_start_result(&mut S, idx, Result<Pid, _>) -> Result<(), _>` -- on
+  `Ok(pid)`: install pid, monitor, emit `ChildStarted` or `ChildRestarted`.
+  On `Err`: emit `ChildStartError` + `RestartRetryScheduled`, set
+  `restarting`, clear the rest of the queue (OTP `start_children`
+  stop-at-first-failure, `supervisor.erl:1550-1561`).
+
+#### Event handling
+
+- `handle_event<S>(&mut S, SubstrateEvent) -> Result<(), _>` -- the
+  substrate-neutral event entry point. When idle, dispatches `MonitorDown`
+  / `Exit` (may begin a group-restart termination sequence or queue pending
+  starts). When a termination is in flight, only the awaited `MonitorDown`
+  advances the state machine; every other event is buffered onto
+  `pending_redispatch` and replayed via `next_buffered` once the sequence
+  completes (OTP selective-receive ordering).
+- `next_buffered() -> Option<SubstrateEvent>` -- pop the next replayed event
+  after a termination sequence completes. The bridge feeds these back through
+  `handle_event`.
+
+#### Termination
+
+- `request_terminate_child<S>(&mut S, &Atom) -> Result<(), _>` -- send the
+  configured exit signal and record a `PendingTermination`, then return. The
+  child's entry is removed once its DOWN is fed back through `handle_event`.
+  Rejected by id on `SimpleOneForOne` with `SimpleOneForOneTerminateByPid`
+  (OTP `supervisor.erl:1098-1101`). Requires idle.
+- `escalate_in_flight<S>(&mut S) -> Result<(), _>` -- send the untrappable
+  `kill` for an in-flight `Timeout` child whose grace window has elapsed
+  (OTP `shutdown/1` escalation, `supervisor.erl:1635-1656`). The bridge
+  owns the deadline clock; this op is the substrate-neutral escalation
+  action. No-op unless a not-yet-escalated `Timeout` child is awaited.
+
+#### Deferred retry
+
+- `drive_retries<S>(&mut S) -> Result<(), _>` -- retry every `restarting`
+  child in insertion order. Records one restart against the intensity tracker
+  per call (OTP `add_restart`, `supervisor.erl:1473`). Queues pending starts
+  the bridge drains via `next_pending_start` + `apply_start_result`. Requires
+  idle.
+- `has_pending_retries() -> bool` -- whether any child is in the
+  `restarting` state.
+
+#### Observability
+
+- `which_children() -> Vec<WhichChild>` -- snapshot of
+  `(id, status, child_type, modules)` matching OTP's `which_children/1`
+  4-tuple (`supervisor.erl:1169-1180`). Id is `undefined` for
+  `SimpleOneForOne` children (`supervisor.erl:1162-1167`).
+  - `ChildStatus`: `Running(Pid)`, `Restarting`, `NotRunning`.
+  - `WhichChild::pid() -> Option<&Pid>` -- running-pid convenience.
+- `count_children() -> ChildCounts` -- `specs`, `workers`, `supervisors`,
+  `active`. Matches OTP `supervisor:count_children/1`.
+- `take_events() -> Vec<SupervisorEvent>` -- drain accumulated observability
+  events. Call after each drive step. The crate does not log; consumers
+  observe lifecycle points via this event stream.
+- `self_pid() -> &Pid` -- the supervisor's own local pid.
+- `mailbox() -> &mut M` -- the supervisor's own mailbox, for the bridge's
+  drive loop.
+- `has_pending_termination() -> bool` -- whether a child-termination sequence
+  is in flight.
+- `pending_await() -> Option<PendingAwait>` -- a view of the child whose DOWN
+  is currently awaited (`pid`, `mon_ref`, `shutdown`, `escalated`), so a
+  foreign driver knows which DOWN to feed and when to escalate.
+- `auto_shutdown() -> AutoShutdown` -- the current policy.
+
+#### `SupervisorEvent` variants
+
+Mirrors OTP `supervisor.erl`'s `report_progress` / `?report_error` call
+sites. All variants carry `Atom` ids and `Pid` / `Term` payloads from
+canonical `erly-symbols` / `erly-etf` types.
+
+| Variant | OTP call site | Meaning |
+|---------|---------------|---------|
+| `ChildStarted { id, pid }` | `report_progress` (`supervisor.erl:1024,1028`) | Initial `start_child` / `start_dynamic_child` succeeded. |
+| `ChildTerminated { id, pid, reason }` | `?report_error(child_terminated, ...)` (`supervisor.erl:1427,1439,1442`) | Child exited and will be restarted. Not emitted for normal/shutdown exits of transient/temporary children. |
+| `ChildRestarted { id, pid }` | `report_progress` on restart path (`supervisor.erl:1531-1534`) | Successful restart after a prior `ChildTerminated` or deferred retry. |
+| `ChildStartError { id }` | `?report_error(start_error, ...)` (`supervisor.erl:1013,1524,1538`) | `start_fn` returned an error during a (re-)start attempt. Followed by `RestartRetryScheduled` when the child enters deferred-retry. |
+| `RestartRetryScheduled { id }` | `{try_again_restart, Id}` cast (`supervisor.erl:1539`) | Child entered `Restarting` state. |
+| `ShutdownError { id, pid, reason }` | `?report_error(shutdown_error, ...)` (`supervisor.erl:1593`) | Child's DOWN reason during synchronous shutdown was not in OTP's clean-exit set (faithful to `shutdown/1`, `supervisor.erl:1609-1657`). |
+| `AutoShutdownTriggered { trigger_id }` | `do_auto_shutdown` (`supervisor.erl:1446-1470`) | `auto_shutdown` condition met; pushed before `Err(AutoShutdownTriggered)`. |
+| `MaxRestartIntensityReached` | `?report_error(shutdown, reached_max_restart_intensity, ...)` (`supervisor.erl:1488`) | Intensity limit exceeded; pushed before `Err(MaxRestartIntensityExceeded)`. |
+
+Events within a single `handle_event` or `drive_retries` call are in causal
+order. Terminal events are pushed before the corresponding `Err` is returned
+so the consumer sees them even if they match only on `Ok(())`.
+
+#### `SupervisorHostError<E>`
+
+Generic over the substrate error `E` (`NodeSubstrate::Error`; ADR 0034).
+The typed substrate error is the `Substrate` variant's source -- never
+stringified.
+
+| Variant | Meaning |
+|---------|---------|
+| `Substrate(E)` | Substrate op failed (spawn / monitor / exit / register). |
+| `ChildAlreadyRegistered { id }` | Duplicate id on `start_child`. |
+| `ChildNotFound { id }` | Unknown id on `request_terminate_child`. |
+| `ChildStartFailed { id, source }` | `start_fn` returned an error; the bridge wraps and feeds via `apply_start_result`. |
+| `MaxRestartIntensityExceeded { max_restarts, max_seconds }` | Restart flood. |
+| `SimpleOneForOneRequiresDynamic` | Named `start_child` on a `SimpleOneForOne` supervisor, or dynamic `start_child` on a non-`SimpleOneForOne`. |
+| `SimpleOneForOneTerminateByPid` | `terminate_child` by id on `SimpleOneForOne` (OTP `supervisor.erl:1098-1101`). |
+| `InvalidChildSpec { reason }` | Rejected `significant` / `auto_shutdown` combination (`supervisor.erl:2080-2083`, `2207-2210`). |
+| `TerminationInProgress` | Mutating op called while a termination sequence is in flight. |
+| `AutoShutdownTriggered` | `auto_shutdown` policy fired. Consumer tears the tree down. |
+
+#### Idle precondition on mutating ops
+
+`validate_for_start`, `validate_for_dynamic_start`,
+`request_terminate_child`, and `drive_retries` require the supervisor to be
+idle (`!has_pending_termination()`) and return `Err(TerminationInProgress)`
+otherwise. `handle_event`, `escalate_in_flight`, `pending_await`, and the
+read-only accessors are safe to call mid-termination.
+
+### Out of scope
+
+- **No thread or task ownership.** Consumers drive from their own poll loop
+  or async task (out-of-domain; the host-crate model is driver-supplied).
+- **No closure storage.** The user-facing `start_fn` lives in the bridges
+  (`erly-supervisor-host-blocking`, `erly-supervisor-host-tokio`). The
+  closure shape differs across runtimes; the core stores metadata-only
+  `ChildSpec`s and exchanges pids via `next_pending_start` /
+  `apply_start_result`.
+- **No `sys:` message handling** at the supervisor level (deferred; no
+  consumer need; requires a dedicated sys-message handler or the genserver
+  path).
+- **No distributed supervisor** (out-of-domain; `SupervisorHost` is
+  local-node only).
+- **No `which_children` pid liveness verification** (deferred; the pid
+  returned is the last known pid until a `MonitorDown` fires -- the same
+  trade-off OTP makes).
+
+---
+
+## Design notes
+
+### Generic over `NodeSubstrate` (ADR 0034) -- non-negotiable
+
+`SupervisorHost<M>` is generic over `S: NodeSubstrate`, never bound to a
+concrete `erly-node`. Every substrate operation (`spawn_local`, `monitor`,
+`demonitor`, `exit`) goes through the trait. Three runtimes implement it:
+`erly-node-blocking`, `erly-node-tokio`, and a BYO cooperative scheduler
+(DREAM).
+
+### Parameterized by the mailbox type `M`, not the substrate `S`
+
+`erly-node-tokio` implements `NodeSubstrate` on a transient
+`NodeSubstrateGuard<'a>` (a lock guard re-acquired per drive iteration).
+`SupervisorHost<NodeSubstrateGuard<'a>>` would be bound to a single lock
+acquisition's lifetime and could never be stored in a struct field.
+Parameterizing by `M = S::Mailbox` (which carries no lifetime: `Mailbox`
+for blocking, `AsyncMailbox` for tokio, `()` for a foreign stub) keeps the
+host long-lived while the substrate-touching methods stay generic over any
+`S: NodeSubstrate<Mailbox = M>` acquired transiently at call time. This is
+the same pattern as `erly-genserver-core`, `erly-pg-host-core`, and
+`erly-code-host-core`. See `docs/by-design.md` for the canonical explanation.
+
+### Closures live in the bridges
+
+The `start_fn` closure shape differs across runtimes: the blocking bridge
+uses `Fn(&mut S) -> Result<Pid, _>` (sync); the tokio bridge uses
+`Fn(&Node) -> BoxFuture<Result<Pid, _>>` (async). No single signature fits
+both. The core stores metadata-only `ChildSpec`s and asks the bridge to start
+children via the `next_pending_start` / `apply_start_result` protocol. This
+keeps the core substrate-generic without committing to either closure shape.
+
+### Synchronous shutdown as a resumable state machine
+
+OTP's `supervisor` blocks in a selective receive inside `shutdown/1`
+(`supervisor.erl:1609-1657`) until the child's DOWN arrives. `NodeSubstrate`
+carries no `recv` by design; the core cannot block. A termination is instead
+modelled as a `PendingTermination`: the core sends the exit signal and
+records the awaited child (`AwaitingChild`: pid, monitor ref, shutdown
+policy, escalated flag), then returns. When the awaited `MonitorDown` is fed
+back through `handle_event`, the machine advances -- reporting `ShutdownError`
+for an unexpected reason, clearing the dead child, then either terminating
+the next child in the sequence or running the deferred completion (drop
+temporaries + queue restarts via `pending_starts`).
+
+The `Timeout -> kill` escalation keeps the *policy* (`Shutdown`) in the core
+and the *clock* in the bridge: the bridge waits up to the grace window, then
+calls `escalate_in_flight` (which does `substrate.exit(child, kill)`). The
+bridge checks `pending_await().shutdown` + `escalated` to know when and
+whether to arm the timer.
+
+Events that arrive while a termination is in flight are buffered onto
+`pending_redispatch` (OTP selective receive: only the awaited DOWN advances
+the sequence; other events are replayed once the sequence completes). Buffered
+events are replayed via `next_buffered` AFTER the sequence completes, not
+inline, so `children` indices stay stable across a group restart in progress.
+
+`pump_next` checks `pending_redispatch` for a buffered `MonitorDown`
+matching the next child's monitor ref before waiting on the substrate
+(`take_buffered_down`). This handles the case where a child crashes on its
+own before the group-restart sequence reaches it: the buffered DOWN is
+consumed rather than waiting for a DOWN that will never be re-delivered from
+the mailbox.
+
+### Intensity semantics
+
+Matches OTP `supervisor.erl`'s `add_restart/1`: a sliding-window deque of
+`Instant` timestamps; entries older than `max_seconds` are evicted before
+checking the limit; exceeded when `history.len() >= max_restarts`. On exceed
+the new restart is NOT recorded (OTP `add_restart/1`'s `{terminate, State}`
+branch does not prepend).
+
+### `rest_for_one` restart direction
+
+Terminates and restarts the failed child plus every child started AFTER it in
+insertion order; children started before keep running (OTP
+`supervisor.erl:82-85`). `SupervisorHost` stores children oldest-first and
+slices `[failed_idx, len)`. OTP stores newest-first (prepend at
+`supervisor.erl:1821`), so the `split_child`'s `IdsAfter` resolves to the
+same set after `children_to_list` reverses on read (`supervisor.erl:1971-1976`).
+The distinction is load-bearing for dependency-ordered trees and is asserted
+by `rest_for_one_restarts_rest`.
+
+---
+
+## Performance budget
+
+- **Workload:** small supervisor trees (2-20 children), millisecond-scale
+  restart latency. Dispatch is `O(n)` over child count for `OneForAll` /
+  `RestForOne` -- acceptable at this scale.
+- Deferred benchmarks per ADR 0015 (trigger: profiling shows supervisor
+  dispatch on a measured-hot path).
+
+---
+
+## Test discipline
+
+Tests are split by concern:
+
+- **`erly-supervisor-host-core/tests/cross_substrate.rs`** -- the
+  substrate-generic state machine and closure-out protocol driven over
+  `StubSubstrate` (no `Node`, no mailbox, no clock). This is the ADR-0034
+  seam proof: the restart logic runs byte-identical over a foreign scheduler.
+  Tests include: `one_for_all` group restart (multi-child sequential
+  termination + deferred restart), `request_terminate_child` +
+  `escalate_in_flight` + DOWN-driven completion, the buffered-sibling-DOWN
+  regression (two near-simultaneous failures under `one_for_all`), and the
+  idle-precondition guard.
+- **Bridge tests** prove the per-runtime wiring (sync closure invocation,
+  async closure invocation, mailbox-recv ownership, `drive_pending` deadline
+  pump, `MailboxEvent::Killed` intercept). See
+  `docs/crates/erly-supervisor-host-blocking.md` and
+  `docs/crates/erly-supervisor-host-tokio.md`.
+- **`src/restart.rs` inline tests** -- `IntensityTracker` unit tests: within
+  limit, exceeded on N+1, exceeding restart not recorded in history.
+- **`src/host.rs` inline tests** -- `is_clean_shutdown` OTP truth table
+  (the `shutdown_error` clean set, by shutdown-type x restart-type), pinned
+  by table-driven unit tests. Hand-port from `supervisor.erl:1609-1657`.
+
+The ADR-0008 differential oracle (driven against a real OTP `supervisor`)
+is a must-build-before-ready item. The constructed-input and foreign-substrate
+tests above are necessary but not sufficient; the oracle is the authority that
+validates the state machine against real OTP behaviour.
+
+---
+
+## Open questions
+
+None. All previously-deferred features landed in the ADR-0034 retrofit:
+`auto_shutdown`, `significant`, `try_again_restart`, `Shutdown` enum,
+`Modules`, `SupervisorEvent`, `which_children` `ChildStatus::Restarting`,
+the `next_pending_start` / `apply_start_result` closure-out protocol, and the
+synchronous-shutdown resumable state machine.
+
+---
+
+## Status
+
+**ready candidate.** Gating items before `ready`:
+
+1. **Differential oracle** (ADR 0008): the `is_clean_shutdown` truth table
+   and restart sequencing are hand-ported from `supervisor.erl`; the oracle
+   is the authority that validates them against real OTP. Run against
+   `xtask gen-supervisor-host-oracle`.
+2. **ADR-0005 release-readiness walk**: scope-doc claims vs public API,
+   DoD bullets, Performance-budget framing, Out-of-scope classification. The
+   `ready` flip is made coherently across the host fleet; it does not happen
+   crate-by-crate.
