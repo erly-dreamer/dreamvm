@@ -142,19 +142,20 @@ is bounded by term size, set by the peer.
 
 ## Definition of done
 
-- [ ] The substrate-generic surface (trait, reply enums, `Outcome` /
+- [x] The substrate-generic surface (trait, reply enums, `Outcome` /
       `ApplyResult`, `classify`, mappers, `dispatch_event`,
       `spawn_genserver`, `apply_outcome`, `GenServerError<E>`) lives here,
       sans-io, generic over `NodeSubstrate`, with no `erly-node-blocking`
       / `erly-node-tokio` dependency.
-- [ ] `erly-genserver-blocking` is reduced to `run_drive_loop` + re-exports
+- [x] `erly-genserver-blocking` is reduced to `run_drive_loop` + re-exports
       and its tests pass unchanged in behaviour.
-- [ ] `erly-genserver-tokio` drives off this crate's `classify` + mappers +
+- [x] `erly-genserver-tokio` drives off this crate's `classify` + mappers +
       `apply_outcome`, sharing the reply-mapping logic.
-- [ ] The cross-substrate genericity tests (`FakeSubstrate` driving
-      `dispatch_event` + `apply_outcome`) live here.
-- [ ] `cargo xtask check-layers` accepts `erly-genserver-core` at layer 8.
-- [ ] `just preflight` green.
+- [x] The cross-substrate genericity tests (`StubSubstrate` from
+      `erly-node-substrate-conformance` driving `dispatch_event` +
+      `apply_outcome`) live here (`tests/cross_substrate.rs`).
+- [x] `cargo xtask check-layers` accepts `erly-genserver-core` at layer 8.
+- [x] `just preflight` green.
 
 No differential oracle: this crate runs no format/protocol wire codec of
 its own (the `'$gen_call'` / `sys:` decode lives in `erly-node-substrate`,

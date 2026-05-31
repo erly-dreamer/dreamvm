@@ -126,9 +126,12 @@ benchmarks per ADR 0015.
       duplicated; async-vs-sync drift eliminated).
 - [x] `apply_outcome` called via a transient substrate guard (never held
       across an `.await`).
-- [x] Killed-mailbox interception: real reason forwarded to `terminate`.
+- [x] Killed-mailbox interception: real reason forwarded to `terminate`
+      (covered by `killed_mailbox_forwards_real_reason_to_terminate` in
+      `tests/callback_dispatch.rs`, via `Node::exit` delivering
+      `MailboxEvent::Killed` to a non-trapping process).
 - [x] OTP-faithful `terminate_local` init teardown.
 - [x] `GenServerError<E>` from core (typed source preserved, not
       stringified).
-- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (13 tests).
+- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (14 tests).
 - [x] `cargo build --workspace` clean (no downstream breakage).

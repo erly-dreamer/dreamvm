@@ -29,7 +29,7 @@ const RECV_TIMEOUT: Duration = Duration::from_millis(10);
 ///
 /// - `node`: the concrete `Node` used to send gen_call and sys replies. Must
 ///   be on the same thread as the `Node` owner.
-/// - `mailbox`: the hosted pid's mailbox from [`spawn_genserver`].
+/// - `mailbox`: the hosted pid's mailbox from [`spawn_genserver`](crate::spawn_genserver).
 /// - `state`: the initial state produced by the caller's `G::init`.
 ///
 /// Returns when a `Stop` callback variant fires or the mailbox is killed.

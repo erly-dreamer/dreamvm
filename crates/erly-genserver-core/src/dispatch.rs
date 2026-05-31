@@ -274,18 +274,14 @@ pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> O
 ///
 /// # Threading model
 ///
-/// For the concrete-`Node` substrate, `Node` is `!Send` (`Rc<RefCell<...>>`
-/// internals), so the reply path ([`run_drive_loop`] -> `reply_gen_call`) runs
-/// on the `Node` owner's thread. Two integration patterns:
+/// The reply path (`apply_outcome` -> `NodeSubstrate::reply_gen_call`) runs on
+/// whatever thread or task the runtime's driver owns. The substrate owns the
+/// concurrency contract; this function is substrate-generic and imposes none.
 ///
-/// **Single-threaded (recommended):** run `Node::poll` and the gen_server in
-/// the same loop. Pass `&mut node` to the drive loop directly.
-///
-/// **Multi-threaded (deferred replies):** the worker enqueues
-/// `(envelope, reply_term)` pairs over a channel; the main thread drains it
-/// after `Node::poll` and calls `Node::reply_gen_call`. The `GenCallEnvelope`
-/// is `Send`, so the worker hands it back to the owning thread rather than
-/// replying through a node handle (ADR 0023, as realised by the event model).
+/// For the blocking `Node` substrate: `Node` is `!Send` (its internals use
+/// `Rc<RefCell<...>>`), so the reply must happen on the `Node` owner's thread.
+/// The concrete `run_drive_loop` function in `erly-genserver-blocking` describes
+/// the single-threaded and deferred-reply integration patterns in detail.
 ///
 /// # Returns
 ///

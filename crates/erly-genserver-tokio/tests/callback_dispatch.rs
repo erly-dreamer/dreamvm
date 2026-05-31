@@ -545,9 +545,14 @@ async fn classify_routes_gen_call_to_dispatch_call() {
 }
 
 #[tokio::test]
-async fn sys_echo_server_routes_sys_call_via_drive_loop() {
-    // Spawns a SysEchoServer and sends it a SysCall via the mailbox.
-    // Verifies the server stays alive (no panic, no stop) after processing.
+async fn drive_loop_survives_plain_message_to_sys_echo_server() {
+    // Spawns a SysEchoServer and sends it a plain message (not a real SysCall).
+    // Verifies the drive loop does not panic and the server stays alive.
+    //
+    // Sending a real SysCall through the mailbox requires internal node access;
+    // the routing unit tests above (classify_routes_sys_call_to_dispatch_sys,
+    // handle_sys_override_returns_reply) cover that path without a live node.
+    // This test confirms the drive loop itself does not panic on SysEchoServer.
     let node = test_node();
     let name = atom("sys_echo_server");
 
@@ -556,15 +561,6 @@ async fn sys_echo_server_routes_sys_call_via_drive_loop() {
             .await
             .expect("spawn succeeds");
 
-    // Send a sys message via the node's send (raw SysCall via the wire-level
-    // shape). The node encodes SysCall internally when the target pid is local
-    // and the message matches sys protocol. For a minimal smoke test we simply
-    // send a plain message and verify the server is still alive.
-    //
-    // Sending a real SysCall through the mailbox requires internal node access;
-    // the routing unit tests above (classify_routes_sys_call_to_dispatch_sys,
-    // handle_sys_override_returns_reply) cover that path without a live node.
-    // This test confirms the drive loop itself does not panic on SysEchoServer.
     let plain = term_atom("hello");
     node.send(SendTarget::LocalPid(server_pid.clone()), plain)
         .await
@@ -573,4 +569,107 @@ async fn sys_echo_server_routes_sys_call_via_drive_loop() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     assert_eq!(node.whereis(&name).await, Some(server_pid));
+}
+
+// ---------------------------------------------------------------------------
+// Killed-mailbox interception test
+// ---------------------------------------------------------------------------
+
+/// A gen_server that writes the `terminate` reason to a shared sink so the
+/// test can assert what reason actually reached `terminate`.
+struct TerminateCapturingServer;
+
+struct TerminateCapturingState {
+    sink: std::sync::Arc<tokio::sync::Mutex<Option<Term>>>,
+}
+
+impl AsyncGenServer for TerminateCapturingServer {
+    type State = TerminateCapturingState;
+
+    async fn init(_args: Term) -> Result<Self::State, Term> {
+        // The sink Arc is passed via a thread-local set by the test before
+        // `spawn_genserver` is called (AsyncGenServer::init is a free function
+        // with no captured state).
+        TERMINATE_SINK.with(|slot| {
+            let sink = slot.borrow().clone().expect("sink must be set before init");
+            Ok(TerminateCapturingState { sink })
+        })
+    }
+
+    async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: envelope.request.clone(),
+            state,
+        }
+    }
+
+    async fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    async fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+
+    async fn terminate(reason: Term, state: Self::State) {
+        *state.sink.lock().await = Some(reason);
+    }
+}
+
+thread_local! {
+    static TERMINATE_SINK: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Mutex<Option<Term>>>>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+/// A killed mailbox forwards the real exit reason to `terminate`, not a
+/// synthesised `normal`. This is the tokio counterpart of the blocking
+/// sibling's `killed_mailbox_forwards_real_reason_to_terminate` test.
+///
+/// OTP's gen_server passes the EXIT reason verbatim to `terminate`
+/// (gen_server.erl:2377-2379). The drive loop intercepts `MailboxEvent::Killed`
+/// before `SubstrateEvent::from` conversion (which would map it to `Exit` and
+/// misroute it to `handle_info`).
+///
+/// Coverage: code review + this test confirm the interception path. The
+/// blocking sibling's integration test covers the same path against the
+/// blocking node; here we exercise it against the tokio node via
+/// `Node::exit`, which delivers `MailboxEvent::Killed` to a non-trapping
+/// process with the supplied reason.
+#[tokio::test]
+async fn killed_mailbox_forwards_real_reason_to_terminate() {
+    let sink: std::sync::Arc<tokio::sync::Mutex<Option<Term>>> =
+        std::sync::Arc::new(tokio::sync::Mutex::new(None));
+
+    TERMINATE_SINK.with(|slot| {
+        *slot.borrow_mut() = Some(sink.clone());
+    });
+
+    let node = test_node();
+    let name = atom("killing_server");
+
+    let server_pid = erly_genserver_tokio::spawn_genserver::<TerminateCapturingServer>(
+        &node,
+        name.clone(),
+        Term::Nil,
+    )
+    .await
+    .expect("spawn succeeds");
+
+    // Send a non-normal exit to the server pid. For a non-trapping process,
+    // `Node::exit` delivers `MailboxEvent::Killed` with the supplied reason.
+    let shutdown = Term::Atom(atom("shutdown"));
+    node.exit(server_pid.clone(), shutdown.clone())
+        .await
+        .expect("exit succeeds");
+
+    // Give the tokio task time to process the Killed event and call terminate.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let captured = sink.lock().await.clone();
+    assert_eq!(
+        captured,
+        Some(shutdown.clone()),
+        "terminate must receive the real exit reason (shutdown), \
+         not a synthesised normal; got {captured:?}"
+    );
 }
