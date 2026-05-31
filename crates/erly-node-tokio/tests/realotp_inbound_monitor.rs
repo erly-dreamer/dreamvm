@@ -398,3 +398,101 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
     // Helper should receive DOWN with {our_name, our_node} object and exit.
     wait_until_dead(&mut conn, &mut rpc, &helper_pid, "erly_tkimn_helper");
 }
+
+// ---------------------------------------------------------------------------
+// Test 3: local pid death sends EXIT to remote linked pids.
+// ---------------------------------------------------------------------------
+
+/// When a local tokio pid exits, its remote linked pids must receive
+/// `{'EXIT', LocalPid, Reason}`.
+///
+/// The OTP side starts a trap-exit helper that waits for `{link_pid, Pid}`,
+/// calls `erlang:link(Pid)`, and then waits for `{'EXIT', Pid, _}` (5-second
+/// OTP-side timeout -> `exit(exit_timeout)`). After `terminate_local` fires,
+/// `propagate_links_on_death` sends `DistMessage::Exit` to the peer; the helper
+/// exits normally. We verify via `is_process_alive` polling.
+///
+/// Note: plain `DistMessage::Exit` (op 3) is used rather than `PayloadExit`
+/// (op 24) regardless of the peer's `DFlag::ExitPayload` negotiation. This is
+/// a known open item shared with `erly-node-blocking`; both nodes will be
+/// updated to the dflag-aware variant together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_remote_receives_exit_on_local_death_tokio() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().await;
+
+    let eval = "\
+        register(erly_tklde_helper, spawn(fun() -> \
+          process_flag(trap_exit, true), \
+          receive {link_pid, P} -> \
+            erlang:link(P), \
+            receive {'EXIT', P, _} -> ok \
+            after 5000 -> exit(exit_timeout) end \
+          end \
+        end)), \
+        timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_tklde").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+    if !fixture.wait_for_registered_name("erly_tklde_helper", Duration::from_secs(10)) {
+        return;
+    }
+
+    let our_short = "erly_tklde";
+    let config = node_config(our_short, fixture.cookie(), fixture.epmd_port());
+    let node = Node::start(config).await.expect("Node::start");
+
+    let (local_pid, _mbox) = node
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    node.connect_to(fixture.peer_node_name())
+        .await
+        .expect("connect_to");
+    wait_for_peer(&node, &fixture.peer_node_name()).await;
+
+    let (mut conn, mut rpc) = connect_live(&fixture, "erly_tklde_ctrl");
+
+    let helper_pid = match rpc_call(
+        &mut conn,
+        &mut rpc,
+        atom("erlang"),
+        atom("whereis"),
+        Term::List {
+            elements: vec![Term::Atom(atom("erly_tklde_helper"))],
+            tail: Box::new(Term::Nil),
+        },
+    ) {
+        Term::Pid(p) => p,
+        other => panic!("expected helper pid from whereis, got: {other:?}"),
+    };
+
+    // Tell the helper which local pid to link to.
+    send_to_registered(
+        &mut conn,
+        &mut rpc,
+        "erly_tklde_helper",
+        Term::Tuple(vec![
+            Term::Atom(atom("link_pid")),
+            Term::Pid(local_pid.clone()),
+        ]),
+    );
+
+    // Give the helper time to execute erlang:link(LocalPid). OTP's link signal
+    // arrives at our node as DOP_LINK, which record_inbound_link records in
+    // the link registry.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Terminate the local pid. propagate_links_on_death now sends
+    // DistMessage::Exit to the peer for the remote linked pid.
+    node.terminate_local(&local_pid).await;
+
+    // Helper receives EXIT and exits normally.
+    wait_until_dead(&mut conn, &mut rpc, &helper_pid, "erly_tklde_helper");
+}
