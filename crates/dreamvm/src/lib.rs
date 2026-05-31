@@ -39,31 +39,49 @@ pub use dreamvm_error::{Class, Exception};
 pub use dreamvm_term::{AtomIndex, Repr, Term};
 
 // ---------------------------------------------------------------------------
-// Internal: build_bif_table
+// Public: build_bif_table
 // ---------------------------------------------------------------------------
 
 /// Build the full merged BIF dispatch table.
 ///
-/// Starts from the static 18-BIF `erlang:*` registry and extends with all
-/// pure BIF crates active at v0.4:
-/// - `lists:*`         (38 BIFs, dreamvm-bif-lists)
-/// - `maps:*`          (16 BIFs, dreamvm-bif-maps)
-/// - `crypto:*`        (7 BIFs, dreamvm-bif-crypto)
-/// - `persistent_term:*` (7 BIFs, dreamvm-persistent-term)
-/// - `asn1rt_nif:*`    (3 BIFs, dreamvm-bif-asn1)
-/// - `gen_tcp:*` / `inet:*` (13 BIFs, dreamvm-bif-inet)
-/// - `ssl:*`           (14 BIFs, dreamvm-bif-ssl)
+/// Starts from the static `erlang:*` registry and extends with every pure
+/// BIF crate that exposes a static `BIF_REGISTRY`:
 ///
-/// ETS BIFs (`ets:*`) are process-context BIFs that require `&mut EtsRegistry`
-/// and are dispatched through `dreamvm-interp`'s `EtsBifCtx` fallback chain
-/// rather than through the pure `BifTable`. See `dreamvm-ets::EtsBifTable`.
+/// - `lists:*`           (`dreamvm-bif-lists`)
+/// - `maps:*`            (`dreamvm-bif-maps`)
+/// - `crypto:*`          (`dreamvm-bif-crypto`)
+/// - `persistent_term:*` (`dreamvm-persistent-term`)
+/// - `asn1rt_nif:*`      (`dreamvm-bif-asn1`)
+/// - `gen_tcp:*` / `inet:*` (`dreamvm-bif-inet`)
+/// - `ssl:*`             (`dreamvm-bif-ssl`)
+/// - `jiffy:*`           (`dreamvm-bif-jiffy`)
+/// - `logger:*` / `error_logger:*` (`dreamvm-logging`)
 ///
-/// code:* BIFs are deferred: `code:load_file/1`, `code:purge/1`, and friends
-/// need access to `Arc<DreamModule>` + `ProcessTable` + the IR lowering
-/// pipeline. Wiring them requires a `CodeBifCtx` analogous to `EtsBifCtx`;
-/// deferred to a follow-on chunk once the code-server integration in
-/// `dreamvm-interp` is designed.
-fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
+/// **Why this is the canonical builder.** A bare `BifTable::new()` returns
+/// ONLY the built-in `erlang:*` set; constructing a scheduler with that
+/// (as the daemon path did pre-Phase-0) means a real Phoenix/Elixir boot
+/// auto-loads a real OTP `.beam` whose body is `erlang:nif_error(undef)`
+/// (the C-BIF stub) and executes the stub -- there is nothing native for
+/// the dispatch loop to prefer. Every production entry point (`Vm`, the
+/// daemon, the CLI) builds through this function. The bare
+/// `BifTable::new()` remains for unit tests that exercise only built-ins.
+///
+/// **What is not here (and why).**
+///
+/// - **ETS BIFs (`ets:*`).** Process-context: need `&mut EtsRegistry`.
+///   Owned by `dreamvm-ets::EtsBifTable`, dispatched via the interpreter's
+///   `EtsBifCtx` fallback chain.
+/// - **`pg:*`.** Stateful, host-runtime-backed: needs a `PgHostHandle`
+///   that does not exist until the daemon attaches the supervised pg
+///   scope. The `PgBifDispatch` / `PgHostBifDispatch` shape is trait-based
+///   rather than a `BifFn` static table, so it cannot live here; wiring it
+///   into the scheduler is a follow-up (its own context slot, parallel to
+///   `ProcessBifCtx`).
+/// - **`code:*`.** Needs a `CodeServer` + `CodePath` + module loader;
+///   intercepted in the dispatch loop ahead of the BIF table.
+/// - **`application_controller:*`.** Intercepted similarly into the
+///   `ApplicationController`.
+pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
     let mut table = dreamvm_bif_erlang::BifTable::new();
 
     // --- lists:* ---
@@ -134,6 +152,17 @@ fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 
     // --- ssl:* ---
     table.extend(dreamvm_bif_ssl::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    // --- jiffy:* (Phase 0, task #71) ---
+    table.extend(dreamvm_bif_jiffy::BIF_REGISTRY.iter().map(|e| {
         (
             e.module,
             e.function,

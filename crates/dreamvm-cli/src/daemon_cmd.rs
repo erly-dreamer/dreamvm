@@ -345,7 +345,7 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // routes incoming dist traffic into and the ac_tab the seeders write.
     let mut scheduler = Scheduler::new(
         dreamvm_atom_table::AtomTable::default(),
-        dreamvm_bif_erlang::BifTable::new(),
+        dreamvm::build_bif_table(),
     );
 
     // Seed the application-environment table at boot order (B2 consumer path):

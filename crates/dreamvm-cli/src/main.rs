@@ -642,7 +642,9 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
     };
 
     let atom_table = dreamvm_atom_table::AtomTable::default();
-    let bif_table = dreamvm_bif_erlang::BifTable::new();
+    // Use the full merged table so IR lowering recognises every native BIF,
+    // not just the built-in `erlang:*` set. Identical to the daemon path.
+    let bif_table = dreamvm::build_bif_table();
 
     let dream_module =
         match dreamvm_ir::lower(&module_repr, &IrAtomLowerer(&atom_table), &bif_table) {
