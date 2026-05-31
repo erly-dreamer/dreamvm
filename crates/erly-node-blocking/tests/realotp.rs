@@ -753,7 +753,7 @@ fn mailbox_exit_noconnection_on_fixture_kill() {
                         trap_exit: true,
                     },
                 )
-                .ok_or_else(|| "subscribe_with_options returned None".to_string())?;
+                .map_err(|e| format!("subscribe_with_options failed: {e}"))?;
 
             node.connect(&fixture_peer)
                 .map_err(|e| format!("connect to fixture failed: {e}"))?;
@@ -853,7 +853,7 @@ fn monitor_named_remote_delivers_down_with_name_node_tuple() {
                         trap_exit: false,
                     },
                 )
-                .ok_or_else(|| "subscribe_with_options returned None".to_string())?;
+                .map_err(|e| format!("subscribe_with_options failed: {e}"))?;
 
             node.connect(&fixture_peer)
                 .map_err(|e| format!("connect to fixture failed: {e}"))?;
@@ -963,7 +963,7 @@ fn link_across_nodes_delivers_exit() {
                         trap_exit: true,
                     },
                 )
-                .ok_or_else(|| "subscribe_with_options returned None".to_string())?;
+                .map_err(|e| format!("subscribe_with_options failed: {e}"))?;
 
             let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_lk_connector");
             trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
@@ -1633,7 +1633,7 @@ fn trap_exit_delivers_exit_event() {
                         trap_exit: true,
                     },
                 )
-                .ok_or_else(|| "subscribe_with_options returned None".to_string())?;
+                .map_err(|e| format!("subscribe_with_options failed: {e}"))?;
 
             let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_trapexit_connector");
             trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)

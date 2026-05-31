@@ -250,23 +250,30 @@ impl Node {
 
     /// Subscribe to messages for `pid` using the node's default overflow policy.
     ///
-    /// `None` is returned in exactly one case: `pid` does not belong to this
-    /// node (different node atom or stale incarnation -- see
-    /// [`is_local_pid`]). A second subscribe on an already-subscribed pid
-    /// **overwrites** the existing mailbox slot rather than failing; the
-    /// prior `AsyncMailbox` handle becomes orphan.
+    /// # Errors
+    ///
+    /// - `NodeError::PidNotLocal` -- `pid` does not belong to this node
+    ///   (different node atom or stale incarnation; see [`is_local_pid`]).
+    /// - `NodeError::AlreadySubscribed` -- `pid` already has a live mailbox
+    ///   slot. OTP fidelity: a process's mailbox lives once, from spawn to
+    ///   death. Re-subscribing would orphan the prior `AsyncMailbox` handle.
     ///
     /// [`is_local_pid`]: Self::is_local_pid
-    pub async fn subscribe(&self, pid: Pid) -> Option<AsyncMailbox> {
+    pub async fn subscribe(&self, pid: Pid) -> Result<AsyncMailbox, NodeError> {
         self.core.lock().await.subscribe(pid)
     }
 
     /// Subscribe to messages for `pid` with fully-specified `options`.
+    ///
+    /// # Errors
+    ///
+    /// - `NodeError::PidNotLocal` -- `pid` does not belong to this node.
+    /// - `NodeError::AlreadySubscribed` -- `pid` already has a live mailbox slot.
     pub async fn subscribe_with_options(
         &self,
         pid: Pid,
         options: MailboxOptions,
-    ) -> Option<AsyncMailbox> {
+    ) -> Result<AsyncMailbox, NodeError> {
         self.core.lock().await.subscribe_with_options(pid, options)
     }
 

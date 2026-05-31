@@ -23,7 +23,8 @@
 //!   disconnect errors `PeerNotConnected`.
 //! - Failed handshake path: a client with the wrong cookie causes
 //!   `InboundHandshakeFailed` in `poll`; peer registry stays empty.
-//! - `Node::subscribe`: returns Some for local pid; None for foreign pid.
+//! - `Node::subscribe`: returns Ok for local pid; Err(PidNotLocal) for foreign
+//!   pid; Err(AlreadySubscribed) on double-subscribe (prior handle stays valid).
 //! - `Node::is_local_pid`: true for locally-allocated pid; false for
 //!   different-creation pid carrying same node name.
 //! - `Node::is_process_alive`: true for subscribed local pid; false for
@@ -653,24 +654,64 @@ fn local_ref(node_str: &str) -> Ref {
 }
 
 // ---------------------------------------------------------------------------
-// Node::subscribe: local vs foreign pid
+// Node::subscribe: local pid, foreign pid, double-subscribe
 // ---------------------------------------------------------------------------
 
 #[test]
-fn subscribe_returns_some_for_local_pid() {
+fn subscribe_returns_ok_for_local_pid() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
     let pid = node.local_pid();
     let mailbox = node.subscribe(pid);
-    assert!(mailbox.is_some(), "local pid should return a mailbox");
+    assert!(mailbox.is_ok(), "local pid should return a mailbox");
     node.shutdown().unwrap();
 }
 
 #[test]
-fn subscribe_returns_none_for_foreign_pid() {
+fn subscribe_returns_pid_not_local_for_foreign_pid() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
     let foreign = make_pid("foreign@other", 42);
-    let mailbox = node.subscribe(foreign);
-    assert!(mailbox.is_none(), "foreign pid should return None");
+    let result = node.subscribe(foreign);
+    assert!(
+        matches!(result, Err(NodeError::PidNotLocal { .. })),
+        "foreign pid should return PidNotLocal"
+    );
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn subscribe_rejects_double_subscribe_with_already_subscribed_error() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+
+    // First subscribe succeeds and yields a mailbox.
+    let first = node
+        .subscribe(pid.clone())
+        .expect("first subscribe succeeds");
+
+    // Second subscribe must fail with AlreadySubscribed.
+    let result = node.subscribe(pid.clone());
+    assert!(
+        matches!(result, Err(NodeError::AlreadySubscribed { pid: ref p }) if p == &pid),
+        "second subscribe must return AlreadySubscribed with the same pid"
+    );
+
+    // The prior mailbox handle must still be valid: push a message and
+    // confirm it arrives on the first handle.
+    node.send(
+        erly_node_blocking::SendTarget::LocalPid(pid),
+        erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(b"hello").unwrap()),
+    )
+    .expect("send");
+    let mut first = first;
+    let event = first
+        .try_recv()
+        .expect("recv error")
+        .expect("message must be present");
+    assert!(
+        matches!(event, erly_node_blocking::MailboxEvent::Message(_)),
+        "expected Message event; got {event:?}"
+    );
+
     node.shutdown().unwrap();
 }
 
@@ -1081,7 +1122,9 @@ fn system_message_no_handler_drops_silently() {
     );
 
     let local_pid = node.local_pid();
-    let _ = node.subscribe(local_pid.clone());
+    let _ = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe fresh pid");
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let tag_ref = make_ref_for_peer(peer_name_str);
     let system_atom = Atom::from_utf8(b"system").unwrap();
@@ -2098,7 +2141,9 @@ fn inbound_spawn_request_event_reply_carries_flags() {
     // Consumer path: reply Accepted with a real subscribed local pid. The node
     // applies the link/monitor flags it stashed from the original request.
     let spawned_pid = node.local_pid();
-    let _ = node.subscribe(spawned_pid.clone());
+    let _ = node
+        .subscribe(spawned_pid.clone())
+        .expect("subscribe fresh pid");
 
     node.reply_spawn_request(&surfaced_ref, SpawnResponse::Accepted { pid: spawned_pid })
         .expect("reply_spawn_request");
@@ -2380,7 +2425,7 @@ fn spawn_request_args_is_single_term() {
 fn process_info_registered_name_unnamed_returns_bare_list() {
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
     let pid = node.local_pid();
-    let _ = node.subscribe(pid.clone());
+    let _ = node.subscribe(pid.clone()).expect("subscribe fresh pid");
 
     let key = Term::Atom(atom("registered_name"));
     let reply = node._test_process_info_reply(&pid, &key);
@@ -2406,7 +2451,9 @@ fn process_info_monitors_named_target_includes_node() {
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
     let watcher = node.local_pid();
-    let _ = node.subscribe(watcher.clone());
+    let _ = node
+        .subscribe(watcher.clone())
+        .expect("subscribe fresh pid");
 
     // Register the name to a live pid -- OTP's `erlang:monitor(process,
     // Name)` fires an immediate noproc DOWN (and records nothing) when the
@@ -2453,7 +2500,9 @@ fn process_info_monitors_named_target_includes_node() {
 fn process_info_monitors_remote_named_target_uses_remote_node() {
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
     let watcher = node.local_pid();
-    let _ = node.subscribe(watcher.clone());
+    let _ = node
+        .subscribe(watcher.clone())
+        .expect("subscribe fresh pid");
 
     // Monitor a registered name on a remote peer. The peer need not be
     // connected for the monitor registry to record the target node.

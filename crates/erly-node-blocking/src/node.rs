@@ -548,34 +548,44 @@ impl Node {
 
     /// Subscribe to messages for `pid`, using the node's default overflow policy.
     ///
-    /// `None` is returned in exactly one case: `pid` does not belong to this
-    /// node (different node atom or stale incarnation -- see
-    /// [`is_local_pid`]). A second subscribe on an already-subscribed pid
-    /// **overwrites** the existing mailbox slot rather than failing; the
-    /// prior `Mailbox` handle becomes orphan.
+    /// # Errors
+    ///
+    /// - `NodeError::PidNotLocal` -- `pid` does not belong to this node
+    ///   (different node atom or stale incarnation; see [`is_local_pid`]).
+    /// - `NodeError::AlreadySubscribed` -- `pid` already has a live mailbox
+    ///   slot. OTP fidelity: a process's mailbox lives once, from spawn to
+    ///   death. Re-subscribing would orphan the prior `Mailbox` handle.
     ///
     /// [`is_local_pid`]: Self::is_local_pid
-    pub fn subscribe(&mut self, pid: Pid) -> Option<Mailbox> {
+    pub fn subscribe(&mut self, pid: Pid) -> Result<Mailbox, NodeError> {
         self.core.borrow_mut().subscribe(pid)
     }
 
     /// Subscribe to messages for `pid` with a specific overflow `policy`.
     ///
-    /// `None` is returned in exactly one case: `pid` does not belong to this
-    /// node (different node atom or stale incarnation). A second subscribe
-    /// on an already-subscribed pid **overwrites** the existing mailbox slot.
+    /// # Errors
+    ///
+    /// - `NodeError::PidNotLocal` -- `pid` does not belong to this node.
+    /// - `NodeError::AlreadySubscribed` -- `pid` already has a live mailbox slot.
     pub fn subscribe_with_policy(
         &mut self,
         pid: Pid,
         policy: MailboxOverflowPolicy,
-    ) -> Option<Mailbox> {
+    ) -> Result<Mailbox, NodeError> {
         self.core.borrow_mut().subscribe_with_policy(pid, policy)
     }
 
     /// Subscribe to messages for `pid` with fully-specified `options`.
     ///
-    /// Returns `None` if `pid` was not allocated by this node (foreign pid).
-    pub fn subscribe_with_options(&mut self, pid: Pid, options: MailboxOptions) -> Option<Mailbox> {
+    /// # Errors
+    ///
+    /// - `NodeError::PidNotLocal` -- `pid` does not belong to this node.
+    /// - `NodeError::AlreadySubscribed` -- `pid` already has a live mailbox slot.
+    pub fn subscribe_with_options(
+        &mut self,
+        pid: Pid,
+        options: MailboxOptions,
+    ) -> Result<Mailbox, NodeError> {
         self.core.borrow_mut().subscribe_with_options(pid, options)
     }
 
@@ -591,11 +601,11 @@ impl Node {
     pub fn spawn_local(&mut self, options: MailboxOptions) -> (Pid, Mailbox) {
         let pid = self.local_pid();
         // The pid was just allocated by this node, so it is local by
-        // construction: `subscribe_with_options` only returns `None` for a
-        // foreign pid, which cannot occur here.
+        // construction AND freshly allocated (never previously subscribed):
+        // neither `PidNotLocal` nor `AlreadySubscribed` can occur here.
         let mailbox = self
             .subscribe_with_options(pid.clone(), options)
-            .expect("freshly allocated local pid is always subscribable");
+            .expect("freshly allocated local pid is always local and never already subscribed");
         (pid, mailbox)
     }
 
@@ -861,9 +871,12 @@ impl NodeCore {
         self.peer_registry.len()
     }
 
-    pub(crate) fn subscribe(&mut self, pid: Pid) -> Option<Mailbox> {
+    pub(crate) fn subscribe(&mut self, pid: Pid) -> Result<Mailbox, NodeError> {
         if !self.is_local_pid(&pid) {
-            return None;
+            return Err(NodeError::PidNotLocal { pid });
+        }
+        if self.mailbox_manager.is_subscribed(&pid) {
+            return Err(NodeError::AlreadySubscribed { pid });
         }
         let policy = self.mailbox_overflow_default.clone();
         let options = MailboxOptions {
@@ -871,35 +884,41 @@ impl NodeCore {
             trap_exit: false,
         };
         let (_, handle) = self.mailbox_manager.subscribe(pid, options);
-        Some(handle)
+        Ok(handle)
     }
 
     pub(crate) fn subscribe_with_policy(
         &mut self,
         pid: Pid,
         policy: MailboxOverflowPolicy,
-    ) -> Option<Mailbox> {
+    ) -> Result<Mailbox, NodeError> {
         if !self.is_local_pid(&pid) {
-            return None;
+            return Err(NodeError::PidNotLocal { pid });
+        }
+        if self.mailbox_manager.is_subscribed(&pid) {
+            return Err(NodeError::AlreadySubscribed { pid });
         }
         let options = MailboxOptions {
             policy,
             trap_exit: false,
         };
         let (_, handle) = self.mailbox_manager.subscribe(pid, options);
-        Some(handle)
+        Ok(handle)
     }
 
     pub(crate) fn subscribe_with_options(
         &mut self,
         pid: Pid,
         options: MailboxOptions,
-    ) -> Option<Mailbox> {
+    ) -> Result<Mailbox, NodeError> {
         if !self.is_local_pid(&pid) {
-            return None;
+            return Err(NodeError::PidNotLocal { pid });
+        }
+        if self.mailbox_manager.is_subscribed(&pid) {
+            return Err(NodeError::AlreadySubscribed { pid });
         }
         let (_, handle) = self.mailbox_manager.subscribe(pid, options);
-        Some(handle)
+        Ok(handle)
     }
 
     pub(crate) fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError> {

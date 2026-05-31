@@ -193,12 +193,49 @@ async fn send_to_unknown_name_fails() {
 }
 
 #[tokio::test]
-async fn foreign_pid_subscribe_returns_none() {
+async fn foreign_pid_subscribe_returns_pid_not_local() {
     let node = Node::new(test_config("erly-foreign@127.0.0.1")).unwrap();
     // Build a pid that belongs to a different node.
     let other_node = Atom::from_utf8(b"other@127.0.0.1").unwrap();
     let foreign_pid = erly_symbols::Pid::new(other_node, 0, 0, 1);
-    assert!(node.subscribe(foreign_pid).await.is_none());
+    assert!(
+        matches!(
+            node.subscribe(foreign_pid).await,
+            Err(NodeError::PidNotLocal { .. })
+        ),
+        "foreign pid must return PidNotLocal"
+    );
+}
+
+#[tokio::test]
+async fn subscribe_rejects_double_subscribe_with_already_subscribed_error() {
+    let node = Node::new(test_config("erly-double-sub@127.0.0.1")).unwrap();
+    let pid = node.local_pid().await;
+
+    // First subscribe succeeds and yields a mailbox.
+    let first = node.subscribe(pid.clone()).await.expect("first subscribe");
+
+    // Second subscribe must fail with AlreadySubscribed.
+    let result = node.subscribe(pid.clone()).await;
+    assert!(
+        matches!(result, Err(NodeError::AlreadySubscribed { pid: ref p }) if p == &pid),
+        "second subscribe must return AlreadySubscribed with the same pid"
+    );
+
+    // The prior mailbox handle must still be valid: push a message and
+    // confirm it arrives on the first handle.
+    node.send(
+        SendTarget::LocalPid(pid),
+        erly_etf::Term::Atom(Atom::from_utf8(b"hello").unwrap()),
+    )
+    .await
+    .expect("send");
+    let mut first = first;
+    let event = first.try_recv();
+    assert!(
+        matches!(event, Ok(Some(MailboxEvent::Message(_)))),
+        "expected Ok(Some(Message)) on the prior mailbox handle; got {event:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -299,11 +336,11 @@ async fn is_local_pid_rejects_stale_creation() {
         0,
         2,
     );
-    // subscribe() calls is_local_pid; it should return None for a stale creation.
+    // subscribe() calls is_local_pid; it should return PidNotLocal for a stale creation.
     let result = node.subscribe(stale_pid).await;
     assert!(
-        result.is_none(),
-        "pid with matching name but wrong creation must not be local"
+        matches!(result, Err(NodeError::PidNotLocal { .. })),
+        "pid with matching name but wrong creation must return PidNotLocal"
     );
 }
 
@@ -317,7 +354,7 @@ async fn is_local_pid_accepts_matching_creation() {
     let local_pid = node.local_pid().await;
     // subscribe must succeed for a pid we just allocated.
     let mb = node.subscribe(local_pid).await;
-    assert!(mb.is_some(), "pid allocated by this node must be local");
+    assert!(mb.is_ok(), "pid allocated by this node must be local");
 }
 
 // ---------------------------------------------------------------------------

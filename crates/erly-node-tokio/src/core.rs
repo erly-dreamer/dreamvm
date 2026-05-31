@@ -753,27 +753,33 @@ impl NodeCore {
     // Mailbox
     // -----------------------------------------------------------------------
 
-    pub(crate) fn subscribe(&mut self, pid: Pid) -> Option<AsyncMailbox> {
+    pub(crate) fn subscribe(&mut self, pid: Pid) -> Result<AsyncMailbox, NodeError> {
         if !self.is_local_pid(&pid) {
-            return None;
+            return Err(NodeError::PidNotLocal { pid });
+        }
+        if self.mailbox_manager.contains(&pid) {
+            return Err(NodeError::AlreadySubscribed { pid });
         }
         let policy = self.mailbox_overflow_default.clone();
         let options = MailboxOptions {
             policy,
             trap_exit: false,
         };
-        Some(self.mailbox_manager.subscribe(pid, options))
+        Ok(self.mailbox_manager.subscribe(pid, options))
     }
 
     pub(crate) fn subscribe_with_options(
         &mut self,
         pid: Pid,
         options: MailboxOptions,
-    ) -> Option<AsyncMailbox> {
+    ) -> Result<AsyncMailbox, NodeError> {
         if !self.is_local_pid(&pid) {
-            return None;
+            return Err(NodeError::PidNotLocal { pid });
         }
-        Some(self.mailbox_manager.subscribe(pid, options))
+        if self.mailbox_manager.contains(&pid) {
+            return Err(NodeError::AlreadySubscribed { pid });
+        }
+        Ok(self.mailbox_manager.subscribe(pid, options))
     }
 
     /// Allocate a local pid and subscribe its mailbox atomically.

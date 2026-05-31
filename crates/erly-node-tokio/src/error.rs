@@ -28,6 +28,15 @@ pub enum NodeError {
         pid: Pid,
     },
 
+    /// A second `subscribe` was attempted for a pid that already has a live
+    /// mailbox slot. OTP: a process's mailbox lives once, from spawn to death;
+    /// re-subscribing an already-subscribed pid would orphan the prior handle.
+    #[error("pid is already subscribed: {pid:?}")]
+    AlreadySubscribed {
+        /// The pid that already holds an active mailbox subscription.
+        pid: Pid,
+    },
+
     /// Attempted to `register_name` with `undefined` as the name. OTP
     /// `erlang:register/2` rejects this atom specifically
     /// (`register.c::erts_register_name`); `undefined` is OTP's "no name"
