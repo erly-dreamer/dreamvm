@@ -75,23 +75,18 @@ this doc becomes a graveyard.
   accepted shape is intentional duplication with a disambiguated name. Public
   -API rename; workspace-tested; pre-1.0 churn is free.
 
-- **Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>`.**
-  `erly-node-blocking` decodes inbound `'$gen_call'` into a structured
-  `MailboxEvent::GenCall { envelope }` before delivery and ships
-  `From<MailboxEvent> for SubstrateEvent`. `erly-node-tokio` does neither: its
-  `MailboxEvent` has no `GenCall` variant, so inbound gen_calls arrive as raw
-  `MailboxEvent::Message` and every substrate-generic gen_call host on tokio
-  must re-decode with `decode_gen_call` (today `erly-file-host-tokio`; next the
-  `erly-genserver` / `erly-supervisor-host` tokio retrofits). **Decision:** give
-  the tokio node the structured `MailboxEvent::GenCall` (+ `SysCall`) variant
-  and the `From<MailboxEvent> for SubstrateEvent` bridge, mirroring the blocking
-  node, so the bridges stop re-decoding. Surfaced by the `erly-file-host`
-  buildout; detail in `by-design.md` ("Why does `erly-file-host`'s tokio bridge
-  decode gen_calls itself..."). **Trigger:** the next tokio gen_call host, or
-  the cross-substrate differential extending to gen_call delivery. NB: erly-node
-  gen_call hosting is dist-peer-only by design (local-caller replies drop); that
-  asymmetry is intentional (hosts serve peers; DREAM does local delivery in its
-  own `NodeSubstrate`), not part of this item.
+- ~~**Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>`.**~~
+  **DONE.** `erly-node-tokio` now decodes inbound `'$gen_call'` and
+  `{system,...}` messages into structured `MailboxEvent::GenCall` /
+  `MailboxEvent::SysCall` variants before mailbox delivery (mirroring
+  `erly-node-blocking`), and ships `From<MailboxEvent> for SubstrateEvent` in
+  `erly-node-tokio::substrate_event`. The sys-message decode helpers were lifted
+  to `erly-node-substrate` (shared by both node siblings). The tokio bridges
+  (`erly-file-host-tokio`, `erly-code-host-tokio`) now call
+  `SubstrateEvent::from(event)` without re-decoding, symmetric with the blocking
+  bridges. `erly-genserver-tokio` added a `GenCall` arm. The `by-design.md`
+  asymmetry entry is updated (historical note + dist-peer-only invariant
+  preserved).
 
 - **Host-fleet `NodeSubstrate` retrofit -- incomplete and under-tracked
   (DREAM-blocking).** ADR 0034 mandates every host be generic over
@@ -133,10 +128,9 @@ this doc becomes a graveyard.
      lifecycle; oracle moved to `-core`; two pre-existing OTP-fidelity bugs
      (`leave_many` batching, global subscription snapshots) fixed in passing.
   2. `genserver` / `supervisor-host` follow (DREAM's next planned consumers) --
-     **gated on the tokio-node structured-`GenCall` enabler** (the current
-     *Now* in `plan.md`): these are gen_call hosts, and their tokio bridges
-     would re-decode without the node-side structured `MailboxEvent::GenCall` +
-     `From<MailboxEvent>`.
+     **unblocked**: the tokio-node structured-`GenCall` enabler landed (the
+     former *Now* in `plan.md`). These are gen_call hosts; their tokio bridges
+     can now call `SubstrateEvent::from(event)` without re-decoding.
   3. `io-host` / `net-kernel-host` drop in priority: clean `-core` candidates but
      no DREAM pull, and the `-core` pattern is already proven (`file-host`,
      `code-host`, `pg-host`). Do opportunistically.
@@ -146,9 +140,9 @@ this doc becomes a graveyard.
   DREAM-consumed hosts (DREAM drives the sync `-core` directly). Mind the
   mailbox-owning-host shape: a host holding a registered pid's mailbox
   parameterizes by the mailbox type `M`, not `S` (see `by-design.md`; the tokio
-  guard is transient). **Trigger:** active -- `pg-host` done; the
-  `genserver` / `supervisor-host` tokio retrofits are next (gated on the
-  tokio-node structured-`GenCall` enabler, the current *Now*).
+  guard is transient). **Trigger:** active -- `pg-host` done; tokio-node
+  structured-`GenCall` enabler done; the `genserver` / `supervisor-host`
+  tokio retrofits are next.
   - **`pg-host-core` extraction -- DONE.** `erly-pg-host-core` shipped: the
     full OTP-29 `data_publisher` peer-broadcast folded into a sans-io
     `PgHost<M>` generic over `S: NodeSubstrate<Mailbox = M>` (mailbox type, not

@@ -42,25 +42,15 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>`.** The
-host-fleet `NodeSubstrate` retrofit continues, now sequenced past `pg-host`
-(done -- see *Last completed*). The next DREAM consumers are the gen_call hosts
-(`genserver` / `supervisor-host`), and their *tokio* retrofits are blocked on a
-node-side gap: `erly-node-blocking` decodes inbound `'$gen_call'` into a
-structured `MailboxEvent::GenCall { envelope }` and ships `From<MailboxEvent> for
-SubstrateEvent`, but `erly-node-tokio` does **neither** -- inbound gen_calls
-arrive as raw `MailboxEvent::Message`, so every substrate-generic gen_call host
-on tokio must re-decode with `decode_gen_call` (today `erly-file-host-tokio` /
-`erly-code-host-tokio`; next the genserver / supervisor-host tokio bridges).
-**Decision (decided in `backlog.md`):** give the tokio node the structured
-`MailboxEvent::GenCall` (+ `SysCall`) variant and the `From<MailboxEvent> for
-SubstrateEvent` bridge, mirroring the blocking node, so the bridges stop
-re-decoding. This is the enabler that lets the genserver / supervisor-host tokio
-`-core` retrofits land cleanly. Detail in `backlog.md` (the "Tokio node:
-structured ..." item) and `by-design.md` ("Why does `erly-file-host`'s tokio
-bridge decode gen_calls itself..."). NB: the pg-host bridges do **not** need this
-(pg protocol terms are plain REG_SENDs, not gen_call) -- this is purely the
-gen_call-host enabler. Not yet started.
+**`genserver` / `supervisor-host` tokio `-core` retrofit.** The host-fleet
+`NodeSubstrate` retrofit continues now that the tokio-node structured-GenCall
+enabler has landed (see *Last completed*). The next DREAM consumers are the
+gen_call hosts -- `erly-genserver-tokio` and `erly-supervisor-host-tokio` --
+whose tokio bridges can now call `SubstrateEvent::from(event)` without
+re-decoding (the blocker has been removed). Both crates currently bind to a
+concrete `&Node` (`with_node`); the retrofit extracts a generic `-core` (sans-io,
+generic over `NodeSubstrate`) and makes the runtime crates thin bridges, exactly
+as `pg-host` proved. Detail in `backlog.md` (the host-fleet item, step 2).
 
 ## Up next
 
@@ -69,17 +59,12 @@ Items behind *Now*, all in `backlog.md`:
 - **Status-accuracy + readiness fleet pass** (existing top-of-backlog item),
   including the three `erly-file-host-{core,blocking,tokio}` crates (`Status:
   anticipated`, awaiting the ADR-0005 readiness walk + deferred-oracle sign-off)
-  and now the three `erly-pg-host-{core,blocking,tokio}` crates (shipped this
-  chunk as `Status: ready candidate`, like the code-host / file-host `-core`
-  family -- the deliberate `ready` flip happens here, coherently across the host
-  fleet, not piecemeal). The newly-graduated `erly-node-substrate-conformance`
-  shipped its scope doc `ready` (test-only infra, like `erly-otp-harness`), so it
-  is NOT part of this pass.
-- **`genserver` / `supervisor-host` tokio `-core` retrofit** -- the next
-  DREAM-pull host-fleet step after `pg-host`, but gated behind the *Now* tokio-
-  node structured-GenCall enabler (these are gen_call hosts; without the node-
-  side structured event their tokio bridges would re-decode). Detail in
-  `backlog.md` host-fleet item.
+  and now the three `erly-pg-host-{core,blocking,tokio}` crates (shipped as
+  `Status: ready candidate`, like the code-host / file-host `-core` family --
+  the deliberate `ready` flip happens here, coherently across the host fleet, not
+  piecemeal). The newly-graduated `erly-node-substrate-conformance` shipped its
+  scope doc `ready` (test-only infra, like `erly-otp-harness`), so it is NOT
+  part of this pass.
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -87,37 +72,26 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**`erly-pg-host-core` extraction -- the first DREAM-pull host-fleet
-`NodeSubstrate` retrofit with divergent runtime behaviour to reconcile.** Folded
-`erly-pg-host-tokio`'s full OTP-29 `data_publisher` peer-broadcast (the superset
--- the blocking crate was the wrong shape AND had no peer-broadcast) into a
-sans-io `PgHost<M>` generic over `S: NodeSubstrate<Mailbox = M>`. The seam choice
-that kept `-core` pure-`NodeSubstrate` with no extra trait: peer lifecycle is
-driven by `SubstrateEvent::NodeUp` (discover) / `NodeDown` (drop peer) -- the old
-remote-named `monitor_named` (off the seam, distribution-layer) is **deleted**.
-`enable_peer_broadcast(substrate, initial_peers)` takes the peer set explicitly
-(the seam has no `peers()`); an `enabled` flag gates NodeUp auto-discover; group
-keys widened to `Term`; locality via `substrate.is_local_pid`. The
-`-blocking`/`-tokio` crates are now thin bridges (`PgHost<Mailbox>` /
-`PgHost<AsyncMailbox>` aliases + `handle_mailbox_event` + `enable_peer_broadcast`
-convenience). The **load-bearing bridge asymmetry**: the blocking node carries
-peer lifecycle on its mailbox (one `From<MailboxEvent>` lift), but the tokio node
-delivers it on the *separate* `NodeEvent` stream (its `MailboxEvent` has no peer
-variants), so the tokio bridge adds a `handle_node_event` mapping
-`PeerConnected`/`PeerDisconnected` -> `NodeUp`/`NodeDown` (reason term lowered
-like the blocking node). The ADR-0008 differential oracle moved to `-core`
-(driven over `StubSubstrate`); 47 core tests. Three scope docs shipped `ready
-candidate`.
-
-**...and the two OTP-fidelity bugs the fresh-eyes review drove out** (both
-pre-existing in the tokio source, verified against `pg.erl`, fixed before the
-bridges inherited them): `leave_many` now issues ONE batched `{Ref, leave,
-Group, Pids}` notification + one peer delta (was per-pid; `pg:leave/3` list path
-is a single `data_publisher:update`, pg.erl:262-267), via an extracted
-`remove_member` helper; and `monitor`/`monitor_scope` snapshots now return the
-GLOBAL view (local + connected peers), not local-only (`pg:new_subscription/2`
-reads the all-members ETS column, pg.erl:554-557). Regression tests pin both in
-`tests/subscriptions.rs`.
+**Tokio node: structured `MailboxEvent::GenCall` + `From<MailboxEvent>` bridge --
+the enabler for the `genserver` / `supervisor-host` tokio `-core` retrofits.**
+`erly-node-tokio` now decodes inbound `'$gen_call'` and `{system,...}` messages
+into structured `MailboxEvent::GenCall` / `MailboxEvent::SysCall` variants before
+mailbox delivery (for subscribed pids), mirroring `erly-node-blocking`. The
+sys-message decode helpers (`try_decode_system_message` /
+`classify_system_message` / `SystemMessageEnvelope`) were lifted from
+`erly-node-blocking`'s private `node.rs` to `erly-node-substrate` (layer 6,
+shared by both node siblings). `erly-node-tokio` gained `substrate_event.rs`
+with `From<MailboxEvent> for SubstrateEvent` (six arms; `Killed` -> `Exit` with
+a one-line rationale; no `NodeUp`/`NodeDown` because those ride the separate
+`NodeEvent` stream). The tokio bridges (`erly-file-host-tokio`,
+`erly-code-host-tokio`) now call `SubstrateEvent::from(event)` without
+re-decoding, symmetric with the blocking bridges. The stale "asymmetry vs
+blocking" doc sections are removed. `erly-genserver-tokio` gained a `GenCall`
+arm (direct handle_call dispatch, no re-decode). The `by-design.md` section is
+reframed (historical gap closed; dist-peer-only invariant preserved).
+Unit tests: 4 decode-hook tests in `conn.rs`, 5 `From` tests in
+`substrate_event.rs`, and a new end-to-end `mode_b_inbound_gen_call_decodes_to_structured_variant`
+integration test in `tests/mode_bc.rs`.
 
 ## Recent discoveries
 
