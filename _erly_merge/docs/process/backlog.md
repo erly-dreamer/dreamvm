@@ -161,6 +161,29 @@ this doc becomes a graveyard.
      sync/async drift. `supervisor-host` is the remaining gen_call host (the
      current *Now* in `plan.md`) -- note it consumes `erly-genserver-blocking`,
      so its `-core` should reuse `erly-genserver-core`.
+     **Supervisor-core chunk pre-scoping (verified this session):**
+     `erly-supervisor-host-blocking` is already `SupervisorHost<S: NodeSubstrate>`
+     (struct-based, with its own restart state machine + concrete `drive_pending`
+     blocking driver -- it does NOT consume genserver's dispatch). The *tokio*
+     sibling is still `with_node`-bound AND materially behind -- the `-core`
+     extraction is a reconcile-with-gaps, not a lift. Concrete gaps tokio is
+     MISSING vs blocking (from the pub-fn surface): `AutoShutdown` /
+     `set_auto_shutdown` (significant children, OTP 24), `SupervisorEvent` /
+     `take_events` (observability), shutdown-timeout->kill escalation
+     (`PendingAwait` / `escalate_in_flight` / `has_pending_termination`), the
+     restart retry queue (`drive_retries` / `has_pending_retries`),
+     `request_terminate_child`. The `-core` extraction folds these in by
+     construction (one impl). Two more notes: (a) supervisor is STRUCT-based, so
+     it hits the mailbox-`<M>` parameterization (transient tokio
+     `NodeSubstrateGuard`) that free-function genserver dodged -- mirror
+     `pg-host-core`'s `PgHost<M>` shape; (b) restart-intensity semantics were
+     verified OTP-faithful in BOTH existing siblings (blocking `>= max_restarts`
+     pre-record and tokio `> max_restarts` post-record are algebraically
+     equivalent and match OTP `supervisor.erl::add_restart` -- terminate on the
+     (max_restarts+1)th in-window restart); NOT a bug, just preserve the
+     threshold in the unified core. (c) the tokio driver MUST intercept
+     `MailboxEvent::Killed` before the `From` conversion (see the Killed-vs-Exit
+     `by-design.md` rule).
   3. `io-host` -- DONE this session (see the matrix above). `net-kernel-host`
      remains, but is NOT a mechanical `-core` lift (it is a stateless
      `NodeEvent` classifier with a stubbed tokio side -- see the matrix entry);
@@ -229,9 +252,12 @@ this doc becomes a graveyard.
 
 ## Known bugs (latent)
 
-- **`erly-node-blocking`'s `MailboxEvent::NodeUp` / `NodeDown` are vestigial --
-  the node never emits them, and the `From<MailboxEvent>` arms that map them are
-  dead.** Peer connect/disconnect is actually delivered in the `Vec<NodeEvent>`
+- **`erly-node-blocking` drive loops never poll node events, so node-level
+  peer lifecycle never reaches a mailbox-only consumer.** (The vestigial
+  `MailboxEvent::NodeUp` / `NodeDown` variants -- never emitted, only two
+  `unreachable!()` `From` arms -- were DELETED in the genserver-session cleanup;
+  this entry now covers only the remaining drive-loop half.)
+  Peer connect/disconnect is delivered in the `Vec<NodeEvent>`
   returned by `Node::poll` (`NodeEvent::PeerConnected` / `PeerDisconnected`, the
   same node-level stream the tokio node exposes via `take_pending_events`), NOT
   on any mailbox. **Surfaced by the pg-host-core extraction:** the blocking
@@ -300,31 +326,20 @@ this doc becomes a graveyard.
   `erly-node-blocking/tests/unit.rs::exit_kill_to_trapping_bypasses_trap`, whose
   liveness gate is implicitly coupled to the current lingering-slot behaviour.
 
-- **`Killed -> Exit` in the tokio `From<MailboxEvent>` may erase a distinction
-  a generic host needs (open question, low confidence).** The tokio node's
-  `MailboxEvent::Killed { from, reason }` (mailbox is dead -- non-trapping exit
-  or KillSubscription) maps to `SubstrateEvent::Exit { from, reason }` in the
-  new `substrate_event.rs`. The *wire shape* is faithful (OTP's kill signal is
-  the same `{'EXIT', From, Reason}` 3-tuple per `erl_proc_sig_queue.c`), and
-  fresh-eyes review cleared it on that basis. The unresolved part is
-  *semantic*: a substrate-generic host that receives `SubstrateEvent::Exit` and
-  continues could be holding a reference to a now-dead mailbox (blocking's
-  `Exit` means a trapping process got a signal and is still alive; tokio's
-  `Killed`-mapped-to-`Exit` means the slot is gone). No current consumer is
-  known to draw the wrong conclusion, so this is parked, not scheduled.
-  **Resolution:** one focused pass over the substrate-generic hosts to confirm
-  none mis-reads it, then either a `by-design.md` note saying why it is safe,
-  or a distinct seam variant if a host genuinely needs to tell the two apart.
-  Pin whichever answer is correct in the `erly-node-substrate-conformance`
-  battery. **Update (genserver retrofit):** `erly-genserver-tokio` now consumes
-  this `From` impl, and it sidesteps the concern by intercepting
-  `MailboxEvent::Killed` in `run_drive_loop` BEFORE the `SubstrateEvent::from`
-  conversion -- a killed (dead) mailbox runs `terminate` and exits the loop
-  rather than routing the `Killed -> Exit` mapping into `handle_info`. So the
-  one consumer that exists does NOT mis-read it. The general question (whether a
-  host that receives `SubstrateEvent::Exit` could be holding a dead-mailbox ref)
-  remains open for `supervisor-host`. **Trigger:** the `supervisor-host` tokio
-  retrofit, or any host that branches on exit-vs-dead.
+- **`Killed -> Exit` on the tokio `From<MailboxEvent>` -- DECIDED (drivers
+  intercept Killed).** The tokio node maps `MailboxEvent::Killed { from, reason }`
+  to `SubstrateEvent::Exit { from, reason }` (wire-faithful: OTP's kill signal is
+  the same `{'EXIT', From, Reason}` 3-tuple per `erl_proc_sig_queue.c`). The
+  semantic hazard -- a host reading `Exit` as "a linked process died, I'm alive"
+  when it actually means "my own mailbox is dead" -- is resolved by a canonical
+  rule now pinned in `by-design.md` ("Killed-vs-Exit on the substrate seam"):
+  every convenience drive loop intercepts `MailboxEvent::Killed` BEFORE the
+  `From` conversion, so `SubstrateEvent::Exit` always means "host alive."
+  `erly-genserver-tokio`'s `run_drive_loop` follows it; the **supervisor-host
+  tokio retrofit MUST do the same** (it consumes the same `From` impl). If the
+  convention proves fragile, the tightening is `TryFrom` (drop the `Killed`
+  arm). Optionally pin the rule in the `erly-node-substrate-conformance` battery
+  when the supervisor lands.
 
 ## Wave buildout (concurrency waves, remaining)
 

@@ -1704,3 +1704,33 @@ coarse `Closed` at the `send_blocking` boundary while keeping the precise
 reason on the lifecycle event is the deliberate trade-off: it preserves
 inbound events (correctness) over a more specific synchronous return code
 (diagnostic convenience that is still recoverable from the event stream).
+
+## Killed-vs-Exit on the substrate seam (drivers intercept Killed)
+
+The tokio node's `From<MailboxEvent> for SubstrateEvent` maps
+`MailboxEvent::Killed { from, reason }` to `SubstrateEvent::Exit { from,
+reason }`. The wire shape is faithful (OTP's kill signal is the same
+`{'EXIT', From, Reason}` 3-tuple), but the two carry different semantics:
+`SubstrateEvent::Exit` means "a process this host links to / traps
+exited, and the host is alive," whereas a `Killed` mailbox means "this
+host's own mailbox is dead -- it cannot keep running."
+
+**Canonical rule.** Every convenience drive loop MUST intercept
+`MailboxEvent::Killed` BEFORE the `From<MailboxEvent>` conversion: run the
+host's `terminate` / teardown with the killed reason and stop the loop.
+Consequently `SubstrateEvent::Exit`, as seen by any host callback, ALWAYS
+means "a linked / trapped process exited; you are alive." A host's own
+death is never surfaced as an `Exit`. The gen_server drivers
+(`run_drive_loop`, blocking and tokio) establish the pattern
+(`crates/erly-genserver-tokio/src/drive.rs`); the supervisor-host tokio
+retrofit and every future host follow it.
+
+Why a convention and not a type guarantee: `SubstrateEvent` has no "my
+mailbox died" variant (the seam delivers events to a live host, by
+construction), so `Killed` has no honest `SubstrateEvent` target -- it is
+a terminal signal, not an event. If the interception convention ever
+proves fragile (a host forgets it), the tightening is to make the
+conversion a `TryFrom` / drop the `Killed` arm so the type system forces
+each driver to handle the terminal case explicitly. Not done
+pre-emptively: the interception is one line per driver and the rule is
+uniform.
