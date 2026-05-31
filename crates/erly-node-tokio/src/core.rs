@@ -420,6 +420,14 @@ impl NodeCore {
         self.mailbox_manager.len()
     }
 
+    /// Test seam: number of pids currently indexed in the
+    /// `name_targeted_by_pid` reverse map. Lets tests assert that
+    /// teardown paths (`demonitor`, `on_peer_disconnect`,
+    /// `fire_monitor_down_for_pid`) do not leak entries.
+    pub(crate) fn name_targeted_by_pid_len(&self) -> usize {
+        self.name_targeted_by_pid.len()
+    }
+
     /// Record a name-targeted monitor with a resolved local pid.
     ///
     /// Two call sites:
@@ -969,10 +977,22 @@ impl NodeCore {
     /// If the target was a remote pid, no wire DemonitorP is sent at v0.1
     /// (Mode A). Removing a local monitor suppresses the pending `MonitorDown`
     /// that would fire if the process exits later. Also clears any
-    /// `named_target_node` side-map entry recorded by `monitor_named`.
+    /// `named_target_node` side-map entry recorded by `monitor_named`, and the
+    /// `name_targeted_by_pid` reverse-index entry recorded by
+    /// `record_name_targeted_monitor` (the locally-resolved name-target case).
+    /// Without the latter cleanup, `name_targeted_by_pid` would retain a stale
+    /// `resolved_pid -> [ref_]` bucket that grows unboundedly under repeated
+    /// monitor-then-demonitor on the same long-lived named process.
     pub(crate) fn demonitor(&mut self, _from: Pid, ref_: Ref) -> Result<(), NodeError> {
         self.named_target_node.remove(&ref_);
-        self.monitor_registry.remove(&ref_);
+        if let Some(entry) = self.monitor_registry.remove(&ref_)
+            && matches!(entry.target, MonitorTarget::Name(_))
+        {
+            self.name_targeted_by_pid.retain(|_, refs| {
+                refs.retain(|r| r != &ref_);
+                !refs.is_empty()
+            });
+        }
         Ok(())
     }
 

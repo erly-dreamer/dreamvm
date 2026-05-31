@@ -440,6 +440,17 @@ impl Node {
         self.core.lock().await.subscribed_pid_count()
     }
 
+    /// Test seam: number of pids currently indexed in the
+    /// `name_targeted_by_pid` reverse map.
+    ///
+    /// Lets tests assert that teardown paths (`demonitor`,
+    /// `on_peer_disconnect`, `fire_monitor_down_for_pid`) do not leak
+    /// reverse-index entries.
+    #[doc(hidden)]
+    pub async fn _test_name_targeted_by_pid_len(&self) -> usize {
+        self.core.lock().await.name_targeted_by_pid_len()
+    }
+
     /// Acquire a synchronous [`NodeSubstrate`](crate::NodeSubstrate) guard.
     ///
     /// Awaits the core lock and returns a [`crate::NodeSubstrateGuard`] that

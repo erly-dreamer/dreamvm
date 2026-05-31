@@ -503,6 +503,75 @@ async fn monitor_down_name_target_is_name_node_tuple() {
 }
 
 // ---------------------------------------------------------------------------
+// demonitor cleans the name_targeted_by_pid reverse index
+// ---------------------------------------------------------------------------
+
+/// A local watcher monitors a registered name. The name resolves to a local
+/// pid, so `record_name_targeted_monitor` populates `name_targeted_by_pid`
+/// (so a later exit on the resolved pid fires `DOWN`). When the watcher
+/// `demonitor`s the ref, BOTH `monitor_registry` AND `name_targeted_by_pid`
+/// must be cleared. Without the latter cleanup, repeated monitor / demonitor
+/// against a long-lived named process grows the bucket unboundedly -- a
+/// latent memory leak surfaced by the invariants-bypass audit.
+#[tokio::test]
+async fn demonitor_clears_name_targeted_by_pid_index() {
+    use erly_erldist::MonitorTarget;
+    use erly_node_tokio::MailboxOverflowPolicy;
+
+    let node = Node::new(test_config("erly-demon-leak@127.0.0.1")).unwrap();
+    let opts = MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    };
+
+    // Watcher pid.
+    let (watcher, _watcher_mb) = node.spawn_local(opts).await;
+    // Target pid registered under a name.
+    let target_name = erly_symbols::Atom::from_utf8(b"target_server").unwrap();
+    let (_target_pid, _target_mb) = node
+        .spawn_local_named(
+            target_name.clone(),
+            MailboxOptions {
+                policy: MailboxOverflowPolicy::Unbounded,
+                trap_exit: false,
+            },
+        )
+        .await
+        .expect("spawn_local_named succeeds");
+
+    let before = node._test_name_targeted_by_pid_len().await;
+
+    // Monitor by name. The name resolves locally, so a name_targeted_by_pid
+    // entry is recorded for the resolved pid.
+    let ref_ = node
+        .monitor(watcher.clone(), MonitorTarget::Name(target_name.clone()))
+        .await
+        .expect("monitor by name succeeds");
+    assert_eq!(
+        node._test_name_targeted_by_pid_len().await,
+        before + 1,
+        "monitor-by-name (resolved local) must add a name_targeted_by_pid entry"
+    );
+
+    // Demonitor.
+    node.demonitor(watcher.clone(), ref_)
+        .await
+        .expect("demonitor succeeds");
+
+    // Both indexes must be empty for this watcher.
+    assert_eq!(
+        node._test_monitor_registry_len().await,
+        0,
+        "demonitor must remove the monitor_registry entry"
+    );
+    assert_eq!(
+        node._test_name_targeted_by_pid_len().await,
+        before,
+        "demonitor must also evict the name_targeted_by_pid reverse-index entry"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Killed carries the sender pid
 // ---------------------------------------------------------------------------
 
