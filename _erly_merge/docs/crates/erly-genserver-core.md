@@ -153,11 +153,16 @@ implementation lives in the concrete node, not in a standalone codec or
 state-machine that a peer calls into.
 
 This is the same posture as `erly-global-host-core` (HashMap registry,
-no wire format to differential): the behaviour is fully described by an
-in-process state machine with no OTP-side reference implementation at
-this tier. Coverage is the `cross_substrate` behaviour tests
-(`tests/cross_substrate.rs` via `StubSubstrate`) plus the bridge crates'
-integration tests against real nodes.
+no wire format to differential), with one nuance worth naming: a remote
+wire shape (`'$gen_call'` / `'$gen_cast'` / `sys:`) does exist for
+genserver, but it is *owned by `erly-node-substrate`*, not deferred from
+this crate. ADR 0008 covers the substrate's decoding at its own tier;
+genserver-core's responsibility starts after decode, at the dispatch
+layer, where there is no OTP-side reference implementation to
+differential against at this tier in isolation. Coverage is the
+`cross_substrate` behaviour tests (`tests/cross_substrate.rs` via
+`StubSubstrate`) plus the bridge crates' integration tests against real
+nodes.
 
 ## Performance budget
 

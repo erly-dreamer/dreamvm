@@ -9,13 +9,11 @@
 pub enum CodeHostError<E: std::error::Error + Send + Sync + 'static> {
     /// A substrate operation failed (pid allocation, name registration, send,
     /// or gen_call reply).
+    ///
+    /// Consumers wanting to distinguish "code_server already registered" from
+    /// other failures pattern-match on the substrate's typed error -- for the
+    /// shipped nodes, `NodeError::NameAlreadyRegistered { name, .. }` with
+    /// `name == code_server_atom()`.
     #[error("substrate error: {0}")]
     Substrate(#[from] E),
-
-    /// The `code_server` name is already registered on this node.
-    ///
-    /// Only one [`CodeHost`](crate::CodeHost) per node is supported, matching
-    /// OTP's single `code_server` process invariant.
-    #[error("name 'code_server' is already registered on this node")]
-    AlreadyRegistered,
 }

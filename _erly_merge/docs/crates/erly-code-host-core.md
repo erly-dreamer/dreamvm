@@ -83,8 +83,12 @@ load-bearing"; for code-host it is, for the same two reasons:
   `source_path: PathBuf`.
 - `CodeHostEvent::Replied { caller: Pid }` -- surfaced when a `{code_call, ...}`
   message is dispatched and a reply is sent.
-- `CodeHostError<E>` (generic over substrate error): `Substrate(E)`,
-  `AlreadyRegistered`.
+- `CodeHostError<E>` (generic over substrate error): `Substrate(E)`.
+  Consumers wanting to distinguish "code_server already registered" pattern-
+  match on the typed substrate error (for the shipped nodes,
+  `NodeError::NameAlreadyRegistered { name, .. }` with `name ==
+  code_server_atom()`); no distinguishable `CodeHostError` variant for it at
+  v0.1 (no consumer has needed the convenience wrapper yet).
 
 ## Out of scope
 
@@ -217,9 +221,10 @@ decode lives in `erly-code` (`decode_charlist_path`).
 
 `spawn_local_named` atomically allocates the pid and registers `code_server`,
 eliminating the window where a two-step `spawn_local` + `register` leaves an
-orphan pid when `register` fails. The `AlreadyRegistered` / `Substrate` error
-guards against two `CodeHost`s on the same node (matching OTP's single
-`code_server` process invariant).
+orphan pid when `register` fails. The substrate's `NameAlreadyRegistered`
+surfaces through `CodeHostError::Substrate` and guards against two
+`CodeHost`s on the same node (matching OTP's single `code_server` process
+invariant).
 
 ## Trust model
 

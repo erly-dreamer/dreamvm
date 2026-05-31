@@ -108,10 +108,11 @@ impl<M> CodeHost<M> {
     /// # Errors
     ///
     /// Returns [`CodeHostError::Substrate`] if `spawn_local_named` fails --
-    /// typically because `code_server` is already registered
-    /// ([`CodeHostError::AlreadyRegistered`] is the canonical variant the
-    /// blocking and tokio bridges surface; core surfaces `Substrate` from the
-    /// raw substrate error).
+    /// typically because `code_server` is already registered. Consumers
+    /// wanting to distinguish that case pattern-match on the substrate's
+    /// typed error (for the shipped nodes,
+    /// `NodeError::NameAlreadyRegistered { name, .. }` with `name ==
+    /// code_server_atom()`).
     pub fn with_substrate<S: NodeSubstrate<Mailbox = M>>(
         substrate: &mut S,
         modules: Vec<ModuleEntry>,
