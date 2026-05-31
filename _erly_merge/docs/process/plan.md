@@ -40,31 +40,30 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**Status-accuracy + readiness fleet pass** (top-of-`backlog.md`). The
-host-fleet `NodeSubstrate` retrofit is now closed -- `net-kernel-host` was
-deleted as shapeless rather than retrofitted (see `by-design.md`). Pull the
-fleet's `ready candidate` crates through the ADR-0005 walk coherently:
-`erly-file-host-{core,blocking,tokio}` (currently `anticipated` awaiting
-the deferred-oracle sign-off), the three `erly-pg-host-*`, the three
-`erly-supervisor-host-*`, and the three `erly-global-host-*` crates ship the
-deliberate `ready` flip together, not piecemeal. Detail in `backlog.md`
-(status-accuracy + readiness fleet pass entry).
+**Status-accuracy + readiness fleet pass -- wave 2** (top-of-`backlog.md`).
+The first wave -- `erly-file-host-{core,blocking,tokio}`,
+`erly-pg-host-{core,blocking,tokio}`,
+`erly-supervisor-host-{core,blocking,tokio}`,
+`erly-global-host-{core,blocking,tokio}` -- shipped `ready (v0.1)` together.
+The remaining host-tier `ready candidate` siblings -- `erly-code-host-*` and
+`erly-genserver-core` / `erly-genserver-tokio` (where blocking already shipped
+`ready`) -- ride the next walk through ADR-0005's release-readiness
+checklist, coherent across the fleet. The `erly-io-host-*` trio shipped
+`anticipated` and needs its first walkthrough before joining; that is wave 3
+of the pass.
 
 ## Up next
 
 Items behind *Now*, all in `backlog.md`:
 
-- **Status-accuracy + readiness fleet pass** (existing top-of-backlog item),
-  including the three `erly-file-host-{core,blocking,tokio}` crates (`Status:
-  anticipated`, awaiting the ADR-0005 readiness walk + deferred-oracle sign-off)
-  and now the three `erly-pg-host-{core,blocking,tokio}`, three
-  `erly-supervisor-host-{core,blocking,tokio}`, and three
-  `erly-global-host-{core,blocking,tokio}` crates (all shipped as `Status:
-  ready candidate`, like the code-host / file-host `-core` family -- the
-  deliberate `ready` flip happens here, coherently across the host fleet, not
-  piecemeal). The newly-graduated `erly-node-substrate-conformance` shipped its
-  scope doc `ready` (test-only infra, like `erly-otp-harness`), so it is NOT
-  part of this pass.
+- **Status-accuracy + readiness fleet pass -- wave 2** (next): the
+  remaining `ready candidate` host-tier crates (`erly-code-host-{core,blocking,tokio}`,
+  `erly-genserver-core`, `erly-genserver-tokio`) walk ADR-0005's
+  release-readiness checklist and flip to `ready (v0.1)` coherently. Wave 1
+  closed (`file-host`, `pg-host`, `supervisor-host`, `global-host` trios all
+  shipped `ready (v0.1)`).
+- **Wave 3 of the pass** (after wave 2): `erly-io-host-{core,blocking,tokio}`
+  (currently `anticipated`; needs its first walkthrough, then flip).
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -72,39 +71,51 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**`global-host` `-core` retrofit -- `erly-global-host-core` extracted; both
-runtime crates are thin bridges; tokio reaches blocking parity.** Core
-`erly-global-host-core` (layer 8, sans-io, generic over `NodeSubstrate`)
-holds the full local `global` registry surface lifted from the
-already-substrate-generic blocking sibling: `Term`-keyed names (atoms,
-tuples, integers, ...), OTP-`where/1` liveness-aware `register_name`
-(overwrites a stale entry whose local pid is dead) and `whereis_name` /
-`send` (return `None` / `NotRegistered` for a dead local pid),
-**idempotent** `unregister_name` matching OTP `global:unregister_name/1`,
-local/remote `send` routing via the substrate's `is_local_pid`, and the
-OTP `global_multi_name_action = allow` escape hatch via
-`new_allowing_multi_name`. `GlobalHostError<E>` is generic over the
-substrate error; consumers see `GlobalHostError<NodeError>` for both nodes.
+**Status-accuracy + readiness fleet pass -- wave 1: four host families flip
+to `ready (v0.1)` together.** `erly-file-host-{core,blocking,tokio}`,
+`erly-pg-host-{core,blocking,tokio}`,
+`erly-supervisor-host-{core,blocking,tokio}`, and
+`erly-global-host-{core,blocking,tokio}` shipped the coherent `ready` flip
+through one ADR-0005 release-readiness walk each.
 
-Blocking is now a thin re-export (`pub use erly_global_host_core::{...}`)
--- the blocking node already implements `NodeSubstrate` directly (ADR
-0035), so the bridge needs no helpers. Tokio rebuilt as an async bridge:
-per-call methods acquire a `NodeSubstrateGuard` via
-`Node::substrate().await`, dispatch into the substrate-generic core, and
-drop the guard. `unregister_name`, `registered_names`, and
-`registered_count` are pure registry ops and take no node lock. The tokio
-crate's previous degraded surface (Atom-only names, no liveness gating, no
-`PidAlreadyRegistered`, non-idempotent unregister) is gone -- it now
-matches the blocking sibling.
+Per-crate, all twelve scope docs now carry the ADR-0005 template header
+block (`Status: ready` / `Release: v0.1` / `Layer: 8`) in place of the
+ad-hoc bold-Status lines; `## Out of scope` split into `### Out of domain`
+and `### Deferred (with engineering reason)` subsections; explicit
+`## Definition of done`, `## Performance budget`, `## Runtime stance`, and
+`## Open questions` sections added (bridge crates inherit from `-core` with
+one-line forward references). `erly-file-host-core` was stale at
+`anticipated` despite the bridges sitting at `ready candidate`; flipped
+directly to `ready`.
 
-Tests: core holds the 4-test cross-substrate suite over `StubSubstrate`
-(register/whereis/send + dead-pid-overwrite + remote-pid skip-liveness +
-send-unknown); blocking keeps its 22-test real-Node registry suite
-unchanged through the re-export; tokio gained an 18-test parity suite
-mirroring blocking's coverage (live/dead local pids, remote-pid skip,
-multi-name opt-in, non-atom term names, dead-pid send failure). All three
-crates ship `Status: ready candidate` (the `ready` flip rides the
-host-fleet readiness pass). Preflight green.
+The two deferred-with-trigger items the walk surfaced were both signed off
+as principled host-crate analogues of ADR 0016. `erly-supervisor-host-core`
+reclassified its ADR-0008 differential oracle from "must-build-before-ready"
+to "deferred-with-engineering-reason" (the real-OTP-as-client host harness
+shape per `docs/design/06-concurrency-direction.md` has not landed); the
+cross-substrate state-machine tests, the `is_clean_shutdown` truth table,
+and the bridge integration tests pin behaviour in the interim. The same
+shape (matching `erly-file-host-core` and `erly-code-host-core` already in
+this posture) makes the sign-off a fleet-coherent decision rather than a
+per-crate one. The supervisor's `substrate.exit` fire-and-forget path
+(`pump_next` / `escalate_in_flight`) was documented as out-of-domain:
+OTP's `exit/2` is fire-and-forget by contract, the shipped substrates are
+infallible at that op, and foreign-substrate consumers (DREAM) own their
+own recovery path. `erly-global-host-core` named its ADR-0008 oracle "N/A
+at v0.1" explicitly -- HashMap-backed local registry has no wire format
+to differential against; the cluster-wide synchronisation surface is
+out-of-domain for this crate.
+
+The roadmap at-a-glance table consolidated to one row per family
+(`erly-{file,supervisor,pg,global}-host-{core,blocking,tokio}` | layer 8 |
+status `ready (v0.1)`) replacing the earlier split blocking/tokio rows that
+still showed `anticipated` after the NodeSubstrate retrofit landed.
+A small pg-host probe doc-comment pointing at a stale test path was fixed
+in passing.
+
+Tests: `cargo test -p` across the twelve crates green (8+8+91 for
+file-host, 47+3+5 for pg-host, 16+5+72+6 for supervisor-host, 4+22+17 for
+global-host). Preflight green.
 
 ## Recent discoveries
 

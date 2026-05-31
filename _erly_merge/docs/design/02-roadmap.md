@@ -472,16 +472,14 @@ when the crate actually lands. Scope docs at
 | `erly-node-substrate`         | 6    | 4.7   | anticipated (NodeSubstrate seam; Wave-5 prerequisite, ADR 0034) |
 | `erly-node-blocking`          | 7    | 5     | ready (v0.1) |
 | `erly-node-tokio`             | 7    | 6     | anticipated (Mode A/B/C substrate live; release-readiness pending) |
-| `erly-file-host-{blocking,tokio}` | 8 | 4.8   | anticipated (near-term DREAM unblocker; `prim_file`/`file_server_2`) |
+| `erly-file-host-{core,blocking,tokio}` | 8 | 4.8 | ready (v0.1) |
 | `erly-app-control-{blocking,tokio}` | 8 | 8   | anticipated (application:load/start/stop host; sibling of erly-app-runtime codec) |
 | `erly-genserver-blocking`     | 8    | 5     | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
 | `erly-genserver-tokio`        | 8    | 7     | anticipated (Wave 7 of the concurrency buildout; generic over NodeSubstrate) |
-| `erly-supervisor-host-blocking` | 8  | 5     | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
-| `erly-supervisor-host-tokio`  | 8    | 7     | anticipated (Wave 7 of the concurrency buildout; generic over NodeSubstrate) |
-| `erly-pg-host-blocking`       | 8    | 8     | anticipated (local membership + peer-broadcast built; retrofit onto NodeSubstrate pending; DREAM-consumed -- reconcile Status) |
-| `erly-pg-host-tokio`          | 8    | 8     | in progress (local membership + peer-broadcast landed; first consumer DREAM v0.5; retrofit onto NodeSubstrate pending; ADR-0005 walk pending) |
+| `erly-supervisor-host-{core,blocking,tokio}` | 8 | 5,7 | ready (v0.1) |
+| `erly-pg-host-{core,blocking,tokio}` | 8 | 8     | ready (v0.1) |
 | `erly-erpc-host-{blocking,tokio}` | 8 | 8    | anticipated (built; retrofit onto NodeSubstrate pending -- ADR 0034) |
-| `erly-global-host-{blocking,tokio}` | 8 | 9 | anticipated (built; retrofit onto NodeSubstrate pending; DREAM-consumed -- reconcile Status) |
+| `erly-global-host-{core,blocking,tokio}` | 8 | 9 | ready (v0.1) |
 | `erly-code-host-{blocking,tokio}` | 8 | 8    | anticipated (generic over NodeSubstrate) |
 | `erly-io-host-{blocking,tokio}` | 8  | 9     | anticipated (generic over NodeSubstrate) |
 | `erly-cover-blocking`             | 7    | 5     | ready (v0.1) |

@@ -52,13 +52,37 @@ this doc becomes a graveyard.
   **DREAM-consumed crates are the sharp edge:** crates DREAM links
   (`erly-erldist-tokio`, `erly-pg-host-{core,blocking,tokio}`,
   `erly-global-host-*`, `erly-genserver-blocking`, `erly-erpc-host-*`) must
-  have a Status that reflects reality. The three
-  `erly-pg-host-{core,blocking,tokio}` and three
-  `erly-global-host-{core,blocking,tokio}` crates shipped `Status: ready
-  candidate` (like the `code-host` / `file-host` `-core` families) and join
-  this pass for the deliberate `ready` flip; do it coherently across the
-  host fleet, not piecemeal.
+  have a Status that reflects reality.
   `docs/process/periodic-audit.md` is the natural runner.
+  - **Wave 1 -- DONE.** `erly-file-host-{core,blocking,tokio}`,
+    `erly-pg-host-{core,blocking,tokio}`,
+    `erly-supervisor-host-{core,blocking,tokio}`, and
+    `erly-global-host-{core,blocking,tokio}` -- twelve scope docs walked,
+    template-conformed (ADR-0005 header block, Out-of-scope classified,
+    explicit DoD / Performance budget / Runtime stance / Open questions),
+    coherently flipped to `Status: ready (v0.1)`. Two deferred-with-trigger
+    items sign-off as host-crate analogues of ADR 0016: supervisor-host's
+    differential oracle (reclassified from must-build-before-ready) and the
+    `substrate.exit` fire-and-forget path (documented as out-of-domain;
+    OTP-faithful for `exit/2`, shipped substrates infallible).
+    `erly-global-host-core`'s ADR-0008 oracle named "N/A at v0.1" -- HashMap
+    state, no wire format. Roadmap at-a-glance table consolidated.
+  - **Wave 2 -- pending.** Remaining `ready candidate` host-tier crates:
+    `erly-code-host-{core,blocking,tokio}`, `erly-genserver-core`,
+    `erly-genserver-tokio` (blocking already `ready`). Same template walk,
+    coherent flip to `ready (v0.1)`. Likely findings (per wave 1 pattern):
+    same missing DoD / Performance budget / Runtime stance sections;
+    deferred-oracle reclassification for code-host as ADR 0016 analogue;
+    genserver's reply-mapping classify/outcome split already documented in
+    `-core`.
+  - **Wave 3 -- pending after wave 2.** `erly-io-host-{core,blocking,tokio}`
+    is currently `anticipated` despite shipped `src/` -- needs its first
+    ADR-0005 walkthrough (Status flip `anticipated` -> `ready candidate` ->
+    `ready` in one pass, like file-host-core in wave 1).
+  - **Subsequent waves.** `erly-erpc-host-{blocking,tokio}` (still
+    `anticipated` on the roadmap), then anything else surfaced by the
+    `anticipated`-with-`src/` audit. The CI-gate enhancement (cross-check
+    `Status: anticipated` against non-stub `src/`) would land here.
 
 - **`erly-io-lib` consolidation sweep.** Now a faithful `io_lib:format` /
   `write` renderer exists, sweep hand-rolled partial term-formatters
