@@ -1,0 +1,1231 @@
+//! [`SupervisorHost`]: the substrate-generic supervisor tree state machine.
+//!
+//! The host logic is **generic over [`NodeSubstrate`]** (ADR 0034) and
+//! **parameterized by the mailbox type `M`** (per the by-design rule for
+//! mailbox-owning hosts -- the supervisor owns the registered pid's mailbox,
+//! and a transient tokio `NodeSubstrateGuard` can't be threaded through the
+//! struct). Every substrate operation (spawn / monitor / demonitor / exit /
+//! register) goes through the trait, so the same supervisor serves
+//! `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own cooperative
+//! scheduler (DREAM).
+//!
+//! ## Closures live in the bridges
+//!
+//! The user-facing `start_fn` closure lives in the runtime bridges
+//! (`erly-supervisor-host-blocking` and `erly-supervisor-host-tokio`), not in
+//! this crate. Reason: the closure shape differs across runtimes (the blocking
+//! bridge's is a sync `Fn(&mut Node) -> Result<Pid, _>`; the tokio bridge's is
+//! an async `Fn(&Node) -> BoxFuture<Result<Pid, _>>`), and no single signature
+//! works for both. The core is therefore closure-free: it stores metadata-only
+//! [`ChildSpec`]s and asks the bridge to start children via the
+//! [`next_pending_start`](SupervisorHost::next_pending_start) /
+//! [`apply_start_result`](SupervisorHost::apply_start_result) protocol.
+//!
+//! ## Synchronous shutdown as a resumable state machine
+//!
+//! OTP's `supervisor` blocks in a selective receive inside its `gen_server`
+//! callback while a child is shutting down (`shutdown/1`,
+//! `supervisor.erl:1609-1657`). `NodeSubstrate` carries no `recv` by design, so
+//! the host cannot block inside its generic logic. Instead, a termination that
+//! must wait for a child's DOWN is modelled as a `PendingTermination`: the
+//! generic logic *sends the exit signal* (`substrate.exit`) and records the
+//! awaited child, then **returns to the driver**. When the awaited
+//! `MonitorDown` is fed back in via [`handle_event`](SupervisorHost::handle_event),
+//! the state machine advances -- terminating the next child in the sequence or
+//! running the deferred completion (drop temporaries + restart survivors --
+//! survivors are queued for the bridge to start via `next_pending_start`).
+
+use std::collections::{HashMap, VecDeque};
+
+use erly_etf::Term;
+use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
+use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+
+use crate::error::SupervisorHostError;
+use crate::event::SupervisorEvent;
+use crate::restart::{AutoShutdown, IntensityTracker, RestartStrategy};
+use crate::spec::{ChildEntry, ChildSpec, ChildType, Modules, RestartType, Shutdown};
+
+/// Shorthand for the crate error specialised to a substrate's error type.
+type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;
+
+/// A child whose termination has been requested: its exit signal was sent and
+/// the supervisor is awaiting its `MonitorDown`.
+struct AwaitingChild {
+    /// Index into `children`.
+    idx: usize,
+    /// The child's pid (for diagnostics / the synthetic-DOWN fallback).
+    pid: Pid,
+    /// The monitor ref the awaited DOWN must carry.
+    mon_ref: Ref,
+    /// The child's shutdown policy (drives the bridge's deadline / escalation).
+    shutdown: Shutdown,
+    /// The child id (for the `ShutdownError` event).
+    id: Atom,
+    /// Whether a `Timeout` child has already been escalated to `kill`.
+    escalated: bool,
+}
+
+/// Which group-restart strategy a [`Completion::GroupRestart`] resumes.
+#[derive(Clone, Copy)]
+enum GroupKind {
+    /// `one_for_all`: terminate every alive child, restart all survivors.
+    All,
+    /// `rest_for_one`: terminate the children after the failed one, restart
+    /// from the failed index forward.
+    Rest,
+}
+
+/// The non-blocking action a termination sequence runs once every child in it
+/// is confirmed dead.
+enum Completion {
+    /// `terminate_child`: remove the entry at this index. No restart.
+    RemoveEntry {
+        /// The index to remove (stable across the single-child wait).
+        idx: usize,
+    },
+    /// A group restart: drop temporaries, then restart survivors.
+    GroupRestart {
+        /// Which group strategy is resuming.
+        kind: GroupKind,
+        /// The failed child's index (the `rest_for_one` pivot).
+        failed_idx: usize,
+    },
+}
+
+/// A termination sequence in progress -- the inverted, resumable form of OTP's
+/// blocking `shutdown/1` loop.
+struct PendingTermination {
+    /// The child currently being awaited (`None` only transiently inside
+    /// [`SupervisorHost::pump_next`]; externally, `Some` whenever a
+    /// `PendingTermination` is active).
+    awaiting: Option<AwaitingChild>,
+    /// Child indices still to terminate, in termination order.
+    remaining: VecDeque<usize>,
+    /// What to run once the sequence completes.
+    completion: Completion,
+}
+
+/// A view of the child whose DOWN the supervisor is currently awaiting.
+///
+/// A driver inspects this to decide what to feed (the DOWN for `mon_ref`) and,
+/// for a `Timeout` child, how long to wait before calling
+/// [`SupervisorHost::escalate_in_flight`].
+#[derive(Debug, Clone)]
+pub struct PendingAwait {
+    /// The awaited child's pid.
+    pub pid: Pid,
+    /// The monitor ref the awaited DOWN must carry.
+    pub mon_ref: Ref,
+    /// The awaited child's shutdown policy.
+    pub shutdown: Shutdown,
+    /// Whether the child has already been escalated to `kill`.
+    pub escalated: bool,
+}
+
+/// A local supervisor tree, generic over the [`NodeSubstrate`] it runs on and
+/// parameterized by the mailbox type `M`.
+///
+/// `SupervisorHost` tracks child processes and reacts to their failures by
+/// applying the configured [`RestartStrategy`]. It monitors each child via
+/// `NodeSubstrate::monitor` (the supervisor's own pid is the monitor `from`).
+///
+/// # Drive loop integration
+///
+/// The supervisor does not own a thread. A bridge drives it by:
+///
+/// 1. Feeding [`SubstrateEvent`]s into [`handle_event`](Self::handle_event)
+///    (events derived from the supervisor's own mailbox).
+/// 2. Draining queued starts via [`next_pending_start`](Self::next_pending_start),
+///    invoking the user closure for each, and feeding the result via
+///    [`apply_start_result`](Self::apply_start_result).
+/// 3. When a shutdown is in flight (see [`pending_await`](Self::pending_await)),
+///    feeding the awaited DOWN and -- for a `Timeout` child -- calling
+///    [`escalate_in_flight`](Self::escalate_in_flight) once the grace period
+///    elapses.
+/// 4. Calling [`drive_retries`](Self::drive_retries) when
+///    [`has_pending_retries`](Self::has_pending_retries) holds.
+pub struct SupervisorHost<M> {
+    /// The supervisor's own local pid (used as the `from` in monitor calls).
+    self_pid: Pid,
+    /// The mailbox owned by the supervisor's self pid. Opaque to the generic
+    /// logic; used by the bridge's concrete drive loop.
+    mailbox: M,
+    /// The restart strategy.
+    strategy: RestartStrategy,
+    /// Intensity tracker for restart flooding.
+    intensity: IntensityTracker,
+    /// Ordered child entries (insertion order is the restart order for
+    /// `rest_for_one` and `one_for_all`).
+    children: Vec<ChildEntry>,
+    /// Monitor ref -> child index, for fast dispatch of `MonitorDown` events.
+    monitor_map: HashMap<Ref, usize>,
+    /// Events buffered while a termination is in flight (a different child's
+    /// DOWN, an `Exit`, a stray message), replayed once the sequence completes.
+    /// Deferring keeps `children` indices stable across the in-progress
+    /// group-restart loop while preserving OTP's selective-receive ordering.
+    pending_redispatch: Vec<SubstrateEvent>,
+    /// The in-flight termination sequence, if any.
+    pending_termination: Option<PendingTermination>,
+    /// The automatic-shutdown policy (OTP 24+'s `auto_shutdown` flag). Defaults
+    /// to [`AutoShutdown::Never`] (OTP's default), set via
+    /// [`SupervisorHost::set_auto_shutdown`].
+    auto_shutdown: AutoShutdown,
+    /// Observability event accumulator. Drained by [`SupervisorHost::take_events`].
+    events: Vec<SupervisorEvent>,
+    /// Pending start work the bridge must run, FIFO. Each entry is a child
+    /// index. The bridge calls
+    /// [`next_pending_start`](Self::next_pending_start) to pop the next index,
+    /// invokes the user closure, then feeds the result via
+    /// [`apply_start_result`](Self::apply_start_result).
+    pending_starts: VecDeque<usize>,
+}
+
+impl<M> SupervisorHost<M> {
+    /// Create a new `SupervisorHost` over `substrate`.
+    ///
+    /// Spawns a local pid for the supervisor with a trap-exit mailbox (so that
+    /// `MonitorDown` and `Exit` signals are delivered). The mailbox is
+    /// accessible via [`SupervisorHost::mailbox`].
+    pub fn with_substrate<S>(
+        substrate: &mut S,
+        strategy: RestartStrategy,
+        max_restarts: u32,
+        max_seconds: u64,
+    ) -> Result<Self, SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let (self_pid, mailbox) = substrate
+            .spawn_local(SpawnOptions { trap_exit: true })
+            .map_err(SupervisorHostError::Substrate)?;
+        Ok(Self {
+            self_pid,
+            mailbox,
+            strategy,
+            intensity: IntensityTracker::new(max_restarts, max_seconds),
+            children: Vec::new(),
+            monitor_map: HashMap::new(),
+            pending_redispatch: Vec::new(),
+            pending_termination: None,
+            auto_shutdown: AutoShutdown::Never,
+            events: Vec::new(),
+            pending_starts: VecDeque::new(),
+        })
+    }
+
+    /// Set the automatic-shutdown policy (OTP 24+'s `auto_shutdown` flag).
+    ///
+    /// Rejects `AnySignificant` / `AllSignificant` on a `SimpleOneForOne`
+    /// supervisor with [`SupervisorHostError::InvalidChildSpec`], mirroring
+    /// OTP's `validAutoShutdownForStrategy/2` throw
+    /// (`supervisor.erl:2080-2083`).
+    pub fn set_auto_shutdown<E>(
+        &mut self,
+        policy: AutoShutdown,
+    ) -> Result<(), SupervisorHostError<E>> {
+        if policy != AutoShutdown::Never && self.strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::InvalidChildSpec {
+                reason: "auto_shutdown any_significant/all_significant is invalid for \
+                         simple_one_for_one",
+            });
+        }
+        self.auto_shutdown = policy;
+        Ok(())
+    }
+
+    /// The supervisor's own local pid.
+    pub fn self_pid(&self) -> &Pid {
+        &self.self_pid
+    }
+
+    /// Return a reference to the supervisor's own mailbox.
+    pub fn mailbox(&mut self) -> &mut M {
+        &mut self.mailbox
+    }
+
+    /// Drain and return all [`SupervisorEvent`]s accumulated since the last
+    /// call (or since construction).
+    pub fn take_events(&mut self) -> Vec<SupervisorEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The configured restart strategy.
+    pub fn strategy(&self) -> RestartStrategy {
+        self.strategy
+    }
+
+    /// The configured `auto_shutdown` policy.
+    pub fn auto_shutdown(&self) -> AutoShutdown {
+        self.auto_shutdown
+    }
+
+    // ---- Spec validation (bridge calls before invoking closure) ----
+
+    /// Validate a spec for a named `start_child` operation. Bridge calls this
+    /// before invoking the user's start closure; on success the bridge then
+    /// invokes the closure and feeds the pid into
+    /// [`register_started_child`](Self::register_started_child).
+    ///
+    /// Mirrors OTP's pre-start checks: rejects on `SimpleOneForOne` (must use
+    /// dynamic), duplicate id, and invalid `significant` flag combinations.
+    pub fn validate_for_start<E>(&self, spec: &ChildSpec) -> Result<(), SupervisorHostError<E>> {
+        self.ensure_idle()?;
+        if self.strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
+        }
+        if self.children.iter().any(|e| e.spec.id == spec.id) {
+            return Err(SupervisorHostError::ChildAlreadyRegistered {
+                id: spec.id.clone(),
+            });
+        }
+        self.validate_significant(spec)?;
+        Ok(())
+    }
+
+    /// Validate a spec for a `start_dynamic_child` operation (the
+    /// `SimpleOneForOne` shared-spec entry point).
+    pub fn validate_for_dynamic_start<E>(
+        &self,
+        spec: &ChildSpec,
+    ) -> Result<(), SupervisorHostError<E>> {
+        self.ensure_idle()?;
+        if self.strategy != RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
+        }
+        self.validate_significant(spec)?;
+        Ok(())
+    }
+
+    /// Register a successfully-started child (bridge invoked the closure and
+    /// got `Ok(pid)`). Installs the monitor and emits `ChildStarted`.
+    ///
+    /// For the named `start_child` path; precede with
+    /// [`validate_for_start`](Self::validate_for_start). For dynamic children
+    /// use [`register_dynamic_started_child`](Self::register_dynamic_started_child).
+    pub fn register_started_child<S>(
+        &mut self,
+        substrate: &mut S,
+        spec: ChildSpec,
+        pid: Pid,
+    ) -> Result<usize, SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let id = spec.id.clone();
+        let idx = self.children.len();
+        self.children.push(ChildEntry {
+            spec,
+            pid: Some(pid.clone()),
+            restarting: false,
+        });
+        self.set_monitor(substrate, idx)?;
+        self.events.push(SupervisorEvent::ChildStarted { id, pid });
+        Ok(idx)
+    }
+
+    /// Register a dynamic child under a `SimpleOneForOne` supervisor. Same
+    /// shape as [`register_started_child`](Self::register_started_child); kept
+    /// as a distinct method for symmetry with OTP's two entry points and to
+    /// make call sites readable.
+    pub fn register_dynamic_started_child<S>(
+        &mut self,
+        substrate: &mut S,
+        spec: ChildSpec,
+        pid: Pid,
+    ) -> Result<usize, SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        self.register_started_child(substrate, spec, pid)
+    }
+
+    // ---- Termination ----
+
+    /// Request termination of a child by id, returning once the exit signal has
+    /// been sent (NOT once the child is dead).
+    ///
+    /// This is the substrate-neutral half of `terminate_child`: it sends the
+    /// child's exit signal and records a `PendingTermination`, then returns.
+    /// The child's entry is removed once its DOWN is fed back through
+    /// [`handle_event`](Self::handle_event). A bridge that wants the
+    /// synchronous ergonomic (return only once dead) drains the supervisor's
+    /// own mailbox until [`has_pending_termination`](Self::has_pending_termination)
+    /// reports `false`.
+    ///
+    /// OTP rejects `terminate_child` by id on a `simple_one_for_one` supervisor
+    /// (`supervisor.erl:1098-1101`); dynamic children are terminated by pid.
+    pub fn request_terminate_child<S>(
+        &mut self,
+        substrate: &mut S,
+        id: &Atom,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        self.ensure_idle()?;
+        if self.strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::SimpleOneForOneTerminateByPid);
+        }
+        let idx = self
+            .children
+            .iter()
+            .position(|e| &e.spec.id == id)
+            .ok_or_else(|| SupervisorHostError::ChildNotFound { id: id.clone() })?;
+
+        if self.children[idx].pid.is_none() {
+            self.remove_child_at(substrate, idx);
+            return Ok(());
+        }
+
+        self.pending_termination = Some(PendingTermination {
+            awaiting: None,
+            remaining: VecDeque::from([idx]),
+            completion: Completion::RemoveEntry { idx },
+        });
+        self.pump_next(substrate)
+    }
+
+    // ---- Observability ----
+
+    /// Return a snapshot of `which_children` information.
+    ///
+    /// Each entry is `(id, status, child_type, modules)` matching OTP's
+    /// `supervisor:which_children/1` tuple shape (`supervisor.erl:1169-1180`).
+    /// For `simple_one_for_one` supervisors the `id` is the atom `undefined`
+    /// (`supervisor.erl:1162-1167`).
+    pub fn which_children(&self) -> Vec<WhichChild> {
+        let simple = self.strategy == RestartStrategy::SimpleOneForOne;
+        self.children
+            .iter()
+            .map(|e| WhichChild {
+                id: if simple {
+                    undefined_atom()
+                } else {
+                    e.spec.id.clone()
+                },
+                status: match (&e.pid, e.restarting) {
+                    (Some(pid), _) => ChildStatus::Running(pid.clone()),
+                    (None, true) => ChildStatus::Restarting,
+                    (None, false) => ChildStatus::NotRunning,
+                },
+                child_type: e.spec.child_type,
+                modules: e.spec.modules.clone(),
+            })
+            .collect()
+    }
+
+    /// Return child counts. Mirrors OTP `supervisor:count_children/1`.
+    pub fn count_children(&self) -> ChildCounts {
+        let mut counts = ChildCounts::default();
+        for entry in &self.children {
+            counts.specs += 1;
+            match entry.spec.child_type {
+                ChildType::Worker => counts.workers += 1,
+                ChildType::Supervisor => counts.supervisors += 1,
+            }
+            if entry.pid.is_some() {
+                counts.active += 1;
+            }
+        }
+        counts
+    }
+
+    /// Whether a child-termination sequence is currently in flight.
+    pub fn has_pending_termination(&self) -> bool {
+        self.pending_termination.is_some()
+    }
+
+    /// A view of the child whose DOWN is currently awaited, if any.
+    pub fn pending_await(&self) -> Option<PendingAwait> {
+        self.pending_termination
+            .as_ref()
+            .and_then(|pt| pt.awaiting.as_ref())
+            .map(|aw| PendingAwait {
+                pid: aw.pid.clone(),
+                mon_ref: aw.mon_ref.clone(),
+                shutdown: aw.shutdown,
+                escalated: aw.escalated,
+            })
+    }
+
+    /// Whether any child is in the `restarting` state awaiting a deferred retry.
+    pub fn has_pending_retries(&self) -> bool {
+        self.children.iter().any(|e| e.restarting)
+    }
+
+    // ---- Pending-start protocol (closure call-points the bridge runs) ----
+
+    /// Pop the next child-index the bridge should start.
+    ///
+    /// After [`handle_event`](Self::handle_event),
+    /// [`request_terminate_child`](Self::request_terminate_child), and
+    /// [`drive_retries`](Self::drive_retries), the bridge drains pending
+    /// starts in a loop:
+    ///
+    /// ```ignore
+    /// while let Some(idx) = host.next_pending_start() {
+    ///     let spec = host.spec_at(idx).clone();
+    ///     let pid_result = bridge_call_closure(&spec);
+    ///     host.apply_start_result(sub, idx, pid_result)?;
+    /// }
+    /// ```
+    ///
+    /// OTP's `start_children` (`supervisor.erl:1550-1561`) stops at the first
+    /// start failure and leaves the remaining children to be picked up by the
+    /// deferred retry; [`apply_start_result`](Self::apply_start_result) on an
+    /// `Err` clears the rest of the queue accordingly. The bridge does not
+    /// need to special-case this -- the loop above simply exits when
+    /// `next_pending_start` returns `None`.
+    pub fn next_pending_start(&mut self) -> Option<usize> {
+        self.pending_starts.pop_front()
+    }
+
+    /// Read-only access to a child's spec by index. Bridge looks this up when
+    /// it needs the user's starter for the child returned by
+    /// [`next_pending_start`](Self::next_pending_start).
+    pub fn spec_at(&self, idx: usize) -> &ChildSpec {
+        &self.children[idx].spec
+    }
+
+    /// The number of currently-tracked children (the upper bound on a valid
+    /// child index).
+    pub fn child_count(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Feed the result of a bridge-invoked start closure back into the core.
+    ///
+    /// On `Ok(pid)`: install the pid, set the monitor, emit `ChildRestarted`.
+    /// (Initial named/dynamic starts go via
+    /// [`register_started_child`](Self::register_started_child) /
+    /// [`register_dynamic_started_child`](Self::register_dynamic_started_child),
+    /// which emit `ChildStarted`. `apply_start_result` is the restart-path
+    /// callback, so its success event is always `ChildRestarted`.)
+    ///
+    /// On `Err(_)`: emit `ChildStartError` + `RestartRetryScheduled`, set the
+    /// `restarting` flag for `idx`, and clear the rest of the pending-start
+    /// queue -- OTP's `start_children` (`supervisor.erl:1550-1561`) stops at
+    /// the first failure; the remaining children are picked up by the next
+    /// [`drive_retries`](Self::drive_retries) tick.
+    pub fn apply_start_result<S>(
+        &mut self,
+        substrate: &mut S,
+        idx: usize,
+        result: Result<Pid, SubErr<S>>,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let id = self.children[idx].spec.id.clone();
+        match result {
+            Ok(pid) => {
+                self.children[idx].pid = Some(pid.clone());
+                self.children[idx].restarting = false;
+                let ref_ = substrate
+                    .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
+                    .map_err(SupervisorHostError::Substrate)?;
+                self.monitor_map.insert(ref_, idx);
+                self.events
+                    .push(SupervisorEvent::ChildRestarted { id, pid });
+                Ok(())
+            }
+            Err(_) => {
+                // OTP `?report_error(start_error, ...)` + `{try_again, Id}`
+                // (`supervisor.erl:1538-1539`).
+                self.events
+                    .push(SupervisorEvent::ChildStartError { id: id.clone() });
+                self.events
+                    .push(SupervisorEvent::RestartRetryScheduled { id });
+                self.children[idx].restarting = true;
+                // OTP's start_children stops at the first failure; clear the
+                // rest of this pass. drive_retries will re-queue them.
+                self.pending_starts.clear();
+                Ok(())
+            }
+        }
+    }
+
+    // ---- Event handling ----
+
+    /// Process one driver-fed [`SubstrateEvent`].
+    ///
+    /// The substrate-neutral entry point. When a termination is in flight, only
+    /// the awaited `MonitorDown` advances the sequence; every other event is
+    /// buffered and replayed once the sequence completes (OTP's selective
+    /// receive). When idle, the event is dispatched normally and may *begin* a
+    /// termination sequence (a group restart) or queue pending starts (an
+    /// OneForOne restart-on-down).
+    ///
+    /// Returns `Err(MaxRestartIntensityExceeded)` / `Err(AutoShutdownTriggered)`
+    /// when the supervisor should stop.
+    pub fn handle_event<S>(
+        &mut self,
+        substrate: &mut S,
+        event: SubstrateEvent,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        if let Some(pt) = self.pending_termination.as_ref() {
+            if let Some(aw) = pt.awaiting.as_ref()
+                && let SubstrateEvent::MonitorDown { ref_, reason, .. } = &event
+                && *ref_ == aw.mon_ref
+            {
+                let reason = reason.clone();
+                return self.advance_termination(substrate, reason);
+            }
+            self.pending_redispatch.push(event);
+            return Ok(());
+        }
+        self.dispatch_idle(substrate, event)
+    }
+
+    /// Pop the next buffered re-dispatch event (FIFO, preserving arrival order).
+    ///
+    /// A bridge processing buffered events between termination sequences pulls
+    /// them via this method and feeds them back through
+    /// [`handle_event`](Self::handle_event).
+    pub fn next_buffered(&mut self) -> Option<SubstrateEvent> {
+        if self.pending_redispatch.is_empty() {
+            None
+        } else {
+            Some(self.pending_redispatch.remove(0))
+        }
+    }
+
+    /// Escalate the in-flight child's shutdown to an untrappable `kill`.
+    ///
+    /// A no-op unless a `Timeout` child is being awaited and has not already
+    /// been escalated (mirroring OTP's grace-period escalation in `shutdown/1`,
+    /// `supervisor.erl:1635-1656`). The bridge calls this once the child's
+    /// `Timeout` grace window elapses.
+    pub fn escalate_in_flight<S>(&mut self, substrate: &mut S) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let pid_to_kill = self.pending_termination.as_mut().and_then(|pt| {
+            pt.awaiting.as_mut().and_then(|aw| {
+                if !aw.escalated && matches!(aw.shutdown, Shutdown::Timeout(_)) {
+                    aw.escalated = true;
+                    Some(aw.pid.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(pid) = pid_to_kill {
+            let _ = substrate.exit(pid, kill_term());
+        }
+        Ok(())
+    }
+
+    /// Retry the deferred (re-)starts of every child currently in the
+    /// `restarting` state, in insertion order.
+    ///
+    /// Queues pending starts the bridge must drain via
+    /// [`next_pending_start`](Self::next_pending_start) +
+    /// [`apply_start_result`](Self::apply_start_result).
+    ///
+    /// Each `drive_retries` call records ONE restart against the intensity
+    /// tracker (matching OTP's single `add_restart` per `restart/2` retry pass,
+    /// `supervisor.erl:1473`).
+    pub fn drive_retries<S>(&mut self, substrate: &mut S) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        self.ensure_idle()?;
+        if !self.has_pending_retries() {
+            return Ok(());
+        }
+        if self.intensity.record_restart() {
+            self.events
+                .push(SupervisorEvent::MaxRestartIntensityReached);
+            return Err(SupervisorHostError::MaxRestartIntensityExceeded {
+                max_restarts: self.intensity.max_restarts(),
+                max_seconds: self.intensity.max_seconds(),
+            });
+        }
+        let Some(from) = self.children.iter().position(|e| e.pid.is_none()) else {
+            for entry in &mut self.children {
+                entry.restarting = false;
+            }
+            return Ok(());
+        };
+        self.queue_starts_from(substrate, from)
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    /// Reject a mutating operation while a termination sequence is in flight.
+    fn ensure_idle<E>(&self) -> Result<(), SupervisorHostError<E>> {
+        if self.pending_termination.is_some() {
+            return Err(SupervisorHostError::TerminationInProgress);
+        }
+        Ok(())
+    }
+
+    /// Dispatch a single event while idle (no termination in flight).
+    fn dispatch_idle<S>(
+        &mut self,
+        substrate: &mut S,
+        event: SubstrateEvent,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        match event {
+            SubstrateEvent::MonitorDown { ref_, reason, .. } => {
+                self.on_monitor_down(ref_, reason, substrate)
+            }
+            SubstrateEvent::Exit { from, reason } => {
+                if let Some(idx) = self
+                    .children
+                    .iter()
+                    .position(|e| e.pid.as_ref() == Some(&from))
+                {
+                    self.on_child_down(idx, reason, substrate)
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Validate a child spec's `significant` flag.
+    fn validate_significant<E>(&self, spec: &ChildSpec) -> Result<(), SupervisorHostError<E>> {
+        if !spec.significant {
+            return Ok(());
+        }
+        if self.auto_shutdown == AutoShutdown::Never {
+            return Err(SupervisorHostError::InvalidChildSpec {
+                reason: "a significant child requires auto_shutdown != never",
+            });
+        }
+        if spec.restart_type == RestartType::Permanent {
+            return Err(SupervisorHostError::InvalidChildSpec {
+                reason: "a significant child cannot be permanent (it would always restart)",
+            });
+        }
+        Ok(())
+    }
+
+    /// Evaluate the `auto_shutdown` policy after the child at `idx` has
+    /// terminated WITHOUT being restarted. Returns `true` when the supervisor
+    /// should self-shut-down.
+    fn auto_shutdown_triggered(&self, idx: usize) -> bool {
+        match self.auto_shutdown {
+            AutoShutdown::Never => false,
+            _ if !self.children[idx].spec.significant => false,
+            AutoShutdown::AnySignificant => true,
+            AutoShutdown::AllSignificant => !self
+                .children
+                .iter()
+                .enumerate()
+                .any(|(i, e)| i != idx && e.spec.significant && e.pid.is_some()),
+        }
+    }
+
+    /// Establish a monitor from `self_pid` to the child at `idx`.
+    fn set_monitor<S>(&mut self, substrate: &mut S, idx: usize) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        if let Some(pid) = self.children[idx].pid.clone() {
+            let ref_ = substrate
+                .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid))
+                .map_err(SupervisorHostError::Substrate)?;
+            self.monitor_map.insert(ref_, idx);
+        }
+        Ok(())
+    }
+
+    /// Remove a child entry at `idx`, updating the monitor map for all entries
+    /// after it (their indices shift).
+    fn remove_child_at<S>(&mut self, substrate: &mut S, idx: usize)
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let demonitor_ref = self
+            .monitor_map
+            .iter()
+            .find(|&(_, &i)| i == idx)
+            .map(|(r, _)| r.clone());
+        if let Some(ref_) = demonitor_ref {
+            self.monitor_map.remove(&ref_);
+            let _ = substrate.demonitor(self.self_pid.clone(), ref_);
+        }
+        self.children.remove(idx);
+        for v in self.monitor_map.values_mut() {
+            if *v > idx {
+                *v -= 1;
+            }
+        }
+        // Pending-start indices shift too -- if the bridge already started
+        // draining, this is defensive (a removal mid-drain only happens via
+        // `remove_child_at` paths whose pending_starts queue is empty), but
+        // keeping the queue in sync makes the invariant easier to reason about.
+        for q_idx in self.pending_starts.iter_mut() {
+            if *q_idx > idx {
+                *q_idx -= 1;
+            }
+        }
+    }
+
+    /// The monitor ref currently registered for the child at `idx`, if any.
+    fn monitor_ref_for(&self, idx: usize) -> Option<Ref> {
+        self.monitor_map
+            .iter()
+            .find(|&(_, &i)| i == idx)
+            .map(|(r, _)| r.clone())
+    }
+
+    /// Advance an in-flight termination after the awaited child's DOWN arrives.
+    fn advance_termination<S>(&mut self, substrate: &mut S, reason: Term) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let (idx, pid, mon_ref, id, shutdown) = {
+            let aw = self
+                .pending_termination
+                .as_ref()
+                .and_then(|pt| pt.awaiting.as_ref())
+                .expect("advance_termination requires an awaiting child");
+            (
+                aw.idx,
+                aw.pid.clone(),
+                aw.mon_ref.clone(),
+                aw.id.clone(),
+                aw.shutdown,
+            )
+        };
+
+        let is_permanent = self.children[idx].spec.restart_type == RestartType::Permanent;
+        let unexpected = !is_clean_shutdown(&reason, shutdown, is_permanent);
+        if unexpected {
+            self.events.push(SupervisorEvent::ShutdownError {
+                id,
+                pid: pid.clone(),
+                reason,
+            });
+        }
+
+        self.monitor_map.remove(&mon_ref);
+        self.children[idx].pid = None;
+
+        if let Some(pt) = self.pending_termination.as_mut() {
+            pt.awaiting = None;
+        }
+        self.pump_next(substrate)
+    }
+
+    /// Drive the in-flight termination forward.
+    fn pump_next<S>(&mut self, substrate: &mut S) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        loop {
+            let next = match self.pending_termination.as_mut() {
+                Some(pt) => pt.remaining.pop_front(),
+                None => return Ok(()),
+            };
+            let Some(idx) = next else {
+                let completion = self
+                    .pending_termination
+                    .take()
+                    .expect("pending_termination present in pump_next")
+                    .completion;
+                return self.run_completion(substrate, completion);
+            };
+            if self.children[idx].pid.is_none() {
+                continue;
+            }
+            let Some(mon_ref) = self.monitor_ref_for(idx) else {
+                self.children[idx].pid = None;
+                continue;
+            };
+            let pid = self.children[idx].pid.clone().expect("checked Some above");
+            let shutdown = self.children[idx].spec.shutdown;
+            let id = self.children[idx].spec.id.clone();
+            let initial = if matches!(shutdown, Shutdown::BrutalKill) {
+                kill_term()
+            } else {
+                shutdown_term()
+            };
+            let _ = substrate.exit(pid.clone(), initial);
+            if let Some(pt) = self.pending_termination.as_mut() {
+                pt.awaiting = Some(AwaitingChild {
+                    idx,
+                    pid,
+                    mon_ref: mon_ref.clone(),
+                    shutdown,
+                    id,
+                    escalated: false,
+                });
+            }
+            if let Some(reason) = self.take_buffered_down(&mon_ref) {
+                return self.advance_termination(substrate, reason);
+            }
+            return Ok(());
+        }
+    }
+
+    /// Remove and return the exit reason of a buffered `MonitorDown` matching
+    /// `mon_ref`, if one is queued in `pending_redispatch`.
+    fn take_buffered_down(&mut self, mon_ref: &Ref) -> Option<Term> {
+        let pos = self.pending_redispatch.iter().position(
+            |e| matches!(e, SubstrateEvent::MonitorDown { ref_, .. } if ref_ == mon_ref),
+        )?;
+        match self.pending_redispatch.remove(pos) {
+            SubstrateEvent::MonitorDown { reason, .. } => Some(reason),
+            _ => unreachable!("position matched a MonitorDown"),
+        }
+    }
+
+    /// Run the deferred completion of a finished termination sequence.
+    fn run_completion<S>(
+        &mut self,
+        substrate: &mut S,
+        completion: Completion,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        match completion {
+            Completion::RemoveEntry { idx } => {
+                self.remove_child_at(substrate, idx);
+                Ok(())
+            }
+            Completion::GroupRestart { kind, failed_idx } => {
+                let len = self.children.len();
+                let range_from = match kind {
+                    GroupKind::All => 0,
+                    GroupKind::Rest => failed_idx,
+                };
+                for i in (range_from..len).rev() {
+                    if self.children[i].spec.restart_type == RestartType::Temporary {
+                        self.children.remove(i);
+                        for v in self.monitor_map.values_mut() {
+                            if *v > i {
+                                *v -= 1;
+                            }
+                        }
+                    }
+                }
+                self.queue_starts_from(substrate, range_from)
+            }
+        }
+    }
+
+    /// React to a `MonitorDown` event for a child.
+    fn on_monitor_down<S>(
+        &mut self,
+        ref_: Ref,
+        reason: Term,
+        substrate: &mut S,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let idx = match self.monitor_map.remove(&ref_) {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        self.on_child_down(idx, reason, substrate)
+    }
+
+    /// React to a child at `idx` going down with the given reason.
+    fn on_child_down<S>(
+        &mut self,
+        idx: usize,
+        reason: Term,
+        substrate: &mut S,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let child_id = self.children[idx].spec.id.clone();
+        let child_pid = self.children[idx].pid.clone();
+
+        self.children[idx].pid = None;
+        if let Some(stale) = self.monitor_ref_for(idx) {
+            self.monitor_map.remove(&stale);
+        }
+
+        let should_restart = self.should_restart(idx, &reason);
+
+        if !should_restart {
+            let shutdown = self.auto_shutdown_triggered(idx);
+            if self.children[idx].spec.restart_type == RestartType::Temporary {
+                self.remove_child_at(substrate, idx);
+            }
+            if shutdown {
+                self.events.push(SupervisorEvent::AutoShutdownTriggered {
+                    trigger_id: child_id,
+                });
+                return Err(SupervisorHostError::AutoShutdownTriggered);
+            }
+            return Ok(());
+        }
+
+        if let Some(pid) = child_pid {
+            self.events.push(SupervisorEvent::ChildTerminated {
+                id: child_id.clone(),
+                pid,
+                reason: reason.clone(),
+            });
+        }
+
+        if self.intensity.record_restart() {
+            self.events
+                .push(SupervisorEvent::MaxRestartIntensityReached);
+            return Err(SupervisorHostError::MaxRestartIntensityExceeded {
+                max_restarts: self.intensity.max_restarts(),
+                max_seconds: self.intensity.max_seconds(),
+            });
+        }
+
+        match self.strategy {
+            RestartStrategy::OneForOne | RestartStrategy::SimpleOneForOne => {
+                self.queue_single_restart(idx);
+                Ok(())
+            }
+            RestartStrategy::OneForAll => self.begin_group_restart(substrate, GroupKind::All, idx),
+            RestartStrategy::RestForOne => {
+                self.begin_group_restart(substrate, GroupKind::Rest, idx)
+            }
+        }
+    }
+
+    /// Decide whether to restart the child at `idx` given the exit `reason`.
+    fn should_restart(&self, idx: usize, reason: &Term) -> bool {
+        match self.children[idx].spec.restart_type {
+            RestartType::Permanent => true,
+            RestartType::Temporary => false,
+            RestartType::Transient => !is_normal_or_shutdown(reason),
+        }
+    }
+
+    /// Queue a single-child restart for the bridge to run.
+    fn queue_single_restart(&mut self, idx: usize) {
+        self.pending_starts.push_back(idx);
+    }
+
+    /// Begin a group restart: terminate the affected alive children (in reverse
+    /// start order), then -- once all are confirmed dead -- drop temporaries and
+    /// queue restarts.
+    fn begin_group_restart<S>(
+        &mut self,
+        substrate: &mut S,
+        kind: GroupKind,
+        failed_idx: usize,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let len = self.children.len();
+        let remaining: VecDeque<usize> = match kind {
+            GroupKind::All => (0..len)
+                .rev()
+                .filter(|&i| self.children[i].pid.is_some())
+                .collect(),
+            GroupKind::Rest => ((failed_idx + 1)..len)
+                .rev()
+                .filter(|&i| self.children[i].pid.is_some())
+                .collect(),
+        };
+        self.pending_termination = Some(PendingTermination {
+            awaiting: None,
+            remaining,
+            completion: Completion::GroupRestart { kind, failed_idx },
+        });
+        self.pump_next(substrate)
+    }
+
+    /// Queue restarts for every child at `from..` that is not currently
+    /// running, in forward order. The bridge drains the queue via
+    /// `next_pending_start` + `apply_start_result`.
+    fn queue_starts_from<S>(&mut self, _substrate: &mut S, from: usize) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        for i in from..self.children.len() {
+            if self.children[i].pid.is_none() {
+                self.pending_starts.push_back(i);
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public snapshot types
+// ---------------------------------------------------------------------------
+
+/// The running state of a child in a [`WhichChild`] snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildStatus {
+    /// The child is running with this pid (OTP reports the `pid()`).
+    Running(Pid),
+    /// A (re-)start failed and a deferred retry is pending (OTP's
+    /// `{restarting, _}`, reported as the atom `restarting`).
+    Restarting,
+    /// The child is not running and no retry is pending (OTP's `undefined`).
+    NotRunning,
+}
+
+/// A snapshot entry from [`SupervisorHost::which_children`].
+///
+/// Matches OTP's `supervisor:which_children/1` 4-tuple
+/// `{Id, Pid, Type, Modules}` (`supervisor.erl:1169-1180`).
+#[derive(Debug, Clone)]
+pub struct WhichChild {
+    /// The child id. For `simple_one_for_one` this is the atom `undefined`.
+    pub id: Atom,
+    /// The child's running state (OTP's pid slot: a pid, `undefined`, or
+    /// `restarting`).
+    pub status: ChildStatus,
+    /// Whether this is a worker or nested supervisor.
+    pub child_type: ChildType,
+    /// The modules the child uses (OTP's fourth tuple element).
+    pub modules: Modules,
+}
+
+impl WhichChild {
+    /// The child's pid if it is currently running, else `None`.
+    pub fn pid(&self) -> Option<&Pid> {
+        match &self.status {
+            ChildStatus::Running(pid) => Some(pid),
+            ChildStatus::Restarting | ChildStatus::NotRunning => None,
+        }
+    }
+}
+
+/// Counts returned by [`SupervisorHost::count_children`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChildCounts {
+    /// Total number of child specs.
+    pub specs: usize,
+    /// Number of specs for worker children.
+    pub workers: usize,
+    /// Number of specs for supervisor children.
+    pub supervisors: usize,
+    /// Number of currently active (running) children.
+    pub active: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Term helpers (atoms used as exit reasons)
+// ---------------------------------------------------------------------------
+
+fn shutdown_term() -> Term {
+    Term::Atom(Atom::from_utf8(b"shutdown").expect("static atom"))
+}
+
+fn kill_term() -> Term {
+    Term::Atom(Atom::from_utf8(b"kill").expect("static atom"))
+}
+
+/// The `killed` atom, used as the synthetic DOWN reason when a bridge's
+/// supervisor mailbox is torn down mid-wait. Exported so bridges can synthesise
+/// the same value when feeding a fallback DOWN through
+/// [`SupervisorHost::handle_event`].
+pub fn killed_term() -> Term {
+    Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+}
+
+fn undefined_atom() -> Atom {
+    Atom::from_utf8(b"undefined").expect("static atom")
+}
+
+/// Return `true` for exit reasons that should NOT trigger restart of
+/// `Transient` children.
+///
+/// Matches OTP supervisor's `restart_child_p/2` logic:
+/// `normal`, `shutdown`, and `{shutdown, _}` are "normal" exits for transient.
+fn is_normal_or_shutdown(reason: &Term) -> bool {
+    match reason {
+        Term::Atom(a) => a.as_str() == "normal" || a.as_str() == "shutdown",
+        Term::Tuple(els) if els.len() == 2 => {
+            matches!(&els[0], Term::Atom(a) if a.as_str() == "shutdown")
+        }
+        _ => false,
+    }
+}
+
+fn is_killed(reason: &Term) -> bool {
+    matches!(reason, Term::Atom(a) if a.as_str() == "killed")
+}
+
+fn is_bare_shutdown(reason: &Term) -> bool {
+    matches!(reason, Term::Atom(a) if a.as_str() == "shutdown")
+}
+
+/// Whether a child's DOWN reason during synchronous shutdown is in OTP's
+/// clean-exit set, i.e. should NOT raise `shutdown_error`.
+///
+/// Faithful to OTP `shutdown/1` (`supervisor.erl:1609-1657`).
+fn is_clean_shutdown(reason: &Term, shutdown: Shutdown, is_permanent: bool) -> bool {
+    match shutdown {
+        Shutdown::BrutalKill => {
+            is_killed(reason) || (!is_permanent && is_normal_or_shutdown(reason))
+        }
+        Shutdown::Timeout(_) | Shutdown::Infinity => {
+            is_bare_shutdown(reason) || (!is_permanent && is_normal_or_shutdown(reason))
+        }
+    }
+}
+
+#[cfg(test)]
+mod clean_shutdown_tests {
+    use super::*;
+
+    fn atom(s: &str) -> Term {
+        Term::Atom(Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+    }
+
+    fn shutdown_tuple() -> Term {
+        Term::Tuple(vec![atom("shutdown"), atom("graceful")])
+    }
+
+    #[test]
+    fn brutal_kill_clean_set() {
+        assert!(is_clean_shutdown(
+            &atom("killed"),
+            Shutdown::BrutalKill,
+            true
+        ));
+        assert!(is_clean_shutdown(
+            &atom("killed"),
+            Shutdown::BrutalKill,
+            false
+        ));
+        for reason in [atom("shutdown"), shutdown_tuple(), atom("normal")] {
+            assert!(is_clean_shutdown(&reason, Shutdown::BrutalKill, false));
+            assert!(!is_clean_shutdown(&reason, Shutdown::BrutalKill, true));
+        }
+        assert!(!is_clean_shutdown(
+            &atom("bang"),
+            Shutdown::BrutalKill,
+            false
+        ));
+    }
+
+    #[test]
+    fn timeout_and_infinity_clean_set() {
+        for shutdown in [Shutdown::Timeout(1_000), Shutdown::Infinity] {
+            assert!(is_clean_shutdown(&atom("shutdown"), shutdown, true));
+            assert!(is_clean_shutdown(&atom("shutdown"), shutdown, false));
+            for reason in [shutdown_tuple(), atom("normal")] {
+                assert!(is_clean_shutdown(&reason, shutdown, false));
+                assert!(!is_clean_shutdown(&reason, shutdown, true));
+            }
+            assert!(!is_clean_shutdown(&atom("killed"), shutdown, false));
+            assert!(!is_clean_shutdown(&atom("killed"), shutdown, true));
+            assert!(!is_clean_shutdown(&atom("bang"), shutdown, false));
+        }
+    }
+}

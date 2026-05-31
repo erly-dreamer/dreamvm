@@ -1,0 +1,23 @@
+[package]
+name = "erly-supervisor-host-core"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Substrate-generic local supervisor tree: restart strategies, intensity, child types, shutdown timeouts. Sans-runtime core for the supervisor-host fleet."
+
+# Layer 8: generic over the NodeSubstrate trait (erly-node-substrate, layer 6),
+# never bound to a concrete Node (ADR 0034). The thin runtime bridges
+# (erly-supervisor-host-blocking, -tokio) wrap this crate for the two shipped
+# nodes and add closure storage / drive-loop orchestration. BYO-substrate
+# consumers (DREAM) link directly here.
+# Surface declared in `docs/crates/erly-supervisor-host-core.md`.
+
+[dependencies]
+erly-node-substrate = { path = "../erly-node-substrate" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
+
+[dev-dependencies]
+erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }

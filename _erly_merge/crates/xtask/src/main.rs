@@ -2371,8 +2371,15 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // substrate. -core depends only on erly-node-substrate (6).
         ("erly-genserver-core", 8),
         ("erly-genserver-blocking", 8),
-        ("erly-supervisor-host-blocking", 8),
         ("erly-genserver-tokio", 8),
+        // erly-supervisor-host: -core holds the substrate-generic + full
+        // OTP-supervisor state machine (ADR 0031 -host-core; extracted from
+        // -blocking by the host-fleet retrofit). -core depends only on
+        // erly-node-substrate (6); the runtime bridges depend on -core
+        // (same-layer DAG, ADR 0009) + their node (7). DREAM consumes -core
+        // directly as a BYO substrate.
+        ("erly-supervisor-host-core", 8),
+        ("erly-supervisor-host-blocking", 8),
         ("erly-supervisor-host-tokio", 8),
         // erly-pg-host: -core holds the substrate-generic + full peer-broadcast
         // host logic (ADR 0031 -host-core; extracted from erly-pg-host-tokio by
