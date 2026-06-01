@@ -2574,3 +2574,99 @@ fn bs_init_writable_rejects_extra_operand() {
         lower(&module, &lowerer, &make_bif_table()).expect_err("extra operand must be rejected");
     assert!(matches!(err, IrError::OperandMismatch { .. }));
 }
+
+// ---------------------------------------------------------------------------
+// function_at_ip -- off-by-one regression at function boundaries.
+// ---------------------------------------------------------------------------
+
+/// Two adjacent functions A/0 and B/0 laid out in the lowered IR as:
+///
+/// ```text
+/// ip 0: Line                                  -- A's preamble
+/// ip 1: FuncInfo { module, function: A, arity: 0 }
+/// ip 2: Label { n: 1 }                        -- A's entry
+/// ip 3: Return                                -- A's body
+/// ip 4: Line                                  -- B's preamble
+/// ip 5: FuncInfo { module, function: B, arity: 0 }
+/// ip 6: Label { n: 2 }                        -- B's entry
+/// ip 7: Return                                -- B's body
+/// ```
+///
+/// `label_offsets[A.entry] = 2`, `label_offsets[B.entry] = 6`. The
+/// `largest-entry-label <= ip` heuristic on its own would return A for
+/// `ip = 5` (since 2 <= 5 but 6 > 5), but `ip = 5` IS B's FuncInfo
+/// opcode -- that opcode is BY CONSTRUCTION the marker for B, not A.
+/// The fix recognises the FuncInfo at `ip` directly and resolves through
+/// its operand.
+#[test]
+fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, ModuleMetadata};
+    use std::collections::HashMap;
+
+    let table = AtomTable::default();
+    let mod_atom = table.intern("m").unwrap();
+    let a_atom = table.intern("a").unwrap();
+    let b_atom = table.intern("b").unwrap();
+
+    let instructions = vec![
+        Instruction::Line { index: 0 }, // ip 0
+        Instruction::FuncInfo {
+            module: mod_atom.clone(),
+            function: a_atom.clone(),
+            arity: 0,
+        }, // ip 1
+        Instruction::Label { n: 1 },    // ip 2
+        Instruction::Return,            // ip 3
+        Instruction::Line { index: 1 }, // ip 4
+        Instruction::FuncInfo {
+            module: mod_atom.clone(),
+            function: b_atom.clone(),
+            arity: 0,
+        }, // ip 5  <-- B's FuncInfo
+        Instruction::Label { n: 2 },    // ip 6
+        Instruction::Return,            // ip 7
+    ];
+    let mut label_offsets = HashMap::new();
+    label_offsets.insert(Label(1), 2);
+    label_offsets.insert(Label(2), 6);
+
+    let functions = vec![
+        FunctionIr {
+            name: a_atom.clone(),
+            arity: 0,
+            entry: Label(1),
+        },
+        FunctionIr {
+            name: b_atom.clone(),
+            arity: 0,
+            entry: Label(2),
+        },
+    ];
+
+    let module = DreamModule {
+        name: mod_atom,
+        functions,
+        instructions,
+        label_offsets,
+        metadata: ModuleMetadata::default(),
+    };
+
+    // Inside A's body: largest-entry-label heuristic agrees -- IP 3 is A.
+    let inside_a = module.function_at_ip(3).expect("ip 3 resolves");
+    assert_eq!(inside_a.name, a_atom, "ip 3 must be inside A");
+
+    // The pivot: ip 5 is B's FuncInfo opcode. The largest-entry-label
+    // heuristic returns A (entry 2 is the largest <= 5; B's entry 6 is
+    // not <= 5). The FuncInfo fast path overrides that with B.
+    let at_b_funcinfo = module.function_at_ip(5).expect("ip 5 resolves");
+    assert_eq!(
+        at_b_funcinfo.name, b_atom,
+        "ip 5 IS B's FuncInfo opcode -- must report B, not A (pre-fix \
+         would return A via largest-entry-label-<= 5 heuristic)"
+    );
+
+    // Inside B's body: both paths agree -- IP 7 is B.
+    let inside_b = module.function_at_ip(7).expect("ip 7 resolves");
+    assert_eq!(inside_b.name, b_atom, "ip 7 must be inside B");
+}

@@ -123,6 +123,23 @@ fn dump_ip_in_function() {
         }
     }
 
+    // Scan label_offsets for any label that resolves to a given IP (so we
+    // can spot duplicate label_offsets entries pointing at the same IP).
+    if let Ok(target_ip_str) = std::env::var("DUMP_IP_LABELS") {
+        let target: usize = target_ip_str.parse().expect("DUMP_IP_LABELS parses");
+        eprintln!("\n  labels that resolve to ip={target}:");
+        let mut found = false;
+        for (label, off) in m.label_offsets.iter() {
+            if *off == target {
+                eprintln!("    Label({}) -> ip={target}", label.0);
+                found = true;
+            }
+        }
+        if !found {
+            eprintln!("    <none>");
+        }
+    }
+
     // Also dump every function-entry label_offset for diagnostic context.
     if std::env::var("DUMP_ENTRIES").is_ok() {
         eprintln!("\n  function entries (sorted by offset):");

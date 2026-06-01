@@ -2102,6 +2102,27 @@ impl DreamModule {
     /// `erts/emulator/beam/beam_common.c` which walks the code index to map a
     /// program counter back to `{Module, Function, Arity}`.
     pub fn function_at_ip(&self, ip: usize) -> Option<&FunctionIr> {
+        // FuncInfo fast path: when `ip` lands ON a `FuncInfo` opcode, that
+        // opcode IS the function boundary marker -- name it directly via the
+        // M:F:A in the operand. Without this, the largest-entry-label-<= ip
+        // heuristic below names the *previous* function (whose entry label
+        // sits just below the FuncInfo of THIS function), which is a real
+        // off-by-one at every function boundary. Surfaces hot when an
+        // exception's `process.ip` sits on a FuncInfo (the function-clause
+        // sentinel does exactly that), and quietly when a `Return` frame's
+        // `return_ip` falls one past the prior function's body just as the
+        // next function's FuncInfo begins.
+        if let Some(Instruction::FuncInfo {
+            function, arity, ..
+        }) = self.instructions.get(ip)
+            && let Some(func) = self
+                .functions
+                .iter()
+                .find(|f| f.name == *function && f.arity == *arity)
+        {
+            return Some(func);
+        }
+
         // Build a list of (entry_offset, function_index) pairs and pick the
         // function with the highest entry_offset that is still <= ip.
         //
