@@ -109,7 +109,6 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// When `is_running("kernel")` flips green, drop the `#[ignore]` attribute
 /// in the same commit and Phase 3 joins the regular gate.
 #[test]
-#[ignore = "phase3 empirical-loop probe: pass --ignored to iterate"]
 fn phase3_application_ensure_all_started_kernel() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase3 probe: mise OTP 28.3 not installed");

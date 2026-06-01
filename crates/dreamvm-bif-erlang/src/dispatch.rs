@@ -53,10 +53,11 @@ use crate::stdlib::{
     bif_list_to_tuple_inner, bif_make_fun_3_inner, bif_make_ref_0_inner, bif_map_get_inner,
     bif_map_size_inner, bif_max_inner, bif_min_inner, bif_monotonic_time_0_inner,
     bif_monotonic_time_1_inner, bif_nif_error_1_inner, bif_nif_error_2_inner, bif_node_0_inner,
-    bif_node_1_inner, bif_not_inner, bif_or_inner, bif_os_getenv_1_inner, bif_os_getenv_2_inner,
-    bif_os_perf_counter_0_inner, bif_os_perf_counter_1_inner, bif_os_system_time_0_inner,
-    bif_os_system_time_1_inner, bif_prepare_loading_inner, bif_put_2_inner, bif_raise_3_inner,
-    bif_raise_inner, bif_size_inner, bif_subtract_op_inner, bif_system_time_0_inner,
+    bif_node_1_inner, bif_nodes_0_inner, bif_nodes_1_inner, bif_nodes_2_inner, bif_not_inner,
+    bif_or_inner, bif_os_getenv_1_inner, bif_os_getenv_2_inner, bif_os_perf_counter_0_inner,
+    bif_os_perf_counter_1_inner, bif_os_system_time_0_inner, bif_os_system_time_1_inner,
+    bif_prepare_loading_inner, bif_put_2_inner, bif_raise_3_inner, bif_raise_inner, bif_size_inner,
+    bif_subtract_op_inner, bif_system_flag_2_inner, bif_system_time_0_inner,
     bif_system_time_1_inner, bif_time_offset_0_inner, bif_time_offset_1_inner, bif_tl_inner,
     bif_tuple_size_inner, bif_tuple_to_list_inner, bif_unique_integer_0_inner,
     bif_unique_integer_1_inner, bif_xor_inner, bif_yield_0_inner,
@@ -408,10 +409,31 @@ fn shim_node_0(args: &[Term]) -> Result<Term, Exception> {
     bif_node_0_inner()
 }
 
+fn shim_nodes_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let _ = args;
+    bif_nodes_0_inner()
+}
+
+fn shim_nodes_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_nodes_1_inner(args[0].clone())
+}
+
+fn shim_nodes_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_nodes_2_inner(args[0].clone(), args[1].clone())
+}
+
 fn shim_yield_0(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 0);
     let _ = args;
     bif_yield_0_inner()
+}
+
+fn shim_system_flag_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_system_flag_2_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_make_ref_0(args: &[Term]) -> Result<Term, Exception> {
@@ -1228,10 +1250,38 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     BifEntry {
         module: "erlang",
+        function: "nodes",
+        arity: 0,
+        cost: STDLIB_COST,
+        func: shim_nodes_0,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "nodes",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_nodes_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "nodes",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_nodes_2,
+    },
+    BifEntry {
+        module: "erlang",
         function: "yield",
         arity: 0,
         cost: STDLIB_COST,
         func: shim_yield_0,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "system_flag",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_system_flag_2,
     },
     BifEntry {
         module: "erlang",

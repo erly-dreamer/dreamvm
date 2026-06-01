@@ -1581,6 +1581,15 @@ fn init_get_argument_answer(flag: &Term, root: Option<&str>) -> Option<Term> {
         ]))
     };
 
+    // Helper: shape `{ok, [[]]}` -- a flag that is present but has no
+    // associated value (boolean-style flags like `-nouser`, `-noshell`).
+    let ok_empty_value = || {
+        Term(Repr::Tuple(vec![
+            atom("ok"),
+            Term(Repr::Cons(Box::new((Term(Repr::Nil), Term(Repr::Nil))))),
+        ]))
+    };
+
     match flag_name.as_str() {
         // {ok, [[Root]]} -- code:do_start/0:1686 badmatches this exact
         // shape, so the value must be a charlist.
@@ -1594,6 +1603,13 @@ fn init_get_argument_answer(flag: &Term, root: Option<&str>) -> Option<Term> {
         // skips that walk (`code_server.erl:104-114` `IPath = []`),
         // giving the boot path a hard-fast init.
         "mode" => Some(ok_one_value(charlist("embedded"))),
+        // {ok, [[]]} -- suppresses user_drv:start/0 in user_sup.
+        // DREAM runs headless; user_drv.beam cannot be autoloaded
+        // at v0.5 (uses bs_skip_utf8, opcode 139). user_sup:get_user/1
+        // sees `nouser` and returns the atom `nouser`; user_sup:init/1
+        // returns `ignore`; supervisor_bridge terminates with `normal`;
+        // kernel's `temporary` user child accepts the normal exit.
+        "nouser" => Some(ok_empty_value()),
         // Everything else is unset.
         _ => Some(atom("error")),
     }
@@ -1730,6 +1746,17 @@ fn init_get_arguments_answer(root: Option<&str>) -> Term {
     // derivable. A caller walking `init:get_arguments/0` must see the same
     // keys as `init:get_argument/1`, or pattern-match shape diverges (and
     // backlog notes a real consumer at the next Phase 4 surface).
+    //
+    // `nouser -> []` -- suppresses `user_drv:start/0` inside user_sup.
+    // In OTP's emulator the `-nouser` flag prevents the interactive
+    // shell from being started; user_sup:get_user/1 returns `nouser`
+    // when it finds this flag, and user_sup:init/1 returns `ignore`.
+    // DREAM runs headless; user_drv.beam cannot be autoloaded (it uses
+    // `bs_skip_utf8`, opcode 139, which DREAM does not yet support).
+    // Adding `nouser` lets the kernel `user` child terminate normally
+    // (supervisor_bridge converts `ignore` to a `normal` shutdown) and
+    // the kernel supervisor's `temporary` restart strategy allows the
+    // child to stop without bringing down the supervisor.
     let mut entries: Vec<Term> = Vec::new();
     if let Some(r) = root {
         entries.push(Term(Repr::Tuple(vec![atom("root"), singleton_charlist(r)])));
@@ -1738,6 +1765,7 @@ fn init_get_arguments_answer(root: Option<&str>) -> Term {
         atom("mode"),
         singleton_charlist("embedded"),
     ])));
+    entries.push(Term(Repr::Tuple(vec![atom("nouser"), Term(Repr::Nil)])));
 
     let mut list = Term(Repr::Nil);
     for entry in entries.into_iter().rev() {
@@ -2298,6 +2326,22 @@ fn dispatch_erts_internal_bif(
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
     match (func_name, arity) {
+        // erts_internal:scheduler_wall_time/1 -- Enable::boolean()
+        //
+        // OTP: enables/disables per-scheduler wall-time measurement for
+        // the `erlang:statistics(scheduler_wall_time)` BIF. Called by
+        // `kernel_refc:init/1` with `Enable = false` to ensure the feature
+        // starts disabled. DREAM has no scheduler-wall-time instrumentation
+        // at v0.5; accept the call and return `false` (the previous
+        // disabled state) so `kernel_refc` initialises cleanly.
+        //
+        // Return value: the previous enabled state (`true` | `false`).
+        // OTP source: `erts/emulator/beam/erl_process.c` `erts_sched_stat`.
+        ("scheduler_wall_time", 1) => {
+            let _ = ctx;
+            Some(Ok(atom("false")))
+        }
+
         // erts_internal:purge_module/2 -- (Mod::atom(), Op::atom())
         //
         // OTP: `erts_code_purger.erl` orchestrates hot-code purge by sending

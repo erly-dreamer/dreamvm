@@ -1555,6 +1555,47 @@ fn bif_process_flag(
             }
             _ => Err(Exception::badarg_no_interner()),
         }
+    } else if is_atom_named(&flag, "message_queue_data") {
+        // Iter 46: silent-accept `message_queue_data`.
+        //
+        // OTP 19+: `message_queue_data` controls whether the message queue
+        // for a process is stored on the heap (`on_heap`) or off the heap
+        // (`off_heap`). `logger_olp:init/1` sets this to `off_heap` for
+        // throughput; DREAM's GC does not yet differentiate storage
+        // strategies. Accepting it silently keeps the logger stack bootable.
+        // Return `on_heap` (the C BEAM default) as the previous value.
+        match &value.0 {
+            Repr::Atom(a)
+                if is_atom_named_idx(a, "on_heap") || is_atom_named_idx(a, "off_heap") =>
+            {
+                Ok(cached_atom!("on_heap"))
+            }
+            _ => Err(Exception::badarg_no_interner()),
+        }
+    } else if let Repr::Tuple(elems) = &flag.0 {
+        // Iter 46: tuple-form process_flag, e.g. `{monitor_nodes, MapOpts}`.
+        //
+        // `net_kernel:monitor_nodes/2` calls
+        //   `process_flag({monitor_nodes, MapOpts}, Flag)`
+        // and asserts `true = is_integer(Result)`.  In C BEAM this is a
+        // kernel primitive that returns the previous subscription count as an
+        // integer.  DREAM has no node-monitor subscription tracking yet;
+        // return 0 (the "no prior subscriptions" case) so the assertion holds
+        // and global_name_server init proceeds.
+        //
+        // Accept any well-formed tuple flag + boolean value; raise badarg for
+        // anything malformed.  This keeps the door open for per-flag
+        // semantics later without a separate case explosion.
+        if elems.len() == 2 {
+            match &value.0 {
+                Repr::Atom(a) if is_atom_named_idx(a, "true") || is_atom_named_idx(a, "false") => {
+                    Ok(Term::from(0i64))
+                }
+                _ => Err(Exception::badarg_no_interner()),
+            }
+        } else {
+            Err(Exception::badarg_no_interner())
+        }
     } else {
         Err(Exception::badarg_no_interner())
     }

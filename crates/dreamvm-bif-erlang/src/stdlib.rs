@@ -504,6 +504,99 @@ pub fn bif_node_0() -> Result<Term, Exception> {
     Ok(atom_nonode())
 }
 
+// ---------------------------------------------------------------------------
+// erlang:nodes/{0,1,2} -- list of connected nodes.
+// ---------------------------------------------------------------------------
+
+/// `erlang:nodes/0` -- visible connected nodes.
+///
+/// Equivalent to `nodes(visible)`. DREAM at v0.5 is a single-node VM;
+/// returns `[]`.
+///
+/// OTP source: `bif.c` `nodes_0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 0, cost = 1)]
+pub fn bif_nodes_0() -> Result<Term, Exception> {
+    Ok(Term::nil())
+}
+
+/// `erlang:nodes/1` -- connected nodes of the given type(s).
+///
+/// Accepts `visible | connected | hidden | this | known` or a list thereof.
+/// DREAM at v0.5 is a single-node VM; all variants return `[]`.
+/// Raises `badarg` for values that are neither a valid atom nor a list.
+///
+/// OTP source: `bif.c` `nodes_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 1, cost = 1)]
+pub fn bif_nodes_1(arg: Term) -> Result<Term, Exception> {
+    // Validate the argument is a recognised atom or a list.
+    match &arg.0 {
+        Repr::Atom(a) => {
+            let name = a.atom().as_str();
+            if matches!(name, "visible" | "connected" | "hidden" | "this" | "known") {
+                Ok(Term::nil())
+            } else {
+                Err(Exception::badarg_no_interner())
+            }
+        }
+        Repr::Nil => Ok(Term::nil()),
+        Repr::Cons(_) => {
+            // List of type atoms: accept (we are always empty anyway).
+            Ok(Term::nil())
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `erlang:nodes/2` -- connected nodes with per-node info.
+///
+/// `nodes(Type, InfoOpts)` returns `[{Node, InfoMap}]` where `InfoOpts` is a
+/// map with optional boolean keys `connection_id`, `node_type`,
+/// `nodedown_reason`. DREAM at v0.5 has no connected peers; returns `[]`
+/// regardless of `Type` and `InfoOpts`.
+///
+/// OTP source: `bif.c` `nodes_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 2, cost = 1)]
+pub fn bif_nodes_2(_arg: Term, _opts: Term) -> Result<Term, Exception> {
+    Ok(Term::nil())
+}
+
+// ---------------------------------------------------------------------------
+// erlang:system_flag/2 -- VM-global system flags.
+// ---------------------------------------------------------------------------
+
+/// `erlang:system_flag/2` -- set a VM-wide system flag.
+///
+/// Full OTP BIF (`bif.c` `system_flag_2`). Supported flags at v0.5:
+///
+/// - `system_logger` -- set the process that receives system-level log
+///   messages. `logger_proxy:init/1` sets this to `self()` and the
+///   terminate callbacks set it back to `undefined` or `whereis(logger)`.
+///   DREAM has no kernel-level system-message routing at v0.5; accepting
+///   the flag silently lets logger_proxy start without error. Return
+///   `undefined` (the C BEAM initial value before any logger is running).
+///
+/// All other flags raise `badarg`, matching OTP's runtime behaviour for
+/// unknown flags.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `system_flag_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_flag", arity = 2, cost = 2)]
+pub fn bif_system_flag_2(flag: Term, _value: Term) -> Result<Term, Exception> {
+    match &flag.0 {
+        Repr::Atom(a) => {
+            let name = a.atom().as_str();
+            match name {
+                "system_logger" => {
+                    // Accepted silently; return `undefined` (the previous
+                    // value before any logger was installed).
+                    Ok(atom_undefined())
+                }
+                _ => Err(Exception::badarg_no_interner()),
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
 /// `erlang:yield/0` -- hint to the scheduler to schedule another process.
 ///
 /// In OTP, `yield/0` zeroes the calling process's reduction budget (`c_p->fcalls
