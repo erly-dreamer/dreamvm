@@ -1693,6 +1693,157 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
     Term(Repr::Tuple(vec![atom("error"), atom("bad_name")]))
 }
 
+/// Intercept an `erlang:Func/Arity` external call that needs scheduler-owned
+/// state (code-server registry, atom table, runtime constants) and that the
+/// pure `#[bif]` macro surface cannot reach. Returns `Some(Ok(term))` /
+/// `Some(Err(exc))` when the MFA is handled; `None` when unrecognised so the
+/// dispatch loop falls through to the pure `BifTable` (which is where the
+/// many bread-and-butter `erlang:*` BIFs live).
+///
+/// This is the v0.5 Phase 2 (batch 2) analogue of [`dispatch_code_bif`] /
+/// [`dispatch_application_controller`] for `erlang:*` boot primitives the
+/// survey at `docs/process/phase2-bif-survey.md` named as P0/P1. New
+/// scheduler-state-aware `erlang:*` BIFs land here so the per-arm dispatch
+/// in the call sites stays a single match against `module_name == "erlang"`.
+fn dispatch_erlang_runtime_bif(
+    func_name: &str,
+    arity: u32,
+    args: &[Term],
+    ctx: &mut ProcessBifCtx<'_>,
+) -> Option<Result<Term, Exception>> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+    match (func_name, arity) {
+        // erlang:module_loaded(Module) -> boolean()
+        //
+        // OTP: `lib/kernel/src/code.erl::module_loaded/1` -> `erlang:module_loaded/1`
+        // -> `erts_module_loaded/2` (C: erts/emulator/beam/erl_bif_info.c). True
+        // when the module has a *current* generation in the code index; false
+        // otherwise. The init primLoad loop reads this after every batch to
+        // decide whether to skip already-loaded modules.
+        //
+        // DREAM mirrors via `CodeServer::is_loaded(atom)` -- the same registry
+        // the auto-load hook uses, so a module reachable via auto-load is
+        // visible here too. Without an OTP-style "what's been preloaded vs.
+        // freshly loaded" distinction, we collapse both to `true`.
+        ("module_loaded", 1) => {
+            // A module is "loaded" iff it is callable. DREAM's authoritative
+            // callable-set is the interpreter's `module_table` (the flat
+            // dispatch view), which is a strict superset of the code-server
+            // registry's current generation: a module registered directly
+            // (e.g. preloaded `erlang.beam`) lands only in `module_table`,
+            // while a module reached via the auto-load hook lands in both.
+            // Check `module_table` if present, else fall back to the code
+            // server.
+            let m_atom = match &args[0].0 {
+                Repr::Atom(a) => a.atom().clone(),
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            let in_module_table = ctx.module_table.as_ref().is_some_and(|mt| {
+                ctx.atom_table
+                    .intern(m_atom.as_str())
+                    .is_ok_and(|idx| mt.contains_key(&idx))
+            });
+            let in_code_server = ctx
+                .code_server
+                .as_deref()
+                .is_some_and(|server| server.is_loaded(&m_atom));
+            Some(Ok(if in_module_table || in_code_server {
+                atom("true")
+            } else {
+                atom("false")
+            }))
+        }
+        // erlang:system_info(Key) -> Value
+        //
+        // OTP: `erts/emulator/beam/erl_bif_info.c::system_info_1`. A
+        // grab-bag of runtime-introspection keys. The boot path queries a
+        // small fixed set; we cover the ones the survey + a `start.boot`
+        // walk actually call, returning OTP-faithful values where the
+        // distinction matters and a sensible best-effort otherwise. An
+        // unrecognised key falls through to the bif_table (which raises
+        // undef via the pure stub).
+        //
+        // Coverage at v0.5 batch 2:
+        //   - `otp_release`     -> charlist of OTP major (e.g. "28"), pinned
+        //                          via `mise.toml`
+        //   - `system_version`  -> banner string the daemon prints
+        //   - `version`         -> ERTS version charlist; we report DREAM's
+        //                          own package version so a peer can tell
+        //                          DREAM apart from C BEAM
+        //   - `wordsize`        -> `usize::BITS / 8` of the host
+        //   - `process_count`   -> live process count
+        //   - `schedulers`      -> 1 (DREAM is single-scheduler at v0.5)
+        //   - `scheduler_id`    -> 1 (same; we run on scheduler 1)
+        //   - `logical_processors` / `logical_processors_available` ->
+        //                          `available_parallelism` (best effort)
+        //   - `machine`         -> `"DREAM"` (a DREAM-specific identifier;
+        //                          C BEAM returns `"BEAM"`)
+        //   - `os_type`         -> `{unix, linux}` etc., from `cfg!`
+        ("system_info", 1) => {
+            let key = match &args[0].0 {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            system_info_value(&key, ctx).map(Ok)
+        }
+        _ => None,
+    }
+}
+
+/// Return the value for a recognised `erlang:system_info/1` key. Returns
+/// `None` for an unrecognised key so the dispatch loop falls through to the
+/// bif_table (which raises `undef`).
+fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(elems));
+
+    match key {
+        "otp_release" => Some(charlist_from_str("28")),
+        "system_version" => Some(charlist_from_str(&format!(
+            "DREAM {} -- BEAM-compatible VM (OTP-{} compatible)\n",
+            env!("CARGO_PKG_VERSION"),
+            "28.3",
+        ))),
+        "version" => Some(charlist_from_str(env!("CARGO_PKG_VERSION"))),
+        "wordsize" | "wordsize_external" | "wordsize_internal" => {
+            Some(Term::from((usize::BITS / 8) as i64))
+        }
+        "process_count" => {
+            let count = ctx.table.len() as i64;
+            Some(Term::from(count))
+        }
+        "process_limit" => Some(Term::from(262_144_i64)),
+        "schedulers" | "schedulers_online" => Some(Term::from(1_i64)),
+        "scheduler_id" => Some(Term::from(1_i64)),
+        "logical_processors" | "logical_processors_available" | "logical_processors_online" => {
+            let n = std::thread::available_parallelism()
+                .map(|p| p.get() as i64)
+                .unwrap_or(1);
+            Some(Term::from(n))
+        }
+        "machine" => Some(charlist_from_str("DREAM")),
+        "os_type" => {
+            let family = if cfg!(target_os = "linux") {
+                atom("linux")
+            } else if cfg!(target_os = "macos") {
+                atom("darwin")
+            } else if cfg!(target_os = "windows") {
+                atom("nt")
+            } else {
+                atom("unknown")
+            };
+            Some(tuple(vec![atom("unix"), family]))
+        }
+        "thread_pool_size" => Some(Term::from(0_i64)),
+        "smp_support" => Some(atom("false")),
+        // Unrecognised key -> let it fall through; the bif_table stub will
+        // raise undef. (OTP would return some value or raise badarg; the
+        // empirical loop in Phase 3 will surface specific keys to add.)
+        _ => None,
+    }
+}
+
 /// A `dreamvm_ir::AtomLowerer` over a borrowed `AtomTable`, used by the `code:*`
 /// load BIFs to lower a freshly-resolved `.beam` to IR (the same lowering the
 /// scheduler's auto-load hook performs).
@@ -3628,6 +3779,31 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             raise_exc!(exc);
                         }
                     }
+                } else if module_name == "erlang"
+                    && let Some(rt_result) = proc_ctx.as_mut().and_then(|ctx| {
+                        let args: Vec<Term> = (0..dest.arity as usize)
+                            .map(|i| process.x_regs[i].clone())
+                            .collect();
+                        dispatch_erlang_runtime_bif(func_name, dest.arity, &args, ctx)
+                    })
+                {
+                    // erlang:* runtime interception (v0.5 Phase 2 batch 2).
+                    // Covers boot-path `erlang:*` BIFs that need scheduler
+                    // state the pure `#[bif]` surface cannot reach
+                    // (`module_loaded/1` -> code-server; `system_info/1` ->
+                    // process-table + runtime constants). `None` falls
+                    // through to the pure `BifTable` so the bread-and-butter
+                    // `erlang:*` BIFs registered via `#[bif]` continue to
+                    // dispatch the same way.
+                    match rt_result {
+                        Ok(result) => {
+                            process.x_regs[0] = result;
+                            process.ip += 1;
+                        }
+                        Err(exc) => {
+                            raise_exc!(exc);
+                        }
+                    }
                 } else {
                     match bif_table.lookup(module_name, func_name, dest_arity) {
                         Some(bif_ref) => {
@@ -4453,6 +4629,25 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // arm; the difference is the tail-return (pop the frame, no
                     // new frame).
                     match code_result {
+                        Ok(result) => {
+                            process.x_regs[0] = result;
+                            tail_return!();
+                        }
+                        Err(exc) => {
+                            raise_exc!(exc);
+                        }
+                    }
+                } else if module_name == "erlang"
+                    && let Some(rt_result) = proc_ctx.as_mut().and_then(|ctx| {
+                        let args: Vec<Term> = (0..dest.arity as usize)
+                            .map(|i| process.x_regs[i].clone())
+                            .collect();
+                        dispatch_erlang_runtime_bif(func_name, dest.arity, &args, ctx)
+                    })
+                {
+                    // erlang:* runtime interception, tail-call path
+                    // (v0.5 Phase 2 batch 2). See the CallExt arm.
+                    match rt_result {
                         Ok(result) => {
                             process.x_regs[0] = result;
                             tail_return!();
