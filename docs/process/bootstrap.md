@@ -87,6 +87,10 @@ Required:
   routing table.
 - `docs/process/plan.md` -- current state, *Now* / *Up next* /
   *Recent discoveries* / *Open questions*.
+- `docs/process/backlog.md` -- the durable queue behind *Now*
+  (cross-cutting work + per-crate survey pointers + standing
+  background threads). Consulted when choosing the next item, not
+  needed for orientation.
 - `docs/process/smoke-test-discipline.md` -- the validation
   pattern from the design-exploration arc; applicable to chunky
   implementation milestones too.

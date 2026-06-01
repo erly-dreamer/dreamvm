@@ -9,7 +9,9 @@ Target: <=200 lines. Content over budget is a smell, not a victory.
 
 1. **Read context.** This file, `plan.md`, and any scope doc for
    the crate at hand. (Project-wide bootstrap auto-loads via
-   `CLAUDE.md`; you do not need to fetch it manually.)
+   `CLAUDE.md`; you do not need to fetch it manually.) `backlog.md`
+   is consulted only when *Now* completes and you are choosing the
+   next item -- not every iteration.
 2. **Identify Now.** Find the *Now* item in `plan.md`. Confirm its
    definition of done.
 3. **Do the work.** Follow project disciplines (BEAM compat,
@@ -24,7 +26,9 @@ Target: <=200 lines. Content over budget is a smell, not a victory.
    (see step 6 routing table).
 7. **Commit.** Work and plan update together.
 8. **Repeat.** Return to step 2. If the *Now* item is complete,
-   update `plan.md` and advance to the next item. If the session
+   update `plan.md` (move the chunk to *Last completed*) and pull
+   the next item -- from *Up next*, or the top-ranked item in
+   `backlog.md` that fits the moment -- into *Now*. If the session
    has run long or your understanding has faded, return to step 1
    and re-ground before continuing.
 
@@ -145,17 +149,18 @@ silently is the failure mode this loop exists to prevent.
 
 | Finding                              | Destination                                              |
 | ------------------------------------ | -------------------------------------------------------- |
-| Bugs / suspicions / surprises        | `plan.md` *Recent discoveries*                           |
+| Bugs / suspicions / surprises        | `plan.md` *Recent discoveries* (transient, distilled at end of loop step into the right durable home) |
+| Decided-but-not-now queued work      | `backlog.md` (cross-cutting) or scope-doc *Deferred* (per-crate) with a one-line survey pointer in `backlog.md` |
 | Code-minimality concerns             | Fix in same commit, or *Recent discoveries* with reason  |
 | Edge cases / scope gaps              | Crate scope doc TODO, or `plan.md` *Open questions*      |
 | Goal-fit gaps                        | Re-do the work, or *Recent discoveries* + new *Up next*  |
 | BEAM-compat divergences              | Differential oracle audit + commit-msg note + scope doc  |
 | Project / OTP / ecosystem learnings  | Scope doc, design doc, upstream OTP issue, or memory     |
 | Wrong prior assumptions              | Update the source doc directly                           |
-| Forward-looking insights             | Refine *Up next* / *Soon*, or *Open questions*           |
-| New ideas (tactical)                 | *Open questions*                                         |
+| Forward-looking insights             | Refine *Up next* / *Soon*, `backlog.md`, or *Open questions* |
+| New ideas (tactical)                 | *Open questions* or `backlog.md` if already decided      |
 | New ideas (strategic)                | New ADR or stewardship update; reference from *Open Qs*  |
-| Step-back peripheral observations    | Scope-doc *Open questions*, *Up next*, or loop revision  |
+| Step-back peripheral observations    | Scope-doc *Open questions*, `backlog.md`, or loop revision |
 
 After routing, *Recent discoveries* in `plan.md` should be empty.
 
@@ -188,7 +193,12 @@ milestones.
 ## Anti-rot
 
 - **Length budget.** loop.md targets <=200 lines; plan.md targets
-  <=250. If a doc is approaching budget, prune before adding.
+  <=250. Queued work that would bloat `plan.md` goes to `backlog.md`
+  (cross-cutting) or a crate scope doc (per-crate), not pruned away
+  -- the budget separates the rolling plan from the durable queue.
+  `backlog.md` has no line budget; grooming rides milestone
+  boundaries (and the occasional maintainer-triggered cross-cutting
+  audit).
 - **Stale plan = stop.** A stale plan is worse than no plan.
   Reconcile first; do not work against it.
 - **Routine answers = skipping.** If reflection answers start
