@@ -1548,7 +1548,9 @@ fn init_get_argument_answer(flag: &Term, root: Option<&str>) -> Option<Term> {
 ///
 /// Future additions land here as the empirical loop surfaces them.
 fn dispatch_erl_prim_loader(
+    args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
+    bif_table: &dreamvm_bif_erlang::BifTable,
     func_name: &str,
     arity: u32,
 ) -> Option<Term> {
@@ -1559,6 +1561,23 @@ fn dispatch_erl_prim_loader(
             acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
         }
         acc
+    };
+
+    // Helper: invoke a prim_file BIF, then collapse {error, _} -> atom error
+    // (OTP's erl_prim_loader contract differs from prim_file's on the error
+    // shape -- everywhere else the BIFs agree).
+    let delegate_to_prim_file = |fn_name: &str, args: &[Term]| -> Option<Term> {
+        let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
+        match bif_table.dispatch(bif_ref, args) {
+            Ok(term) => match &term.0 {
+                Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
+                    Repr::Atom(a) if a.atom().as_str() == "ok" => Some(term),
+                    _ => Some(atom("error")),
+                },
+                _ => Some(atom("error")),
+            },
+            Err(_) => Some(atom("error")),
+        }
     };
 
     match (func_name, arity) {
@@ -1582,6 +1601,17 @@ fn dispatch_erl_prim_loader(
             }
             Some(Term(Repr::Tuple(vec![atom("ok"), list])))
         }
+        // erl_prim_loader:read_file_info(Filename) -> {ok, FileInfo} | error
+        //
+        // Delegates to prim_file:read_file_info/1 for the stat work and
+        // remaps the error shape (`{error, Posix}` -> bare `error`) to
+        // match OTP's contract. Surfaces during code_server's code-path
+        // probing -- each ebin dir is stat'd to verify existence.
+        ("read_file_info", 1) => delegate_to_prim_file("read_file_info", &[args[0].clone()]),
+        // erl_prim_loader:list_dir(Dir) -> {ok, [Filename]} | error
+        //
+        // Same delegation pattern as read_file_info.
+        ("list_dir", 1) => delegate_to_prim_file("list_dir", &[args[0].clone()]),
         _ => None,
     }
 }
@@ -5018,9 +5048,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     process.x_regs[0] = init_result;
                     process.ip += 1;
                 } else if module_name == "erl_prim_loader"
-                    && let Some(epl_result) = proc_ctx
-                        .as_mut()
-                        .and_then(|ctx| dispatch_erl_prim_loader(ctx, func_name, dest.arity))
+                    && let Some(epl_result) = ({
+                        let args: Vec<Term> = (0..dest.arity as usize)
+                            .map(|i| process.x_regs[i].clone())
+                            .collect();
+                        proc_ctx.as_mut().and_then(|ctx| {
+                            dispatch_erl_prim_loader(&args, ctx, bif_table, func_name, dest.arity)
+                        })
+                    })
                 {
                     // erl_prim_loader:* interception (iter 34, call path). The
                     // OTP module sends requests to the named `erl_prim_loader`
@@ -6096,9 +6131,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     process.x_regs[0] = init_result;
                     tail_return!();
                 } else if module_name == "erl_prim_loader"
-                    && let Some(epl_result) = proc_ctx
-                        .as_mut()
-                        .and_then(|ctx| dispatch_erl_prim_loader(ctx, func_name, dest.arity))
+                    && let Some(epl_result) = ({
+                        let args: Vec<Term> = (0..dest.arity as usize)
+                            .map(|i| process.x_regs[i].clone())
+                            .collect();
+                        proc_ctx.as_mut().and_then(|ctx| {
+                            dispatch_erl_prim_loader(&args, ctx, bif_table, func_name, dest.arity)
+                        })
+                    })
                 {
                     // erl_prim_loader:* interception (iter 34, tail-call path).
                     // See the CallExt arm.

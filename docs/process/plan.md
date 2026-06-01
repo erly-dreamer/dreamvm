@@ -108,24 +108,45 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 35 -- `erl_prim_loader:read_file_info/1` is the
-next surface.** iter 34 wired three small intercepts
-(`erl_prim_loader:get_path/0`, `init:code_path_choice/0`,
-`init:archive_extension/0`). The probe now walks deep into
-`code_server.beam`'s code-path-resolution logic and surfaces
-`erl_prim_loader:read_file_info/1`. This is real filesystem
-access: code_server probes each directory in the code path to
-verify it exists.
+**Phase 3 iteration 36 -- silent child wedge after code_server's
+code-path walk.** iter 35 wired `erl_prim_loader:read_file_info/1`
+and `list_dir/1` as prim_file-delegating intercepts. The probe
+now walks much deeper: code_server's init/3 successfully probes
+each of the 3 ebin directories in the code path, runs through
+many `lists:reverse` + `os:type` + `filename:join` calls (the
+code-path normalization loop), and then the run queue drains.
+Boot driver still parked on its receive. The child either parked
+on a receive that's never satisfied (e.g., waiting for a process
+that doesn't exist) or completed but didn't send the parent reply.
 
-**Definition of done:** add `erl_prim_loader:read_file_info/1`
-intercept that delegates to DREAM's existing `prim_file:read_file_info`
-BIF (already wired and shape-tested). Sibling `erl_prim_loader:list_dir/1`
-will likely surface immediately after; handle similarly. Iter 35
-should be the smallest possible delta that gets the probe past
-file-info reads -- defer richer erl_prim_loader semantics until
-demanded.
+**Definition of done:** instrument the child's exit / wait state
+to surface where it parks. Likely candidate: code_server's
+`make_path/2` or one of the related helpers tries to verify the
+namedb (`create_namedb/2`) which may send to an absent process.
+Add per-process status logging to the wedge detector so the
+`run queue drained` panic names the parked process and its IP /
+last-call.
 
 ## Last completed
+
+**iter 35 -- `erl_prim_loader:read_file_info/1` + `list_dir/1`
+intercepts (delegate to `prim_file:*`).** After iter 34 the
+probe surfaced `erl_prim_loader:read_file_info/1` -- real
+filesystem access during code_server's code-path verification.
+The intercept delegates to DREAM's existing
+`prim_file:read_file_info` BIF (single source of truth for the
+FileInfo shape) and remaps the error path: prim_file returns
+`{error, Posix}` whereas erl_prim_loader returns the bare atom
+`error`. `list_dir/1` gets the same delegate-and-remap shape.
+The dispatch_erl_prim_loader helper now also receives the
+`bif_table` reference (refactored to take args + ctx + bif_table)
+so it can perform the lookup + dispatch inside the intercept.
+
+The probe now walks through all 3 code-path read_file_info
+checks + the subsequent lists:reverse / filename:join / os:type
+normalization loop, then parks silently. Iter 36 in *Now* will
+instrument the wedge-detector to name which process is stuck and
+why.
 
 **iter 34 -- `erl_prim_loader:*` + `init:*` intercept expansion.**
 After iter 33 the probe walked into code_server's code-path
