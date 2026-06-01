@@ -4175,11 +4175,24 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     } else {
                         None
                     };
+                    // `target_module_present` checks BOTH the scheduler's
+                    // `proc_ctx.module_table` (the live cross-module dispatch
+                    // table) AND the `process.module_table` fallback that
+                    // `call_function` / `apply_fun`'s recursive dispatch_loop
+                    // stash. Mirrors the regular `CallExt` arm's two-source
+                    // lookup: a proc_ctx-less call (Vm::call, fun-body
+                    // dispatch) still needs cross-module apply to succeed
+                    // against the modules registered before dispatch started.
                     let target_module_present = proc_ctx
                         .as_ref()
                         .and_then(|ctx| ctx.module_table.as_ref())
                         .map(|mt| mt.contains_key(&m_idx))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || process
+                            .module_table
+                            .as_ref()
+                            .map(|mt| mt.contains_key(&m_idx))
+                            .unwrap_or(false);
                     if static_bif_ref.is_none()
                         && process_bif_ref.is_none()
                         && !target_module_present
@@ -4242,38 +4255,44 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     } else {
                         // Not a native BIF: dispatch into the user module.
                         // The autoload check above guarantees the target module
-                        // is in the module_table here (or the autoload signal
-                        // already returned); a `!dispatched` outcome therefore
-                        // means the module is loaded but the export is missing
-                        // -- OTP raises `error:undef` (S1: `error_handler`
-                        // resolution after `code:ensure_loaded`).
-                        let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
-                            if let Some(ref mt) = ctx.module_table {
-                                if let Some(target_mod) = mt.get(&m_idx) {
-                                    let entry_lbl = target_mod
-                                        .functions
-                                        .iter()
-                                        .find(|f| f.name == f_idx && f.arity == eff_arity)
-                                        .map(|f| f.entry);
-                                    if let Some(lbl) = entry_lbl {
-                                        if let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
-                                        {
-                                            process.call_stack.push(ReturnFrame {
-                                                return_ip: process.ip + 1,
-                                                return_module: Some(Arc::clone(&cur_module)),
-                                            });
-                                            cur_module = Arc::clone(target_mod);
-                                            process.ip = entry_ip;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
+                        // is in SOME module_table (proc_ctx's or process's) here
+                        // -- or the autoload signal already returned. A
+                        // `!dispatched` outcome therefore means the module is
+                        // loaded but the export is missing -- OTP raises
+                        // `error:undef` (S1: `error_handler` resolution after
+                        // `code:ensure_loaded`).
+                        //
+                        // Resolve the target module through the same two-source
+                        // lookup as `target_module_present` above: proc_ctx's
+                        // table wins (the live cross-module dispatch table),
+                        // process.module_table is the fallback for proc_ctx-less
+                        // paths (Vm::call, fun-body dispatch).
+                        let target_mod: Option<Arc<DreamModule>> = proc_ctx
+                            .as_ref()
+                            .and_then(|ctx| ctx.module_table.as_ref())
+                            .and_then(|mt| mt.get(&m_idx).cloned())
+                            .or_else(|| {
+                                process
+                                    .module_table
+                                    .as_ref()
+                                    .and_then(|mt| mt.get(&m_idx).cloned())
+                            });
+                        let dispatched = if let Some(target_mod) = target_mod {
+                            let entry_lbl = target_mod
+                                .functions
+                                .iter()
+                                .find(|f| f.name == f_idx && f.arity == eff_arity)
+                                .map(|f| f.entry);
+                            if let Some(lbl) = entry_lbl
+                                && let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
+                            {
+                                process.call_stack.push(ReturnFrame {
+                                    return_ip: process.ip + 1,
+                                    return_module: Some(Arc::clone(&cur_module)),
+                                });
+                                cur_module = target_mod;
+                                process.ip = entry_ip;
+                                true
                             } else {
                                 false
                             }
@@ -5098,11 +5117,21 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     } else {
                         None
                     };
+                    // Two-source `target_module_present`: see the CallExt
+                    // arm's comment. proc_ctx.module_table wins, with
+                    // process.module_table as the proc_ctx-less fallback so
+                    // Vm::call / fun-body dispatch see modules loaded before
+                    // dispatch started.
                     let target_module_present = proc_ctx
                         .as_ref()
                         .and_then(|ctx| ctx.module_table.as_ref())
                         .map(|mt| mt.contains_key(&m_idx))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || process
+                            .module_table
+                            .as_ref()
+                            .map(|mt| mt.contains_key(&m_idx))
+                            .unwrap_or(false);
                     if static_bif_ref.is_none()
                         && process_bif_ref.is_none()
                         && !target_module_present
@@ -5190,32 +5219,32 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         // Not a native BIF: tail-call dispatch into the user
                         // module (swap cur_module; no new frame pushed). The
                         // autoload check above guarantees the module is loaded
-                        // here; a `!dispatched` outcome means the module is
-                        // present but the export is missing -- OTP raises
-                        // `error:undef` (S1 parity with CallExt).
-                        let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
-                            if let Some(ref mt) = ctx.module_table {
-                                if let Some(target_mod) = mt.get(&m_idx) {
-                                    let entry_lbl = target_mod
-                                        .functions
-                                        .iter()
-                                        .find(|f| f.name == f_idx && f.arity == eff_arity)
-                                        .map(|f| f.entry);
-                                    if let Some(lbl) = entry_lbl {
-                                        if let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
-                                        {
-                                            cur_module = Arc::clone(target_mod);
-                                            process.ip = entry_ip;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
+                        // somewhere here; a `!dispatched` outcome means the
+                        // module is present but the export is missing -- OTP
+                        // raises `error:undef` (S1 parity with CallExt). Same
+                        // two-source lookup as the call-path arm.
+                        let target_mod: Option<Arc<DreamModule>> = proc_ctx
+                            .as_ref()
+                            .and_then(|ctx| ctx.module_table.as_ref())
+                            .and_then(|mt| mt.get(&m_idx).cloned())
+                            .or_else(|| {
+                                process
+                                    .module_table
+                                    .as_ref()
+                                    .and_then(|mt| mt.get(&m_idx).cloned())
+                            });
+                        let dispatched = if let Some(target_mod) = target_mod {
+                            let entry_lbl = target_mod
+                                .functions
+                                .iter()
+                                .find(|f| f.name == f_idx && f.arity == eff_arity)
+                                .map(|f| f.entry);
+                            if let Some(lbl) = entry_lbl
+                                && let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
+                            {
+                                cur_module = target_mod;
+                                process.ip = entry_ip;
+                                true
                             } else {
                                 false
                             }

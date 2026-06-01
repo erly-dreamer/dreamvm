@@ -61,6 +61,16 @@ use std::path::PathBuf;
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
+// Phase 3 iter 11 reproduction: cross-module try-catch over apply/3.
+// `cross_module_try_caller` wraps `apply/3` of `cross_module_try_callee:F/0`
+// in a try-catch, asserting the catch fires for error / throw / exit / a
+// downstream case_clause. The iter-11 kernel-boot failure mode was that
+// case_clause raised inside a cross-module call did NOT propagate back to
+// the caller's try-handler.
+static CROSS_MODULE_TRY_CALLER_BEAM: &[u8] =
+    include_bytes!("../fixtures/cross_module_try_caller.beam");
+static CROSS_MODULE_TRY_CALLEE_BEAM: &[u8] =
+    include_bytes!("../fixtures/cross_module_try_callee.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
 // v0.5 Phase 1 (task #70) driver: exercises the prim_file:* +
 // erl_prim_loader:read_file/1 BIFs from interpreted Erlang.
@@ -274,6 +284,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "arith" => ARITH_BEAM,
         "compare" => COMPARE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
+        "cross_module_try_caller" => CROSS_MODULE_TRY_CALLER_BEAM,
+        "cross_module_try_callee" => CROSS_MODULE_TRY_CALLEE_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,
         "gc_stress" => GC_STRESS_BEAM,
@@ -406,6 +418,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_match",
         "compare",
         "cons_ops_test",
+        "cross_module_try_callee",
+        "cross_module_try_caller",
         "ets_basic_test",
         "exceptions",
         "factorial",

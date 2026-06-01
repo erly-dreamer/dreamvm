@@ -1,0 +1,139 @@
+//! Phase 3 iter 11 reproduction: cross-module try-catch over `apply/3`.
+//!
+//! The kernel-boot failure traced in iter 11 showed `master_init`'s
+//! `(catch apply(Mod, start, [Type, Args]))` failing to catch a
+//! `case_clause` error raised deep in the apply'd module's descent --
+//! the error escaped the master as a process exit instead of being
+//! handed to the catch arm. A self-test inside master_init confirmed
+//! local try-catch fires; the gap is specifically in exception
+//! propagation across an `apply/3`-dispatched cross-module boundary.
+//!
+//! This test isolates the four failure modes (error / throw / exit /
+//! case_clause) without the kernel-boot chain in the way. Each case
+//! calls `cross_module_try_caller:catch_apply_*/0`, which wraps
+//! `apply(cross_module_try_callee, ..., [])` in a `try ... catch
+//! C:R:_ -> {caught, C, R} end`. Expected outcome in OTP: the catch
+//! arm fires with the raising class and reason.
+//!
+//! Today (pre-fix): one or more of these returns the unwrapped error
+//! (the catch never fired), which is the iter-11 bug. When the test
+//! goes green, the apply/3 propagation fix is in.
+
+use dreamvm::Vm;
+use dreamvm_term::{Repr, Term};
+
+fn load_pair() -> Vm {
+    let mut vm = Vm::new();
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+        "cross_module_try_callee",
+    ))
+    .expect("load callee");
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+        "cross_module_try_caller",
+    ))
+    .expect("load caller");
+    vm
+}
+
+fn atom(s: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+}
+
+/// Assert the result is `{caught, ExpectedClass, ExpectedReason}`.
+fn assert_caught(result: Term, expected_class: &str, expected_reason: &str) {
+    let Repr::Tuple(elems) = &result.0 else {
+        panic!(
+            "expected `{{caught, {expected_class}, {expected_reason}}}`, got {result:?} \
+             -- the catch arm did not fire (iter-11 bug: cross-module apply/3 \
+             exception propagation)"
+        );
+    };
+    assert_eq!(elems.len(), 3, "expected 3-tuple, got {result:?}");
+    let tag = match &elems[0].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("expected atom tag, got {:?}", elems[0]),
+    };
+    assert_eq!(tag, "caught", "expected `caught` tag, got {tag:?}");
+    let class = match &elems[1].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("expected atom class, got {:?}", elems[1]),
+    };
+    assert_eq!(class, expected_class, "wrong class in {result:?}");
+    let reason = match &elems[2].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        other => format!("{other:?}"),
+    };
+    assert_eq!(reason, expected_reason, "wrong reason in {result:?}");
+    let _ = atom; // silence unused-import in some configurations
+}
+
+#[test]
+fn cross_module_apply_propagates_error_to_try_catch() {
+    let vm = load_pair();
+    let result = vm
+        .run_scheduled("cross_module_try_caller", "catch_apply_error", &[])
+        .expect("call returns normally");
+    assert_caught(result, "error", "boom");
+}
+
+#[test]
+fn cross_module_apply_propagates_throw_to_try_catch() {
+    let vm = load_pair();
+    let result = vm
+        .run_scheduled("cross_module_try_caller", "catch_apply_throw", &[])
+        .expect("call returns normally");
+    assert_caught(result, "throw", "boom");
+}
+
+#[test]
+fn cross_module_apply_propagates_exit_to_try_catch() {
+    let vm = load_pair();
+    let result = vm
+        .run_scheduled("cross_module_try_caller", "catch_apply_exit", &[])
+        .expect("call returns normally");
+    assert_caught(result, "exit", "boom");
+}
+
+#[test]
+fn cross_module_apply_propagates_case_clause_to_try_catch() {
+    // The iter-11 surface: a case_clause raised inside the apply'd module
+    // must propagate through the apply/3 boundary back to the caller's
+    // catch. Returns `{caught, error, {case_clause, {error, callback_crashed}}}`
+    // on green.
+    let vm = load_pair();
+    let result = vm
+        .run_scheduled("cross_module_try_caller", "catch_apply_case_clause", &[])
+        .expect("call returns normally");
+
+    // The reason here is a compound term, so match the 3-tuple shape and
+    // probe the class atom directly rather than reusing assert_caught.
+    let Repr::Tuple(elems) = &result.0 else {
+        panic!(
+            "expected `{{caught, error, {{case_clause, _}}}}`, got {result:?} \
+             -- the catch arm did not fire (iter-11 bug)"
+        );
+    };
+    assert_eq!(elems.len(), 3, "expected 3-tuple, got {result:?}");
+    let tag = match &elems[0].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("expected atom tag, got {:?}", elems[0]),
+    };
+    assert_eq!(tag, "caught");
+    let class = match &elems[1].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("expected atom class, got {:?}", elems[1]),
+    };
+    assert_eq!(class, "error");
+    // The reason must be `{case_clause, _}` (the value that didn't match).
+    let Repr::Tuple(reason_elems) = &elems[2].0 else {
+        panic!("reason was not a tuple: {result:?}");
+    };
+    let reason_tag = match &reason_elems[0].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("reason head not atom: {result:?}"),
+    };
+    assert_eq!(
+        reason_tag, "case_clause",
+        "reason head should be case_clause, got {reason_tag}"
+    );
+}
