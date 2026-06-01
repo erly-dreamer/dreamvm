@@ -1652,14 +1652,21 @@ fn init_get_arguments_answer(root: Option<&str>) -> Term {
         }
         acc
     };
+    let singleton_charlist = |s: &str| Term(Repr::Cons(Box::new((charlist(s), Term(Repr::Nil)))));
 
-    let entries: Vec<Term> = match root {
-        Some(r) => vec![Term(Repr::Tuple(vec![
-            atom("root"),
-            Term(Repr::Cons(Box::new((charlist(r), Term(Repr::Nil))))),
-        ]))],
-        None => vec![],
-    };
+    // Match `init:get_argument/1`'s answer: `mode -> ["embedded"]` is the
+    // canonical v0.5 default; `root -> [<otp_root>]` when the OTP root is
+    // derivable. A caller walking `init:get_arguments/0` must see the same
+    // keys as `init:get_argument/1`, or pattern-match shape diverges (and
+    // backlog notes a real consumer at the next Phase 4 surface).
+    let mut entries: Vec<Term> = Vec::new();
+    if let Some(r) = root {
+        entries.push(Term(Repr::Tuple(vec![atom("root"), singleton_charlist(r)])));
+    }
+    entries.push(Term(Repr::Tuple(vec![
+        atom("mode"),
+        singleton_charlist("embedded"),
+    ])));
 
     let mut list = Term(Repr::Nil);
     for entry in entries.into_iter().rev() {
@@ -9701,40 +9708,55 @@ mod tests {
     }
 
     #[test]
-    fn init_get_arguments_returns_empty_list_with_no_root() {
-        assert_eq!(init_get_arguments_answer(None), Term(Repr::Nil));
+    fn init_get_arguments_returns_mode_only_with_no_root() {
+        // Even without a derivable root, `mode -> ["embedded"]` is the
+        // canonical v0.5 default and `init:get_argument(mode)` answers
+        // `{ok, [["embedded"]]}`; `init:get_arguments/0`'s list MUST
+        // include the same key so a caller walking the list sees
+        // mode and `get_argument(mode)` doesn't diverge.
+        assert!(get_arguments_contains_key(
+            init_get_arguments_answer(None),
+            "mode",
+        ));
     }
 
     #[test]
-    fn init_get_arguments_returns_root_tuple_when_root_known() {
+    fn init_get_arguments_returns_root_and_mode_when_root_known() {
         // The list MUST contain a {root, [Root]} entry when the scheduler
-        // has derived a root from the code path. We scan for it by name
-        // rather than positional indexing so adding sibling entries (e.g.
-        // mode/progname) does not silently break the test.
+        // has derived a root from the code path AND a {mode, ["embedded"]}
+        // entry (parity with init:get_argument/1). We scan for entries by
+        // name rather than positional indexing so adding sibling entries
+        // does not silently break the test.
         let answer = init_get_arguments_answer(Some("/opt/otp"));
-        let mut found_root = false;
+        assert!(
+            get_arguments_contains_key(answer.clone(), "root"),
+            "get_arguments list must include a {{root, [Root]}} entry"
+        );
+        assert!(
+            get_arguments_contains_key(answer, "mode"),
+            "get_arguments list must include a {{mode, [\"embedded\"]}} entry"
+        );
+    }
+
+    fn get_arguments_contains_key(answer: Term, key: &str) -> bool {
         let mut cur = answer;
         loop {
             match cur.0 {
-                Repr::Nil => break,
+                Repr::Nil => return false,
                 Repr::Cons(cell) => {
                     let (head, tail) = *cell;
                     if let Repr::Tuple(elems) = &head.0
                         && elems.len() == 2
                         && let Repr::Atom(a) = &elems[0].0
-                        && a.atom().as_str() == "root"
+                        && a.atom().as_str() == key
                     {
-                        found_root = true;
+                        return true;
                     }
                     cur = tail;
                 }
                 other => panic!("get_arguments must be a proper list, got {other:?}"),
             }
         }
-        assert!(
-            found_root,
-            "get_arguments list must include a {{root, [Root]}} entry"
-        );
     }
 
     // -----------------------------------------------------------------------

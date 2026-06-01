@@ -1002,7 +1002,14 @@ mod tests {
     }
 
     #[test]
-    fn whereis_returns_tid_for_named_table() {
+    fn whereis_resolves_named_table_to_tid() {
+        // `ets:whereis/1` maps a name -> tid (that's the BIF's job).
+        // Iter 32 changed `ets:new(Name, [named_table, ...])`'s *own* return
+        // shape from the tid to the atom `Name` (OTP-faithful); the
+        // `new_table` internal API used here still returns the tid, so the
+        // whereis(name) -> tid mapping under test is unaffected. Renamed
+        // from `whereis_returns_tid_for_named_table` -- the prior name read
+        // as if it pinned `ets:new`'s return shape too, which it does not.
         let mut ets = EtsRegistry::new();
         let opts = crate::TableOptions {
             named_table: true,
