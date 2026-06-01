@@ -32,6 +32,12 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# Phase 3 OTP-boot empirical-loop instrument (crates/dreamvm/tests/phase3_otp_boot.rs):
+# the test builds a BootScript directly and runs it through BootExecutor, so it
+# pulls in dreamvm-code-server for the typed instruction set and erly-etf for
+# the `apply` directive arg term constructors.
+dreamvm-code-server = { path = "../dreamvm-code-server" }
+erly-etf = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

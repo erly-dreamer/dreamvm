@@ -103,8 +103,45 @@ shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 2 -- Dual-impl scaffolding + BIF gap-fill.** The scaffolding
-half has LANDED:
+**Phase 3 -- OTP kernel/stdlib boot (empirical loop).** The Phase 2
+gap-fill batches (1-5) and dual-impl scaffolding landed; Phase 3 is now
+the boot -> observe -> implement -> repeat cycle, instrumented and
+addressable. Each iteration is one commit.
+
+**Instrument (1/N landed):**
+`crates/dreamvm/tests/phase3_otp_boot.rs::phase3_application_ensure_all_started_kernel`
+is the empirical-loop probe -- `#[ignore]`d so `just preflight` stays
+green; run with `--ignored` to see the current iteration's surface:
+
+```sh
+DREAMVM_TRACE_DISPATCH=1 cargo test -p dreamvm --test phase3_otp_boot \
+  -- --ignored --nocapture
+```
+
+The probe drives `application:ensure_all_started(kernel)` through the
+OTP-path `BootExecutor` against the `mise`-pinned OTP 28.3 install
+(every `$OTP/lib/*/ebin` on the code path) and asserts the controller
+marked `kernel` running. When the assertion finally goes green the
+`#[ignore]` is removed in the same commit and Phase 3 joins the regular
+gate; until then each iteration updates the panic message with the
+next blocker.
+
+**Iteration 1 surface (current):** the apply returns normally but the
+process result is `{error, {kernel, {no_app_resource, kernel}}}` --
+DREAM's `application_controller:load_application/1` Rust intercept
+(`dreamvm-interp/src/lib.rs::handle_load_application`) short-circuits
+bare-atom args with `{error, {no_app_resource, X}}`, so
+`application:ensure_all_started/1`'s `ensure_loaded` step never reads
+`<otp_root>/lib/kernel-*/ebin/kernel.app` off disk. Phase 1's file BIFs
+(`prim_file:read_file` / `erl_prim_loader:read_file`) are in place; the
+next iteration wires disk-based `.app` resource resolution into the
+intercept and passes the parsed keys to `ApplicationController::load`.
+
+## Last completed
+
+**Phase 2 -- Dual-impl scaffolding + BIF gap-fill.** Two halves landed:
+
+*Scaffolding (Phase 2 2/N + 1/N + earlier):*
 
 - **`[boot] controller = "otp" | "rust"`** in `dream.toml` (default
   `"otp"`, ADR 0011): `dreamvm-config` parses + validates eagerly
@@ -117,119 +154,67 @@ half has LANDED:
   `kernelProcess` -> spawn + `register_name`, `apply` -> spawn + drive
   `run_one` until the target pid reaches a terminal state. End-to-end
   proof via `tests/boot_executor.rs` against real `erlc`-compiled
-  `.beam` fixtures (happy path, NoFile, apply-crash, kernel-process
-  registration).
+  `.beam` fixtures.
 - **Daemon dispatch** in `dreamvm-cli`: new `--boot` flag, the daemon
   parses the `.boot` and runs the executor when
-  `controller = "otp"` (default). `controller = "rust"` is a no-op
-  (existing flow). When the feature is compiled out *and* the file
-  asks for the OTP path, the daemon refuses loudly rather than
-  silently falling back.
+  `controller = "otp"` (default). `controller = "rust"` is a no-op.
+  When the feature is compiled out *and* the file asks for the OTP
+  path, the daemon refuses loudly rather than silently falling back.
 
-What remains in Phase 2:
-
-- **Survey-driven BIF gap-fill** -- the 18 OTP bootstrap modules + the
-  10 named gaps (persistent_term, erts_code_purger, erl_prim_loader,
-  io_lib_format [-> `erly-io-lib`], monitor/3 alias, send/3 noconnect,
-  cancel_timer/2 opts, ETS completeness, code-loading pipeline,
-  processes_iterator). A parallel Elixir-side BIF audit runs alongside
-  (Elixir's `:elixir` / `:logger` deps are not in the OTP survey).
-
-## Last completed
-
-**Phase 1 -- File I/O, erly-first (task #70).** Landed across four
-chunks:
-
-- **1A**: `dreamvm-bif-erlang` consumes `erly-io-lib`; the in-tree
-  `io_format.rs` control-sequence subset (~1000 lines) deleted. The
-  boot-path `io:format` / `io:fwrite` BIFs now render through the
-  complete oracle-tested OTP port. Float / pretty-print / `~p` /
-  `~w` / `~s` gaps closed.
-- **1B + 1C**: new `dreamvm-bif-file` crate (layer 6) ships the
-  boot-path BIFs the `application:load/1` disk traversal needs:
-  `prim_file:read_file/1`, `prim_file:read_file_info/1`,
-  `prim_file:list_dir/1`, `prim_file:get_cwd/0`, `prim_file:set_cwd/1`,
-  and `erl_prim_loader:read_file/1` (with the gen_server bare-`error`
-  collapse). Backed by `erly-file-host-core`'s `fs_ops` + `posix`
-  modules (consumed directly without the `FileHost` gen-call routing;
-  that machinery is post-v0.5 north-star work alongside the
-  `NodeSubstrate` impl on DREAM's process table). Wired into
-  `dreamvm::build_bif_table`. Erly side exposes `fs_ops` + `posix` as
-  pub modules in a paired commit.
-- **1E + 1F**: end-to-end proof + posix-taxonomy oracle. New fixture
-  `file_bif_test.beam` drives each BIF from interpreted Erlang;
-  integration tests in `dreamvm::tests` stage real on-disk `.app`
-  files and assert the BIFs reach BEAM with the right reply shape.
-  Posix-envelope coverage extended to `enoent`, `eisdir`, `enotdir`,
-  and the bare-`error` collapse across multiple error kinds.
-
-Deferred to Phase 3-5 (engineering reason: not on the Phase 1 DoD
-critical path): `file_server_2` registered process, the streaming
-`file:open`/`read`/`pwrite` surface, lazy-loading
-`file.beam` / `file_server.beam` / `prim_file.beam` /
-`erl_prim_loader.beam`, async file I/O off the scheduler thread, and
-the `FileHost` + `NodeSubstrate` consumption path. The full
-`prim_consult` interpreted leg (`erl_scan` + `erl_parse`) lights up
-when the empirical Phase 3 boot loop loads kernel/stdlib.
-
-## Up next
-
-Phase 2 gap-fill, ordered by the **survey at
-`docs/process/phase2-bif-survey.md`**. 18 OTP preloaded modules
-inventoried; 9 walked before `application:start(kernel)` returns;
-~35 distinct missing BIFs on the boot-critical path.
-
-**Batches 1-5 landed.** Coverage of the survey's prioritized list:
+*Gap-fill batches 1-5 (Phase 2 4/N - 8/N + 9/N fresh-eyes audit):*
 
 - Batch 1: pure `erlang:*` -- `atom_to_list/1`, `list_to_atom/1`,
   `integer_to_list/1`, `iolist_to_binary/1`, `display/1`,
   `nif_error/1,2`.
 - Batch 2: scheduler-state-aware `erlang:*` --
   `erlang:module_loaded/1`, `erlang:system_info/1` (closed key
-  set; unrecognised key falls through to `undef`). Added
-  `dispatch_runtime_bif` in `dreamvm-interp`, the sibling of
-  `dispatch_code_bif` / `dispatch_application_controller`.
-- Batch 3: `ets:insert_new/2`, `ets:all/0` (atomic insert-if-absent
-  + visible-table enumeration; both used by `code_server` and
-  `global`).
+  set; unrecognised key -> `badarg` per OTP). Added
+  `dispatch_runtime_bif` in `dreamvm-interp`.
+- Batch 3: `ets:insert_new/2`, `ets:all/0`.
 - Batch 4: module-loading pipeline -- `erlang:prepare_loading/2`,
   `erlang:has_prepared_code_on_load/1`, `erlang:finish_loading/1`,
-  `erlang:finish_after_on_load/2` (the last as a no-op stub --
-  on_load semantics deferred per the `dreamvm-code-server` scope
-  doc).
-- Batch 5: process attrs + GC + purge --
-  `erlang:group_leader/0,2`, `erlang:garbage_collect/0,1` (no-op
-  stubs), `erts_internal:purge_module/2` (v0.5 simplification: no
-  old-gen tracking yet). `Process::group_leader: Option<ErlPid>`
-  field added. `dispatch_runtime_bif` widened to handle
-  `erts_internal:*` alongside `erlang:*`.
+  `erlang:finish_after_on_load/2` (no-op stub).
+- Batch 5: process attrs + GC + purge -- `erlang:group_leader/0,2`
+  (with parent-GL inheritance at spawn), `erlang:garbage_collect/0,1`
+  (no-op stubs), `erts_internal:purge_module/2` (v0.5 simplification).
 
-**Remaining survey gaps** (lower-priority / specialised):
+*Remaining gaps deferred to the Phase 3 empirical loop:*
+`erts_internal:request_system_task/4`, the `erl_prim_loader` process
+protocol (ARCHITECTURAL pre-seed, not a BIF gap), and any unrecognised
+`erlang:system_info/1` keys -- the loop will name specific call sites.
 
-- `erts_internal:request_system_task/4` -- async system-task
-  primitive. Not on the simplest boot path; the Phase 3 empirical
-  loop will surface specific call sites.
-- `erl_prim_loader` process protocol -- ARCHITECTURAL, not a BIF
-  gap. The `BootExecutor` pre-seeds primLoad modules so `init`
-  never invokes the loader gen_server; if Phase 3 surfaces a real
-  invocation, the fix is to boot the loader process itself
-  (`erl_prim_loader.beam` is on the preloaded set).
-- Various `erlang:system_info/1` keys the empirical loop will
-  surface (currently a closed set; unknown keys raise `undef`).
+*Architectural follow-up (Phase 3 surface):* the OTP-path executor's
+per-`apply` spawn diverges from OTP's "apply inline on `do_boot`"
+semantics (`self()` identity + `trap_exit`); the fix is to drive apply
+directives through an `init`-like long-lived process (or load + use the
+real `init.beam`). Captured in
+`crates/dreamvm-sched/src/boot_executor.rs` rustdoc; the empirical loop
+will surface the first concrete symptom.
 
-**Architectural follow-up (Phase 3 blocker):** the OTP-path
-executor's per-`apply` spawn diverges from OTP's "apply inline on
-`do_boot`" semantics (`self()` identity + `trap_exit`); the fix is
-to drive apply directives through an `init`-like long-lived
-process (or load + use the real `init.beam`). Captured in
-`crates/dreamvm-sched/src/boot_executor.rs` rustdoc.
+**Phase 1 -- File I/O, erly-first (task #70).** Earlier; the 1A+1B+1C+
+1E+1F chunks landed `dreamvm-bif-file` (`prim_file:*` + the
+`erl_prim_loader:read_file/1` gen_server bare-`error` collapse) backed
+by `erly-file-host-core`'s `fs_ops` + `posix` modules, plus
+`erly-io-lib` adoption replacing the in-tree `io_format.rs` subset.
+End-to-end proof: `phase1_*` tests in `dreamvm::tests` stage real
+on-disk `.app` files and assert the BIFs reach BEAM with the right
+reply shape; the interpreted `erl_scan`/`erl_parse` half of
+`prim_consult` lights up in the Phase 3 loop.
+
+## Up next
+
+The next Phase 3 iteration: wire disk-based `.app` resource loading
+into `dreamvm-interp/src/lib.rs::handle_load_application`. When called
+with a bare-atom arg (no inline keys), the intercept must locate
+`<name>.app` on the code path via `CodePath::where_is_file` (or
+equivalent), read it through Phase 1's `prim_file`-backed surface,
+parse the resource via `erly-app-resource::from_source_bytes` (already
+the path the daemon's `seed_app_env` uses), then call
+`ApplicationController::load(...)`. The instrument's panic message
+then becomes the next iteration's surface; iterate until the probe
+goes green.
 
 ## Soon
-
-**Phase 3 -- OTP kernel/stdlib boot (empirical loop).** The daemon
-drives `application:load` (real `file:consult` from Phase 1) +
-`ensure_all_started(kernel / stdlib / sasl)` in dependency order via the
-OTP path. Boot -> observe undef -> implement -> repeat.
 
 **Phase 4 -- Elixir + `:logger` boot (empirical loop; the long pole).**
 Same loop, on top of a booted OTP. The Elixir runtime + `:logger`
