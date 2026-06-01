@@ -1376,6 +1376,37 @@ pub enum Instruction {
         dst: Register,
     },
 
+    /// `bs_get_utf32 {fail, ms, flags, dst}` -- read one UTF-32-encoded code
+    /// point (one 32-bit code unit, validated against the Unicode code-point
+    /// range).
+    ///
+    /// OTP composes this opcode from `bs_get_integer2 size=32 unit=1` plus
+    /// `i_bs_validate_unicode_retract` (`ops.tab:1296`): the integer read
+    /// speculatively advances 32 bits, then the validate step retracts the
+    /// position on a non-codepoint value. DREAM folds the read + validate
+    /// into one variant whose interp handler uses commit-on-success -- no
+    /// separate retract step needed because the position is never advanced
+    /// unless the value validates.
+    ///
+    /// Endianness comes from `flags.little`/`native` (the same axis as
+    /// UTF-16); `signed` is meaningless here (any negative interpretation
+    /// would fail the codepoint validity check anyway) but is carried for
+    /// `BsFieldFlags` uniformity. Validity is `0 <= cp <= 0x10FFFF` and not
+    /// in the UTF-16 surrogate range `0xD800..=0xDFFF`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1296-1303`,
+    /// `erts/emulator/beam/erl_bits.c` (`validate_unicode_retract`).
+    BsGetUtf32 {
+        /// Failure label.
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Endianness flags.
+        flags: BsFieldFlags,
+        /// Destination register for the decoded code point.
+        dst: Register,
+    },
+
     /// `bs_init_writable` -- initialise a writable binary in X(0).
     ///
     /// Zero-operand opcode. On entry X(0) holds the desired initial capacity

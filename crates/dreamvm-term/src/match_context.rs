@@ -438,6 +438,52 @@ impl BinaryMatchContext {
         Ok(Term::int(cp as i64))
     }
 
+    /// Extract one UTF-32-encoded Unicode code point and advance the position.
+    ///
+    /// OTP composes this from `bs_get_integer2 size=32` plus
+    /// `i_bs_validate_unicode_retract` (`ops.tab:1296`): read 32 bits,
+    /// validate the value names a Unicode code point, retract the position
+    /// on a non-codepoint. DREAM collapses both halves into one method that
+    /// reads, validates, and only advances on success -- the same
+    /// commit-on-success discipline as `get_utf8` / `get_utf16`, just with
+    /// no separate retract because we never speculatively advance.
+    ///
+    /// Validity per the OTP `validate_unicode_retract` body
+    /// (`erts/emulator/beam/erl_bits.c`): non-negative, `<= 0x10FFFF`, and
+    /// not in the UTF-16 surrogate range `0xD800..=0xDFFF`. `flags.little`
+    /// (or `native` resolved to LE) selects little-endian byte order;
+    /// big-endian otherwise. The `signed` flag has no meaning for UTF-32
+    /// (the validate step would reject any negative value anyway), but is
+    /// carried through `FieldFlags` for shape uniformity.
+    ///
+    /// Failure modes:
+    ///
+    /// - [`BitExtractError::NotEnoughBits`] when fewer than 32 bits remain.
+    /// - [`BitExtractError::InvalidUtf8`] when the 32-bit value is out of
+    ///   the valid Unicode range or names a surrogate code unit. (The name
+    ///   is shared across the UTF-{8,16,32} family; the call-site
+    ///   fail-branch path is identical.)
+    pub fn get_utf32(&mut self, flags: FieldFlags) -> Result<Term, BitExtractError> {
+        if self.bits_remaining() < 32 {
+            return Err(BitExtractError::NotEnoughBits);
+        }
+        let little = flags.resolved_little();
+        let b0 = self.peek_byte(0);
+        let b1 = self.peek_byte(1);
+        let b2 = self.peek_byte(2);
+        let b3 = self.peek_byte(3);
+        let raw = if little {
+            u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16) | (u32::from(b3) << 24)
+        } else {
+            (u32::from(b0) << 24) | (u32::from(b1) << 16) | (u32::from(b2) << 8) | u32::from(b3)
+        };
+        if raw > 0x10FFFF || (0xD800..=0xDFFF).contains(&raw) {
+            return Err(BitExtractError::InvalidUtf8);
+        }
+        self.bit_pos += 32;
+        Ok(Term::int(raw as i64))
+    }
+
     /// Read 8 bits MSB-first at `byte_offset` bytes past the current position,
     /// without advancing. Mirrors OTP's `erts_align_utf8_bytes` for the
     /// non-aligned case: each source bit is sampled in stream order.
@@ -864,5 +910,78 @@ mod tests {
         let cp = c.get_utf8().unwrap();
         assert_eq!(cp, Term::int(0x00E4));
         assert_eq!(c.bit_pos(), 4 + 16);
+    }
+
+    // -----------------------------------------------------------------------
+    // get_utf32 -- a single 32-bit code unit, validated as a Unicode code
+    // point, BE/LE per `flags.little`/`native`.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn get_utf32_bmp_big_endian() {
+        // U+0041 BE = 00 00 00 41.
+        let mut c = ctx(&[0x00, 0x00, 0x00, 0x41]);
+        let cp = c.get_utf32(FieldFlags::default()).unwrap();
+        assert_eq!(cp, Term::int(0x0041));
+        assert_eq!(c.bit_pos(), 32);
+    }
+
+    #[test]
+    fn get_utf32_bmp_little_endian() {
+        // U+0041 LE = 41 00 00 00.
+        let mut c = ctx(&[0x41, 0x00, 0x00, 0x00]);
+        let f = FieldFlags {
+            little: true,
+            ..Default::default()
+        };
+        let cp = c.get_utf32(f).unwrap();
+        assert_eq!(cp, Term::int(0x0041));
+    }
+
+    #[test]
+    fn get_utf32_supplementary_code_point() {
+        // U+1F600 BE = 00 01 F6 00.
+        let mut c = ctx(&[0x00, 0x01, 0xF6, 0x00]);
+        let cp = c.get_utf32(FieldFlags::default()).unwrap();
+        assert_eq!(cp, Term::int(0x1F600));
+    }
+
+    #[test]
+    fn get_utf32_max_code_point() {
+        // U+10FFFF -- the highest valid code point.
+        let mut c = ctx(&[0x00, 0x10, 0xFF, 0xFF]);
+        let cp = c.get_utf32(FieldFlags::default()).unwrap();
+        assert_eq!(cp, Term::int(0x10FFFF));
+    }
+
+    #[test]
+    fn get_utf32_above_max_rejected() {
+        // 0x00110000 -- one past the max.
+        let mut c = ctx(&[0x00, 0x11, 0x00, 0x00]);
+        assert_eq!(
+            c.get_utf32(FieldFlags::default()),
+            Err(BitExtractError::InvalidUtf8)
+        );
+        assert_eq!(c.bit_pos(), 0, "failure must leave the position unchanged");
+    }
+
+    #[test]
+    fn get_utf32_surrogate_rejected() {
+        // U+D800 -- the start of the high-surrogate range.
+        let mut c = ctx(&[0x00, 0x00, 0xD8, 0x00]);
+        assert_eq!(
+            c.get_utf32(FieldFlags::default()),
+            Err(BitExtractError::InvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn get_utf32_truncated_returns_not_enough_bits() {
+        // Three bytes -- not even a full 32-bit code unit.
+        let mut c = ctx(&[0x00, 0x00, 0x00]);
+        assert_eq!(
+            c.get_utf32(FieldFlags::default()),
+            Err(BitExtractError::NotEnoughBits)
+        );
     }
 }

@@ -8422,6 +8422,21 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // bs_get_utf32 {fail, ms, flags, dst} -- read 32 bits BE/LE per
+            // `flags`, validate it as a Unicode code point, and bind it as
+            // a small integer. OTP's read + validate_unicode_retract split
+            // is folded here into a single commit-on-success step.
+            // ------------------------------------------------------------------
+            Instruction::BsGetUtf32 {
+                fail,
+                ms,
+                flags,
+                dst,
+            } => {
+                dispatch::binary::get_utf32(process, &cur_module, *fail, ms, *flags, *dst)?;
+            }
+
+            // ------------------------------------------------------------------
             // bs_init_writable -- replace X(0) with an empty binary. The size
             // hint X(0) previously held is discarded; DREAM's immutable binary
             // representation can't use it.
@@ -15183,6 +15198,104 @@ mod tests {
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None);
         assert!(result.is_ok(), "bs_get_utf16 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(-1i64));
+    }
+
+    // -----------------------------------------------------------------------
+    // bs_get_utf32 -- single 32-bit codepoint read + validate fold. The
+    // shape mirrors bs_get_utf16 (with Flags); commit-on-success means a
+    // non-codepoint value leaves the context unchanged.
+    // -----------------------------------------------------------------------
+
+    fn bs_get_utf32_module(flags: dreamvm_ir::BsFieldFlags) -> DreamModule {
+        use dreamvm_ir::Label;
+
+        let fail = Label(1);
+        let return_label = Label(2);
+        let instructions = vec![
+            Instruction::Label { n: 3 },
+            Instruction::BsStartMatch3 {
+                fail,
+                src: Operand::Register(Register::X(0)),
+                live: 1,
+                dst: Register::X(0),
+            },
+            Instruction::BsGetUtf32 {
+                fail,
+                ms: Operand::Register(Register::X(0)),
+                flags,
+                dst: Register::X(1),
+            },
+            Instruction::Jump {
+                label: return_label,
+            },
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(-1i64)),
+                dst: Register::X(1),
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ];
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("bs_get_utf32_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(3), 0usize);
+        label_offsets.insert(Label(1), 4usize);
+        label_offsets.insert(Label(2), 6usize);
+        DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
+    }
+
+    #[test]
+    fn bs_get_utf32_decodes_bmp_big_endian() {
+        let module = bs_get_utf32_module(dreamvm_ir::BsFieldFlags::default());
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0x00, 0x00, 0x00, 0x41]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf32 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(0x0041i64));
+    }
+
+    #[test]
+    fn bs_get_utf32_decodes_supplementary_little_endian() {
+        let flags = dreamvm_ir::BsFieldFlags {
+            little: true,
+            ..Default::default()
+        };
+        let module = bs_get_utf32_module(flags);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        // U+1F600 LE = 00 F6 01 00.
+        process.x_regs[0] = Term::binary(vec![0x00, 0xF6, 0x01, 0x00]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf32 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(0x1F600i64));
+    }
+
+    #[test]
+    fn bs_get_utf32_above_max_branches_to_fail() {
+        let module = bs_get_utf32_module(dreamvm_ir::BsFieldFlags::default());
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0x00, 0x11, 0x00, 0x00]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf32 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(-1i64));
+    }
+
+    #[test]
+    fn bs_get_utf32_truncated_branches_to_fail() {
+        let module = bs_get_utf32_module(dreamvm_ir::BsFieldFlags::default());
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0x00, 0x00, 0x41]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf32 run failed: {result:?}");
         assert_eq!(process.x_regs[1], Term::from(-1i64));
     }
 

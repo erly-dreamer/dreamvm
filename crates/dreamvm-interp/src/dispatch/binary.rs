@@ -639,6 +639,46 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_get_utf32 {fail, ms, flags, dst}` -- read one 32-bit Unicode code
+/// point, validate against the codepoint range, and bind as a small integer
+/// in `dst`. Endianness comes from `flags.little`/`native`.
+///
+/// OTP composes this opcode from `bs_get_integer2` + `validate_unicode_retract`
+/// (`ops.tab:1296`); DREAM does it in one pass with commit-on-success on the
+/// match-context register. Truncation or a value outside `0..=0x10FFFF` or
+/// in the surrogate range `0xD800..=0xDFFF` branches to `fail`.
+pub(crate) fn get_utf32<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    flags: BsFieldFlags,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_get_utf32: source register did not hold a match context",
+        })?;
+
+    match ctx.get_utf32(term_flags(flags)) {
+        Ok(cp) => {
+            store_register(ms_reg, ctx_term, process)?;
+            store_register(dst, cp, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+            branch_fail(process, module, fail)
+        }
+        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            name: "bs_get_utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
+        }),
+    }
+}
+
 /// `bs_init_writable` -- replace X(0) with a fresh empty binary.
 ///
 /// In C BEAM this allocates a refc binary marked `BIN_FLAG_WRITABLE` whose

@@ -2465,6 +2465,79 @@ fn bs_get_utf16_little_flag_is_carried() {
     assert!(little, "BSF_LITTLE must lower to flags.little = true");
 }
 
+// ---------------------------------------------------------------------------
+// bs_get_utf32/5 -- same operand shape as get_utf16. Pin the read + validate
+// fold (one IR variant, not the OTP two-step rewrite) and the flags carry.
+// ---------------------------------------------------------------------------
+
+fn bs_get_utf32_module(flags_bits: u64) -> dreamvm_loader::ModuleRepr {
+    use std::str::FromStr;
+    one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_get_utf32", 142, 5),
+                vec![
+                    DisasmOperand::Label(1),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::U(2),
+                    DisasmOperand::U(flags_bits),
+                    DisasmOperand::XReg(1),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    )
+}
+
+#[test]
+fn bs_get_utf32_default_flags_is_big_endian() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_get_utf32_module(0);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let got = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsGetUtf32 { flags, dst, .. } => Some((*flags, *dst)),
+            _ => None,
+        })
+        .expect("BsGetUtf32 emitted");
+    assert!(!got.0.little, "default flags must be big-endian");
+    assert_eq!(got.1, Register::X(1), "dst carried through");
+}
+
+#[test]
+fn bs_get_utf32_little_flag_is_carried() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_get_utf32_module(0x02);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let little = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsGetUtf32 { flags, .. } => Some(flags.little),
+            _ => None,
+        })
+        .expect("BsGetUtf32 emitted");
+    assert!(little, "BSF_LITTLE must lower to flags.little = true");
+}
+
 #[test]
 fn bs_init_writable_rejects_extra_operand() {
     // A miscompiled bs_init_writable carrying an operand must be rejected --

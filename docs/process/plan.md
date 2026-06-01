@@ -108,51 +108,40 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 26 -- `bs_get_utf32` IR-lowering gap is the
-final `unicode.beam` blocker.** iter 25 landed `bs_get_utf16`
-(IR + interp + match_context decode with surrogate-pair join + BE/LE
-endianness + tests at every layer); the probe re-surfaces with
-`unsupported opcode in v0.1: Opcode { num: 142, name: "bs_get_utf32",
-arity: 5, deprecated: false }`. OTP lowers this opcode differently:
-not its own emulator body but a composition -- `bs_get_integer2` to
-read 32 bits with the BSF_LITTLE flag, then
-`i_bs_validate_unicode_retract` to verify the result is a valid
-codepoint (>= 0, <= 0x10FFFF, not in `0xD800..=0xDFFF`) and rewind
-the position by 32 bits on validation failure (`ops.tab:1296`).
-DREAM has a natural alternative thanks to commit-on-success: a
-single `BsGetUtf32 { fail, ms, flags, dst }` IR variant whose
-interp handler reads + validates + only commits on success. No
-explicit retract step needed.
+**Phase 3 iteration 27 -- `os:getenv/1` returns `nif_error` because
+DREAM has not registered the NIF.** With the UTF-{8,16,32} match
+family landed (iters 24-26), `unicode.beam` autoloads cleanly and the
+probe walks deeper into the kernel boot. The next probe-trace tail
+surfaces `os:getenv/1 -> user_module` followed by
+`erlang:nif_error/1 -> bif` and the kernel exit cascade -- the
+BEAM-side `os.erl` body is the `?nif_stub_error` fallback that fires
+when the NIF wasn't loaded, and DREAM has no `os:getenv` BIF either.
 
-**Definition of done:** add `BsGetUtf32` IR variant; lower from
-genop 142 (`Fail Ms Live Flags Dst`, dropping Live); add
-`BinaryMatchContext::get_utf32(flags)` (read 32 bits big- or
-little-endian, validate the codepoint, return `InvalidUtf8` on
-out-of-range or surrogate); wire interp dispatch with the same
-commit-on-success discipline; lower-tests + interp E2E +
-match_context unit tests. Flip the `unicode` entry in
-`BOOT_CRITICAL_MODULES` from `KnownGap` to `Expect::Ok` when
-unicode.beam lowers cleanly.
+**Definition of done:** register `os:getenv/1` (and likely
+`os:getenv/0` / `os:getenv/2` for completeness) as DREAM BIFs that
+read from `std::env::var`. Returns the binary value, or `false` on
+unset (OTP semantics: `getenv/1` returns the string value or the
+atom `false`; `getenv/2` takes a default). Wire through the BIF
+table; cover with unit tests against a temporary env var; run the
+phase3 probe and name the next surface.
 
 ## Last completed
 
-**iter 25 -- `bs_get_utf16` IR + interp + match_context.** Same
-three-layer pattern as iter 24 plus an endianness axis: new
-`BinaryMatchContext::get_utf16(flags)` decoding BMP code points
-(single 16-bit word) and supplementary code points via the
-UTF-16 surrogate-pair formula `0x10000 + ((hi & 0x3FF) << 10) |
-(lo & 0x3FF)`, with `flags.little`/`native` selecting the byte
-order through `resolved_little()`. Rejects lone low surrogates as
-the lead word, high surrogates not followed by a valid low
-surrogate, and truncated buffers (with the two-step length check
-mirroring OTP's `erts_bs_get_utf16`). `BsGetUtf16 { fail, ms,
-flags, dst }` IR variant keeps Flags (UTF-16 has an endianness
-choice) but drops Live (GC hint). 9 new match-context unit tests
-(BE/LE BMP, BE/LE surrogate pair, lone low surrogate, high
-surrogate without low, both truncation paths, non-byte-aligned
-context). 5 new interp E2E tests. 2 lower_tests pinning the
-default-BE and BSF_LITTLE-flip. The `unicode` entry now records
-`KnownGap("bs_get_utf32")` as the next iter-26 surface.
+**iter 26 -- `bs_get_utf32` IR + interp + match_context (UTF family
+closes).** `BinaryMatchContext::get_utf32(flags)` collapses OTP's
+`bs_get_integer2 size=32` + `i_bs_validate_unicode_retract` two-step
+into a single read + validate + commit-on-success pass: 32-bit BE
+or LE word read, then check the value names a valid Unicode code
+point (non-negative, `<= 0x10FFFF`, not in `0xD800..=0xDFFF`).
+`BsGetUtf32 { fail, ms, flags, dst }` IR variant; dispatch handler
+shares the same shape as the utf16 handler. 7 new match-context
+unit tests (BMP BE/LE, supplementary, max, above-max, surrogate,
+truncated). 4 new interp E2E tests. 2 lower_tests. Flips the
+`unicode` entry in `BOOT_CRITICAL_MODULES` from `KnownGap` to
+`Expect::Ok` -- the full UTF-{8,16,32} match family is now green
+and `unicode.beam` autoloads cleanly through the kernel boot
+sweep. The probe re-surfaces deeper: `os:getenv/1` (the BEAM body
+calls `erlang:nif_error/1`), queued as iter 27 in *Now*.
 
 ## Up next
 
