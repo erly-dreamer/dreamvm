@@ -18,9 +18,12 @@ use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_error::Exception;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
-use dreamvm_ir::{DreamModule, FReg, Instruction, Label, Operand, Register};
+use dreamvm_ir::{
+    BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
+    Label, Operand, Register,
+};
 use dreamvm_process::{ProcessTable, RegName, Signal, SignalDispatch};
-use dreamvm_term::{AtomIndex, FunClosure, Pid, Repr, Term};
+use dreamvm_term::{AtomIndex, BifRef, FunClosure, Pid, Repr, Term};
 use thiserror::Error;
 
 mod dispatch;
@@ -4275,10 +4278,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Dispatch a single instruction, returning the step outcome.
     ///
-    /// Contains the full opcode match, mechanically translated from the
-    /// `dispatch_loop` body (iter 42 Stage 1). Stage 2 will extract
-    /// per-opcode methods; the match is unchanged here.
-    #[allow(clippy::too_many_lines)]
+    /// After iter 42 Stage 2 each arm is a one-liner that delegates to an
+    /// `op_*` method on `&mut self`. The per-opcode methods give Stage 3 and
+    /// downstream iters (e.g. iter 43's per-arm trace knobs on `Allocate` /
+    /// `InitYregs` / `RecvMarkerReserve` / `Move` / `Line` in the on_load
+    /// worker) a dedicated place to hang opcode-specific instrumentation
+    /// without growing the dispatcher itself.
     fn dispatch_instr(
         &mut self,
         instr: &Instruction,
@@ -4295,2309 +4300,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // with no further textual churn.
 
         match instr {
-            // ------------------------------------------------------------------
-            // Metadata / markers
-            // ------------------------------------------------------------------
-            Instruction::Label { .. } | Instruction::Line { .. } => {
-                self.process.ip += 1;
-            }
+            Instruction::Label { .. } | Instruction::Line { .. } => self.op_marker(module),
 
-            // ------------------------------------------------------------------
-            // func_info {module, function, arity} -- raise function_clause.
-            //
-            // In the C BEAM, `func_info` is the fall-through target when no
-            // clause of a multi-clause function matches (e.g. `select_val`'s
-            // default label). Reaching it means no clause matched, which in BEAM
-            // is a `function_clause` error.
-            //
-            // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
-            // Semantics: `c_p->freason = EXC_FUNCTION_CLAUSE; goto find_func_info;`
-            // ------------------------------------------------------------------
             Instruction::FuncInfo {
                 module: fi_module,
                 function: fi_function,
                 arity: fi_arity,
-            } => {
-                // The `func_info` opcode is the fall-through target when no
-                // clause head matched. OTP's `find_func_info` walks back to
-                // the surrounding `func_info` to name the failing function;
-                // DREAM has the M:F:A in the opcode operand directly, so
-                // attach it as the synthetic top frame on the exception
-                // (the IP-based lookup in `build_stacktrace_term` would name
-                // the *previous* function whose entry label lies below the
-                // FuncInfo of THIS function -- a real off-by-one when the
-                // failing function is the immediate successor of another).
-                //
-                // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`
-                // sets `c_p->current = ip - 3` (the FuncInfo MFA), which is
-                // what `build_stacktrace` reads via `erts_lookup_function_info`.
-                // The synthetic-top-frame field already exists for `undef`'s
-                // missing-MFA shape and serves the same purpose here.
-                //
-                // Build the args list from x_regs[0..arity] so the top frame
-                // reports actual arguments (matching OTP's behaviour for the
-                // failing-function frame).
-                let mut args_list = Term(Repr::Nil);
-                for i in (0..*fi_arity as usize).rev() {
-                    let arg = self
-                        .process
-                        .x_regs
-                        .get(i)
-                        .cloned()
-                        .unwrap_or(Term(Repr::Nil));
-                    args_list = Term(Repr::Cons(Box::new((arg, args_list))));
-                }
-                if std::env::var("DREAMVM_TRACE_FUNCINFO").is_ok() {
-                    let frames: Vec<String> = self
-                        .process
-                        .call_stack
-                        .iter()
-                        .rev()
-                        .take(8)
-                        .map(|f| {
-                            format!(
-                                "(ret_ip={}, ret_mod={:?})",
-                                f.return_ip,
-                                f.return_module.as_ref().map(|m| m.name.atom().as_str())
-                            )
-                        })
-                        .collect();
-                    eprintln!(
-                        "dreamvm-funcinfo pid={} self.cur_module={} ip={} fi={}:{}/{} stack=[{}]",
-                        self.process.pid.0.id(),
-                        self.cur_module.name.atom().as_str(),
-                        self.process.ip,
-                        fi_module.atom().as_str(),
-                        fi_function.atom().as_str(),
-                        fi_arity,
-                        frames.join(", "),
-                    );
-                }
-                let mut exc = dreamvm_error::Exception::function_clause_no_interner();
-                exc.synthetic_top_frame = Some(Box::new((
-                    Term(Repr::Atom(fi_module.clone())),
-                    Term(Repr::Atom(fi_function.clone())),
-                    args_list,
-                )));
-                return Err(InterpError::Exception(exc));
-            }
+            } => self.op_func_info(fi_module, fi_function, fi_arity, module),
 
-            // ------------------------------------------------------------------
-            // move {src, dst}
-            // ------------------------------------------------------------------
-            Instruction::Move { src, dst } => {
-                let v = eval_operand(src, self.process)?;
-                store_register(*dst, v, self.process)?;
-                self.process.ip += 1;
-            }
+            Instruction::Move { src, dst } => self.op_move(src, dst, module),
 
-            // ------------------------------------------------------------------
-            // return
-            // ------------------------------------------------------------------
-            Instruction::Return => match self.process.call_stack.pop() {
-                Some(frame) => {
-                    if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                        // `apply_fun` barrier: closure body finished. Return the
-                        // result in X[0] to the recursive dispatch_loop caller
-                        // (`apply_fun`). The outer dispatch_loop continues from
-                        // wherever it was when it invoked the HO BIF.
-                        return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
-                    }
-                    self.process.ip = frame.return_ip;
-                    // Cross-module return: switch self.cur_module back to the caller's module.
-                    if let Some(caller_module) = frame.return_module {
-                        self.cur_module = caller_module;
-                    }
-                }
-                None => return Ok(DispatchStep::Halt(self.process.x_regs[0].clone())),
-            },
+            Instruction::Return => self.op_return(module),
 
-            // ------------------------------------------------------------------
-            // call {arity, label}
-            // ------------------------------------------------------------------
-            Instruction::Call { arity, label } => {
-                // Always save self.cur_module so that cross-module tail calls inside
-                // the callee (CallExtOnly) do not corrupt the module context
-                // on return. In a purely same-module world `return_module: None`
-                // would be safe; in the OTP stdlib gen_server <-> gen mutually
-                // recursive tail-call pattern it is not.
-                self.process.call_stack.push(ReturnFrame {
-                    return_ip: self.process.ip + 1,
-                    return_module: Some(Arc::clone(&self.cur_module)),
-                });
-                self.process.ip = resolve_label(&self.cur_module, *label)?;
-                let _ = arity;
-            }
+            Instruction::Call { arity, label } => self.op_call(arity, label, module),
 
-            // ------------------------------------------------------------------
-            // call_only {arity, label} -- tail call; no return frame pushed.
-            // ------------------------------------------------------------------
-            Instruction::CallOnly { arity, label } => {
-                self.process.ip = resolve_label(&self.cur_module, *label)?;
-                let _ = arity;
-            }
+            Instruction::CallOnly { arity, label } => self.op_call_only(arity, label, module),
 
-            // ------------------------------------------------------------------
-            // call_ext {arity, dest} -- non-tail external call.
-            //
-            // At v0.1 the only supported external targets are registered BIFs.
-            // At v0.2, self.process-aware BIFs (spawn/send/self) are checked as a
-            // fallback when the main BIF table has no match.
-            // Non-BIF external calls (e.g. inter-module calls to user code) are
-            // unsupported and return UnsupportedInstruction.
-            // ------------------------------------------------------------------
-            Instruction::CallExt { arity, dest } => {
-                // Owned copies so traces and autoload-signal paths can refer
-                // to the MFA after a self.cur_module reassignment (which would
-                // otherwise invalidate borrows rooted in `dest`).
-                let module_name_owned = dest.module.atom().as_str().to_owned();
-                let func_name_owned = dest.function.atom().as_str().to_owned();
-                let module_name: &str = &module_name_owned;
-                let func_name: &str = &func_name_owned;
-                let dest_arity: u32 = dest.arity;
-                let arg_count = *arity as usize;
-                // erlang:hibernate/0 intercept. Since OTP 28.0,
-                // `erlang:hibernate/0` does NOT discard the call stack: "control
-                // resumes normally to the caller" with return value `ok`
-                // (`erts/preloaded/src/erlang.erl` `hibernate/0` doc, since OTP
-                // 28.0). It parks the self.process awaiting a message and GC-shrinks
-                // the heap; on wake it resumes at the instruction after the call.
-                // DREAM's resume-at-ip+1 is therefore the FAITHFUL /0 contract,
-                // not a fixture-shaped hack: it resumes the caller regardless of
-                // what follows the call. We set X[0] = `ok` so the caller reads
-                // the documented return value (gen_server's `loop_hibernate`
-                // tail-`receive`s and ignores it, but a direct caller would
-                // observe a stale X[0] otherwise). The heap-shrink is a
-                // scheduler concern (it GCs at slot boundaries); /0 does not need
-                // the full-sweep stack-discard path that /3 uses.
-                // OTP: `bif.c` `hibernate_0` -> `erts_hibernate`.
-                if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
-                    self.process.x_regs[0] = Term::atom(
-                        erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
-                    );
-                    return Ok(DispatchStep::Wait {
-                        resume_ip: self.process.ip + 1,
-                    });
-                }
-                // erlang:hibernate/3 intercept (Module, Function, Args). The
-                // faithful BEAM form: discard the call stack, GC-shrink the
-                // heap, become message-driven, and on the next message re-enter
-                // via `apply(Module, Function, Args)` from a collapsed stack.
-                // This is the form `proc_lib:hibernate/3` uses
-                // (`erlang:hibernate(proc_lib, wake_up, [M, F, A])`), which
-                // gen_server's `{ok, State, hibernate}` and gen_statem's
-                // hibernate paths route through. OTP: `bif.c` `hibernate_3` ->
-                // `erts_hibernate` (`beam_common.c`).
-                if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
-                    match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
-                        HibernateSetup::Ready {
-                            entry_ip,
-                            module: target_mod,
-                            args,
-                        } => {
-                            do_hibernate3(
-                                self.process,
-                                &mut self.cur_module,
-                                entry_ip,
-                                target_mod,
-                                &args,
-                            );
-                            return Ok(DispatchStep::Hibernate {
-                                resume_ip: self.process.ip,
-                                resume_args: args,
-                            });
-                        }
-                        HibernateSetup::Badarg => {
-                            return Err(InterpError::Exception(Exception::badarg_no_interner()));
-                        }
-                        HibernateSetup::SystemLimit => {
-                            return Err(InterpError::Exception(system_limit_exception()));
-                        }
-                        HibernateSetup::Undef {
-                            module: m,
-                            function: f,
-                            args,
-                        } => {
-                            let args_list = vec_to_list_term(args);
-                            return Err(InterpError::Exception(
-                                Exception::undef_with_mfa_no_interner(
-                                    Term(Repr::Atom(m)),
-                                    Term(Repr::Atom(f)),
-                                    args_list,
-                                ),
-                            ));
-                        }
-                    }
-                }
-                // Pdict intercept: erlang:get/0, erlang:get/1, erlang:put/2,
-                // erlang:erase/0, erlang:erase/1, erlang:get_keys/0,
-                // erlang:get_keys/1.
-                //
-                // The static BIF registry carries stub bodies for the /1+ forms
-                // (they were placeholders until the self.process dictionary was
-                // implemented). The /0 forms are intercept-only -- they need
-                // the running self.process's pdict and would not be expressible as
-                // a stateless BIF.
-                if module_name == "erlang"
-                    && ((func_name == "get" && (dest.arity == 0 || dest.arity == 1))
-                        || (func_name == "put" && dest.arity == 2)
-                        || (func_name == "erase" && (dest.arity == 0 || dest.arity == 1))
-                        || (func_name == "get_keys" && (dest.arity == 0 || dest.arity == 1)))
-                {
-                    match (func_name, dest.arity) {
-                        ("get", 0) => {
-                            self.process.x_regs[0] = self.process.pdict_to_list();
-                        }
-                        ("get", 1) => {
-                            let key = self.process.x_regs[0].clone();
-                            self.process.x_regs[0] = self.process.pdict_get(&key);
-                        }
-                        ("put", 2) => {
-                            let key = self.process.x_regs[0].clone();
-                            let val = self.process.x_regs[1].clone();
-                            self.process.x_regs[0] = self.process.pdict_put(key, val);
-                        }
-                        ("erase", 0) => {
-                            self.process.x_regs[0] = self.process.pdict_erase_all();
-                        }
-                        ("erase", 1) => {
-                            let key = self.process.x_regs[0].clone();
-                            self.process.x_regs[0] = self.process.pdict_erase(&key);
-                        }
-                        ("get_keys", 0) => {
-                            self.process.x_regs[0] = self.process.pdict_keys();
-                        }
-                        ("get_keys", 1) => {
-                            let val = self.process.x_regs[0].clone();
-                            self.process.x_regs[0] = self.process.pdict_keys_for_value(&val);
-                        }
-                        _ => unreachable!(),
-                    }
-                    self.process.ip += 1;
-                } else if module_name == "erlang"
-                    && func_name == "process_info"
-                    && dest.arity == 2
-                    && process_info_targets_self(&self.process.x_regs[0], &self.process.pid)
-                    && let Some(reply) = process_info_self_exec_state(
-                        &self.process.x_regs[1],
-                        &self.cur_module,
-                        self.process.ip,
-                        &self.process.call_stack,
-                    )
-                {
-                    // erlang:process_info(self(), Key) intercept (call path).
-                    //
-                    // The execution-state keys (current_stacktrace /
-                    // current_function / current_location) read the running
-                    // self.process's live call stack, which only the interpreter
-                    // holds. Other keys (and cross-self.process targets) fall through
-                    // to the generic self.process-BIF below. A.9.
-                    self.process.x_regs[0] = reply;
-                    self.process.ip += 1;
-                } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
-                    // erlang:apply/2 intercept (call path, non-tail). All the
-                    // validation + arg-expansion + module resolution shared
-                    // with the CallExtOnly arm lives in `prepare_apply2_dispatch`;
-                    // here we just push the return frame and swap into the
-                    // closure body. See that helper for the OTP citation and
-                    // failure-shape contract.
-                    match prepare_apply2_dispatch(
-                        self.process,
-                        self.proc_ctx.as_deref(),
-                        &self.cur_module,
-                    ) {
-                        Ok(setup) => {
-                            trace_dispatch(
-                                "ApplyFun",
-                                &setup.closure_mod_name,
-                                &setup.closure_fun_name,
-                                setup.eff_arity,
-                                DispatchOutcome::UserModule,
-                            );
-                            self.process.call_stack.push(ReturnFrame {
-                                return_ip: self.process.ip + 1,
-                                return_module: Some(Arc::clone(&self.cur_module)),
-                            });
-                            self.cur_module = setup.target_module;
-                            self.process.ip = setup.entry_ip;
-                        }
-                        Err(exc) => return Err(InterpError::Exception(exc)),
-                    }
-                } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
-                    // erlang:apply/3 intercept (call path, non-tail).
-                    //
-                    // OTP: `erlang:apply/3` is not a regular BIF -- the emulator
-                    // special-cases it in `beam_emu.c` `call_ext*` to expand the
-                    // arg list into registers and jump directly to the target.
-                    // DREAM mirrors this via module_table cross-module dispatch.
-                    //
-                    // x0 = Module (atom), x1 = Function (atom), x2 = Args (list).
-                    let apply_m = self.process.x_regs[0].clone();
-                    let apply_f = self.process.x_regs[1].clone();
-                    let apply_a = self.process.x_regs[2].clone();
-                    // Validate M, F are atoms.
-                    let m_idx = match &apply_m.0 {
-                        Repr::Atom(idx) => idx.clone(),
-                        _ => {
-                            let exc = Exception::badarg_no_interner();
-                            return Err(InterpError::Exception(exc));
-                        }
-                    };
-                    let f_idx = match &apply_f.0 {
-                        Repr::Atom(idx) => idx.clone(),
-                        _ => {
-                            let exc = Exception::badarg_no_interner();
-                            return Err(InterpError::Exception(exc));
-                        }
-                    };
-                    // Expand args list (without writing into x_regs yet -- the
-                    // autoload decision below needs M/F/Args still live in
-                    // x_regs[0..2] so the re-run after `code:ensure_loaded` reads
-                    // the same intercept inputs).
-                    let mut expanded: Vec<Term> = Vec::new();
-                    {
-                        let mut cur_arg = &apply_a;
-                        loop {
-                            match &cur_arg.0 {
-                                Repr::Nil => break,
-                                Repr::Cons(pair) => {
-                                    expanded.push(pair.0.clone());
-                                    cur_arg = &pair.1;
-                                }
-                                _ => {
-                                    let exc = Exception::badarg_no_interner();
-                                    return Err(InterpError::Exception(exc));
-                                }
-                            }
-                        }
-                    }
-                    let eff_arity = expanded.len() as u32;
-                    let target_mod_name = m_idx.atom().as_str().to_owned();
-                    let target_fun_name = f_idx.atom().as_str().to_owned();
-                    // D1b auto-load hook (apply/3 call path): if the MFA is
-                    // neither a native BIF nor in a loaded user module, signal
-                    // the scheduler to resolve M.beam and re-run this opcode.
-                    // MUST run BEFORE the destructive x_regs splat below, since
-                    // `resume_ip = self.process.ip` re-enters the same apply/3
-                    // intercept and reads M/F/Args from x_regs[0..2].
-                    let static_bif_ref =
-                        self.bif_table
-                            .lookup(&target_mod_name, &target_fun_name, eff_arity);
-                    let process_bif_ref = if static_bif_ref.is_none() {
-                        self.proc_ctx.as_ref().and_then(|ctx| {
-                            ctx.process_bif_table.lookup(
-                                &target_mod_name,
-                                &target_fun_name,
-                                eff_arity,
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                    // `target_module_present` checks BOTH the scheduler's
-                    // `self.proc_ctx.module_table` (the live cross-module dispatch
-                    // table) AND the `self.process.module_table` fallback that
-                    // `call_function` / `apply_fun`'s recursive dispatch_loop
-                    // stash. Mirrors the regular `CallExt` arm's two-source
-                    // lookup: a self.proc_ctx-less call (Vm::call, fun-body
-                    // dispatch) still needs cross-module apply to succeed
-                    // against the modules registered before dispatch started.
-                    let target_module_present = self
-                        .proc_ctx
-                        .as_ref()
-                        .and_then(|ctx| ctx.module_table.as_ref())
-                        .map(|mt| mt.contains_key(&m_idx))
-                        .unwrap_or(false)
-                        || self
-                            .process
-                            .module_table
-                            .as_ref()
-                            .map(|mt| mt.contains_key(&m_idx))
-                            .unwrap_or(false);
-                    if static_bif_ref.is_none()
-                        && process_bif_ref.is_none()
-                        && !target_module_present
-                    {
-                        let can_autoload = self
-                            .proc_ctx
-                            .as_ref()
-                            .map(|ctx| ctx.code_server.is_some())
-                            .unwrap_or(false);
-                        return self.signal_autoload(
-                            "CallExtApply3",
-                            m_idx.clone(),
-                            f_idx.clone(),
-                            eff_arity,
-                            apply_a.clone(),
-                            can_autoload,
-                        );
-                    }
-                    // Now safe to splat args into x_regs for the user-module
-                    // dispatch path. BIF dispatch uses `expanded_args` directly
-                    // and does not read x_regs, but the splat is preserved so
-                    // post-BIF observers (trap/resume, traces) see the same
-                    // register shape they would after a regular call.
-                    let expanded_args = expanded.clone();
-                    for (i, arg) in expanded.into_iter().enumerate() {
-                        if i >= self.process.x_regs.len() {
-                            self.process.x_regs.resize(i + 1, Term(Repr::Nil));
-                        }
-                        self.process.x_regs[i] = arg;
-                    }
-                    // BEAM-faithful precedence (Phase 0, task #71): native BIF
-                    // wins over the auto-loaded `.beam` body for
-                    // `apply(M, F, Args)` just as it does on a direct call.
-                    if let Some(bif_ref) = static_bif_ref {
-                        trace_dispatch(
-                            "CallExtApply3",
-                            &target_mod_name,
-                            &target_fun_name,
-                            eff_arity,
-                            DispatchOutcome::Bif,
-                        );
-                        match self.bif_table.dispatch(bif_ref, &expanded_args) {
-                            Ok(result) => {
-                                self.process.x_regs[0] = result;
-                                self.process.ip += 1;
-                                if dreamvm_resources::async_bif::take_pending_trap() {
-                                    return Ok(DispatchStep::Trap {
-                                        resume_ip: self.process.ip,
-                                    });
-                                }
-                            }
-                            Err(exc) => return Err(InterpError::Exception(exc)),
-                        }
-                    } else if let Some(idx) = process_bif_ref {
-                        trace_dispatch(
-                            "CallExtApply3",
-                            &target_mod_name,
-                            &target_fun_name,
-                            eff_arity,
-                            DispatchOutcome::ProcessBif,
-                        );
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        match ctx.process_bif_table.dispatch(
-                            idx,
-                            &self.process.pid,
-                            &expanded_args,
-                            ctx.table,
-                        ) {
-                            Ok(result) => {
-                                self.process.x_regs[0] = result;
-                                self.process.ip += 1;
-                            }
-                            Err(exc) => return Err(InterpError::Exception(exc)),
-                        }
-                        ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                    } else {
-                        // Not a native BIF: dispatch into the user module.
-                        // The autoload check above guarantees the target module
-                        // is in SOME module_table (self.proc_ctx's or self.process's) here
-                        // -- or the autoload signal already returned. A
-                        // `!dispatched` outcome therefore means the module is
-                        // loaded but the export is missing -- OTP raises
-                        // `error:undef` (S1: `error_handler` resolution after
-                        // `code:ensure_loaded`).
-                        //
-                        // Resolve the target module through the same two-source
-                        // lookup as `target_module_present` above: self.proc_ctx's
-                        // table wins (the live cross-module dispatch table),
-                        // self.process.module_table is the fallback for self.proc_ctx-less
-                        // paths (Vm::call, fun-body dispatch).
-                        let target_mod: Option<Arc<DreamModule>> = self
-                            .proc_ctx
-                            .as_ref()
-                            .and_then(|ctx| ctx.module_table.as_ref())
-                            .and_then(|mt| mt.get(&m_idx).cloned())
-                            .or_else(|| {
-                                self.process
-                                    .module_table
-                                    .as_ref()
-                                    .and_then(|mt| mt.get(&m_idx).cloned())
-                            });
-                        let dispatched = if let Some(target_mod) = target_mod {
-                            let entry_lbl = target_mod
-                                .functions
-                                .iter()
-                                .find(|f| f.name == f_idx && f.arity == eff_arity)
-                                .map(|f| f.entry);
-                            if let Some(lbl) = entry_lbl
-                                && let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
-                            {
-                                trace_dispatch(
-                                    "CallExtApply3",
-                                    &target_mod_name,
-                                    &target_fun_name,
-                                    eff_arity,
-                                    DispatchOutcome::UserModule,
-                                );
-                                self.process.call_stack.push(ReturnFrame {
-                                    return_ip: self.process.ip + 1,
-                                    return_module: Some(Arc::clone(&self.cur_module)),
-                                });
-                                self.cur_module = target_mod;
-                                self.process.ip = entry_ip;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !dispatched {
-                            // Synthesise the missing-MFA top frame so callers
-                            // pattern-matching on undef stacktraces (call_h,
-                            // gen_server terminate paths) can detect the
-                            // unexported callback. apply_a is the original
-                            // args list term, used directly as the args slot.
-                            return Err(InterpError::Exception(
-                                Exception::undef_with_mfa_no_interner(
-                                    apply_m.clone(),
-                                    apply_f.clone(),
-                                    apply_a.clone(),
-                                ),
-                            ));
-                        }
-                    }
-                } else if module_name == "application_controller"
-                    && let Some(ac_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                        dispatch_application_controller(self.process, ctx, func_name, dest.arity)
-                    })
-                {
-                    // application_controller:* interception (B1, call path).
-                    // Routes into the Rust ApplicationController held in the
-                    // ProcessBifCtx. `None` (unhandled function) falls through
-                    // to the module_table path below so OTP's
-                    // application_controller.beam clauses still resolve.
-                    trace_dispatch(
-                        "CallExt",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    match ac_result {
-                        AcOutcome::Value(result) => {
-                            self.process.x_regs[0] = result;
-                            self.process.ip += 1;
-                        }
-                        AcOutcome::Raise(exc) => {
-                            return Err(InterpError::Exception(exc));
-                        }
-                        AcOutcome::Redirect {
-                            module: redir_mod,
-                            entry_ip,
-                            args,
-                        } => {
-                            // B1b: redirect into dreamvm_app_master:boot/4. Push
-                            // a return frame (so boot/4's result lands back here
-                            // as start_application/2's result) and jump.
-                            self.process.call_stack.push(ReturnFrame {
-                                return_ip: self.process.ip + 1,
-                                return_module: Some(Arc::clone(&self.cur_module)),
-                            });
-                            load_redirect_args(self.process, &args);
-                            self.cur_module = redir_mod;
-                            self.process.ip = entry_ip;
-                        }
-                    }
-                } else if module_name == "code"
-                    && let Some(code_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                        dispatch_code_bif(self.process, ctx, func_name, dest.arity, self.bif_table)
-                    })
-                {
-                    // code:* interception (D1b, call path). Routes into the
-                    // scheduler-owned CodeServer + CodePath. `None` (no code ctx
-                    // or unhandled function) falls through; an unhandled `code:*`
-                    // then hits the auto-load hook, which fails to find
-                    // `code.beam` and raises undef -- the OTP outcome for an
-                    // unknown `code` function.
-                    trace_dispatch(
-                        "CallExt",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    match code_result {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            self.process.ip += 1;
-                        }
-                        Err(exc) => {
-                            return Err(InterpError::Exception(exc));
-                        }
-                    }
-                } else if module_name == "init"
-                    && let Some(init_result) = self
-                        .proc_ctx
-                        .as_mut()
-                        .and_then(|ctx| dispatch_init(self.process, ctx, func_name, dest.arity))
-                {
-                    // init:* interception (iter 18, call path). DREAM has no
-                    // init self.process so the OTP request loop cannot run; we
-                    // answer get_argument/1 (and any sibling we model) here.
-                    // `None` falls through to the regular module-dispatch
-                    // path so any unmodelled init:* still autoloads init.beam
-                    // and raises undef -- a louder signal than a wrong answer.
-                    trace_dispatch(
-                        "CallExt",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    self.process.x_regs[0] = init_result;
-                    self.process.ip += 1;
-                } else if module_name == "erl_prim_loader"
-                    && let Some(epl_result) = ({
-                        let args: Vec<Term> = (0..dest.arity as usize)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        self.proc_ctx.as_mut().and_then(|ctx| {
-                            dispatch_erl_prim_loader(
-                                &args,
-                                ctx,
-                                self.bif_table,
-                                func_name,
-                                dest.arity,
-                            )
-                        })
-                    })
-                {
-                    // erl_prim_loader:* interception (iter 34, call path). The
-                    // OTP module sends requests to the named `erl_prim_loader`
-                    // self.process spawned during emulator startup; DREAM doesn't
-                    // run that self.process, so calls to its API would hang. The
-                    // intercept resolves the small subset code_server's init
-                    // sequence touches against DREAM's own code_path /
-                    // file primitives.
-                    trace_dispatch(
-                        "CallExt",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    self.process.x_regs[0] = epl_result;
-                    self.process.ip += 1;
-                } else if (module_name == "erlang" || module_name == "erts_internal")
-                    && let Some(rt_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                        let args: Vec<Term> = (0..dest.arity as usize)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        dispatch_runtime_bif(
-                            module_name,
-                            func_name,
-                            dest.arity,
-                            &args,
-                            ctx,
-                            self.bif_table,
-                        )
-                    })
-                {
-                    // erlang:* / erts_internal:* runtime interception (v0.5
-                    // Phase 2 batch 2+5). Covers boot-path BIFs that need
-                    // scheduler state the pure `#[bif]` surface cannot reach.
-                    // `None` falls through to the pure `BifTable` so the
-                    // bread-and-butter `erlang:*` BIFs registered via `#[bif]`
-                    // continue to dispatch the same way.
-                    trace_dispatch(
-                        "CallExt",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    match rt_result {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            self.process.ip += 1;
-                        }
-                        Err(exc) => {
-                            return Err(InterpError::Exception(exc));
-                        }
-                    }
-                } else {
-                    match self.bif_table.lookup(module_name, func_name, dest_arity) {
-                        Some(bif_ref) => {
-                            trace_dispatch(
-                                "CallExt",
-                                module_name,
-                                func_name,
-                                dest_arity,
-                                DispatchOutcome::Bif,
-                            );
-                            let args: Vec<Term> = (0..arg_count)
-                                .map(|i| self.process.x_regs[i].clone())
-                                .collect();
-                            // K3: charge the BIF's declared reduction cost,
-                            // scaled per policy (the same formula the `#[bif]`
-                            // macro applies). OTP's `BUMP_REDS` charges a BIF's
-                            // reductions whether it succeeds or raises, so the
-                            // charge precedes the result match. A direct
-                            // `BifTable::dispatch` BIF previously cost only the 1
-                            // reduction of the `CallExt` opcode regardless of its
-                            // declared cost; this makes a heavy BIF (e.g.
-                            // `ets:select/3`, whose cost is now proportional to
-                            // table size -- B5) actually pace the scheduler.
-                            let bif_cost = self
-                                .bif_table
-                                .entry_view(bif_ref)
-                                .map(|v| v.cost)
-                                .unwrap_or(0);
-                            let scaled_cost = bif_cost
-                                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                                .unwrap_or(0);
-                            self.process.charge_reductions(scaled_cost);
-                            match self.bif_table.dispatch(bif_ref, &args) {
-                                Ok(result) => {
-                                    self.process.x_regs[0] = result;
-                                    // BIF dispatch is synchronous: no call frame was
-                                    // pushed, so advance past the call_ext like any
-                                    // other expression-yielding opcode.
-                                    self.process.ip += 1;
-                                    // K1 trap check: a blocking I/O BIF (gen_tcp /
-                                    // ssl accept/recv/send) does NOT block the
-                                    // scheduler thread. It spawns a driver task,
-                                    // registers the result channel, and sets the
-                                    // trap-intent flag. If set, the `result` above
-                                    // is a placeholder; park the self.process here and
-                                    // resume at the post-call IP when the async op
-                                    // completes (the scheduler writes the real
-                                    // result into X[0] on resume). OTP analogue:
-                                    // `ERTS_BIF_YIELD` / trap (`bif.h`).
-                                    if dreamvm_resources::async_bif::take_pending_trap() {
-                                        return Ok(DispatchStep::Trap {
-                                            resume_ip: self.process.ip,
-                                        });
-                                    }
-                                    // A.3 yield/0 hookup: `erlang:yield/0` is a pure
-                                    // BIF that returns `true`; its scheduler effect
-                                    // (force a reschedule) cannot be expressed inside
-                                    // bif-erlang because `fcalls` lives here on
-                                    // `ProcessImpl`. Mirror OTP `bif.c` `yield_0` by
-                                    // zeroing the reduction counter so the next
-                                    // reduction-boundary check yields the slot.
-                                    if module_name == "erlang"
-                                        && func_name == "yield"
-                                        && dest.arity == 0
-                                    {
-                                        self.process.fcalls = 0;
-                                    }
-                                }
-                                Err(exc) => {
-                                    return Err(InterpError::Exception(exc));
-                                }
-                            }
-                        }
-                        None => {
-                            // Fallback 1: self.process-aware BIF table (spawn, send, self, ...).
-                            if let Some(ctx) = self.proc_ctx.as_mut() {
-                                if let Some(idx) =
-                                    ctx.process_bif_table
-                                        .lookup(module_name, func_name, dest.arity)
-                                {
-                                    let args: Vec<Term> = (0..arg_count)
-                                        .map(|i| self.process.x_regs[i].clone())
-                                        .collect();
-                                    match ctx.process_bif_table.dispatch(
-                                        idx,
-                                        &self.process.pid,
-                                        &args,
-                                        ctx.table,
-                                    ) {
-                                        Ok(result) => {
-                                            self.process.x_regs[0] = result;
-                                            self.process.ip += 1;
-                                        }
-                                        Err(exc) => {
-                                            return Err(InterpError::Exception(exc));
-                                        }
-                                    }
-                                    // Drain signal wakeups stashed by BIF shims
-                                    // (e.g. exit/2) into the ctx-level vec so the
-                                    // scheduler sees them. OTP equivalent:
-                                    // `erts_proc_notify_new_sig` called post-enqueue.
-                                    ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                                } else if let Some(idx) = ctx
-                                    .lists_ho_bif_table
-                                    .and_then(|t| t.lookup(module_name, func_name, dest.arity))
-                                {
-                                    // Fallback 2a: higher-order lists BIF (A4).
-                                    // The HO BIF dispatch threads the full
-                                    // `&mut ProcessBifCtx` (the `BifProcess::Ctx`
-                                    // GAT) so funs invoked from the HO BIF can
-                                    // re-enter dispatch_loop with the same self.proc_ctx
-                                    // (re: spawn/send/ets/etc.).
-                                    let args: Vec<Term> = (0..arg_count)
-                                        .map(|i| self.process.x_regs[i].clone())
-                                        .collect();
-                                    // Copy the &'a ListsHoBifTable reference out so we can
-                                    // re-borrow `ctx` mutably below.
-                                    let table: &ListsHoBifTable =
-                                        ctx.lists_ho_bif_table.expect("lookup matched");
-                                    let result = table.dispatch::<ProcessImpl<P>>(
-                                        idx,
-                                        self.process,
-                                        Some(ctx),
-                                        &args,
-                                    );
-                                    match result {
-                                        Ok(result) => {
-                                            self.process.x_regs[0] = result;
-                                            self.process.ip += 1;
-                                        }
-                                        Err(exc) => {
-                                            return Err(InterpError::Exception(exc));
-                                        }
-                                    }
-                                } else if let Some(idx) = ctx
-                                    .maps_ho_bif_table
-                                    .and_then(|t| t.lookup(module_name, func_name, dest.arity))
-                                {
-                                    // Fallback 2b: higher-order maps BIF (A4).
-                                    let args: Vec<Term> = (0..arg_count)
-                                        .map(|i| self.process.x_regs[i].clone())
-                                        .collect();
-                                    let table: &MapsHoBifTable =
-                                        ctx.maps_ho_bif_table.expect("lookup matched");
-                                    let result = table.dispatch::<ProcessImpl<P>>(
-                                        idx,
-                                        self.process,
-                                        Some(ctx),
-                                        &args,
-                                    );
-                                    match result {
-                                        Ok(result) => {
-                                            self.process.x_regs[0] = result;
-                                            self.process.ip += 1;
-                                        }
-                                        Err(exc) => {
-                                            return Err(InterpError::Exception(exc));
-                                        }
-                                    }
-                                } else if module_name == "ets" {
-                                    // Fallback 2c: ETS BIF table (A5; ets:new, ets:insert, ...).
-                                    let ets_idx = ctx
-                                        .ets_bif_table
-                                        .and_then(|t| t.lookup(func_name, dest.arity));
-                                    if let Some(ets_idx) = ets_idx {
-                                        if let Some(ets) = ctx.ets_registry.as_mut() {
-                                            let args: Vec<Term> = (0..arg_count)
-                                                .map(|i| self.process.x_regs[i].clone())
-                                                .collect();
-                                            // K3 (B5): the `select`/`match` scan
-                                            // family does O(n) work over the table
-                                            // ignoring `Limit` as a work bound, so
-                                            // charge reductions proportional to the
-                                            // table's object count. A `select` over
-                                            // a large Presence/Tracker table can no
-                                            // longer monopolise a slot silently.
-                                            // Captured before dispatch since some
-                                            // ops mutate the table (select_delete).
-                                            let scan_cost = if is_ets_scan_family(func_name) {
-                                                args.first()
-                                                    .and_then(|tid| ets.item_count_of(tid))
-                                                    .map(|n| n.min(u32::MAX as u64) as u32)
-                                                    .unwrap_or(0)
-                                            } else {
-                                                0
-                                            };
-                                            let caller_erl = self.process.pid.inner().clone();
-                                            match ctx.ets_bif_table.unwrap().dispatch(
-                                                ets_idx,
-                                                &caller_erl,
-                                                &args,
-                                                ets,
-                                            ) {
-                                                Ok(result) => {
-                                                    self.process.x_regs[0] = result;
-                                                    let scaled = scan_cost
-                                                        .saturating_mul(
-                                                            P::COST_MULTIPLIER_NUMERATOR,
-                                                        )
-                                                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                                                        .unwrap_or(0);
-                                                    self.process.charge_reductions(scaled);
-                                                    self.process.ip += 1;
-                                                }
-                                                Err(exc) => {
-                                                    return Err(InterpError::Exception(exc));
-                                                }
-                                            }
-                                        } else {
-                                            return Err(InterpError::UnsupportedInstruction {
-                                                name: "call_ext",
-                                            });
-                                        }
-                                    } else {
-                                        // Fallback 2d: ETS HO-BIF table (A5:
-                                        // ets:foldl/3, ets:foldr/3).
-                                        //
-                                        // The table is snapshotted up front while we
-                                        // hold the `ctx.ets_registry` borrow; that
-                                        // borrow is then released so the fold fun can
-                                        // re-enter dispatch with the full `&mut ctx`
-                                        // (the `BifProcess::Ctx` GAT) and reach
-                                        // spawn/send/self/other ETS ops. OTP treats
-                                        // concurrent modification during an ets:foldl
-                                        // traversal as unspecified (erl_db.c ets_foldl
-                                        // + safe_fixtable docs), so a fold-start
-                                        // snapshot is a valid realization.
-                                        let ho_idx = ctx
-                                            .ets_ho_bif_table
-                                            .and_then(|t| t.lookup(func_name, dest.arity));
-                                        if let Some(ho_idx) = ho_idx {
-                                            let ho_table = ctx.ets_ho_bif_table.unwrap();
-                                            let args: Vec<Term> = (0..arg_count)
-                                                .map(|i| self.process.x_regs[i].clone())
-                                                .collect();
-                                            let caller_erl = self.process.pid.inner().clone();
-                                            let snapshot = match ctx.ets_registry.as_mut() {
-                                                Some(ets) => {
-                                                    let kind = ho_table.kind(ho_idx);
-                                                    let tid = &args[2];
-                                                    match kind {
-                                                        dreamvm_ets::FoldKind::Left => {
-                                                            ets.snapshot_foldl(tid, &caller_erl)
-                                                        }
-                                                        dreamvm_ets::FoldKind::Right => {
-                                                            ets.snapshot_foldr(tid, &caller_erl)
-                                                        }
-                                                    }
-                                                }
-                                                None => {
-                                                    return Err(
-                                                        InterpError::UnsupportedInstruction {
-                                                            name: "call_ext",
-                                                        },
-                                                    );
-                                                }
-                                            };
-                                            // Registry borrow released; fold with the
-                                            // full ctx so the fun can reach ETS/spawn/send.
-                                            let result = match snapshot {
-                                                Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
-                                                    self.process,
-                                                    Some(ctx),
-                                                    &args,
-                                                    objects,
-                                                ),
-                                                Err(e) => Err(e.into_exception()),
-                                            };
-                                            match result {
-                                                Ok(result) => {
-                                                    self.process.x_regs[0] = result;
-                                                    self.process.ip += 1;
-                                                }
-                                                Err(exc) => {
-                                                    return Err(InterpError::Exception(exc));
-                                                }
-                                            }
-                                        } else {
-                                            return Err(InterpError::UnsupportedInstruction {
-                                                name: "call_ext",
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    // Fallback 3: cross-module user-code dispatch via
-                                    // module_table (G1b).
-                                    //
-                                    // When the target module is loaded in the VM, push a
-                                    // cross-module ReturnFrame and switch self.cur_module to
-                                    // the target. The dispatch loop continues inside the
-                                    // new module until it hits a Return that restores
-                                    // self.cur_module back here.
-                                    //
-                                    // OTP: the C BEAM makes direct inter-module calls via
-                                    // the export table pointer. DREAM's IP is module-local
-                                    // so cross-module calls need an explicit save/restore.
-                                    //
-                                    // Clone the target module + function atoms up front (owned),
-                                    // so the D1b auto-load fallback and the undef-with-MFA
-                                    // synthesis below do not borrow `dest` (which is tied to
-                                    // `self.cur_module`) across the `self.cur_module` reassignment in
-                                    // the dispatched branch.
-                                    let target_module = dest.module.clone();
-                                    let target_function = dest.function.clone();
-                                    let module_present = ctx
-                                        .module_table
-                                        .as_ref()
-                                        .map(|mt| mt.contains_key(&dest.module))
-                                        .unwrap_or(false);
-                                    let dispatched = if let Some(ref mt) = ctx.module_table {
-                                        if let Some(target_mod) = mt.get(&dest.module) {
-                                            // Find the exported function.
-                                            let entry_label = target_mod
-                                                .functions
-                                                .iter()
-                                                .find(|f| {
-                                                    f.name == dest.function && f.arity == dest.arity
-                                                })
-                                                .map(|f| f.entry);
-                                            if let Some(lbl) = entry_label {
-                                                match target_mod.label_offsets.get(&lbl) {
-                                                    Some(&entry_ip) => {
-                                                        trace_dispatch(
-                                                            "CallExt",
-                                                            module_name,
-                                                            func_name,
-                                                            dest_arity,
-                                                            DispatchOutcome::UserModule,
-                                                        );
-                                                        // Push cross-module return frame.
-                                                        self.process.call_stack.push(ReturnFrame {
-                                                            return_ip: self.process.ip + 1,
-                                                            return_module: Some(Arc::clone(
-                                                                &self.cur_module,
-                                                            )),
-                                                        });
-                                                        self.cur_module = Arc::clone(target_mod);
-                                                        self.process.ip = entry_ip;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            } else {
-                                                false
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    if !dispatched {
-                                        // D1b auto-load hook. Module absent ->
-                                        // signal a load (the scheduler, or the
-                                        // apply_fun inline retry, resolves it on
-                                        // the code path and re-runs this call: OTP
-                                        // error_handler:undefined_function/3 ->
-                                        // code:ensure_loaded/1). Module PRESENT but
-                                        // the export is missing -> a genuine
-                                        // catchable undef (OTP raises undef after a
-                                        // successful ensure_loaded when the MFA is
-                                        // not exported -- never an interpreter
-                                        // fault / VM crash). S1.
-                                        if !module_present {
-                                            let can_autoload = ctx.code_server.is_some();
-                                            return self.signal_autoload(
-                                                "CallExt",
-                                                target_module.clone(),
-                                                target_function.clone(),
-                                                dest_arity,
-                                                Term(Repr::Int(dest_arity as i64)),
-                                                can_autoload,
-                                            );
-                                        }
-                                        trace_dispatch(
-                                            "CallExt",
-                                            module_name,
-                                            func_name,
-                                            dest_arity,
-                                            DispatchOutcome::Undef,
-                                        );
-                                        return Err(InterpError::Exception(
-                                            Exception::undef_with_mfa_no_interner(
-                                                Term(Repr::Atom(target_module)),
-                                                Term(Repr::Atom(target_function)),
-                                                Term(Repr::Int(dest_arity as i64)),
-                                            ),
-                                        ));
-                                    }
-                                }
-                            } else {
-                                // No self.proc_ctx (we are inside the recursive
-                                // dispatch_loop spawned by `apply_fun`). Fall
-                                // back to the module_table stashed on the
-                                // self.process at first dispatch_loop entry so
-                                // cross-module user-code calls inside fun
-                                // bodies still dispatch (G1d: supervisor's
-                                // `Start` fun calls gen_server:start_link/...).
-                                //
-                                // Static BIF table was already consulted by
-                                // the outer match arm above; this branch only
-                                // handles cross-module user code.
-                                let target_module = dest.module.clone();
-                                let target_function = dest.function.clone();
-                                let module_present = self
-                                    .process
-                                    .module_table
-                                    .as_ref()
-                                    .map(|mt| mt.contains_key(&dest.module))
-                                    .unwrap_or(false);
-                                let dispatched = if let Some(mt) =
-                                    self.process.module_table.as_ref().map(Arc::clone)
-                                {
-                                    if let Some(target_mod) = mt.get(&dest.module).cloned() {
-                                        let entry_label = target_mod
-                                            .functions
-                                            .iter()
-                                            .find(|f| {
-                                                f.name == dest.function && f.arity == dest.arity
-                                            })
-                                            .map(|f| f.entry);
-                                        if let Some(lbl) = entry_label {
-                                            if let Some(&entry_ip) =
-                                                target_mod.label_offsets.get(&lbl)
-                                            {
-                                                trace_dispatch(
-                                                    "CallExt",
-                                                    module_name,
-                                                    func_name,
-                                                    dest_arity,
-                                                    DispatchOutcome::UserModule,
-                                                );
-                                                self.process.call_stack.push(ReturnFrame {
-                                                    return_ip: self.process.ip + 1,
-                                                    return_module: Some(Arc::clone(
-                                                        &self.cur_module,
-                                                    )),
-                                                });
-                                                self.cur_module = target_mod;
-                                                self.process.ip = entry_ip;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                };
-                                if !dispatched {
-                                    // D1b: this is the self.proc_ctx-absent dispatch
-                                    // loop -- no code server is reachable here, so
-                                    // no auto-load can be satisfied. (`apply_fun`
-                                    // with a ctx threads it into the inner loop, so
-                                    // a ctx-bearing closure body takes the ctx-path
-                                    // above; this no-ctx arm is the standalone /
-                                    // unit-test path.) Module absent -> undef;
-                                    // module present but no export -> undef (S1).
-                                    if !module_present {
-                                        return self.signal_autoload(
-                                            "CallExt",
-                                            target_module.clone(),
-                                            target_function.clone(),
-                                            dest_arity,
-                                            Term(Repr::Int(dest_arity as i64)),
-                                            false,
-                                        );
-                                    }
-                                    trace_dispatch(
-                                        "CallExt",
-                                        module_name,
-                                        func_name,
-                                        dest_arity,
-                                        DispatchOutcome::Undef,
-                                    );
-                                    return Err(InterpError::Exception(
-                                        Exception::undef_with_mfa_no_interner(
-                                            Term(Repr::Atom(target_module)),
-                                            Term(Repr::Atom(target_function)),
-                                            Term(Repr::Int(dest_arity as i64)),
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                } // close pdict-intercept else block
-            }
+            Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
 
-            // ------------------------------------------------------------------
-            // call_ext_only {arity, dest} -- tail external call (+ call_ext_last).
-            //
-            // Same BIF dispatch as call_ext but without pushing a return frame
-            // (tail call). At v0.2, self.process-aware BIFs are checked as a fallback
-            // when the main BIF table has no match.
-            // ------------------------------------------------------------------
-            Instruction::CallExtOnly { arity, dest } => {
-                // Owned copies so traces and autoload-signal paths can refer
-                // to the MFA after a self.cur_module reassignment (which would
-                // otherwise invalidate borrows rooted in `dest`).
-                let module_name_owned = dest.module.atom().as_str().to_owned();
-                let func_name_owned = dest.function.atom().as_str().to_owned();
-                let module_name: &str = &module_name_owned;
-                let func_name: &str = &func_name_owned;
-                let dest_arity: u32 = dest.arity;
-                let arg_count = *arity as usize;
-                // erlang:hibernate/0 intercept (tail-call form). See the
-                // CallExt arm: OTP-28 /0 resumes normally to the caller with
-                // `ok`; park on receive at ip+1.
-                if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
-                    self.process.x_regs[0] = Term::atom(
-                        erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
-                    );
-                    return Ok(DispatchStep::Wait {
-                        resume_ip: self.process.ip + 1,
-                    });
-                }
-                // erlang:hibernate/3 intercept (tail-call form). The stack
-                // discard makes tail vs non-tail identical: see the CallExt arm.
-                if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
-                    match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
-                        HibernateSetup::Ready {
-                            entry_ip,
-                            module: target_mod,
-                            args,
-                        } => {
-                            do_hibernate3(
-                                self.process,
-                                &mut self.cur_module,
-                                entry_ip,
-                                target_mod,
-                                &args,
-                            );
-                            return Ok(DispatchStep::Hibernate {
-                                resume_ip: self.process.ip,
-                                resume_args: args,
-                            });
-                        }
-                        HibernateSetup::Badarg => {
-                            return Err(InterpError::Exception(Exception::badarg_no_interner()));
-                        }
-                        HibernateSetup::SystemLimit => {
-                            return Err(InterpError::Exception(system_limit_exception()));
-                        }
-                        HibernateSetup::Undef {
-                            module: m,
-                            function: f,
-                            args,
-                        } => {
-                            let args_list = vec_to_list_term(args);
-                            return Err(InterpError::Exception(
-                                Exception::undef_with_mfa_no_interner(
-                                    Term(Repr::Atom(m)),
-                                    Term(Repr::Atom(f)),
-                                    args_list,
-                                ),
-                            ));
-                        }
-                    }
-                }
-                // Pdict intercept (tail-call path): same as CallExt but acts
-                // as a tail call (pop call stack / return if empty).
-                if module_name == "erlang"
-                    && ((func_name == "get" && (dest.arity == 0 || dest.arity == 1))
-                        || (func_name == "put" && dest.arity == 2)
-                        || (func_name == "erase" && (dest.arity == 0 || dest.arity == 1))
-                        || (func_name == "get_keys" && (dest.arity == 0 || dest.arity == 1)))
-                {
-                    match (func_name, dest.arity) {
-                        ("get", 0) => {
-                            self.process.x_regs[0] = self.process.pdict_to_list();
-                        }
-                        ("get", 1) => {
-                            let key = self.process.x_regs[0].clone();
-                            self.process.x_regs[0] = self.process.pdict_get(&key);
-                        }
-                        ("put", 2) => {
-                            let key = self.process.x_regs[0].clone();
-                            let val = self.process.x_regs[1].clone();
-                            self.process.x_regs[0] = self.process.pdict_put(key, val);
-                        }
-                        ("erase", 0) => {
-                            self.process.x_regs[0] = self.process.pdict_erase_all();
-                        }
-                        ("erase", 1) => {
-                            let key = self.process.x_regs[0].clone();
-                            self.process.x_regs[0] = self.process.pdict_erase(&key);
-                        }
-                        ("get_keys", 0) => {
-                            self.process.x_regs[0] = self.process.pdict_keys();
-                        }
-                        ("get_keys", 1) => {
-                            let val = self.process.x_regs[0].clone();
-                            self.process.x_regs[0] = self.process.pdict_keys_for_value(&val);
-                        }
-                        _ => unreachable!(),
-                    }
-                    // Tail: pop same as Return.
-                    return Ok(self.tail_return_step());
-                } else if module_name == "erlang"
-                    && func_name == "process_info"
-                    && dest.arity == 2
-                    && process_info_targets_self(&self.process.x_regs[0], &self.process.pid)
-                    && let Some(reply) = process_info_self_exec_state(
-                        &self.process.x_regs[1],
-                        &self.cur_module,
-                        self.process.ip,
-                        &self.process.call_stack,
-                    )
-                {
-                    // erlang:process_info(self(), Key) intercept (tail-call path).
-                    // See the CallExt arm for rationale. A.9.
-                    self.process.x_regs[0] = reply;
-                    // Tail: pop same as Return.
-                    return Ok(self.tail_return_step());
-                } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
-                    // erlang:apply/2 intercept (tail-call path). Shared
-                    // validation + module resolution in `prepare_apply2_dispatch`;
-                    // tail-call semantics here means no return frame is pushed.
-                    // The closure body returns through the existing frame --
-                    // back to the caller of the function that did
-                    // `erlang:apply(F, [])` in tail position.
-                    match prepare_apply2_dispatch(
-                        self.process,
-                        self.proc_ctx.as_deref(),
-                        &self.cur_module,
-                    ) {
-                        Ok(setup) => {
-                            trace_dispatch(
-                                "ApplyFunLast",
-                                &setup.closure_mod_name,
-                                &setup.closure_fun_name,
-                                setup.eff_arity,
-                                DispatchOutcome::UserModule,
-                            );
-                            self.cur_module = setup.target_module;
-                            self.process.ip = setup.entry_ip;
-                        }
-                        Err(exc) => return Err(InterpError::Exception(exc)),
-                    }
-                } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
-                    // erlang:apply/3 intercept (tail-call path).
-                    // Same as the CallExt version but uses the tail-call return mechanism.
-                    let apply_m = self.process.x_regs[0].clone();
-                    let apply_f = self.process.x_regs[1].clone();
-                    let apply_a = self.process.x_regs[2].clone();
-                    let m_idx = match &apply_m.0 {
-                        Repr::Atom(idx) => idx.clone(),
-                        _ => {
-                            let exc = Exception::badarg_no_interner();
-                            return Err(InterpError::Exception(exc));
-                        }
-                    };
-                    let f_idx = match &apply_f.0 {
-                        Repr::Atom(idx) => idx.clone(),
-                        _ => {
-                            let exc = Exception::badarg_no_interner();
-                            return Err(InterpError::Exception(exc));
-                        }
-                    };
-                    let mut expanded: Vec<Term> = Vec::new();
-                    {
-                        let mut cur_arg = &apply_a;
-                        loop {
-                            match &cur_arg.0 {
-                                Repr::Nil => break,
-                                Repr::Cons(pair) => {
-                                    expanded.push(pair.0.clone());
-                                    cur_arg = &pair.1;
-                                }
-                                _ => {
-                                    let exc = Exception::badarg_no_interner();
-                                    return Err(InterpError::Exception(exc));
-                                }
-                            }
-                        }
-                    }
-                    let eff_arity = expanded.len() as u32;
-                    let target_mod_name = m_idx.atom().as_str().to_owned();
-                    let target_fun_name = f_idx.atom().as_str().to_owned();
-                    // D1b auto-load hook (apply/3 tail-call path): mirror of the
-                    // CallExt arm. Must run BEFORE the destructive x_regs splat
-                    // so the post-load re-run reads M/F/Args intact from
-                    // x_regs[0..2].
-                    let static_bif_ref =
-                        self.bif_table
-                            .lookup(&target_mod_name, &target_fun_name, eff_arity);
-                    let process_bif_ref = if static_bif_ref.is_none() {
-                        self.proc_ctx.as_ref().and_then(|ctx| {
-                            ctx.process_bif_table.lookup(
-                                &target_mod_name,
-                                &target_fun_name,
-                                eff_arity,
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                    // Two-source `target_module_present`: see the CallExt
-                    // arm's comment. self.proc_ctx.module_table wins, with
-                    // self.process.module_table as the self.proc_ctx-less fallback so
-                    // Vm::call / fun-body dispatch see modules loaded before
-                    // dispatch started.
-                    let target_module_present = self
-                        .proc_ctx
-                        .as_ref()
-                        .and_then(|ctx| ctx.module_table.as_ref())
-                        .map(|mt| mt.contains_key(&m_idx))
-                        .unwrap_or(false)
-                        || self
-                            .process
-                            .module_table
-                            .as_ref()
-                            .map(|mt| mt.contains_key(&m_idx))
-                            .unwrap_or(false);
-                    if static_bif_ref.is_none()
-                        && process_bif_ref.is_none()
-                        && !target_module_present
-                    {
-                        let can_autoload = self
-                            .proc_ctx
-                            .as_ref()
-                            .map(|ctx| ctx.code_server.is_some())
-                            .unwrap_or(false);
-                        return self.signal_autoload(
-                            "CallExtOnlyApply3",
-                            m_idx.clone(),
-                            f_idx.clone(),
-                            eff_arity,
-                            apply_a.clone(),
-                            can_autoload,
-                        );
-                    }
-                    let expanded_args = expanded.clone();
-                    for (i, arg) in expanded.into_iter().enumerate() {
-                        if i >= self.process.x_regs.len() {
-                            self.process.x_regs.resize(i + 1, Term(Repr::Nil));
-                        }
-                        self.process.x_regs[i] = arg;
-                    }
-                    // BEAM-faithful precedence (Phase 0, task #71): native BIF
-                    // wins over the auto-loaded `.beam` stub body, same as the
-                    // call path. Tail-call form: BIFs return inline, so on
-                    // success advance IP (the existing tail-return then pops
-                    // the caller's frame normally on the NEXT instruction --
-                    // but BIF-as-tail-call has nothing else to run in this
-                    // function, so we tail_return! after the BIF). Mirrors the
-                    // existing CallExtOnly BIF arm at line ~4157.
-                    if let Some(bif_ref) = static_bif_ref {
-                        trace_dispatch(
-                            "CallExtOnlyApply3",
-                            &target_mod_name,
-                            &target_fun_name,
-                            eff_arity,
-                            DispatchOutcome::Bif,
-                        );
-                        match self.bif_table.dispatch(bif_ref, &expanded_args) {
-                            Ok(result) => {
-                                self.process.x_regs[0] = result;
-                                let trap = dreamvm_resources::async_bif::take_pending_trap();
-                                match self.process.call_stack.pop() {
-                                    Some(frame) => {
-                                        if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                                            if trap {
-                                                return Err(InterpError::UnsupportedInstruction {
-                                                    name: "trap_from_top_level_tail_call",
-                                                });
-                                            }
-                                            return Ok(DispatchStep::Halt(
-                                                self.process.x_regs[0].clone(),
-                                            ));
-                                        }
-                                        self.process.ip = frame.return_ip;
-                                        if let Some(cm) = frame.return_module {
-                                            self.cur_module = cm;
-                                        }
-                                        if trap {
-                                            return Ok(DispatchStep::Trap {
-                                                resume_ip: self.process.ip,
-                                            });
-                                        }
-                                    }
-                                    None => {
-                                        if trap {
-                                            return Err(InterpError::UnsupportedInstruction {
-                                                name: "trap_from_top_level_tail_call",
-                                            });
-                                        }
-                                        return Ok(DispatchStep::Halt(
-                                            self.process.x_regs[0].clone(),
-                                        ));
-                                    }
-                                }
-                            }
-                            Err(exc) => return Err(InterpError::Exception(exc)),
-                        }
-                    } else if let Some(idx) = process_bif_ref {
-                        trace_dispatch(
-                            "CallExtOnlyApply3",
-                            &target_mod_name,
-                            &target_fun_name,
-                            eff_arity,
-                            DispatchOutcome::ProcessBif,
-                        );
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        match ctx.process_bif_table.dispatch(
-                            idx,
-                            &self.process.pid,
-                            &expanded_args,
-                            ctx.table,
-                        ) {
-                            Ok(result) => {
-                                self.process.x_regs[0] = result;
-                                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                                return Ok(self.tail_return_step());
-                            }
-                            Err(exc) => return Err(InterpError::Exception(exc)),
-                        }
-                    } else {
-                        // Not a native BIF: tail-call dispatch into the user
-                        // module (swap self.cur_module; no new frame pushed). The
-                        // autoload check above guarantees the module is loaded
-                        // somewhere here; a `!dispatched` outcome means the
-                        // module is present but the export is missing -- OTP
-                        // raises `error:undef` (S1 parity with CallExt). Same
-                        // two-source lookup as the call-path arm.
-                        let target_mod: Option<Arc<DreamModule>> = self
-                            .proc_ctx
-                            .as_ref()
-                            .and_then(|ctx| ctx.module_table.as_ref())
-                            .and_then(|mt| mt.get(&m_idx).cloned())
-                            .or_else(|| {
-                                self.process
-                                    .module_table
-                                    .as_ref()
-                                    .and_then(|mt| mt.get(&m_idx).cloned())
-                            });
-                        let dispatched = if let Some(target_mod) = target_mod {
-                            let entry_lbl = target_mod
-                                .functions
-                                .iter()
-                                .find(|f| f.name == f_idx && f.arity == eff_arity)
-                                .map(|f| f.entry);
-                            if let Some(lbl) = entry_lbl
-                                && let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
-                            {
-                                trace_dispatch(
-                                    "CallExtOnlyApply3",
-                                    &target_mod_name,
-                                    &target_fun_name,
-                                    eff_arity,
-                                    DispatchOutcome::UserModule,
-                                );
-                                self.cur_module = target_mod;
-                                self.process.ip = entry_ip;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !dispatched {
-                            // Synthesise the missing-MFA top frame -- see the
-                            // call-path arm for the rationale (`call_h` etc).
-                            return Err(InterpError::Exception(
-                                Exception::undef_with_mfa_no_interner(
-                                    apply_m.clone(),
-                                    apply_f.clone(),
-                                    apply_a.clone(),
-                                ),
-                            ));
-                        }
-                    }
-                } else if module_name == "application_controller"
-                    && let Some(ac_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                        dispatch_application_controller(self.process, ctx, func_name, dest.arity)
-                    })
-                {
-                    // application_controller:* interception (B1, tail-call path).
-                    // See the call-path arm for the rationale; the difference here
-                    // is the tail-return (pop the current frame, no new frame).
-                    trace_dispatch(
-                        "CallExtOnly",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    match ac_result {
-                        AcOutcome::Value(result) => {
-                            self.process.x_regs[0] = result;
-                            return Ok(self.tail_return_step());
-                        }
-                        AcOutcome::Raise(exc) => {
-                            return Err(InterpError::Exception(exc));
-                        }
-                        AcOutcome::Redirect {
-                            module: redir_mod,
-                            entry_ip,
-                            args,
-                        } => {
-                            // B1b tail-call: jump into dreamvm_app_master:boot/4
-                            // WITHOUT pushing a frame (the caller tail-called
-                            // start_application/2, so boot/4 returns directly to
-                            // start_application's caller).
-                            load_redirect_args(self.process, &args);
-                            self.cur_module = redir_mod;
-                            self.process.ip = entry_ip;
-                        }
-                    }
-                } else if module_name == "code"
-                    && let Some(code_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                        dispatch_code_bif(self.process, ctx, func_name, dest.arity, self.bif_table)
-                    })
-                {
-                    // code:* interception (D1b, tail-call path). See the CallExt
-                    // arm; the difference is the tail-return (pop the frame, no
-                    // new frame).
-                    trace_dispatch(
-                        "CallExtOnly",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    match code_result {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            return Ok(self.tail_return_step());
-                        }
-                        Err(exc) => {
-                            return Err(InterpError::Exception(exc));
-                        }
-                    }
-                } else if module_name == "init"
-                    && let Some(init_result) = self
-                        .proc_ctx
-                        .as_mut()
-                        .and_then(|ctx| dispatch_init(self.process, ctx, func_name, dest.arity))
-                {
-                    // init:* interception (iter 18, tail-call path). See the
-                    // CallExt arm; the difference is the tail-return.
-                    trace_dispatch(
-                        "CallExtOnly",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    self.process.x_regs[0] = init_result;
-                    return Ok(self.tail_return_step());
-                } else if module_name == "erl_prim_loader"
-                    && let Some(epl_result) = ({
-                        let args: Vec<Term> = (0..dest.arity as usize)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        self.proc_ctx.as_mut().and_then(|ctx| {
-                            dispatch_erl_prim_loader(
-                                &args,
-                                ctx,
-                                self.bif_table,
-                                func_name,
-                                dest.arity,
-                            )
-                        })
-                    })
-                {
-                    // erl_prim_loader:* interception (iter 34, tail-call path).
-                    // See the CallExt arm.
-                    trace_dispatch(
-                        "CallExtOnly",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    self.process.x_regs[0] = epl_result;
-                    return Ok(self.tail_return_step());
-                } else if (module_name == "erlang" || module_name == "erts_internal")
-                    && let Some(rt_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                        let args: Vec<Term> = (0..dest.arity as usize)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        dispatch_runtime_bif(
-                            module_name,
-                            func_name,
-                            dest.arity,
-                            &args,
-                            ctx,
-                            self.bif_table,
-                        )
-                    })
-                {
-                    // erlang:* / erts_internal:* runtime interception,
-                    // tail-call path (v0.5 Phase 2 batch 2+5). See CallExt.
-                    trace_dispatch(
-                        "CallExtOnly",
-                        module_name,
-                        func_name,
-                        dest_arity,
-                        DispatchOutcome::Intercept,
-                    );
-                    match rt_result {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            return Ok(self.tail_return_step());
-                        }
-                        Err(exc) => {
-                            return Err(InterpError::Exception(exc));
-                        }
-                    }
-                } else {
-                    match self.bif_table.lookup(module_name, func_name, dest_arity) {
-                        Some(bif_ref) => {
-                            trace_dispatch(
-                                "CallExtOnly",
-                                module_name,
-                                func_name,
-                                dest_arity,
-                                DispatchOutcome::Bif,
-                            );
-                            let args: Vec<Term> = (0..arg_count)
-                                .map(|i| self.process.x_regs[i].clone())
-                                .collect();
-                            // K3: charge the BIF's declared reduction cost (see the
-                            // CallExt arm). OTP charges BIF reductions on both the
-                            // call and tail-call forms.
-                            let bif_cost = self
-                                .bif_table
-                                .entry_view(bif_ref)
-                                .map(|v| v.cost)
-                                .unwrap_or(0);
-                            let scaled_cost = bif_cost
-                                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                                .unwrap_or(0);
-                            self.process.charge_reductions(scaled_cost);
-                            match self.bif_table.dispatch(bif_ref, &args) {
-                                Ok(result) => {
-                                    self.process.x_regs[0] = result;
-                                    // A.3 yield/0 hookup (tail-call form): zero the
-                                    // reduction counter so the next reduction-boundary
-                                    // check yields the slot. See the CallExt arm for
-                                    // the full rationale (OTP `bif.c` `yield_0`).
-                                    if module_name == "erlang"
-                                        && func_name == "yield"
-                                        && dest.arity == 0
-                                    {
-                                        self.process.fcalls = 0;
-                                    }
-                                    // K1 trap check (tail-call form). A trapping
-                                    // blocking BIF set the trap-intent flag; the
-                                    // `result` above is a placeholder. A tail call
-                                    // has no follow-on instruction in this frame --
-                                    // on resume it returns to the *caller*. So pop
-                                    // the return frame (as a normal tail-call would),
-                                    // then surface `Trapped` with the caller's resume
-                                    // IP. The scheduler writes the real BIF result
-                                    // into X[0] before resuming, so the caller
-                                    // observes the value the tail call produced.
-                                    let trap = dreamvm_resources::async_bif::take_pending_trap();
-                                    match self.process.call_stack.pop() {
-                                        Some(frame) => {
-                                            // apply_fun barrier: a closure body whose
-                                            // final action is a tail BIF call pops the
-                                            // sentinel here -> return the result to
-                                            // apply_fun, never load the sentinel IP. A
-                                            // trap under the sentinel has no caller
-                                            // frame to resume into (same shape as the
-                                            // top-level-tail-call trap below).
-                                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                                                if trap {
-                                                    return Err(
-                                                        InterpError::UnsupportedInstruction {
-                                                            name: "trap_from_top_level_tail_call",
-                                                        },
-                                                    );
-                                                }
-                                                return Ok(DispatchStep::Halt(
-                                                    self.process.x_regs[0].clone(),
-                                                ));
-                                            }
-                                            if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
-                                                eprintln!(
-                                                    "dreamvm-tail-return pid={} bif={}:{}/{} from={} to_ip={} to_mod={:?}",
-                                                    self.process.pid.0.id(),
-                                                    module_name,
-                                                    func_name,
-                                                    dest.arity,
-                                                    self.cur_module.name.atom().as_str(),
-                                                    frame.return_ip,
-                                                    frame
-                                                        .return_module
-                                                        .as_ref()
-                                                        .map(|m| m.name.atom().as_str()),
-                                                );
-                                            }
-                                            self.process.ip = frame.return_ip;
-                                            if let Some(cm) = frame.return_module {
-                                                self.cur_module = cm;
-                                            }
-                                            if trap {
-                                                return Ok(DispatchStep::Trap {
-                                                    resume_ip: self.process.ip,
-                                                });
-                                            }
-                                        }
-                                        None => {
-                                            // Empty call stack: the trapping BIF is
-                                            // the self.process's entire body (a top-level
-                                            // `gen_tcp:accept(L)` with nothing after
-                                            // it). There is no caller frame to resume
-                                            // into. This shape does not occur on the
-                                            // acceptance path -- real acceptor loops
-                                            // call the blocking BIF from inside a
-                                            // function body (the CallExt arm), not as
-                                            // a bare top-level tail call -- so rather
-                                            // than fabricate a synthetic continuation,
-                                            // fail fast per resilience.md. A future
-                                            // need can add a top-level resume frame.
-                                            if trap {
-                                                return Err(InterpError::UnsupportedInstruction {
-                                                    name: "trap_from_top_level_tail_call",
-                                                });
-                                            }
-                                            return Ok(DispatchStep::Halt(
-                                                self.process.x_regs[0].clone(),
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(exc) => {
-                                    return Err(InterpError::Exception(exc));
-                                }
-                            }
-                        }
-                        None => {
-                            // Fallback 1: self.process-aware BIF table (spawn, send, self, ...).
-                            if let Some(ctx) = self.proc_ctx.as_mut() {
-                                if let Some(idx) =
-                                    ctx.process_bif_table
-                                        .lookup(module_name, func_name, dest.arity)
-                                {
-                                    let args: Vec<Term> = (0..arg_count)
-                                        .map(|i| self.process.x_regs[i].clone())
-                                        .collect();
-                                    match ctx.process_bif_table.dispatch(
-                                        idx,
-                                        &self.process.pid,
-                                        &args,
-                                        ctx.table,
-                                    ) {
-                                        Ok(result) => {
-                                            self.process.x_regs[0] = result;
-                                            // Tail: pop same as Return. Must honour
-                                            // APPLY_FUN_RETURN_SENTINEL -- a closure
-                                            // body whose final action is a tail
-                                            // self.process-BIF call (e.g. `fun(M) -> ets:insert(...) end`
-                                            // in code_server:init/3's pre_loaded
-                                            // foreach) pops the sentinel here.
-                                            // Loading sentinel as `self.process.ip` would
-                                            // surface as `InstructionPointerOutOfRange`
-                                            // (the iter-36 wedge surface).
-                                            match self.process.call_stack.pop() {
-                                                Some(frame)
-                                                    if frame.return_ip
-                                                        == APPLY_FUN_RETURN_SENTINEL =>
-                                                {
-                                                    ctx.signal_wakeups
-                                                        .extend(ctx.table.take_pending_wakeups());
-                                                    return Ok(DispatchStep::Halt(
-                                                        self.process.x_regs[0].clone(),
-                                                    ));
-                                                }
-                                                Some(frame) => {
-                                                    self.process.ip = frame.return_ip;
-                                                    if let Some(cm) = frame.return_module {
-                                                        self.cur_module = cm;
-                                                    }
-                                                }
-                                                None => {
-                                                    // Drain before returning.
-                                                    ctx.signal_wakeups
-                                                        .extend(ctx.table.take_pending_wakeups());
-                                                    return Ok(DispatchStep::Halt(
-                                                        self.process.x_regs[0].clone(),
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        Err(exc) => {
-                                            return Err(InterpError::Exception(exc));
-                                        }
-                                    }
-                                    // Drain signal wakeups stashed by BIF shims
-                                    // into the ctx-level vec (tail-call path).
-                                    ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                                } else if let Some(idx) = ctx
-                                    .lists_ho_bif_table
-                                    .and_then(|t| t.lookup(module_name, func_name, dest.arity))
-                                {
-                                    // Fallback 2a: higher-order lists BIF (tail, A4).
-                                    let args: Vec<Term> = (0..arg_count)
-                                        .map(|i| self.process.x_regs[i].clone())
-                                        .collect();
-                                    let table: &ListsHoBifTable =
-                                        ctx.lists_ho_bif_table.expect("lookup matched");
-                                    let result = table.dispatch::<ProcessImpl<P>>(
-                                        idx,
-                                        self.process,
-                                        Some(ctx),
-                                        &args,
-                                    );
-                                    match result {
-                                        Ok(result) => {
-                                            self.process.x_regs[0] = result;
-                                            return Ok(self.tail_return_step());
-                                        }
-                                        Err(exc) => {
-                                            return Err(InterpError::Exception(exc));
-                                        }
-                                    }
-                                } else if let Some(idx) = ctx
-                                    .maps_ho_bif_table
-                                    .and_then(|t| t.lookup(module_name, func_name, dest.arity))
-                                {
-                                    // Fallback 2b: higher-order maps BIF (tail, A4).
-                                    let args: Vec<Term> = (0..arg_count)
-                                        .map(|i| self.process.x_regs[i].clone())
-                                        .collect();
-                                    let table: &MapsHoBifTable =
-                                        ctx.maps_ho_bif_table.expect("lookup matched");
-                                    let result = table.dispatch::<ProcessImpl<P>>(
-                                        idx,
-                                        self.process,
-                                        Some(ctx),
-                                        &args,
-                                    );
-                                    match result {
-                                        Ok(result) => {
-                                            self.process.x_regs[0] = result;
-                                            return Ok(self.tail_return_step());
-                                        }
-                                        Err(exc) => {
-                                            return Err(InterpError::Exception(exc));
-                                        }
-                                    }
-                                } else if module_name == "ets" {
-                                    // Fallback 2c: ETS BIF table (tail, A5).
-                                    let ets_idx = ctx
-                                        .ets_bif_table
-                                        .and_then(|t| t.lookup(func_name, dest.arity));
-                                    if let Some(ets_idx) = ets_idx {
-                                        if let Some(ets) = ctx.ets_registry.as_mut() {
-                                            let args: Vec<Term> = (0..arg_count)
-                                                .map(|i| self.process.x_regs[i].clone())
-                                                .collect();
-                                            let caller_erl = self.process.pid.inner().clone();
-                                            match ctx.ets_bif_table.unwrap().dispatch(
-                                                ets_idx,
-                                                &caller_erl,
-                                                &args,
-                                                ets,
-                                            ) {
-                                                Ok(result) => {
-                                                    self.process.x_regs[0] = result;
-                                                    // Tail: pop same as Return.
-                                                    // Sentinel-aware (see the
-                                                    // process_bif arm above).
-                                                    return Ok(self.tail_return_step());
-                                                }
-                                                Err(exc) => {
-                                                    return Err(InterpError::Exception(exc));
-                                                }
-                                            }
-                                        } else {
-                                            return Err(InterpError::UnsupportedInstruction {
-                                                name: "call_ext_only",
-                                            });
-                                        }
-                                    } else {
-                                        // Fallback 2d: ETS HO-BIF table (tail, A5:
-                                        // ets:foldl/3, ets:foldr/3). Snapshot the table
-                                        // while holding the registry borrow, release it,
-                                        // then fold with the full ctx so the fun can
-                                        // reach ETS/spawn/send. See the CallExt arm for
-                                        // the OTP snapshot-semantics rationale.
-                                        let ho_idx = ctx
-                                            .ets_ho_bif_table
-                                            .and_then(|t| t.lookup(func_name, dest.arity));
-                                        if let Some(ho_idx) = ho_idx {
-                                            let ho_table = ctx.ets_ho_bif_table.unwrap();
-                                            let args: Vec<Term> = (0..arg_count)
-                                                .map(|i| self.process.x_regs[i].clone())
-                                                .collect();
-                                            let caller_erl = self.process.pid.inner().clone();
-                                            let snapshot = match ctx.ets_registry.as_mut() {
-                                                Some(ets) => {
-                                                    let kind = ho_table.kind(ho_idx);
-                                                    let tid = &args[2];
-                                                    match kind {
-                                                        dreamvm_ets::FoldKind::Left => {
-                                                            ets.snapshot_foldl(tid, &caller_erl)
-                                                        }
-                                                        dreamvm_ets::FoldKind::Right => {
-                                                            ets.snapshot_foldr(tid, &caller_erl)
-                                                        }
-                                                    }
-                                                }
-                                                None => {
-                                                    return Err(
-                                                        InterpError::UnsupportedInstruction {
-                                                            name: "call_ext_only",
-                                                        },
-                                                    );
-                                                }
-                                            };
-                                            let result = match snapshot {
-                                                Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
-                                                    self.process,
-                                                    Some(ctx),
-                                                    &args,
-                                                    objects,
-                                                ),
-                                                Err(e) => Err(e.into_exception()),
-                                            };
-                                            match result {
-                                                Ok(result) => {
-                                                    self.process.x_regs[0] = result;
-                                                    // Tail: pop same as Return.
-                                                    // Sentinel-aware (see the
-                                                    // process_bif arm above).
-                                                    return Ok(self.tail_return_step());
-                                                }
-                                                Err(exc) => {
-                                                    return Err(InterpError::Exception(exc));
-                                                }
-                                            }
-                                        } else {
-                                            return Err(InterpError::UnsupportedInstruction {
-                                                name: "call_ext_only",
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    // Fallback 3: cross-module user-code dispatch via
-                                    // module_table (G1b). Tail-call variant: no new
-                                    // return frame is pushed; just switch self.cur_module.
-                                    // Clone the target atom up front -- see the non-tail
-                                    // CallExt arm for the borrow rationale (D1b).
-                                    let target_module = dest.module.clone();
-                                    let target_function = dest.function.clone();
-                                    let module_present = ctx
-                                        .module_table
-                                        .as_ref()
-                                        .map(|mt| mt.contains_key(&dest.module))
-                                        .unwrap_or(false);
-                                    let dispatched = if let Some(ref mt) = ctx.module_table {
-                                        if let Some(target_mod) = mt.get(&dest.module) {
-                                            let entry_label = target_mod
-                                                .functions
-                                                .iter()
-                                                .find(|f| {
-                                                    f.name == dest.function && f.arity == dest.arity
-                                                })
-                                                .map(|f| f.entry);
-                                            if let Some(lbl) = entry_label {
-                                                match target_mod.label_offsets.get(&lbl) {
-                                                    Some(&entry_ip) => {
-                                                        trace_dispatch(
-                                                            "CallExtOnly",
-                                                            module_name,
-                                                            func_name,
-                                                            dest_arity,
-                                                            DispatchOutcome::UserModule,
-                                                        );
-                                                        // Tail call: swap self.cur_module without
-                                                        // touching the call stack (the existing
-                                                        // return frame already points back to the
-                                                        // right place).
-                                                        self.cur_module = Arc::clone(target_mod);
-                                                        self.process.ip = entry_ip;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            } else {
-                                                false
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    if !dispatched {
-                                        // D1b auto-load hook (tail-call). resume_ip
-                                        // is this CallExtOnly so the load + re-run
-                                        // re-executes the tail call. Module present
-                                        // but no export -> catchable undef (S1).
-                                        if !module_present {
-                                            let can_autoload = ctx.code_server.is_some();
-                                            return self.signal_autoload(
-                                                "CallExtOnly",
-                                                target_module.clone(),
-                                                target_function.clone(),
-                                                dest_arity,
-                                                Term(Repr::Int(dest_arity as i64)),
-                                                can_autoload,
-                                            );
-                                        }
-                                        trace_dispatch(
-                                            "CallExtOnly",
-                                            module_name,
-                                            func_name,
-                                            dest_arity,
-                                            DispatchOutcome::Undef,
-                                        );
-                                        return Err(InterpError::Exception(
-                                            Exception::undef_with_mfa_no_interner(
-                                                Term(Repr::Atom(target_module)),
-                                                Term(Repr::Atom(target_function)),
-                                                Term(Repr::Int(dest_arity as i64)),
-                                            ),
-                                        ));
-                                    }
-                                }
-                            } else {
-                                // No self.proc_ctx: recursive dispatch_loop spawned
-                                // by `apply_fun`. Fall back to `self.process.module_table`
-                                // for cross-module tail dispatch so a fun body
-                                // can tail-call user code in another module.
-                                let target_module = dest.module.clone();
-                                let target_function = dest.function.clone();
-                                let module_present = self
-                                    .process
-                                    .module_table
-                                    .as_ref()
-                                    .map(|mt| mt.contains_key(&dest.module))
-                                    .unwrap_or(false);
-                                let dispatched = if let Some(mt) =
-                                    self.process.module_table.as_ref().map(Arc::clone)
-                                {
-                                    if let Some(target_mod) = mt.get(&dest.module).cloned() {
-                                        let entry_label = target_mod
-                                            .functions
-                                            .iter()
-                                            .find(|f| {
-                                                f.name == dest.function && f.arity == dest.arity
-                                            })
-                                            .map(|f| f.entry);
-                                        if let Some(lbl) = entry_label {
-                                            if let Some(&entry_ip) =
-                                                target_mod.label_offsets.get(&lbl)
-                                            {
-                                                trace_dispatch(
-                                                    "CallExtOnly",
-                                                    module_name,
-                                                    func_name,
-                                                    dest_arity,
-                                                    DispatchOutcome::UserModule,
-                                                );
-                                                // Tail call: NO return frame push.
-                                                self.cur_module = target_mod;
-                                                self.process.ip = entry_ip;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                };
-                                if !dispatched {
-                                    // D1b: self.proc_ctx-absent (standalone / unit-test)
-                                    // tail call -- no code server reachable, so no
-                                    // auto-load. Absent or no-export both -> undef.
-                                    if !module_present {
-                                        return self.signal_autoload(
-                                            "CallExtOnly",
-                                            target_module.clone(),
-                                            target_function.clone(),
-                                            dest_arity,
-                                            Term(Repr::Int(dest_arity as i64)),
-                                            false,
-                                        );
-                                    }
-                                    trace_dispatch(
-                                        "CallExtOnly",
-                                        module_name,
-                                        func_name,
-                                        dest_arity,
-                                        DispatchOutcome::Undef,
-                                    );
-                                    return Err(InterpError::Exception(
-                                        Exception::undef_with_mfa_no_interner(
-                                            Term(Repr::Atom(target_module)),
-                                            Term(Repr::Atom(target_function)),
-                                            Term(Repr::Int(dest_arity as i64)),
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                } // close pdict-intercept else block
-            }
+            Instruction::CallExtOnly { arity, dest } => self.op_call_ext_only(arity, dest, module),
 
-            // ------------------------------------------------------------------
-            // allocate {stack_need, live}
-            // ------------------------------------------------------------------
-            Instruction::Allocate { stack_need, .. } => {
-                // `live` is unused at v0.1. At v0.2 it will be wired for GC
-                // root-set pruning: only X[0..live] need to be traced after
-                // the allocation point. The field is carried in the IR so the
-                // v0.2 GC integration can read it without an IR change.
-                for _ in 0..*stack_need {
-                    self.process.y_stack.push(Term(Repr::Nil));
-                }
-                self.process.ip += 1;
-            }
+            Instruction::Allocate { stack_need, .. } => self.op_allocate(stack_need, module),
 
-            // ------------------------------------------------------------------
-            // deallocate {n}
-            // ------------------------------------------------------------------
-            Instruction::Deallocate { n } => {
-                let new_len = self.process.y_stack.len().saturating_sub(*n as usize);
-                self.process.y_stack.truncate(new_len);
-                self.process.ip += 1;
-            }
+            Instruction::Deallocate { n } => self.op_deallocate(n, module),
 
-            // ------------------------------------------------------------------
-            // is_eq_exact {fail, a, b}
-            // ------------------------------------------------------------------
-            Instruction::IsEqExact { fail, a, b } => {
-                dispatch::guards::is_eq_exact(self.process, &self.cur_module, *fail, a, b)?;
-            }
+            Instruction::IsEqExact { fail, a, b } => self.op_is_eq_exact(fail, a, b, module),
 
-            // ------------------------------------------------------------------
-            // is_ge {fail, a, b}
-            // ------------------------------------------------------------------
-            Instruction::IsGe { fail, a, b } => {
-                dispatch::guards::is_ge(self.process, &self.cur_module, *fail, a, b)?;
-            }
+            Instruction::IsGe { fail, a, b } => self.op_is_ge(fail, a, b, module),
 
-            // ------------------------------------------------------------------
-            // is_lt {fail, a, b} -- branch to fail if a >= b.
-            // ------------------------------------------------------------------
-            Instruction::IsLt { fail, a, b } => {
-                dispatch::guards::is_lt(self.process, &self.cur_module, *fail, a, b)?;
-            }
+            Instruction::IsLt { fail, a, b } => self.op_is_lt(fail, a, b, module),
 
-            // ------------------------------------------------------------------
-            // is_integer {fail, src}
-            // ------------------------------------------------------------------
-            Instruction::IsInteger { fail, src } => {
-                dispatch::guards::is_integer(self.process, &self.cur_module, *fail, src)?;
-            }
+            Instruction::IsInteger { fail, src } => self.op_is_integer(fail, src, module),
 
-            // ------------------------------------------------------------------
-            // is_atom {fail, src}
-            // ------------------------------------------------------------------
-            Instruction::IsAtom { fail, src } => {
-                dispatch::guards::is_atom(self.process, &self.cur_module, *fail, src)?;
-            }
+            Instruction::IsAtom { fail, src } => self.op_is_atom(fail, src, module),
 
-            // ------------------------------------------------------------------
-            // gc_bif2 {fail, live, bif, a, b, dst}
-            // ------------------------------------------------------------------
             Instruction::GcBif2 {
                 fail,
                 bif,
@@ -6605,1173 +4341,151 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 b,
                 dst,
                 ..
-            } => {
-                let av = eval_operand(a, self.process)?;
-                let bv = eval_operand(b, self.process)?;
-                match self.bif_table.dispatch(*bif, &[av, bv]) {
-                    Ok(result) => {
-                        store_register(*dst, result, self.process)?;
-                        self.process.ip += 1;
-                    }
-                    Err(_) if *fail != Label::NO_FAIL => {
-                        self.process.ip = resolve_label(&self.cur_module, *fail)?;
-                    }
-                    Err(exc) => {
-                        return Err(InterpError::Exception(exc));
-                    }
-                }
-            }
+            } => self.op_gc_bif2(fail, bif, a, b, dst, module),
 
-            // ------------------------------------------------------------------
-            // gc_bif1 {fail, live, bif, a, dst}
-            // ------------------------------------------------------------------
             Instruction::GcBif1 {
                 fail, bif, a, dst, ..
-            } => {
-                let av = eval_operand(a, self.process)?;
-                match self.bif_table.dispatch(*bif, &[av]) {
-                    Ok(result) => {
-                        store_register(*dst, result, self.process)?;
-                        self.process.ip += 1;
-                    }
-                    Err(_) if *fail != Label::NO_FAIL => {
-                        self.process.ip = resolve_label(&self.cur_module, *fail)?;
-                    }
-                    Err(exc) => {
-                        return Err(InterpError::Exception(exc));
-                    }
-                }
-            }
+            } => self.op_gc_bif1(fail, bif, a, dst, module),
 
-            // ------------------------------------------------------------------
-            // bif2 {fail, bif, a, b, dst} -- non-GC form; identical dispatch.
-            // ------------------------------------------------------------------
             Instruction::Bif2 {
                 fail,
                 bif,
                 a,
                 b,
                 dst,
-            } => {
-                let av = eval_operand(a, self.process)?;
-                let bv = eval_operand(b, self.process)?;
-                match self.bif_table.dispatch(*bif, &[av, bv]) {
-                    Ok(result) => {
-                        store_register(*dst, result, self.process)?;
-                        self.process.ip += 1;
-                    }
-                    Err(_) if *fail != Label::NO_FAIL => {
-                        self.process.ip = resolve_label(&self.cur_module, *fail)?;
-                    }
-                    Err(exc) => {
-                        return Err(InterpError::Exception(exc));
-                    }
-                }
-            }
+            } => self.op_bif2(fail, bif, a, b, dst, module),
 
-            // ------------------------------------------------------------------
-            // bif1 {fail, bif, a, dst} -- non-GC 1-arg form.
-            // ------------------------------------------------------------------
-            Instruction::Bif1 { fail, bif, a, dst } => {
-                let av = eval_operand(a, self.process)?;
-                match self.bif_table.dispatch(*bif, &[av]) {
-                    Ok(result) => {
-                        store_register(*dst, result, self.process)?;
-                        self.process.ip += 1;
-                    }
-                    Err(_) if *fail != Label::NO_FAIL => {
-                        self.process.ip = resolve_label(&self.cur_module, *fail)?;
-                    }
-                    Err(exc) => {
-                        return Err(InterpError::Exception(exc));
-                    }
-                }
-            }
+            Instruction::Bif1 { fail, bif, a, dst } => self.op_bif1(fail, bif, a, dst, module),
 
-            // ------------------------------------------------------------------
-            // Float-arithmetic family (v0.5 A3).
-            //
-            // BEAM evaluates float expressions in a separate float-register
-            // bank (`self.process.fr_regs`). `fconv` coerces a term into a float
-            // register; `fmove` boxes/unboxes between the bank and the X/Y
-            // files; `fadd`/`fsub`/`fmul`/`fdiv`/`fnegate` operate FR-to-FR.
-            //
-            // The FP-exception model is per-operation: each arithmetic op
-            // checks the result with `is_finite()` and raises `error:badarith`
-            // (NOT an IEEE inf/NaN) on overflow or division-by-zero. This
-            // matches OTP's inline `erts_isfinite` check in `FLOAT_OP`
-            // (`float_instrs.tab`). The deprecated `fclearerror`/`fcheckerror`
-            // bracket is not emitted by the OTP 24+ compiler, so DREAM does
-            // not implement it.
-            // ------------------------------------------------------------------
+            Instruction::Fconv { src, dst } => self.op_fconv(src, dst, module),
 
-            // fconv {src, dst} -- term (int/float) -> float register; badarith
-            // on a non-number. OTP: `float_instrs.tab` `fconv`.
-            Instruction::Fconv { src, dst } => {
-                let v = eval_operand(src, self.process)?;
-                match float_of_term(&v) {
-                    Some(d) => {
-                        write_freg(self.process, *dst, d);
-                        self.process.ip += 1;
-                    }
-                    None => {
-                        let exc = Exception::badarith_no_interner();
-                        return Err(InterpError::Exception(exc));
-                    }
-                }
-            }
+            Instruction::FmoveToFReg { src, dst } => self.op_fmove_to_f_reg(src, dst, module),
 
-            // fmove (fload direction) -- float literal / float-holding register
-            // -> float register. No coercion or error check (the compiler only
-            // emits this for known-float operands). OTP: `float_instrs.tab`
-            // `fload`.
-            Instruction::FmoveToFReg { src, dst } => {
-                let v = eval_operand(src, self.process)?;
-                match v.0 {
-                    Repr::Float(d) => {
-                        write_freg(self.process, *dst, d);
-                        self.process.ip += 1;
-                    }
-                    // A non-float here is a miscompile rather than a runtime
-                    // badarith, but degrade gracefully (resilience.md: a typed
-                    // error beats a wrong silent result on user bytecode).
-                    _ => {
-                        let exc = Exception::badarith_no_interner();
-                        return Err(InterpError::Exception(exc));
-                    }
-                }
-            }
+            Instruction::FmoveFromFReg { src, dst } => self.op_fmove_from_f_reg(src, dst, module),
 
-            // fmove (fstore direction) -- float register -> X/Y register,
-            // boxing the double as a `Repr::Float` term. OTP: `float_instrs.tab`
-            // `fstore`.
-            Instruction::FmoveFromFReg { src, dst } => {
-                let d = read_freg(self.process, *src);
-                store_register(*dst, Term(Repr::Float(d)), self.process)?;
-                self.process.ip += 1;
-            }
+            Instruction::Fadd { a, b, dst, .. } => self.op_fadd(a, b, dst, module),
+            Instruction::Fsub { a, b, dst, .. } => self.op_fsub(a, b, dst, module),
+            Instruction::Fmul { a, b, dst, .. } => self.op_fmul(a, b, dst, module),
+            Instruction::Fdiv { a, b, dst, .. } => self.op_fdiv(a, b, dst, module),
 
-            // fadd / fsub / fmul / fdiv -- FR op FR -> FR, with the per-op
-            // finite check raising badarith. OTP: `float_instrs.tab`
-            // `i_fadd`/`i_fsub`/`i_fmul`/`i_fdiv` -> `FLOAT_OP`.
-            Instruction::Fadd { a, b, dst, .. } => {
-                let r = read_freg(self.process, *a) + read_freg(self.process, *b);
-                return self.float_op_result(*dst, r);
-            }
-            Instruction::Fsub { a, b, dst, .. } => {
-                let r = read_freg(self.process, *a) - read_freg(self.process, *b);
-                return self.float_op_result(*dst, r);
-            }
-            Instruction::Fmul { a, b, dst, .. } => {
-                let r = read_freg(self.process, *a) * read_freg(self.process, *b);
-                return self.float_op_result(*dst, r);
-            }
-            Instruction::Fdiv { a, b, dst, .. } => {
-                let r = read_freg(self.process, *a) / read_freg(self.process, *b);
-                return self.float_op_result(*dst, r);
-            }
+            Instruction::Fnegate { src, dst, .. } => self.op_fnegate(src, dst, module),
 
-            // fnegate -- FR -> FR. OTP does no finite check (negating a finite
-            // float is always finite); DREAM matches.
-            // OTP: `float_instrs.tab` `i_fnegate`.
-            Instruction::Fnegate { src, dst, .. } => {
-                let r = -read_freg(self.process, *src);
-                write_freg(self.process, *dst, r);
-                self.process.ip += 1;
-            }
+            Instruction::Bif0 { dest, dst } => self.op_bif0(dest, dst, module),
 
-            // ------------------------------------------------------------------
-            // bif0 {dest, dst} -- inline 0-arity BIF (no fail label).
-            //
-            // Used for BIFs like erlang:self/0 that have no arguments and
-            // never fail. Dispatches against BifTable then ProcessBifTable
-            // (same fallback chain as CallExt). The result goes into `dst`;
-            // no call-stack manipulation because this is an inline BIF, not
-            // a function call.
-            // ------------------------------------------------------------------
-            Instruction::Bif0 { dest, dst } => {
-                let module_name = dest.module.atom().as_str();
-                let func_name = dest.function.atom().as_str();
-                // Try pure BIF table first.
-                if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, 0) {
-                    let result = self
-                        .bif_table
-                        .dispatch(bif_ref, &[])
-                        .map_err(InterpError::Exception)?;
-                    store_register(*dst, result, self.process)?;
-                    self.process.ip += 1;
-                } else if let Some(ctx) = self.proc_ctx.as_mut() {
-                    // Process-aware BIF fallback (e.g. erlang:self/0).
-                    if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, 0) {
-                        let result = ctx
-                            .process_bif_table
-                            .dispatch(idx, &self.process.pid, &[], ctx.table)
-                            .map_err(InterpError::Exception)?;
-                        store_register(*dst, result, self.process)?;
-                        self.process.ip += 1;
-                    } else {
-                        return Err(InterpError::UnsupportedInstruction { name: "bif0" });
-                    }
-                } else {
-                    return Err(InterpError::UnsupportedInstruction { name: "bif0" });
-                }
-            }
-
-            // ------------------------------------------------------------------
-            // select_val {src, fail, cases}
-            // ------------------------------------------------------------------
             Instruction::SelectVal { src, fail, cases } => {
-                let v = eval_operand(src, self.process)?;
-                let target = cases
-                    .iter()
-                    .find(|(case_val, _)| *case_val == v)
-                    .map(|(_, label)| *label)
-                    .unwrap_or(*fail);
-                self.process.ip = resolve_label(&self.cur_module, target)?;
+                self.op_select_val(src, fail, cases, module)
             }
 
-            // ------------------------------------------------------------------
-            // put_list {head, tail, dst} -- build [head | tail]
-            // ------------------------------------------------------------------
-            Instruction::PutList { head, tail, dst } => {
-                dispatch::data::put_list(self.process, head, tail, *dst)?;
-            }
+            Instruction::PutList { head, tail, dst } => self.op_put_list(head, tail, dst, module),
 
-            // ------------------------------------------------------------------
-            // put_tuple {dst, elements} -- build a tuple
-            // ------------------------------------------------------------------
-            Instruction::PutTuple { dst, elements } => {
-                dispatch::data::put_tuple(self.process, *dst, elements)?;
-            }
+            Instruction::PutTuple { dst, elements } => self.op_put_tuple(dst, elements, module),
 
-            // ------------------------------------------------------------------
-            // get_tuple_element {src, index, dst}
-            // ------------------------------------------------------------------
             Instruction::GetTupleElement { src, index, dst } => {
-                dispatch::data::get_tuple_element(self.process, src, *index, *dst)?;
+                self.op_get_tuple_element(src, index, dst, module)
             }
 
-            // ------------------------------------------------------------------
-            // is_tagged_tuple {fail, src, arity, tag}
-            // ------------------------------------------------------------------
             Instruction::IsTaggedTuple {
                 fail,
                 src,
                 arity,
                 tag,
-            } => {
-                dispatch::guards::is_tagged_tuple(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    src,
-                    *arity,
-                    tag,
-                )?;
-            }
+            } => self.op_is_tagged_tuple(fail, src, arity, tag, module),
 
-            // ------------------------------------------------------------------
-            // is_pid {fail, src}
-            // ------------------------------------------------------------------
-            Instruction::IsPid { fail, src } => {
-                dispatch::guards::is_pid(self.process, &self.cur_module, *fail, src)?;
-            }
+            Instruction::IsPid { fail, src } => self.op_is_pid(fail, src, module),
 
-            // ------------------------------------------------------------------
-            // is_list {fail, src}
-            // ------------------------------------------------------------------
-            Instruction::IsList { fail, src } => {
-                dispatch::guards::is_list(self.process, &self.cur_module, *fail, src)?;
-            }
+            Instruction::IsList { fail, src } => self.op_is_list(fail, src, module),
 
-            // ------------------------------------------------------------------
-            // is_nil {fail, src}
-            // ------------------------------------------------------------------
-            Instruction::IsNil { fail, src } => {
-                dispatch::guards::is_nil(self.process, &self.cur_module, *fail, src)?;
-            }
+            Instruction::IsNil { fail, src } => self.op_is_nil(fail, src, module),
 
-            // ------------------------------------------------------------------
-            // swap {a, b} -- swap two registers
-            // ------------------------------------------------------------------
-            Instruction::Swap { a, b } => {
-                dispatch::data::swap(self.process, *a, *b)?;
-            }
+            Instruction::Swap { a, b } => self.op_swap(a, b, module),
 
-            // ------------------------------------------------------------------
-            // test_heap {heap_need, live} -- no-op at v0.2
-            // ------------------------------------------------------------------
-            Instruction::TestHeap { .. } => {
-                // Stop-the-world GC; no pre-allocation needed.
-                self.process.ip += 1;
-            }
+            Instruction::TestHeap { .. } => self.op_test_heap(module),
 
-            // ------------------------------------------------------------------
-            // init_yregs {regs} -- zero the listed Y-register slots
-            // ------------------------------------------------------------------
-            Instruction::InitYregs { regs } => {
-                let stack_len = self.process.y_stack.len();
-                for &idx in regs {
-                    let idx = idx as usize;
-                    if idx < stack_len {
-                        self.process.y_stack[stack_len - 1 - idx] = dreamvm_term::Term(Repr::Nil);
-                    }
-                    // Out-of-range: ignore; the slot was never allocated.
-                }
-                self.process.ip += 1;
-            }
+            Instruction::InitYregs { regs } => self.op_init_yregs(regs, module),
 
-            // ------------------------------------------------------------------
-            // send -- send X[1] to X[0]; requires ProcessBifCtx.
-            //
-            // X[0] = target Pid, X[1] = message.
-            // Returns the message in X[0] per BEAM semantics.
-            // ------------------------------------------------------------------
-            Instruction::Send => {
-                let to_term = self.process.x_regs[0].clone();
-                let msg_term = self.process.x_regs[1].clone();
+            Instruction::Send => self.op_send(module),
 
-                if let Some(ctx) = self.proc_ctx.as_mut() {
-                    match &to_term.0 {
-                        Repr::Pid(p) => {
-                            let erl_pid = p.inner().clone();
-                            // Wake the target if it was waiting.
-                            ctx.table.send(&erl_pid, msg_term.clone());
-                            ctx.wakeups.push(erl_pid);
-                        }
-                        Repr::Ref(r) => {
-                            // Alias send: look up the ref in alias_table and
-                            // deliver to the registered owner. Used by
-                            // gen_server:call in OTP 24+ (gen.erl do_call/4).
-                            let inner = r.inner().clone();
-                            if let Some(owner_pid) = ctx.table.alias_table.get(&inner).cloned() {
-                                ctx.table.send(&owner_pid, msg_term.clone());
-                                ctx.wakeups.push(owner_pid);
-                            }
-                            // Alias not found: silently drop (already demonitored).
-                        }
-                        Repr::Atom(name) => {
-                            // Send by registered name: `Name ! Msg`. Resolve the
-                            // atom against the local name registry; deliver to the
-                            // registered pid if present.
-                            //
-                            // OTP: `Dest ! Msg` and `erlang:send/2` share `do_send`
-                            // (bif.c). The atom branch (bif.c:2496) calls
-                            // `erts_whereis_name_to_id`; if no live self.process or port
-                            // is registered under the name, `do_send` returns
-                            // `SEND_BADARG` (bif.c:2526) -- sending to an
-                            // unregistered local name is a badarg, NOT a silent drop.
-                            // `whereis_name` resolves to a pid OR a port
-                            // (OTP `erts_register_name` accepts both). Only a
-                            // pid target has a mailbox here; a port-bound name
-                            // has no self.process mailbox in this single-node path.
-                            match ctx.table.whereis_name(name) {
-                                Some(RegName::Pid(target_pid)) => {
-                                    ctx.table.send(&target_pid, msg_term.clone());
-                                    ctx.wakeups.push(target_pid);
-                                }
-                                Some(RegName::Port(_)) => {}
-                                None => {
-                                    return Err(InterpError::Exception(
-                                        dreamvm_error::Exception::badarg_no_interner(),
-                                    ));
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::badarg_no_interner(),
-                            ));
-                        }
-                    }
-                } else {
-                    // No self.process context: only Pid sends are supported.
-                    match &to_term.0 {
-                        Repr::Pid(_) => {}
-                        _ => {
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::badarg_no_interner(),
-                            ));
-                        }
-                    }
-                }
-                // Return the message per BEAM send/! semantics.
-                self.process.x_regs[0] = msg_term;
-                // `send` is a plain expression-yielding opcode (the result of
-                // `Dest ! Msg` is `Msg`); no call frame was pushed.
-                self.process.ip += 1;
-            }
+            Instruction::LoopRec { fail, dst } => self.op_loop_rec(fail, dst, module),
 
-            // ------------------------------------------------------------------
-            // loop_rec {fail, dst} -- peek at the mailbox head
-            //
-            // Signal drain (E2): before each LoopRec scan, drain the self.process's
-            // signal queue. Signals checked preemptively here -- Exit signals
-            // may kill the self.process (returning immediately), while Down/Monitor/
-            // Link/Unlink signals update self.process state or deliver mailbox
-            // messages.
-            //
-            // OTP: the middle-queue drain (`erts_proc_sig_receive_helper` in
-            // `erl_proc_sig_queue.c:7716`, called from `msg_instrs.tab:88`)
-            // is invoked when the mailbox is empty at the `loop_rec__` entry
-            // point. DREAM mirrors this by draining before each `LoopRec`
-            // dispatch.
-            //
-            // If the self.process has a message (after signal drain), put it in `dst`
-            // and fall through. If no message, jump to `fail` (which should
-            // reach a `wait`).
-            //
-            // Requires ProcessBifCtx to access the self.process's mailbox and signal
-            // queue via the ProcessTable. If self.proc_ctx is None (single-self.process
-            // mode without a scheduler), jump to fail unconditionally.
-            // ------------------------------------------------------------------
-            Instruction::LoopRec { fail, dst } => {
-                // ---- Signal drain ----
-                //
-                // Before scanning the mailbox, drain the signal queue (Exit may
-                // kill the self.process; Down/Monitor/Link/Unlink update state or
-                // deliver a mailbox message). Shared with the reduction-boundary
-                // drain (A.15) via `drain_signals`. A kill propagates as an
-                // `Err(Exception)` here, bypassing any catch/try frames -- an
-                // exit-signal termination is not a catchable in-code exception.
-                if let Some(ctx) = self.proc_ctx.as_mut() {
-                    let caller_erl_pid = self.process.pid.inner().clone();
-                    drain_signals(ctx, &caller_erl_pid)?;
-                }
+            Instruction::LoopRecEnd { start } => self.op_loop_rec_end(start, module),
 
-                let has_msg = if let Some(ctx) = self.proc_ctx.as_mut() {
-                    let caller_erl_pid = self.process.pid.inner().clone();
-                    if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                        proc.mailbox.peek_current().is_some()
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
+            Instruction::RemoveMessage => self.op_remove_message(module),
 
-                if has_msg {
-                    // Put the peeked message into dst. The message stays in the
-                    // mailbox until remove_message (or loop_rec_end advances past it).
-                    let msg = if let Some(ctx) = self.proc_ctx.as_mut() {
-                        let caller_erl_pid = self.process.pid.inner().clone();
-                        ctx.table
-                            .get_mut(&caller_erl_pid)
-                            .and_then(|p| p.mailbox.peek_current().cloned())
-                            .unwrap_or(dreamvm_term::Term(Repr::Nil))
-                    } else {
-                        dreamvm_term::Term(Repr::Nil)
-                    };
-                    store_register(*dst, msg, self.process)?;
-                    self.process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    self.process.ip = resolve_label(&self.cur_module, *fail)?;
-                }
-            }
+            Instruction::Wait { start } => self.op_wait(start, module),
 
-            // ------------------------------------------------------------------
-            // loop_rec_end {start} -- advance mailbox past current; retry
-            // ------------------------------------------------------------------
-            Instruction::LoopRecEnd { start } => {
-                if let Some(ctx) = self.proc_ctx.as_mut() {
-                    let caller_erl_pid = self.process.pid.inner().clone();
-                    if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                        proc.mailbox.advance_save();
-                    }
-                }
-                self.process.ip = resolve_label(&self.cur_module, *start)?;
-            }
+            Instruction::Jump { label } => self.op_jump(label, module),
 
-            // ------------------------------------------------------------------
-            // remove_message -- remove the current message from the mailbox
-            // ------------------------------------------------------------------
-            Instruction::RemoveMessage => {
-                if let Some(ctx) = self.proc_ctx.as_mut() {
-                    let caller_erl_pid = self.process.pid.inner().clone();
-                    if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                        proc.mailbox.consume_current();
-                    }
-                    // The receive matched a message: cancel any armed
-                    // `after`-timer so a later sweep does not resume this
-                    // self.process a second time. OTP: `erts_cancel_proc_timer`
-                    // on receive completion (`emu/msg_instrs.tab`).
-                    ctx.table.cancel_receive_timer(&caller_erl_pid);
-                }
-                self.process.ip += 1;
-            }
+            Instruction::CaseEnd { src } => self.op_case_end(src, module),
 
-            // ------------------------------------------------------------------
-            // wait {start} -- block until a message arrives
-            //
-            // Returns WaitingForMessage so the scheduler can park the self.process.
-            // The `start` label is the LoopRec instruction to resume at.
-            // ------------------------------------------------------------------
-            Instruction::Wait { start } => {
-                let resume_ip = resolve_label(&self.cur_module, *start)?;
-                // Save self.cur_module so the self.process resumes in the correct module
-                // if it was parked inside a cross-module callee.
-                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-                return Ok(DispatchStep::Wait { resume_ip });
-            }
+            Instruction::GetHd { src, dst } => self.op_get_hd(src, dst, module),
 
-            // ==================================================================
-            // v0.4 A1a opcodes
-            // ==================================================================
+            Instruction::GetTl { src, dst } => self.op_get_tl(src, dst, module),
 
-            // ------------------------------------------------------------------
-            // jump {label} -- unconditional branch to label.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab jump/1.
-            // Semantics: goto $Fail (i.e. branch to label unconditionally).
-            // ------------------------------------------------------------------
-            Instruction::Jump { label } => {
-                self.process.ip = resolve_label(&self.cur_module, *label)?;
-            }
+            Instruction::GetList { src, hd, tl } => self.op_get_list(src, hd, tl, module),
 
-            // ------------------------------------------------------------------
-            // case_end {src} -- raise error:{case_clause, Src}.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab case_end/1.
-            // Semantics: c_p->fvalue = Src; c_p->freason = EXC_CASE_CLAUSE;
-            //            goto find_func_info;
-            // ------------------------------------------------------------------
-            Instruction::CaseEnd { src } => {
-                let v = eval_operand(src, self.process)?;
-                let exc = dreamvm_error::Exception::case_clause_no_interner(v);
-                return Err(InterpError::Exception(exc));
-            }
-
-            // ------------------------------------------------------------------
-            // get_hd {src, dst} -- extract the head of a cons cell.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab get_hd/2.
-            // Semantics: $Hd = CAR(list_val($Src));
-            //
-            // The compiler usually guards with is_nonempty_list before get_hd.
-            // DREAM raises badmatch defensively if src is not a cons.
-            // ------------------------------------------------------------------
-            Instruction::GetHd { src, dst } => {
-                dispatch::data::get_hd(self.process, src, *dst)?;
-            }
-
-            // ------------------------------------------------------------------
-            // get_tl {src, dst} -- extract the tail of a cons cell.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab get_tl/2.
-            // Semantics: $Tl = CDR(list_val($Src));
-            // ------------------------------------------------------------------
-            Instruction::GetTl { src, dst } => {
-                dispatch::data::get_tl(self.process, src, *dst)?;
-            }
-
-            // ------------------------------------------------------------------
-            // get_list {src, hd, tl} -- split cons into head and tail.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab get_list/3.
-            // Semantics: $Hd = CAR(list_val($Src)); $Tl = CDR(list_val($Src));
-            // ------------------------------------------------------------------
-            Instruction::GetList { src, hd, tl } => {
-                dispatch::data::get_list(self.process, src, *hd, *tl)?;
-            }
-
-            // ------------------------------------------------------------------
-            // get_map_elements {fail, src, pairs} -- destructure a map by keys.
-            //
-            // For each (key, dst) pair: look up key in src map. If any key is
-            // absent, branch to fail. If fail == NO_FAIL, raise badmatch.
-            //
-            // OTP source: erts/emulator/beam/jit/x86/instr_map.cpp
-            // emit_i_get_map_elements (line 422): binary-search key lookup.
-            // ------------------------------------------------------------------
             Instruction::GetMapElements { fail, src, pairs } => {
-                dispatch::maps::get_map_elements(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    src,
-                    pairs,
-                )?;
+                self.op_get_map_elements(fail, src, pairs, module)
             }
 
             Instruction::HasMapFields { fail, src, keys } => {
-                dispatch::maps::has_map_fields(self.process, &self.cur_module, *fail, src, keys)?;
+                self.op_has_map_fields(fail, src, keys, module)
             }
 
-            // ------------------------------------------------------------------
-            // put_map_assoc {fail, src, dst, pairs} -- insert/update map keys.
-            //
-            // Builds a new sorted-Vec map from src with each (key, val) pair
-            // merged in (insert if absent, overwrite if present).
-            //
-            // OTP source: erts/emulator/beam/emu/ops.tab put_map_assoc ->
-            // i_put_map_assoc; erts_maps_put in erl_map.c.
-            // ------------------------------------------------------------------
             Instruction::PutMapAssoc {
                 fail,
                 src,
                 dst,
                 pairs,
-            } => {
-                dispatch::maps::put_map_assoc(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    src,
-                    *dst,
-                    pairs,
-                )?;
-            }
+            } => self.op_put_map_assoc(fail, src, dst, pairs, module),
 
-            // ------------------------------------------------------------------
-            // put_map_exact {fail, src, dst, pairs} -- update existing keys only.
-            //
-            // Like put_map_assoc but each key must already exist in src. If any
-            // key is absent, branch to fail (or raise badkey if NO_FAIL).
-            //
-            // OTP source: erts/emulator/beam/emu/ops.tab put_map_exact ->
-            // sorted_put_map_exact; erts_maps_update in erl_map.c.
-            // ------------------------------------------------------------------
             Instruction::PutMapExact {
                 fail,
                 src,
                 dst,
                 pairs,
-            } => {
-                dispatch::maps::put_map_exact(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    src,
-                    *dst,
-                    pairs,
-                )?;
-            }
+            } => self.op_put_map_exact(fail, src, dst, pairs, module),
 
-            // ------------------------------------------------------------------
-            // is_map {fail, src} -- type-test guard.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab is_map/2.
-            // ------------------------------------------------------------------
-            Instruction::IsMap { fail, src } => {
-                dispatch::guards::is_map(self.process, &self.cur_module, *fail, src)?;
-            }
+            Instruction::IsMap { fail, src } => self.op_is_map(fail, src, module),
 
-            // ------------------------------------------------------------------
-            // is_tuple {fail, src} -- type-test guard.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab is_tuple/2.
-            // ------------------------------------------------------------------
-            Instruction::IsTuple { fail, src } => {
-                dispatch::guards::is_tuple(self.process, &self.cur_module, *fail, src)?;
-            }
+            Instruction::IsTuple { fail, src } => self.op_is_tuple(fail, src, module),
 
-            // ------------------------------------------------------------------
-            // select_tuple_arity {src, fail, cases} -- dispatch on tuple arity.
-            //
-            // Reads the arity (element count) of the tuple in src and jumps to
-            // the matching label. Falls through to fail if no arity matches.
-            //
-            // OTP source: erts/emulator/beam/emu/select_instrs.tab
-            // i_select_tuple_arity / i_select_tuple_arity2.
-            // ------------------------------------------------------------------
             Instruction::SelectTupleArity { src, fail, cases } => {
-                let v = eval_operand(src, self.process)?;
-                let arity = match &v.0 {
-                    Repr::Tuple(elems) => elems.len() as u32,
-                    _ => {
-                        // Not a tuple: branch to fail (compiler always guards with
-                        // is_tuple first; reaching here indicates a logic bug).
-                        self.process.ip = resolve_label(&self.cur_module, *fail)?;
-                        return Ok(DispatchStep::Continue);
-                    }
-                };
-                let target = cases
-                    .iter()
-                    .find(|(a, _)| *a == arity)
-                    .map(|(_, lbl)| *lbl)
-                    .unwrap_or(*fail);
-                self.process.ip = resolve_label(&self.cur_module, target)?;
+                self.op_select_tuple_arity(src, fail, cases, module)
             }
 
-            // ------------------------------------------------------------------
-            // trim {words, remaining} -- shrink Y-register frame by `words` slots.
-            //
-            // Discards the bottom `words` Y-register slots. In BEAM's physical
-            // stack the oldest Y-registers sit at the bottom; in DREAM's
-            // Vec<Term> model the oldest slot is index 0 (slot Y[0] maps to
-            // y_stack[stack_len - 1]). Trimming removes the `words` slots that
-            // are now dead (the lowest-indexed live slots), equivalent to
-            // advancing E by `words` words.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab i_trim/1.
-            // Semantics: E += Words; E[0] = NIL;
-            // ------------------------------------------------------------------
-            Instruction::Trim { words, .. } => {
-                let words = *words as usize;
-                let len = self.process.y_stack.len();
-                if words <= len {
-                    // BEAM `trim N M`: advances E by N, removing Y(0)..Y(N-1) and
-                    // renumbering old Y(N)..Y(N+M-1) as the new Y(0)..Y(M-1).
-                    //
-                    // In DREAM's Vec layout Y(idx) = y_stack[len-1-idx]:
-                    //   Y(0) = y_stack[len-1]   (last element = top of stack)
-                    //   Y(N-1) = y_stack[len-N]
-                    //
-                    // So Y(0)..Y(N-1) are the last `N` elements. Truncating
-                    // the Vec to `len - N` removes them, leaving old Y(N..)
-                    // re-indexed as the new Y(0..) as BEAM requires.
-                    self.process.y_stack.truncate(len - words);
-                }
-                self.process.ip += 1;
-            }
+            Instruction::Trim { words, .. } => self.op_trim(words, module),
 
-            // ------------------------------------------------------------------
-            // update_record {size, src, dst, updates} -- copy-update tuple.
-            //
-            // Copies the tuple src (of `size` fields) and overwrites selected
-            // fields at 1-based offsets. The hint (copy/reuse) is ignored at
-            // v0.4; DREAM always produces a fresh copy.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab i_update_record_copy/5.
-            // Semantics: sys_memcpy(HTOP, tuple_val(Src), size+1); HTOP[offset] = Element;
-            //            Dst = make_tuple(HTOP); HTOP += size+1;
-            // ------------------------------------------------------------------
             Instruction::UpdateRecord {
                 size,
                 src,
                 dst,
                 updates,
-            } => {
-                let src_val = eval_operand(src, self.process)?;
-                let new_tuple = match &src_val.0 {
-                    Repr::Tuple(elems) => {
-                        if elems.len() != *size as usize {
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::badarg_no_interner(),
-                            ));
-                        }
-                        let mut new_elems = elems.clone();
-                        for (offset, val_op) in updates {
-                            let val = eval_operand(val_op, self.process)?;
-                            // offset is 1-based (BEAM tuple field index).
-                            let idx = (*offset as usize).saturating_sub(1);
-                            if idx < new_elems.len() {
-                                new_elems[idx] = val;
-                            } else {
-                                return Err(InterpError::Exception(
-                                    dreamvm_error::Exception::badarg_no_interner(),
-                                ));
-                            }
-                        }
-                        Term(Repr::Tuple(new_elems))
-                    }
-                    _ => {
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::badarg_no_interner(),
-                        ));
-                    }
-                };
-                store_register(*dst, new_tuple, self.process)?;
-                self.process.ip += 1;
-            }
+            } => self.op_update_record(size, src, dst, updates, module),
 
-            // ------------------------------------------------------------------
-            // wait_timeout {start, timeout} -- block until message or timeout.
-            //
-            // Mirrors OTP `wait.src`/`wait.int` + `wait.execute`
-            // (`emu/msg_instrs.tab:317-385`):
-            //   - a message is already present  -> jump to `start` (LoopRec) and
-            //     retry the match (no parking);
-            //   - timeout `infinity`            -> set F_TIMO, park forever (same
-            //     as `wait`): WaitingForMessage;
-            //   - timeout `0`                   -> fall through immediately to the
-            //     `timeout` opcode (`$NEXT0()`), running the `after` clause now;
-            //   - timeout `N > 0`               -> arm a receive-after timer and
-            //     park: WaitingForTimeout. The scheduler resumes at `start` on a
-            //     message or at the `timeout` opcode (ip+1) on expiry;
-            //   - any other value (negative, non-integer, too large) ->
-            //     error:timeout_value (EXC_TIMEOUT_VALUE).
-            //
-            // The interpreter does not read the clock (it has no `dreamvm-timer`
-            // dep); it returns the *relative* timeout and lets the scheduler --
-            // which already calls `now_ms()` each slot -- compute the absolute
-            // deadline. The `timeout` opcode sits at ip+1 (the compiler always
-            // emits it immediately after `wait_timeout`).
-            // ------------------------------------------------------------------
             Instruction::WaitTimeout { start, timeout } => {
-                let has_msg = if let Some(ctx) = self.proc_ctx.as_mut() {
-                    let caller_erl_pid = self.process.pid.inner().clone();
-                    ctx.table
-                        .get_mut(&caller_erl_pid)
-                        .map(|p| p.mailbox.peek_current().is_some())
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-
-                if has_msg {
-                    // A message is waiting: retry the receive match at LoopRec.
-                    self.process.ip = resolve_label(&self.cur_module, *start)?;
-                } else {
-                    // Classify the timeout operand.
-                    let timeout_val = eval_operand(timeout, self.process)?;
-                    let timeout_ms: Option<u64> = match &timeout_val.0 {
-                        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
-                        Repr::Int(n) if *n >= 0 => Some(*n as u64),
-                        // Negative, non-integer, or bigint (always out of the
-                        // 0..=ERTS_MAX_PROCESS_TIMER ms range) timeout values are
-                        // EXC_TIMEOUT_VALUE in OTP. The save pointer is reset to
-                        // the first message before raising (`wait.src`).
-                        _ => {
-                            if let Some(ctx) = self.proc_ctx.as_mut() {
-                                let caller_erl_pid = self.process.pid.inner().clone();
-                                if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                                    proc.mailbox.reset_save();
-                                }
-                            }
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::timeout_value_no_interner(),
-                            ));
-                        }
-                    };
-
-                    let resume_ip = resolve_label(&self.cur_module, *start)?;
-                    // Save self.cur_module for cross-module resume correctness on both
-                    // the message-arrival and timer-fire wakeup paths.
-                    self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-
-                    match timeout_ms {
-                        // infinity: park forever, no timer (identical to `wait`).
-                        None => return Ok(DispatchStep::Wait { resume_ip }),
-                        // Zero: do not park; run the `after` clause immediately by
-                        // falling through to the `timeout` opcode at ip+1.
-                        Some(0) => {
-                            self.process.ip += 1;
-                        }
-                        // Positive: arm a receive-after timer and park -- but only
-                        // if one is not already armed. A self.process woken by a
-                        // non-matching message re-enters `wait_timeout`; OTP
-                        // guards re-arming with `(c_p->flags & (F_INSLPQUEUE |
-                        // F_TIMO)) == 0` (`wait.src`) so the ORIGINAL deadline is
-                        // preserved. DREAM mirrors this: if `receive_timer` is
-                        // already set, park via `WaitingForMessage` (no re-arm).
-                        Some(ms) => {
-                            let already_armed = self
-                                .proc_ctx
-                                .as_mut()
-                                .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
-                                .map(|p| p.receive_timer.is_some())
-                                .unwrap_or(false);
-                            if already_armed {
-                                return Ok(DispatchStep::Wait { resume_ip });
-                            }
-                            return Ok(DispatchStep::WaitTimeout {
-                                resume_ip,
-                                timeout_ip: self.process.ip + 1,
-                                timeout_ms: ms,
-                            });
-                        }
-                    }
-                }
+                self.op_wait_timeout(start, timeout, module)
             }
 
-            // ------------------------------------------------------------------
-            // timeout -- receive-timeout expiry marker.
-            //
-            // Resets the mailbox save pointer to the head so the next receive
-            // rescans the whole queue. The scheduler's timer delivery is
-            // responsible for resuming at the instruction *after* the
-            // wait_timeout block, which is where `timeout` sits.
-            //
-            // OTP source: erts/emulator/beam/emu/msg_instrs.tab timeout/0 --
-            // `timeout()` calls `erts_msgq_set_save_first(c_p)` ("Reset the
-            // save pointer so that the next receive statement will examine the
-            // first message first").
-            // ------------------------------------------------------------------
-            Instruction::Timeout => {
-                if let Some(ctx) = self.proc_ctx.as_mut() {
-                    let caller_erl_pid = self.process.pid.inner().clone();
-                    if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                        proc.mailbox.reset_save();
-                    }
-                }
-                self.process.ip += 1;
-            }
+            Instruction::Timeout => self.op_timeout(module),
 
-            // ==================================================================
-            // v0.4 A1b opcodes
-            // ==================================================================
-
-            // ------------------------------------------------------------------
-            // is_nonempty_list {fail, src} -- type-test guard for cons cells.
-            //
-            // Branches to `fail` if src is not a cons cell. Unlike `is_list`
-            // (which accepts nil), this rejects nil and accepts only Cons.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab is_nonempty_list/2.
-            // Semantics: if (is_not_list($Src)) { $FAIL($Fail); }
-            // (`is_not_list` tests the list tag, rejecting nil.)
-            // ------------------------------------------------------------------
             Instruction::IsNonemptyList { fail, src } => {
-                dispatch::guards::is_nonempty_list(self.process, &self.cur_module, *fail, src)?;
+                self.op_is_nonempty_list(fail, src, module)
             }
 
-            // ------------------------------------------------------------------
-            // badrecord {src} -- raise error:{badrecord, Src}.
-            //
-            // Emitted after a failed is_tagged_tuple guard when the value was
-            // a tuple but not the expected record shape.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab badrecord/1.
-            // Semantics: c_p->fvalue = $Src; c_p->freason = EXC_BADRECORD;
-            //            goto find_func_info;
-            // ------------------------------------------------------------------
-            Instruction::BadRecord { src } => {
-                let v = eval_operand(src, self.process)?;
-                let exc = dreamvm_error::Exception::badrecord_no_interner(v);
-                return Err(InterpError::Exception(exc));
-            }
+            Instruction::BadRecord { src } => self.op_bad_record(src, module),
 
-            // ------------------------------------------------------------------
-            // catch {y, fail} -- push a catch frame.
-            //
-            // Pushes a CatchFrame onto self.process.catch_stack. The handler label
-            // `fail` is also stored in Y[y] (as a u32 integer literal) matching
-            // OTP's c_p->catches++ and Y = Fail semantics.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
-            // Semantics: c_p->catches++; $Y = $Fail;
-            // ------------------------------------------------------------------
-            Instruction::Catch { y, fail } => {
-                let y_idx = *y as usize;
-                let stack_depth = self.process.call_stack.len() as u32;
-                let y_stack_depth = self.process.y_stack.len() as u32;
-                self.process.catch_stack.push(dreamvm_error::CatchFrame {
-                    label: fail.0,
-                    stack_depth,
-                    y_stack_depth,
-                    heap_top: 0, // GC heap tracking deferred to dreamvm-gc.
-                });
-                // Record the current module so cross-module unwinding resolves
-                // the handler label in the correct module (G1b).
-                self.process
-                    .module_catch_stack
-                    .push(Arc::clone(&self.cur_module));
-                // Store the label number in Y[y] as a sentinel (matches OTP's
-                // "Y = Fail" which stores the handler address in the stack slot).
-                let stack_len = self.process.y_stack.len();
-                if y_idx < stack_len {
-                    self.process.y_stack[stack_len - 1 - y_idx] =
-                        dreamvm_term::Term::from(fail.0 as i64);
-                }
-                self.process.ip += 1;
-            }
+            Instruction::Catch { y, fail } => self.op_catch(y, fail, module),
 
-            // ------------------------------------------------------------------
-            // catch_end {y} -- pop the catch frame; handle exception if present.
-            //
-            // If X[0] is NON_VALUE (exception unwound to this handler):
-            //   - throw class: X[0] = X[1] (the thrown value)
-            //   - error class: X[0] = {'EXIT', {X[1], X[2]}} (reason + stacktrace)
-            //   - exit  class: X[0] = {'EXIT', X[1]} (bare reason)
-            // If X[0] is a normal value (no exception), just pop the frame.
-            //
-            // OTP source: erts/emulator/beam/jit/x86/instr_common.cpp
-            // `emit_catch_end_shared`: throw -> x0 = x1; error ->
-            // ARG2 = add_stacktrace(c_p, x1, x2), then fall through to
-            // build TUPLE2(am_EXIT, ARG2); exit -> skip add_stacktrace so
-            // ARG2 = x1, build TUPLE2(am_EXIT, x1). `add_stacktrace`
-            // (beam_common.c:730) = TUPLE2(Value, Where) = {Reason, Stack}.
-            // X[2] already holds the symbolic stacktrace, set by
-            // raise_exception (mirrors reg[2] = c_p->ftrace, beam_common.c:543).
-            // ------------------------------------------------------------------
-            Instruction::CatchEnd { y } => {
-                // Pop both the catch frame and its module snapshot.
-                self.process.catch_stack.pop();
-                self.process.module_catch_stack.pop();
-                let y_idx = *y as usize;
-                let stack_len = self.process.y_stack.len();
-                if y_idx < stack_len {
-                    self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
-                }
-                // Check if we are on the exception path (X[0] == NON_VALUE).
-                if self.process.x_regs[0].is_non_value() {
-                    // X[3] holds the exception class atom.
-                    let class_atom = self.process.x_regs[3].clone();
-                    let is_throw = match &class_atom.0 {
-                        Repr::Atom(idx) => idx.atom().as_str() == "throw",
-                        _ => false,
-                    };
-                    let is_error = match &class_atom.0 {
-                        Repr::Atom(idx) => idx.atom().as_str() == "error",
-                        _ => false,
-                    };
-                    if is_throw {
-                        // throw: expose the thrown value directly.
-                        // OTP catch_end: x0 = x1.
-                        self.process.x_regs[0] = self.process.x_regs[1].clone();
-                    } else {
-                        // error or exit: wrap as {'EXIT', Inner}.
-                        // For the error class, Inner = {Reason, Stacktrace}
-                        // (add_stacktrace); for exit, Inner = Reason (bare).
-                        use std::sync::OnceLock;
-                        static EXIT_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-                        let exit_atom = EXIT_ATOM
-                            .get_or_init(|| {
-                                erly_symbols::Atom::from_utf8(b"EXIT")
-                                    .expect("EXIT is a valid ASCII atom")
-                            })
-                            .clone();
-                        let reason = self.process.x_regs[1].clone();
-                        let inner = if is_error {
-                            // {Reason, Stacktrace} -- X[2] holds the trace.
-                            Term(Repr::Tuple(vec![reason, self.process.x_regs[2].clone()]))
-                        } else {
-                            reason
-                        };
-                        self.process.x_regs[0] = Term(Repr::Tuple(vec![
-                            dreamvm_term::Term::atom(exit_atom),
-                            inner,
-                        ]));
-                    }
-                }
-                self.process.ip += 1;
-            }
+            Instruction::CatchEnd { y } => self.op_catch_end(y, module),
 
-            // ------------------------------------------------------------------
-            // try {y, fail} -- push a try frame (same mechanism as catch).
-            //
-            // On exception, the dispatcher unwinds to this frame and sets up
-            // X[0..=3] with class/reason/stacktrace/class_atom before jumping
-            // to `fail`. The `try_case` handler then reads X[3] -> X[0].
-            //
-            // OTP source: `try` is the same instruction as `catch` at bytecode
-            // level in OTP -- same increment of c_p->catches, same Y storage.
-            // OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
-            // ------------------------------------------------------------------
-            Instruction::Try { y, fail } => {
-                let y_idx = *y as usize;
-                let stack_depth = self.process.call_stack.len() as u32;
-                let y_stack_depth = self.process.y_stack.len() as u32;
-                self.process.catch_stack.push(dreamvm_error::CatchFrame {
-                    label: fail.0,
-                    stack_depth,
-                    y_stack_depth,
-                    heap_top: 0,
-                });
-                // Record the current module for cross-module unwind (G1b).
-                self.process
-                    .module_catch_stack
-                    .push(Arc::clone(&self.cur_module));
-                let stack_len = self.process.y_stack.len();
-                if y_idx < stack_len {
-                    self.process.y_stack[stack_len - 1 - y_idx] =
-                        dreamvm_term::Term::from(fail.0 as i64);
-                }
-                self.process.ip += 1;
-            }
+            Instruction::Try { y, fail } => self.op_try(y, fail, module),
 
-            // ------------------------------------------------------------------
-            // try_case {y} -- enter try exception handler; X[0] = X[3] (class).
-            //
-            // Pops the try frame. X[0] was NON_VALUE (set during unwinding);
-            // try_case moves the class atom from X[3] to X[0] so the handler
-            // body sees: X[0]=class, X[1]=reason, X[2]=stacktrace.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab try_case/1.
-            // Semantics: $try_end($Y); ASSERT(is_non_value(x(0))); x(0) = x(3);
-            // ------------------------------------------------------------------
-            Instruction::TryCase { y } => {
-                // Pop both the try frame and its module snapshot.
-                self.process.catch_stack.pop();
-                self.process.module_catch_stack.pop();
-                let y_idx = *y as usize;
-                let stack_len = self.process.y_stack.len();
-                if y_idx < stack_len {
-                    self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
-                }
-                // Move class atom from X[3] to X[0].
-                // OTP try_case: x(0) = x(3);
-                self.process.x_regs[0] = self.process.x_regs[3].clone();
-                self.process.ip += 1;
-            }
+            Instruction::TryCase { y } => self.op_try_case(y, module),
 
-            // ------------------------------------------------------------------
-            // try_end {y} -- pop the try frame on normal (no-exception) exit.
-            //
-            // Decrements c_p->catches and blanks the Y slot. In DREAM, pops
-            // the catch_stack entry.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab try_end/1.
-            // Semantics: c_p->catches--; make_blank($Y);
-            // ------------------------------------------------------------------
-            Instruction::TryEnd { y } => {
-                self.process.catch_stack.pop();
-                self.process.module_catch_stack.pop();
-                let y_idx = *y as usize;
-                let stack_len = self.process.y_stack.len();
-                if y_idx < stack_len {
-                    self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
-                }
-                self.process.ip += 1;
-            }
+            Instruction::TryEnd { y } => self.op_try_end(y, module),
 
-            // ------------------------------------------------------------------
-            // raise/2 -- re-raise an exception using class from X[0].
-            //
-            // Emitted as opcode 108 (`raise/2`) at the re-raise point in a
-            // try/catch handler when the exception class does not match the
-            // catch clause (the "unhandled" branch).
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab i_raise.
-            // Semantics: raise_trace = x(2); raise_value = x(1);
-            //            goto find_func_info;
-            //
-            // DREAM: reconstruct the Exception from X[0] (class atom), `reason`
-            // operand (value), `trace` operand (ignored until stack-trace
-            // machinery lands at G2). Routes through catch_stack if present.
-            // ------------------------------------------------------------------
-            Instruction::Raise { reason, .. } => {
-                let reason_val = eval_operand(reason, self.process)?;
-                // Reconstruct exception class from X[0] (set by try_case).
-                let class_term = self.process.x_regs[0].clone();
-                let exc = match &class_term.0 {
-                    Repr::Atom(a) if a.atom().as_str() == "throw" => {
-                        dreamvm_error::Exception::throw(reason_val)
-                    }
-                    Repr::Atom(a) if a.atom().as_str() == "exit" => {
-                        dreamvm_error::Exception::exit(reason_val)
-                    }
-                    Repr::Atom(a) if a.atom().as_str() == "error" => {
-                        dreamvm_error::Exception::error(reason_val)
-                    }
-                    // X[0] is set by DREAM's own catch machinery (try_case),
-                    // which only ever stores throw/exit/error. Any other value
-                    // here is a DREAM invariant violation, not a condition valid
-                    // bytecode can produce -- assert in debug so it is caught
-                    // under test, but fall back to `error` in release rather than
-                    // crashing the VM (OTP's erts_sanitize_freason coerces an
-                    // unknown class to error similarly).
-                    other => {
-                        debug_assert!(false, "raise: X[0] holds non-class term {other:?}");
-                        dreamvm_error::Exception::error(reason_val)
-                    }
-                };
-                return Err(InterpError::Exception(exc));
-            }
+            Instruction::Raise { reason, .. } => self.op_raise(reason, module),
 
-            // ------------------------------------------------------------------
-            // make_fun3 {lambda, dst, env_list} -- allocate a closure.
-            //
-            // Reads env operands from the instruction, builds a FunClosure,
-            // and stores it in `dst`. No call frame is pushed; this is a
-            // heap allocation, not a call.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab i_make_fun3.
-            // Semantics: allocate ErlFunThing; fill env slots.
-            // ------------------------------------------------------------------
             Instruction::MakeFun3 {
                 module: mod_idx,
                 function: fun_idx,
@@ -7782,168 +4496,1297 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 env,
                 index,
                 old_uniq,
-            } => {
-                // Evaluate env operands into a Vec<Term>.
-                let mut captured: Vec<Term> = Vec::with_capacity(*num_free as usize);
-                for env_op in env {
-                    captured.push(eval_operand(env_op, self.process)?);
+            } => self.op_make_fun3(
+                mod_idx, fun_idx, arity, fun_label, num_free, dst, env, index, old_uniq, module,
+            ),
+
+            Instruction::CallFun { arity } => self.op_call_fun(arity, module),
+
+            Instruction::CallFun2 { arity, fun_reg } => self.op_call_fun2(arity, fun_reg, module),
+
+            Instruction::Apply { arity } => self.op_apply(arity, module),
+
+            Instruction::ApplyLast { arity, dealloc } => self.op_apply_last(arity, dealloc, module),
+
+            Instruction::TestArity { fail, src, arity } => {
+                self.op_test_arity(fail, src, arity, module)
+            }
+
+            Instruction::RecvMarkerReserve { dst } => self.op_recv_marker_reserve(dst, module),
+
+            Instruction::RecvMarkerBind { .. } => self.op_recv_marker_bind(module),
+
+            Instruction::RecvMarkerClear { .. } => self.op_recv_marker_clear(module),
+
+            Instruction::RecvMarkerUse { .. } => self.op_recv_marker_use(module),
+
+            Instruction::BsStartMatch3 { fail, src, dst, .. } => {
+                self.op_bs_start_match3(fail, src, dst, module)
+            }
+            Instruction::BsStartMatch4 { fail, src, dst, .. } => {
+                self.op_bs_start_match4(fail, src, dst, module)
+            }
+
+            Instruction::BsGetTail { src, dst, .. } => self.op_bs_get_tail(src, dst, module),
+
+            Instruction::BsMatch {
+                fail,
+                ctx,
+                commands,
+            } => self.op_bs_match(fail, ctx, commands, module),
+
+            Instruction::BsGetPosition { ctx, dst, .. } => {
+                self.op_bs_get_position(ctx, dst, module)
+            }
+
+            Instruction::BsSetPosition { ctx, pos } => self.op_bs_set_position(ctx, pos, module),
+
+            Instruction::BsCreateBin {
+                fail,
+                dst,
+                segments,
+                ..
+            } => self.op_bs_create_bin(fail, dst, segments, module),
+
+            Instruction::BsSkipBits2 {
+                fail,
+                ms,
+                size,
+                unit,
+            } => self.op_bs_skip_bits2(fail, ms, size, unit, module),
+
+            Instruction::BsGetBinary2 {
+                fail,
+                ms,
+                size,
+                size_all,
+                unit,
+                dst,
+                ..
+            } => self.op_bs_get_binary2(fail, ms, size, size_all, unit, dst, module),
+
+            Instruction::BsGetUtf8 { fail, ms, dst } => self.op_bs_get_utf8(fail, ms, dst, module),
+
+            Instruction::BsGetUtf16 {
+                fail,
+                ms,
+                flags,
+                dst,
+            } => self.op_bs_get_utf16(fail, ms, flags, dst, module),
+
+            Instruction::BsGetUtf32 {
+                fail,
+                ms,
+                flags,
+                dst,
+            } => self.op_bs_get_utf32(fail, ms, flags, dst, module),
+
+            Instruction::BsInitWritable => self.op_bs_init_writable(module),
+
+            Instruction::IsNeExact { fail, a, b } => self.op_is_ne_exact(fail, a, b, module),
+
+            Instruction::IsEq { fail, a, b } => self.op_is_eq(fail, a, b, module),
+
+            Instruction::IsNe { fail, a, b } => self.op_is_ne(fail, a, b, module),
+
+            Instruction::IsFloat { fail, src } => self.op_is_float(fail, src, module),
+
+            Instruction::IsNumber { fail, src } => self.op_is_number(fail, src, module),
+
+            Instruction::IsReference { fail, src } => self.op_is_reference(fail, src, module),
+
+            Instruction::IsPort { fail, src } => self.op_is_port(fail, src, module),
+
+            Instruction::IsBinary { fail, src } => self.op_is_binary(fail, src, module),
+
+            Instruction::IsFunction { fail, src } => self.op_is_function(fail, src, module),
+
+            Instruction::IsFunction2 { fail, src, arity } => {
+                self.op_is_function2(fail, src, arity, module)
+            }
+
+            Instruction::IsBoolean { fail, src } => self.op_is_boolean(fail, src, module),
+
+            Instruction::IsBitstring { fail, src } => self.op_is_bitstring(fail, src, module),
+
+            Instruction::Badmatch { src } => self.op_badmatch(src, module),
+
+            Instruction::RawRaise => self.op_raw_raise(module),
+
+            Instruction::BuildStacktrace => self.op_build_stacktrace(module),
+
+            Instruction::TryCaseEnd { src } => self.op_try_case_end(src, module),
+
+            Instruction::IfEnd => self.op_if_end(module),
+        }
+    }
+
+    /// Opcode helper for [`Instruction::Label`] and [`Instruction::Line`].
+    ///
+    /// Metadata-only markers: advance the IP. Iter 43 will hang the `Line`
+    /// debug-info trace on this method without needing to grow the dispatch
+    /// table.
+    fn op_marker(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// func_info {module, function, arity} -- raise function_clause.
+    ///
+    /// In the C BEAM, `func_info` is the fall-through target when no
+    /// clause of a multi-clause function matches (e.g. `select_val`'s
+    /// default label). Reaching it means no clause matched, which in BEAM
+    /// is a `function_clause` error.
+    ///
+    /// OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
+    /// Semantics: `c_p->freason = EXC_FUNCTION_CLAUSE; goto find_func_info;`
+    ///
+    /// Opcode helper for [`Instruction::FuncInfo`] (extracted iter 42 Stage 2).
+    fn op_func_info(
+        &mut self,
+        fi_module: &AtomIndex,
+        fi_function: &AtomIndex,
+        fi_arity: &u32,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // The `func_info` opcode is the fall-through target when no
+        // clause head matched. OTP's `find_func_info` walks back to
+        // the surrounding `func_info` to name the failing function;
+        // DREAM has the M:F:A in the opcode operand directly, so
+        // attach it as the synthetic top frame on the exception
+        // (the IP-based lookup in `build_stacktrace_term` would name
+        // the *previous* function whose entry label lies below the
+        // FuncInfo of THIS function -- a real off-by-one when the
+        // failing function is the immediate successor of another).
+        //
+        // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`
+        // sets `c_p->current = ip - 3` (the FuncInfo MFA), which is
+        // what `build_stacktrace` reads via `erts_lookup_function_info`.
+        // The synthetic-top-frame field already exists for `undef`'s
+        // missing-MFA shape and serves the same purpose here.
+        //
+        // Build the args list from x_regs[0..arity] so the top frame
+        // reports actual arguments (matching OTP's behaviour for the
+        // failing-function frame).
+        let mut args_list = Term(Repr::Nil);
+        for i in (0..*fi_arity as usize).rev() {
+            let arg = self
+                .process
+                .x_regs
+                .get(i)
+                .cloned()
+                .unwrap_or(Term(Repr::Nil));
+            args_list = Term(Repr::Cons(Box::new((arg, args_list))));
+        }
+        if std::env::var("DREAMVM_TRACE_FUNCINFO").is_ok() {
+            let frames: Vec<String> = self
+                .process
+                .call_stack
+                .iter()
+                .rev()
+                .take(8)
+                .map(|f| {
+                    format!(
+                        "(ret_ip={}, ret_mod={:?})",
+                        f.return_ip,
+                        f.return_module.as_ref().map(|m| m.name.atom().as_str())
+                    )
+                })
+                .collect();
+            eprintln!(
+                "dreamvm-funcinfo pid={} self.cur_module={} ip={} fi={}:{}/{} stack=[{}]",
+                self.process.pid.0.id(),
+                self.cur_module.name.atom().as_str(),
+                self.process.ip,
+                fi_module.atom().as_str(),
+                fi_function.atom().as_str(),
+                fi_arity,
+                frames.join(", "),
+            );
+        }
+        let mut exc = dreamvm_error::Exception::function_clause_no_interner();
+        exc.synthetic_top_frame = Some(Box::new((
+            Term(Repr::Atom(fi_module.clone())),
+            Term(Repr::Atom(fi_function.clone())),
+            args_list,
+        )));
+        Err(InterpError::Exception(exc))
+    }
+
+    /// move {src, dst}
+    /// Opcode helper for [`Instruction::Move`] (extracted iter 42 Stage 2).
+    fn op_move(
+        &mut self,
+        src: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        store_register(*dst, v, self.process)?;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// return
+    /// Opcode helper for [`Instruction::Return`] (extracted iter 42 Stage 2).
+    fn op_return(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        match self.process.call_stack.pop() {
+            Some(frame) => {
+                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                    // `apply_fun` barrier: closure body finished. Return the
+                    // result in X[0] to the recursive dispatch_loop caller
+                    // (`apply_fun`). The outer dispatch_loop continues from
+                    // wherever it was when it invoked the HO BIF.
+                    return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
                 }
-                // `arity` in the IR MakeFun3 instruction is the callable arity
-                // (total FunT arity minus num_free), already adjusted by the
-                // lowerer. Store it directly; CallFun/CallFun2 compare against
-                // this value to verify argument count.
-                let closure = FunClosure {
-                    module: mod_idx.clone(),
-                    function: fun_idx.clone(),
-                    arity: *arity,
-                    fun_label: *fun_label,
-                    env: captured,
-                    index: *index,
-                    old_uniq: *old_uniq,
-                    // `make_fun3` builds a local closure (NEW_FUN_EXT).
-                    kind: dreamvm_term::FunKind::Local,
-                    // OTP stamps the creating self.process's pid into the
-                    // `ErlFunThing` at make_fun time (`external.c` enc_term
-                    // NEW_FUN_EXT reads it back). Capture it here so a later
-                    // term_to_binary / distribution send round-trips faithfully.
-                    creator: Some(self.process.pid.clone()),
-                };
-                let fun_term = Term::fun(closure);
-                match dst {
-                    Register::X(idx) => {
-                        self.process.x_regs[*idx as usize] = fun_term;
-                    }
-                    Register::Y(idx) => {
-                        let stack_len = self.process.y_stack.len();
-                        let pos = *idx as usize;
-                        if pos < stack_len {
-                            self.process.y_stack[stack_len - 1 - pos] = fun_term;
+                self.process.ip = frame.return_ip;
+                // Cross-module return: switch self.cur_module back to the caller's module.
+                if let Some(caller_module) = frame.return_module {
+                    self.cur_module = caller_module;
+                }
+            }
+            None => return Ok(DispatchStep::Halt(self.process.x_regs[0].clone())),
+        };
+        Ok(DispatchStep::Continue)
+    }
+
+    /// call {arity, label}
+    /// Opcode helper for [`Instruction::Call`] (extracted iter 42 Stage 2).
+    fn op_call(
+        &mut self,
+        arity: &u32,
+        label: &Label,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // Always save self.cur_module so that cross-module tail calls inside
+        // the callee (CallExtOnly) do not corrupt the module context
+        // on return. In a purely same-module world `return_module: None`
+        // would be safe; in the OTP stdlib gen_server <-> gen mutually
+        // recursive tail-call pattern it is not.
+        self.process.call_stack.push(ReturnFrame {
+            return_ip: self.process.ip + 1,
+            return_module: Some(Arc::clone(&self.cur_module)),
+        });
+        self.process.ip = resolve_label(&self.cur_module, *label)?;
+        let _ = arity;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// call_only {arity, label} -- tail call; no return frame pushed.
+    /// Opcode helper for [`Instruction::CallOnly`] (extracted iter 42 Stage 2).
+    fn op_call_only(
+        &mut self,
+        arity: &u32,
+        label: &Label,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        self.process.ip = resolve_label(&self.cur_module, *label)?;
+        let _ = arity;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// call_ext {arity, dest} -- non-tail external call.
+    ///
+    /// At v0.1 the only supported external targets are registered BIFs.
+    /// At v0.2, self.process-aware BIFs (spawn/send/self) are checked as a
+    /// fallback when the main BIF table has no match.
+    /// Non-BIF external calls (e.g. inter-module calls to user code) are
+    /// unsupported and return UnsupportedInstruction.
+    /// Opcode helper for [`Instruction::CallExt`] (extracted iter 42 Stage 2).
+    fn op_call_ext(
+        &mut self,
+        arity: &u32,
+        dest: &ExtFunc,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // Owned copies so traces and autoload-signal paths can refer
+        // to the MFA after a self.cur_module reassignment (which would
+        // otherwise invalidate borrows rooted in `dest`).
+        let module_name_owned = dest.module.atom().as_str().to_owned();
+        let func_name_owned = dest.function.atom().as_str().to_owned();
+        let module_name: &str = &module_name_owned;
+        let func_name: &str = &func_name_owned;
+        let dest_arity: u32 = dest.arity;
+        let arg_count = *arity as usize;
+        // erlang:hibernate/0 intercept. Since OTP 28.0,
+        // `erlang:hibernate/0` does NOT discard the call stack: "control
+        // resumes normally to the caller" with return value `ok`
+        // (`erts/preloaded/src/erlang.erl` `hibernate/0` doc, since OTP
+        // 28.0). It parks the self.process awaiting a message and GC-shrinks
+        // the heap; on wake it resumes at the instruction after the call.
+        // DREAM's resume-at-ip+1 is therefore the FAITHFUL /0 contract,
+        // not a fixture-shaped hack: it resumes the caller regardless of
+        // what follows the call. We set X[0] = `ok` so the caller reads
+        // the documented return value (gen_server's `loop_hibernate`
+        // tail-`receive`s and ignores it, but a direct caller would
+        // observe a stale X[0] otherwise). The heap-shrink is a
+        // scheduler concern (it GCs at slot boundaries); /0 does not need
+        // the full-sweep stack-discard path that /3 uses.
+        // OTP: `bif.c` `hibernate_0` -> `erts_hibernate`.
+        if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
+            self.process.x_regs[0] =
+                Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
+            return Ok(DispatchStep::Wait {
+                resume_ip: self.process.ip + 1,
+            });
+        }
+        // erlang:hibernate/3 intercept (Module, Function, Args). The
+        // faithful BEAM form: discard the call stack, GC-shrink the
+        // heap, become message-driven, and on the next message re-enter
+        // via `apply(Module, Function, Args)` from a collapsed stack.
+        // This is the form `proc_lib:hibernate/3` uses
+        // (`erlang:hibernate(proc_lib, wake_up, [M, F, A])`), which
+        // gen_server's `{ok, State, hibernate}` and gen_statem's
+        // hibernate paths route through. OTP: `bif.c` `hibernate_3` ->
+        // `erts_hibernate` (`beam_common.c`).
+        if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
+            match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
+                HibernateSetup::Ready {
+                    entry_ip,
+                    module: target_mod,
+                    args,
+                } => {
+                    do_hibernate3(
+                        self.process,
+                        &mut self.cur_module,
+                        entry_ip,
+                        target_mod,
+                        &args,
+                    );
+                    return Ok(DispatchStep::Hibernate {
+                        resume_ip: self.process.ip,
+                        resume_args: args,
+                    });
+                }
+                HibernateSetup::Badarg => {
+                    return Err(InterpError::Exception(Exception::badarg_no_interner()));
+                }
+                HibernateSetup::SystemLimit => {
+                    return Err(InterpError::Exception(system_limit_exception()));
+                }
+                HibernateSetup::Undef {
+                    module: m,
+                    function: f,
+                    args,
+                } => {
+                    let args_list = vec_to_list_term(args);
+                    return Err(InterpError::Exception(
+                        Exception::undef_with_mfa_no_interner(
+                            Term(Repr::Atom(m)),
+                            Term(Repr::Atom(f)),
+                            args_list,
+                        ),
+                    ));
+                }
+            }
+        }
+        // Pdict intercept: erlang:get/0, erlang:get/1, erlang:put/2,
+        // erlang:erase/0, erlang:erase/1, erlang:get_keys/0,
+        // erlang:get_keys/1.
+        //
+        // The static BIF registry carries stub bodies for the /1+ forms
+        // (they were placeholders until the self.process dictionary was
+        // implemented). The /0 forms are intercept-only -- they need
+        // the running self.process's pdict and would not be expressible as
+        // a stateless BIF.
+        if module_name == "erlang"
+            && ((func_name == "get" && (dest.arity == 0 || dest.arity == 1))
+                || (func_name == "put" && dest.arity == 2)
+                || (func_name == "erase" && (dest.arity == 0 || dest.arity == 1))
+                || (func_name == "get_keys" && (dest.arity == 0 || dest.arity == 1)))
+        {
+            match (func_name, dest.arity) {
+                ("get", 0) => {
+                    self.process.x_regs[0] = self.process.pdict_to_list();
+                }
+                ("get", 1) => {
+                    let key = self.process.x_regs[0].clone();
+                    self.process.x_regs[0] = self.process.pdict_get(&key);
+                }
+                ("put", 2) => {
+                    let key = self.process.x_regs[0].clone();
+                    let val = self.process.x_regs[1].clone();
+                    self.process.x_regs[0] = self.process.pdict_put(key, val);
+                }
+                ("erase", 0) => {
+                    self.process.x_regs[0] = self.process.pdict_erase_all();
+                }
+                ("erase", 1) => {
+                    let key = self.process.x_regs[0].clone();
+                    self.process.x_regs[0] = self.process.pdict_erase(&key);
+                }
+                ("get_keys", 0) => {
+                    self.process.x_regs[0] = self.process.pdict_keys();
+                }
+                ("get_keys", 1) => {
+                    let val = self.process.x_regs[0].clone();
+                    self.process.x_regs[0] = self.process.pdict_keys_for_value(&val);
+                }
+                _ => unreachable!(),
+            }
+            self.process.ip += 1;
+        } else if module_name == "erlang"
+            && func_name == "process_info"
+            && dest.arity == 2
+            && process_info_targets_self(&self.process.x_regs[0], &self.process.pid)
+            && let Some(reply) = process_info_self_exec_state(
+                &self.process.x_regs[1],
+                &self.cur_module,
+                self.process.ip,
+                &self.process.call_stack,
+            )
+        {
+            // erlang:process_info(self(), Key) intercept (call path).
+            //
+            // The execution-state keys (current_stacktrace /
+            // current_function / current_location) read the running
+            // self.process's live call stack, which only the interpreter
+            // holds. Other keys (and cross-self.process targets) fall through
+            // to the generic self.process-BIF below. A.9.
+            self.process.x_regs[0] = reply;
+            self.process.ip += 1;
+        } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
+            // erlang:apply/2 intercept (call path, non-tail). All the
+            // validation + arg-expansion + module resolution shared
+            // with the CallExtOnly arm lives in `prepare_apply2_dispatch`;
+            // here we just push the return frame and swap into the
+            // closure body. See that helper for the OTP citation and
+            // failure-shape contract.
+            match prepare_apply2_dispatch(self.process, self.proc_ctx.as_deref(), &self.cur_module)
+            {
+                Ok(setup) => {
+                    trace_dispatch(
+                        "ApplyFun",
+                        &setup.closure_mod_name,
+                        &setup.closure_fun_name,
+                        setup.eff_arity,
+                        DispatchOutcome::UserModule,
+                    );
+                    self.process.call_stack.push(ReturnFrame {
+                        return_ip: self.process.ip + 1,
+                        return_module: Some(Arc::clone(&self.cur_module)),
+                    });
+                    self.cur_module = setup.target_module;
+                    self.process.ip = setup.entry_ip;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+        } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
+            // erlang:apply/3 intercept (call path, non-tail).
+            //
+            // OTP: `erlang:apply/3` is not a regular BIF -- the emulator
+            // special-cases it in `beam_emu.c` `call_ext*` to expand the
+            // arg list into registers and jump directly to the target.
+            // DREAM mirrors this via module_table cross-module dispatch.
+            //
+            // x0 = Module (atom), x1 = Function (atom), x2 = Args (list).
+            let apply_m = self.process.x_regs[0].clone();
+            let apply_f = self.process.x_regs[1].clone();
+            let apply_a = self.process.x_regs[2].clone();
+            // Validate M, F are atoms.
+            let m_idx = match &apply_m.0 {
+                Repr::Atom(idx) => idx.clone(),
+                _ => {
+                    let exc = Exception::badarg_no_interner();
+                    return Err(InterpError::Exception(exc));
+                }
+            };
+            let f_idx = match &apply_f.0 {
+                Repr::Atom(idx) => idx.clone(),
+                _ => {
+                    let exc = Exception::badarg_no_interner();
+                    return Err(InterpError::Exception(exc));
+                }
+            };
+            // Expand args list (without writing into x_regs yet -- the
+            // autoload decision below needs M/F/Args still live in
+            // x_regs[0..2] so the re-run after `code:ensure_loaded` reads
+            // the same intercept inputs).
+            let mut expanded: Vec<Term> = Vec::new();
+            {
+                let mut cur_arg = &apply_a;
+                loop {
+                    match &cur_arg.0 {
+                        Repr::Nil => break,
+                        Repr::Cons(pair) => {
+                            expanded.push(pair.0.clone());
+                            cur_arg = &pair.1;
+                        }
+                        _ => {
+                            let exc = Exception::badarg_no_interner();
+                            return Err(InterpError::Exception(exc));
                         }
                     }
                 }
-                self.process.ip += 1;
             }
-
-            // ------------------------------------------------------------------
-            // call_fun {arity} -- invoke the fun in X[arity] with X[0..arity-1].
-            //
-            // X[arity] must be a Repr::Fun. On entry to the closure body,
-            // X[0..arity-1] are the arguments; X[arity..arity+num_free] are the
-            // captured env values (bound by this dispatch arm before jumping).
-            //
-            // Raises error:badfun if X[arity] is not a fun.
-            // Raises error:badarity if the fun's arity doesn't match.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab i_call_fun.
-            // OTP call_fun semantics: beam_common.c:1650-1706.
-            // ------------------------------------------------------------------
-            Instruction::CallFun { arity } => {
-                let arity_usize = *arity as usize;
-                let fun_term = self.process.x_regs[arity_usize].clone();
-                let closure = match &fun_term.0 {
-                    Repr::Fun(f) => f.as_ref().clone(),
-                    _ => {
-                        let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                        return Err(InterpError::Exception(exc));
+            let eff_arity = expanded.len() as u32;
+            let target_mod_name = m_idx.atom().as_str().to_owned();
+            let target_fun_name = f_idx.atom().as_str().to_owned();
+            // D1b auto-load hook (apply/3 call path): if the MFA is
+            // neither a native BIF nor in a loaded user module, signal
+            // the scheduler to resolve M.beam and re-run this opcode.
+            // MUST run BEFORE the destructive x_regs splat below, since
+            // `resume_ip = self.process.ip` re-enters the same apply/3
+            // intercept and reads M/F/Args from x_regs[0..2].
+            let static_bif_ref =
+                self.bif_table
+                    .lookup(&target_mod_name, &target_fun_name, eff_arity);
+            let process_bif_ref = if static_bif_ref.is_none() {
+                self.proc_ctx.as_ref().and_then(|ctx| {
+                    ctx.process_bif_table
+                        .lookup(&target_mod_name, &target_fun_name, eff_arity)
+                })
+            } else {
+                None
+            };
+            // `target_module_present` checks BOTH the scheduler's
+            // `self.proc_ctx.module_table` (the live cross-module dispatch
+            // table) AND the `self.process.module_table` fallback that
+            // `call_function` / `apply_fun`'s recursive dispatch_loop
+            // stash. Mirrors the regular `CallExt` arm's two-source
+            // lookup: a self.proc_ctx-less call (Vm::call, fun-body
+            // dispatch) still needs cross-module apply to succeed
+            // against the modules registered before dispatch started.
+            let target_module_present = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.module_table.as_ref())
+                .map(|mt| mt.contains_key(&m_idx))
+                .unwrap_or(false)
+                || self
+                    .process
+                    .module_table
+                    .as_ref()
+                    .map(|mt| mt.contains_key(&m_idx))
+                    .unwrap_or(false);
+            if static_bif_ref.is_none() && process_bif_ref.is_none() && !target_module_present {
+                let can_autoload = self
+                    .proc_ctx
+                    .as_ref()
+                    .map(|ctx| ctx.code_server.is_some())
+                    .unwrap_or(false);
+                return self.signal_autoload(
+                    "CallExtApply3",
+                    m_idx.clone(),
+                    f_idx.clone(),
+                    eff_arity,
+                    apply_a.clone(),
+                    can_autoload,
+                );
+            }
+            // Now safe to splat args into x_regs for the user-module
+            // dispatch path. BIF dispatch uses `expanded_args` directly
+            // and does not read x_regs, but the splat is preserved so
+            // post-BIF observers (trap/resume, traces) see the same
+            // register shape they would after a regular call.
+            let expanded_args = expanded.clone();
+            for (i, arg) in expanded.into_iter().enumerate() {
+                if i >= self.process.x_regs.len() {
+                    self.process.x_regs.resize(i + 1, Term(Repr::Nil));
+                }
+                self.process.x_regs[i] = arg;
+            }
+            // BEAM-faithful precedence (Phase 0, task #71): native BIF
+            // wins over the auto-loaded `.beam` body for
+            // `apply(M, F, Args)` just as it does on a direct call.
+            if let Some(bif_ref) = static_bif_ref {
+                trace_dispatch(
+                    "CallExtApply3",
+                    &target_mod_name,
+                    &target_fun_name,
+                    eff_arity,
+                    DispatchOutcome::Bif,
+                );
+                match self.bif_table.dispatch(bif_ref, &expanded_args) {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
+                        self.process.ip += 1;
+                        if dreamvm_resources::async_bif::take_pending_trap() {
+                            return Ok(DispatchStep::Trap {
+                                resume_ip: self.process.ip,
+                            });
+                        }
                     }
-                };
-                if closure.arity as usize != arity_usize {
-                    let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
-                        Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
+            } else if let Some(idx) = process_bif_ref {
+                trace_dispatch(
+                    "CallExtApply3",
+                    &target_mod_name,
+                    &target_fun_name,
+                    eff_arity,
+                    DispatchOutcome::ProcessBif,
+                );
+                let ctx = self.proc_ctx.as_mut().expect("checked above");
+                match ctx.process_bif_table.dispatch(
+                    idx,
+                    &self.process.pid,
+                    &expanded_args,
+                    ctx.table,
+                ) {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
+                        self.process.ip += 1;
+                    }
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
+                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+            } else {
+                // Not a native BIF: dispatch into the user module.
+                // The autoload check above guarantees the target module
+                // is in SOME module_table (self.proc_ctx's or self.process's) here
+                // -- or the autoload signal already returned. A
+                // `!dispatched` outcome therefore means the module is
+                // loaded but the export is missing -- OTP raises
+                // `error:undef` (S1: `error_handler` resolution after
+                // `code:ensure_loaded`).
+                //
+                // Resolve the target module through the same two-source
+                // lookup as `target_module_present` above: self.proc_ctx's
+                // table wins (the live cross-module dispatch table),
+                // self.process.module_table is the fallback for self.proc_ctx-less
+                // paths (Vm::call, fun-body dispatch).
+                let target_mod: Option<Arc<DreamModule>> = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.module_table.as_ref())
+                    .and_then(|mt| mt.get(&m_idx).cloned())
+                    .or_else(|| {
+                        self.process
+                            .module_table
+                            .as_ref()
+                            .and_then(|mt| mt.get(&m_idx).cloned())
                     });
-                    let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
+                let dispatched = if let Some(target_mod) = target_mod {
+                    let entry_lbl = target_mod
+                        .functions
+                        .iter()
+                        .find(|f| f.name == f_idx && f.arity == eff_arity)
+                        .map(|f| f.entry);
+                    if let Some(lbl) = entry_lbl
+                        && let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
+                    {
+                        trace_dispatch(
+                            "CallExtApply3",
+                            &target_mod_name,
+                            &target_fun_name,
+                            eff_arity,
+                            DispatchOutcome::UserModule,
+                        );
+                        self.process.call_stack.push(ReturnFrame {
+                            return_ip: self.process.ip + 1,
+                            return_module: Some(Arc::clone(&self.cur_module)),
+                        });
+                        self.cur_module = target_mod;
+                        self.process.ip = entry_ip;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !dispatched {
+                    // Synthesise the missing-MFA top frame so callers
+                    // pattern-matching on undef stacktraces (call_h,
+                    // gen_server terminate paths) can detect the
+                    // unexported callback. apply_a is the original
+                    // args list term, used directly as the args slot.
+                    return Err(InterpError::Exception(
+                        Exception::undef_with_mfa_no_interner(
+                            apply_m.clone(),
+                            apply_f.clone(),
+                            apply_a.clone(),
+                        ),
+                    ));
+                }
+            }
+        } else if module_name == "application_controller"
+            && let Some(ac_result) = self.proc_ctx.as_mut().and_then(|ctx| {
+                dispatch_application_controller(self.process, ctx, func_name, dest.arity)
+            })
+        {
+            // application_controller:* interception (B1, call path).
+            // Routes into the Rust ApplicationController held in the
+            // ProcessBifCtx. `None` (unhandled function) falls through
+            // to the module_table path below so OTP's
+            // application_controller.beam clauses still resolve.
+            trace_dispatch(
+                "CallExt",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            match ac_result {
+                AcOutcome::Value(result) => {
+                    self.process.x_regs[0] = result;
+                    self.process.ip += 1;
+                }
+                AcOutcome::Raise(exc) => {
                     return Err(InterpError::Exception(exc));
                 }
-                // Bind captured env into X[arity..arity+num_free].
-                for (i, env_t) in closure.env.iter().enumerate() {
-                    self.process.x_regs[arity_usize + i] = env_t.clone();
+                AcOutcome::Redirect {
+                    module: redir_mod,
+                    entry_ip,
+                    args,
+                } => {
+                    // B1b: redirect into dreamvm_app_master:boot/4. Push
+                    // a return frame (so boot/4's result lands back here
+                    // as start_application/2's result) and jump.
+                    self.process.call_stack.push(ReturnFrame {
+                        return_ip: self.process.ip + 1,
+                        return_module: Some(Arc::clone(&self.cur_module)),
+                    });
+                    load_redirect_args(self.process, &args);
+                    self.cur_module = redir_mod;
+                    self.process.ip = entry_ip;
                 }
-                // Sentinel fun_label = u32::MAX means external fun (from make_fun/3:
-                // `fun M:F/A`). Dispatch via BIF table first (BEAM-faithful
-                // precedence, Phase 0 task #71) so a `fun lists:member/2` resolves
-                // to the native BIF rather than the auto-loaded `nif_error` stub
-                // body; otherwise via module_table (G1b).
-                if closure.fun_label == u32::MAX {
-                    let mod_name = closure.module.atom().as_str().to_owned();
-                    let fun_name = closure.function.atom().as_str().to_owned();
-                    if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, *arity) {
-                        trace_dispatch(
-                            "CallFun",
-                            &mod_name,
-                            &fun_name,
-                            *arity,
-                            DispatchOutcome::Bif,
-                        );
-                        let args: Vec<Term> = (0..arity_usize)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        match self.bif_table.dispatch(bif_ref, &args) {
-                            Ok(result) => {
-                                self.process.x_regs[0] = result;
-                                self.process.ip += 1;
-                                if dreamvm_resources::async_bif::take_pending_trap() {
-                                    return Ok(DispatchStep::Trap {
-                                        resume_ip: self.process.ip,
+            }
+        } else if module_name == "code"
+            && let Some(code_result) = self.proc_ctx.as_mut().and_then(|ctx| {
+                dispatch_code_bif(self.process, ctx, func_name, dest.arity, self.bif_table)
+            })
+        {
+            // code:* interception (D1b, call path). Routes into the
+            // scheduler-owned CodeServer + CodePath. `None` (no code ctx
+            // or unhandled function) falls through; an unhandled `code:*`
+            // then hits the auto-load hook, which fails to find
+            // `code.beam` and raises undef -- the OTP outcome for an
+            // unknown `code` function.
+            trace_dispatch(
+                "CallExt",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            match code_result {
+                Ok(result) => {
+                    self.process.x_regs[0] = result;
+                    self.process.ip += 1;
+                }
+                Err(exc) => {
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+        } else if module_name == "init"
+            && let Some(init_result) = self
+                .proc_ctx
+                .as_mut()
+                .and_then(|ctx| dispatch_init(self.process, ctx, func_name, dest.arity))
+        {
+            // init:* interception (iter 18, call path). DREAM has no
+            // init self.process so the OTP request loop cannot run; we
+            // answer get_argument/1 (and any sibling we model) here.
+            // `None` falls through to the regular module-dispatch
+            // path so any unmodelled init:* still autoloads init.beam
+            // and raises undef -- a louder signal than a wrong answer.
+            trace_dispatch(
+                "CallExt",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            self.process.x_regs[0] = init_result;
+            self.process.ip += 1;
+        } else if module_name == "erl_prim_loader"
+            && let Some(epl_result) = ({
+                let args: Vec<Term> = (0..dest.arity as usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                self.proc_ctx.as_mut().and_then(|ctx| {
+                    dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, dest.arity)
+                })
+            })
+        {
+            // erl_prim_loader:* interception (iter 34, call path). The
+            // OTP module sends requests to the named `erl_prim_loader`
+            // self.process spawned during emulator startup; DREAM doesn't
+            // run that self.process, so calls to its API would hang. The
+            // intercept resolves the small subset code_server's init
+            // sequence touches against DREAM's own code_path /
+            // file primitives.
+            trace_dispatch(
+                "CallExt",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            self.process.x_regs[0] = epl_result;
+            self.process.ip += 1;
+        } else if (module_name == "erlang" || module_name == "erts_internal")
+            && let Some(rt_result) = self.proc_ctx.as_mut().and_then(|ctx| {
+                let args: Vec<Term> = (0..dest.arity as usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                dispatch_runtime_bif(
+                    module_name,
+                    func_name,
+                    dest.arity,
+                    &args,
+                    ctx,
+                    self.bif_table,
+                )
+            })
+        {
+            // erlang:* / erts_internal:* runtime interception (v0.5
+            // Phase 2 batch 2+5). Covers boot-path BIFs that need
+            // scheduler state the pure `#[bif]` surface cannot reach.
+            // `None` falls through to the pure `BifTable` so the
+            // bread-and-butter `erlang:*` BIFs registered via `#[bif]`
+            // continue to dispatch the same way.
+            trace_dispatch(
+                "CallExt",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            match rt_result {
+                Ok(result) => {
+                    self.process.x_regs[0] = result;
+                    self.process.ip += 1;
+                }
+                Err(exc) => {
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+        } else {
+            match self.bif_table.lookup(module_name, func_name, dest_arity) {
+                Some(bif_ref) => {
+                    trace_dispatch(
+                        "CallExt",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Bif,
+                    );
+                    let args: Vec<Term> = (0..arg_count)
+                        .map(|i| self.process.x_regs[i].clone())
+                        .collect();
+                    // K3: charge the BIF's declared reduction cost,
+                    // scaled per policy (the same formula the `#[bif]`
+                    // macro applies). OTP's `BUMP_REDS` charges a BIF's
+                    // reductions whether it succeeds or raises, so the
+                    // charge precedes the result match. A direct
+                    // `BifTable::dispatch` BIF previously cost only the 1
+                    // reduction of the `CallExt` opcode regardless of its
+                    // declared cost; this makes a heavy BIF (e.g.
+                    // `ets:select/3`, whose cost is now proportional to
+                    // table size -- B5) actually pace the scheduler.
+                    let bif_cost = self
+                        .bif_table
+                        .entry_view(bif_ref)
+                        .map(|v| v.cost)
+                        .unwrap_or(0);
+                    let scaled_cost = bif_cost
+                        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                        .unwrap_or(0);
+                    self.process.charge_reductions(scaled_cost);
+                    match self.bif_table.dispatch(bif_ref, &args) {
+                        Ok(result) => {
+                            self.process.x_regs[0] = result;
+                            // BIF dispatch is synchronous: no call frame was
+                            // pushed, so advance past the call_ext like any
+                            // other expression-yielding opcode.
+                            self.process.ip += 1;
+                            // K1 trap check: a blocking I/O BIF (gen_tcp /
+                            // ssl accept/recv/send) does NOT block the
+                            // scheduler thread. It spawns a driver task,
+                            // registers the result channel, and sets the
+                            // trap-intent flag. If set, the `result` above
+                            // is a placeholder; park the self.process here and
+                            // resume at the post-call IP when the async op
+                            // completes (the scheduler writes the real
+                            // result into X[0] on resume). OTP analogue:
+                            // `ERTS_BIF_YIELD` / trap (`bif.h`).
+                            if dreamvm_resources::async_bif::take_pending_trap() {
+                                return Ok(DispatchStep::Trap {
+                                    resume_ip: self.process.ip,
+                                });
+                            }
+                            // A.3 yield/0 hookup: `erlang:yield/0` is a pure
+                            // BIF that returns `true`; its scheduler effect
+                            // (force a reschedule) cannot be expressed inside
+                            // bif-erlang because `fcalls` lives here on
+                            // `ProcessImpl`. Mirror OTP `bif.c` `yield_0` by
+                            // zeroing the reduction counter so the next
+                            // reduction-boundary check yields the slot.
+                            if module_name == "erlang" && func_name == "yield" && dest.arity == 0 {
+                                self.process.fcalls = 0;
+                            }
+                        }
+                        Err(exc) => {
+                            return Err(InterpError::Exception(exc));
+                        }
+                    }
+                }
+                None => {
+                    // Fallback 1: self.process-aware BIF table (spawn, send, self, ...).
+                    if let Some(ctx) = self.proc_ctx.as_mut() {
+                        if let Some(idx) =
+                            ctx.process_bif_table
+                                .lookup(module_name, func_name, dest.arity)
+                        {
+                            let args: Vec<Term> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            match ctx.process_bif_table.dispatch(
+                                idx,
+                                &self.process.pid,
+                                &args,
+                                ctx.table,
+                            ) {
+                                Ok(result) => {
+                                    self.process.x_regs[0] = result;
+                                    self.process.ip += 1;
+                                }
+                                Err(exc) => {
+                                    return Err(InterpError::Exception(exc));
+                                }
+                            }
+                            // Drain signal wakeups stashed by BIF shims
+                            // (e.g. exit/2) into the ctx-level vec so the
+                            // scheduler sees them. OTP equivalent:
+                            // `erts_proc_notify_new_sig` called post-enqueue.
+                            ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                        } else if let Some(idx) = ctx
+                            .lists_ho_bif_table
+                            .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                        {
+                            // Fallback 2a: higher-order lists BIF (A4).
+                            // The HO BIF dispatch threads the full
+                            // `&mut ProcessBifCtx` (the `BifProcess::Ctx`
+                            // GAT) so funs invoked from the HO BIF can
+                            // re-enter dispatch_loop with the same self.proc_ctx
+                            // (re: spawn/send/ets/etc.).
+                            let args: Vec<Term> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            // Copy the &'a ListsHoBifTable reference out so we can
+                            // re-borrow `ctx` mutably below.
+                            let table: &ListsHoBifTable =
+                                ctx.lists_ho_bif_table.expect("lookup matched");
+                            let result = table.dispatch::<ProcessImpl<P>>(
+                                idx,
+                                self.process,
+                                Some(ctx),
+                                &args,
+                            );
+                            match result {
+                                Ok(result) => {
+                                    self.process.x_regs[0] = result;
+                                    self.process.ip += 1;
+                                }
+                                Err(exc) => {
+                                    return Err(InterpError::Exception(exc));
+                                }
+                            }
+                        } else if let Some(idx) = ctx
+                            .maps_ho_bif_table
+                            .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                        {
+                            // Fallback 2b: higher-order maps BIF (A4).
+                            let args: Vec<Term> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            let table: &MapsHoBifTable =
+                                ctx.maps_ho_bif_table.expect("lookup matched");
+                            let result = table.dispatch::<ProcessImpl<P>>(
+                                idx,
+                                self.process,
+                                Some(ctx),
+                                &args,
+                            );
+                            match result {
+                                Ok(result) => {
+                                    self.process.x_regs[0] = result;
+                                    self.process.ip += 1;
+                                }
+                                Err(exc) => {
+                                    return Err(InterpError::Exception(exc));
+                                }
+                            }
+                        } else if module_name == "ets" {
+                            // Fallback 2c: ETS BIF table (A5; ets:new, ets:insert, ...).
+                            let ets_idx = ctx
+                                .ets_bif_table
+                                .and_then(|t| t.lookup(func_name, dest.arity));
+                            if let Some(ets_idx) = ets_idx {
+                                if let Some(ets) = ctx.ets_registry.as_mut() {
+                                    let args: Vec<Term> = (0..arg_count)
+                                        .map(|i| self.process.x_regs[i].clone())
+                                        .collect();
+                                    // K3 (B5): the `select`/`match` scan
+                                    // family does O(n) work over the table
+                                    // ignoring `Limit` as a work bound, so
+                                    // charge reductions proportional to the
+                                    // table's object count. A `select` over
+                                    // a large Presence/Tracker table can no
+                                    // longer monopolise a slot silently.
+                                    // Captured before dispatch since some
+                                    // ops mutate the table (select_delete).
+                                    let scan_cost = if is_ets_scan_family(func_name) {
+                                        args.first()
+                                            .and_then(|tid| ets.item_count_of(tid))
+                                            .map(|n| n.min(u32::MAX as u64) as u32)
+                                            .unwrap_or(0)
+                                    } else {
+                                        0
+                                    };
+                                    let caller_erl = self.process.pid.inner().clone();
+                                    match ctx.ets_bif_table.unwrap().dispatch(
+                                        ets_idx,
+                                        &caller_erl,
+                                        &args,
+                                        ets,
+                                    ) {
+                                        Ok(result) => {
+                                            self.process.x_regs[0] = result;
+                                            let scaled = scan_cost
+                                                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                                                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                                                .unwrap_or(0);
+                                            self.process.charge_reductions(scaled);
+                                            self.process.ip += 1;
+                                        }
+                                        Err(exc) => {
+                                            return Err(InterpError::Exception(exc));
+                                        }
+                                    }
+                                } else {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "call_ext",
+                                    });
+                                }
+                            } else {
+                                // Fallback 2d: ETS HO-BIF table (A5:
+                                // ets:foldl/3, ets:foldr/3).
+                                //
+                                // The table is snapshotted up front while we
+                                // hold the `ctx.ets_registry` borrow; that
+                                // borrow is then released so the fold fun can
+                                // re-enter dispatch with the full `&mut ctx`
+                                // (the `BifProcess::Ctx` GAT) and reach
+                                // spawn/send/self/other ETS ops. OTP treats
+                                // concurrent modification during an ets:foldl
+                                // traversal as unspecified (erl_db.c ets_foldl
+                                // + safe_fixtable docs), so a fold-start
+                                // snapshot is a valid realization.
+                                let ho_idx = ctx
+                                    .ets_ho_bif_table
+                                    .and_then(|t| t.lookup(func_name, dest.arity));
+                                if let Some(ho_idx) = ho_idx {
+                                    let ho_table = ctx.ets_ho_bif_table.unwrap();
+                                    let args: Vec<Term> = (0..arg_count)
+                                        .map(|i| self.process.x_regs[i].clone())
+                                        .collect();
+                                    let caller_erl = self.process.pid.inner().clone();
+                                    let snapshot = match ctx.ets_registry.as_mut() {
+                                        Some(ets) => {
+                                            let kind = ho_table.kind(ho_idx);
+                                            let tid = &args[2];
+                                            match kind {
+                                                dreamvm_ets::FoldKind::Left => {
+                                                    ets.snapshot_foldl(tid, &caller_erl)
+                                                }
+                                                dreamvm_ets::FoldKind::Right => {
+                                                    ets.snapshot_foldr(tid, &caller_erl)
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "call_ext",
+                                            });
+                                        }
+                                    };
+                                    // Registry borrow released; fold with the
+                                    // full ctx so the fun can reach ETS/spawn/send.
+                                    let result = match snapshot {
+                                        Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
+                                            self.process,
+                                            Some(ctx),
+                                            &args,
+                                            objects,
+                                        ),
+                                        Err(e) => Err(e.into_exception()),
+                                    };
+                                    match result {
+                                        Ok(result) => {
+                                            self.process.x_regs[0] = result;
+                                            self.process.ip += 1;
+                                        }
+                                        Err(exc) => {
+                                            return Err(InterpError::Exception(exc));
+                                        }
+                                    }
+                                } else {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "call_ext",
                                     });
                                 }
                             }
-                            Err(exc) => return Err(InterpError::Exception(exc)),
-                        }
-                    } else if let Some(idx) = self
-                        .proc_ctx
-                        .as_ref()
-                        .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, *arity))
-                    {
-                        trace_dispatch(
-                            "CallFun",
-                            &mod_name,
-                            &fun_name,
-                            *arity,
-                            DispatchOutcome::ProcessBif,
-                        );
-                        let args: Vec<Term> = (0..arity_usize)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        match ctx.process_bif_table.dispatch(
-                            idx,
-                            &self.process.pid,
-                            &args,
-                            ctx.table,
-                        ) {
-                            Ok(result) => {
-                                self.process.x_regs[0] = result;
-                                self.process.ip += 1;
-                            }
-                            Err(exc) => return Err(InterpError::Exception(exc)),
-                        }
-                        ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                    } else {
-                        // Not a native BIF: dispatch into the user module.
-                        let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
-                            if let Some(ref mt) = ctx.module_table {
-                                if let Some(target_mod) = mt.get(&closure.module) {
-                                    let entry = target_mod
+                        } else {
+                            // Fallback 3: cross-module user-code dispatch via
+                            // module_table (G1b).
+                            //
+                            // When the target module is loaded in the VM, push a
+                            // cross-module ReturnFrame and switch self.cur_module to
+                            // the target. The dispatch loop continues inside the
+                            // new module until it hits a Return that restores
+                            // self.cur_module back here.
+                            //
+                            // OTP: the C BEAM makes direct inter-module calls via
+                            // the export table pointer. DREAM's IP is module-local
+                            // so cross-module calls need an explicit save/restore.
+                            //
+                            // Clone the target module + function atoms up front (owned),
+                            // so the D1b auto-load fallback and the undef-with-MFA
+                            // synthesis below do not borrow `dest` (which is tied to
+                            // `self.cur_module`) across the `self.cur_module` reassignment in
+                            // the dispatched branch.
+                            let target_module = dest.module.clone();
+                            let target_function = dest.function.clone();
+                            let module_present = ctx
+                                .module_table
+                                .as_ref()
+                                .map(|mt| mt.contains_key(&dest.module))
+                                .unwrap_or(false);
+                            let dispatched = if let Some(ref mt) = ctx.module_table {
+                                if let Some(target_mod) = mt.get(&dest.module) {
+                                    // Find the exported function.
+                                    let entry_label = target_mod
                                         .functions
                                         .iter()
-                                        .find(|f| f.name == closure.function && f.arity == *arity)
-                                        .and_then(|f| {
-                                            target_mod.label_offsets.get(&f.entry).copied()
-                                        });
-                                    if let Some(ip) = entry {
+                                        .find(|f| f.name == dest.function && f.arity == dest.arity)
+                                        .map(|f| f.entry);
+                                    if let Some(lbl) = entry_label {
+                                        match target_mod.label_offsets.get(&lbl) {
+                                            Some(&entry_ip) => {
+                                                trace_dispatch(
+                                                    "CallExt",
+                                                    module_name,
+                                                    func_name,
+                                                    dest_arity,
+                                                    DispatchOutcome::UserModule,
+                                                );
+                                                // Push cross-module return frame.
+                                                self.process.call_stack.push(ReturnFrame {
+                                                    return_ip: self.process.ip + 1,
+                                                    return_module: Some(Arc::clone(
+                                                        &self.cur_module,
+                                                    )),
+                                                });
+                                                self.cur_module = Arc::clone(target_mod);
+                                                self.process.ip = entry_ip;
+                                                true
+                                            }
+                                            None => false,
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !dispatched {
+                                // D1b auto-load hook. Module absent ->
+                                // signal a load (the scheduler, or the
+                                // apply_fun inline retry, resolves it on
+                                // the code path and re-runs this call: OTP
+                                // error_handler:undefined_function/3 ->
+                                // code:ensure_loaded/1). Module PRESENT but
+                                // the export is missing -> a genuine
+                                // catchable undef (OTP raises undef after a
+                                // successful ensure_loaded when the MFA is
+                                // not exported -- never an interpreter
+                                // fault / VM crash). S1.
+                                if !module_present {
+                                    let can_autoload = ctx.code_server.is_some();
+                                    return self.signal_autoload(
+                                        "CallExt",
+                                        target_module.clone(),
+                                        target_function.clone(),
+                                        dest_arity,
+                                        Term(Repr::Int(dest_arity as i64)),
+                                        can_autoload,
+                                    );
+                                }
+                                trace_dispatch(
+                                    "CallExt",
+                                    module_name,
+                                    func_name,
+                                    dest_arity,
+                                    DispatchOutcome::Undef,
+                                );
+                                return Err(InterpError::Exception(
+                                    Exception::undef_with_mfa_no_interner(
+                                        Term(Repr::Atom(target_module)),
+                                        Term(Repr::Atom(target_function)),
+                                        Term(Repr::Int(dest_arity as i64)),
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        // No self.proc_ctx (we are inside the recursive
+                        // dispatch_loop spawned by `apply_fun`). Fall
+                        // back to the module_table stashed on the
+                        // self.process at first dispatch_loop entry so
+                        // cross-module user-code calls inside fun
+                        // bodies still dispatch (G1d: supervisor's
+                        // `Start` fun calls gen_server:start_link/...).
+                        //
+                        // Static BIF table was already consulted by
+                        // the outer match arm above; this branch only
+                        // handles cross-module user code.
+                        let target_module = dest.module.clone();
+                        let target_function = dest.function.clone();
+                        let module_present = self
+                            .process
+                            .module_table
+                            .as_ref()
+                            .map(|mt| mt.contains_key(&dest.module))
+                            .unwrap_or(false);
+                        let dispatched = if let Some(mt) =
+                            self.process.module_table.as_ref().map(Arc::clone)
+                        {
+                            if let Some(target_mod) = mt.get(&dest.module).cloned() {
+                                let entry_label = target_mod
+                                    .functions
+                                    .iter()
+                                    .find(|f| f.name == dest.function && f.arity == dest.arity)
+                                    .map(|f| f.entry);
+                                if let Some(lbl) = entry_label {
+                                    if let Some(&entry_ip) = target_mod.label_offsets.get(&lbl) {
                                         trace_dispatch(
-                                            "CallFun",
-                                            &mod_name,
-                                            &fun_name,
-                                            *arity,
+                                            "CallExt",
+                                            module_name,
+                                            func_name,
+                                            dest_arity,
                                             DispatchOutcome::UserModule,
                                         );
                                         self.process.call_stack.push(ReturnFrame {
                                             return_ip: self.process.ip + 1,
                                             return_module: Some(Arc::clone(&self.cur_module)),
                                         });
-                                        self.cur_module = Arc::clone(target_mod);
-                                        self.process.ip = ip;
+                                        self.cur_module = target_mod;
+                                        self.process.ip = entry_ip;
                                         true
                                     } else {
                                         false
@@ -7958,113 +5801,992 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             false
                         };
                         if !dispatched {
-                            let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                            // D1b: this is the self.proc_ctx-absent dispatch
+                            // loop -- no code server is reachable here, so
+                            // no auto-load can be satisfied. (`apply_fun`
+                            // with a ctx threads it into the inner loop, so
+                            // a ctx-bearing closure body takes the ctx-path
+                            // above; this no-ctx arm is the standalone /
+                            // unit-test path.) Module absent -> undef;
+                            // module present but no export -> undef (S1).
+                            if !module_present {
+                                return self.signal_autoload(
+                                    "CallExt",
+                                    target_module.clone(),
+                                    target_function.clone(),
+                                    dest_arity,
+                                    Term(Repr::Int(dest_arity as i64)),
+                                    false,
+                                );
+                            }
+                            trace_dispatch(
+                                "CallExt",
+                                module_name,
+                                func_name,
+                                dest_arity,
+                                DispatchOutcome::Undef,
+                            );
+                            return Err(InterpError::Exception(
+                                Exception::undef_with_mfa_no_interner(
+                                    Term(Repr::Atom(target_module)),
+                                    Term(Repr::Atom(target_function)),
+                                    Term(Repr::Int(dest_arity as i64)),
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        } // close pdict-intercept else block
+        Ok(DispatchStep::Continue)
+    }
+
+    /// call_ext_only {arity, dest} -- tail external call (+ call_ext_last).
+    ///
+    /// Same BIF dispatch as call_ext but without pushing a return frame
+    /// (tail call). At v0.2, self.process-aware BIFs are checked as a fallback
+    /// when the main BIF table has no match.
+    /// Opcode helper for [`Instruction::CallExtOnly`] (extracted iter 42 Stage 2).
+    fn op_call_ext_only(
+        &mut self,
+        arity: &u32,
+        dest: &ExtFunc,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // Owned copies so traces and autoload-signal paths can refer
+        // to the MFA after a self.cur_module reassignment (which would
+        // otherwise invalidate borrows rooted in `dest`).
+        let module_name_owned = dest.module.atom().as_str().to_owned();
+        let func_name_owned = dest.function.atom().as_str().to_owned();
+        let module_name: &str = &module_name_owned;
+        let func_name: &str = &func_name_owned;
+        let dest_arity: u32 = dest.arity;
+        let arg_count = *arity as usize;
+        // erlang:hibernate/0 intercept (tail-call form). See the
+        // CallExt arm: OTP-28 /0 resumes normally to the caller with
+        // `ok`; park on receive at ip+1.
+        if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
+            self.process.x_regs[0] =
+                Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
+            return Ok(DispatchStep::Wait {
+                resume_ip: self.process.ip + 1,
+            });
+        }
+        // erlang:hibernate/3 intercept (tail-call form). The stack
+        // discard makes tail vs non-tail identical: see the CallExt arm.
+        if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
+            match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
+                HibernateSetup::Ready {
+                    entry_ip,
+                    module: target_mod,
+                    args,
+                } => {
+                    do_hibernate3(
+                        self.process,
+                        &mut self.cur_module,
+                        entry_ip,
+                        target_mod,
+                        &args,
+                    );
+                    return Ok(DispatchStep::Hibernate {
+                        resume_ip: self.process.ip,
+                        resume_args: args,
+                    });
+                }
+                HibernateSetup::Badarg => {
+                    return Err(InterpError::Exception(Exception::badarg_no_interner()));
+                }
+                HibernateSetup::SystemLimit => {
+                    return Err(InterpError::Exception(system_limit_exception()));
+                }
+                HibernateSetup::Undef {
+                    module: m,
+                    function: f,
+                    args,
+                } => {
+                    let args_list = vec_to_list_term(args);
+                    return Err(InterpError::Exception(
+                        Exception::undef_with_mfa_no_interner(
+                            Term(Repr::Atom(m)),
+                            Term(Repr::Atom(f)),
+                            args_list,
+                        ),
+                    ));
+                }
+            }
+        }
+        // Pdict intercept (tail-call path): same as CallExt but acts
+        // as a tail call (pop call stack / return if empty).
+        if module_name == "erlang"
+            && ((func_name == "get" && (dest.arity == 0 || dest.arity == 1))
+                || (func_name == "put" && dest.arity == 2)
+                || (func_name == "erase" && (dest.arity == 0 || dest.arity == 1))
+                || (func_name == "get_keys" && (dest.arity == 0 || dest.arity == 1)))
+        {
+            match (func_name, dest.arity) {
+                ("get", 0) => {
+                    self.process.x_regs[0] = self.process.pdict_to_list();
+                }
+                ("get", 1) => {
+                    let key = self.process.x_regs[0].clone();
+                    self.process.x_regs[0] = self.process.pdict_get(&key);
+                }
+                ("put", 2) => {
+                    let key = self.process.x_regs[0].clone();
+                    let val = self.process.x_regs[1].clone();
+                    self.process.x_regs[0] = self.process.pdict_put(key, val);
+                }
+                ("erase", 0) => {
+                    self.process.x_regs[0] = self.process.pdict_erase_all();
+                }
+                ("erase", 1) => {
+                    let key = self.process.x_regs[0].clone();
+                    self.process.x_regs[0] = self.process.pdict_erase(&key);
+                }
+                ("get_keys", 0) => {
+                    self.process.x_regs[0] = self.process.pdict_keys();
+                }
+                ("get_keys", 1) => {
+                    let val = self.process.x_regs[0].clone();
+                    self.process.x_regs[0] = self.process.pdict_keys_for_value(&val);
+                }
+                _ => unreachable!(),
+            }
+            // Tail: pop same as Return.
+            return Ok(self.tail_return_step());
+        } else if module_name == "erlang"
+            && func_name == "process_info"
+            && dest.arity == 2
+            && process_info_targets_self(&self.process.x_regs[0], &self.process.pid)
+            && let Some(reply) = process_info_self_exec_state(
+                &self.process.x_regs[1],
+                &self.cur_module,
+                self.process.ip,
+                &self.process.call_stack,
+            )
+        {
+            // erlang:process_info(self(), Key) intercept (tail-call path).
+            // See the CallExt arm for rationale. A.9.
+            self.process.x_regs[0] = reply;
+            // Tail: pop same as Return.
+            return Ok(self.tail_return_step());
+        } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
+            // erlang:apply/2 intercept (tail-call path). Shared
+            // validation + module resolution in `prepare_apply2_dispatch`;
+            // tail-call semantics here means no return frame is pushed.
+            // The closure body returns through the existing frame --
+            // back to the caller of the function that did
+            // `erlang:apply(F, [])` in tail position.
+            match prepare_apply2_dispatch(self.process, self.proc_ctx.as_deref(), &self.cur_module)
+            {
+                Ok(setup) => {
+                    trace_dispatch(
+                        "ApplyFunLast",
+                        &setup.closure_mod_name,
+                        &setup.closure_fun_name,
+                        setup.eff_arity,
+                        DispatchOutcome::UserModule,
+                    );
+                    self.cur_module = setup.target_module;
+                    self.process.ip = setup.entry_ip;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+        } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
+            // erlang:apply/3 intercept (tail-call path).
+            // Same as the CallExt version but uses the tail-call return mechanism.
+            let apply_m = self.process.x_regs[0].clone();
+            let apply_f = self.process.x_regs[1].clone();
+            let apply_a = self.process.x_regs[2].clone();
+            let m_idx = match &apply_m.0 {
+                Repr::Atom(idx) => idx.clone(),
+                _ => {
+                    let exc = Exception::badarg_no_interner();
+                    return Err(InterpError::Exception(exc));
+                }
+            };
+            let f_idx = match &apply_f.0 {
+                Repr::Atom(idx) => idx.clone(),
+                _ => {
+                    let exc = Exception::badarg_no_interner();
+                    return Err(InterpError::Exception(exc));
+                }
+            };
+            let mut expanded: Vec<Term> = Vec::new();
+            {
+                let mut cur_arg = &apply_a;
+                loop {
+                    match &cur_arg.0 {
+                        Repr::Nil => break,
+                        Repr::Cons(pair) => {
+                            expanded.push(pair.0.clone());
+                            cur_arg = &pair.1;
+                        }
+                        _ => {
+                            let exc = Exception::badarg_no_interner();
                             return Err(InterpError::Exception(exc));
                         }
                     }
-                } else {
-                    // Regular closure: intra-module dispatch.
-                    // Save self.cur_module so cross-module tail calls inside the
-                    // closure do not corrupt the caller's module context on return.
-                    self.process.call_stack.push(ReturnFrame {
-                        return_ip: self.process.ip + 1,
-                        return_module: Some(Arc::clone(&self.cur_module)),
-                    });
-                    let entry_ip = resolve_label(&self.cur_module, Label(closure.fun_label))?;
-                    self.process.ip = entry_ip;
                 }
             }
-
-            // ------------------------------------------------------------------
-            // call_fun2 {tag, arity, fun_reg} -- call fun with static annotation.
-            //
-            // Identical to call_fun at the interpreted level. The `tag` operand
-            // carries a Lambda or Atom annotation for the JIT; DREAM ignores it.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab i_call_fun2.
-            // ------------------------------------------------------------------
-            Instruction::CallFun2 { arity, fun_reg } => {
-                let arity_usize = *arity as usize;
-                let fun_term = eval_register(*fun_reg, self.process)?;
-                let closure = match &fun_term.0 {
-                    Repr::Fun(f) => f.as_ref().clone(),
-                    _ => {
-                        let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                        return Err(InterpError::Exception(exc));
-                    }
-                };
-                if closure.arity as usize != arity_usize {
-                    let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
-                        Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
-                    });
-                    let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
-                    return Err(InterpError::Exception(exc));
+            let eff_arity = expanded.len() as u32;
+            let target_mod_name = m_idx.atom().as_str().to_owned();
+            let target_fun_name = f_idx.atom().as_str().to_owned();
+            // D1b auto-load hook (apply/3 tail-call path): mirror of the
+            // CallExt arm. Must run BEFORE the destructive x_regs splat
+            // so the post-load re-run reads M/F/Args intact from
+            // x_regs[0..2].
+            let static_bif_ref =
+                self.bif_table
+                    .lookup(&target_mod_name, &target_fun_name, eff_arity);
+            let process_bif_ref = if static_bif_ref.is_none() {
+                self.proc_ctx.as_ref().and_then(|ctx| {
+                    ctx.process_bif_table
+                        .lookup(&target_mod_name, &target_fun_name, eff_arity)
+                })
+            } else {
+                None
+            };
+            // Two-source `target_module_present`: see the CallExt
+            // arm's comment. self.proc_ctx.module_table wins, with
+            // self.process.module_table as the self.proc_ctx-less fallback so
+            // Vm::call / fun-body dispatch see modules loaded before
+            // dispatch started.
+            let target_module_present = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.module_table.as_ref())
+                .map(|mt| mt.contains_key(&m_idx))
+                .unwrap_or(false)
+                || self
+                    .process
+                    .module_table
+                    .as_ref()
+                    .map(|mt| mt.contains_key(&m_idx))
+                    .unwrap_or(false);
+            if static_bif_ref.is_none() && process_bif_ref.is_none() && !target_module_present {
+                let can_autoload = self
+                    .proc_ctx
+                    .as_ref()
+                    .map(|ctx| ctx.code_server.is_some())
+                    .unwrap_or(false);
+                return self.signal_autoload(
+                    "CallExtOnlyApply3",
+                    m_idx.clone(),
+                    f_idx.clone(),
+                    eff_arity,
+                    apply_a.clone(),
+                    can_autoload,
+                );
+            }
+            let expanded_args = expanded.clone();
+            for (i, arg) in expanded.into_iter().enumerate() {
+                if i >= self.process.x_regs.len() {
+                    self.process.x_regs.resize(i + 1, Term(Repr::Nil));
                 }
-                // Bind captured env into X[arity..arity+num_free].
-                for (i, env_t) in closure.env.iter().enumerate() {
-                    self.process.x_regs[arity_usize + i] = env_t.clone();
-                }
-                // External fun (fun_label == u32::MAX): same precedence as CallFun
-                // -- native BIF wins over an auto-loaded stub body (Phase 0).
-                if closure.fun_label == u32::MAX {
-                    let mod_name = closure.module.atom().as_str().to_owned();
-                    let fun_name = closure.function.atom().as_str().to_owned();
-                    if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, *arity) {
-                        let args: Vec<Term> = (0..arity_usize)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        match self.bif_table.dispatch(bif_ref, &args) {
-                            Ok(result) => {
-                                self.process.x_regs[0] = result;
-                                self.process.ip += 1;
-                                if dreamvm_resources::async_bif::take_pending_trap() {
+                self.process.x_regs[i] = arg;
+            }
+            // BEAM-faithful precedence (Phase 0, task #71): native BIF
+            // wins over the auto-loaded `.beam` stub body, same as the
+            // call path. Tail-call form: BIFs return inline, so on
+            // success advance IP (the existing tail-return then pops
+            // the caller's frame normally on the NEXT instruction --
+            // but BIF-as-tail-call has nothing else to run in this
+            // function, so we tail_return! after the BIF). Mirrors the
+            // existing CallExtOnly BIF arm at line ~4157.
+            if let Some(bif_ref) = static_bif_ref {
+                trace_dispatch(
+                    "CallExtOnlyApply3",
+                    &target_mod_name,
+                    &target_fun_name,
+                    eff_arity,
+                    DispatchOutcome::Bif,
+                );
+                match self.bif_table.dispatch(bif_ref, &expanded_args) {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
+                        let trap = dreamvm_resources::async_bif::take_pending_trap();
+                        match self.process.call_stack.pop() {
+                            Some(frame) => {
+                                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                                    if trap {
+                                        return Err(InterpError::UnsupportedInstruction {
+                                            name: "trap_from_top_level_tail_call",
+                                        });
+                                    }
+                                    return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
+                                }
+                                self.process.ip = frame.return_ip;
+                                if let Some(cm) = frame.return_module {
+                                    self.cur_module = cm;
+                                }
+                                if trap {
                                     return Ok(DispatchStep::Trap {
                                         resume_ip: self.process.ip,
                                     });
                                 }
                             }
-                            Err(exc) => return Err(InterpError::Exception(exc)),
-                        }
-                    } else if let Some(idx) = self
-                        .proc_ctx
-                        .as_ref()
-                        .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, *arity))
-                    {
-                        let args: Vec<Term> = (0..arity_usize)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        let ctx = self.proc_ctx.as_mut().expect("checked above");
-                        match ctx.process_bif_table.dispatch(
-                            idx,
-                            &self.process.pid,
-                            &args,
-                            ctx.table,
-                        ) {
-                            Ok(result) => {
-                                self.process.x_regs[0] = result;
-                                self.process.ip += 1;
+                            None => {
+                                if trap {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "trap_from_top_level_tail_call",
+                                    });
+                                }
+                                return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
                             }
-                            Err(exc) => return Err(InterpError::Exception(exc)),
                         }
+                    }
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
+            } else if let Some(idx) = process_bif_ref {
+                trace_dispatch(
+                    "CallExtOnlyApply3",
+                    &target_mod_name,
+                    &target_fun_name,
+                    eff_arity,
+                    DispatchOutcome::ProcessBif,
+                );
+                let ctx = self.proc_ctx.as_mut().expect("checked above");
+                match ctx.process_bif_table.dispatch(
+                    idx,
+                    &self.process.pid,
+                    &expanded_args,
+                    ctx.table,
+                ) {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
                         ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                        return Ok(self.tail_return_step());
+                    }
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
+            } else {
+                // Not a native BIF: tail-call dispatch into the user
+                // module (swap self.cur_module; no new frame pushed). The
+                // autoload check above guarantees the module is loaded
+                // somewhere here; a `!dispatched` outcome means the
+                // module is present but the export is missing -- OTP
+                // raises `error:undef` (S1 parity with CallExt). Same
+                // two-source lookup as the call-path arm.
+                let target_mod: Option<Arc<DreamModule>> = self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.module_table.as_ref())
+                    .and_then(|mt| mt.get(&m_idx).cloned())
+                    .or_else(|| {
+                        self.process
+                            .module_table
+                            .as_ref()
+                            .and_then(|mt| mt.get(&m_idx).cloned())
+                    });
+                let dispatched = if let Some(target_mod) = target_mod {
+                    let entry_lbl = target_mod
+                        .functions
+                        .iter()
+                        .find(|f| f.name == f_idx && f.arity == eff_arity)
+                        .map(|f| f.entry);
+                    if let Some(lbl) = entry_lbl
+                        && let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
+                    {
+                        trace_dispatch(
+                            "CallExtOnlyApply3",
+                            &target_mod_name,
+                            &target_fun_name,
+                            eff_arity,
+                            DispatchOutcome::UserModule,
+                        );
+                        self.cur_module = target_mod;
+                        self.process.ip = entry_ip;
+                        true
                     } else {
-                        let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
-                            if let Some(ref mt) = ctx.module_table {
-                                if let Some(target_mod) = mt.get(&closure.module) {
-                                    let entry = target_mod
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !dispatched {
+                    // Synthesise the missing-MFA top frame -- see the
+                    // call-path arm for the rationale (`call_h` etc).
+                    return Err(InterpError::Exception(
+                        Exception::undef_with_mfa_no_interner(
+                            apply_m.clone(),
+                            apply_f.clone(),
+                            apply_a.clone(),
+                        ),
+                    ));
+                }
+            }
+        } else if module_name == "application_controller"
+            && let Some(ac_result) = self.proc_ctx.as_mut().and_then(|ctx| {
+                dispatch_application_controller(self.process, ctx, func_name, dest.arity)
+            })
+        {
+            // application_controller:* interception (B1, tail-call path).
+            // See the call-path arm for the rationale; the difference here
+            // is the tail-return (pop the current frame, no new frame).
+            trace_dispatch(
+                "CallExtOnly",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            match ac_result {
+                AcOutcome::Value(result) => {
+                    self.process.x_regs[0] = result;
+                    return Ok(self.tail_return_step());
+                }
+                AcOutcome::Raise(exc) => {
+                    return Err(InterpError::Exception(exc));
+                }
+                AcOutcome::Redirect {
+                    module: redir_mod,
+                    entry_ip,
+                    args,
+                } => {
+                    // B1b tail-call: jump into dreamvm_app_master:boot/4
+                    // WITHOUT pushing a frame (the caller tail-called
+                    // start_application/2, so boot/4 returns directly to
+                    // start_application's caller).
+                    load_redirect_args(self.process, &args);
+                    self.cur_module = redir_mod;
+                    self.process.ip = entry_ip;
+                }
+            }
+        } else if module_name == "code"
+            && let Some(code_result) = self.proc_ctx.as_mut().and_then(|ctx| {
+                dispatch_code_bif(self.process, ctx, func_name, dest.arity, self.bif_table)
+            })
+        {
+            // code:* interception (D1b, tail-call path). See the CallExt
+            // arm; the difference is the tail-return (pop the frame, no
+            // new frame).
+            trace_dispatch(
+                "CallExtOnly",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            match code_result {
+                Ok(result) => {
+                    self.process.x_regs[0] = result;
+                    return Ok(self.tail_return_step());
+                }
+                Err(exc) => {
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+        } else if module_name == "init"
+            && let Some(init_result) = self
+                .proc_ctx
+                .as_mut()
+                .and_then(|ctx| dispatch_init(self.process, ctx, func_name, dest.arity))
+        {
+            // init:* interception (iter 18, tail-call path). See the
+            // CallExt arm; the difference is the tail-return.
+            trace_dispatch(
+                "CallExtOnly",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            self.process.x_regs[0] = init_result;
+            return Ok(self.tail_return_step());
+        } else if module_name == "erl_prim_loader"
+            && let Some(epl_result) = ({
+                let args: Vec<Term> = (0..dest.arity as usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                self.proc_ctx.as_mut().and_then(|ctx| {
+                    dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, dest.arity)
+                })
+            })
+        {
+            // erl_prim_loader:* interception (iter 34, tail-call path).
+            // See the CallExt arm.
+            trace_dispatch(
+                "CallExtOnly",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            self.process.x_regs[0] = epl_result;
+            return Ok(self.tail_return_step());
+        } else if (module_name == "erlang" || module_name == "erts_internal")
+            && let Some(rt_result) = self.proc_ctx.as_mut().and_then(|ctx| {
+                let args: Vec<Term> = (0..dest.arity as usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                dispatch_runtime_bif(
+                    module_name,
+                    func_name,
+                    dest.arity,
+                    &args,
+                    ctx,
+                    self.bif_table,
+                )
+            })
+        {
+            // erlang:* / erts_internal:* runtime interception,
+            // tail-call path (v0.5 Phase 2 batch 2+5). See CallExt.
+            trace_dispatch(
+                "CallExtOnly",
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            match rt_result {
+                Ok(result) => {
+                    self.process.x_regs[0] = result;
+                    return Ok(self.tail_return_step());
+                }
+                Err(exc) => {
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+        } else {
+            match self.bif_table.lookup(module_name, func_name, dest_arity) {
+                Some(bif_ref) => {
+                    trace_dispatch(
+                        "CallExtOnly",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Bif,
+                    );
+                    let args: Vec<Term> = (0..arg_count)
+                        .map(|i| self.process.x_regs[i].clone())
+                        .collect();
+                    // K3: charge the BIF's declared reduction cost (see the
+                    // CallExt arm). OTP charges BIF reductions on both the
+                    // call and tail-call forms.
+                    let bif_cost = self
+                        .bif_table
+                        .entry_view(bif_ref)
+                        .map(|v| v.cost)
+                        .unwrap_or(0);
+                    let scaled_cost = bif_cost
+                        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                        .unwrap_or(0);
+                    self.process.charge_reductions(scaled_cost);
+                    match self.bif_table.dispatch(bif_ref, &args) {
+                        Ok(result) => {
+                            self.process.x_regs[0] = result;
+                            // A.3 yield/0 hookup (tail-call form): zero the
+                            // reduction counter so the next reduction-boundary
+                            // check yields the slot. See the CallExt arm for
+                            // the full rationale (OTP `bif.c` `yield_0`).
+                            if module_name == "erlang" && func_name == "yield" && dest.arity == 0 {
+                                self.process.fcalls = 0;
+                            }
+                            // K1 trap check (tail-call form). A trapping
+                            // blocking BIF set the trap-intent flag; the
+                            // `result` above is a placeholder. A tail call
+                            // has no follow-on instruction in this frame --
+                            // on resume it returns to the *caller*. So pop
+                            // the return frame (as a normal tail-call would),
+                            // then surface `Trapped` with the caller's resume
+                            // IP. The scheduler writes the real BIF result
+                            // into X[0] before resuming, so the caller
+                            // observes the value the tail call produced.
+                            let trap = dreamvm_resources::async_bif::take_pending_trap();
+                            match self.process.call_stack.pop() {
+                                Some(frame) => {
+                                    // apply_fun barrier: a closure body whose
+                                    // final action is a tail BIF call pops the
+                                    // sentinel here -> return the result to
+                                    // apply_fun, never load the sentinel IP. A
+                                    // trap under the sentinel has no caller
+                                    // frame to resume into (same shape as the
+                                    // top-level-tail-call trap below).
+                                    if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                                        if trap {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "trap_from_top_level_tail_call",
+                                            });
+                                        }
+                                        return Ok(DispatchStep::Halt(
+                                            self.process.x_regs[0].clone(),
+                                        ));
+                                    }
+                                    if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
+                                        eprintln!(
+                                            "dreamvm-tail-return pid={} bif={}:{}/{} from={} to_ip={} to_mod={:?}",
+                                            self.process.pid.0.id(),
+                                            module_name,
+                                            func_name,
+                                            dest.arity,
+                                            self.cur_module.name.atom().as_str(),
+                                            frame.return_ip,
+                                            frame
+                                                .return_module
+                                                .as_ref()
+                                                .map(|m| m.name.atom().as_str()),
+                                        );
+                                    }
+                                    self.process.ip = frame.return_ip;
+                                    if let Some(cm) = frame.return_module {
+                                        self.cur_module = cm;
+                                    }
+                                    if trap {
+                                        return Ok(DispatchStep::Trap {
+                                            resume_ip: self.process.ip,
+                                        });
+                                    }
+                                }
+                                None => {
+                                    // Empty call stack: the trapping BIF is
+                                    // the self.process's entire body (a top-level
+                                    // `gen_tcp:accept(L)` with nothing after
+                                    // it). There is no caller frame to resume
+                                    // into. This shape does not occur on the
+                                    // acceptance path -- real acceptor loops
+                                    // call the blocking BIF from inside a
+                                    // function body (the CallExt arm), not as
+                                    // a bare top-level tail call -- so rather
+                                    // than fabricate a synthetic continuation,
+                                    // fail fast per resilience.md. A future
+                                    // need can add a top-level resume frame.
+                                    if trap {
+                                        return Err(InterpError::UnsupportedInstruction {
+                                            name: "trap_from_top_level_tail_call",
+                                        });
+                                    }
+                                    return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
+                                }
+                            }
+                        }
+                        Err(exc) => {
+                            return Err(InterpError::Exception(exc));
+                        }
+                    }
+                }
+                None => {
+                    // Fallback 1: self.process-aware BIF table (spawn, send, self, ...).
+                    if let Some(ctx) = self.proc_ctx.as_mut() {
+                        if let Some(idx) =
+                            ctx.process_bif_table
+                                .lookup(module_name, func_name, dest.arity)
+                        {
+                            let args: Vec<Term> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            match ctx.process_bif_table.dispatch(
+                                idx,
+                                &self.process.pid,
+                                &args,
+                                ctx.table,
+                            ) {
+                                Ok(result) => {
+                                    self.process.x_regs[0] = result;
+                                    // Tail: pop same as Return. Must honour
+                                    // APPLY_FUN_RETURN_SENTINEL -- a closure
+                                    // body whose final action is a tail
+                                    // self.process-BIF call (e.g. `fun(M) -> ets:insert(...) end`
+                                    // in code_server:init/3's pre_loaded
+                                    // foreach) pops the sentinel here.
+                                    // Loading sentinel as `self.process.ip` would
+                                    // surface as `InstructionPointerOutOfRange`
+                                    // (the iter-36 wedge surface).
+                                    match self.process.call_stack.pop() {
+                                        Some(frame)
+                                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
+                                        {
+                                            ctx.signal_wakeups
+                                                .extend(ctx.table.take_pending_wakeups());
+                                            return Ok(DispatchStep::Halt(
+                                                self.process.x_regs[0].clone(),
+                                            ));
+                                        }
+                                        Some(frame) => {
+                                            self.process.ip = frame.return_ip;
+                                            if let Some(cm) = frame.return_module {
+                                                self.cur_module = cm;
+                                            }
+                                        }
+                                        None => {
+                                            // Drain before returning.
+                                            ctx.signal_wakeups
+                                                .extend(ctx.table.take_pending_wakeups());
+                                            return Ok(DispatchStep::Halt(
+                                                self.process.x_regs[0].clone(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(exc) => {
+                                    return Err(InterpError::Exception(exc));
+                                }
+                            }
+                            // Drain signal wakeups stashed by BIF shims
+                            // into the ctx-level vec (tail-call path).
+                            ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                        } else if let Some(idx) = ctx
+                            .lists_ho_bif_table
+                            .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                        {
+                            // Fallback 2a: higher-order lists BIF (tail, A4).
+                            let args: Vec<Term> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            let table: &ListsHoBifTable =
+                                ctx.lists_ho_bif_table.expect("lookup matched");
+                            let result = table.dispatch::<ProcessImpl<P>>(
+                                idx,
+                                self.process,
+                                Some(ctx),
+                                &args,
+                            );
+                            match result {
+                                Ok(result) => {
+                                    self.process.x_regs[0] = result;
+                                    return Ok(self.tail_return_step());
+                                }
+                                Err(exc) => {
+                                    return Err(InterpError::Exception(exc));
+                                }
+                            }
+                        } else if let Some(idx) = ctx
+                            .maps_ho_bif_table
+                            .and_then(|t| t.lookup(module_name, func_name, dest.arity))
+                        {
+                            // Fallback 2b: higher-order maps BIF (tail, A4).
+                            let args: Vec<Term> = (0..arg_count)
+                                .map(|i| self.process.x_regs[i].clone())
+                                .collect();
+                            let table: &MapsHoBifTable =
+                                ctx.maps_ho_bif_table.expect("lookup matched");
+                            let result = table.dispatch::<ProcessImpl<P>>(
+                                idx,
+                                self.process,
+                                Some(ctx),
+                                &args,
+                            );
+                            match result {
+                                Ok(result) => {
+                                    self.process.x_regs[0] = result;
+                                    return Ok(self.tail_return_step());
+                                }
+                                Err(exc) => {
+                                    return Err(InterpError::Exception(exc));
+                                }
+                            }
+                        } else if module_name == "ets" {
+                            // Fallback 2c: ETS BIF table (tail, A5).
+                            let ets_idx = ctx
+                                .ets_bif_table
+                                .and_then(|t| t.lookup(func_name, dest.arity));
+                            if let Some(ets_idx) = ets_idx {
+                                if let Some(ets) = ctx.ets_registry.as_mut() {
+                                    let args: Vec<Term> = (0..arg_count)
+                                        .map(|i| self.process.x_regs[i].clone())
+                                        .collect();
+                                    let caller_erl = self.process.pid.inner().clone();
+                                    match ctx.ets_bif_table.unwrap().dispatch(
+                                        ets_idx,
+                                        &caller_erl,
+                                        &args,
+                                        ets,
+                                    ) {
+                                        Ok(result) => {
+                                            self.process.x_regs[0] = result;
+                                            // Tail: pop same as Return.
+                                            // Sentinel-aware (see the
+                                            // process_bif arm above).
+                                            return Ok(self.tail_return_step());
+                                        }
+                                        Err(exc) => {
+                                            return Err(InterpError::Exception(exc));
+                                        }
+                                    }
+                                } else {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "call_ext_only",
+                                    });
+                                }
+                            } else {
+                                // Fallback 2d: ETS HO-BIF table (tail, A5:
+                                // ets:foldl/3, ets:foldr/3). Snapshot the table
+                                // while holding the registry borrow, release it,
+                                // then fold with the full ctx so the fun can
+                                // reach ETS/spawn/send. See the CallExt arm for
+                                // the OTP snapshot-semantics rationale.
+                                let ho_idx = ctx
+                                    .ets_ho_bif_table
+                                    .and_then(|t| t.lookup(func_name, dest.arity));
+                                if let Some(ho_idx) = ho_idx {
+                                    let ho_table = ctx.ets_ho_bif_table.unwrap();
+                                    let args: Vec<Term> = (0..arg_count)
+                                        .map(|i| self.process.x_regs[i].clone())
+                                        .collect();
+                                    let caller_erl = self.process.pid.inner().clone();
+                                    let snapshot = match ctx.ets_registry.as_mut() {
+                                        Some(ets) => {
+                                            let kind = ho_table.kind(ho_idx);
+                                            let tid = &args[2];
+                                            match kind {
+                                                dreamvm_ets::FoldKind::Left => {
+                                                    ets.snapshot_foldl(tid, &caller_erl)
+                                                }
+                                                dreamvm_ets::FoldKind::Right => {
+                                                    ets.snapshot_foldr(tid, &caller_erl)
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "call_ext_only",
+                                            });
+                                        }
+                                    };
+                                    let result = match snapshot {
+                                        Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
+                                            self.process,
+                                            Some(ctx),
+                                            &args,
+                                            objects,
+                                        ),
+                                        Err(e) => Err(e.into_exception()),
+                                    };
+                                    match result {
+                                        Ok(result) => {
+                                            self.process.x_regs[0] = result;
+                                            // Tail: pop same as Return.
+                                            // Sentinel-aware (see the
+                                            // process_bif arm above).
+                                            return Ok(self.tail_return_step());
+                                        }
+                                        Err(exc) => {
+                                            return Err(InterpError::Exception(exc));
+                                        }
+                                    }
+                                } else {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "call_ext_only",
+                                    });
+                                }
+                            }
+                        } else {
+                            // Fallback 3: cross-module user-code dispatch via
+                            // module_table (G1b). Tail-call variant: no new
+                            // return frame is pushed; just switch self.cur_module.
+                            // Clone the target atom up front -- see the non-tail
+                            // CallExt arm for the borrow rationale (D1b).
+                            let target_module = dest.module.clone();
+                            let target_function = dest.function.clone();
+                            let module_present = ctx
+                                .module_table
+                                .as_ref()
+                                .map(|mt| mt.contains_key(&dest.module))
+                                .unwrap_or(false);
+                            let dispatched = if let Some(ref mt) = ctx.module_table {
+                                if let Some(target_mod) = mt.get(&dest.module) {
+                                    let entry_label = target_mod
                                         .functions
                                         .iter()
-                                        .find(|f| f.name == closure.function && f.arity == *arity)
-                                        .and_then(|f| {
-                                            target_mod.label_offsets.get(&f.entry).copied()
-                                        });
-                                    if let Some(ip) = entry {
-                                        self.process.call_stack.push(ReturnFrame {
-                                            return_ip: self.process.ip + 1,
-                                            return_module: Some(Arc::clone(&self.cur_module)),
-                                        });
-                                        self.cur_module = Arc::clone(target_mod);
-                                        self.process.ip = ip;
+                                        .find(|f| f.name == dest.function && f.arity == dest.arity)
+                                        .map(|f| f.entry);
+                                    if let Some(lbl) = entry_label {
+                                        match target_mod.label_offsets.get(&lbl) {
+                                            Some(&entry_ip) => {
+                                                trace_dispatch(
+                                                    "CallExtOnly",
+                                                    module_name,
+                                                    func_name,
+                                                    dest_arity,
+                                                    DispatchOutcome::UserModule,
+                                                );
+                                                // Tail call: swap self.cur_module without
+                                                // touching the call stack (the existing
+                                                // return frame already points back to the
+                                                // right place).
+                                                self.cur_module = Arc::clone(target_mod);
+                                                self.process.ip = entry_ip;
+                                                true
+                                            }
+                                            None => false,
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !dispatched {
+                                // D1b auto-load hook (tail-call). resume_ip
+                                // is this CallExtOnly so the load + re-run
+                                // re-executes the tail call. Module present
+                                // but no export -> catchable undef (S1).
+                                if !module_present {
+                                    let can_autoload = ctx.code_server.is_some();
+                                    return self.signal_autoload(
+                                        "CallExtOnly",
+                                        target_module.clone(),
+                                        target_function.clone(),
+                                        dest_arity,
+                                        Term(Repr::Int(dest_arity as i64)),
+                                        can_autoload,
+                                    );
+                                }
+                                trace_dispatch(
+                                    "CallExtOnly",
+                                    module_name,
+                                    func_name,
+                                    dest_arity,
+                                    DispatchOutcome::Undef,
+                                );
+                                return Err(InterpError::Exception(
+                                    Exception::undef_with_mfa_no_interner(
+                                        Term(Repr::Atom(target_module)),
+                                        Term(Repr::Atom(target_function)),
+                                        Term(Repr::Int(dest_arity as i64)),
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        // No self.proc_ctx: recursive dispatch_loop spawned
+                        // by `apply_fun`. Fall back to `self.process.module_table`
+                        // for cross-module tail dispatch so a fun body
+                        // can tail-call user code in another module.
+                        let target_module = dest.module.clone();
+                        let target_function = dest.function.clone();
+                        let module_present = self
+                            .process
+                            .module_table
+                            .as_ref()
+                            .map(|mt| mt.contains_key(&dest.module))
+                            .unwrap_or(false);
+                        let dispatched = if let Some(mt) =
+                            self.process.module_table.as_ref().map(Arc::clone)
+                        {
+                            if let Some(target_mod) = mt.get(&dest.module).cloned() {
+                                let entry_label = target_mod
+                                    .functions
+                                    .iter()
+                                    .find(|f| f.name == dest.function && f.arity == dest.arity)
+                                    .map(|f| f.entry);
+                                if let Some(lbl) = entry_label {
+                                    if let Some(&entry_ip) = target_mod.label_offsets.get(&lbl) {
+                                        trace_dispatch(
+                                            "CallExtOnly",
+                                            module_name,
+                                            func_name,
+                                            dest_arity,
+                                            DispatchOutcome::UserModule,
+                                        );
+                                        // Tail call: NO return frame push.
+                                        self.cur_module = target_mod;
+                                        self.process.ip = entry_ip;
                                         true
                                     } else {
                                         false
@@ -8079,190 +6801,2045 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             false
                         };
                         if !dispatched {
-                            let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                            return Err(InterpError::Exception(exc));
+                            // D1b: self.proc_ctx-absent (standalone / unit-test)
+                            // tail call -- no code server reachable, so no
+                            // auto-load. Absent or no-export both -> undef.
+                            if !module_present {
+                                return self.signal_autoload(
+                                    "CallExtOnly",
+                                    target_module.clone(),
+                                    target_function.clone(),
+                                    dest_arity,
+                                    Term(Repr::Int(dest_arity as i64)),
+                                    false,
+                                );
+                            }
+                            trace_dispatch(
+                                "CallExtOnly",
+                                module_name,
+                                func_name,
+                                dest_arity,
+                                DispatchOutcome::Undef,
+                            );
+                            return Err(InterpError::Exception(
+                                Exception::undef_with_mfa_no_interner(
+                                    Term(Repr::Atom(target_module)),
+                                    Term(Repr::Atom(target_function)),
+                                    Term(Repr::Int(dest_arity as i64)),
+                                ),
+                            ));
                         }
                     }
-                } else {
-                    // Regular closure: intra-module dispatch.
-                    self.process.call_stack.push(ReturnFrame {
-                        return_ip: self.process.ip + 1,
-                        return_module: Some(Arc::clone(&self.cur_module)),
-                    });
-                    let entry_ip = resolve_label(&self.cur_module, Label(closure.fun_label))?;
-                    self.process.ip = entry_ip;
                 }
             }
+        } // close pdict-intercept else block
+        Ok(DispatchStep::Continue)
+    }
 
-            // ------------------------------------------------------------------
-            // apply {arity} -- call M:F(args) where M=X[arity], F=X[arity+1].
+    /// allocate {stack_need, live}
+    /// Opcode helper for [`Instruction::Allocate`] (extracted iter 42 Stage 2).
+    fn op_allocate(
+        &mut self,
+        stack_need: &u16,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // `live` is unused at v0.1. At v0.2 it will be wired for GC
+        // root-set pruning: only X[0..live] need to be traced after
+        // the allocation point. The field is carried in the IR so the
+        // v0.2 GC integration can read it without an IR change.
+        for _ in 0..*stack_need {
+            self.process.y_stack.push(Term(Repr::Nil));
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// deallocate {n}
+    /// Opcode helper for [`Instruction::Deallocate`] (extracted iter 42 Stage 2).
+    fn op_deallocate(
+        &mut self,
+        n: &u16,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let new_len = self.process.y_stack.len().saturating_sub(*n as usize);
+        self.process.y_stack.truncate(new_len);
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_eq_exact {fail, a, b}
+    /// Opcode helper for [`Instruction::IsEqExact`] (extracted iter 42 Stage 2).
+    fn op_is_eq_exact(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_eq_exact(self.process, &self.cur_module, *fail, a, b)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_ge {fail, a, b}
+    /// Opcode helper for [`Instruction::IsGe`] (extracted iter 42 Stage 2).
+    fn op_is_ge(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_ge(self.process, &self.cur_module, *fail, a, b)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_lt {fail, a, b} -- branch to fail if a >= b.
+    /// Opcode helper for [`Instruction::IsLt`] (extracted iter 42 Stage 2).
+    fn op_is_lt(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_lt(self.process, &self.cur_module, *fail, a, b)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_integer {fail, src}
+    /// Opcode helper for [`Instruction::IsInteger`] (extracted iter 42 Stage 2).
+    fn op_is_integer(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_integer(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_atom {fail, src}
+    /// Opcode helper for [`Instruction::IsAtom`] (extracted iter 42 Stage 2).
+    fn op_is_atom(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_atom(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// gc_bif2 {fail, live, bif, a, b, dst}
+    /// Opcode helper for [`Instruction::GcBif2`] (extracted iter 42 Stage 2).
+    fn op_gc_bif2(
+        &mut self,
+        fail: &Label,
+        bif: &BifRef,
+        a: &Operand,
+        b: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let av = eval_operand(a, self.process)?;
+        let bv = eval_operand(b, self.process)?;
+        match self.bif_table.dispatch(*bif, &[av, bv]) {
+            Ok(result) => {
+                store_register(*dst, result, self.process)?;
+                self.process.ip += 1;
+            }
+            Err(_) if *fail != Label::NO_FAIL => {
+                self.process.ip = resolve_label(&self.cur_module, *fail)?;
+            }
+            Err(exc) => {
+                return Err(InterpError::Exception(exc));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// gc_bif1 {fail, live, bif, a, dst}
+    /// Opcode helper for [`Instruction::GcBif1`] (extracted iter 42 Stage 2).
+    fn op_gc_bif1(
+        &mut self,
+        fail: &Label,
+        bif: &BifRef,
+        a: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let av = eval_operand(a, self.process)?;
+        match self.bif_table.dispatch(*bif, &[av]) {
+            Ok(result) => {
+                store_register(*dst, result, self.process)?;
+                self.process.ip += 1;
+            }
+            Err(_) if *fail != Label::NO_FAIL => {
+                self.process.ip = resolve_label(&self.cur_module, *fail)?;
+            }
+            Err(exc) => {
+                return Err(InterpError::Exception(exc));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bif2 {fail, bif, a, b, dst} -- non-GC form; identical dispatch.
+    /// Opcode helper for [`Instruction::Bif2`] (extracted iter 42 Stage 2).
+    fn op_bif2(
+        &mut self,
+        fail: &Label,
+        bif: &BifRef,
+        a: &Operand,
+        b: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let av = eval_operand(a, self.process)?;
+        let bv = eval_operand(b, self.process)?;
+        match self.bif_table.dispatch(*bif, &[av, bv]) {
+            Ok(result) => {
+                store_register(*dst, result, self.process)?;
+                self.process.ip += 1;
+            }
+            Err(_) if *fail != Label::NO_FAIL => {
+                self.process.ip = resolve_label(&self.cur_module, *fail)?;
+            }
+            Err(exc) => {
+                return Err(InterpError::Exception(exc));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bif1 {fail, bif, a, dst} -- non-GC 1-arg form.
+    /// Opcode helper for [`Instruction::Bif1`] (extracted iter 42 Stage 2).
+    fn op_bif1(
+        &mut self,
+        fail: &Label,
+        bif: &BifRef,
+        a: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let av = eval_operand(a, self.process)?;
+        match self.bif_table.dispatch(*bif, &[av]) {
+            Ok(result) => {
+                store_register(*dst, result, self.process)?;
+                self.process.ip += 1;
+            }
+            Err(_) if *fail != Label::NO_FAIL => {
+                self.process.ip = resolve_label(&self.cur_module, *fail)?;
+            }
+            Err(exc) => {
+                return Err(InterpError::Exception(exc));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Float-arithmetic family (v0.5 A3).
+    ///
+    /// BEAM evaluates float expressions in a separate float-register
+    /// bank (`self.process.fr_regs`). `fconv` coerces a term into a float
+    /// register; `fmove` boxes/unboxes between the bank and the X/Y
+    /// files; `fadd`/`fsub`/`fmul`/`fdiv`/`fnegate` operate FR-to-FR.
+    ///
+    /// The FP-exception model is per-operation: each arithmetic op
+    /// checks the result with `is_finite()` and raises `error:badarith`
+    /// (NOT an IEEE inf/NaN) on overflow or division-by-zero. This
+    /// matches OTP's inline `erts_isfinite` check in `FLOAT_OP`
+    /// (`float_instrs.tab`). The deprecated `fclearerror`/`fcheckerror`
+    /// bracket is not emitted by the OTP 24+ compiler, so DREAM does
+    /// not implement it.
+    /// ------------------------------------------------------------------
+    ///
+    /// fconv {src, dst} -- term (int/float) -> float register; badarith
+    /// on a non-number. OTP: `float_instrs.tab` `fconv`.
+    /// Opcode helper for [`Instruction::Fconv`] (extracted iter 42 Stage 2).
+    fn op_fconv(
+        &mut self,
+        src: &Operand,
+        dst: &FReg,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        match float_of_term(&v) {
+            Some(d) => {
+                write_freg(self.process, *dst, d);
+                self.process.ip += 1;
+            }
+            None => {
+                let exc = Exception::badarith_no_interner();
+                return Err(InterpError::Exception(exc));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// fmove (fload direction) -- float literal / float-holding register
+    /// -> float register. No coercion or error check (the compiler only
+    /// emits this for known-float operands). OTP: `float_instrs.tab`
+    /// `fload`.
+    /// Opcode helper for [`Instruction::FmoveToFReg`] (extracted iter 42 Stage 2).
+    fn op_fmove_to_f_reg(
+        &mut self,
+        src: &Operand,
+        dst: &FReg,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        match v.0 {
+            Repr::Float(d) => {
+                write_freg(self.process, *dst, d);
+                self.process.ip += 1;
+            }
+            // A non-float here is a miscompile rather than a runtime
+            // badarith, but degrade gracefully (resilience.md: a typed
+            // error beats a wrong silent result on user bytecode).
+            _ => {
+                let exc = Exception::badarith_no_interner();
+                return Err(InterpError::Exception(exc));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// fmove (fstore direction) -- float register -> X/Y register,
+    /// boxing the double as a `Repr::Float` term. OTP: `float_instrs.tab`
+    /// `fstore`.
+    /// Opcode helper for [`Instruction::FmoveFromFReg`] (extracted iter 42 Stage 2).
+    fn op_fmove_from_f_reg(
+        &mut self,
+        src: &FReg,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let d = read_freg(self.process, *src);
+        store_register(*dst, Term(Repr::Float(d)), self.process)?;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// fadd / fsub / fmul / fdiv -- FR op FR -> FR, with the per-op
+    /// finite check raising badarith. OTP: `float_instrs.tab`
+    /// `i_fadd`/`i_fsub`/`i_fmul`/`i_fdiv` -> `FLOAT_OP`.
+    /// Opcode helper for [`Instruction::Fadd`] (extracted iter 42 Stage 2).
+    fn op_fadd(
+        &mut self,
+        a: &FReg,
+        b: &FReg,
+        dst: &FReg,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let r = read_freg(self.process, *a) + read_freg(self.process, *b);
+        self.float_op_result(*dst, r)
+    }
+
+    /// Opcode helper for [`Instruction::Fsub`] (extracted iter 42 Stage 2).
+    fn op_fsub(
+        &mut self,
+        a: &FReg,
+        b: &FReg,
+        dst: &FReg,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let r = read_freg(self.process, *a) - read_freg(self.process, *b);
+        self.float_op_result(*dst, r)
+    }
+
+    /// Opcode helper for [`Instruction::Fmul`] (extracted iter 42 Stage 2).
+    fn op_fmul(
+        &mut self,
+        a: &FReg,
+        b: &FReg,
+        dst: &FReg,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let r = read_freg(self.process, *a) * read_freg(self.process, *b);
+        self.float_op_result(*dst, r)
+    }
+
+    /// Opcode helper for [`Instruction::Fdiv`] (extracted iter 42 Stage 2).
+    fn op_fdiv(
+        &mut self,
+        a: &FReg,
+        b: &FReg,
+        dst: &FReg,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let r = read_freg(self.process, *a) / read_freg(self.process, *b);
+        self.float_op_result(*dst, r)
+    }
+
+    /// fnegate -- FR -> FR. OTP does no finite check (negating a finite
+    /// float is always finite); DREAM matches.
+    /// OTP: `float_instrs.tab` `i_fnegate`.
+    /// Opcode helper for [`Instruction::Fnegate`] (extracted iter 42 Stage 2).
+    fn op_fnegate(
+        &mut self,
+        src: &FReg,
+        dst: &FReg,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let r = -read_freg(self.process, *src);
+        write_freg(self.process, *dst, r);
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bif0 {dest, dst} -- inline 0-arity BIF (no fail label).
+    ///
+    /// Used for BIFs like erlang:self/0 that have no arguments and
+    /// never fail. Dispatches against BifTable then ProcessBifTable
+    /// (same fallback chain as CallExt). The result goes into `dst`;
+    /// no call-stack manipulation because this is an inline BIF, not
+    /// a function call.
+    /// Opcode helper for [`Instruction::Bif0`] (extracted iter 42 Stage 2).
+    fn op_bif0(
+        &mut self,
+        dest: &ExtFunc,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let module_name = dest.module.atom().as_str();
+        let func_name = dest.function.atom().as_str();
+        // Try pure BIF table first.
+        if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, 0) {
+            let result = self
+                .bif_table
+                .dispatch(bif_ref, &[])
+                .map_err(InterpError::Exception)?;
+            store_register(*dst, result, self.process)?;
+            self.process.ip += 1;
+        } else if let Some(ctx) = self.proc_ctx.as_mut() {
+            // Process-aware BIF fallback (e.g. erlang:self/0).
+            if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, 0) {
+                let result = ctx
+                    .process_bif_table
+                    .dispatch(idx, &self.process.pid, &[], ctx.table)
+                    .map_err(InterpError::Exception)?;
+                store_register(*dst, result, self.process)?;
+                self.process.ip += 1;
+            } else {
+                return Err(InterpError::UnsupportedInstruction { name: "bif0" });
+            }
+        } else {
+            return Err(InterpError::UnsupportedInstruction { name: "bif0" });
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// select_val {src, fail, cases}
+    /// Opcode helper for [`Instruction::SelectVal`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_select_val(
+        &mut self,
+        src: &Operand,
+        fail: &Label,
+        cases: &Vec<(Term, Label)>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        let target = cases
+            .iter()
+            .find(|(case_val, _)| *case_val == v)
+            .map(|(_, label)| *label)
+            .unwrap_or(*fail);
+        self.process.ip = resolve_label(&self.cur_module, target)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// put_list {head, tail, dst} -- build [head | tail]
+    /// Opcode helper for [`Instruction::PutList`] (extracted iter 42 Stage 2).
+    fn op_put_list(
+        &mut self,
+        head: &Operand,
+        tail: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::data::put_list(self.process, head, tail, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// put_tuple {dst, elements} -- build a tuple
+    /// Opcode helper for [`Instruction::PutTuple`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_put_tuple(
+        &mut self,
+        dst: &Register,
+        elements: &Vec<Operand>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::data::put_tuple(self.process, *dst, elements)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// get_tuple_element {src, index, dst}
+    /// Opcode helper for [`Instruction::GetTupleElement`] (extracted iter 42 Stage 2).
+    fn op_get_tuple_element(
+        &mut self,
+        src: &Operand,
+        index: &u32,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::data::get_tuple_element(self.process, src, *index, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_tagged_tuple {fail, src, arity, tag}
+    /// Opcode helper for [`Instruction::IsTaggedTuple`] (extracted iter 42 Stage 2).
+    fn op_is_tagged_tuple(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        arity: &u32,
+        tag: &AtomIndex,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_tagged_tuple(self.process, &self.cur_module, *fail, src, *arity, tag)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_pid {fail, src}
+    /// Opcode helper for [`Instruction::IsPid`] (extracted iter 42 Stage 2).
+    fn op_is_pid(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_pid(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_list {fail, src}
+    /// Opcode helper for [`Instruction::IsList`] (extracted iter 42 Stage 2).
+    fn op_is_list(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_list(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_nil {fail, src}
+    /// Opcode helper for [`Instruction::IsNil`] (extracted iter 42 Stage 2).
+    fn op_is_nil(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_nil(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// swap {a, b} -- swap two registers
+    /// Opcode helper for [`Instruction::Swap`] (extracted iter 42 Stage 2).
+    fn op_swap(
+        &mut self,
+        a: &Register,
+        b: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::data::swap(self.process, *a, *b)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// test_heap {heap_need, live} -- no-op at v0.2
+    /// Opcode helper for [`Instruction::TestHeap`] (extracted iter 42 Stage 2).
+    fn op_test_heap(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // Stop-the-world GC; no pre-allocation needed.
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// init_yregs {regs} -- zero the listed Y-register slots
+    /// Opcode helper for [`Instruction::InitYregs`] (extracted iter 42 Stage 2).
+    fn op_init_yregs(
+        &mut self,
+        regs: &Vec<u16>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let stack_len = self.process.y_stack.len();
+        for &idx in regs {
+            let idx = idx as usize;
+            if idx < stack_len {
+                self.process.y_stack[stack_len - 1 - idx] = dreamvm_term::Term(Repr::Nil);
+            }
+            // Out-of-range: ignore; the slot was never allocated.
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// send -- send X[1] to X[0]; requires ProcessBifCtx.
+    ///
+    /// X[0] = target Pid, X[1] = message.
+    /// Returns the message in X[0] per BEAM semantics.
+    /// Opcode helper for [`Instruction::Send`] (extracted iter 42 Stage 2).
+    fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let to_term = self.process.x_regs[0].clone();
+        let msg_term = self.process.x_regs[1].clone();
+
+        if let Some(ctx) = self.proc_ctx.as_mut() {
+            match &to_term.0 {
+                Repr::Pid(p) => {
+                    let erl_pid = p.inner().clone();
+                    // Wake the target if it was waiting.
+                    ctx.table.send(&erl_pid, msg_term.clone());
+                    ctx.wakeups.push(erl_pid);
+                }
+                Repr::Ref(r) => {
+                    // Alias send: look up the ref in alias_table and
+                    // deliver to the registered owner. Used by
+                    // gen_server:call in OTP 24+ (gen.erl do_call/4).
+                    let inner = r.inner().clone();
+                    if let Some(owner_pid) = ctx.table.alias_table.get(&inner).cloned() {
+                        ctx.table.send(&owner_pid, msg_term.clone());
+                        ctx.wakeups.push(owner_pid);
+                    }
+                    // Alias not found: silently drop (already demonitored).
+                }
+                Repr::Atom(name) => {
+                    // Send by registered name: `Name ! Msg`. Resolve the
+                    // atom against the local name registry; deliver to the
+                    // registered pid if present.
+                    //
+                    // OTP: `Dest ! Msg` and `erlang:send/2` share `do_send`
+                    // (bif.c). The atom branch (bif.c:2496) calls
+                    // `erts_whereis_name_to_id`; if no live self.process or port
+                    // is registered under the name, `do_send` returns
+                    // `SEND_BADARG` (bif.c:2526) -- sending to an
+                    // unregistered local name is a badarg, NOT a silent drop.
+                    // `whereis_name` resolves to a pid OR a port
+                    // (OTP `erts_register_name` accepts both). Only a
+                    // pid target has a mailbox here; a port-bound name
+                    // has no self.process mailbox in this single-node path.
+                    match ctx.table.whereis_name(name) {
+                        Some(RegName::Pid(target_pid)) => {
+                            ctx.table.send(&target_pid, msg_term.clone());
+                            ctx.wakeups.push(target_pid);
+                        }
+                        Some(RegName::Port(_)) => {}
+                        None => {
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::badarg_no_interner(),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badarg_no_interner(),
+                    ));
+                }
+            }
+        } else {
+            // No self.process context: only Pid sends are supported.
+            match &to_term.0 {
+                Repr::Pid(_) => {}
+                _ => {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badarg_no_interner(),
+                    ));
+                }
+            }
+        }
+        // Return the message per BEAM send/! semantics.
+        self.process.x_regs[0] = msg_term;
+        // `send` is a plain expression-yielding opcode (the result of
+        // `Dest ! Msg` is `Msg`); no call frame was pushed.
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// loop_rec {fail, dst} -- peek at the mailbox head
+    ///
+    /// Signal drain (E2): before each LoopRec scan, drain the self.process's
+    /// signal queue. Signals checked preemptively here -- Exit signals
+    /// may kill the self.process (returning immediately), while Down/Monitor/
+    /// Link/Unlink signals update self.process state or deliver mailbox
+    /// messages.
+    ///
+    /// OTP: the middle-queue drain (`erts_proc_sig_receive_helper` in
+    /// `erl_proc_sig_queue.c:7716`, called from `msg_instrs.tab:88`)
+    /// is invoked when the mailbox is empty at the `loop_rec__` entry
+    /// point. DREAM mirrors this by draining before each `LoopRec`
+    /// dispatch.
+    ///
+    /// If the self.process has a message (after signal drain), put it in `dst`
+    /// and fall through. If no message, jump to `fail` (which should
+    /// reach a `wait`).
+    ///
+    /// Requires ProcessBifCtx to access the self.process's mailbox and signal
+    /// queue via the ProcessTable. If self.proc_ctx is None (single-self.process
+    /// mode without a scheduler), jump to fail unconditionally.
+    /// Opcode helper for [`Instruction::LoopRec`] (extracted iter 42 Stage 2).
+    fn op_loop_rec(
+        &mut self,
+        fail: &Label,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // ---- Signal drain ----
+        //
+        // Before scanning the mailbox, drain the signal queue (Exit may
+        // kill the self.process; Down/Monitor/Link/Unlink update state or
+        // deliver a mailbox message). Shared with the reduction-boundary
+        // drain (A.15) via `drain_signals`. A kill propagates as an
+        // `Err(Exception)` here, bypassing any catch/try frames -- an
+        // exit-signal termination is not a catchable in-code exception.
+        if let Some(ctx) = self.proc_ctx.as_mut() {
+            let caller_erl_pid = self.process.pid.inner().clone();
+            drain_signals(ctx, &caller_erl_pid)?;
+        }
+
+        let has_msg = if let Some(ctx) = self.proc_ctx.as_mut() {
+            let caller_erl_pid = self.process.pid.inner().clone();
+            if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                proc.mailbox.peek_current().is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if has_msg {
+            // Put the peeked message into dst. The message stays in the
+            // mailbox until remove_message (or loop_rec_end advances past it).
+            let msg = if let Some(ctx) = self.proc_ctx.as_mut() {
+                let caller_erl_pid = self.process.pid.inner().clone();
+                ctx.table
+                    .get_mut(&caller_erl_pid)
+                    .and_then(|p| p.mailbox.peek_current().cloned())
+                    .unwrap_or(dreamvm_term::Term(Repr::Nil))
+            } else {
+                dreamvm_term::Term(Repr::Nil)
+            };
+            store_register(*dst, msg, self.process)?;
+            self.process.ip += 1;
+        } else if *fail == Label::NO_FAIL {
+            return Err(InterpError::GuardFailedNoBranch);
+        } else {
+            self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// loop_rec_end {start} -- advance mailbox past current; retry
+    /// Opcode helper for [`Instruction::LoopRecEnd`] (extracted iter 42 Stage 2).
+    fn op_loop_rec_end(
+        &mut self,
+        start: &Label,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        if let Some(ctx) = self.proc_ctx.as_mut() {
+            let caller_erl_pid = self.process.pid.inner().clone();
+            if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                proc.mailbox.advance_save();
+            }
+        }
+        self.process.ip = resolve_label(&self.cur_module, *start)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// remove_message -- remove the current message from the mailbox
+    /// Opcode helper for [`Instruction::RemoveMessage`] (extracted iter 42 Stage 2).
+    fn op_remove_message(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        if let Some(ctx) = self.proc_ctx.as_mut() {
+            let caller_erl_pid = self.process.pid.inner().clone();
+            if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                proc.mailbox.consume_current();
+            }
+            // The receive matched a message: cancel any armed
+            // `after`-timer so a later sweep does not resume this
+            // self.process a second time. OTP: `erts_cancel_proc_timer`
+            // on receive completion (`emu/msg_instrs.tab`).
+            ctx.table.cancel_receive_timer(&caller_erl_pid);
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// wait {start} -- block until a message arrives
+    ///
+    /// Returns WaitingForMessage so the scheduler can park the self.process.
+    /// The `start` label is the LoopRec instruction to resume at.
+    /// Opcode helper for [`Instruction::Wait`] (extracted iter 42 Stage 2).
+    fn op_wait(
+        &mut self,
+        start: &Label,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let resume_ip = resolve_label(&self.cur_module, *start)?;
+        // Save self.cur_module so the self.process resumes in the correct module
+        // if it was parked inside a cross-module callee.
+        self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+        Ok(DispatchStep::Wait { resume_ip })
+    }
+
+    /// ==================================================================
+    /// v0.4 A1a opcodes
+    /// ==================================================================
+    ///
+    /// ------------------------------------------------------------------
+    /// jump {label} -- unconditional branch to label.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab jump/1.
+    /// Semantics: goto $Fail (i.e. branch to label unconditionally).
+    /// Opcode helper for [`Instruction::Jump`] (extracted iter 42 Stage 2).
+    fn op_jump(
+        &mut self,
+        label: &Label,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        self.process.ip = resolve_label(&self.cur_module, *label)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// case_end {src} -- raise error:{case_clause, Src}.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab case_end/1.
+    /// Semantics: c_p->fvalue = Src; c_p->freason = EXC_CASE_CLAUSE;
+    ///            goto find_func_info;
+    /// Opcode helper for [`Instruction::CaseEnd`] (extracted iter 42 Stage 2).
+    fn op_case_end(
+        &mut self,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        let exc = dreamvm_error::Exception::case_clause_no_interner(v);
+        Err(InterpError::Exception(exc))
+    }
+
+    /// get_hd {src, dst} -- extract the head of a cons cell.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab get_hd/2.
+    /// Semantics: $Hd = CAR(list_val($Src));
+    ///
+    /// The compiler usually guards with is_nonempty_list before get_hd.
+    /// DREAM raises badmatch defensively if src is not a cons.
+    /// Opcode helper for [`Instruction::GetHd`] (extracted iter 42 Stage 2).
+    fn op_get_hd(
+        &mut self,
+        src: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::data::get_hd(self.process, src, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// get_tl {src, dst} -- extract the tail of a cons cell.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab get_tl/2.
+    /// Semantics: $Tl = CDR(list_val($Src));
+    /// Opcode helper for [`Instruction::GetTl`] (extracted iter 42 Stage 2).
+    fn op_get_tl(
+        &mut self,
+        src: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::data::get_tl(self.process, src, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// get_list {src, hd, tl} -- split cons into head and tail.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab get_list/3.
+    /// Semantics: $Hd = CAR(list_val($Src)); $Tl = CDR(list_val($Src));
+    /// Opcode helper for [`Instruction::GetList`] (extracted iter 42 Stage 2).
+    fn op_get_list(
+        &mut self,
+        src: &Operand,
+        hd: &Register,
+        tl: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::data::get_list(self.process, src, *hd, *tl)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// get_map_elements {fail, src, pairs} -- destructure a map by keys.
+    ///
+    /// For each (key, dst) pair: look up key in src map. If any key is
+    /// absent, branch to fail. If fail == NO_FAIL, raise badmatch.
+    ///
+    /// OTP source: erts/emulator/beam/jit/x86/instr_map.cpp
+    /// emit_i_get_map_elements (line 422): binary-search key lookup.
+    /// Opcode helper for [`Instruction::GetMapElements`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_get_map_elements(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        pairs: &Vec<(Operand, Register)>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::maps::get_map_elements(self.process, &self.cur_module, *fail, src, pairs)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Opcode helper for [`Instruction::HasMapFields`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_has_map_fields(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        keys: &Vec<Operand>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::maps::has_map_fields(self.process, &self.cur_module, *fail, src, keys)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// put_map_assoc {fail, src, dst, pairs} -- insert/update map keys.
+    ///
+    /// Builds a new sorted-Vec map from src with each (key, val) pair
+    /// merged in (insert if absent, overwrite if present).
+    ///
+    /// OTP source: erts/emulator/beam/emu/ops.tab put_map_assoc ->
+    /// i_put_map_assoc; erts_maps_put in erl_map.c.
+    /// Opcode helper for [`Instruction::PutMapAssoc`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_put_map_assoc(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        dst: &Register,
+        pairs: &Vec<(Operand, Operand)>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::maps::put_map_assoc(self.process, &self.cur_module, *fail, src, *dst, pairs)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// put_map_exact {fail, src, dst, pairs} -- update existing keys only.
+    ///
+    /// Like put_map_assoc but each key must already exist in src. If any
+    /// key is absent, branch to fail (or raise badkey if NO_FAIL).
+    ///
+    /// OTP source: erts/emulator/beam/emu/ops.tab put_map_exact ->
+    /// sorted_put_map_exact; erts_maps_update in erl_map.c.
+    /// Opcode helper for [`Instruction::PutMapExact`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_put_map_exact(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        dst: &Register,
+        pairs: &Vec<(Operand, Operand)>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::maps::put_map_exact(self.process, &self.cur_module, *fail, src, *dst, pairs)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_map {fail, src} -- type-test guard.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab is_map/2.
+    /// Opcode helper for [`Instruction::IsMap`] (extracted iter 42 Stage 2).
+    fn op_is_map(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_map(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_tuple {fail, src} -- type-test guard.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab is_tuple/2.
+    /// Opcode helper for [`Instruction::IsTuple`] (extracted iter 42 Stage 2).
+    fn op_is_tuple(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_tuple(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// select_tuple_arity {src, fail, cases} -- dispatch on tuple arity.
+    ///
+    /// Reads the arity (element count) of the tuple in src and jumps to
+    /// the matching label. Falls through to fail if no arity matches.
+    ///
+    /// OTP source: erts/emulator/beam/emu/select_instrs.tab
+    /// i_select_tuple_arity / i_select_tuple_arity2.
+    /// Opcode helper for [`Instruction::SelectTupleArity`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_select_tuple_arity(
+        &mut self,
+        src: &Operand,
+        fail: &Label,
+        cases: &Vec<(u32, Label)>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        let arity = match &v.0 {
+            Repr::Tuple(elems) => elems.len() as u32,
+            _ => {
+                // Not a tuple: branch to fail (compiler always guards with
+                // is_tuple first; reaching here indicates a logic bug).
+                self.process.ip = resolve_label(&self.cur_module, *fail)?;
+                return Ok(DispatchStep::Continue);
+            }
+        };
+        let target = cases
+            .iter()
+            .find(|(a, _)| *a == arity)
+            .map(|(_, lbl)| *lbl)
+            .unwrap_or(*fail);
+        self.process.ip = resolve_label(&self.cur_module, target)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// trim {words, remaining} -- shrink Y-register frame by `words` slots.
+    ///
+    /// Discards the bottom `words` Y-register slots. In BEAM's physical
+    /// stack the oldest Y-registers sit at the bottom; in DREAM's
+    /// Vec<Term> model the oldest slot is index 0 (slot Y[0] maps to
+    /// y_stack[stack_len - 1]). Trimming removes the `words` slots that
+    /// are now dead (the lowest-indexed live slots), equivalent to
+    /// advancing E by `words` words.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_trim/1.
+    /// Semantics: E += Words; E[0] = NIL;
+    /// Opcode helper for [`Instruction::Trim`] (extracted iter 42 Stage 2).
+    fn op_trim(&mut self, words: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let words = *words as usize;
+        let len = self.process.y_stack.len();
+        if words <= len {
+            // BEAM `trim N M`: advances E by N, removing Y(0)..Y(N-1) and
+            // renumbering old Y(N)..Y(N+M-1) as the new Y(0)..Y(M-1).
             //
-            // X[0..arity-1] are the arguments; X[arity]=Module atom;
-            // X[arity+1]=Function atom. Dispatches via the module's function
-            // table (intra-module) or raises error:badarg if M/F are not atoms
-            // or the function is not found in this module.
+            // In DREAM's Vec layout Y(idx) = y_stack[len-1-idx]:
+            //   Y(0) = y_stack[len-1]   (last element = top of stack)
+            //   Y(N-1) = y_stack[len-N]
             //
-            // OTP source: erts/emulator/beam/emu/instrs.tab i_apply.
-            // Semantics: M = reg(arity); F = reg(arity+1); call M:F(X[0..arity-1]).
-            //
-            // At v0.4: only intra-module calls are supported (same module).
-            // Inter-module calls (e.g. M:F where M is a different loaded module)
-            // return UnsupportedInstruction; deferred to when module registry lands.
-            // ------------------------------------------------------------------
-            Instruction::Apply { arity } => {
-                let arity_usize = *arity as usize;
-                let mod_term = self.process.x_regs[arity_usize].clone();
-                let fun_term_arg = self.process.x_regs[arity_usize + 1].clone();
-                // Both M and F must be atoms.
-                let (mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
-                    (Repr::Atom(m), Repr::Atom(f)) => (m.clone(), f.clone()),
-                    _ => {
+            // So Y(0)..Y(N-1) are the last `N` elements. Truncating
+            // the Vec to `len - N` removes them, leaving old Y(N..)
+            // re-indexed as the new Y(0..) as BEAM requires.
+            self.process.y_stack.truncate(len - words);
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// update_record {size, src, dst, updates} -- copy-update tuple.
+    ///
+    /// Copies the tuple src (of `size` fields) and overwrites selected
+    /// fields at 1-based offsets. The hint (copy/reuse) is ignored at
+    /// v0.4; DREAM always produces a fresh copy.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_update_record_copy/5.
+    /// Semantics: sys_memcpy(HTOP, tuple_val(Src), size+1); HTOP[offset] = Element;
+    ///            Dst = make_tuple(HTOP); HTOP += size+1;
+    /// Opcode helper for [`Instruction::UpdateRecord`] (extracted iter 42 Stage 2).
+    fn op_update_record(
+        &mut self,
+        size: &u32,
+        src: &Operand,
+        dst: &Register,
+        updates: &Vec<(u32, Operand)>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let src_val = eval_operand(src, self.process)?;
+        let new_tuple = match &src_val.0 {
+            Repr::Tuple(elems) => {
+                if elems.len() != *size as usize {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badarg_no_interner(),
+                    ));
+                }
+                let mut new_elems = elems.clone();
+                for (offset, val_op) in updates {
+                    let val = eval_operand(val_op, self.process)?;
+                    // offset is 1-based (BEAM tuple field index).
+                    let idx = (*offset as usize).saturating_sub(1);
+                    if idx < new_elems.len() {
+                        new_elems[idx] = val;
+                    } else {
                         return Err(InterpError::Exception(
                             dreamvm_error::Exception::badarg_no_interner(),
                         ));
                     }
+                }
+                Term(Repr::Tuple(new_elems))
+            }
+            _ => {
+                return Err(InterpError::Exception(
+                    dreamvm_error::Exception::badarg_no_interner(),
+                ));
+            }
+        };
+        store_register(*dst, new_tuple, self.process)?;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// wait_timeout {start, timeout} -- block until message or timeout.
+    ///
+    /// Mirrors OTP `wait.src`/`wait.int` + `wait.execute`
+    /// (`emu/msg_instrs.tab:317-385`):
+    ///   - a message is already present  -> jump to `start` (LoopRec) and
+    ///     retry the match (no parking);
+    ///   - timeout `infinity`            -> set F_TIMO, park forever (same
+    ///     as `wait`): WaitingForMessage;
+    ///   - timeout `0`                   -> fall through immediately to the
+    ///     `timeout` opcode (`$NEXT0()`), running the `after` clause now;
+    ///   - timeout `N > 0`               -> arm a receive-after timer and
+    ///     park: WaitingForTimeout. The scheduler resumes at `start` on a
+    ///     message or at the `timeout` opcode (ip+1) on expiry;
+    ///   - any other value (negative, non-integer, too large) ->
+    ///     error:timeout_value (EXC_TIMEOUT_VALUE).
+    ///
+    /// The interpreter does not read the clock (it has no `dreamvm-timer`
+    /// dep); it returns the *relative* timeout and lets the scheduler --
+    /// which already calls `now_ms()` each slot -- compute the absolute
+    /// deadline. The `timeout` opcode sits at ip+1 (the compiler always
+    /// emits it immediately after `wait_timeout`).
+    /// Opcode helper for [`Instruction::WaitTimeout`] (extracted iter 42 Stage 2).
+    fn op_wait_timeout(
+        &mut self,
+        start: &Label,
+        timeout: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let has_msg = if let Some(ctx) = self.proc_ctx.as_mut() {
+            let caller_erl_pid = self.process.pid.inner().clone();
+            ctx.table
+                .get_mut(&caller_erl_pid)
+                .map(|p| p.mailbox.peek_current().is_some())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if has_msg {
+            // A message is waiting: retry the receive match at LoopRec.
+            self.process.ip = resolve_label(&self.cur_module, *start)?;
+        } else {
+            // Classify the timeout operand.
+            let timeout_val = eval_operand(timeout, self.process)?;
+            let timeout_ms: Option<u64> = match &timeout_val.0 {
+                Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+                Repr::Int(n) if *n >= 0 => Some(*n as u64),
+                // Negative, non-integer, or bigint (always out of the
+                // 0..=ERTS_MAX_PROCESS_TIMER ms range) timeout values are
+                // EXC_TIMEOUT_VALUE in OTP. The save pointer is reset to
+                // the first message before raising (`wait.src`).
+                _ => {
+                    if let Some(ctx) = self.proc_ctx.as_mut() {
+                        let caller_erl_pid = self.process.pid.inner().clone();
+                        if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                            proc.mailbox.reset_save();
+                        }
+                    }
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::timeout_value_no_interner(),
+                    ));
+                }
+            };
+
+            let resume_ip = resolve_label(&self.cur_module, *start)?;
+            // Save self.cur_module for cross-module resume correctness on both
+            // the message-arrival and timer-fire wakeup paths.
+            self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+
+            match timeout_ms {
+                // infinity: park forever, no timer (identical to `wait`).
+                None => return Ok(DispatchStep::Wait { resume_ip }),
+                // Zero: do not park; run the `after` clause immediately by
+                // falling through to the `timeout` opcode at ip+1.
+                Some(0) => {
+                    self.process.ip += 1;
+                }
+                // Positive: arm a receive-after timer and park -- but only
+                // if one is not already armed. A self.process woken by a
+                // non-matching message re-enters `wait_timeout`; OTP
+                // guards re-arming with `(c_p->flags & (F_INSLPQUEUE |
+                // F_TIMO)) == 0` (`wait.src`) so the ORIGINAL deadline is
+                // preserved. DREAM mirrors this: if `receive_timer` is
+                // already set, park via `WaitingForMessage` (no re-arm).
+                Some(ms) => {
+                    let already_armed = self
+                        .proc_ctx
+                        .as_mut()
+                        .and_then(|ctx| ctx.table.get(self.process.pid.inner()))
+                        .map(|p| p.receive_timer.is_some())
+                        .unwrap_or(false);
+                    if already_armed {
+                        return Ok(DispatchStep::Wait { resume_ip });
+                    }
+                    return Ok(DispatchStep::WaitTimeout {
+                        resume_ip,
+                        timeout_ip: self.process.ip + 1,
+                        timeout_ms: ms,
+                    });
+                }
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// timeout -- receive-timeout expiry marker.
+    ///
+    /// Resets the mailbox save pointer to the head so the next receive
+    /// rescans the whole queue. The scheduler's timer delivery is
+    /// responsible for resuming at the instruction *after* the
+    /// wait_timeout block, which is where `timeout` sits.
+    ///
+    /// OTP source: erts/emulator/beam/emu/msg_instrs.tab timeout/0 --
+    /// `timeout()` calls `erts_msgq_set_save_first(c_p)` ("Reset the
+    /// save pointer so that the next receive statement will examine the
+    /// first message first").
+    /// Opcode helper for [`Instruction::Timeout`] (extracted iter 42 Stage 2).
+    fn op_timeout(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        if let Some(ctx) = self.proc_ctx.as_mut() {
+            let caller_erl_pid = self.process.pid.inner().clone();
+            if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
+                proc.mailbox.reset_save();
+            }
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// ==================================================================
+    /// v0.4 A1b opcodes
+    /// ==================================================================
+    ///
+    /// ------------------------------------------------------------------
+    /// is_nonempty_list {fail, src} -- type-test guard for cons cells.
+    ///
+    /// Branches to `fail` if src is not a cons cell. Unlike `is_list`
+    /// (which accepts nil), this rejects nil and accepts only Cons.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab is_nonempty_list/2.
+    /// Semantics: if (is_not_list($Src)) { $FAIL($Fail); }
+    /// (`is_not_list` tests the list tag, rejecting nil.)
+    /// Opcode helper for [`Instruction::IsNonemptyList`] (extracted iter 42 Stage 2).
+    fn op_is_nonempty_list(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_nonempty_list(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// badrecord {src} -- raise error:{badrecord, Src}.
+    ///
+    /// Emitted after a failed is_tagged_tuple guard when the value was
+    /// a tuple but not the expected record shape.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab badrecord/1.
+    /// Semantics: c_p->fvalue = $Src; c_p->freason = EXC_BADRECORD;
+    ///            goto find_func_info;
+    /// Opcode helper for [`Instruction::BadRecord`] (extracted iter 42 Stage 2).
+    fn op_bad_record(
+        &mut self,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        let exc = dreamvm_error::Exception::badrecord_no_interner(v);
+        Err(InterpError::Exception(exc))
+    }
+
+    /// catch {y, fail} -- push a catch frame.
+    ///
+    /// Pushes a CatchFrame onto self.process.catch_stack. The handler label
+    /// `fail` is also stored in Y[y] (as a u32 integer literal) matching
+    /// OTP's c_p->catches++ and Y = Fail semantics.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
+    /// Semantics: c_p->catches++; $Y = $Fail;
+    /// Opcode helper for [`Instruction::Catch`] (extracted iter 42 Stage 2).
+    fn op_catch(
+        &mut self,
+        y: &u16,
+        fail: &Label,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let y_idx = *y as usize;
+        let stack_depth = self.process.call_stack.len() as u32;
+        let y_stack_depth = self.process.y_stack.len() as u32;
+        self.process.catch_stack.push(dreamvm_error::CatchFrame {
+            label: fail.0,
+            stack_depth,
+            y_stack_depth,
+            heap_top: 0, // GC heap tracking deferred to dreamvm-gc.
+        });
+        // Record the current module so cross-module unwinding resolves
+        // the handler label in the correct module (G1b).
+        self.process
+            .module_catch_stack
+            .push(Arc::clone(&self.cur_module));
+        // Store the label number in Y[y] as a sentinel (matches OTP's
+        // "Y = Fail" which stores the handler address in the stack slot).
+        let stack_len = self.process.y_stack.len();
+        if y_idx < stack_len {
+            self.process.y_stack[stack_len - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// catch_end {y} -- pop the catch frame; handle exception if present.
+    ///
+    /// If X[0] is NON_VALUE (exception unwound to this handler):
+    ///   - throw class: X[0] = X[1] (the thrown value)
+    ///   - error class: X[0] = {'EXIT', {X[1], X[2]}} (reason + stacktrace)
+    ///   - exit  class: X[0] = {'EXIT', X[1]} (bare reason)
+    ///
+    /// If X[0] is a normal value (no exception), just pop the frame.
+    ///
+    /// OTP source: erts/emulator/beam/jit/x86/instr_common.cpp
+    /// `emit_catch_end_shared`: throw -> x0 = x1; error ->
+    /// ARG2 = add_stacktrace(c_p, x1, x2), then fall through to
+    /// build TUPLE2(am_EXIT, ARG2); exit -> skip add_stacktrace so
+    /// ARG2 = x1, build TUPLE2(am_EXIT, x1). `add_stacktrace`
+    /// (beam_common.c:730) = TUPLE2(Value, Where) = {Reason, Stack}.
+    /// X[2] already holds the symbolic stacktrace, set by
+    /// raise_exception (mirrors reg[2] = c_p->ftrace, beam_common.c:543).
+    /// Opcode helper for [`Instruction::CatchEnd`] (extracted iter 42 Stage 2).
+    fn op_catch_end(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // Pop both the catch frame and its module snapshot.
+        self.process.catch_stack.pop();
+        self.process.module_catch_stack.pop();
+        let y_idx = *y as usize;
+        let stack_len = self.process.y_stack.len();
+        if y_idx < stack_len {
+            self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+        }
+        // Check if we are on the exception path (X[0] == NON_VALUE).
+        if self.process.x_regs[0].is_non_value() {
+            // X[3] holds the exception class atom.
+            let class_atom = self.process.x_regs[3].clone();
+            let is_throw = match &class_atom.0 {
+                Repr::Atom(idx) => idx.atom().as_str() == "throw",
+                _ => false,
+            };
+            let is_error = match &class_atom.0 {
+                Repr::Atom(idx) => idx.atom().as_str() == "error",
+                _ => false,
+            };
+            if is_throw {
+                // throw: expose the thrown value directly.
+                // OTP catch_end: x0 = x1.
+                self.process.x_regs[0] = self.process.x_regs[1].clone();
+            } else {
+                // error or exit: wrap as {'EXIT', Inner}.
+                // For the error class, Inner = {Reason, Stacktrace}
+                // (add_stacktrace); for exit, Inner = Reason (bare).
+                use std::sync::OnceLock;
+                static EXIT_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+                let exit_atom = EXIT_ATOM
+                    .get_or_init(|| {
+                        erly_symbols::Atom::from_utf8(b"EXIT").expect("EXIT is a valid ASCII atom")
+                    })
+                    .clone();
+                let reason = self.process.x_regs[1].clone();
+                let inner = if is_error {
+                    // {Reason, Stacktrace} -- X[2] holds the trace.
+                    Term(Repr::Tuple(vec![reason, self.process.x_regs[2].clone()]))
+                } else {
+                    reason
                 };
-                // BEAM-faithful precedence (Phase 0, task #71): a function
-                // registered as a native BIF wins over an auto-loaded `.beam`
-                // body. OTP `.beam` files compiled from C-BIF declarations
-                // carry an `erlang:nif_error(undef)` stub body; executing that
-                // stub would derail the boot. So check the BIF tables BEFORE
-                // the module table. If the MFA is not a native BIF, fall
-                // through to the user-module / auto-load path.
-                //
-                // OTP source: erts/emulator/beam/beam_common.c i_apply.
-                let mod_name_str = mod_idx.atom().as_str().to_owned();
-                let fun_name_str = fun_idx.atom().as_str().to_owned();
+                self.process.x_regs[0] = Term(Repr::Tuple(vec![
+                    dreamvm_term::Term::atom(exit_atom),
+                    inner,
+                ]));
+            }
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// try {y, fail} -- push a try frame (same mechanism as catch).
+    ///
+    /// On exception, the dispatcher unwinds to this frame and sets up
+    /// X[0..=3] with class/reason/stacktrace/class_atom before jumping
+    /// to `fail`. The `try_case` handler then reads X[3] -> X[0].
+    ///
+    /// OTP source: `try` is the same instruction as `catch` at bytecode
+    /// level in OTP -- same increment of c_p->catches, same Y storage.
+    /// OTP source: erts/emulator/beam/emu/instrs.tab catch/2.
+    /// Opcode helper for [`Instruction::Try`] (extracted iter 42 Stage 2).
+    fn op_try(
+        &mut self,
+        y: &u16,
+        fail: &Label,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let y_idx = *y as usize;
+        let stack_depth = self.process.call_stack.len() as u32;
+        let y_stack_depth = self.process.y_stack.len() as u32;
+        self.process.catch_stack.push(dreamvm_error::CatchFrame {
+            label: fail.0,
+            stack_depth,
+            y_stack_depth,
+            heap_top: 0,
+        });
+        // Record the current module for cross-module unwind (G1b).
+        self.process
+            .module_catch_stack
+            .push(Arc::clone(&self.cur_module));
+        let stack_len = self.process.y_stack.len();
+        if y_idx < stack_len {
+            self.process.y_stack[stack_len - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// try_case {y} -- enter try exception handler; X[0] = X[3] (class).
+    ///
+    /// Pops the try frame. X[0] was NON_VALUE (set during unwinding);
+    /// try_case moves the class atom from X[3] to X[0] so the handler
+    /// body sees: X[0]=class, X[1]=reason, X[2]=stacktrace.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab try_case/1.
+    /// Semantics: $try_end($Y); ASSERT(is_non_value(x(0))); x(0) = x(3);
+    /// Opcode helper for [`Instruction::TryCase`] (extracted iter 42 Stage 2).
+    fn op_try_case(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // Pop both the try frame and its module snapshot.
+        self.process.catch_stack.pop();
+        self.process.module_catch_stack.pop();
+        let y_idx = *y as usize;
+        let stack_len = self.process.y_stack.len();
+        if y_idx < stack_len {
+            self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+        }
+        // Move class atom from X[3] to X[0].
+        // OTP try_case: x(0) = x(3);
+        self.process.x_regs[0] = self.process.x_regs[3].clone();
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// try_end {y} -- pop the try frame on normal (no-exception) exit.
+    ///
+    /// Decrements c_p->catches and blanks the Y slot. In DREAM, pops
+    /// the catch_stack entry.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab try_end/1.
+    /// Semantics: c_p->catches--; make_blank($Y);
+    /// Opcode helper for [`Instruction::TryEnd`] (extracted iter 42 Stage 2).
+    fn op_try_end(&mut self, y: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        self.process.catch_stack.pop();
+        self.process.module_catch_stack.pop();
+        let y_idx = *y as usize;
+        let stack_len = self.process.y_stack.len();
+        if y_idx < stack_len {
+            self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// raise/2 -- re-raise an exception using class from X[0].
+    ///
+    /// Emitted as opcode 108 (`raise/2`) at the re-raise point in a
+    /// try/catch handler when the exception class does not match the
+    /// catch clause (the "unhandled" branch).
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_raise.
+    /// Semantics: raise_trace = x(2); raise_value = x(1);
+    ///            goto find_func_info;
+    ///
+    /// DREAM: reconstruct the Exception from X[0] (class atom), `reason`
+    /// operand (value), `trace` operand (ignored until stack-trace
+    /// machinery lands at G2). Routes through catch_stack if present.
+    /// Opcode helper for [`Instruction::Raise`] (extracted iter 42 Stage 2).
+    fn op_raise(
+        &mut self,
+        reason: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let reason_val = eval_operand(reason, self.process)?;
+        // Reconstruct exception class from X[0] (set by try_case).
+        let class_term = self.process.x_regs[0].clone();
+        let exc = match &class_term.0 {
+            Repr::Atom(a) if a.atom().as_str() == "throw" => {
+                dreamvm_error::Exception::throw(reason_val)
+            }
+            Repr::Atom(a) if a.atom().as_str() == "exit" => {
+                dreamvm_error::Exception::exit(reason_val)
+            }
+            Repr::Atom(a) if a.atom().as_str() == "error" => {
+                dreamvm_error::Exception::error(reason_val)
+            }
+            // X[0] is set by DREAM's own catch machinery (try_case),
+            // which only ever stores throw/exit/error. Any other value
+            // here is a DREAM invariant violation, not a condition valid
+            // bytecode can produce -- assert in debug so it is caught
+            // under test, but fall back to `error` in release rather than
+            // crashing the VM (OTP's erts_sanitize_freason coerces an
+            // unknown class to error similarly).
+            other => {
+                debug_assert!(false, "raise: X[0] holds non-class term {other:?}");
+                dreamvm_error::Exception::error(reason_val)
+            }
+        };
+        Err(InterpError::Exception(exc))
+    }
+
+    /// make_fun3 {lambda, dst, env_list} -- allocate a closure.
+    ///
+    /// Reads env operands from the instruction, builds a FunClosure,
+    /// and stores it in `dst`. No call frame is pushed; this is a
+    /// heap allocation, not a call.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_make_fun3.
+    /// Semantics: allocate ErlFunThing; fill env slots.
+    /// Opcode helper for [`Instruction::MakeFun3`] (extracted iter 42 Stage 2).
+    #[allow(clippy::too_many_arguments)]
+    fn op_make_fun3(
+        &mut self,
+        mod_idx: &AtomIndex,
+        fun_idx: &AtomIndex,
+        arity: &u32,
+        fun_label: &u32,
+        num_free: &u32,
+        dst: &Register,
+        env: &Vec<Operand>,
+        index: &u32,
+        old_uniq: &u32,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // Evaluate env operands into a Vec<Term>.
+        let mut captured: Vec<Term> = Vec::with_capacity(*num_free as usize);
+        for env_op in env {
+            captured.push(eval_operand(env_op, self.process)?);
+        }
+        // `arity` in the IR MakeFun3 instruction is the callable arity
+        // (total FunT arity minus num_free), already adjusted by the
+        // lowerer. Store it directly; CallFun/CallFun2 compare against
+        // this value to verify argument count.
+        let closure = FunClosure {
+            module: mod_idx.clone(),
+            function: fun_idx.clone(),
+            arity: *arity,
+            fun_label: *fun_label,
+            env: captured,
+            index: *index,
+            old_uniq: *old_uniq,
+            // `make_fun3` builds a local closure (NEW_FUN_EXT).
+            kind: dreamvm_term::FunKind::Local,
+            // OTP stamps the creating self.process's pid into the
+            // `ErlFunThing` at make_fun time (`external.c` enc_term
+            // NEW_FUN_EXT reads it back). Capture it here so a later
+            // term_to_binary / distribution send round-trips faithfully.
+            creator: Some(self.process.pid.clone()),
+        };
+        let fun_term = Term::fun(closure);
+        match dst {
+            Register::X(idx) => {
+                self.process.x_regs[*idx as usize] = fun_term;
+            }
+            Register::Y(idx) => {
+                let stack_len = self.process.y_stack.len();
+                let pos = *idx as usize;
+                if pos < stack_len {
+                    self.process.y_stack[stack_len - 1 - pos] = fun_term;
+                }
+            }
+        }
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// call_fun {arity} -- invoke the fun in X[arity] with X[0..arity-1].
+    ///
+    /// X[arity] must be a Repr::Fun. On entry to the closure body,
+    /// X[0..arity-1] are the arguments; X[arity..arity+num_free] are the
+    /// captured env values (bound by this dispatch arm before jumping).
+    ///
+    /// Raises error:badfun if X[arity] is not a fun.
+    /// Raises error:badarity if the fun's arity doesn't match.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_call_fun.
+    /// OTP call_fun semantics: beam_common.c:1650-1706.
+    /// Opcode helper for [`Instruction::CallFun`] (extracted iter 42 Stage 2).
+    fn op_call_fun(
+        &mut self,
+        arity: &u32,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let arity_usize = *arity as usize;
+        let fun_term = self.process.x_regs[arity_usize].clone();
+        let closure = match &fun_term.0 {
+            Repr::Fun(f) => f.as_ref().clone(),
+            _ => {
+                let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                return Err(InterpError::Exception(exc));
+            }
+        };
+        if closure.arity as usize != arity_usize {
+            let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
+                Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
+            });
+            let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
+            return Err(InterpError::Exception(exc));
+        }
+        // Bind captured env into X[arity..arity+num_free].
+        for (i, env_t) in closure.env.iter().enumerate() {
+            self.process.x_regs[arity_usize + i] = env_t.clone();
+        }
+        // Sentinel fun_label = u32::MAX means external fun (from make_fun/3:
+        // `fun M:F/A`). Dispatch via BIF table first (BEAM-faithful
+        // precedence, Phase 0 task #71) so a `fun lists:member/2` resolves
+        // to the native BIF rather than the auto-loaded `nif_error` stub
+        // body; otherwise via module_table (G1b).
+        if closure.fun_label == u32::MAX {
+            let mod_name = closure.module.atom().as_str().to_owned();
+            let fun_name = closure.function.atom().as_str().to_owned();
+            if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, *arity) {
+                trace_dispatch(
+                    "CallFun",
+                    &mod_name,
+                    &fun_name,
+                    *arity,
+                    DispatchOutcome::Bif,
+                );
                 let args: Vec<Term> = (0..arity_usize)
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
-                if let Some(bif_ref) = self.bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
-                    trace_dispatch(
-                        "Apply",
-                        &mod_name_str,
-                        &fun_name_str,
-                        *arity,
-                        DispatchOutcome::Bif,
-                    );
-                    match self.bif_table.dispatch(bif_ref, &args) {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            self.process.ip += 1;
-                            // K1 trap check: `apply/3` into a blocking I/O BIF
-                            // (e.g. a gen_server proxying gen_tcp:recv) parks
-                            // and resumes at the post-apply IP. See the CallExt
-                            // arm for the convention.
-                            if dreamvm_resources::async_bif::take_pending_trap() {
-                                return Ok(DispatchStep::Trap {
-                                    resume_ip: self.process.ip,
-                                });
-                            }
+                match self.bif_table.dispatch(bif_ref, &args) {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
+                        self.process.ip += 1;
+                        if dreamvm_resources::async_bif::take_pending_trap() {
+                            return Ok(DispatchStep::Trap {
+                                resume_ip: self.process.ip,
+                            });
                         }
-                        Err(exc) => return Err(InterpError::Exception(exc)),
                     }
-                } else if let Some(idx) = self.proc_ctx.as_ref().and_then(|ctx| {
-                    ctx.process_bif_table
-                        .lookup(&mod_name_str, &fun_name_str, *arity)
-                }) {
-                    trace_dispatch(
-                        "Apply",
-                        &mod_name_str,
-                        &fun_name_str,
-                        *arity,
-                        DispatchOutcome::ProcessBif,
-                    );
-                    let ctx = self.proc_ctx.as_mut().expect("checked above");
-                    match ctx
-                        .process_bif_table
-                        .dispatch(idx, &self.process.pid, &args, ctx.table)
-                    {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            self.process.ip += 1;
-                        }
-                        Err(exc) => return Err(InterpError::Exception(exc)),
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
+            } else if let Some(idx) = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, *arity))
+            {
+                trace_dispatch(
+                    "CallFun",
+                    &mod_name,
+                    &fun_name,
+                    *arity,
+                    DispatchOutcome::ProcessBif,
+                );
+                let args: Vec<Term> = (0..arity_usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                let ctx = self.proc_ctx.as_mut().expect("checked above");
+                match ctx
+                    .process_bif_table
+                    .dispatch(idx, &self.process.pid, &args, ctx.table)
+                {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
+                        self.process.ip += 1;
                     }
-                    ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                } else {
-                    // Not a native BIF: fall back to user-module dispatch.
-                    // When M is in the loaded module set (or is the current
-                    // module) push a cross-module ReturnFrame and jump. When M
-                    // is absent, signal auto-load (re-running this apply re-
-                    // reads M/F/args from the same registers, untouched).
-                    let in_module_table = if mod_idx == module.name {
-                        true
-                    } else if let Some(ctx) = self.proc_ctx.as_ref() {
-                        ctx.module_table
-                            .as_ref()
-                            .map(|mt| mt.contains_key(&mod_idx))
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if in_module_table {
-                        let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
-                            Arc::clone(&self.cur_module)
-                        } else {
-                            let ctx = self.proc_ctx.as_ref().unwrap();
-                            Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
-                        };
-                        let func_ir = target_mod_arc
-                            .functions
-                            .iter()
-                            .find(|fi| fi.name == fun_idx && fi.arity == *arity);
-                        match func_ir {
-                            Some(fi) => {
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
+                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+            } else {
+                // Not a native BIF: dispatch into the user module.
+                let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
+                    if let Some(ref mt) = ctx.module_table {
+                        if let Some(target_mod) = mt.get(&closure.module) {
+                            let entry = target_mod
+                                .functions
+                                .iter()
+                                .find(|f| f.name == closure.function && f.arity == *arity)
+                                .and_then(|f| target_mod.label_offsets.get(&f.entry).copied());
+                            if let Some(ip) = entry {
                                 trace_dispatch(
-                                    "Apply",
-                                    &mod_name_str,
-                                    &fun_name_str,
+                                    "CallFun",
+                                    &mod_name,
+                                    &fun_name,
                                     *arity,
                                     DispatchOutcome::UserModule,
                                 );
-                                let entry_ip = resolve_label(&target_mod_arc, fi.entry)?;
-                                let cross_module = mod_idx != module.name;
                                 self.process.call_stack.push(ReturnFrame {
                                     return_ip: self.process.ip + 1,
-                                    return_module: if cross_module {
-                                        Some(Arc::clone(&self.cur_module))
-                                    } else {
-                                        None
-                                    },
+                                    return_module: Some(Arc::clone(&self.cur_module)),
                                 });
-                                if cross_module {
-                                    self.cur_module = target_mod_arc;
-                                }
-                                self.process.ip = entry_ip;
+                                self.cur_module = Arc::clone(target_mod);
+                                self.process.ip = ip;
+                                true
+                            } else {
+                                false
                             }
-                            None => {
-                                trace_dispatch(
-                                    "Apply",
-                                    &mod_name_str,
-                                    &fun_name_str,
-                                    *arity,
-                                    DispatchOutcome::Undef,
-                                );
-                                return Err(InterpError::Exception(
-                                    dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                        Term(Repr::Atom(mod_idx.clone())),
-                                        Term(Repr::Atom(fun_idx.clone())),
-                                        Term(Repr::Int(*arity as i64)),
-                                    ),
-                                ));
-                            }
+                        } else {
+                            false
                         }
-                    } else if let Some(ctx) = self.proc_ctx.as_ref() {
-                        return self.signal_autoload(
-                            "Apply",
-                            mod_idx.clone(),
-                            fun_idx.clone(),
-                            *arity,
-                            Term(Repr::Int(*arity as i64)),
-                            ctx.code_server.is_some(),
-                        );
                     } else {
-                        // No self.proc_ctx: no code server reachable, no auto-load
-                        // possible -- raise undef directly (OTP: no code path).
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !dispatched {
+                    let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+        } else {
+            // Regular closure: intra-module dispatch.
+            // Save self.cur_module so cross-module tail calls inside the
+            // closure do not corrupt the caller's module context on return.
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(Arc::clone(&self.cur_module)),
+            });
+            let entry_ip = resolve_label(&self.cur_module, Label(closure.fun_label))?;
+            self.process.ip = entry_ip;
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// call_fun2 {tag, arity, fun_reg} -- call fun with static annotation.
+    ///
+    /// Identical to call_fun at the interpreted level. The `tag` operand
+    /// carries a Lambda or Atom annotation for the JIT; DREAM ignores it.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_call_fun2.
+    /// Opcode helper for [`Instruction::CallFun2`] (extracted iter 42 Stage 2).
+    fn op_call_fun2(
+        &mut self,
+        arity: &u32,
+        fun_reg: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let arity_usize = *arity as usize;
+        let fun_term = eval_register(*fun_reg, self.process)?;
+        let closure = match &fun_term.0 {
+            Repr::Fun(f) => f.as_ref().clone(),
+            _ => {
+                let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                return Err(InterpError::Exception(exc));
+            }
+        };
+        if closure.arity as usize != arity_usize {
+            let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
+                Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
+            });
+            let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
+            return Err(InterpError::Exception(exc));
+        }
+        // Bind captured env into X[arity..arity+num_free].
+        for (i, env_t) in closure.env.iter().enumerate() {
+            self.process.x_regs[arity_usize + i] = env_t.clone();
+        }
+        // External fun (fun_label == u32::MAX): same precedence as CallFun
+        // -- native BIF wins over an auto-loaded stub body (Phase 0).
+        if closure.fun_label == u32::MAX {
+            let mod_name = closure.module.atom().as_str().to_owned();
+            let fun_name = closure.function.atom().as_str().to_owned();
+            if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, *arity) {
+                let args: Vec<Term> = (0..arity_usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                match self.bif_table.dispatch(bif_ref, &args) {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
+                        self.process.ip += 1;
+                        if dreamvm_resources::async_bif::take_pending_trap() {
+                            return Ok(DispatchStep::Trap {
+                                resume_ip: self.process.ip,
+                            });
+                        }
+                    }
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
+            } else if let Some(idx) = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, *arity))
+            {
+                let args: Vec<Term> = (0..arity_usize)
+                    .map(|i| self.process.x_regs[i].clone())
+                    .collect();
+                let ctx = self.proc_ctx.as_mut().expect("checked above");
+                match ctx
+                    .process_bif_table
+                    .dispatch(idx, &self.process.pid, &args, ctx.table)
+                {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
+                        self.process.ip += 1;
+                    }
+                    Err(exc) => return Err(InterpError::Exception(exc)),
+                }
+                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+            } else {
+                let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
+                    if let Some(ref mt) = ctx.module_table {
+                        if let Some(target_mod) = mt.get(&closure.module) {
+                            let entry = target_mod
+                                .functions
+                                .iter()
+                                .find(|f| f.name == closure.function && f.arity == *arity)
+                                .and_then(|f| target_mod.label_offsets.get(&f.entry).copied());
+                            if let Some(ip) = entry {
+                                self.process.call_stack.push(ReturnFrame {
+                                    return_ip: self.process.ip + 1,
+                                    return_module: Some(Arc::clone(&self.cur_module)),
+                                });
+                                self.cur_module = Arc::clone(target_mod);
+                                self.process.ip = ip;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !dispatched {
+                    let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+        } else {
+            // Regular closure: intra-module dispatch.
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: self.process.ip + 1,
+                return_module: Some(Arc::clone(&self.cur_module)),
+            });
+            let entry_ip = resolve_label(&self.cur_module, Label(closure.fun_label))?;
+            self.process.ip = entry_ip;
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// apply {arity} -- call M:F(args) where M=X[arity], F=X[arity+1].
+    ///
+    /// X[0..arity-1] are the arguments; X[arity]=Module atom;
+    /// X[arity+1]=Function atom. Dispatches via the module's function
+    /// table (intra-module) or raises error:badarg if M/F are not atoms
+    /// or the function is not found in this module.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_apply.
+    /// Semantics: M = reg(arity); F = reg(arity+1); call M:F(X[0..arity-1]).
+    ///
+    /// At v0.4: only intra-module calls are supported (same module).
+    /// Inter-module calls (e.g. M:F where M is a different loaded module)
+    /// return UnsupportedInstruction; deferred to when module registry lands.
+    /// Opcode helper for [`Instruction::Apply`] (extracted iter 42 Stage 2).
+    fn op_apply(&mut self, arity: &u32, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let arity_usize = *arity as usize;
+        let mod_term = self.process.x_regs[arity_usize].clone();
+        let fun_term_arg = self.process.x_regs[arity_usize + 1].clone();
+        // Both M and F must be atoms.
+        let (mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
+            (Repr::Atom(m), Repr::Atom(f)) => (m.clone(), f.clone()),
+            _ => {
+                return Err(InterpError::Exception(
+                    dreamvm_error::Exception::badarg_no_interner(),
+                ));
+            }
+        };
+        // BEAM-faithful precedence (Phase 0, task #71): a function
+        // registered as a native BIF wins over an auto-loaded `.beam`
+        // body. OTP `.beam` files compiled from C-BIF declarations
+        // carry an `erlang:nif_error(undef)` stub body; executing that
+        // stub would derail the boot. So check the BIF tables BEFORE
+        // the module table. If the MFA is not a native BIF, fall
+        // through to the user-module / auto-load path.
+        //
+        // OTP source: erts/emulator/beam/beam_common.c i_apply.
+        let mod_name_str = mod_idx.atom().as_str().to_owned();
+        let fun_name_str = fun_idx.atom().as_str().to_owned();
+        let args: Vec<Term> = (0..arity_usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        if let Some(bif_ref) = self.bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
+            trace_dispatch(
+                "Apply",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::Bif,
+            );
+            match self.bif_table.dispatch(bif_ref, &args) {
+                Ok(result) => {
+                    self.process.x_regs[0] = result;
+                    self.process.ip += 1;
+                    // K1 trap check: `apply/3` into a blocking I/O BIF
+                    // (e.g. a gen_server proxying gen_tcp:recv) parks
+                    // and resumes at the post-apply IP. See the CallExt
+                    // arm for the convention.
+                    if dreamvm_resources::async_bif::take_pending_trap() {
+                        return Ok(DispatchStep::Trap {
+                            resume_ip: self.process.ip,
+                        });
+                    }
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+        } else if let Some(idx) = self.proc_ctx.as_ref().and_then(|ctx| {
+            ctx.process_bif_table
+                .lookup(&mod_name_str, &fun_name_str, *arity)
+        }) {
+            trace_dispatch(
+                "Apply",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::ProcessBif,
+            );
+            let ctx = self.proc_ctx.as_mut().expect("checked above");
+            match ctx
+                .process_bif_table
+                .dispatch(idx, &self.process.pid, &args, ctx.table)
+            {
+                Ok(result) => {
+                    self.process.x_regs[0] = result;
+                    self.process.ip += 1;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+            ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+        } else {
+            // Not a native BIF: fall back to user-module dispatch.
+            // When M is in the loaded module set (or is the current
+            // module) push a cross-module ReturnFrame and jump. When M
+            // is absent, signal auto-load (re-running this apply re-
+            // reads M/F/args from the same registers, untouched).
+            let in_module_table = if mod_idx == module.name {
+                true
+            } else if let Some(ctx) = self.proc_ctx.as_ref() {
+                ctx.module_table
+                    .as_ref()
+                    .map(|mt| mt.contains_key(&mod_idx))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if in_module_table {
+                let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
+                    Arc::clone(&self.cur_module)
+                } else {
+                    let ctx = self.proc_ctx.as_ref().unwrap();
+                    Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
+                };
+                let func_ir = target_mod_arc
+                    .functions
+                    .iter()
+                    .find(|fi| fi.name == fun_idx && fi.arity == *arity);
+                match func_ir {
+                    Some(fi) => {
+                        trace_dispatch(
+                            "Apply",
+                            &mod_name_str,
+                            &fun_name_str,
+                            *arity,
+                            DispatchOutcome::UserModule,
+                        );
+                        let entry_ip = resolve_label(&target_mod_arc, fi.entry)?;
+                        let cross_module = mod_idx != module.name;
+                        self.process.call_stack.push(ReturnFrame {
+                            return_ip: self.process.ip + 1,
+                            return_module: if cross_module {
+                                Some(Arc::clone(&self.cur_module))
+                            } else {
+                                None
+                            },
+                        });
+                        if cross_module {
+                            self.cur_module = target_mod_arc;
+                        }
+                        self.process.ip = entry_ip;
+                    }
+                    None => {
                         trace_dispatch(
                             "Apply",
                             &mod_name_str,
@@ -8279,187 +8856,201 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ));
                     }
                 }
-            }
-
-            // ------------------------------------------------------------------
-            // apply_last {arity, dealloc} -- tail-call M:F(args) then deallocate.
-            //
-            // Like apply but a tail call: deallocates `dealloc` Y-slots from the
-            // top of the stack before dispatching (no return frame pushed).
-            //
-            // BIF fallback: same as Apply -- when M is not a user module, try
-            // self.bif_table then process_bif_table. The "tail call" vs "call" distinction
-            // does not apply to BIFs (they return inline), so a BIF match here
-            // behaves identically to CallExt: store result in X[0] and advance IP.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab i_apply_last.
-            // ------------------------------------------------------------------
-            Instruction::ApplyLast { arity, dealloc } => {
-                let arity_usize = *arity as usize;
-                let mod_term = self.process.x_regs[arity_usize].clone();
-                let fun_term_arg = self.process.x_regs[arity_usize + 1].clone();
-                let (mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
-                    (Repr::Atom(m), Repr::Atom(f)) => (m.clone(), f.clone()),
-                    _ => {
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::badarg_no_interner(),
-                        ));
-                    }
-                };
-                let mod_name_str = mod_idx.atom().as_str().to_owned();
-                let fun_name_str = fun_idx.atom().as_str().to_owned();
-                let is_native_bif = self
-                    .bif_table
-                    .lookup(&mod_name_str, &fun_name_str, *arity)
-                    .is_some()
-                    || self
-                        .proc_ctx
-                        .as_ref()
-                        .map(|ctx| {
-                            ctx.process_bif_table
-                                .lookup(&mod_name_str, &fun_name_str, *arity)
-                                .is_some()
-                        })
-                        .unwrap_or(false);
-                let in_module_table = if mod_idx == module.name {
-                    true
-                } else if let Some(ctx) = self.proc_ctx.as_ref() {
-                    ctx.module_table
-                        .as_ref()
-                        .map(|mt| mt.contains_key(&mod_idx))
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                // D1b auto-load hook (apply_last/3): if the MFA is neither a
-                // native BIF nor in a loaded user module, signal the scheduler
-                // to resolve M.beam on the code path and RE-RUN this
-                // instruction. This MUST happen BEFORE the destructive Y-slot
-                // deallocate below; re-running it after a load would double-pop
-                // the stack. NoFile -> the scheduler injects undef and re-runs.
-                if !is_native_bif && !in_module_table {
-                    let can_autoload = self
-                        .proc_ctx
-                        .as_ref()
-                        .map(|ctx| ctx.code_server.is_some())
-                        .unwrap_or(false);
-                    return self.signal_autoload(
-                        "ApplyLast",
-                        mod_idx.clone(),
-                        fun_idx.clone(),
-                        *arity,
+            } else if let Some(ctx) = self.proc_ctx.as_ref() {
+                return self.signal_autoload(
+                    "Apply",
+                    mod_idx.clone(),
+                    fun_idx.clone(),
+                    *arity,
+                    Term(Repr::Int(*arity as i64)),
+                    ctx.code_server.is_some(),
+                );
+            } else {
+                // No self.proc_ctx: no code server reachable, no auto-load
+                // possible -- raise undef directly (OTP: no code path).
+                trace_dispatch(
+                    "Apply",
+                    &mod_name_str,
+                    &fun_name_str,
+                    *arity,
+                    DispatchOutcome::Undef,
+                );
+                return Err(InterpError::Exception(
+                    dreamvm_error::Exception::undef_with_mfa_no_interner(
+                        Term(Repr::Atom(mod_idx.clone())),
+                        Term(Repr::Atom(fun_idx.clone())),
                         Term(Repr::Int(*arity as i64)),
-                        can_autoload,
-                    );
-                }
-                // Deallocate Y-slots before the tail call. Native BIFs return
-                // inline (no callee frame uses the deallocated slots) and the
-                // user-module branch tail-jumps into the callee, which expects
-                // the caller's frame already popped.
-                let dealloc_n = *dealloc as usize;
-                let stack_len = self.process.y_stack.len();
-                if dealloc_n <= stack_len {
-                    self.process.y_stack.truncate(stack_len - dealloc_n);
-                }
-                // BEAM-faithful precedence (Phase 0, task #71): native BIF wins
-                // over an auto-loaded `.beam` body (whose body is an
-                // `erlang:nif_error(undef)` stub for C-BIF declarations). Check
-                // the BIF tables BEFORE the module table.
-                let args: Vec<Term> = (0..arity_usize)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                if let Some(bif_ref) = self.bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
-                    trace_dispatch(
-                        "ApplyLast",
-                        &mod_name_str,
-                        &fun_name_str,
-                        *arity,
-                        DispatchOutcome::Bif,
-                    );
-                    match self.bif_table.dispatch(bif_ref, &args) {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            self.process.ip += 1;
-                            // K1 trap check (apply_last form). BIFs return
-                            // inline (no frame popped here), so resume at the
-                            // post-apply IP exactly like the Apply arm.
-                            if dreamvm_resources::async_bif::take_pending_trap() {
-                                return Ok(DispatchStep::Trap {
-                                    resume_ip: self.process.ip,
-                                });
-                            }
-                        }
-                        Err(exc) => return Err(InterpError::Exception(exc)),
-                    }
-                } else if let Some(idx) = self.proc_ctx.as_ref().and_then(|ctx| {
+                    ),
+                ));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// apply_last {arity, dealloc} -- tail-call M:F(args) then deallocate.
+    ///
+    /// Like apply but a tail call: deallocates `dealloc` Y-slots from the
+    /// top of the stack before dispatching (no return frame pushed).
+    ///
+    /// BIF fallback: same as Apply -- when M is not a user module, try
+    /// self.bif_table then process_bif_table. The "tail call" vs "call" distinction
+    /// does not apply to BIFs (they return inline), so a BIF match here
+    /// behaves identically to CallExt: store result in X[0] and advance IP.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab i_apply_last.
+    /// Opcode helper for [`Instruction::ApplyLast`] (extracted iter 42 Stage 2).
+    fn op_apply_last(
+        &mut self,
+        arity: &u32,
+        dealloc: &u16,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let arity_usize = *arity as usize;
+        let mod_term = self.process.x_regs[arity_usize].clone();
+        let fun_term_arg = self.process.x_regs[arity_usize + 1].clone();
+        let (mod_idx, fun_idx) = match (&mod_term.0, &fun_term_arg.0) {
+            (Repr::Atom(m), Repr::Atom(f)) => (m.clone(), f.clone()),
+            _ => {
+                return Err(InterpError::Exception(
+                    dreamvm_error::Exception::badarg_no_interner(),
+                ));
+            }
+        };
+        let mod_name_str = mod_idx.atom().as_str().to_owned();
+        let fun_name_str = fun_idx.atom().as_str().to_owned();
+        let is_native_bif = self
+            .bif_table
+            .lookup(&mod_name_str, &fun_name_str, *arity)
+            .is_some()
+            || self
+                .proc_ctx
+                .as_ref()
+                .map(|ctx| {
                     ctx.process_bif_table
                         .lookup(&mod_name_str, &fun_name_str, *arity)
-                }) {
+                        .is_some()
+                })
+                .unwrap_or(false);
+        let in_module_table = if mod_idx == module.name {
+            true
+        } else if let Some(ctx) = self.proc_ctx.as_ref() {
+            ctx.module_table
+                .as_ref()
+                .map(|mt| mt.contains_key(&mod_idx))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        // D1b auto-load hook (apply_last/3): if the MFA is neither a
+        // native BIF nor in a loaded user module, signal the scheduler
+        // to resolve M.beam on the code path and RE-RUN this
+        // instruction. This MUST happen BEFORE the destructive Y-slot
+        // deallocate below; re-running it after a load would double-pop
+        // the stack. NoFile -> the scheduler injects undef and re-runs.
+        if !is_native_bif && !in_module_table {
+            let can_autoload = self
+                .proc_ctx
+                .as_ref()
+                .map(|ctx| ctx.code_server.is_some())
+                .unwrap_or(false);
+            return self.signal_autoload(
+                "ApplyLast",
+                mod_idx.clone(),
+                fun_idx.clone(),
+                *arity,
+                Term(Repr::Int(*arity as i64)),
+                can_autoload,
+            );
+        }
+        // Deallocate Y-slots before the tail call. Native BIFs return
+        // inline (no callee frame uses the deallocated slots) and the
+        // user-module branch tail-jumps into the callee, which expects
+        // the caller's frame already popped.
+        let dealloc_n = *dealloc as usize;
+        let stack_len = self.process.y_stack.len();
+        if dealloc_n <= stack_len {
+            self.process.y_stack.truncate(stack_len - dealloc_n);
+        }
+        // BEAM-faithful precedence (Phase 0, task #71): native BIF wins
+        // over an auto-loaded `.beam` body (whose body is an
+        // `erlang:nif_error(undef)` stub for C-BIF declarations). Check
+        // the BIF tables BEFORE the module table.
+        let args: Vec<Term> = (0..arity_usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        if let Some(bif_ref) = self.bif_table.lookup(&mod_name_str, &fun_name_str, *arity) {
+            trace_dispatch(
+                "ApplyLast",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::Bif,
+            );
+            match self.bif_table.dispatch(bif_ref, &args) {
+                Ok(result) => {
+                    self.process.x_regs[0] = result;
+                    self.process.ip += 1;
+                    // K1 trap check (apply_last form). BIFs return
+                    // inline (no frame popped here), so resume at the
+                    // post-apply IP exactly like the Apply arm.
+                    if dreamvm_resources::async_bif::take_pending_trap() {
+                        return Ok(DispatchStep::Trap {
+                            resume_ip: self.process.ip,
+                        });
+                    }
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+        } else if let Some(idx) = self.proc_ctx.as_ref().and_then(|ctx| {
+            ctx.process_bif_table
+                .lookup(&mod_name_str, &fun_name_str, *arity)
+        }) {
+            trace_dispatch(
+                "ApplyLast",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::ProcessBif,
+            );
+            let ctx = self.proc_ctx.as_mut().expect("checked above");
+            match ctx
+                .process_bif_table
+                .dispatch(idx, &self.process.pid, &args, ctx.table)
+            {
+                Ok(result) => {
+                    self.process.x_regs[0] = result;
+                    self.process.ip += 1;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+            ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+        } else if in_module_table {
+            let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
+                Arc::clone(&self.cur_module)
+            } else {
+                let ctx = self.proc_ctx.as_ref().unwrap();
+                Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
+            };
+            let func_ir = target_mod_arc
+                .functions
+                .iter()
+                .find(|fi| fi.name == fun_idx && fi.arity == *arity);
+            match func_ir {
+                Some(fi) => {
                     trace_dispatch(
                         "ApplyLast",
                         &mod_name_str,
                         &fun_name_str,
                         *arity,
-                        DispatchOutcome::ProcessBif,
+                        DispatchOutcome::UserModule,
                     );
-                    let ctx = self.proc_ctx.as_mut().expect("checked above");
-                    match ctx
-                        .process_bif_table
-                        .dispatch(idx, &self.process.pid, &args, ctx.table)
-                    {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            self.process.ip += 1;
-                        }
-                        Err(exc) => return Err(InterpError::Exception(exc)),
+                    let entry_ip = resolve_label(&target_mod_arc, fi.entry)?;
+                    if mod_idx != module.name {
+                        self.cur_module = target_mod_arc;
                     }
-                    ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-                } else if in_module_table {
-                    let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
-                        Arc::clone(&self.cur_module)
-                    } else {
-                        let ctx = self.proc_ctx.as_ref().unwrap();
-                        Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
-                    };
-                    let func_ir = target_mod_arc
-                        .functions
-                        .iter()
-                        .find(|fi| fi.name == fun_idx && fi.arity == *arity);
-                    match func_ir {
-                        Some(fi) => {
-                            trace_dispatch(
-                                "ApplyLast",
-                                &mod_name_str,
-                                &fun_name_str,
-                                *arity,
-                                DispatchOutcome::UserModule,
-                            );
-                            let entry_ip = resolve_label(&target_mod_arc, fi.entry)?;
-                            if mod_idx != module.name {
-                                self.cur_module = target_mod_arc;
-                            }
-                            self.process.ip = entry_ip;
-                        }
-                        None => {
-                            trace_dispatch(
-                                "ApplyLast",
-                                &mod_name_str,
-                                &fun_name_str,
-                                *arity,
-                                DispatchOutcome::Undef,
-                            );
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                    Term(Repr::Atom(mod_idx.clone())),
-                                    Term(Repr::Atom(fun_idx.clone())),
-                                    Term(Repr::Int(*arity as i64)),
-                                ),
-                            ));
-                        }
-                    }
-                } else {
-                    // Reached only when the autoload signal above was a no-op
-                    // (no code server reachable) -- raise undef directly.
+                    self.process.ip = entry_ip;
+                }
+                None => {
                     trace_dispatch(
                         "ApplyLast",
                         &mod_name_str,
@@ -8476,428 +9067,612 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ));
                 }
             }
-
-            // ==================================================================
-            // v0.4 A1d -- test_arity guard + receive-marker no-ops + binary-match stubs
-            // ==================================================================
-
-            // ------------------------------------------------------------------
-            // test_arity {fail, src, arity} -- tuple arity guard.
-            //
-            // Branches to `fail` if the tuple in `src` does not have exactly
-            // `arity` elements.  Always preceded by `is_tuple`; behaviour is
-            // undefined for non-tuples.
-            //
-            // OTP source: erts/emulator/beam/emu/instrs.tab test_arity/3.
-            // Semantics: if (*tuple_val($Src) != MakeArityVal($Arity)) FAIL.
-            // ------------------------------------------------------------------
-            Instruction::TestArity { fail, src, arity } => {
-                dispatch::guards::test_arity(self.process, &self.cur_module, *fail, src, *arity)?;
-            }
-
-            // ------------------------------------------------------------------
-            // recv_marker_reserve {dst} -- reserve a receive marker slot.
-            //
-            // At v0.4 DREAM does not implement the selective-receive marker
-            // optimisation. OTP's `erts_msgq_recv_marker_insert` returns
-            // `am_undefined` when no marker is reserved (empty queue) and
-            // `am_new_uniq` when one is created; we always return `am_undefined`,
-            // which is the faithful "no marker" sentinel and matches what an
-            // observer would see. `recv_marker_bind`/`use`/`clear` gate on
-            // is_small/is_big/is_internal_ref, so an atom slot is inert there --
-            // identical effect to nil but BEAM-observable-correct.
-            // The receive loop via `loop_rec`/`wait` is unaffected.
-            //
-            // OTP source: erts/emulator/beam/emu/msg_instrs.tab
-            // recv_marker_reserve(Dst) { $Dst = erts_msgq_recv_marker_insert(c_p); }
-            // ------------------------------------------------------------------
-            Instruction::RecvMarkerReserve { dst } => {
-                static UNDEFINED: std::sync::OnceLock<erly_symbols::Atom> =
-                    std::sync::OnceLock::new();
-                let undefined = UNDEFINED
-                    .get_or_init(|| {
-                        erly_symbols::Atom::from_utf8(b"undefined")
-                            .expect("undefined is a valid atom")
-                    })
-                    .clone();
-                store_register(*dst, Term::atom(undefined), self.process)?;
-                self.process.ip += 1;
-            }
-
-            // ------------------------------------------------------------------
-            // recv_marker_bind {marker, reference} -- bind marker to reference.
-            //
-            // No-op at v0.4; the marker optimisation is not implemented.
-            // ------------------------------------------------------------------
-            Instruction::RecvMarkerBind { .. } => {
-                self.process.ip += 1;
-            }
-
-            // ------------------------------------------------------------------
-            // recv_marker_clear {reference} -- release a receive marker.
-            //
-            // No-op at v0.4.
-            // ------------------------------------------------------------------
-            Instruction::RecvMarkerClear { .. } => {
-                self.process.ip += 1;
-            }
-
-            // ------------------------------------------------------------------
-            // recv_marker_use {reference} -- activate a reserved marker.
-            //
-            // No-op at v0.4; every receive starts a full queue scan.
-            // ------------------------------------------------------------------
-            Instruction::RecvMarkerUse { .. } => {
-                self.process.ip += 1;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_start_match3 / bs_start_match4 {fail, src, live, dst}
-            //
-            // Build a binary match context from `src` (or reuse an existing
-            // context). Branches to `fail` if `src` is not a bitstring.
-            // ------------------------------------------------------------------
-            Instruction::BsStartMatch3 { fail, src, dst, .. } => {
-                dispatch::binary::start_match(self.process, &self.cur_module, *fail, src, *dst)?;
-            }
-            Instruction::BsStartMatch4 { fail, src, dst, .. } => {
-                dispatch::binary::start_match(self.process, &self.cur_module, *fail, src, *dst)?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_get_tail {src, dst, live}
-            //
-            // Bind the remaining bits of the match context as a sub-binary.
-            // ------------------------------------------------------------------
-            Instruction::BsGetTail { src, dst, .. } => {
-                dispatch::binary::get_tail(self.process, src, *dst)?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_match {fail, ctx, commands}
-            //
-            // Run the command list against the match context; branch to `fail`
-            // on any mismatch.
-            // ------------------------------------------------------------------
-            Instruction::BsMatch {
-                fail,
-                ctx,
-                commands,
-            } => {
-                dispatch::binary::bs_match(self.process, &self.cur_module, *fail, ctx, commands)?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_get_position {ctx, dst, live} -- save the match position.
-            // ------------------------------------------------------------------
-            Instruction::BsGetPosition { ctx, dst, .. } => {
-                dispatch::binary::get_position(self.process, ctx, *dst)?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_set_position {ctx, pos} -- restore a saved match position.
-            // ------------------------------------------------------------------
-            Instruction::BsSetPosition { ctx, pos } => {
-                dispatch::binary::set_position(self.process, ctx, pos)?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_create_bin {fail, alloc, live, unit, dst, segments} --
-            // construct a binary from a typed segment list (OTP 25+ opcode).
-            // ------------------------------------------------------------------
-            Instruction::BsCreateBin {
-                fail,
-                dst,
-                segments,
-                ..
-            } => {
-                dispatch::binary::create_bin(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    *dst,
-                    segments,
-                )?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_skip_bits2 {fail, ms, size, unit} -- legacy skip-bits opcode
-            // (OTP genop 120). `bs_match` (OTP 25+) folds most skips into a
-            // Skip command in a command list, but the OTP 28 compiler still
-            // emits standalone bs_skip_bits2 in some binary-decoding paths
-            // (beam_lib.beam is the iter-20 surface).
-            // ------------------------------------------------------------------
-            Instruction::BsSkipBits2 {
-                fail,
-                ms,
-                size,
-                unit,
-            } => {
-                dispatch::binary::skip_bits2(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    ms,
-                    size,
-                    *unit,
-                )?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_get_binary2 {fail, ms, live, size, unit, flags, dst} --
-            // legacy fixed-size binary extract from a match context. `bs_match`
-            // (OTP 25+) handles most patterns, but standalone bs_get_binary2
-            // still appears in OTP 28 stdlib modules (peer/prim_file/erlang).
-            // ------------------------------------------------------------------
-            Instruction::BsGetBinary2 {
-                fail,
-                ms,
-                size,
-                size_all,
-                unit,
-                dst,
-                ..
-            } => {
-                dispatch::binary::get_binary2(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    ms,
-                    size,
-                    *size_all,
-                    *unit,
-                    *dst,
-                )?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_get_utf8 {fail, ms, dst} -- decode one UTF-8 code point from
-            // the match context in `ms` and bind it in `dst`. Truncated /
-            // malformed input branches to `fail`. The IR has already dropped
-            // the OTP `Live` and `Flags` operands per `ops.tab:1286`.
-            // ------------------------------------------------------------------
-            Instruction::BsGetUtf8 { fail, ms, dst } => {
-                dispatch::binary::get_utf8(self.process, &self.cur_module, *fail, ms, *dst)?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_get_utf16 {fail, ms, flags, dst} -- decode one UTF-16 code
-            // point (single 16-bit word or a surrogate pair) from the match
-            // context in `ms`. Endianness comes from `flags`.
-            // ------------------------------------------------------------------
-            Instruction::BsGetUtf16 {
-                fail,
-                ms,
-                flags,
-                dst,
-            } => {
-                dispatch::binary::get_utf16(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    ms,
-                    *flags,
-                    *dst,
-                )?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_get_utf32 {fail, ms, flags, dst} -- read 32 bits BE/LE per
-            // `flags`, validate it as a Unicode code point, and bind it as
-            // a small integer. OTP's read + validate_unicode_retract split
-            // is folded here into a single commit-on-success step.
-            // ------------------------------------------------------------------
-            Instruction::BsGetUtf32 {
-                fail,
-                ms,
-                flags,
-                dst,
-            } => {
-                dispatch::binary::get_utf32(
-                    self.process,
-                    &self.cur_module,
-                    *fail,
-                    ms,
-                    *flags,
-                    *dst,
-                )?;
-            }
-
-            // ------------------------------------------------------------------
-            // bs_init_writable -- replace X(0) with an empty binary. The size
-            // hint X(0) previously held is discarded; DREAM's immutable binary
-            // representation can't use it.
-            // ------------------------------------------------------------------
-            Instruction::BsInitWritable => {
-                dispatch::binary::init_writable(self.process)?;
-            }
-
-            // ------------------------------------------------------------------
-            // G1 type-test extensions
-            // ------------------------------------------------------------------
-
-            // is_ne_exact {fail, a, b} -- branch to fail if a =:= b.
-            // OTP opcode 44. Inverse of is_eq_exact.
-            Instruction::IsNeExact { fail, a, b } => {
-                dispatch::guards::is_ne_exact(self.process, &self.cur_module, *fail, a, b)?;
-            }
-
-            // is_eq {fail, a, b} -- branch to fail if a /= b (structural ==).
-            // OTP opcode 41. Uses Term::cmp_equiv_eq (numeric coercion).
-            Instruction::IsEq { fail, a, b } => {
-                dispatch::guards::is_eq(self.process, &self.cur_module, *fail, a, b)?;
-            }
-
-            // is_ne {fail, a, b} -- branch to fail if a == b (structural /=).
-            // OTP opcode 42.
-            Instruction::IsNe { fail, a, b } => {
-                dispatch::guards::is_ne(self.process, &self.cur_module, *fail, a, b)?;
-            }
-
-            // is_float {fail, src} -- branch to fail if src is not a float.
-            // OTP opcode 46.
-            Instruction::IsFloat { fail, src } => {
-                dispatch::guards::is_float(self.process, &self.cur_module, *fail, src)?;
-            }
-
-            // is_number {fail, src} -- branch to fail if src is neither int nor float.
-            // OTP opcode 47.
-            Instruction::IsNumber { fail, src } => {
-                dispatch::guards::is_number(self.process, &self.cur_module, *fail, src)?;
-            }
-
-            // is_reference {fail, src} -- branch to fail if src is not a reference.
-            // OTP opcode 50.
-            Instruction::IsReference { fail, src } => {
-                dispatch::guards::is_reference(self.process, &self.cur_module, *fail, src)?;
-            }
-
-            // is_port {fail, src} -- branch to fail if src is not a port.
-            // OTP opcode 51.
-            Instruction::IsPort { fail, src } => {
-                dispatch::guards::is_port(self.process, &self.cur_module, *fail, src)?;
-            }
-
-            // is_binary {fail, src} -- branch to fail if src is not a binary.
-            // OTP opcode 53.
-            Instruction::IsBinary { fail, src } => {
-                dispatch::guards::is_binary(self.process, &self.cur_module, *fail, src)?;
-            }
-
-            // is_function {fail, src} -- branch to fail if src is not a fun.
-            // OTP opcode 77.
-            Instruction::IsFunction { fail, src } => {
-                dispatch::guards::is_function(self.process, &self.cur_module, *fail, src)?;
-            }
-
-            // is_function2 {fail, src, arity} -- fun test with arity check.
-            // OTP opcode 132.
-            Instruction::IsFunction2 { fail, src, arity } => {
-                let v = eval_operand(src, self.process)?;
-                let req_arity = match eval_operand(arity, self.process)?.0 {
-                    Repr::Int(n) => n as u32,
-                    _ => {
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::badarg_no_interner(),
-                        ));
-                    }
-                };
-                let is_fun_of_arity = match &v.0 {
-                    Repr::Fun(f) => f.arity == req_arity,
-                    _ => false,
-                };
-                if is_fun_of_arity {
-                    self.process.ip += 1;
-                } else if *fail == Label::NO_FAIL {
-                    return Err(InterpError::GuardFailedNoBranch);
-                } else {
-                    self.process.ip = resolve_label(&self.cur_module, *fail)?;
-                }
-            }
-
-            // is_boolean {fail, src} -- branch to fail if src is not true or false.
-            // OTP opcode 114.
-            Instruction::IsBoolean { fail, src } => {
-                dispatch::guards::is_boolean(self.process, &self.cur_module, *fail, src)?;
-            }
-
-            // is_bitstring {fail, src} -- bitstring test (treated as is_binary at v0.4).
-            // OTP opcode 122.
-            Instruction::IsBitstring { fail, src } => {
-                dispatch::guards::is_bitstring(self.process, &self.cur_module, *fail, src)?;
-            }
-
-            // badmatch {src} -- raise error:{badmatch, Src}.
-            // OTP opcode 72.
-            Instruction::Badmatch { src } => {
-                let v = eval_operand(src, self.process)?;
-                let exc = dreamvm_error::Exception::badmatch_no_interner(v);
-                return Err(InterpError::Exception(exc));
-            }
-
-            // raw_raise -- re-raise exception from X[0]=class, X[1]=reason, X[2]=trace.
-            // OTP opcode 161.
-            Instruction::RawRaise => {
-                // X[0] = class atom (error/exit/throw), X[1] = reason, X[2] = stacktrace.
-                // Re-raise as an exception. At v0.4, we use the reason from X[1]
-                // and derive the class from X[0].
-                let class_term = self.process.x_regs[0].clone();
-                let reason = self.process.x_regs[1].clone();
-                let class = match &class_term.0 {
-                    Repr::Atom(idx) => match idx.atom().as_str() {
-                        "exit" => dreamvm_error::Class::Exit,
-                        "throw" => dreamvm_error::Class::Throw,
-                        _ => dreamvm_error::Class::Error,
-                    },
-                    _ => dreamvm_error::Class::Error,
-                };
-                // Construct the exception using the appropriate class constructor.
-                // Stacktrace (X[2]) is dropped at v0.4 (no real trace support).
-                let exc = match class {
-                    dreamvm_error::Class::Exit => dreamvm_error::Exception::exit(reason),
-                    dreamvm_error::Class::Throw => dreamvm_error::Exception::throw(reason),
-                    dreamvm_error::Class::Error => dreamvm_error::Exception::error(reason),
-                };
-                return Err(InterpError::Exception(exc));
-            }
-
-            // build_stacktrace -- materialise the raw stacktrace handle in X[0]
-            // into a proper `[{M, F, A, Loc}, ...]` list. OTP opcode 153.
-            //
-            // OTP semantics: `x(0) = build_stacktrace(c_p, x(0))`. The compiler
-            // emits a `move x(2) -> x(0)` (copying the raw handle the try_case
-            // delivered into X[2]) immediately before this opcode, so on entry
-            // X[0] is the handle.
-            //
-            // DREAM has no raw stacktrace handles -- the list is materialised
-            // eagerly at raise time by `build_stacktrace_term` and stored in
-            // X[2] (and copied to X[0] by the same compiler-emitted move). The
-            // value in X[0] is therefore already the proper list this opcode
-            // would otherwise build; pass through unchanged.
-            //
-            // The previous v0.4 placeholder clobbered X[0] with `Nil`, which
-            // silently dropped every catch'd stacktrace -- the Phase 3 design
-            // pass surfaced this when the boot driver's `Class:Reason:Stack`
-            // catch reported `Stack = []` on every BIF crash even though
-            // `build_stacktrace_term` had produced a populated list at raise.
-            Instruction::BuildStacktrace => {
-                self.process.ip += 1;
-            }
-
-            Instruction::TryCaseEnd { src } => {
-                // raise error:{try_clause, Src}
-                let v = eval_operand(src, self.process)?;
-                let exc = dreamvm_error::Exception::try_clause_no_interner(v);
-                return Err(InterpError::Exception(exc));
-            }
-
-            Instruction::IfEnd => {
-                // raise error:if_clause
-                let exc = dreamvm_error::Exception::if_clause_no_interner();
-                return Err(InterpError::Exception(exc));
-            }
+        } else {
+            // Reached only when the autoload signal above was a no-op
+            // (no code server reachable) -- raise undef directly.
+            trace_dispatch(
+                "ApplyLast",
+                &mod_name_str,
+                &fun_name_str,
+                *arity,
+                DispatchOutcome::Undef,
+            );
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::undef_with_mfa_no_interner(
+                    Term(Repr::Atom(mod_idx.clone())),
+                    Term(Repr::Atom(fun_idx.clone())),
+                    Term(Repr::Int(*arity as i64)),
+                ),
+            ));
         }
         Ok(DispatchStep::Continue)
+    }
+
+    /// ==================================================================
+    /// v0.4 A1d -- test_arity guard + receive-marker no-ops + binary-match stubs
+    /// ==================================================================
+    ///
+    /// ------------------------------------------------------------------
+    /// test_arity {fail, src, arity} -- tuple arity guard.
+    ///
+    /// Branches to `fail` if the tuple in `src` does not have exactly
+    /// `arity` elements.  Always preceded by `is_tuple`; behaviour is
+    /// undefined for non-tuples.
+    ///
+    /// OTP source: erts/emulator/beam/emu/instrs.tab test_arity/3.
+    /// Semantics: if (*tuple_val($Src) != MakeArityVal($Arity)) FAIL.
+    /// Opcode helper for [`Instruction::TestArity`] (extracted iter 42 Stage 2).
+    fn op_test_arity(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        arity: &u32,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::test_arity(self.process, &self.cur_module, *fail, src, *arity)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// recv_marker_reserve {dst} -- reserve a receive marker slot.
+    ///
+    /// At v0.4 DREAM does not implement the selective-receive marker
+    /// optimisation. OTP's `erts_msgq_recv_marker_insert` returns
+    /// `am_undefined` when no marker is reserved (empty queue) and
+    /// `am_new_uniq` when one is created; we always return `am_undefined`,
+    /// which is the faithful "no marker" sentinel and matches what an
+    /// observer would see. `recv_marker_bind`/`use`/`clear` gate on
+    /// is_small/is_big/is_internal_ref, so an atom slot is inert there --
+    /// identical effect to nil but BEAM-observable-correct.
+    /// The receive loop via `loop_rec`/`wait` is unaffected.
+    ///
+    /// OTP source: erts/emulator/beam/emu/msg_instrs.tab
+    /// recv_marker_reserve(Dst) { $Dst = erts_msgq_recv_marker_insert(c_p); }
+    /// Opcode helper for [`Instruction::RecvMarkerReserve`] (extracted iter 42 Stage 2).
+    fn op_recv_marker_reserve(
+        &mut self,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        static UNDEFINED: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let undefined = UNDEFINED
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom")
+            })
+            .clone();
+        store_register(*dst, Term::atom(undefined), self.process)?;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// recv_marker_bind {marker, reference} -- bind marker to reference.
+    ///
+    /// No-op at v0.4; the marker optimisation is not implemented.
+    /// Opcode helper for [`Instruction::RecvMarkerBind`] (extracted iter 42 Stage 2).
+    fn op_recv_marker_bind(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// recv_marker_clear {reference} -- release a receive marker.
+    ///
+    /// No-op at v0.4.
+    /// Opcode helper for [`Instruction::RecvMarkerClear`] (extracted iter 42 Stage 2).
+    fn op_recv_marker_clear(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// recv_marker_use {reference} -- activate a reserved marker.
+    ///
+    /// No-op at v0.4; every receive starts a full queue scan.
+    /// Opcode helper for [`Instruction::RecvMarkerUse`] (extracted iter 42 Stage 2).
+    fn op_recv_marker_use(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_start_match3 / bs_start_match4 {fail, src, live, dst}
+    ///
+    /// Build a binary match context from `src` (or reuse an existing
+    /// context). Branches to `fail` if `src` is not a bitstring.
+    /// Opcode helper for [`Instruction::BsStartMatch3`] (extracted iter 42 Stage 2).
+    fn op_bs_start_match3(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::start_match(self.process, &self.cur_module, *fail, src, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Opcode helper for [`Instruction::BsStartMatch4`] (extracted iter 42 Stage 2).
+    fn op_bs_start_match4(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::start_match(self.process, &self.cur_module, *fail, src, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_get_tail {src, dst, live}
+    ///
+    /// Bind the remaining bits of the match context as a sub-binary.
+    /// Opcode helper for [`Instruction::BsGetTail`] (extracted iter 42 Stage 2).
+    fn op_bs_get_tail(
+        &mut self,
+        src: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::get_tail(self.process, src, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_match {fail, ctx, commands}
+    ///
+    /// Run the command list against the match context; branch to `fail`
+    /// on any mismatch.
+    /// Opcode helper for [`Instruction::BsMatch`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_bs_match(
+        &mut self,
+        fail: &Label,
+        ctx: &Operand,
+        commands: &Vec<BsMatchCommand>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::bs_match(self.process, &self.cur_module, *fail, ctx, commands)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_get_position {ctx, dst, live} -- save the match position.
+    /// Opcode helper for [`Instruction::BsGetPosition`] (extracted iter 42 Stage 2).
+    fn op_bs_get_position(
+        &mut self,
+        ctx: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::get_position(self.process, ctx, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_set_position {ctx, pos} -- restore a saved match position.
+    /// Opcode helper for [`Instruction::BsSetPosition`] (extracted iter 42 Stage 2).
+    fn op_bs_set_position(
+        &mut self,
+        ctx: &Operand,
+        pos: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::set_position(self.process, ctx, pos)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_create_bin {fail, alloc, live, unit, dst, segments} --
+    /// construct a binary from a typed segment list (OTP 25+ opcode).
+    /// Opcode helper for [`Instruction::BsCreateBin`] (extracted iter 42 Stage 2).
+    #[allow(clippy::ptr_arg)]
+    fn op_bs_create_bin(
+        &mut self,
+        fail: &Label,
+        dst: &Register,
+        segments: &Vec<BsConstructSegment>,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::create_bin(self.process, &self.cur_module, *fail, *dst, segments)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_skip_bits2 {fail, ms, size, unit} -- legacy skip-bits opcode
+    /// (OTP genop 120). `bs_match` (OTP 25+) folds most skips into a
+    /// Skip command in a command list, but the OTP 28 compiler still
+    /// emits standalone bs_skip_bits2 in some binary-decoding paths
+    /// (beam_lib.beam is the iter-20 surface).
+    /// Opcode helper for [`Instruction::BsSkipBits2`] (extracted iter 42 Stage 2).
+    fn op_bs_skip_bits2(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        size: &Operand,
+        unit: &u32,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::skip_bits2(self.process, &self.cur_module, *fail, ms, size, *unit)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_get_binary2 {fail, ms, live, size, unit, flags, dst} --
+    /// legacy fixed-size binary extract from a match context. `bs_match`
+    /// (OTP 25+) handles most patterns, but standalone bs_get_binary2
+    /// still appears in OTP 28 stdlib modules (peer/prim_file/erlang).
+    /// Opcode helper for [`Instruction::BsGetBinary2`] (extracted iter 42 Stage 2).
+    #[allow(clippy::too_many_arguments)]
+    fn op_bs_get_binary2(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        size: &Operand,
+        size_all: &bool,
+        unit: &u32,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::get_binary2(
+            self.process,
+            &self.cur_module,
+            *fail,
+            ms,
+            size,
+            *size_all,
+            *unit,
+            *dst,
+        )?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_get_utf8 {fail, ms, dst} -- decode one UTF-8 code point from
+    /// the match context in `ms` and bind it in `dst`. Truncated /
+    /// malformed input branches to `fail`. The IR has already dropped
+    /// the OTP `Live` and `Flags` operands per `ops.tab:1286`.
+    /// Opcode helper for [`Instruction::BsGetUtf8`] (extracted iter 42 Stage 2).
+    fn op_bs_get_utf8(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::get_utf8(self.process, &self.cur_module, *fail, ms, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_get_utf16 {fail, ms, flags, dst} -- decode one UTF-16 code
+    /// point (single 16-bit word or a surrogate pair) from the match
+    /// context in `ms`. Endianness comes from `flags`.
+    /// Opcode helper for [`Instruction::BsGetUtf16`] (extracted iter 42 Stage 2).
+    fn op_bs_get_utf16(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        flags: &BsFieldFlags,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::get_utf16(self.process, &self.cur_module, *fail, ms, *flags, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_get_utf32 {fail, ms, flags, dst} -- read 32 bits BE/LE per
+    /// `flags`, validate it as a Unicode code point, and bind it as
+    /// a small integer. OTP's read + validate_unicode_retract split
+    /// is folded here into a single commit-on-success step.
+    /// Opcode helper for [`Instruction::BsGetUtf32`] (extracted iter 42 Stage 2).
+    fn op_bs_get_utf32(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        flags: &BsFieldFlags,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::get_utf32(self.process, &self.cur_module, *fail, ms, *flags, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_init_writable -- replace X(0) with an empty binary. The size
+    /// hint X(0) previously held is discarded; DREAM's immutable binary
+    /// representation can't use it.
+    /// Opcode helper for [`Instruction::BsInitWritable`] (extracted iter 42 Stage 2).
+    fn op_bs_init_writable(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::init_writable(self.process)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// G1 type-test extensions
+    /// ------------------------------------------------------------------
+    ///
+    /// is_ne_exact {fail, a, b} -- branch to fail if a =:= b.
+    /// OTP opcode 44. Inverse of is_eq_exact.
+    /// Opcode helper for [`Instruction::IsNeExact`] (extracted iter 42 Stage 2).
+    fn op_is_ne_exact(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_ne_exact(self.process, &self.cur_module, *fail, a, b)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_eq {fail, a, b} -- branch to fail if a /= b (structural ==).
+    /// OTP opcode 41. Uses Term::cmp_equiv_eq (numeric coercion).
+    /// Opcode helper for [`Instruction::IsEq`] (extracted iter 42 Stage 2).
+    fn op_is_eq(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_eq(self.process, &self.cur_module, *fail, a, b)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_ne {fail, a, b} -- branch to fail if a == b (structural /=).
+    /// OTP opcode 42.
+    /// Opcode helper for [`Instruction::IsNe`] (extracted iter 42 Stage 2).
+    fn op_is_ne(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_ne(self.process, &self.cur_module, *fail, a, b)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_float {fail, src} -- branch to fail if src is not a float.
+    /// OTP opcode 46.
+    /// Opcode helper for [`Instruction::IsFloat`] (extracted iter 42 Stage 2).
+    fn op_is_float(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_float(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_number {fail, src} -- branch to fail if src is neither int nor float.
+    /// OTP opcode 47.
+    /// Opcode helper for [`Instruction::IsNumber`] (extracted iter 42 Stage 2).
+    fn op_is_number(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_number(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_reference {fail, src} -- branch to fail if src is not a reference.
+    /// OTP opcode 50.
+    /// Opcode helper for [`Instruction::IsReference`] (extracted iter 42 Stage 2).
+    fn op_is_reference(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_reference(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_port {fail, src} -- branch to fail if src is not a port.
+    /// OTP opcode 51.
+    /// Opcode helper for [`Instruction::IsPort`] (extracted iter 42 Stage 2).
+    fn op_is_port(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_port(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_binary {fail, src} -- branch to fail if src is not a binary.
+    /// OTP opcode 53.
+    /// Opcode helper for [`Instruction::IsBinary`] (extracted iter 42 Stage 2).
+    fn op_is_binary(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_binary(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_function {fail, src} -- branch to fail if src is not a fun.
+    /// OTP opcode 77.
+    /// Opcode helper for [`Instruction::IsFunction`] (extracted iter 42 Stage 2).
+    fn op_is_function(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_function(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_function2 {fail, src, arity} -- fun test with arity check.
+    /// OTP opcode 132.
+    /// Opcode helper for [`Instruction::IsFunction2`] (extracted iter 42 Stage 2).
+    fn op_is_function2(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        arity: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        let req_arity = match eval_operand(arity, self.process)?.0 {
+            Repr::Int(n) => n as u32,
+            _ => {
+                return Err(InterpError::Exception(
+                    dreamvm_error::Exception::badarg_no_interner(),
+                ));
+            }
+        };
+        let is_fun_of_arity = match &v.0 {
+            Repr::Fun(f) => f.arity == req_arity,
+            _ => false,
+        };
+        if is_fun_of_arity {
+            self.process.ip += 1;
+        } else if *fail == Label::NO_FAIL {
+            return Err(InterpError::GuardFailedNoBranch);
+        } else {
+            self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_boolean {fail, src} -- branch to fail if src is not true or false.
+    /// OTP opcode 114.
+    /// Opcode helper for [`Instruction::IsBoolean`] (extracted iter 42 Stage 2).
+    fn op_is_boolean(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_boolean(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_bitstring {fail, src} -- bitstring test (treated as is_binary at v0.4).
+    /// OTP opcode 122.
+    /// Opcode helper for [`Instruction::IsBitstring`] (extracted iter 42 Stage 2).
+    fn op_is_bitstring(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::guards::is_bitstring(self.process, &self.cur_module, *fail, src)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// badmatch {src} -- raise error:{badmatch, Src}.
+    /// OTP opcode 72.
+    /// Opcode helper for [`Instruction::Badmatch`] (extracted iter 42 Stage 2).
+    fn op_badmatch(
+        &mut self,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let v = eval_operand(src, self.process)?;
+        let exc = dreamvm_error::Exception::badmatch_no_interner(v);
+        Err(InterpError::Exception(exc))
+    }
+
+    /// raw_raise -- re-raise exception from X[0]=class, X[1]=reason, X[2]=trace.
+    /// OTP opcode 161.
+    /// Opcode helper for [`Instruction::RawRaise`] (extracted iter 42 Stage 2).
+    fn op_raw_raise(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // X[0] = class atom (error/exit/throw), X[1] = reason, X[2] = stacktrace.
+        // Re-raise as an exception. At v0.4, we use the reason from X[1]
+        // and derive the class from X[0].
+        let class_term = self.process.x_regs[0].clone();
+        let reason = self.process.x_regs[1].clone();
+        let class = match &class_term.0 {
+            Repr::Atom(idx) => match idx.atom().as_str() {
+                "exit" => dreamvm_error::Class::Exit,
+                "throw" => dreamvm_error::Class::Throw,
+                _ => dreamvm_error::Class::Error,
+            },
+            _ => dreamvm_error::Class::Error,
+        };
+        // Construct the exception using the appropriate class constructor.
+        // Stacktrace (X[2]) is dropped at v0.4 (no real trace support).
+        let exc = match class {
+            dreamvm_error::Class::Exit => dreamvm_error::Exception::exit(reason),
+            dreamvm_error::Class::Throw => dreamvm_error::Exception::throw(reason),
+            dreamvm_error::Class::Error => dreamvm_error::Exception::error(reason),
+        };
+        Err(InterpError::Exception(exc))
+    }
+
+    /// build_stacktrace -- materialise the raw stacktrace handle in X[0]
+    /// into a proper `[{M, F, A, Loc}, ...]` list. OTP opcode 153.
+    ///
+    /// OTP semantics: `x(0) = build_stacktrace(c_p, x(0))`. The compiler
+    /// emits a `move x(2) -> x(0)` (copying the raw handle the try_case
+    /// delivered into X[2]) immediately before this opcode, so on entry
+    /// X[0] is the handle.
+    ///
+    /// DREAM has no raw stacktrace handles -- the list is materialised
+    /// eagerly at raise time by `build_stacktrace_term` and stored in
+    /// X[2] (and copied to X[0] by the same compiler-emitted move). The
+    /// value in X[0] is therefore already the proper list this opcode
+    /// would otherwise build; pass through unchanged.
+    ///
+    /// The previous v0.4 placeholder clobbered X[0] with `Nil`, which
+    /// silently dropped every catch'd stacktrace -- the Phase 3 design
+    /// pass surfaced this when the boot driver's `Class:Reason:Stack`
+    /// catch reported `Stack = []` on every BIF crash even though
+    /// `build_stacktrace_term` had produced a populated list at raise.
+    /// Opcode helper for [`Instruction::BuildStacktrace`] (extracted iter 42 Stage 2).
+    fn op_build_stacktrace(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Opcode helper for [`Instruction::TryCaseEnd`] (extracted iter 42 Stage 2).
+    fn op_try_case_end(
+        &mut self,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // raise error:{try_clause, Src}
+        let v = eval_operand(src, self.process)?;
+        let exc = dreamvm_error::Exception::try_clause_no_interner(v);
+        Err(InterpError::Exception(exc))
+    }
+
+    /// Opcode helper for [`Instruction::IfEnd`] (extracted iter 42 Stage 2).
+    fn op_if_end(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // raise error:if_clause
+        let exc = dreamvm_error::Exception::if_clause_no_interner();
+        Err(InterpError::Exception(exc))
     }
 }
 
