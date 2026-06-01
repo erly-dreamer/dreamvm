@@ -2287,6 +2287,109 @@ fn bs_get_binary2_size_all_atom_lowers_with_size_all_true() {
     assert!(size_all, "atom `all` must produce size_all=true");
 }
 
+// ---------------------------------------------------------------------------
+// bs_get_utf8/5 -- the OTP genop is `Fail Ms Live Flags Dst`; the loader
+// rewrites to `i_bs_get_utf8 Ms Fail Dst` (`ops.tab:1286`), dropping Live and
+// Flags. Pin that DREAM lowers to the same three-operand shape and that the
+// arity check is strict.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bs_get_utf8_lowers_to_fail_ms_dst_triple() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_get_utf8", 138, 5),
+                vec![
+                    DisasmOperand::Label(1), // Fail
+                    DisasmOperand::XReg(0),  // Ms
+                    DisasmOperand::U(2),     // Live (dropped)
+                    DisasmOperand::U(0),     // Flags (dropped)
+                    DisasmOperand::XReg(1),  // Dst
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let got = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsGetUtf8 { fail, ms, dst } => Some((*fail, ms.clone(), *dst)),
+            _ => None,
+        })
+        .expect("BsGetUtf8 emitted");
+    assert_eq!(got.0, Label(1), "fail label carried through");
+    assert_eq!(got.2, Register::X(1), "dst register carried through");
+    // Ms operand is the X(0) register reference.
+    assert!(
+        matches!(got.1, Operand::Register(Register::X(0))),
+        "ms operand must be X(0), got {:?}",
+        got.1
+    );
+}
+
+#[test]
+fn bs_get_utf8_rejects_wrong_arity() {
+    // The genop arity is 5; anything else is a miscompile and must fail at
+    // lowering time rather than silently dropping operands.
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_get_utf8", 138, 3),
+                vec![
+                    DisasmOperand::Label(1),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::XReg(1),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let err = lower(&module, &lowerer, &make_bif_table())
+        .expect_err("arity-3 bs_get_utf8 must be rejected");
+    assert!(matches!(err, IrError::OperandMismatch { .. }));
+}
+
 #[test]
 fn bs_init_writable_rejects_extra_operand() {
     // A miscompiled bs_init_writable carrying an operand must be rejected --

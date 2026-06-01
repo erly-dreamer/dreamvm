@@ -226,6 +226,9 @@ fn run_command(
                 }
                 Err(BitExtractError::NotEnoughBits) => Ok(CommandOutcome::Fail),
                 Err(BitExtractError::Unaligned) => unreachable!("integers are never byte-sliced"),
+                Err(BitExtractError::InvalidUtf8) => {
+                    unreachable!("get_integer never returns InvalidUtf8")
+                }
             }
         }
         // binary: extract size*unit bits (or all remaining) as a sub-binary.
@@ -248,6 +251,9 @@ fn run_command(
                 Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
                     name: "bs_match binary: non-byte-aligned sub-binary (bitstring deferred)",
                 }),
+                Err(BitExtractError::InvalidUtf8) => {
+                    unreachable!("get_binary never returns InvalidUtf8")
+                }
             }
         }
         // =:= : read `bits` bits and require they equal the literal value.
@@ -277,6 +283,9 @@ fn run_command(
                 Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
                     name: "bs_match get_tail: non-byte-aligned tail (bitstring deferred)",
                 }),
+                Err(BitExtractError::InvalidUtf8) => {
+                    unreachable!("get_tail never returns InvalidUtf8")
+                }
             }
         }
     }
@@ -304,6 +313,7 @@ pub(crate) fn get_tail<P: SchedulingPolicy>(
                 });
             }
             Err(BitExtractError::NotEnoughBits) => unreachable!("get_tail consumes all remaining"),
+            Err(BitExtractError::InvalidUtf8) => unreachable!("get_tail never returns InvalidUtf8"),
         }
     };
     // Write the advanced context back, then the tail.
@@ -495,6 +505,9 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
             name: "bs_get_binary2: non-byte-aligned sub-binary (bitstring deferred)",
         }),
+        Err(BitExtractError::InvalidUtf8) => {
+            unreachable!("get_binary/get_tail never return InvalidUtf8")
+        }
     }
 }
 
@@ -542,6 +555,47 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
             Ok(())
         }
         Err(_) => branch_fail(process, module, fail),
+    }
+}
+
+/// `bs_get_utf8 {fail, ms, dst}` -- decode one UTF-8 code point from the
+/// match context in `ms` and bind it as a small integer in `dst`.
+///
+/// Failure shape mirrors OTP's `i_bs_get_utf8`
+/// (`bs_instrs.tab:948-981`, body in `erts_bs_get_utf8` at
+/// `erl_bits.c:2115`): a truncated buffer or a malformed sequence (bad lead,
+/// bad continuation, overlong, surrogate, or > 0x10FFFF) branches to `fail`
+/// without committing -- the advanced context is written back only when the
+/// decode succeeds.
+pub(crate) fn get_utf8<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_get_utf8: source register did not hold a match context",
+        })?;
+
+    match ctx.get_utf8() {
+        Ok(cp) => {
+            store_register(ms_reg, ctx_term, process)?;
+            store_register(dst, cp, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+            branch_fail(process, module, fail)
+        }
+        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            name: "bs_get_utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
+        }),
     }
 }
 

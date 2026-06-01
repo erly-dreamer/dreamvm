@@ -108,56 +108,67 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 24 -- `bs_get_utf8` IR-lowering gap blocks
-`unicode.beam` autoload.** iter 23 registered `erlang:round/1`;
-the probe now autoloads `gb_sets.beam` cleanly, then `unicode.beam`
-which the IR lower bails on: `unsupported opcode in v0.1: Opcode
-{ num: 138, name: "bs_get_utf8", arity: 5, deprecated: false }`.
-It's the UTF-8 codepoint extraction match opcode (sibling of
-`bs_get_utf16` / `bs_get_utf32`). `bs_match` (OTP 25+) covers
-most binary-match shapes but UTF segments are still emitted as
-separate `bs_get_utf*` opcodes per the scope doc's Deferred
-note. Adding `bs_get_utf8` (the only utf variant actually used
-on the kernel boot path -- unicode.beam is the surface) is the
-fix.
+**Phase 3 iteration 25 -- `bs_get_utf16` IR-lowering gap is the
+next `unicode.beam` blocker.** iter 24 landed `bs_get_utf8`
+(IR + interp + match_context decode + tests at every layer +
+4 interp E2E shapes); the probe immediately re-surfaces with
+`unsupported opcode in v0.1: Opcode { num: 140, name: "bs_get_utf16",
+arity: 5, deprecated: false }`. Same family, parametric on
+endianness (BSF_LITTLE flag): read 16 bits, accept it as a code
+point unless it lands in the high-surrogate range
+`0xD800..=0xDBFF` (then read another 16 bits as the low surrogate
+and combine via the UTF-16 surrogate-pair formula). Truncation
+or any mid-surrogate failure branches to fail. OTP source:
+`erts/emulator/beam/erl_bits.c:2210` (`erts_bs_get_utf16`).
 
-**Definition of done:** implement `bs_get_utf8 {fail, ms, live,
-flags, dst}` -- read one UTF-8 codepoint from the match context
-(1-4 bytes), advance the position, and bind the codepoint as an
-integer in `dst`. On a malformed or truncated UTF-8 sequence,
-branch to `fail`. Mirrors OTP's `i_bs_get_utf8` body in
-`bs_instrs.tab`. Lower test + interp tests; flip `unicode` in
-phase3_otp_module_loadability if it goes green.
+**Definition of done:** add `BsGetUtf16 { fail, ms, flags, dst }`
+to the IR; lower from genop 140 (`Fail Ms Live Flags Dst`,
+dropping Live as a GC hint); add `BinaryMatchContext::get_utf16(flags)`
+mirroring the OTP body (BE/LE word read, surrogate-pair join,
+malformed-input failure); wire interp dispatch with the same
+commit-on-success discipline used by `bs_get_utf8`; lower-tests
++ interp E2E + match_context unit tests. Update the `unicode`
+entry in `BOOT_CRITICAL_MODULES` to the next surface (`bs_get_utf32`)
+if utf16 closes cleanly.
 
 ## Last completed
 
-**Post-iter-23 design-review cleanup.** Five-commit followup
-landing four addressable design issues + two docs entries: (1)
-module reflection metadata plumbed loader -> IR (`compile_info`
-lifted from `ParsedBeam` into `ModuleRepr`; `ModuleMetadata`
-sub-struct on `DreamModule`; `get_module_info` reads real
-attributes / md5 / exports + adds code_server fallback). (2)
-Snapshot test silently stale since iter 22's BIF index shift;
-switched `bif_name` to render by `module:fun/arity` rather than
-registry index. (3) 9 unit tests for `init_get_argument_answer`
-+ `module_info_answer` pure helpers (closes the "phase3 probe
-`#[ignore]`-d, intercepts have no preflight regression net"
-gap). (4) Split `erly_etf_term_to_dream_term` on `LiteralContext`
-so chunk-data lowering no longer fakes a synthetic `Opcode`; new
-`IrError::ChunkDecode` variant. (5) `DreamModule::with_defaults`
-builder + 48 test sites converted, plus a loader-to-metadata
-integration test. Plus backlog entries for `bs_init_writable`
-perf gap, `bif-gap-sweep` process note, `init:get_argument`
-plumb-in. The empirical-loop iter chain pauses at 23; iter 24
-(`bs_get_utf8`) is the next named step in *Now*.
+**iter 24 -- `bs_get_utf8` IR + interp + match_context.** Three-
+layer landing for the UTF-8 codepoint match opcode (genop 138,
+arity 5): `BinaryMatchContext::get_utf8` with the OTP-table
+`utf8_trailing_bytes` helper (1-4 byte sequences, overlong
+rejection, surrogate rejection, > 0x10FFFF rejection, bad-
+continuation rejection); new `BitExtractError::InvalidUtf8`
+variant routed to the same fail-branch path as `NotEnoughBits`;
+`BsGetUtf8 { fail, ms, dst }` IR variant (Live + Flags dropped
+per OTP's `ops.tab:1286` rewrite); lowering arm with strict
+arity-5 check; interp dispatch in `dispatch::binary::get_utf8`
+with commit-on-success on the context register; 12 match-context
+unit tests covering each length class, the malformed-input
+families, and a byte-unaligned context; 4 interp E2E tests
+through a real `bs_start_match3` + `bs_get_utf8` instruction
+sequence. The `unicode` entry in `BOOT_CRITICAL_MODULES` is
+recorded as `KnownGap("bs_get_utf16")` -- the next surface in
+the same family, picked up immediately as iter 25 in *Now*.
 
 ## Up next
 
-When iter 24 closes, the next blocker is whatever the probe trace
-surfaces beyond `unicode.beam`. The `backlog.md` *Phase 3
-design-pass follow-ups* section carries lower-priority cleanups
-(`cached_module_repr` Mutex, `dispatch_code_bif` splice helper,
-the `prim_file:read_file_info` calendar-time follow-up,
+The UTF segment family continues: after utf16 lands the probe
+surfaces `bs_get_utf32` (genop 142). OTP lowers utf32 differently
+-- not its own opcode body but `bs_get_integer2` + an
+`i_bs_validate_unicode_retract` step that rolls back the position
+on a non-codepoint value. DREAM can either follow OTP's compose
+(a separate validate step) or implement utf32 as a single IR
+variant with the validate inline; the latter is the natural fit
+for DREAM's commit-on-success discipline. iter 26 will pick a
+shape and commit. The skip variants (`bs_skip_utf{8,16,32}`,
+genops 139/141/143) are not used by `unicode.beam` per the source
+inspection; defer until the probe surfaces one.
+
+The `backlog.md` *Phase 3 design-pass follow-ups* section carries
+lower-priority cleanups (`cached_module_repr` Mutex,
+`dispatch_code_bif` splice helper, the
+`prim_file:read_file_info` calendar-time follow-up,
 `init:get_argument` plumb-in) -- pull when an iteration window
 opens. The `just gate` vs preflight workflow gap (snapshot
 regression slipped past iters 19/22/23 locally) wants a thin

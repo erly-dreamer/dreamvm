@@ -109,6 +109,15 @@ pub enum BitExtractError {
     /// `Repr::Binary`. Tracked as a deferral pending the bit-level binary
     /// representation (the GC binary rework / chunk A2).
     Unaligned,
+    /// The bytes at the current position are not a valid UTF-8 encoding of a
+    /// Unicode code point: the first byte's high bits do not name a sequence
+    /// length, a continuation byte's top two bits are not `10`, the code
+    /// point is overlong (e.g. `0xC0` lead byte, or `0xE0 < 0xA0`), it falls
+    /// in the UTF-16 surrogate range (`0xD800..=0xDFFF`), or it exceeds
+    /// `0x10FFFF`. Maps to a match failure at the call site (`bs_get_utf8`
+    /// branches to its `fail` label), mirroring OTP's `THE_NON_VALUE` return
+    /// from `erts_bs_get_utf8` (`erts/emulator/beam/erl_bits.c:2115`).
+    InvalidUtf8,
 }
 
 impl BinaryMatchContext {
@@ -286,6 +295,103 @@ impl BinaryMatchContext {
         Ok(Term::binary(bytes))
     }
 
+    /// Extract one UTF-8-encoded Unicode code point and advance the position.
+    ///
+    /// OTP analogue: `erts_bs_get_utf8` (`erts/emulator/beam/erl_bits.c:2115`),
+    /// the body of the `i_bs_get_utf8` emulator op. Reads 1-4 bytes per RFC
+    /// 3629, validating: the first byte names the sequence length (overlong
+    /// lead bytes `0xC0`/`0xC1` and `0xF8..=0xFF` are rejected); each
+    /// continuation byte's top two bits are `10`; multi-byte sequences are
+    /// not overlong (`0xE0 < 0xA0`, `0xF0 < 0x90`); the result is not a
+    /// UTF-16 surrogate (`0xD800..=0xDFFF`) and not above `0x10FFFF`.
+    ///
+    /// Returns the decoded code point as a `Term::int`. Failure modes:
+    ///
+    /// - [`BitExtractError::NotEnoughBits`] when fewer than `8 * sequence_len`
+    ///   bits remain (including the initial 8-bit check before the lead byte
+    ///   is examined).
+    /// - [`BitExtractError::InvalidUtf8`] for any of the encoding validity
+    ///   failures above.
+    ///
+    /// Both failure variants leave the position unchanged. Non-byte-aligned
+    /// match contexts are supported -- each byte is assembled MSB-first via
+    /// the underlying `bit_at`, mirroring OTP's `erts_align_utf8_bytes`.
+    pub fn get_utf8(&mut self) -> Result<Term, BitExtractError> {
+        let remaining = self.bits_remaining();
+        if remaining < 8 {
+            return Err(BitExtractError::NotEnoughBits);
+        }
+        let b0 = self.peek_byte(0);
+        let (code_point, total_bits) = match utf8_trailing_bytes(b0) {
+            0 => (b0 as u32, 8),
+            1 => {
+                if remaining < 16 {
+                    return Err(BitExtractError::NotEnoughBits);
+                }
+                let a = self.peek_byte(1);
+                if a & 0xC0 != 0x80 {
+                    return Err(BitExtractError::InvalidUtf8);
+                }
+                // No further overlong check needed: utf8_trailing_bytes only
+                // returns 1 for 0xC2..=0xDF, so the minimum code point is 0x80.
+                let cp = ((b0 as u32) << 6) + a as u32 - 0x3080;
+                (cp, 16)
+            }
+            2 => {
+                if remaining < 24 {
+                    return Err(BitExtractError::NotEnoughBits);
+                }
+                let a = self.peek_byte(1);
+                let b = self.peek_byte(2);
+                if (a & 0xC0) != 0x80 || (b & 0xC0) != 0x80 || (b0 == 0xE0 && a < 0xA0) {
+                    return Err(BitExtractError::InvalidUtf8);
+                }
+                let cp = (((b0 as u32) << 6) + a as u32) << 6;
+                let cp = cp + b as u32 - 0x000E_2080;
+                if (0xD800..=0xDFFF).contains(&cp) {
+                    return Err(BitExtractError::InvalidUtf8);
+                }
+                (cp, 24)
+            }
+            3 => {
+                if remaining < 32 {
+                    return Err(BitExtractError::NotEnoughBits);
+                }
+                let a = self.peek_byte(1);
+                let b = self.peek_byte(2);
+                let c = self.peek_byte(3);
+                if (a & 0xC0) != 0x80
+                    || (b & 0xC0) != 0x80
+                    || (c & 0xC0) != 0x80
+                    || (b0 == 0xF0 && a < 0x90)
+                {
+                    return Err(BitExtractError::InvalidUtf8);
+                }
+                let cp = ((((b0 as u32) << 6) + a as u32) << 6) + b as u32;
+                let cp = (cp << 6) + c as u32 - 0x03C8_2080;
+                if cp > 0x10FFFF {
+                    return Err(BitExtractError::InvalidUtf8);
+                }
+                (cp, 32)
+            }
+            _ => return Err(BitExtractError::InvalidUtf8),
+        };
+        self.bit_pos += total_bits;
+        Ok(Term::int(code_point as i64))
+    }
+
+    /// Read 8 bits MSB-first at `byte_offset` bytes past the current position,
+    /// without advancing. Mirrors OTP's `erts_align_utf8_bytes` for the
+    /// non-aligned case: each source bit is sampled in stream order.
+    fn peek_byte(&self, byte_offset: usize) -> u8 {
+        let base_bit = self.bit_pos + byte_offset * 8;
+        let mut acc = 0u8;
+        for i in 0..8 {
+            acc = (acc << 1) | (self.bit_at(base_bit + i) as u8);
+        }
+        acc
+    }
+
     /// Skip `num_bits` bits, advancing the position.
     ///
     /// OTP analogue: `i_bs_skip` (`bs_instrs.tab`).
@@ -334,6 +440,21 @@ impl BinaryMatchContext {
         let start_byte = start_bit / 8;
         let num_bytes = num_bits / 8;
         Ok(self.base[start_byte..start_byte + num_bytes].to_vec())
+    }
+}
+
+/// The number of trailing bytes in a UTF-8 sequence whose first byte is `b`,
+/// per RFC 3629. Returns `9` for any byte that cannot validly start a
+/// sequence (continuation bytes `0x80..=0xBF`, overlong leads `0xC0`/`0xC1`,
+/// and out-of-range `0xF8..=0xFF`). Matches the lookup table in OTP's
+/// `erts_bs_get_utf8` (`erts/emulator/beam/erl_bits.c:2126`).
+fn utf8_trailing_bytes(b: u8) -> u8 {
+    match b {
+        0x00..=0x7F => 0,
+        0xC2..=0xDF => 1,
+        0xE0..=0xEF => 2,
+        0xF0..=0xF7 => 3,
+        _ => 9,
     }
 }
 
@@ -458,5 +579,122 @@ mod tests {
         let mut c = ctx(&[0x47, 0x45]);
         assert!(!c.match_eq(16, 0x0000).unwrap());
         assert_eq!(c.bit_pos(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // get_utf8 -- one decoded code point per call, advancing by the encoded
+    // length. Covers the four length classes, the malformed-sequence cases
+    // OTP rejects, and the byte-unaligned context.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn get_utf8_ascii_one_byte() {
+        // 'A' = U+0041 = 0x41 -- ASCII, single-byte encoding.
+        let mut c = ctx(&[0x41]);
+        let cp = c.get_utf8().unwrap();
+        assert_eq!(cp, Term::int(0x41));
+        assert_eq!(c.bit_pos(), 8);
+    }
+
+    #[test]
+    fn get_utf8_two_byte() {
+        // 'ä' = U+00E4 = 0xC3 0xA4.
+        let mut c = ctx(&[0xC3, 0xA4]);
+        let cp = c.get_utf8().unwrap();
+        assert_eq!(cp, Term::int(0x00E4));
+        assert_eq!(c.bit_pos(), 16);
+    }
+
+    #[test]
+    fn get_utf8_three_byte() {
+        // '猫' (U+732B) = 0xE7 0x8C 0xAB.
+        let mut c = ctx(&[0xE7, 0x8C, 0xAB]);
+        let cp = c.get_utf8().unwrap();
+        assert_eq!(cp, Term::int(0x732B));
+        assert_eq!(c.bit_pos(), 24);
+    }
+
+    #[test]
+    fn get_utf8_four_byte() {
+        // 'GRINNING FACE' U+1F600 = 0xF0 0x9F 0x98 0x80.
+        let mut c = ctx(&[0xF0, 0x9F, 0x98, 0x80]);
+        let cp = c.get_utf8().unwrap();
+        assert_eq!(cp, Term::int(0x1F600));
+        assert_eq!(c.bit_pos(), 32);
+    }
+
+    #[test]
+    fn get_utf8_consecutive_advances_position() {
+        // "Ä!" = 0xC3 0x84 0x21 ; should decode U+00C4 then U+0021.
+        let mut c = ctx(&[0xC3, 0x84, 0x21]);
+        assert_eq!(c.get_utf8().unwrap(), Term::int(0x00C4));
+        assert_eq!(c.get_utf8().unwrap(), Term::int(0x0021));
+        assert_eq!(c.bits_remaining(), 0);
+    }
+
+    #[test]
+    fn get_utf8_truncated_returns_not_enough_bits() {
+        // Lead byte announces a 2-byte sequence but the buffer is one byte.
+        let mut c = ctx(&[0xC3]);
+        assert_eq!(c.get_utf8(), Err(BitExtractError::NotEnoughBits));
+        assert_eq!(c.bit_pos(), 0, "failure must leave the position unchanged");
+    }
+
+    #[test]
+    fn get_utf8_lone_continuation_byte() {
+        // 0x80 is a continuation byte; not a valid first byte.
+        let mut c = ctx(&[0x80]);
+        assert_eq!(c.get_utf8(), Err(BitExtractError::InvalidUtf8));
+        assert_eq!(c.bit_pos(), 0);
+    }
+
+    #[test]
+    fn get_utf8_overlong_lead_byte() {
+        // 0xC0 / 0xC1 would encode an ASCII code point in two bytes -- overlong.
+        let mut c = ctx(&[0xC0, 0xAF]);
+        assert_eq!(c.get_utf8(), Err(BitExtractError::InvalidUtf8));
+    }
+
+    #[test]
+    fn get_utf8_overlong_three_byte() {
+        // 0xE0 with second byte < 0xA0 is the overlong path that
+        // erts_bs_get_utf8 specifically guards against.
+        let mut c = ctx(&[0xE0, 0x80, 0xAF]);
+        assert_eq!(c.get_utf8(), Err(BitExtractError::InvalidUtf8));
+    }
+
+    #[test]
+    fn get_utf8_surrogate_rejected() {
+        // U+D800 high surrogate would encode as 0xED 0xA0 0x80.
+        let mut c = ctx(&[0xED, 0xA0, 0x80]);
+        assert_eq!(c.get_utf8(), Err(BitExtractError::InvalidUtf8));
+    }
+
+    #[test]
+    fn get_utf8_beyond_max_code_point_rejected() {
+        // 0xF4 0x90 0x80 0x80 would decode to U+110000 -- one past the max.
+        let mut c = ctx(&[0xF4, 0x90, 0x80, 0x80]);
+        assert_eq!(c.get_utf8(), Err(BitExtractError::InvalidUtf8));
+    }
+
+    #[test]
+    fn get_utf8_bad_continuation_byte() {
+        // Lead 0xC3 wants a continuation byte 0x80..=0xBF; 0x41 ('A') is not.
+        let mut c = ctx(&[0xC3, 0x41]);
+        assert_eq!(c.get_utf8(), Err(BitExtractError::InvalidUtf8));
+    }
+
+    #[test]
+    fn get_utf8_non_byte_aligned_context() {
+        // Skip 4 bits so the next byte spans two source bytes -- exercises
+        // peek_byte's bit_at assembly. Bytes 0xC3 0xA4 shifted right by 4
+        // bits look like leading nibble 0xX, then 0xC3 0xA4 with the
+        // trailing nibble. We build a buffer where, after 4 bits skipped,
+        // the next 16 bits assemble to 0xC3 0xA4 -- pack 0x0C 0x3A 0x40.
+        let mut c = ctx(&[0x0C, 0x3A, 0x40]);
+        c.skip(4).unwrap();
+        let cp = c.get_utf8().unwrap();
+        assert_eq!(cp, Term::int(0x00E4));
+        assert_eq!(c.bit_pos(), 4 + 16);
     }
 }

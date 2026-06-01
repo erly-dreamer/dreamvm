@@ -8398,6 +8398,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // bs_get_utf8 {fail, ms, dst} -- decode one UTF-8 code point from
+            // the match context in `ms` and bind it in `dst`. Truncated /
+            // malformed input branches to `fail`. The IR has already dropped
+            // the OTP `Live` and `Flags` operands per `ops.tab:1286`.
+            // ------------------------------------------------------------------
+            Instruction::BsGetUtf8 { fail, ms, dst } => {
+                dispatch::binary::get_utf8(process, &cur_module, *fail, ms, *dst)?;
+            }
+
+            // ------------------------------------------------------------------
             // bs_init_writable -- replace X(0) with an empty binary. The size
             // hint X(0) previously held is discarded; DREAM's immutable binary
             // representation can't use it.
@@ -14935,6 +14945,112 @@ mod tests {
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None);
         assert!(result.is_ok(), "bs_get_binary2 run failed: {result:?}");
+        assert_eq!(
+            process.x_regs[1],
+            Term::from(-1i64),
+            "expected fail branch sentinel"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // bs_get_utf8 -- one UTF-8 code point per call; bad sequences and
+    // truncated buffers branch to fail without committing.
+    // -----------------------------------------------------------------------
+
+    fn bs_get_utf8_module() -> DreamModule {
+        use dreamvm_ir::Label;
+
+        let fail = Label(1);
+        let return_label = Label(2);
+        let instructions = vec![
+            Instruction::Label { n: 3 },
+            Instruction::BsStartMatch3 {
+                fail,
+                src: Operand::Register(Register::X(0)),
+                live: 1,
+                dst: Register::X(0),
+            },
+            Instruction::BsGetUtf8 {
+                fail,
+                ms: Operand::Register(Register::X(0)),
+                dst: Register::X(1),
+            },
+            Instruction::Jump {
+                label: return_label,
+            },
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(-1i64)),
+                dst: Register::X(1),
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ];
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("bs_get_utf8_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(3), 0usize);
+        label_offsets.insert(Label(1), 4usize);
+        label_offsets.insert(Label(2), 6usize);
+        DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
+    }
+
+    #[test]
+    fn bs_get_utf8_decodes_ascii_codepoint() {
+        let module = bs_get_utf8_module();
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(b"A".to_vec());
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf8 run failed: {result:?}");
+        assert_eq!(
+            process.x_regs[1],
+            Term::from(0x41i64),
+            "expected 'A' = U+0041"
+        );
+    }
+
+    #[test]
+    fn bs_get_utf8_decodes_multibyte_codepoint() {
+        // U+1F600 = 0xF0 0x9F 0x98 0x80
+        let module = bs_get_utf8_module();
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xF0, 0x9F, 0x98, 0x80]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf8 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(0x1F600i64));
+    }
+
+    #[test]
+    fn bs_get_utf8_truncated_branches_to_fail() {
+        // Lead announces 2-byte sequence; only 1 byte available.
+        let module = bs_get_utf8_module();
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xC3]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf8 run failed: {result:?}");
+        assert_eq!(
+            process.x_regs[1],
+            Term::from(-1i64),
+            "expected fail branch sentinel"
+        );
+    }
+
+    #[test]
+    fn bs_get_utf8_malformed_branches_to_fail() {
+        // Lone continuation byte 0x80 -- not a valid first byte.
+        let module = bs_get_utf8_module();
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0x80]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf8 run failed: {result:?}");
         assert_eq!(
             process.x_regs[1],
             Term::from(-1i64),

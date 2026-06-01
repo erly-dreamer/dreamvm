@@ -1836,6 +1836,26 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_get_utf8/5 -- one UTF-8 code point from a match context.
+        //
+        // Operands: Fail Ms Live Flags Dst. OTP rewrites this to
+        // `i_bs_get_utf8 Ms Fail Dst` (`ops.tab:1286`), dropping Live (GC
+        // hint) and Flags (UTF-8 carries no endianness). DREAM lowers
+        // directly to that shape.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1286`.
+        // ------------------------------------------------------------------
+        "bs_get_utf8" => {
+            expect_arg_count(op, args, 5)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            // args[2] = Live (GC hint); args[3] = Flags (no UTF-8 endianness);
+            // both intentionally dropped.
+            let dst = require_dst_reg(op, args, 4, "dst")?;
+            out.push(Instruction::BsGetUtf8 { fail, ms, dst });
+        }
+
+        // ------------------------------------------------------------------
         // bs_init_writable/0 -- initialise a writable binary in X(0).
         //
         // Zero-arity opcode; the size source and destination wrapper moves

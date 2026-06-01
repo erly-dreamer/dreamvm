@@ -1314,6 +1314,38 @@ pub enum Instruction {
         segments: Vec<BsConstructSegment>,
     },
 
+    /// `bs_get_utf8 {fail, ms, dst}` -- read one UTF-8-encoded code point.
+    ///
+    /// The OTP UTF segment matcher (`<<C/utf8, _/binary>>`). `bs_match`
+    /// (OTP 25+) folds most binary matches into a command list, but the UTF
+    /// segments are still emitted as standalone `bs_get_utf{8,16,32}`
+    /// opcodes (`unicode.beam` is the surface that drove iter 24).
+    ///
+    /// The genop is `bs_get_utf8 {Fail, Ms, Live, Flags, Dst}` (arity 5);
+    /// the loader rewrites it to `i_bs_get_utf8 Ms Fail Dst` per
+    /// `ops.tab:1286`, dropping `Live` (a GC hint, unused by DREAM) and
+    /// `Flags` (UTF-8 has no endianness). The IR carries the rewritten
+    /// triple to match the runtime shape.
+    ///
+    /// Reads 1-4 source bytes (always a whole-byte sequence per RFC 3629).
+    /// On a malformed sequence -- bad lead byte, bad continuation byte,
+    /// overlong encoding, surrogate, or code point > 0x10FFFF -- control
+    /// branches to `fail`. On a truncated sequence (fewer than
+    /// `8 * sequence_len` bits remaining) control also branches to `fail`,
+    /// mirroring OTP's unified `THE_NON_VALUE` return.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1286` and the body at
+    /// `erts/emulator/beam/emu/bs_instrs.tab:948-981` (`i_bs_get_utf8`),
+    /// dispatching into `erts_bs_get_utf8` at `erl_bits.c:2115`.
+    BsGetUtf8 {
+        /// Failure label.
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Destination register for the decoded code point (a small integer).
+        dst: Register,
+    },
+
     /// `bs_init_writable` -- initialise a writable binary in X(0).
     ///
     /// Zero-operand opcode. On entry X(0) holds the desired initial capacity
