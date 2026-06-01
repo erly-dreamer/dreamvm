@@ -62,7 +62,7 @@ use dreamvm_code_server::{
 use dreamvm_etf::etf_to_dream;
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
 use crate::{EntryPoint, RunResult, Scheduler};
@@ -278,8 +278,8 @@ impl<'a> BootExecutor<'a> {
     fn drive_until_exit(&mut self, target: &ErlPid) -> DriveOutcome {
         for _ in 0..self.apply_slot_budget {
             match self.scheduler.run_one() {
-                RunResult::Exited(pid, ExitReason::Normal, _value) if pid == *target => {
-                    return DriveOutcome::Returned;
+                RunResult::Exited(pid, ExitReason::Normal, value) if pid == *target => {
+                    return DriveOutcome::Returned(value);
                 }
                 RunResult::Exited(pid, ExitReason::Abnormal(reason), _) if pid == *target => {
                     return DriveOutcome::Crashed(format!("{reason:?}"));
@@ -344,12 +344,38 @@ fn exited_with_reason(scheduler: &Scheduler, pid: &ErlPid) -> Option<String> {
     }
 }
 
+/// Extract the registerable pid from an OTP `start_in_kernel`-shaped return
+/// value. OTP `init.erl::start_in_kernel/5` (line 1437) accepts `{ok, Pid}`,
+/// `{ok, Pid, _Info}`, and a bare `Pid`; this mirrors that envelope.
+fn extract_kernel_process_pid(value: &Term) -> Option<ErlPid> {
+    match &value.0 {
+        Repr::Pid(p) => Some(p.inner().clone()),
+        Repr::Tuple(elems) => {
+            let head = elems.first()?;
+            let is_ok = matches!(&head.0, Repr::Atom(a) if a.atom().as_str() == "ok");
+            if !is_ok {
+                return None;
+            }
+            match (elems.len(), elems.get(1)?) {
+                (2, t) | (3, t) => match &t.0 {
+                    Repr::Pid(p) => Some(p.inner().clone()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Outcome of [`BootExecutor::drive_until_exit`].
 enum DriveOutcome {
-    /// Target process exited normally. OTP's `eval_script` discards the apply
-    /// return value (the directive is fire-and-forget), so the executor does
-    /// the same -- the apply having reached normal exit is all that matters.
-    Returned,
+    /// Target process exited normally. Carries the apply return value -- the
+    /// `apply` directive discards it (OTP's `eval_script` is fire-and-forget
+    /// for `apply`), but `kernelProcess` consumes it to extract the
+    /// gen_server `Pid` to register under the directive's `name` per OTP's
+    /// `init.erl::start_in_kernel/5` clause.
+    Returned(Term),
     /// Target process crashed (abnormal exit, kill, or uncaught exception).
     Crashed(String),
     /// Scheduler drained with the target still alive (nothing else can wake it).
@@ -405,12 +431,21 @@ impl BootContext for BootExecutor<'_> {
         if self.fatal.is_some() {
             return;
         }
-        // OTP's `init.erl::start_in_kernel/5` (line 1437) calls
-        // `start_it({mfa,Mod,Fun,Args})` -> `apply(Mod,Fun,Args)` synchronously
-        // and stores the returned pid under `Server`. DREAM mirrors that:
-        // spawn the MFA + register the resulting pid under `entry.name`. A
-        // failure becomes a fatal -- a real boot cannot proceed without its
-        // kernel processes.
+        // OTP's `init.erl::start_in_kernel/5` (line 1437) does
+        // `Res = apply(Mod, Fun, Args)` synchronously and then
+        // `Pid = case Res of {ok, P} -> P; {ok, P, _} -> P; P when is_pid(P) -> P end`
+        // -- the pid registered under `Server` is the one the MFA *returned*,
+        // not the caller's pid. For a `gen_server:start_link`-shaped MFA
+        // (e.g. `logger_server:start_link/0`), the caller spawns a child via
+        // `proc_lib:start_link` and returns `{ok, ChildPid}`; if we register
+        // the caller pid instead, later `whereis(Server)` resolves to a dead
+        // pid (the caller exits Normal after returning) and every
+        // `gen_server:call(Server, ...)` raises `noproc`.
+        //
+        // The Normal exit of the caller after returning `{ok, ChildPid}` does
+        // NOT kill the child: BEAM ignores `Normal` link-exit signals at the
+        // receiver (`erl_process.c` "trap_exit irrelevant for normal"), so
+        // the gen_server stays alive without the caller having to remain.
         let arity = entry.args.len();
         let pid = match self.spawn_mfa(&entry.module, &entry.function, &entry.args) {
             Ok((pid, _)) => pid,
@@ -450,11 +485,57 @@ impl BootContext for BootExecutor<'_> {
                 return;
             }
         };
+        // Drive the caller to completion and extract its return value.
+        let returned = match self.drive_until_exit(&pid) {
+            DriveOutcome::Returned(value) => value,
+            DriveOutcome::Crashed(reason) => {
+                self.fatal.get_or_insert(BootExecError::KernelProcess {
+                    server: entry.name.as_str().to_string(),
+                    module: entry.module.as_str().to_string(),
+                    function: entry.function.as_str().to_string(),
+                    arity,
+                    reason: format!("start MFA crashed: {reason}"),
+                });
+                return;
+            }
+            DriveOutcome::Wedged => {
+                self.fatal.get_or_insert(BootExecError::KernelProcess {
+                    server: entry.name.as_str().to_string(),
+                    module: entry.module.as_str().to_string(),
+                    function: entry.function.as_str().to_string(),
+                    arity,
+                    reason: "run queue drained while start MFA still alive".to_string(),
+                });
+                return;
+            }
+            DriveOutcome::BudgetExceeded => {
+                self.fatal.get_or_insert(BootExecError::ApplyWedged {
+                    module: entry.module.as_str().to_string(),
+                    function: entry.function.as_str().to_string(),
+                    arity,
+                    budget: self.apply_slot_budget,
+                });
+                return;
+            }
+        };
+        let registerable = match extract_kernel_process_pid(&returned) {
+            Some(p) => p,
+            None => {
+                self.fatal.get_or_insert(BootExecError::KernelProcess {
+                    server: entry.name.as_str().to_string(),
+                    module: entry.module.as_str().to_string(),
+                    function: entry.function.as_str().to_string(),
+                    arity,
+                    reason: format!("start MFA returned a non-pid/{{ok,Pid}} value: {returned:?}"),
+                });
+                return;
+            }
+        };
         let server_idx = self.intern(&entry.name);
         if let Err(reg_err) = self
             .scheduler
             .process_table_mut()
-            .register_name(server_idx, pid)
+            .register_name(server_idx, registerable)
         {
             self.fatal.get_or_insert(BootExecError::KernelProcess {
                 server: entry.name.as_str().to_string(),
@@ -516,7 +597,7 @@ impl BootContext for BootExecutor<'_> {
 
         let budget = self.apply_slot_budget;
         match self.drive_until_exit(&pid) {
-            DriveOutcome::Returned => Ok(()),
+            DriveOutcome::Returned(_) => Ok(()),
             DriveOutcome::Crashed(reason) => {
                 let err = BootExecError::ApplyFailed {
                     module: entry.module.as_str().to_string(),

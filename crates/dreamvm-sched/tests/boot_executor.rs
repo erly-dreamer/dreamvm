@@ -278,9 +278,16 @@ fn phase2_executor_kernel_process_failure_stops_subsequent_instructions() {
     }
 }
 
-/// `kernelProcess` directives spawn-and-register: the named pid is reachable
-/// via the scheduler's process-table `whereis`-equivalent (registered name
-/// lookup) after the executor runs.
+/// `kernelProcess` directives drive the start MFA to normal exit and register
+/// the pid the MFA *returned*, mirroring OTP `init.erl::start_in_kernel/5`
+/// (`Res = apply(Mod, Fun, Args)`, then extract `Pid` from `{ok, Pid}` |
+/// `{ok, Pid, _}` | `Pid` and register it under `Server`).
+///
+/// The `start_link`-shaped MFA used here spawns a long-lived child and
+/// returns `{ok, ChildPid}`; the caller process exits normally after
+/// returning, but the child stays alive (BEAM ignores `Normal` link-exit
+/// signals at the receiver), and the registered name resolves to the
+/// child -- the same observable shape OTP's `kernelProcess` produces.
 #[test]
 fn phase2_executor_registers_kernel_processes() {
     let Some(erlc) = erlc_path() else {
@@ -289,13 +296,16 @@ fn phase2_executor_registers_kernel_processes() {
     };
     let dir = unique_tmpdir("kproc");
 
-    // A kernel process that loops forever (the boot pattern) so it stays alive
-    // and registered. A `receive after infinity` keeps it parked.
     compile(
         &erlc,
         &dir,
         "boot_kp_target",
-        "-module(boot_kp_target).\n-export([loop/0]).\nloop() -> receive _ -> loop() end.\n",
+        "-module(boot_kp_target).\n\
+         -export([start_link/0, child/0]).\n\
+         start_link() ->\n\
+             Pid = spawn(boot_kp_target, child, []),\n\
+             {ok, Pid}.\n\
+         child() -> receive _ -> child() end.\n",
     );
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
@@ -306,7 +316,7 @@ fn phase2_executor_registers_kernel_processes() {
         BootInstruction::KernelProcess(CsKernelProcessEntry {
             name: atom("kp_under_test"),
             module: atom("boot_kp_target"),
-            function: atom("loop"),
+            function: atom("start_link"),
             args: vec![],
         }),
     ]);
@@ -315,15 +325,25 @@ fn phase2_executor_registers_kernel_processes() {
         .run(&script)
         .expect("phase2: kernelProcess must spawn-and-register");
 
-    // The registered name must resolve to a live pid.
+    // The registered name must resolve to a live pid (the *child*, which the
+    // start MFA returned via `{ok, Pid}` -- not the caller pid that ran the
+    // start MFA itself).
     let server_idx = sched
         .atom_table()
         .intern("kp_under_test")
         .expect("intern kp_under_test");
-    let resolved = sched.process_table().whereis_name(&server_idx);
+    let resolved = sched
+        .process_table()
+        .whereis_name(&server_idx)
+        .expect("kernelProcess must register `kp_under_test` under its server name");
+    let pid = match resolved {
+        dreamvm_process::RegName::Pid(p) => p,
+        other => panic!("expected RegName::Pid, got {other:?}"),
+    };
     assert!(
-        resolved.is_some(),
-        "kernelProcess must register `kp_under_test` under its server name"
+        sched.process_table().get(&pid).is_some(),
+        "the registered pid (the child returned via {{ok, ChildPid}}) \
+         must still be alive in the process table"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

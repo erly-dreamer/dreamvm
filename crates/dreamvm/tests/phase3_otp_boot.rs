@@ -45,7 +45,7 @@
 use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_sched::{BootExecutor, Scheduler};
 use erly_symbols::Atom;
 
@@ -92,21 +92,16 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// running afterwards. Until the empirical loop reaches its goal, this panics
 /// with the current iteration's surface in the message.
 ///
-/// **Iteration 4 surface (current):** the apply returns
-/// `{error, {kernel, {bad_return, {'EXIT', {noproc, {gen_server, call,
-/// [logger, ...]}}}}}}`. `application:ensure_all_started/1` got all the way
-/// through start_application + the master redirect; the master's
-/// `kernel:start/2` callback then tried to configure the `logger` gen_server
-/// via `gen_server:call(logger, {change_config, set, simple, filters, ...},
-/// infinity)` and got `noproc` because `logger` is not registered.
-///
-/// OTP's real `start.boot` starts the logger as a kernelProcess
-/// (`{logger_server, start_link, []}`) *before* any apply directive runs, so
-/// kernel:start always sees a live `logger`. The probe needs to do the same:
-/// add `BootInstruction::KernelProcess` for `logger ->
-/// logger_server:start_link/0` to the script. Next iteration: extend the
-/// script with that directive (and possibly others -- the empirical loop
-/// names them as they surface).
+/// **Iteration 5 surface (current):** while driving the `kernelProcess`
+/// directive for `logger_server:start_link/0`, the interpreter raises an
+/// `InterpError::UnsupportedInstruction { name: "call_ext_only" }` -- i.e.
+/// the bytecode reached a `call_ext_only` opcode whose target MFA could not
+/// be resolved through any of the dispatch fallbacks (BIF table /
+/// process-BIF table / lists-HO / maps-HO / ETS-HO / module table /
+/// auto-load). Most likely a primitive used by `logger_server`/`gen_server`/
+/// `proc_lib`'s `start_link` chain that is not yet in DREAM's BIF surface.
+/// Next iteration: enable `DREAMVM_TRACE_DISPATCH=1` and re-run; the trace
+/// names the failing `M:F/A`, which becomes the next BIF gap to wire.
 #[test]
 #[ignore = "phase3 empirical-loop probe: pass --ignored to iterate"]
 fn phase3_application_ensure_all_started_kernel() {
@@ -152,11 +147,25 @@ fn phase3_application_ensure_all_started_kernel() {
          application:start through the OTP path"
     );
 
-    let script = make_script(vec![BootInstruction::Apply(ApplyEntry {
-        module: atom("application"),
-        function: atom("ensure_all_started"),
-        args: vec![erly_etf::Term::Atom(atom("kernel"))],
-    })]);
+    // Mirror OTP `start.boot`'s pre-apply `kernelProcess` directives. Real
+    // boot starts heart + logger + application_controller before any apply;
+    // DREAM has `application_controller` as a Rust placeholder already, heart
+    // is a fault-watchdog the probe does not need, but `logger_server` MUST
+    // be registered before `kernel:start/2` runs (it calls
+    // `gen_server:call(logger, ...)`).
+    let script = make_script(vec![
+        BootInstruction::KernelProcess(KernelProcessEntry {
+            name: atom("logger"),
+            module: atom("logger_server"),
+            function: atom("start_link"),
+            args: vec![],
+        }),
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("application"),
+            function: atom("ensure_all_started"),
+            args: vec![erly_etf::Term::Atom(atom("kernel"))],
+        }),
+    ]);
 
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
