@@ -199,6 +199,151 @@ fn phase2_executor_surfaces_apply_crash() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A closure built in a module that was autoloaded *after* the process
+/// entered dispatch must still resolve when invoked via a higher-order
+/// BIF (`lists:foldl/3`).
+///
+/// Iter 30's surface: `apply_fun_inner` synced `process.module_table` from
+/// `ctx.module_table` only on first dispatch entry. A module autoloaded
+/// mid-boot landed in `Scheduler::module_table` (so the next slot's
+/// `ctx.module_table` had it) but never propagated to the running
+/// process's stale snapshot. `apply_fun` then raised badfun for closures
+/// whose module was already loaded by the scheduler. The fix made the
+/// refresh fire every dispatch entry.
+///
+/// The test exercises the path end-to-end:
+/// - `iter30_holder` is loaded only on the code path (not pre-registered).
+/// - `iter30_driver:go/0` calls `iter30_holder:make_adder/1` (which
+///   triggers autoload of iter30_holder), getting back a closure whose
+///   `module = iter30_holder`.
+/// - Then it folds that closure with `lists:foldl/3` -- a HO BIF -- which
+///   re-enters dispatch via `apply_fun`. apply_fun resolves
+///   closure.module against `process.module_table`; the stale-snapshot
+///   bug would badfun here.
+///
+/// Without the iter 30 fix, this test raises `error:{badfun, _}` inside
+/// the apply; with it, the fold completes and returns the expected sum.
+#[test]
+fn phase2_executor_cross_module_closure_after_autoload() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 28.3 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("xmod-closure-autoload");
+
+    // The holder module: `make_adder(N)` returns a closure of arity 2 that
+    // captures `N` in its env (env_len = 1, the same shape as the iter-30
+    // surface in erl_features:init_features/0's fun-5).
+    compile(
+        &erlc,
+        &dir,
+        "iter30_holder",
+        "-module(iter30_holder).\n\
+         -export([make_adder/1]).\n\
+         make_adder(N) -> fun(X, Acc) -> X + Acc + N end.\n",
+    );
+
+    // The driver module: calls iter30_holder (forcing autoload), then folds
+    // with the returned closure. lists:foldl/3 is a HoBifEntry -- it
+    // re-enters dispatch via apply_fun, which must resolve the closure's
+    // defining module against process.module_table.
+    compile(
+        &erlc,
+        &dir,
+        "iter30_driver",
+        "-module(iter30_driver).\n\
+         -export([go/0]).\n\
+         go() ->\n\
+             F = iter30_holder:make_adder(10),\n\
+             %% 0 + (1+10) + (2+10) + (3+10) = 36.\n\
+             Result = lists:foldl(F, 0, [1, 2, 3]),\n\
+             {ok, Result}.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    // PrimLoad only iter30_driver -- iter30_holder must autoload on first
+    // cross-module call inside go/0. That's the staleness trigger.
+    let script = make_script(vec![
+        BootInstruction::PrimLoad(vec![atom("iter30_driver")]),
+        BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
+            module: atom("iter30_driver"),
+            function: atom("go"),
+            args: vec![],
+        }),
+    ]);
+
+    let outcome = BootExecutor::new(&mut sched).run(&script);
+    assert!(
+        outcome.is_ok(),
+        "cross-module closure after autoload must dispatch cleanly; got {outcome:?} \
+         -- iter 30's bug regressed (process.module_table stale snapshot)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `apply` whose MFA returns `{error, Reason}` (not raises -- returns)
+/// must still surface as `BootExecError::ApplyFailed`. Pre-iter-29 the boot
+/// driver swallowed the result with `_ = apply(...)`, so
+/// `application:ensure_all_started/1` returning `{error, ...}` produced no
+/// observable failure -- the probe panicked "kernel not running" with no
+/// reason. The iter 29 fix makes the driver match `{error, R}` and exit
+/// `{boot_failed, {apply, _, _, _, {returned_error, R}}}`. This test
+/// regression-nets that path so a future "simplify the driver" change
+/// can't reintroduce the swallow.
+#[test]
+fn phase2_executor_surfaces_apply_returning_error_tuple() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 28.3 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply-returns-error");
+
+    compile(
+        &erlc,
+        &dir,
+        "boot_apply_returns_error",
+        "-module(boot_apply_returns_error).\n\
+         -export([go/0]).\n\
+         go() -> {error, my_specific_reason}.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let script = make_script(vec![
+        BootInstruction::PrimLoad(vec![atom("boot_apply_returns_error")]),
+        BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
+            module: atom("boot_apply_returns_error"),
+            function: atom("go"),
+            args: vec![],
+        }),
+    ]);
+
+    let err = BootExecutor::new(&mut sched).run(&script).unwrap_err();
+    match err {
+        BootExecError::ApplyFailed {
+            module,
+            function,
+            arity,
+            reason,
+        } => {
+            assert_eq!(module, "boot_apply_returns_error");
+            assert_eq!(function, "go");
+            assert_eq!(arity, 0);
+            assert!(
+                reason.contains("returned_error") && reason.contains("my_specific_reason"),
+                "the apply's returned {{error, _}} must surface verbatim; got: {reason}"
+            );
+        }
+        other => panic!("expected ApplyFailed for {{error, _}} return, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An `apply` whose MFA names a function that does not exist on the loaded
 /// module surfaces a precise `ApplyFailed` with an "undef" diagnosis -- not a
 /// generic "drained while alive" wedge. (DREAM's `Scheduler::spawn` exits
