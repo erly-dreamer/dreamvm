@@ -997,8 +997,21 @@ pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
 ///
 /// Atoms are globally interned in `erly-symbols`, so a name resolved through a
 /// throwaway `AtomTable` carries the same canonical `AtomId` as the same name
-/// resolved anywhere else. This is the standard idiom for BIFs that need to
-/// produce a fixed result atom without an injected interner.
+/// resolved anywhere else. `AtomIndex` equality (`crates/dreamvm-term/src/
+/// atom_index.rs:121-128`) compares canonical atoms, NOT the per-table packed
+/// index bits, so a `Term` produced here compares equal to one produced by
+/// the scheduler's own atom table for the same name. This is the standard
+/// idiom for BIFs that need to produce a fixed result atom without an
+/// injected interner.
+///
+/// **Caveat:** the throwaway table itself is dropped on return; the atom name
+/// is globally canonical but is not guaranteed to have been inserted into any
+/// specific scheduler's local `AtomTable`. Scheduler-side lookups that
+/// `intern` the same name will succeed (intern is insert-or-return); a strict
+/// `by_name` lookup that expects pre-existing entry could miss it. The
+/// scheduler-facing lookup paths (`whereis_name`, `register`, process-dict)
+/// all use `intern`, so this caveat is presently theoretical -- but worth
+/// knowing if a future path uses `by_name` directly.
 fn atom_term(name: &str) -> Term {
     let tmp = dreamvm_atom_table::AtomTable::default();
     Term(Repr::Atom(tmp.intern(name).expect("static atom intern")))

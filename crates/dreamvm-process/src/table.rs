@@ -293,6 +293,26 @@ impl ProcessTable {
 
         self.processes.insert(erl_pid.clone(), process);
 
+        // Inherit group leader from the parent at spawn time
+        // (`erl_create_process` in OTP sets `child->group_leader =
+        // parent->group_leader`). A child whose parent has no GL set
+        // inherits the parent's *own* pid as GL -- per `group_leader/0`'s
+        // self()-fallback semantics, that's the value the parent itself
+        // observes. Without this inheritance every spawned process would
+        // self-report as its own GL, breaking i/o redirection in a process
+        // tree (Phoenix endpoint workers all inherit the endpoint's GL so
+        // `io:format` lands at the right port).
+        if let Some(ref p_pid) = parent {
+            let inherited = self
+                .processes
+                .get(p_pid)
+                .and_then(|p| p.group_leader.clone())
+                .or_else(|| Some(p_pid.clone()));
+            if let Some(child_proc) = self.processes.get_mut(&erl_pid) {
+                child_proc.group_leader = inherited;
+            }
+        }
+
         // Link the parent to the child (back-link).
         // v0.2 invariant: ProcessTable mutation is single-threaded; the
         // two-step link establishment (child.links first, then parent.links)
@@ -1027,6 +1047,44 @@ mod tests {
         let pid = t.spawn(SpawnOpts::default());
         let proc = t.get(&pid).unwrap();
         assert!(proc.links.is_empty());
+    }
+
+    #[test]
+    fn spawn_link_inherits_parents_group_leader() {
+        // OTP `erl_create_process` sets `child->group_leader =
+        // parent->group_leader`. A root process whose GL has never been
+        // explicitly set inherits its own pid as its effective GL (via the
+        // self-fallback in `group_leader/0`); a child of such a process
+        // therefore inherits the parent's pid.
+        let mut t = table();
+        let root = t.spawn(SpawnOpts::default());
+        let child = t.spawn_link(&root, SpawnOpts::default()).unwrap();
+
+        let child_proc = t.get(&child).unwrap();
+        assert_eq!(
+            child_proc.group_leader.as_ref(),
+            Some(&root),
+            "child must inherit parent's pid as GL when parent had none set"
+        );
+    }
+
+    #[test]
+    fn spawn_link_inherits_explicitly_set_group_leader() {
+        let mut t = table();
+        let endpoint = t.spawn(SpawnOpts::default());
+        let mid = t.spawn(SpawnOpts::default());
+        // Endpoint sets itself as `mid`'s GL (e.g. Phoenix endpoint
+        // overriding `group_leader/2`).
+        t.get_mut(&mid).unwrap().group_leader = Some(endpoint.clone());
+        // Now a child of `mid` should inherit `endpoint`, not `mid`.
+        let child = t.spawn_link(&mid, SpawnOpts::default()).unwrap();
+
+        let child_proc = t.get(&child).unwrap();
+        assert_eq!(
+            child_proc.group_leader.as_ref(),
+            Some(&endpoint),
+            "child must inherit the parent's GL field, not the parent's pid"
+        );
     }
 
     #[test]

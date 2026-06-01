@@ -1862,8 +1862,10 @@ fn dispatch_erlang_runtime_bif(
         // small fixed set; we cover the ones the survey + a `start.boot`
         // walk actually call, returning OTP-faithful values where the
         // distinction matters and a sensible best-effort otherwise. An
-        // unrecognised key falls through to the bif_table (which raises
-        // undef via the pure stub).
+        // unrecognised key raises `badarg` (BEAM-compat: OTP's
+        // `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; code that
+        // catches `{error, badarg}` from `system_info/1` -- e.g. feature
+        // probes -- would misbehave if we raised `undef` instead).
         //
         // Coverage at v0.5 batch 2:
         //   - `otp_release`     -> charlist of OTP major (e.g. "28"), pinned
@@ -1886,7 +1888,10 @@ fn dispatch_erlang_runtime_bif(
                 Repr::Atom(a) => a.atom().as_str().to_string(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            system_info_value(&key, ctx).map(Ok)
+            match system_info_value(&key, ctx) {
+                Some(v) => Some(Ok(v)),
+                None => Some(Err(Exception::badarg_no_interner())),
+            }
         }
 
         // erlang:finish_loading([PreparedCode]) -> ok | {error, [{Mod, Reason}]}
@@ -2063,7 +2068,15 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
                 .unwrap_or(1);
             Some(Term::from(n))
         }
-        "machine" => Some(charlist_from_str("DREAM")),
+        // BEAM-compat (non-negotiable axis): OTP's `erl_vm.h::EMULATOR`
+        // defines this as `"BEAM"` and `erl_bif_info.c::system_info_1`
+        // returns it as a charlist. Any code that runtime-checks for "BEAM"
+        // (Phoenix, Elixir's `:erlang.system_info(:machine)`, `epp.erl`'s
+        // `-ifdef(BEAM)` preprocessor macro) would silently break if DREAM
+        // returned its own identifier. Return "BEAM" -- DREAM is a
+        // BEAM-compatible VM; identity is established elsewhere
+        // (version/system_version).
+        "machine" => Some(charlist_from_str("BEAM")),
         "os_type" => {
             let family = if cfg!(target_os = "linux") {
                 atom("linux")
@@ -2078,9 +2091,9 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
         }
         "thread_pool_size" => Some(Term::from(0_i64)),
         "smp_support" => Some(atom("false")),
-        // Unrecognised key -> let it fall through; the bif_table stub will
-        // raise undef. (OTP would return some value or raise badarg; the
-        // empirical loop in Phase 3 will surface specific keys to add.)
+        // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
+        // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
+        // empirical Phase 3 loop will surface specific keys to add.)
         _ => None,
     }
 }

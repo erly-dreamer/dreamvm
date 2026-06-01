@@ -201,11 +201,10 @@ fn erlang_system_info_covers_boot_critical_keys() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erlang:system_info/1` with an unrecognised key falls through to the
-/// bif_table, which has no entry, so the dispatch raises `undef`. The
-/// process exits abnormally; the test asserts on the exception class.
+/// `erlang:system_info/1` with an unrecognised key raises `badarg` per OTP
+/// (`erl_bif_info.c::system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`).
 #[test]
-fn erlang_system_info_unknown_key_falls_through_to_undef() {
+fn erlang_system_info_unknown_key_raises_badarg() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 28.3 not installed");
         return;
@@ -222,7 +221,7 @@ fn erlang_system_info_unknown_key_falls_through_to_undef() {
              try erlang:system_info(this_key_is_definitely_not_recognised) of\n\
                  V -> {unexpected_value, V}\n\
              catch\n\
-                 error:undef -> caught_undef\n\
+                 error:badarg -> caught_badarg\n\
              end.\n",
     );
 
@@ -230,10 +229,10 @@ fn erlang_system_info_unknown_key_falls_through_to_undef() {
     match &value.0 {
         Repr::Atom(a) => assert_eq!(
             a.atom().as_str(),
-            "caught_undef",
-            "unknown system_info key must raise undef, got {value:?}"
+            "caught_badarg",
+            "unknown system_info key must raise badarg, got {value:?}"
         ),
-        other => panic!("expected caught_undef atom, got {other:?}"),
+        other => panic!("expected caught_badarg atom, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
