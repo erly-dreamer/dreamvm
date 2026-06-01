@@ -105,6 +105,79 @@ schedule.
   indicator, not a backlog. Use it to prioritise what's likely
   to land next, not to pre-emptively implement everything.
 
+- **`just gate` runs no tests, so test regressions slip past local
+  commits.** Iter 22's BIF-index insert silently broke the
+  `factorial_ir_matches_golden_snapshot` test; the regression went
+  un-noticed through iters 22/23 because `just gate` runs only
+  fmt + clippy + check-layers, and `just preflight` (which DOES
+  run `cargo test --workspace`) is documented as a pre-push gate
+  rather than a pre-commit one. **Fix:** add a thin `just check`
+  recipe between gate and preflight that runs gate + a fast
+  `cargo test --lib --tests --quiet` (skips doctests + the slow
+  JIT unsafe test). ~10s runtime; catches test regressions on the
+  local-commit workflow without the full preflight overhead.
+  Document in `justfile` + `bootstrap.md`'s environment-setup
+  section. The Round 1 metadata refactor caught the iter-22
+  regression accidentally (workspace tests ran while I was
+  exercising other parts); a `just check` recipe would have
+  caught it at iter 22's commit instead.
+
+### Phase 4 readiness items
+
+Phase 4 opens when Phase 3 closes (probe reports kernel `running`).
+Known surfaces to watch for:
+
+- **`logger:macro_log` short-circuits the OTP handler chain** (see
+  *Known bugs (latent)* below for the full discussion + fix
+  options). This is the FIRST landmine Phase 4 hits, because the
+  `:logger` application's `:logger_std_h` install is one of
+  Elixir's first boot steps. Plan for this -- the fix is not
+  drop-in.
+- **Elixir's BIF surface is denser than OTP's.** The
+  `cargo xtask bif-gap-sweep` snapshot identifies ~163 missing
+  `erlang:*` MFAs across 1310 OTP modules; Elixir adds its own
+  Erlang-wrapper layer on top. Expect a batch of numeric +
+  binary/atom-conversion BIFs to surface early (`abs/1`, `floor/1`,
+  `ceil/1`, `binary_to_list/{1,3}`, `atom_to_binary/{1,2}`,
+  `binary_to_integer/{1,2}`). The bif-gap-sweep process note above
+  describes how to batch them rather than land one per iter.
+- **`:elixir` application start invokes `:code.ensure_loaded` for
+  a swath of modules at once.** Currently each autoload is
+  individually serviced; profile the boot time once we get there
+  and decide whether bulk-load fast-path is needed (probably not
+  for v0.5; it is a Z4-perf-tail item).
+
+### Phase 6 / 7 readiness items
+
+Pre-tag work that does NOT block the empirical loop but DOES block
+the tag once Phases 3-5 close.
+
+- **Cold-start benchmark harness for Z4 perf.** Z4 gates the tag
+  on `<100ms cold start` (per the v0.5 success criteria in
+  `docs/design/02-roadmap.md`). No harness exists yet to measure
+  it: the `dreamvm-acceptance` cluster test measures cluster
+  formation, not single-node cold start. Need a small harness
+  (in `crates/dreamvm-acceptance` or sibling) that spawns one
+  `dreamvm-cli daemon`, times until the HTTPS endpoint accepts a
+  connection, and reports the duration. **Trigger:** Phase 5
+  closes and Phase 7 opens. **Anti-pattern to avoid:** measuring
+  `cargo run` instead of the release binary -- the cold-start bar
+  is for the release artifact only.
+- **Z4 perf workload definition for the `<=1.5x C BEAM` half.**
+  Per `~/projects/dreamvm-docs/roadmap/discussion.md`, the perf
+  bar is `Phoenix-stack workload <= 1.5x C BEAM`. The exact
+  workload needs naming: the LiveView acceptance app's counter
+  + PubSub broadcast is one candidate; a synthetic
+  `n_clients * m_messages` benchmark is another. Decide before
+  Z4 opens so the comparison is reproducible.
+- **G2 smoke-persona scripts.** The smoke-test discipline
+  (`docs/process/smoke-test-discipline.md`) is methodology; G2
+  needs the actual persona prompts and the doc surfaces to walk.
+  Personas the v0.5 close-out should cover: Phoenix dev adopting
+  DREAM, embedded operator deploying a daemon, evaluator reading
+  the docs cold. Land the prompts before Z5 readiness walks open
+  so each persona is tested against a stable target.
+
 ### Phase 3 iter 11 root cause (closed)
 
 The iter-11 kernel-boot blocker turned out to be **two distinct bugs**
