@@ -143,17 +143,16 @@ fn branch_module(
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 6);
 
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity,
             entry: Label(2),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
     (module, func_atom)
 }
 
@@ -387,17 +386,16 @@ fn swap_equivalence() {
     let mut label_offsets = HashMap::new();
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 2,
             entry: Label(2),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     // X0=11, X1=22 -> after swap X0=22 -> return 22.
     let r = assert_jit_matches_interp(
@@ -467,17 +465,16 @@ fn chained_is_integer_then_is_ge_equivalence() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
     label_offsets.insert(Label(4), 7);
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
             entry: Label(2),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     // 15 is an integer >= 10 -> 1.
     let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term(Repr::Int(15))], &bif);

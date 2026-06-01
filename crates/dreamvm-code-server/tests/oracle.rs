@@ -68,17 +68,16 @@ fn make_atom(s: &str) -> Atom {
 fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
     let at = AtomTable::default();
     let idx = at.intern(name).expect("intern");
-    let dm = Arc::new(DreamModule {
-        name: idx.clone(),
-        functions: vec![FunctionIr {
+    let dm = Arc::new(DreamModule::with_defaults(
+        idx.clone(),
+        vec![FunctionIr {
             name: idx,
             arity: 0,
             entry: Label(1),
         }],
-        instructions: vec![],
-        label_offsets: HashMap::new(),
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    });
+        vec![],
+        HashMap::new(),
+    ));
     let repr = Arc::new(ModuleRepr {
         name: make_atom(name),
         atoms: vec![],

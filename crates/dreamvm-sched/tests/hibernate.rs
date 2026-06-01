@@ -85,17 +85,16 @@ fn hibernator_module(
     ];
     let mut label_offsets = HashMap::new();
     label_offsets.insert(Label(1), 0);
-    let module = DreamModule {
-        name: name_idx,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
             name: start_idx.clone(),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
     (module, start_idx)
 }
 
@@ -112,17 +111,16 @@ fn resume_module(atoms: &AtomTable) -> Arc<DreamModule> {
     ];
     let mut label_offsets = HashMap::new();
     label_offsets.insert(Label(1), 0);
-    Arc::new(DreamModule {
-        name: name_idx,
-        functions: vec![FunctionIr {
+    Arc::new(DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
             name: wake_idx,
             arity: 1,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    })
+    ))
 }
 
 /// Drive `run_one` up to `slots` times; return the exit value of `pid` if it
@@ -281,17 +279,16 @@ fn hibernate3_non_atom_module_raises_badarg() {
     ];
     let mut label_offsets = HashMap::new();
     label_offsets.insert(Label(1), 0);
-    let hib_mod = DreamModule {
-        name: name_idx,
-        functions: vec![FunctionIr {
+    let hib_mod = DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
             name: start_idx.clone(),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
     let pid = sched.spawn(
         hib_mod,
         EntryPoint {
@@ -340,17 +337,16 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
     ];
     let mut label_offsets = HashMap::new();
     label_offsets.insert(Label(1), 0);
-    let h0_mod = DreamModule {
-        name: name_idx,
-        functions: vec![FunctionIr {
+    let h0_mod = DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
             name: start_idx.clone(),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
     let pid = sched.spawn(
         h0_mod,
         EntryPoint {

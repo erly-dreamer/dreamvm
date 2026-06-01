@@ -54,17 +54,16 @@ fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
             label_offsets.insert(Label(*n), i);
         }
     }
-    let module = DreamModule {
-        name: name_idx,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
             name: func_idx.clone(),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
     (module, func_idx)
 }
 
@@ -79,17 +78,16 @@ fn spinner_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
     ];
     let mut label_offsets = std::collections::HashMap::new();
     label_offsets.insert(Label(1), 0);
-    let module = DreamModule {
-        name: name_idx,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
             name: func_idx.clone(),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
     (module, func_idx)
 }
 

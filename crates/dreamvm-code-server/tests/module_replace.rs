@@ -51,17 +51,16 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<Mod
     let atom = make_atom(name);
     let at = AtomTable::default();
     let idx = at.intern(name).expect("intern");
-    let dm = Arc::new(DreamModule {
-        name: idx.clone(),
-        functions: vec![FunctionIr {
+    let dm = Arc::new(DreamModule::with_defaults(
+        idx.clone(),
+        vec![FunctionIr {
             name: idx,
             arity: version, // version distinguishes the two modules
             entry: Label(1),
         }],
-        instructions: vec![],
-        label_offsets: HashMap::new(),
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    });
+        vec![],
+        HashMap::new(),
+    ));
     let repr = Arc::new(ModuleRepr {
         name: atom,
         atoms: vec![],

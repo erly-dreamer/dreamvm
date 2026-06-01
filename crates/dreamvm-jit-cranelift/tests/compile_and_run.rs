@@ -298,17 +298,16 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
             entry: Label(1),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -351,17 +350,16 @@ fn is_integer_with_y_reg_src_deopts() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
             entry: Label(1),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -405,17 +403,16 @@ fn swap_with_y_reg_operand_deopts() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
             entry: Label(1),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -458,17 +455,16 @@ fn is_atom_with_y_reg_src_deopts() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
             entry: Label(1),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
@@ -512,17 +508,16 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0);
         label_offsets.insert(Label(2), 2);
-        let module = DreamModule {
-            name: module_atom.clone(),
-            functions: vec![FunctionIr {
+        let module = DreamModule::with_defaults(
+            module_atom.clone(),
+            vec![FunctionIr {
                 name: func_atom.clone(),
                 arity: 1,
                 entry: Label(1),
             }],
-            instructions: instrs,
+            instrs,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
         match compiler.compile_function(&module, func_atom, 1) {
             Err(JitError::UnsupportedOpcode { name }) => {
@@ -554,17 +549,16 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(3), 0);
         label_offsets.insert(Label(4), 2);
-        let module = DreamModule {
-            name: module_atom.clone(),
-            functions: vec![FunctionIr {
+        let module = DreamModule::with_defaults(
+            module_atom.clone(),
+            vec![FunctionIr {
                 name: func_atom.clone(),
                 arity: 1,
                 entry: Label(3),
             }],
-            instructions: instrs,
+            instrs,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
         match compiler.compile_function(&module, func_atom, 1) {
             Err(JitError::UnsupportedOpcode { name }) => {
@@ -612,17 +606,16 @@ fn y_reg_deopt_routes_to_interpreter_only() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
             entry: Label(1),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -782,18 +775,17 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
     label_offsets.insert(Label(1), 0);
     label_offsets.insert(Label(2), 2);
 
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 4,
             // Entry is the label AFTER FuncInfo (BEAM convention): Label(2).
             entry: Label(2),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     let args = [
         Term(Repr::Int(1)),
@@ -909,18 +901,17 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
     label_offsets.insert(Label(3), 4);
     label_offsets.insert(Label(4), 7);
 
-    let module = DreamModule {
-        name: module_atom,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
             name: func_atom.clone(),
             arity: 1,
             // Entry is the label AFTER FuncInfo (BEAM convention): Label(2).
             entry: Label(2),
         }],
-        instructions: instrs,
+        instrs,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     let args = [Term(Repr::Int(1))];
 

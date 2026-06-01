@@ -1985,13 +1985,7 @@ mod tests {
             entry,
         }];
 
-        let module = DreamModule {
-            name: name_idx,
-            functions,
-            instructions,
-            label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        let module = DreamModule::with_defaults(name_idx, functions, instructions, label_offsets);
 
         (module, func_idx)
     }
@@ -2960,13 +2954,12 @@ mod tests {
         let entry_fn = atom_table.intern("run").unwrap();
         let module = {
             let name = atom_table.intern("smoke").unwrap();
-            DreamModule {
+            DreamModule::with_defaults(
                 name,
-                functions: vec![],
-                instructions: vec![Instruction::Return],
-                label_offsets: HashMap::from([(Label(1), 0)]),
-                metadata: ::dreamvm_ir::ModuleMetadata::default(),
-            }
+                vec![],
+                vec![Instruction::Return],
+                HashMap::from([(Label(1), 0)]),
+            )
         };
         let task = Task::new(term_pid, interp, module, entry_fn, Priority::Normal);
         pool.enqueue(erl_pid.clone(), task, Priority::Normal);

@@ -1965,6 +1965,35 @@ pub struct DreamModule {
 }
 
 impl DreamModule {
+    /// Build a [`DreamModule`] with default (empty) reflection metadata.
+    ///
+    /// Convenience constructor for hand-synthesised test modules that do
+    /// not need real `.beam`-sourced metadata (attributes / compile info
+    /// / md5 / exports). The real loader path goes through [`crate::lower`],
+    /// which populates [`ModuleMetadata`] from [`dreamvm_loader::ModuleRepr`].
+    ///
+    /// Why this exists: ~50 test sites across the workspace synthesise a
+    /// `DreamModule` by hand to exercise an opcode or scheduler path.
+    /// Before this builder, each call site repeated the struct literal
+    /// including the `metadata: ModuleMetadata::default()` line; future
+    /// field additions to `DreamModule` would ripple through every one.
+    /// This helper localises the default-construction shape so test sites
+    /// don't need updating when reflection metadata grows.
+    pub fn with_defaults(
+        name: AtomIndex,
+        functions: Vec<FunctionIr>,
+        instructions: Vec<Instruction>,
+        label_offsets: HashMap<Label, usize>,
+    ) -> Self {
+        DreamModule {
+            name,
+            functions,
+            instructions,
+            label_offsets,
+            metadata: ModuleMetadata::default(),
+        }
+    }
+
     /// Return the `FunctionIr` whose body contains instruction offset `ip`.
     ///
     /// Finds the function whose entry label maps to the largest instruction
@@ -2095,6 +2124,18 @@ pub enum IrError {
     LabelOutOfRange {
         /// The offending label value.
         label: u32,
+    },
+
+    /// Failure decoding a whole-chunk ETF blob (Attr or CInf). Distinct
+    /// from [`IrError::OperandMismatch`] because chunk data has no
+    /// owning opcode -- it lives at the module level, not at any
+    /// individual instruction.
+    #[error("chunk {chunk}: {reason}")]
+    ChunkDecode {
+        /// Chunk identifier (`"attributes"` / `"compile_info"`).
+        chunk: &'static str,
+        /// Human-readable description of what was wrong.
+        reason: String,
     },
 }
 

@@ -697,17 +697,16 @@ mod tests {
         // Build a minimal DreamModule so the registry has something to store.
         let at = AtomTable::default();
         let idx = at.intern(name).expect("intern");
-        let dm = Arc::new(DreamModule {
-            name: idx.clone(),
-            functions: vec![FunctionIr {
+        let dm = Arc::new(DreamModule::with_defaults(
+            idx.clone(),
+            vec![FunctionIr {
                 name: idx,
                 arity: 0,
                 entry: Label(1),
             }],
-            instructions: vec![],
-            label_offsets: HashMap::new(),
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        });
+            vec![],
+            HashMap::new(),
+        ));
         // Build a minimal ModuleRepr. We only need `name`; other fields are
         // unused by the registry at v0.3.
         let repr = Arc::new(ModuleRepr {

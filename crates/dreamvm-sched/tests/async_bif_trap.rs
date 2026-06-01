@@ -79,17 +79,16 @@ fn call_bif_module(
     ];
     let mut label_offsets = HashMap::new();
     label_offsets.insert(Label(1), 0);
-    let module = DreamModule {
-        name: name_idx,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
             name: fun_idx.clone(),
             arity,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
     (module, fun_idx)
 }
 
@@ -109,17 +108,16 @@ fn worker_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex)
     ];
     let mut label_offsets = HashMap::new();
     label_offsets.insert(Label(1), 0);
-    let module = DreamModule {
-        name: name_idx,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        name_idx,
+        vec![FunctionIr {
             name: fun_idx.clone(),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
     (module, fun_idx)
 }
 

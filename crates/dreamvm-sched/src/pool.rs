@@ -191,13 +191,12 @@ mod tests {
 
     fn empty_module(atom_table: &AtomTable) -> DreamModule {
         let name = make_atom_idx(atom_table, "test");
-        DreamModule {
+        DreamModule::with_defaults(
             name,
-            functions: vec![],
-            instructions: vec![Instruction::Return],
-            label_offsets: HashMap::from([(Label(1), 0)]),
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+            vec![],
+            vec![Instruction::Return],
+            HashMap::from([(Label(1), 0)]),
+        )
     }
 
     fn make_task(id: u32, atom_table: &AtomTable, priority: Priority) -> Task<LatencyPolicy> {

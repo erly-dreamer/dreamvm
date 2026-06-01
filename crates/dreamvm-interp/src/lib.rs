@@ -9445,13 +9445,7 @@ mod tests {
                 label_offsets.insert(Label(*n), i);
             }
         }
-        DreamModule {
-            name,
-            functions: Vec::new(),
-            instructions,
-            label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
     }
 
     fn make_process() -> Process {
@@ -10609,17 +10603,16 @@ mod tests {
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
 
-        let module = DreamModule {
-            name: mod_name,
-            functions: vec![FunctionIr {
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
                 name: fn_name,
                 arity: 0,
                 entry: Label(1),
             }],
             instructions,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
 
         // Wire up process table and spawn a caller Pid into it so ProcessBifCtx
         // has a real table reference. The caller Pid is the Pid we attach to the
@@ -10696,17 +10689,16 @@ mod tests {
         // One function at offset 0 so function_at_ip resolves for every frame.
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
-        let module = DreamModule {
-            name: mod_name,
-            functions: vec![FunctionIr {
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
                 name: fn_name,
                 arity: 0,
                 entry: Label(1),
             }],
-            instructions: vec![Instruction::Label { n: 1 }, Instruction::Return],
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
 
         // A call stack far deeper than the cap. Each frame resolves to f/0.
         let call_stack: Vec<ReturnFrame> = (0..50)
@@ -10764,17 +10756,16 @@ mod tests {
 
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
-        let module = DreamModule {
-            name: mod_name,
-            functions: vec![FunctionIr {
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
                 name: fn_name,
                 arity: 2,
                 entry: Label(1),
             }],
-            instructions: vec![Instruction::Label { n: 1 }, Instruction::Return],
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
 
         // One caller frame so we have a deeper frame to compare against.
         let call_stack = vec![ReturnFrame {
@@ -10868,17 +10859,16 @@ mod tests {
         ];
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
-        DreamModule {
-            name: mod_name,
-            functions: vec![FunctionIr {
+        DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
                 name: fn_name,
                 arity: 0,
                 entry: Label(1),
             }],
             instructions,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        )
     }
 
     /// `process_info(self(), current_function)` returns
@@ -11141,17 +11131,16 @@ mod tests {
         ];
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
-        let module = DreamModule {
-            name: mod_name.clone(),
-            functions: vec![FunctionIr {
+        let module = DreamModule::with_defaults(
+            mod_name.clone(),
+            vec![FunctionIr {
                 name: fn_name.clone(),
                 arity: 1,
                 entry: Label(1),
             }],
             instructions,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
         (module, mod_name, fn_name)
     }
 
@@ -11272,13 +11261,12 @@ mod tests {
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
         label_offsets.insert(Label(2), 2usize);
-        let module = Arc::new(DreamModule {
-            name: mod_name.clone(),
-            functions: Vec::new(),
+        let module = Arc::new(DreamModule::with_defaults(
+            mod_name.clone(),
+            Vec::new(),
             instructions,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        });
+        ));
         let bif_table = Arc::new(BifTable::new());
 
         let mut process = make_process();
@@ -11327,13 +11315,12 @@ mod tests {
         let instructions = vec![Instruction::Label { n: 2 }, Instruction::Return];
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(2), 0usize);
-        let module = Arc::new(DreamModule {
-            name: mod_name.clone(),
-            functions: Vec::new(),
+        let module = Arc::new(DreamModule::with_defaults(
+            mod_name.clone(),
+            Vec::new(),
             instructions,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        });
+        ));
         let bif_table = Arc::new(BifTable::new());
 
         let mut process = make_process();
@@ -12872,17 +12859,16 @@ mod tests {
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
         label_offsets.insert(Label(2), 3usize);
-        let module = DreamModule {
-            name: mod_name.clone(),
-            functions: vec![FunctionIr {
+        let module = DreamModule::with_defaults(
+            mod_name.clone(),
+            vec![FunctionIr {
                 name: fn_name,
                 arity: 0,
                 entry: Label(1),
             }],
             instructions,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
         (module, mod_name, closure_fn)
     }
 
@@ -13059,21 +13045,20 @@ mod tests {
         let fn_name = atom_table.intern("do_send").unwrap();
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
-        DreamModule {
-            name: mod_name,
-            functions: vec![FunctionIr {
+        DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
                 name: fn_name,
                 arity: 0,
                 entry: Label(1),
             }],
-            instructions: vec![
+            vec![
                 Instruction::Label { n: 1 },
                 Instruction::Send,
                 Instruction::Return,
             ],
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        )
     }
 
     /// `Name ! Msg` to a registered name delivers the message to the registered
@@ -13233,10 +13218,10 @@ mod tests {
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize); // loop top
         label_offsets.insert(Label(2), 4usize); // wait label
-        DreamModule {
+        DreamModule::with_defaults(
             name,
-            functions: Vec::new(),
-            instructions: vec![
+            Vec::new(),
+            vec![
                 Instruction::Label { n: 1 }, // ip 0
                 Instruction::LoopRec {
                     // ip 1
@@ -13249,8 +13234,7 @@ mod tests {
                 Instruction::Wait { start: Label(1) }, // ip 5
             ],
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        )
     }
 
     /// Construct a synthetic Pid for use as a signal sender in B.9 tests.
@@ -13579,10 +13563,10 @@ mod tests {
         label_offsets.insert(Label(2), 7usize);
         label_offsets.insert(Label(3), 3usize);
         label_offsets.insert(Label(4), 9usize);
-        let module = DreamModule {
-            name: mod_name,
-            functions: Vec::new(),
-            instructions: vec![
+        let module = DreamModule::with_defaults(
+            mod_name,
+            Vec::new(),
+            vec![
                 Instruction::Label { n: 1 }, // ip 0
                 Instruction::LoopRec {
                     fail: Label(2),
@@ -13602,8 +13586,7 @@ mod tests {
                 Instruction::Wait { start: Label(3) }, // ip 10
             ],
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
@@ -13717,10 +13700,10 @@ mod tests {
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
         label_offsets.insert(Label(2), 4usize);
-        let module = DreamModule {
-            name: mod_name,
-            functions: Vec::new(),
-            instructions: vec![
+        let module = DreamModule::with_defaults(
+            mod_name,
+            Vec::new(),
+            vec![
                 Instruction::Label { n: 1 },
                 Instruction::LoopRec {
                     fail: Label(2),
@@ -13732,8 +13715,7 @@ mod tests {
                 Instruction::Wait { start: Label(1) },
             ],
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
 
         // Helper: spawn a trap_exit process with `sender` already in its link
         // set, queue an Exit signal with the given `link_exit`, run it, and
@@ -14220,14 +14202,14 @@ mod tests {
         let ok = atom_table.intern("ok").unwrap();
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
-        DreamModule {
+        DreamModule::with_defaults(
             name,
-            functions: vec![FunctionIr {
+            vec![FunctionIr {
                 name: atom_table.intern("run").unwrap(),
                 arity: 0,
                 entry: Label(1),
             }],
-            instructions: vec![
+            vec![
                 Instruction::Label { n: 1 },
                 Instruction::WaitTimeout {
                     start: Label(1),
@@ -14241,8 +14223,7 @@ mod tests {
                 Instruction::Return,
             ],
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        )
     }
 
     /// Drive `wait_timeout_module` through one slot against an empty mailbox.
@@ -14506,17 +14487,16 @@ mod tests {
         ];
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0);
-        let module = DreamModule {
-            name: mod_idx,
-            functions: vec![dreamvm_ir::FunctionIr {
+        let module = DreamModule::with_defaults(
+            mod_idx,
+            vec![dreamvm_ir::FunctionIr {
                 name: fun_idx.clone(),
                 arity: 0,
                 entry: Label(1),
             }],
             instructions,
             label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        };
+        );
 
         let mut process = Process::new(test_pid());
         process.ip = 0;
@@ -14628,13 +14608,7 @@ mod tests {
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 6usize); // index of Label{n:1}
         label_offsets.insert(Label(2), 0usize); // index of Label{n:2}
-        DreamModule {
-            name,
-            functions: Vec::new(),
-            instructions,
-            label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
     }
 
     #[test]
@@ -14693,13 +14667,7 @@ mod tests {
         let name = atom_table.intern("bs_init_writable_test").unwrap();
         let mut label_offsets = HashMap::new();
         label_offsets.insert(Label(1), 0usize);
-        DreamModule {
-            name,
-            functions: Vec::new(),
-            instructions,
-            label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
     }
 
     #[test]
@@ -14800,13 +14768,7 @@ mod tests {
         label_offsets.insert(Label(3), 0usize);
         label_offsets.insert(Label(1), 5usize);
         label_offsets.insert(Label(2), 7usize);
-        DreamModule {
-            name,
-            functions: Vec::new(),
-            instructions,
-            label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
     }
 
     #[test]
@@ -14904,13 +14866,7 @@ mod tests {
         label_offsets.insert(Label(3), 0usize);
         label_offsets.insert(Label(1), 4usize);
         label_offsets.insert(Label(2), 6usize);
-        DreamModule {
-            name,
-            functions: Vec::new(),
-            instructions,
-            label_offsets,
-            metadata: ::dreamvm_ir::ModuleMetadata::default(),
-        }
+        DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
     }
 
     #[test]

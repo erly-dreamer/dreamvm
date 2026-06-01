@@ -98,34 +98,21 @@ pub fn lower(
         .collect();
 
     // Attributes / compile info: lower the ETF blob to a dreamvm_term::Term
-    // once at load time so the runtime returns it verbatim. The opcode
-    // passed here is synthetic; it never appears in `instr.op`, but
-    // `erly_etf_term_to_dream_term`'s error path uses it for diagnostics
-    // -- a load-time failure on attributes lowering is rare (only the
-    // unsupported-ETF-variant path produces one) and the synthetic name
-    // makes the error message attributable to the chunk.
-    let synth_op = |opname: &'static str| -> Opcode {
-        Opcode {
-            num: 0,
-            name: opname,
-            arity: 0,
-            deprecated: false,
-        }
-    };
+    // once at load time so the runtime returns it verbatim. Chunk-level
+    // literals have no owning opcode, so we use the `Chunk` context which
+    // wraps unsupported-variant failures as `IrError::ChunkDecode`.
     let attributes = match &module.attributes {
-        Some(t) => Some(erly_etf_term_to_dream_term(
-            synth_op("attributes"),
+        Some(t) => Some(convert_etf_to_term(
+            LiteralContext::Chunk("attributes"),
             t,
-            "attributes",
             atom_table,
         )?),
         None => None,
     };
     let compile = match &module.compile_info {
-        Some(t) => Some(erly_etf_term_to_dream_term(
-            synth_op("compile_info"),
+        Some(t) => Some(convert_etf_to_term(
+            LiteralContext::Chunk("compile_info"),
             t,
-            "compile_info",
             atom_table,
         )?),
         None => None,
@@ -2480,7 +2467,8 @@ fn lower_operand_val(
             Ok(Operand::Literal(Term::from(signed)))
         }
         DisasmOperand::Literal(term) => {
-            let dream_term = erly_etf_term_to_dream_term(op, term, name, atom_table)?;
+            let dream_term =
+                convert_etf_to_term(LiteralContext::Operand { op, name }, term, atom_table)?;
             Ok(Operand::Literal(dream_term))
         }
         DisasmOperand::TypedReg { reg, .. } => {
@@ -2885,7 +2873,9 @@ fn lower_to_term(
             Ok(Term(Repr::Atom(atom_idx)))
         }
         DisasmOperand::Atom(None) => Ok(term_nil()),
-        DisasmOperand::Literal(t) => erly_etf_term_to_dream_term(op, t, name, atom_table),
+        DisasmOperand::Literal(t) => {
+            convert_etf_to_term(LiteralContext::Operand { op, name }, t, atom_table)
+        }
         DisasmOperand::Char(cp) => Ok(Term::from(i64::from(*cp))),
         other => Err(mismatch(
             op,
@@ -2924,15 +2914,56 @@ fn bigint_to_term(b: &erly_etf::BigInt) -> Term {
     Term::bigint(num_bigint::BigInt::from_bytes_le(sign, &b.digits))
 }
 
+/// Where a literal ETF blob came from. Used by [`convert_etf_to_term`] to
+/// produce a context-appropriate [`IrError`] on an unsupported variant: an
+/// instruction-operand literal wraps as `OperandMismatch` (with its owning
+/// opcode); a whole-chunk literal (Attr / CInf) wraps as `ChunkDecode` (no
+/// opcode -- the chunk lives at the module level).
+///
+/// `Copy` so recursive descent through nested tuples / lists / maps can
+/// re-use the context without per-level cloning.
+#[derive(Debug, Clone, Copy)]
+enum LiteralContext {
+    /// Inside an instruction's operand list (the
+    /// `DisasmOperand::Literal(...)` path).
+    Operand {
+        /// The opcode whose operand contained the literal.
+        op: Opcode,
+        /// Symbolic operand name for the error message
+        /// (e.g. `"segments"`, `"args"`).
+        name: &'static str,
+    },
+    /// A whole-chunk ETF blob from `ModuleRepr` (e.g. attributes, compile
+    /// info). Carries only the chunk identifier; the owning instruction
+    /// concept does not apply at module scope.
+    Chunk(&'static str),
+}
+
+impl LiteralContext {
+    /// Wrap an unsupported-variant reason into the right [`IrError`] for
+    /// this context.
+    fn unsupported(self, reason: &str) -> IrError {
+        match self {
+            LiteralContext::Operand { op, name } => mismatch(op, name, reason),
+            LiteralContext::Chunk(chunk) => IrError::ChunkDecode {
+                chunk,
+                reason: reason.to_string(),
+            },
+        }
+    }
+}
+
 /// Convert an `erly_etf::Term` to a DREAM `Term`.
 ///
 /// Only the subset of ETF term shapes that can appear as BEAM literal-table
-/// entries in v0.1 programs is handled. Unsupported shapes produce
-/// `OperandMismatch`.
-fn erly_etf_term_to_dream_term(
-    op: Opcode,
+/// entries (instruction operands) or whole-chunk ETF blobs (`Attr`,
+/// `CInf`) is handled. Unsupported shapes produce an
+/// [`IrError::OperandMismatch`] when called from an instruction-operand
+/// context and an [`IrError::ChunkDecode`] when called from a chunk-data
+/// context, via [`LiteralContext`].
+fn convert_etf_to_term(
+    ctx: LiteralContext,
     etf: &erly_etf::Term,
-    name: &'static str,
     atom_table: &impl AtomLowerer,
 ) -> Result<Term, IrError> {
     use erly_etf::Term as E;
@@ -2949,15 +2980,15 @@ fn erly_etf_term_to_dream_term(
         E::Tuple(elems) => {
             let dream_elems: Result<Vec<Term>, IrError> = elems
                 .iter()
-                .map(|e| erly_etf_term_to_dream_term(op, e, name, atom_table))
+                .map(|e| convert_etf_to_term(ctx, e, atom_table))
                 .collect();
             Ok(Term(Repr::Tuple(dream_elems?)))
         }
         E::List { elements, tail } => {
             // Build a cons-chain from the list elements.
-            let tail_term = erly_etf_term_to_dream_term(op, tail, name, atom_table)?;
+            let tail_term = convert_etf_to_term(ctx, tail, atom_table)?;
             let result = elements.iter().rev().try_fold(tail_term, |acc, elem| {
-                let head = erly_etf_term_to_dream_term(op, elem, name, atom_table)?;
+                let head = convert_etf_to_term(ctx, elem, atom_table)?;
                 Ok::<Term, IrError>(Term(Repr::Cons(Box::new((head, acc)))))
             })?;
             Ok(result)
@@ -2982,8 +3013,8 @@ fn erly_etf_term_to_dream_term(
             let dream_pairs: Result<Vec<(Term, Term)>, IrError> = pairs
                 .iter()
                 .map(|(k, v)| {
-                    let dk = erly_etf_term_to_dream_term(op, k, name, atom_table)?;
-                    let dv = erly_etf_term_to_dream_term(op, v, name, atom_table)?;
+                    let dk = convert_etf_to_term(ctx, k, atom_table)?;
+                    let dv = convert_etf_to_term(ctx, v, atom_table)?;
                     Ok((dk, dv))
                 })
                 .collect();
@@ -3038,7 +3069,7 @@ fn erly_etf_term_to_dream_term(
             let env: Result<Vec<Term>, IrError> = new_fun
                 .free_vars
                 .iter()
-                .map(|v| erly_etf_term_to_dream_term(op, v, name, atom_table))
+                .map(|v| convert_etf_to_term(ctx, v, atom_table))
                 .collect();
             Ok(Term::fun(dreamvm_term::FunClosure {
                 module,
@@ -3055,14 +3086,10 @@ fn erly_etf_term_to_dream_term(
             }))
         }
         E::BigInt(b) => Ok(bigint_to_term(b)),
-        other => Err(mismatch(
-            op,
-            name,
-            &format!(
-                "unsupported literal term shape: {:?}",
-                std::mem::discriminant(other)
-            ),
-        )),
+        other => Err(ctx.unsupported(&format!(
+            "unsupported literal term shape: {:?}",
+            std::mem::discriminant(other)
+        ))),
     }
 }
 

@@ -94,17 +94,16 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         }
     }
 
-    let module = DreamModule {
-        name: mod_name,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
             name: func_name.clone(),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     (module, func_name)
 }
@@ -137,17 +136,16 @@ fn spin_forever_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         }
     }
 
-    let module = DreamModule {
-        name: mod_name,
-        functions: vec![FunctionIr {
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
             name: func_name.clone(),
             arity: 0,
             entry: Label(1),
         }],
         instructions,
         label_offsets,
-        metadata: ::dreamvm_ir::ModuleMetadata::default(),
-    };
+    );
 
     (module, func_name)
 }
