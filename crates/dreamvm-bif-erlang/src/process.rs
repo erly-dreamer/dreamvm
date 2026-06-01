@@ -2250,6 +2250,169 @@ fn bif_registered(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Excep
 }
 
 // ---------------------------------------------------------------------------
+// erlang:group_leader/0
+// ---------------------------------------------------------------------------
+
+/// Reduction cost for `erlang:group_leader/0`.
+pub const GROUP_LEADER0_COST: u32 = 1;
+/// Reduction cost for `erlang:group_leader/2`.
+pub const GROUP_LEADER2_COST: u32 = 1;
+
+/// `erlang:group_leader/0` -- return the calling process's group leader pid.
+///
+/// OTP: `BIF_P->group_leader` (`bif.c::group_leader_0`). Every BEAM process
+/// has a GL field used for I/O redirection. When the field has never been
+/// explicitly set (v0.5: `group_leader` is `None`) the OTP-faithful fallback
+/// is `self()`: the root process is its own GL (`erl_process.c` initialises
+/// new processes with the parent's GL; the root process gets itself).
+///
+/// OTP source: `erts/emulator/beam/bif.c` `group_leader_0`.
+#[bif(
+    module = "erlang",
+    name = "group_leader",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_group_leader_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let caller_erl = caller.inner().clone();
+    let gl_pid = if let Some(proc) = table.get(&caller_erl) {
+        proc.group_leader
+            .clone()
+            .unwrap_or_else(|| caller_erl.clone())
+    } else {
+        // Caller is not in the table (should not happen in normal execution);
+        // fall back to self() as the GL.
+        caller_erl
+    };
+    Ok(Term(Repr::Pid(Pid::new(gl_pid))))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:group_leader/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:group_leader/2` -- set the group leader for a process.
+///
+/// `(Leader::pid(), Pid::pid())` -- sets `Pid`'s GL to `Leader`.
+/// Returns `true` on success.
+///
+/// Raises `error:badarg` if:
+/// - Either arg is not a pid.
+/// - `Pid` names a process that is not alive.
+///
+/// Note: OTP also raises `badarg` when `Leader` is a dead pid. DREAM does
+/// not validate `Leader` liveness (OTP `bif.c::group_leader_2` validates
+/// the target pid with `erts_pid2proc_not_running`; Leader liveness is
+/// effectively checked by the node being live for distribution, which DREAM
+/// does not implement at v0.5). This is a conservative simplification that
+/// does not affect the boot path.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `group_leader_2`.
+#[bif(
+    module = "erlang",
+    name = "group_leader",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_group_leader_2(
+    _caller: &Pid,
+    leader: Term,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let leader_erl = match &leader.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let proc = table
+        .get_mut(&target_erl)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    proc.group_leader = Some(leader_erl);
+    Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:garbage_collect/0
+// ---------------------------------------------------------------------------
+
+/// Reduction cost for `erlang:garbage_collect/0`.
+pub const GARBAGE_COLLECT0_COST: u32 = 1;
+/// Reduction cost for `erlang:garbage_collect/1`.
+pub const GARBAGE_COLLECT1_COST: u32 = 1;
+
+/// `erlang:garbage_collect/0` -- request a GC on the calling process.
+///
+/// Returns `true`. At v0.5 this is a no-op: DREAM's GC is automatic and the
+/// boot path calls this as a "release pressure" hint, not for correctness.
+///
+/// TODO(Phase 3+): wire into `ProcessHeap::gc_minor` once the GC is
+/// triggered from BIF context (requires a `&mut Proc` borrow path that the
+/// `wants_process = true` macro surface currently does not expose).
+///
+/// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_0` -- calls
+/// `erts_garbage_collect_nobump`.
+#[bif(
+    module = "erlang",
+    name = "garbage_collect",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_garbage_collect_0(_caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> {
+    // v0.5 no-op: DREAM GC is automatic; this call is a release-pressure hint.
+    // TODO(Phase 3+): integrate with ProcessHeap::gc_minor when a BIF-side
+    // GC trigger path is available.
+    Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:garbage_collect/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:garbage_collect/1` -- request a GC on the named process.
+///
+/// Returns `true` for a live pid, `false` for a dead one.
+///
+/// At v0.5 this is a no-op: DREAM's GC is automatic. The liveness check
+/// is implemented faithfully per OTP; the GC itself is skipped.
+///
+/// TODO(Phase 3+): trigger `ProcessHeap::gc_minor` for the named process
+/// once a cross-process GC seam exists.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_1` -- validates
+/// the pid, then calls `erts_garbage_collect_nobump` on the target process.
+#[bif(
+    module = "erlang",
+    name = "garbage_collect",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_garbage_collect_1(
+    _caller: &Pid,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // v0.5 no-op: validate liveness, skip actual GC.
+    // TODO(Phase 3+): trigger GC on the target process.
+    if table.contains(&target_erl) {
+        Ok(cached_atom!("true"))
+    } else {
+        Ok(cached_atom!("false"))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Atom comparison helpers
 // ---------------------------------------------------------------------------
 
@@ -2626,6 +2789,42 @@ fn shim_registered_0(
     bif_registered_inner(caller, table)
 }
 
+fn shim_group_leader_0(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    bif_group_leader_0_inner(caller, table)
+}
+
+fn shim_group_leader_2(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_group_leader_2_inner(caller, args[0].clone(), args[1].clone(), table)
+}
+
+fn shim_garbage_collect_0(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    bif_garbage_collect_0_inner(caller, table)
+}
+
+fn shim_garbage_collect_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_garbage_collect_1_inner(caller, args[0].clone(), table)
+}
+
 // ---------------------------------------------------------------------------
 // ProcessBifEntry / ProcessBifTable
 // ---------------------------------------------------------------------------
@@ -2850,6 +3049,35 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 0,
         cost: REGISTERED_COST,
         func: shim_registered_0,
+    },
+    // v0.5 Phase 2 batch 5: group_leader + garbage_collect
+    ProcessBifEntry {
+        module: "erlang",
+        function: "group_leader",
+        arity: 0,
+        cost: GROUP_LEADER0_COST,
+        func: shim_group_leader_0,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "group_leader",
+        arity: 2,
+        cost: GROUP_LEADER2_COST,
+        func: shim_group_leader_2,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "garbage_collect",
+        arity: 0,
+        cost: GARBAGE_COLLECT0_COST,
+        func: shim_garbage_collect_0,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "garbage_collect",
+        arity: 1,
+        cost: GARBAGE_COLLECT1_COST,
+        func: shim_garbage_collect_1,
     },
 ];
 

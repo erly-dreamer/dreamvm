@@ -59,6 +59,11 @@ pub use process::{
     DEMONITOR2_COST,
     EXIT2_COST,
     FUNCTION_EXPORTED_COST,
+    // v0.5 Phase 2 batch 5: group_leader + garbage_collect costs.
+    GARBAGE_COLLECT0_COST,
+    GARBAGE_COLLECT1_COST,
+    GROUP_LEADER0_COST,
+    GROUP_LEADER2_COST,
     LINK_COST,
     MONITOR2_COST,
     MONITOR3_COST,

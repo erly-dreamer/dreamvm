@@ -362,6 +362,22 @@ pub struct Process {
     /// field to this struct. Both are single additive fields with `Default`
     /// initialisation in `Process::new`; the two reconcile mechanically at merge.
     pub pinned_code_gen: Option<CodePin>,
+
+    /// The group leader PID for this process (v0.5 Phase 2).
+    ///
+    /// OTP: every process has a group leader (`c_p->group_leader`) used for
+    /// I/O redirection -- all `io:format` output is sent to the GL instead of
+    /// directly to a port. `erlang:group_leader/0` returns this field;
+    /// `erlang:group_leader/2` sets it.
+    ///
+    /// `None` means "inherit self as GL" (the OTP-faithful default: a root
+    /// process that has never had its GL explicitly set is its own GL, per
+    /// `erl_process.c` -- new processes inherit the parent's GL at creation).
+    /// `erlang:group_leader/0` returns `self()` when this is `None`.
+    ///
+    /// OTP source: `erts/emulator/beam/bif.c` `group_leader_0` reads
+    /// `BIF_P->group_leader`; `group_leader_2` sets `rp->group_leader`.
+    pub group_leader: Option<ErlPid>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -407,6 +423,7 @@ impl Process {
             receive_timeout_ip: None,
             receive_timed_out: None,
             pinned_code_gen: None,
+            group_leader: None,
         }
     }
 

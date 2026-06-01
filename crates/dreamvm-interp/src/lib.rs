@@ -1701,15 +1701,110 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
 /// many bread-and-butter `erlang:*` BIFs live).
 ///
 /// This is the v0.5 Phase 2 (batch 2) analogue of [`dispatch_code_bif`] /
-/// [`dispatch_application_controller`] for `erlang:*` boot primitives the
-/// survey at `docs/process/phase2-bif-survey.md` named as P0/P1. New
-/// scheduler-state-aware `erlang:*` BIFs land here so the per-arm dispatch
-/// in the call sites stays a single match against `module_name == "erlang"`.
+/// [`dispatch_application_controller`] for `erlang:*` and `erts_internal:*`
+/// boot primitives the survey at `docs/process/phase2-bif-survey.md` named
+/// as P0/P1. New scheduler-state-aware BIFs land here so the per-arm dispatch
+/// in the call sites stays a single match.
 ///
 /// `bif_resolver` is needed by the code-loading arms (`finish_loading/1`) to
 /// lower a freshly-parsed `ModuleRepr` to a `DreamModule` -- the same lowering
 /// `dispatch_code_bif` performs for `code:ensure_loaded`. The resolver is
 /// always the scheduler's `BifTable`, threaded in from the call sites.
+fn dispatch_runtime_bif(
+    module_name: &str,
+    func_name: &str,
+    arity: u32,
+    args: &[Term],
+    ctx: &mut ProcessBifCtx<'_>,
+    bif_resolver: &impl dreamvm_ir::BifResolver,
+) -> Option<Result<Term, Exception>> {
+    // Route erts_internal:* to its own match arm; fall through for erlang:*.
+    if module_name == "erts_internal" {
+        return dispatch_erts_internal_bif(func_name, arity, args, ctx);
+    }
+    dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver)
+}
+
+/// Dispatch `erts_internal:*` BIFs that require scheduler state.
+///
+/// Called from [`dispatch_runtime_bif`] when `module_name == "erts_internal"`.
+/// Returns `Some(result)` when the call is handled, `None` to fall through.
+fn dispatch_erts_internal_bif(
+    func_name: &str,
+    arity: u32,
+    args: &[Term],
+    ctx: &mut ProcessBifCtx<'_>,
+) -> Option<Result<Term, Exception>> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+    match (func_name, arity) {
+        // erts_internal:purge_module/2 -- (Mod::atom(), Op::atom())
+        //
+        // OTP: `erts_code_purger.erl` orchestrates hot-code purge by sending
+        // this BIF requests with Op in `prepare | prepare_on_load | abort |
+        // complete`. The BIF manages the old/new code generation swap in the
+        // code index. Callers: `erts_code_purger.erl` lines 121, 127, 145,
+        // 151, 172, 179, 393, 403, 407, 417 (OTP 28 source).
+        //
+        // DREAM v0.5 simplification: DREAM's code server does not yet
+        // distinguish old vs. current generations (two-version swap is Phase
+        // 3+ work, tracked in `docs/crates/dreamvm-code-server.md`). The
+        // simplest faithful stance:
+        //
+        // - `prepare` / `prepare_on_load`: returns `false` ("no old generation
+        //   present, nothing to purge"). OTP callers interpret `false` as
+        //   "already clean; nothing to do" and proceed without error.
+        // - `abort`: no-op; returns `true` ("abort accepted").
+        // - `complete`: no-op; returns `true` ("old generation deleted").
+        //
+        // All return values are `true` or `false` (atoms), never an error.
+        // The purger process will continue gracefully whether the return is
+        // `true` or `false` -- the distinction only affects whether it sends
+        // kill signals to processes still running old code.
+        //
+        // TODO(Phase 3): wire `prepare` / `complete` into the real two-version
+        // code swap once `CodeServer::rollback_to_old` is extended to expose
+        // old-generation tracking (`docs/crates/dreamvm-code-server.md`).
+        ("purge_module", 2) => {
+            // Validate: Mod must be an atom, Op must be an atom.
+            match &args[0].0 {
+                Repr::Atom(_) => {}
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            }
+            let op = match &args[1].0 {
+                Repr::Atom(a) => a.atom().as_str().to_owned(),
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            let result = match op.as_str() {
+                // `prepare` / `prepare_on_load`: would check for an old
+                // generation to purge. DREAM has no old-gen tracking at v0.5;
+                // return `false` ("nothing old to purge").
+                "prepare" | "prepare_on_load" => atom("false"),
+                // `abort`: cancel an in-progress purge. No state to roll back
+                // at v0.5; return `true` ("abort accepted").
+                "abort" => atom("true"),
+                // `complete`: commit the purge (delete the old generation).
+                // No old-gen tracking at v0.5; return `true` ("done").
+                "complete" => atom("true"),
+                // Unknown Op: badarg per OTP (the purger only uses the four
+                // above; anything else is a programming error).
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            // Suppress unused-variable warning on ctx (will be used when the
+            // real implementation checks ctx.code_server for the old gen).
+            let _ = ctx;
+            Some(Ok(result))
+        }
+
+        _ => None,
+    }
+}
+
+/// Inner handler for `erlang:*` runtime BIFs requiring scheduler state.
+///
+/// Handles only `module_name == "erlang"` entries; called from
+/// [`dispatch_runtime_bif`] after routing `erts_internal:*` to
+/// [`dispatch_erts_internal_bif`].
 fn dispatch_erlang_runtime_bif(
     func_name: &str,
     arity: u32,
@@ -3953,22 +4048,27 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             raise_exc!(exc);
                         }
                     }
-                } else if module_name == "erlang"
+                } else if (module_name == "erlang" || module_name == "erts_internal")
                     && let Some(rt_result) = proc_ctx.as_mut().and_then(|ctx| {
                         let args: Vec<Term> = (0..dest.arity as usize)
                             .map(|i| process.x_regs[i].clone())
                             .collect();
-                        dispatch_erlang_runtime_bif(func_name, dest.arity, &args, ctx, bif_table)
+                        dispatch_runtime_bif(
+                            module_name,
+                            func_name,
+                            dest.arity,
+                            &args,
+                            ctx,
+                            bif_table,
+                        )
                     })
                 {
-                    // erlang:* runtime interception (v0.5 Phase 2 batch 2).
-                    // Covers boot-path `erlang:*` BIFs that need scheduler
-                    // state the pure `#[bif]` surface cannot reach
-                    // (`module_loaded/1` -> code-server; `system_info/1` ->
-                    // process-table + runtime constants). `None` falls
-                    // through to the pure `BifTable` so the bread-and-butter
-                    // `erlang:*` BIFs registered via `#[bif]` continue to
-                    // dispatch the same way.
+                    // erlang:* / erts_internal:* runtime interception (v0.5
+                    // Phase 2 batch 2+5). Covers boot-path BIFs that need
+                    // scheduler state the pure `#[bif]` surface cannot reach.
+                    // `None` falls through to the pure `BifTable` so the
+                    // bread-and-butter `erlang:*` BIFs registered via `#[bif]`
+                    // continue to dispatch the same way.
                     match rt_result {
                         Ok(result) => {
                             process.x_regs[0] = result;
@@ -4811,16 +4911,23 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             raise_exc!(exc);
                         }
                     }
-                } else if module_name == "erlang"
+                } else if (module_name == "erlang" || module_name == "erts_internal")
                     && let Some(rt_result) = proc_ctx.as_mut().and_then(|ctx| {
                         let args: Vec<Term> = (0..dest.arity as usize)
                             .map(|i| process.x_regs[i].clone())
                             .collect();
-                        dispatch_erlang_runtime_bif(func_name, dest.arity, &args, ctx, bif_table)
+                        dispatch_runtime_bif(
+                            module_name,
+                            func_name,
+                            dest.arity,
+                            &args,
+                            ctx,
+                            bif_table,
+                        )
                     })
                 {
-                    // erlang:* runtime interception, tail-call path
-                    // (v0.5 Phase 2 batch 2). See the CallExt arm.
+                    // erlang:* / erts_internal:* runtime interception,
+                    // tail-call path (v0.5 Phase 2 batch 2+5). See CallExt.
                     match rt_result {
                         Ok(result) => {
                             process.x_regs[0] = result;
