@@ -1296,3 +1296,228 @@ pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
         _ => Err(Exception::badarg_no_interner()),
     }
 }
+
+// ---------------------------------------------------------------------------
+// erlang:atom_to_list/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:atom_to_list/1` -- convert an atom to a charlist (list of codepoints).
+///
+/// Returns the Unicode codepoints of the atom's name as a proper list of
+/// small integers. An empty atom produces `[]`. Raises `error:badarg` on any
+/// non-atom argument.
+///
+/// OTP source: `erts/emulator/beam/bif.c:3176` (`atom_to_list_1`): reads the
+/// UTF-8 atom name via `erts_atom_get_name` and converts via
+/// `erts_utf8_to_list`, producing one integer per Unicode codepoint.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_list", arity = 1, cost = 1)]
+pub fn bif_atom_to_list(atom: Term) -> Result<Term, Exception> {
+    let name = match &atom.0 {
+        Repr::Atom(idx) => idx.atom().as_str().to_owned(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Build the list tail-first (same order as OTP's backwards CONS loop).
+    let mut list = Term(Repr::Nil);
+    for cp in name.chars().rev() {
+        let codepoint = Term(Repr::Int(cp as i64));
+        list = Term(Repr::Cons(Box::new((codepoint, list))));
+    }
+    Ok(list)
+}
+
+// ---------------------------------------------------------------------------
+// erlang:list_to_atom/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:list_to_atom/1` -- convert a charlist to an atom.
+///
+/// Walks a proper list of Unicode codepoints (small integers), collects them
+/// into a UTF-8 string, and interns it as an atom. Raises `error:badarg` on:
+///   - an improper list or non-list argument,
+///   - a list element that is not a small integer,
+///   - a codepoint outside the Unicode scalar value range,
+///   - a name whose char count exceeds 255 (OTP's `MAX_ATOM_CHARACTERS`).
+///
+/// Atom interning uses a temporary `AtomTable` (the same idiom as the
+/// existing `atom_term()` helper): atoms are globally interned in
+/// `erly-symbols`, so a name resolved through a throwaway table carries
+/// the same canonical `AtomId` as the same name resolved anywhere else.
+///
+/// OTP source: `erts/emulator/beam/bif.c:3207` (`list_to_atom_1`): calls
+/// `erts_unicode_list_to_buf` to collect the UTF-8 bytes then interns via
+/// `erts_atom_put`. DREAM mirrors this with a Rust `String::push` loop.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_atom", arity = 1, cost = 1)]
+pub fn bif_list_to_atom(list: Term) -> Result<Term, Exception> {
+    // ATOM_MAX_CHARS: OTP `MAX_ATOM_CHARACTERS` (atom.h); 255 Unicode chars.
+    const ATOM_MAX_CHARS: usize = 255;
+
+    let mut name = String::new();
+    let mut cur = list;
+    loop {
+        match cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                let cp = match &head.0 {
+                    Repr::Int(n) => *n,
+                    _ => return Err(Exception::badarg_no_interner()),
+                };
+                // Codepoints must be valid Unicode scalar values (0..=0x10FFFF,
+                // excluding surrogates). OTP rejects out-of-range values via
+                // `erts_unicode_list_to_buf` returning -1.
+                let ch = char::from_u32(cp as u32).ok_or_else(Exception::badarg_no_interner)?;
+                name.push(ch);
+                // Early length guard: OTP raises badarg (or system_limit for
+                // exactly-too-long), DREAM maps both to badarg here.
+                if name.chars().count() > ATOM_MAX_CHARS {
+                    return Err(Exception::badarg_no_interner());
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(atom_term(&name))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:integer_to_list/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:integer_to_list/1` -- convert an integer to its decimal charlist.
+///
+/// Returns the decimal representation as a proper list of character codepoints.
+/// Negative integers include the `-` sign as the first codepoint (0x2D).
+/// Bignum integers (`Repr::BigInt`) are formatted via `num_bigint`'s `Display`.
+///
+/// OTP source: `erts/emulator/beam/bif.c:3303` (`integer_to_list_1`) /
+/// `bif.c:3256` (`integer_to_list`): routes to `Sint_to_buf` for smalls and
+/// `erts_big_to_list` for bignums, both in base 10.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 1, cost = 1)]
+pub fn bif_integer_to_list(integer: Term) -> Result<Term, Exception> {
+    let s = match &integer.0 {
+        Repr::Int(n) => n.to_string(),
+        Repr::BigInt(n) => n.to_string(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let mut list = Term(Repr::Nil);
+    for ch in s.chars().rev() {
+        let codepoint = Term(Repr::Int(ch as i64));
+        list = Term(Repr::Cons(Box::new((codepoint, list))));
+    }
+    Ok(list)
+}
+
+// ---------------------------------------------------------------------------
+// erlang:iolist_to_binary/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:iolist_to_binary/1` -- flatten an iolist into a single binary.
+///
+/// An iolist is a (possibly deep) proper list whose elements may be:
+///   - a byte integer in the range 0..=255,
+///   - a binary (`Repr::Binary`),
+///   - a nested iolist (recursively valid).
+///
+/// A bare binary (not wrapped in a list) is also accepted per OTP: if the
+/// top-level argument is already a `Repr::Binary`, it is returned directly.
+///
+/// Raises `error:badarg` on:
+///   - a non-iolist / non-binary argument at the top level,
+///   - an integer element outside 0..=255,
+///   - an improper list tail (non-Nil tail other than a binary for the
+///     "iolist or binary" shape; OTP accepts `[...|Binary]` tails),
+///   - any other non-list, non-binary, non-integer element.
+///
+/// OTP source: `erts/emulator/beam/erl_iolist.c:916` (`iolist_to_binary_1`):
+/// passes through a bare bitstring if byte-aligned, otherwise delegates to
+/// `list_to_bitstring_bif` (which walks the iolist recursively via
+/// `erts_iolist_to_buf`).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_binary", arity = 1, cost = 1)]
+pub fn bif_iolist_to_binary(iolist: Term) -> Result<Term, Exception> {
+    let mut buf: Vec<u8> = Vec::new();
+    collect_iolist(&iolist, &mut buf)?;
+    Ok(Term(Repr::Binary(buf)))
+}
+
+/// Recursive iolist accumulator.
+///
+/// OTP's `erts_iolist_to_buf` (erl_iolist.c) walks the same structure
+/// recursively. We mirror the same traversal: a list whose elements may be
+/// bytes (0..=255), binaries, or nested iolists; the tail may be a binary
+/// (the `iodata` extension) or must be Nil for a strict iolist.
+fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
+    match &term.0 {
+        Repr::Nil => {}
+        Repr::Binary(bytes) => buf.extend_from_slice(bytes),
+        Repr::Cons(cell) => {
+            let (head, tail) = (&cell.0, &cell.1);
+            match &head.0 {
+                Repr::Int(n) if *n >= 0 && *n <= 255 => buf.push(*n as u8),
+                Repr::Binary(bytes) => buf.extend_from_slice(bytes),
+                Repr::Cons(_) | Repr::Nil => collect_iolist(head, buf)?,
+                _ => return Err(Exception::badarg_no_interner()),
+            }
+            // The tail may be a binary (iodata), Nil, or another cons cell.
+            collect_iolist(tail, buf)?;
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// erlang:display/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:display/1` -- write a term's print representation to stdout.
+///
+/// Writes the term followed by a newline and returns `true`. Uses DREAM's
+/// existing `Display` impl for `Term`, which mirrors OTP's `erl_printf_term.c`
+/// output format: atoms unquoted, integers decimal, lists in `[H|T]` notation
+/// (or `"string"` when all elements are printable ASCII), tuples as `{...}`,
+/// maps as `#{...}`.
+///
+/// OTP source: `erts/emulator/beam/bif.c:4134` (`display_1`):
+/// `erts_printf("%.*T\n", INT_MAX, BIF_ARG_1); BIF_RET(am_true);`
+#[dreamvm_bif_macro::bif(module = "erlang", name = "display", arity = 1, cost = 1)]
+pub fn bif_display(term: Term) -> Result<Term, Exception> {
+    println!("{term}");
+    Ok(atom_true())
+}
+
+// ---------------------------------------------------------------------------
+// erlang:nif_error/1 and erlang:nif_error/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:nif_error/1` -- raise `error:Reason`.
+///
+/// Every preloaded NIF stub has a body that calls `nif_error/1` or
+/// `nif_error/2` as a sentinel: if the NIF library is not loaded at call
+/// time, this BIF fires and raises `error:Reason`. The caller never sees a
+/// return value. Dialyzer treats the return type as any term (its name
+/// distinguishes it from `error/1`).
+///
+/// OTP source: `erts/emulator/beam/bif.c:1502` (`nif_error_1`):
+/// `BIF_P->fvalue = BIF_ARG_1; BIF_ERROR(BIF_P, EXC_ERROR);` -- equivalent
+/// to `erlang:error(Reason)`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 1, cost = 1)]
+pub fn bif_nif_error_1(reason: Term) -> Result<Term, Exception> {
+    Err(Exception::error(reason))
+}
+
+/// `erlang:nif_error/2` -- raise `error:Reason` (Args is for stacktrace, ignored).
+///
+/// The two-argument form carries `Args` for OTP's stacktrace enrichment.
+/// DREAM ignores `_args` at v0.5 (stacktrace materialisation lands with G2)
+/// and raises `error:Reason` identically to the `/1` form.
+///
+/// OTP source: `erts/emulator/beam/bif.c:1515` (`nif_error_2`):
+/// `BIF_P->fvalue = TUPLE2(hp, BIF_ARG_1, BIF_ARG_2); BIF_ERROR(BIF_P, EXC_ERROR_2);`
+/// OTP raises with a `{Reason, Args}` tuple as the internal fvalue for
+/// stacktrace construction. DREAM raises `error:Reason` directly; the Args
+/// path is a no-op stub until stacktrace materialisation lands.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 2, cost = 1)]
+pub fn bif_nif_error_2(reason: Term, _args: Term) -> Result<Term, Exception> {
+    Err(Exception::error(reason))
+}
