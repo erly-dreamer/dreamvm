@@ -58,6 +58,7 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     ("logger_server", Expect::Ok),
     ("logger_simple_h", Expect::Ok),
     ("logger_config", Expect::Ok),
+    ("logger_backend", Expect::Ok),
     ("persistent_term", Expect::Ok),
     ("erlang", Expect::KnownGap("bs_get_binary2")),
 ];
