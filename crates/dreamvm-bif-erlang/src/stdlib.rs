@@ -1728,3 +1728,94 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
         _ => Err(Exception::badarg_no_interner()),
     }
 }
+
+// ---------------------------------------------------------------------------
+// os:getenv/{1,2}
+// ---------------------------------------------------------------------------
+
+/// Decode a `VarName` operand (charlist or binary) into the host string used
+/// to look up an environment variable. Raises `error:badarg` on anything
+/// other than a proper charlist of Unicode codepoints or a UTF-8 binary.
+///
+/// OTP's `os:getenv/1` accepts a `nonempty_string()` per `os.erl:135`; the
+/// emulator also accepts binaries (Phoenix and `release` config layers pass
+/// binary names) -- both are reduced to the same C-string at the libc
+/// boundary. DREAM mirrors that surface.
+fn term_to_env_name(name: &Term) -> Result<String, Exception> {
+    match &name.0 {
+        Repr::Binary(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| Exception::badarg_no_interner()),
+        Repr::Nil => Err(Exception::badarg_no_interner()), // OTP: nonempty_string
+        Repr::Cons(_) => {
+            let mut buf = String::new();
+            let mut cur = name.clone();
+            loop {
+                match cur.0 {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (head, tail) = *cell;
+                        let cp = match &head.0 {
+                            Repr::Int(n) if *n >= 0 => *n as u32,
+                            _ => return Err(Exception::badarg_no_interner()),
+                        };
+                        let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
+                        buf.push(ch);
+                        cur = tail;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            }
+            if buf.is_empty() {
+                return Err(Exception::badarg_no_interner());
+            }
+            Ok(buf)
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Build a charlist (proper list of small integers, one per Unicode
+/// codepoint) from a Rust string. The same construction OTP uses for
+/// `os:getenv` results in `os_drv.c`.
+fn string_to_charlist(s: &str) -> Term {
+    let mut list = Term(Repr::Nil);
+    for ch in s.chars().rev() {
+        let codepoint = Term(Repr::Int(ch as i64));
+        list = Term(Repr::Cons(Box::new((codepoint, list))));
+    }
+    list
+}
+
+/// `os:getenv/1` -- look up an environment variable by name.
+///
+/// Returns the value as a charlist on hit, the atom `false` on miss. The OTP
+/// body in `lib/kernel/src/os.erl:137` is `erlang:nif_error(undef)` -- it is
+/// a NIF stub backed by `erts/emulator/beam/erl_bif_info.c::os_getenv_1`,
+/// which DREAM provides natively here. Phase 3's kernel autoload sweep
+/// drives this path during `init:get_argument` resolution and the
+/// `:logger` startup, so without it kernel never marks `running`.
+#[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
+pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
+    let name = term_to_env_name(&var_name)?;
+    match std::env::var(&name) {
+        Ok(val) => Ok(string_to_charlist(&val)),
+        Err(_) => Ok(atom_false()),
+    }
+}
+
+/// `os:getenv/2` -- look up `VarName` returning the host value as a
+/// charlist, or `DefaultValue` on miss.
+///
+/// OTP defines this in pure Erlang at `os.erl:351` as a `try` over
+/// `os:getenv/1`, falling back to `DefaultValue`. DREAM short-circuits the
+/// detour by reading the env directly; observable behaviour matches the
+/// pure-Erlang shape.
+#[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 2, cost = 1)]
+pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception> {
+    let name = term_to_env_name(&var_name)?;
+    match std::env::var(&name) {
+        Ok(val) => Ok(string_to_charlist(&val)),
+        Err(_) => Ok(default),
+    }
+}

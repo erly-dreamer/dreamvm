@@ -108,40 +108,40 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 27 -- `os:getenv/1` returns `nif_error` because
-DREAM has not registered the NIF.** With the UTF-{8,16,32} match
-family landed (iters 24-26), `unicode.beam` autoloads cleanly and the
-probe walks deeper into the kernel boot. The next probe-trace tail
-surfaces `os:getenv/1 -> user_module` followed by
-`erlang:nif_error/1 -> bif` and the kernel exit cascade -- the
-BEAM-side `os.erl` body is the `?nif_stub_error` fallback that fires
-when the NIF wasn't loaded, and DREAM has no `os:getenv` BIF either.
+**Phase 3 iteration 28 -- `init:get_arguments/0` (plural) is the
+next blocker.** iter 27 landed `os:getenv/{1,2}` BIFs; with those
+green the probe walks past `persistent_term:put/2` (kernel
+configuration plumbing) and surfaces `init:get_arguments/0 ->
+user_module` immediately followed by `erlang:exit/1` -- the BEAM
+body in `init.erl` is the request-to-the-init-process protocol
+that DREAM has not implemented (a `gen_server`-style call to the
+`init` named process). DREAM already has `init:get_argument/1`
+(singular) as an intercept; the plural form returns the full
+boot-args list and is called by kernel's parameter validation.
 
-**Definition of done:** register `os:getenv/1` (and likely
-`os:getenv/0` / `os:getenv/2` for completeness) as DREAM BIFs that
-read from `std::env::var`. Returns the binary value, or `false` on
-unset (OTP semantics: `getenv/1` returns the string value or the
-atom `false`; `getenv/2` takes a default). Wire through the BIF
-table; cover with unit tests against a temporary env var; run the
-phase3 probe and name the next surface.
+**Definition of done:** add an intercept for `init:get_arguments/0`
+that returns the same boot-args list the singular intercept reads
+from. Surface today is from `code:start_link/0` (the second autoload
+in the trace tail). Add a regression test against the intercept;
+re-run the probe; name iter 29.
 
 ## Last completed
 
-**iter 26 -- `bs_get_utf32` IR + interp + match_context (UTF family
-closes).** `BinaryMatchContext::get_utf32(flags)` collapses OTP's
-`bs_get_integer2 size=32` + `i_bs_validate_unicode_retract` two-step
-into a single read + validate + commit-on-success pass: 32-bit BE
-or LE word read, then check the value names a valid Unicode code
-point (non-negative, `<= 0x10FFFF`, not in `0xD800..=0xDFFF`).
-`BsGetUtf32 { fail, ms, flags, dst }` IR variant; dispatch handler
-shares the same shape as the utf16 handler. 7 new match-context
-unit tests (BMP BE/LE, supplementary, max, above-max, surrogate,
-truncated). 4 new interp E2E tests. 2 lower_tests. Flips the
-`unicode` entry in `BOOT_CRITICAL_MODULES` from `KnownGap` to
-`Expect::Ok` -- the full UTF-{8,16,32} match family is now green
-and `unicode.beam` autoloads cleanly through the kernel boot
-sweep. The probe re-surfaces deeper: `os:getenv/1` (the BEAM body
-calls `erlang:nif_error/1`), queued as iter 27 in *Now*.
+**iter 27 -- `os:getenv/{1,2}` BIFs.** The phase3 trace tail after
+the UTF family closed showed `os:getenv/1 -> user_module` falling
+through to `erlang:nif_error/1` and the kernel exit cascade --
+OTP's `os.erl:137` is a `nif_stub_error` body backed by the NIF
+DREAM hadn't registered. Wired native BIFs reading `std::env::var`:
+`getenv/1` returns the value as a charlist or the atom `false`;
+`getenv/2` returns the value or the default. `VarName` accepts a
+charlist or a binary; empty names + non-string/binary args raise
+`badarg` per OTP's `nonempty_string()` type. 7 behaviour tests
+against the host `PATH` (always-set env hit) and a deliberately-
+unset DREAMVM_TEST name (miss). Cannot use `std::env::set_var` in
+tests (ADR 0009 unsafe-code gate), so the suite uses existing host
+env state. The probe now walks past `os:getenv` + kernel
+`persistent_term:put` plumbing and surfaces `init:get_arguments/0`
+(plural) as iter 28 in *Now*.
 
 ## Up next
 
