@@ -96,68 +96,71 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 15 -- `file:native_name_encoding/0` is a NIF
-DREAM doesn't provide.** Iter 14 added the bitwise BIF family
-(band/bor/bxor/bsl/bsr/bnot), which unblocked `os.beam` loading and
-let `os:internal_init_cmd_shell/0` dispatch into user_module. That
-function takes the Unix branch and calls `file:read_file_info(
-"/bin/sh", [raw])` which converts the filename via
-`file:native_name_encoding/0` -- which OTP's `file.beam` defines as
-`erlang:nif_error(undef)` (the NIF placeholder). DREAM doesn't load
-NIFs, so the placeholder body raises `error:undef`, propagates past
-all the local catches, and crashes `kernel:start`. Net: the probe's
-trace tail is now `file:native_name_encoding/0 -> user_module ->
-erlang:nif_error/1 -> erlang:exit/1`.
+**Phase 3 iteration 17 -- `peer:supervision_child_spec/0` autoloads
+to undef inside `kernel:init/1`.** Iters 15+16 closed the
+filesystem-NIF chain (`file:native_name_encoding/0` returns `utf8`;
+`prim_file:read_file_info/2` accepts `Opts` and returns the same
+posix-seconds shape `/1` does). With those gone, `kernel:start`
+advances through `kernel_sup:init/1` -> `supervisor:init/1` ->
+`kernel:init/1`, which builds the kernel supervision tree and
+inserts a `peer:supervision_child_spec/0` child for the peer-node
+subsystem (replaces the old `slave` module). DREAM's autoload finds
+`peer.beam` on the code path but the dispatch resolves to undef on
+re-run -- this is the same pattern iter 14 chased (autoload-then-undef
+where the autoload's load itself failed at lower-time on a missing
+BIF), so iter 17 starts by re-running the diagnostic (a one-shot
+test that loads `peer.beam` and prints its lowered functions vec)
+to either confirm the missing-BIF hypothesis or name the real gap.
 
-**Definition of done:** intercept `file:native_name_encoding/0`
-returning the platform's filename encoding atom (`utf8` on Linux,
-matching OTP's runtime default), confirm `file:read_file_info` then
-delegates into `prim_file:read_file_info/2` (the `raw` path), and
-name whichever blocker surfaces next (likely `prim_file:read_file_info/2`
--- DREAM has `/1` but not `/2`). When `is_running("kernel")` flips
-green, drop `#[ignore]` on the probe in the same commit and Phase 3
-joins the regular gate.
+**Definition of done:** name why `peer:supervision_child_spec/0`
+resolves to undef despite OTP's `peer.beam` exporting it, implement
+the fix, and confirm `kernel:init/1` then advances into the next
+supervisor child spec (or whichever subsequent kernel-init step
+surfaces). When `is_running("kernel")` flips green, drop `#[ignore]`
+on the probe in the same commit and Phase 3 joins the regular gate.
 
 ## Last completed
 
-**Phase 3 iteration 14 -- bitwise BIFs
-(`band/bor/bxor/bsl/bsr/bnot`).** Iter 13's trace surfaced
-`os:internal_init_cmd_shell/0 -> autoload -> undef`. The "autoload
-then immediate undef" pattern was misleading: the autoload didn't
-fail because the function was missing; it failed because `os.beam`'s
-`lower()` raised `UnknownBif { erlang:band/2 }`, the scheduler's
-`ensure_module_loaded` propagated the error, and the re-dispatch saw
-the `failed_autoload` hint armed and raised undef on the unrelated
-MFA the dispatch site was actually trying to resolve.
+**Phase 3 iterations 14-16 -- filesystem-NIF chain unblocked.**
+Three-commit run: iter 14 added the bitwise BIF family (`band/bor/
+bxor/bsl/bsr/bnot`, which is what `os.beam`'s lower needed -- the
+"autoload-then-undef" pattern from iter 13's trace was misleading,
+it was a lower-time `UnknownBif { erlang:band/2 }` symptom);
+iter 15 added the `file:native_name_encoding/0` BIF returning
+`utf8` (OTP's body is `erlang:nif_error(undef)`; DREAM doesn't
+load NIFs so the placeholder propagated undef); iter 16 added
+`prim_file:read_file_info/2` as a thin pass-through to `/1` (the
+`raw` path in `file:read_file_info` goes straight to `prim_file/2`;
+the Opts proplist's `{time, _}` value is currently ignored -- the
+existing `/1` posix-seconds convention is preserved for both, with
+a backlog item to add calendar-tuple conversion when a real caller
+inspects time fields).
 
-The root cause was a missing BIF family: DREAM had `+/-/*/div/rem`
-but not the bitwise operators. OTP's `os.beam` references
-`erlang:band/2` at lower-time via `gc_bif2`, so the load failed
-before `os:internal_init_cmd_shell` ever ran. The fix adds the full
-family in a new `bitwise.rs` module: bignum-aware semantics,
-demote-when-fits, shift-count direction-flip on negative count,
-`system_limit` on absurd left shifts. 10 unit tests cover the
-small/bignum/badarith/system-limit paths.
+With these, boot advances past every filesystem touch
+`os:internal_init_cmd_shell` triggers and reaches
+`kernel:init/1`'s supervisor child-spec build.
 
 Earlier iters (13/12/11/10/9/7/6) added the
-`application_controller:set_env/4 + unset_env/3` intercept (iter 13),
-missing-MFA top frame synthesis for undef (iter 12), the catch-stack
-double-pop fix + logger_formatter:check_config/1 stub + apply/3
-no-ctx fallback (iter 11), `os:*` time BIFs (iter 10),
+`application_controller:set_env/4 + unset_env/3` intercept (iter
+13), missing-MFA top frame synthesis for undef (iter 12), the
+catch-stack double-pop fix + logger_formatter:check_config/1 stub +
+apply/3 no-ctx fallback (iter 11), `os:*` time BIFs (iter 10),
 spawn_monitor/1 + pdict /0 family (iter 9), spawn_opt/2 + type-test
 BIF batch + boot-driver no-double-register (iter 7), and apply/3
 auto-load + ets:whereis/1 (iter 6).
 
 ## Up next
 
-Iter 15: add the `file:native_name_encoding/0` intercept (or a `file`
-BIF entry returning `utf8`) so `file:read_file_info` can compute the
-`file_name(...)` for the raw path. Probably surfaces a missing
-`prim_file:read_file_info/2` next (DREAM has `/1`); add it together
-or separately depending on the trace. The `backlog.md` *Phase 3
-design-pass follow-ups* section carries the remaining low-priority
-cleanups (cached_module_repr Mutex, dispatch_code_bif splice helper)
--- pull from there when an iteration window opens.
+Iter 17: diagnose `peer:supervision_child_spec/0` undef. Apply the
+iter-14 lesson up front -- a one-shot test that loads `peer.beam`
+and prints the lowered functions vec distinguishes "module load
+failed at lower-time" (likely another missing BIF) from "function
+genuinely missing / exports gap" before the dispatch fix attempt.
+The `backlog.md` *Phase 3 design-pass follow-ups* section carries
+the remaining low-priority cleanups (cached_module_repr Mutex,
+dispatch_code_bif splice helper) plus the new
+`prim_file:read_file_info` calendar-time follow-up -- pull from
+there when an iteration window opens.
 
 ## Soon
 
@@ -224,15 +227,14 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iter 14 routed: the durable artefact is the bitwise BIF
-family in `bitwise.rs`; the "autoload-then-undef on an exported
-function" pattern from iter 13's surface was a misleading symptom
-of a lower-time BIF resolution failure, not a dispatch / publish
-gap. The diagnostic discipline -- write a one-shot test that loads
-the suspect `.beam` and inspects the lowered functions vec --
-shortened the time-to-root-cause materially; consider keeping a
-crate-local helper for this when iter 17+ surfaces another
-"autoload -> undef" pair.)
+(empty -- iters 14-16 routed: bitwise BIFs +
+file:native_name_encoding + prim_file:read_file_info/2 closed the
+filesystem-NIF chain; the misleading-trace lesson from iter 14
+(autoload-then-undef = often a lower-time BIF resolution failure)
+applies again at iter 17 -- run the load-and-inspect probe FIRST.
+The `prim_file:read_file_info` calendar-time conversion is a known
+divergence from OTP carrying to a backlog item; not load-bearing
+for v0.5 boot.)
 
 ## Open questions
 

@@ -46,6 +46,18 @@ schedule.
   both `ensure_loaded` and `load_file` would centralise the contract.
   Cosmetic refactor; do alongside any future code:* intercept addition.
 
+- **`prim_file:read_file_info/1,2` return posix-integer seconds; OTP
+  default is calendar-tuple `local`.** DREAM's `/1` was deliberately
+  the NIF-boundary shape (posix); `/2` (iter 16) inherits the same
+  convention. OTP's `prim_file:read_file_info/1` calls
+  `read_info_1(Name, 1, local)` -- the calendar conversion runs at
+  the BEAM-side `adjust_times` step. A real caller that inspects
+  `ctime` / `mtime` / `atime` will see a posix-int rather than the
+  OTP `{{Y,M,D},{H,M,S}}` shape. **Trigger:** any boot-path or
+  Phoenix-tree caller that pattern-matches the time fields.
+  Implementation note: erly's `FileTime::Posix { seconds }` is the
+  ground truth; calendar conversion happens at the BIF boundary.
+
 ### Phase 3 iter 11 root cause (closed)
 
 The iter-11 kernel-boot blocker turned out to be **two distinct bugs**
