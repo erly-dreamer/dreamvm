@@ -2250,6 +2250,41 @@ fn bif_registered(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Excep
 }
 
 // ---------------------------------------------------------------------------
+// erlang:processes/0
+// ---------------------------------------------------------------------------
+
+/// `erlang:processes/0` -- return a list of every alive pid in the local node.
+///
+/// OTP's `init:kill_all_pids/0` (the shutdown path) walks this list to send
+/// exit signals to every non-system process. Phase 2 survey carried the
+/// shutdown-path callers under P2; the Phase 3 design pass adds it to the BIF
+/// surface so debug instruments and any later boot-path code that calls it
+/// resolve a real list rather than `undef`.
+///
+/// Order is unspecified per OTP -- the underlying `ProcessTable` iteration
+/// order is the implementation choice.
+///
+/// OTP source: `erts/emulator/beam/bif.c::processes_0` -- walks the global
+/// process table and collects every live PID.
+#[bif(
+    module = "erlang",
+    name = "processes",
+    arity = 0,
+    // Linear in the number of processes; OTP charges per process for the
+    // walk (the `processes` BIF is implemented as a YCF yielding BIF). Use
+    // a small base cost; the per-process cost is implicit in the walk.
+    cost = 4,
+    wants_process = true
+)]
+fn bif_processes(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let pids: Vec<Term> = table
+        .iter_pids()
+        .map(|p| Term(Repr::Pid(Pid::new(p))))
+        .collect();
+    Ok(terms_to_list(pids))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:group_leader/0
 // ---------------------------------------------------------------------------
 
@@ -4585,6 +4620,38 @@ mod tests {
         }
         names.sort();
         assert_eq!(names, vec!["alpha", "beta"]);
+    }
+
+    /// processes/0 returns a list containing every alive pid.
+    #[test]
+    fn processes_0_lists_alive_pids() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let p1 = pt.spawn(SpawnOpts::default());
+        let p2 = pt.spawn(SpawnOpts::default());
+
+        let result = bif_processes_inner(&caller, &mut pt).unwrap();
+        // Walk the list and collect pids.
+        let mut pids: Vec<Pid> = Vec::new();
+        let mut cur = &result;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    if let Repr::Pid(p) = &cell.0.0 {
+                        pids.push(p.clone());
+                    }
+                    cur = &cell.1;
+                }
+                _ => break,
+            }
+        }
+        // Order is unspecified; check membership.
+        let inner_p1 = Pid::new(p1.clone());
+        let inner_p2 = Pid::new(p2.clone());
+        assert!(pids.iter().any(|p| p == &inner_p1));
+        assert!(pids.iter().any(|p| p == &inner_p2));
     }
 
     /// A registered name is freed when its process exits.

@@ -67,6 +67,16 @@ impl DispatchOutcome {
 ///
 /// Truthy values (`1`, `true`, case-insensitive, leading/trailing whitespace
 /// ignored): trace is on. Anything else (including unset): off.
+///
+/// **Process-lifetime latch.** The decision is read from the environment on
+/// the first `trace(...)` call and cached in `ENABLED` for the rest of the
+/// process. A test that programmatically toggles `DREAMVM_TRACE_DISPATCH`
+/// after the first dispatch will see no effect; the env var must be set
+/// *before* the process starts. This is intentional: the alternative is a
+/// per-call `std::env::var` lookup on the interpreter's hottest path, which
+/// would defeat the zero-cost-when-off claim. The diagnostic is invoked from
+/// the command line at process start (`DREAMVM_TRACE_DISPATCH=1 cargo test
+/// ...`) and there is no in-process use case for toggling it.
 fn trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| match std::env::var("DREAMVM_TRACE_DISPATCH") {

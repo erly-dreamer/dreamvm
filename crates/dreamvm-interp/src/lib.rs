@@ -1563,8 +1563,15 @@ fn term_to_path_string(term: &Term) -> Option<String> {
 /// OTP runs `code` as the `code_server` gen_server (`lib/kernel/src/code.erl`
 /// delegates to `code_server.erl`); DREAM serves the same API natively over the
 /// one registry the implicit auto-load hook also uses. Loads land in the
-/// `CodeServer`; the dispatch `module_table` is mirrored lazily by the auto-load
-/// hook on the module's first cross-module call (the registry is authoritative).
+/// `CodeServer` AND are spliced into the running slot's `ctx.module_table`
+/// snapshot eagerly (the `ensure_loaded` / `load_file` arms call
+/// [`splice_module_table`] on success so a same-slot `apply` / `CallExt`
+/// targeting the freshly-loaded module dispatches without an extra
+/// auto-load roundtrip). `Scheduler::module_table` is mirrored
+/// asynchronously by the auto-load hook on the *next* cross-slot first
+/// touch (or by `drain_spawn_intents`'s `CodeServer` fallback for a
+/// same-slot spawn intent); the `CodeServer` registry remains the
+/// authoritative store either way.
 fn dispatch_code_bif<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx: &mut ProcessBifCtx<'_>,
