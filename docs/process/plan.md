@@ -61,7 +61,7 @@ canonical reference an agent reads BEFORE starting that phase.
 | 0 -- Dispatch foundation | DONE | native BIF wins over auto-loaded `nif_error` stubs at every dispatch site; exhaustive `build_bif_table()`; env-gated dispatch instrumentation (task #71) | `docs/decisions/0003-bif-dispatch.md` |
 | 1 -- File I/O (erly-first) | DONE | `file:consult` of a real `.app` works end-to-end; `prim_file:*` + `file:*` registered; erly-host adopted (task #70) | `docs/stewardship/erly-boundary.md` |
 | 2 -- Dual-impl + BIF gap-fill | DONE | OTP `.boot` executor + dual-AC selector (ADR 0011); survey-driven BIF gap-fill batches 1-5 | `docs/decisions/0011-dual-application-controller.md` |
-| 3 -- OTP kernel/stdlib boot | IN FLIGHT (iter 43) | `application:ensure_all_started(kernel)` reports kernel `running` on the probe at `crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]` flag dropped in the same commit when it goes green) | `docs/process/loop.md` + `docs/crates/dreamvm-interp.md` for dispatch arms |
+| 3 -- OTP kernel/stdlib boot | IN FLIGHT (iter 44) | `application:ensure_all_started(kernel)` reports kernel `running` on the probe at `crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]` flag dropped in the same commit when it goes green) | `docs/process/loop.md` + `docs/crates/dreamvm-interp.md` for dispatch arms |
 | 4 -- Elixir + `:logger` boot | next | `application:ensure_all_started(elixir)` runs and `:logger`'s handler chain accepts a `log/2` call -- known landmine: `logger:macro_log` short-circuits the OTP handler chain, see `backlog.md` | the iter trace + Elixir source under `~/github/elixir-lang/elixir/lib/elixir/` |
 | 5 -- Phoenix + bandit boot | after | the acceptance app at `acceptance/phoenix_app/` boots; the HTTPS endpoint listens on the per-node port; PubSub + Presence are registered cross-node | the acceptance app source + `acceptance/phoenix_app/lib/` |
 | 6 -- G1b assertions | gate | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) flip from `#[ignore]`-d to passing (task #25) | `crates/dreamvm-acceptance/tests/cluster.rs` |
@@ -108,53 +108,81 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 43 -- `kernel:init(on_load)` worker exits
-`badmatch undefined` without a stacktrace.** With iter 42 done
-the per-opcode method shape exists (108 `op_*` methods on
-`Dispatcher<P>`) -- hang trace knobs on `op_allocate`,
-`op_init_yregs`, `op_recv_marker_reserve`, `op_move`,
-`op_marker` (Line+Label) and walk from the on_load worker's
-entry (pid ~12 in the probe) through its first
-badmatch-raising call.
+**Phase 3 iteration 44 -- `inet_db:start_link/0 ->
+inet_config:init/0 -> prim_inet:open/6` is undef.** With iter
+43 done the on_load child boots through; the supervisor
+proceeds to the next children; `inet_db` (the DNS resolver
+cache) is one of them; its `start_link/0` callback runs
+`inet_config:init/0` which calls `prim_inet:open(tcp, ...)`
+to probe local sockets — and DREAM does not implement
+`prim_inet:open/6`.
 
-The trace under iter 41 / iter 42 shows pid 12 enters
-`init:run_on_load_handlers/0` and goes silent before reaching
-`monitor/2` (which would be CallExt-traced). The candidates
-are the opcodes between IP 4408 (function entry) and IP 4415
-(the monitor CallExt): `Allocate`, `InitYregs`,
-`RecvMarkerReserve`, `Move`, `Line`. The plan-level surface
-shifted from "bare badarg" (iter-41 narrative wording) to
-"badmatch undefined" (the wrapped supervisor-child report
-surfaces the inner badmatch as `{badmatch, undefined}` in the
-`on_load` child error tuple); same iteration baseline.
+Three rough shapes for the fix:
 
-Worker body for context:
+1. **Implement the prim_inet TCP listener BIFs.** Real but
+   substantial work — `prim_inet`'s socket lifecycle is
+   intricate and most of it is needed for v0.5's HTTPS
+   acceptance (G1b). Schedule it now as iter 44's chunk and
+   absorb the cost.
+2. **Stub `prim_inet:open/6` to return `{error, eafnosupport}`
+   (or similar) so `inet_config:init/0` gracefully skips local
+   socket probing and `inet_db` starts without resolver state.**
+   Lighter weight; DNS lookups would silently fail, which is
+   acceptable for the boot-path's gating purpose (Phase 5's
+   Phoenix endpoint needs working TCP, but Phase 3 close-out
+   only needs kernel `running`).
+3. **Have the boot driver bypass `inet_db` in kernel's child
+   spec list.** Brittle — re-routing supervisor children
+   undermines the BEAM-compat thesis.
 
-  init(on_load) ->
-    init:run_on_load_handlers(),
-    proc_lib:init_ack({ok, self()}).
+Best-design pick is **(1) — implement the prim_inet TCP
+listener BIFs** because v0.5's headline absolutely needs them
+(Phoenix's mTLS endpoint is the G1b assertion), and stubbing
+(option 2) only defers cost while leaking a broken
+abstraction. Schedule the work as iter 44 unless the trace
+through `inet_config:init/0` surfaces a smaller blocker that
+makes option 2 strictly correct.
 
-The absent stacktrace means whichever process produced the
-exception exited via `Class::Exit` (where DREAM's iter-37
-capture skips stack wrapping) rather than via Error.
-
-**Definition of done:** root-cause identified + fixed; the
-probe surface advances past on_load (next blocker exposed)
-OR kernel reports `running` (Phase 3 closes — drop the
-`#[ignore]` flag in the same commit).
+**Definition of done:** probe surface advances past
+`inet_db:start_link/0`; kernel reports `running` OR the next
+blocker is documented as iter-45+.
 
 ## Up next
 
-**Phase 3 close-out.** When `application:ensure_all_started(
-kernel)` reports `running` the `#[ignore]` flag on the probe
-drops in the same commit, Phase 3 flips to DONE, Phase 4
-promotes to IN FLIGHT, and the next iter pivots the probe (or
-a successor) to `application:ensure_all_started(elixir)`. See
-the *Phase 4 readiness items* in `backlog.md` for the
-landmines waiting (`logger:macro_log` short-circuit being the
-first).
+**Phase 3 close-out.** When
+`application:ensure_all_started(kernel)` reports `running`,
+the `#[ignore]` flag on the probe drops in the same commit,
+Phase 3 flips to DONE, Phase 4 promotes to IN FLIGHT, and the
+next iter pivots the probe (or a successor) to
+`application:ensure_all_started(elixir)`. See *Phase 4
+readiness items* in `backlog.md` for the landmines waiting
+(`logger:macro_log` short-circuit being the first).
 
 ## Last completed
+
+**iter 43 -- pdict BIFs route through process pdict in
+`Bif0` / `Bif1` / `Bif2` opcodes.** The kernel on_load child's
+`badmatch undefined` was `[Parent|_] = get('$ancestors')`
+returning `undefined` because the corresponding `put` in
+`proc_lib:init_p/5` had been a silent no-op. pdict BIFs
+(`put/2`, `get/0`, `get/1`, `erase/0`, `erase/1`,
+`get_keys/0`, `get_keys/1`) when called via `bif*` opcodes
+hit the BifTable stub bodies (which return `undefined`
+because the `BifFn` signature has no `&mut Process` argument)
+— only the `CallExt` / `CallExtOnly` paths previously
+overrode the dispatch to `self.process.pdict_*`. OTP's
+`bif.tab` lists these as `bif` / `hbif`, which the compiler
+emits as `bif` opcodes, so `proc_lib:init_p`'s opening
+`put('$ancestors', [Parent|Ancestors])` landed on the
+stub-only path. Fix: three `try_pdict_bif_{0,1,2}` helpers
+on `Dispatcher` that check the `BifRef`'s MFA via
+`bif_table.entry_view` and route matching pdict ops to
+`self.process.pdict_*` (same backing store CallExt already
+uses); called at the top of `op_bif0` / `op_bif1` / `op_bif2`
+before falling through to `bif_table.dispatch`. Probe surface
+advanced past the on_load badmatch — the next blocker is
+`inet_db:start_link/0 -> prim_inet:open/6` undef, the iter
+44 *Now* item.
 
 **iter 42 -- `Dispatcher<P>` extraction (lift the LLVM
 compilation-size ceiling, land the right architecture).** Four
