@@ -8358,9 +8358,19 @@ fn raise_exception<P: SchedulingPolicy>(
             return Err(InterpError::Exception(exc));
         }
     }
-    if let Some(frame) = process.catch_stack.pop() {
-        // Pop the parallel module entry in sync with the catch frame.
-        let handler_module_arc = process.module_catch_stack.pop();
+    if let Some(frame) = process.catch_stack.last().cloned() {
+        // Inspect (don't pop) the catch frame. OTP `beam_common.c::
+        // handle_error` finds the handler but does NOT decrement
+        // `c_p->catches` -- the `try_case` opcode does that when the
+        // handler runs. DREAM mirrors: leave the frame in `catch_stack`
+        // and `module_catch_stack`; `TryCase` consumes them. A previous
+        // model that popped here AND in `TryCase` double-popped, losing
+        // the OUTER catch frame whenever an INNER catch re-raised a
+        // class it didn't match (the iter-11 reproduction: a callee with
+        // an inner `catch throw:R -> ...` that runs on an `error` class
+        // exception falls through to a `raise` re-raise; the outer
+        // catch should fire but had been silently popped here).
+        let handler_module_arc = process.module_catch_stack.last().cloned();
 
         // Capture the stacktrace BEFORE truncating the call stack.
         //

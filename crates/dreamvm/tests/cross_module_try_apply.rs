@@ -137,3 +137,75 @@ fn cross_module_apply_propagates_case_clause_to_try_catch() {
         "reason head should be case_clause, got {reason_tag}"
     );
 }
+
+#[test]
+fn cross_module_call_propagates_case_clause_through_inner_throw_only_try() {
+    // Control for the apply/3 case below: same callee, but invoked via a
+    // direct cross-module call. If this passes while the apply/3 version
+    // fails, the bug is specifically in apply/3 + class-mismatch +
+    // inner-try re-raise interaction.
+    let vm = load_pair();
+    let result = vm
+        .run_scheduled(
+            "cross_module_try_caller",
+            "catch_call_nested_throw_only",
+            &[],
+        )
+        .expect("call returns normally");
+
+    let Repr::Tuple(elems) = &result.0 else {
+        panic!("expected `{{caught, error, _}}`, got {result:?}");
+    };
+    let tag = match &elems[0].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("expected atom tag, got {:?}", elems[0]),
+    };
+    assert_eq!(tag, "caught");
+    let class = match &elems[1].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("expected atom class, got {:?}", elems[1]),
+    };
+    assert_eq!(class, "error");
+}
+
+#[test]
+fn cross_module_apply_propagates_case_clause_through_inner_throw_only_try() {
+    // Iter-11 surface verbatim: the callee runs `case_clause` INSIDE its own
+    // try-catch that only matches `throw:R`. Class mismatch -> error
+    // escapes the inner try -> our outer catch must fire with
+    // `error:case_clause`. If this fails today while the simpler
+    // `catch_apply_case_clause` succeeds, the bug is specifically in the
+    // class-mismatch + inner-try re-raise + cross-module propagation
+    // interaction -- which is exactly what kernel:start ->
+    // internal_init_logger looks like.
+    let vm = load_pair();
+    let result = vm
+        .run_scheduled(
+            "cross_module_try_caller",
+            "catch_apply_nested_throw_only",
+            &[],
+        )
+        .expect("call returns normally");
+
+    let Repr::Tuple(elems) = &result.0 else {
+        panic!(
+            "expected `{{caught, error, {{case_clause, _}}}}`, got {result:?} \
+             -- iter-11 inner-try propagation broken"
+        );
+    };
+    let tag = match &elems[0].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("expected atom tag, got {:?}", elems[0]),
+    };
+    assert_eq!(
+        tag, "caught",
+        "expected `caught`, got `{tag}`. Full result: {result:?}. \
+         A `wrong_clause_fired` tag here would mean the inner throw-only \
+         catch accidentally matched an error-class exception."
+    );
+    let class = match &elems[1].0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => panic!("expected atom class, got {:?}", elems[1]),
+    };
+    assert_eq!(class, "error");
+}

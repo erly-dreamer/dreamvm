@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "28.3"
-generated_at = "2026-06-01T10:48:07Z"
-git_commit   = "654d4f9464f6afc760b1d2904bddf958c4945f07"
+generated_at = "2026-06-01T10:56:48Z"
+git_commit   = "fe775ae7d8f9ebd8dc9e63ba8cf4db13c482b1c9"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -25,8 +25,8 @@ bin_construct = "d4c8ad292862de8afc466ef8a4dd27a60257bd1dbf9b2332cc4a7016a1f967b
 bin_match = "f8daaf0fabd7ac94c784fb0ce50540ca6b4271790adef3ff1cc9e1646ee31c5d"
 compare = "af05f3ccf4222eefe1279f9201c7bd0797a762da5c7f84f75987ed57e44c4ada"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"
-cross_module_try_callee = "4c72c64a6c87d23d59c93fbfdd822143fc4bda75280d7bbe8869b66109b98037"
-cross_module_try_caller = "fd61eabe39b583ed2332558210785e4837b1b2d1ed6c3f4b09bb4cffdfb69bda"
+cross_module_try_callee = "ef5723713934145039cdb6649866d91230e9660e3c309332ccb83be34692d608"
+cross_module_try_caller = "c0df2e278c67a0654f0343a4090f2113a34d35f3bf76c5fe1271699570564f7e"
 ets_basic_test = "a7e6b619ccad8dcfca5e10ce3403c85daec8ffb00f8e40787377966f2dfb0bc4"
 exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
