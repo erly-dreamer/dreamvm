@@ -1,12 +1,11 @@
 # dreamvm-bif-file
 
-Status: planned (v0.5 boot-substrate Phase 1; scope doc precedes the crate per
-  ADR 0005)
+Status: ready (v0.5 boot-substrate Phase 1)
 Milestone: v0.5 (Phase 1 -- File I/O, erly-first)
-Layer: projected 6-7 (a BIF surface that needs the scheduler-owned process
-  table to host `file_server_2`; finalized at implementation against the
-  `ets:*` / `code:*` interception precedent). The xtask `layer_map` is
-  authoritative once the crate lands.
+Layer: 6 (see `crates/xtask/src/main.rs::layer_map`). Pure BIF surface: no
+  scheduler / process-table dependency at v0.5 -- the `file_server_2`
+  registered process and the streaming `file:open`/`file:read` surface are
+  deferred until the empirical Phase 3-5 boot loop surfaces them.
 
 ## What this crate is
 
@@ -40,108 +39,131 @@ reads a `.app` via `file:consult/1` -> `file_server_2` ->
 
 ### erly-first split (what lives where)
 
-- **erly (`erly-file-host`):** the host-side file-server logic + the
-  `prim_file` operation surface (open/close/read/write/read_file/write_file/
-  list_dir/get_cwd/read_file_info/...), sans-io / driver-supplied-waiting in
-  shape so any consumer (erly-node-blocking, erly-node-tokio, DREAM) can drive
-  it. erly owns the semantics; DREAM owns none of them.
-- **DREAM (this crate):** register the `file:` / `prim_file:` BIFs the
-  interpreter dispatches; host the `file_server_2` process (a DREAM-supervised
-  process whose body drives the erly host); lazy-load `file.beam` /
-  `file_server.beam` from the on-disk code path (ADR 0010) so the real OTP
-  `file.erl` forwarding logic runs on top of the erly-backed `prim_file`.
+- **erly (`erly-file-host-core`):** the `std::fs` operation surface
+  (`fs_ops::read_file` / `read_file_info` / `read_link_info` / `list_dir` /
+  `get_cwd` / write verbs) plus the `std::io::Error -> PosixError` mapping
+  (`posix::io_error_to_posix`). At v0.5 these are consumed *directly* as
+  pub modules, not through the `FileHost` gen-server routing -- the boot
+  path's whole-file reads do not need the gen-call envelope machinery. erly
+  owns the semantics (posix taxonomy, encoding-on-read, link semantics);
+  DREAM owns none of them.
+- **DREAM (this crate):** register the `prim_file:*` BIFs the interpreter
+  dispatches at the NIF boundary (matching how OTP's `prim_file.erl` wraps
+  `read_file_nif` etc.) plus `erl_prim_loader:read_file/1` (the gen_server's
+  external entry, intercepted directly so the boot path does not require
+  loading `prim_file.beam` / `erl_prim_loader.beam` at Phase 1). Reply terms
+  shaped per `file.erl`'s posix() type (`file.erl:315-333`).
 
-## Scope
+### What is NOT in this crate at v0.5
 
-- Register the low-level `prim_file:*` BIFs the boot path needs, backed by
-  `erly-file-host`: `read_file/1`, `write_file/2`, `read_file_info/1-2`,
-  `list_dir/1`, `get_cwd/0`, `set_cwd/1`, `open/2` / `close/1` /
-  `read/2` / `write/2` / `position/2`, `delete/1`, `rename/2`,
-  `make_dir/1`. (Final list driven by the empirical boot loop; the `.app` /
-  `sys.config` / cert / priv-dir reads are the must-haves for Phase 1.)
-- Host the `file_server_2` registered process: a DREAM process registered under
-  the `file_server_2` atom (so `whereis(file_server_2)` resolves and the real
-  `file.beam` forwards through it), whose body drives the erly host. The real
-  OTP `file.beam` + `file_server.beam` are lazy-loaded from the code path and
-  run on top -- DREAM does not reimplement `file.erl`'s forwarding logic.
-- Prove `file:consult/1` of a real `.app` end to end (the Phase 1 DoD): the
-  consult reads bytes via this crate's `prim_file:read_file`, and
-  `erl_scan` / `erl_parse` (interpreted OTP) turn them into the
-  `{application, Name, Keys}` term `application:load/1` consumes.
+- **`file_server_2` registered process.** Deferred to Phase 3-5 where the
+  empirical boot loop will surface a real consumer (a `file:*` facade call
+  from interpreted Erlang). The DoD for Phase 1 is `application:load/1`,
+  which goes through `application_controller:prim_consult` ->
+  `erl_prim_loader:read_file` -> `prim_file:read_file` -- a whole-file read
+  with no `file_server_2` involvement (the application_controller source
+  even has the "We can't use file:consult/1 here. Too bad." comment for
+  this reason).
+- **Streaming file handles (`file:open`/`read`/`pwrite` etc.).** Deferred
+  for the same reason: not on the application:load boot path. Surfaces in
+  Phase 3-5 if a real consumer needs them.
+- **Lazy-loading `file.beam` / `file_server.beam` / `prim_file.beam` /
+  `erl_prim_loader.beam`.** Deferred until the empirical boot loop needs
+  them (Phase 3-5). The Phase 1 BIF intercepts cover the boot path
+  directly, equivalent to how DREAM already intercepts `code:*` natively.
+- **`FileHost` + `NodeSubstrate` consumption.** The `FileHost` machinery
+  in `erly-file-host-core` is the eventual answer for `file_server_2`'s
+  gen-call routing once DREAM impls `NodeSubstrate` on its process table
+  (post-v0.5 north-star path, ADR 0034). Not on Phase 1's critical path.
+
+## Scope (v0.5 Phase 1 -- shipped)
+
+- **`prim_file:read_file/1`** -> `{ok, Binary} | {error, Posix}`. Whole-file
+  read; on the boot path via `erl_prim_loader -> prim_file`.
+- **`prim_file:read_file_info/1`** -> `{ok, #file_info{}} | {error, Posix}`.
+  Posix-integer times (`prim_file_nif.c` uses `enif_make_int64`; the
+  calendar-tuple conversion is `file.erl`'s client-side job).
+- **`prim_file:list_dir/1`** -> `{ok, [Charlist]} | {error, Posix}`. Names
+  decoded as UTF-8 (latin-1 byte-per-char fallback for non-UTF-8 bytes).
+- **`prim_file:get_cwd/0`** -> `{ok, Charlist} | {error, Posix}`. Returns
+  the daemon's current working directory.
+- **`prim_file:set_cwd/1`** -> `ok | {error, Posix}`. Updates the daemon's
+  current working directory.
+- **`erl_prim_loader:read_file/1`** -> `{ok, Bin} | error`. The
+  gen_server entry's external API, intercepted natively. Delegates to
+  `prim_file:read_file/1` and downgrades any `{error, Posix}` to the bare
+  `error` atom that `erl_prim_loader`'s gen_server contract requires.
+
+All BIFs delegate to `erly_file_host_core::fs_ops` for the `std::fs` calls
+and `erly_file_host_core::posix::io_error_to_posix` for the error mapping.
+The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
+`to_atom_str` helper; the reply *term* construction (the `{ok, ...}` /
+`{error, ...}` shape) is this crate's responsibility.
+
+## Definition of done (Phase 1) -- shipped
+
+- `prim_file:*` + `erl_prim_loader:read_file/1` BIFs registered and
+  dispatched.
+- All delegate to `erly_file_host_core::fs_ops` / `posix` (the erly-first
+  semantics; this crate adds no file-system semantics of its own).
+- `application:load/1` reads a real on-disk `.app` end to end against the
+  mise-pinned OTP install (a real on-disk `.app`, not a committed fixture --
+  the ADR 0010 discipline).
+- Differential oracle entries for the reply-shape envelopes (`{ok, Bin}` /
+  `{error, enoent}` etc.) per ADR 0008.
+- All workspace gates green (fmt, clippy, build, test, check-layers).
 
 ## Out of scope
 
 ### Out of domain
 
-- **File-host semantics.** The actual `prim_file` operation behaviour, error
-  taxonomy (`{error, enoent}` etc.), and the file-server protocol live in
-  `erly-file-host`. This crate adapts and registers; it does not implement.
-- **`file.erl` / `file_server.erl` forwarding logic.** These are the real OTP
-  modules, lazy-loaded from the code path and run in the interpreter.
-- **Config / artifact parsing.** `.app` / `sys.config` / `vm.args` parsing is
-  `erly-app-resource` / `erly-config`, consumed via `dreamvm-code-server`. This
-  crate supplies the *bytes*; it does not parse them.
+- **File-host semantics.** The actual `std::fs` -> `PosixError` mapping and
+  the documented OTP posix atom set live in `erly-file-host-core` (and the
+  posix taxonomy in `erly-file::PosixError`). This crate adapts and
+  registers; it does not implement.
+- **Config / artifact parsing.** `.app` / `sys.config` / `vm.args` parsing
+  is `erly-app-resource` / `erly-config`, consumed via
+  `dreamvm-code-server`. This crate supplies the *bytes*; it does not parse
+  them.
 
 ### Deferred (with engineering reason)
 
-- **Async file I/O off the scheduler thread.** Blocking file I/O on the calling
-  slot is acceptable at v0.x (per the timer-and-io design: blocking file I/O on
-  the calling slot is acceptable at this stage). The K1 BIF trap/resume
-  convention can later move long reads off the scheduler thread the same way
-  socket I/O traps; not on the Phase 1 critical path -- the boot-path reads are
-  small (`.app`, `sys.config`, certs). Engineering reason: no large-file boot
-  read to justify the trap wiring yet; revisit if a real workload blocks the
-  scheduler on a file read.
-- **Full `prim_file` surface (raw file handles, sendfile, advise, datasync,
-  links/symlinks).** Register on demand as the empirical boot loop surfaces each
-  `undef`; the Phase 1 set is the boot-path must-haves, not the whole module.
+- **`file_server_2` registered process + the streaming `file:open` surface
+  + lazy-loading `file.beam` / `file_server.beam` / `prim_file.beam` /
+  `erl_prim_loader.beam`.** Deferred to Phase 3-5 (the empirical boot
+  loop): the Phase 1 DoD (`application:load/1`) does not exercise any of
+  these. They land when a real consumer surfaces in iterative OTP /
+  Elixir / Phoenix boot.
+- **`FileHost` + `NodeSubstrate` consumption.** The eventual model for
+  `file_server_2`'s gen-call routing once DREAM impls `NodeSubstrate` on
+  its scheduler/process table (ADR 0034 + post-v0.5 north star). Not on
+  Phase 1's critical path.
+- **Async file I/O off the scheduler thread.** Blocking `std::fs` on the
+  calling slot is acceptable at v0.x; the boot-path reads are small
+  (`.app`, `sys.config`, certs). The K1 BIF trap/resume convention can
+  later move long reads off the scheduler the same way socket I/O traps;
+  not on the Phase 1 critical path. Engineering reason: no large-file
+  boot read to justify trap wiring yet.
+- **Full `prim_file` surface (raw file handles, sendfile, advise,
+  datasync, symlinks, write verbs).** Register on demand as the empirical
+  boot loop surfaces each `undef`; the Phase 1 set is the boot-path
+  must-haves, not the whole module.
 
-### Fallback (documented, not the default)
+## Dependencies
 
-If the erly-first route proves heavier than the headline schedule can absorb,
-the fallback is a DREAM-native `dreamvm-bif-file` implementing `prim_file`
-directly over `std::fs`, with migration to `erly-file-host` post-v0.5. The
-default is erly-first; the fallback exists so a Phase 1 stall on erly-side work
-does not block the headline. Either way the crate name and the registration /
-`file_server_2` wiring (the DREAM-side half) are unchanged.
-
-## Definition of done (Phase 1)
-
-- [ ] `erly-file-host` consumed (or the documented DREAM-native fallback in
-      place) for the boot-path `prim_file:*` operations.
-- [ ] `file:` / `prim_file:` BIFs registered and dispatched by the interpreter.
-- [ ] `file_server_2` registered process hosting the erly file-host; real
-      `file.beam` / `file_server.beam` lazy-loaded from the code path forward
-      through it.
-- [ ] `io_lib:format` adopted from `erly-io-lib` (the `dreamvm-bif-erlang`
-      `io_format.rs` subset deleted) -- crash reports / error messages on the
-      boot path use the complete oracle-tested formatter. (Tracked in
-      `docs/crates/dreamvm-bif-erlang.md`; bundled with Phase 1 because both are
-      boot-path I/O primitives.)
-- [ ] `file:consult/1` of a real `.app` proven end to end against the mise OTP
-      install (a real on-disk `.app`, not a committed fixture -- the ADR 0010
-      discipline).
-- [ ] Differential oracle entries for the `prim_file` error taxonomy
-      (`{error, enoent}` / `{ok, Bin}` shapes) per ADR 0008.
-- [ ] All workspace gates green (fmt, clippy, build, test, check-layers).
-- [ ] Scope doc flipped to `Status: ready`.
-
-## Dependencies (projected)
-
-- `dreamvm-term` -- `Term`, `AtomIndex`.
-- `dreamvm-process` -- the `file_server_2` registered process.
-- `erly-file-host` (erly workspace) -- the file-server / `prim_file` host being
-  wrapped (the erly-prep dependency; confirm landing before Phase 1).
+- `dreamvm-term` -- `Term`, `AtomIndex`, `Repr`.
+- `dreamvm-error` -- `Exception`.
+- `dreamvm-bif-traits` -- `BifEntry` registration shape.
+- `dreamvm-bif-macro` -- `#[bif]` proc-macro (ADR 0003).
+- `dreamvm-atom-table` -- `AtomTable` for cached atom indices.
+- `erly-file-host-core` -- `fs_ops` + `posix` (the `std::fs` handlers and
+  posix-error mapping; the erly-first dependency).
+- `erly-file` -- `PosixError` / `FileInfo` typed shapes.
 - `erly-symbols` -- canonical identity (ADR 0004).
-- `dreamvm-code-server` (consumer-side wiring) -- lazy-loads `file.beam` /
-  `file_server.beam`; supplies the bytes path to the artifact parsers.
 
 ## Open questions
 
-- The `erly-file-host` host-loop shape (driver-supplied waiting) vs DREAM's
-  K1 trap/resume convention -- confirm the seam matches the async-BIF trap
-  model when async file I/O is eventually wired (deferred above).
-- Whether `file_server_2` is one process or DREAM folds the host directly into
-  the BIF dispatch (the way `code:*` intercepts skip a registered process) --
-  decide at implementation; the real `file.beam` forwarding expects a registered
-  `file_server_2`, which argues for the process.
+- The eventual `file_server_2` host-loop shape (driver-supplied waiting via
+  `NodeSubstrate`) vs DREAM's K1 trap/resume convention -- confirm the seam
+  matches the async-BIF trap model when async file I/O is eventually wired
+  (deferred above).

@@ -56,6 +56,7 @@ pub use dreamvm_term::{AtomIndex, Repr, Term};
 /// - `ssl:*`             (`dreamvm-bif-ssl`)
 /// - `jiffy:*`           (`dreamvm-bif-jiffy`)
 /// - `logger:*` / `error_logger:*` (`dreamvm-logging`)
+/// - `prim_file:*` / `erl_prim_loader:read_file/1` (`dreamvm-bif-file`)
 ///
 /// **Why this is the canonical builder.** A bare `BifTable::new()` returns
 /// ONLY the built-in `erlang:*` set; constructing a scheduler with that
@@ -178,6 +179,21 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
     // level/log/macro_log entries emit into the ring buffer + tracing bridge,
     // and the `error_logger`/SASL report shims route through the same path.
     table.extend(dreamvm_logging::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
+    // --- prim_file:* + erl_prim_loader:read_file/1 (v0.5 Phase 1, task #70) ---
+    // The boot-path file BIFs: application:load/1 reads its .app through
+    // `application_controller:prim_consult` -> `erl_prim_loader:read_file` ->
+    // `prim_file:read_file`, all wired here. Backed by erly-file-host-core's
+    // pub fs_ops + posix modules per the erly-first boundary.
+    table.extend(dreamvm_bif_file::BIF_REGISTRY.iter().map(|e| {
         (
             e.module,
             e.function,
@@ -1411,6 +1427,23 @@ mod tests {
         assert!(
             table.lookup("ssl", "listen", 2).is_some(),
             "ssl:listen/2 must resolve in the merged BIF table"
+        );
+    }
+
+    #[test]
+    fn merged_table_resolves_prim_file_read_file() {
+        // dreamvm-bif-file wired at v0.5 Phase 1 (task #70). The boot-path
+        // application:load/1 needs prim_file:read_file/1 reachable through
+        // the canonical BIF builder, or `application_controller:prim_consult`
+        // dies on undef before reading the first .app.
+        let table = build_bif_table();
+        assert!(
+            table.lookup("prim_file", "read_file", 1).is_some(),
+            "prim_file:read_file/1 must resolve in the merged BIF table"
+        );
+        assert!(
+            table.lookup("erl_prim_loader", "read_file", 1).is_some(),
+            "erl_prim_loader:read_file/1 must resolve in the merged BIF table"
         );
     }
 

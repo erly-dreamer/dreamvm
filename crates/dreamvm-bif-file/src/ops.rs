@@ -1,0 +1,150 @@
+//! The `prim_file:*` + `erl_prim_loader:read_file/1` BIF bodies.
+//!
+//! Each body extracts its path argument via [`crate::path::extract_path`],
+//! delegates the actual filesystem operation to `erly_file_host_core::fs_ops`,
+//! maps any `PosixError` through [`crate::reply::error_posix`] (or to the bare
+//! `error` atom for the `erl_prim_loader` form), and constructs the OTP-shaped
+//! reply term.
+//!
+//! OTP boundaries the bodies match:
+//!
+//! - `prim_file:read_file/1` -- `{ok, Binary} | {error, Posix}`. Reference:
+//!   `erts/preloaded/src/prim_file.erl` `read_file/1` (wraps `read_file_nif`).
+//! - `prim_file:read_file_info/1` -- `{ok, #file_info{}} | {error, Posix}`,
+//!   posix-integer times. Reference: `prim_file.erl` + the `prim_file_nif.c`
+//!   `read_info_nif` body.
+//! - `prim_file:list_dir/1` -- `{ok, [Charlist]} | {error, Posix}`.
+//!   `SkipInvalid=true` (the OTP `+fnuw` default). Reference: `prim_file.erl`
+//!   `list_dir_1/2`.
+//! - `prim_file:get_cwd/0` -- `{ok, Charlist} | {error, Posix}`. Reference:
+//!   `prim_file.erl` `get_cwd/0`.
+//! - `prim_file:set_cwd/1` -- `ok | {error, Posix}`. Reference:
+//!   `prim_file.erl` `set_cwd/1`.
+//! - `erl_prim_loader:read_file/1` -- `{ok, Bin} | error`. Reference:
+//!   `erts/preloaded/src/erl_prim_loader.erl` `read_file/1` (the gen_server
+//!   query API; `error` is the bare-atom failure shape, not a posix tuple).
+
+use std::env;
+
+use dreamvm_error::Exception;
+use dreamvm_term::Term;
+use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
+
+use crate::path::extract_path;
+use crate::reply::{
+    error_atom, error_posix, ok_atom, ok_binary, ok_charlist, ok_charlist_list, ok_file_info,
+};
+
+// ---------------------------------------------------------------------------
+// Reduction costs
+// ---------------------------------------------------------------------------
+
+/// Reduction cost for `prim_file:read_file/1`.
+///
+/// File I/O is dominated by the OS; the BIF dispatch cost is a flat 10 to
+/// account for the marshalling. The trap/resume convention can refine this
+/// in a later milestone if a workload makes it measurable.
+pub const PRIM_FILE_READ_FILE_COST: u32 = 10;
+/// Reduction cost for `prim_file:read_file_info/1`.
+pub const PRIM_FILE_READ_FILE_INFO_COST: u32 = 5;
+/// Reduction cost for `prim_file:list_dir/1`.
+pub const PRIM_FILE_LIST_DIR_COST: u32 = 5;
+/// Reduction cost for `prim_file:get_cwd/0`.
+pub const PRIM_FILE_GET_CWD_COST: u32 = 1;
+/// Reduction cost for `prim_file:set_cwd/1`.
+pub const PRIM_FILE_SET_CWD_COST: u32 = 1;
+/// Reduction cost for `erl_prim_loader:read_file/1`.
+pub const ERL_PRIM_LOADER_READ_FILE_COST: u32 = 10;
+
+// ---------------------------------------------------------------------------
+// prim_file:read_file/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:read_file(Filename) -> {ok, Binary} | {error, Posix}`.
+pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
+    let path = extract_path(&filename)?;
+    match fs_ops::read_file(&path) {
+        Ok(bytes) => Ok(ok_binary(bytes)),
+        Err(p) => Ok(error_posix(p)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_file_info/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:read_file_info(Filename) -> {ok, #file_info{}} | {error, Posix}`.
+///
+/// Times are posix-integer seconds (the NIF boundary shape); the calendar
+/// conversion is `file.erl`'s `read_file_info/1,2` client-side job.
+pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception> {
+    let path = extract_path(&filename)?;
+    match fs_ops::read_file_info(&path) {
+        Ok(info) => Ok(ok_file_info(info)),
+        Err(p) => Ok(error_posix(p)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:list_dir/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:list_dir(Dirname) -> {ok, [Charlist]} | {error, Posix}`.
+///
+/// `SkipInvalid=true` is enforced inside `fs_ops::list_dir`, matching OTP's
+/// default `+fnuw` behaviour.
+pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
+    let path = extract_path(&dirname)?;
+    match fs_ops::list_dir(&path) {
+        Ok(names) => Ok(ok_charlist_list(names)),
+        Err(p) => Ok(error_posix(p)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:get_cwd/0
+// ---------------------------------------------------------------------------
+
+/// `prim_file:get_cwd() -> {ok, Charlist} | {error, Posix}`.
+///
+/// `fs_ops` exposes `get_cwd` only via the `FileRoot` of an instantiated
+/// `FileHost`; without one we resolve via `std::env::current_dir()`, mapping
+/// `std::io::Error` through the shared posix mapping. Identical behaviour
+/// to the OTP NIF, which calls `getcwd(3)` directly.
+pub fn bif_prim_file_get_cwd_0() -> Result<Term, Exception> {
+    match env::current_dir() {
+        Ok(p) => Ok(ok_charlist(p.as_os_str().as_encoded_bytes())),
+        Err(e) => Ok(error_posix(io_error_to_posix(&e))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:set_cwd/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:set_cwd(Dirname) -> ok | {error, Posix}`.
+pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<Term, Exception> {
+    let path = extract_path(&dirname)?;
+    match env::set_current_dir(&path) {
+        Ok(()) => Ok(ok_atom()),
+        Err(e) => Ok(error_posix(io_error_to_posix(&e))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erl_prim_loader:read_file/1
+// ---------------------------------------------------------------------------
+
+/// `erl_prim_loader:read_file(Filename) -> {ok, Bin} | error`.
+///
+/// The gen_server's external API. Delegates to `prim_file:read_file/1` and
+/// downgrades any `{error, Posix}` to the bare `error` atom that
+/// `erl_prim_loader.erl` returns to its callers (the `check_file_result`
+/// wrapper collapses every failure into `error`).
+pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception> {
+    let path = extract_path(&filename)?;
+    match fs_ops::read_file(&path) {
+        Ok(bytes) => Ok(ok_binary(bytes)),
+        Err(_) => Ok(error_atom()),
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "dreamvm-bif-file"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "prim_file:* + erl_prim_loader:read_file/1 BIFs for the boot path (v0.5 Phase 1, erly-first)"
+
+[dependencies]
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-term = { path = "../dreamvm-term" }
+erly-file = { workspace = true }
+erly-file-host-core = { workspace = true }
+erly-symbols = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

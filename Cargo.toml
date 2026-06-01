@@ -53,6 +53,9 @@ members = [
     # v0.5 G1: whole-system acceptance harness (test-infra; spawns the dreamvm-cli
     # binary as OS processes, links no runtime crate -- excluded from the layer map).
     "crates/dreamvm-acceptance",
+    # v0.5 Phase 1: prim_file:* / erl_prim_loader:read_file/1 BIFs (file I/O,
+    # erly-first; consumes erly-file-host-core's fs_ops + posix directly).
+    "crates/dreamvm-bif-file",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -75,6 +78,14 @@ erly-etf = { path = "../erly/crates/erly-etf" }
 # v0.5 Phase 1: io_lib:format/2 / fwrite/2 / write/1,2 renderer (boot-path I/O
 # primitive; supersedes the io_format.rs subset in dreamvm-bif-erlang).
 erly-io-lib = { path = "../erly/crates/erly-io-lib" }
+# v0.5 Phase 1: erly-file's PosixError taxonomy + #file_info{} typed shapes
+# (consumed by dreamvm-bif-file for the prim_file:* reply construction).
+erly-file = { path = "../erly/crates/erly-file" }
+# v0.5 Phase 1: erly-file-host-core's std::fs handler set + std::io::Error ->
+# PosixError mapping (consumed via the pub `fs_ops` / `posix` modules).
+erly-file-host-core = { path = "../erly/crates/erly-file-host-core" }
+# Phase 1 tempdir support for dreamvm-bif-file dev-deps.
+tempfile = "3"
 erly-beam-format = { path = "../erly/crates/erly-beam-format" }
 erly-beam-disasm = { path = "../erly/crates/erly-beam-disasm" }
 # Release-artifact parsers consumed by dreamvm-code-server (ADR 0010): the

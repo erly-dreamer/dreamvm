@@ -1,0 +1,92 @@
+//! Path extraction from a `Term` argument.
+//!
+//! OTP's `prim_file:read_file/1` accepts a filename as one of:
+//!
+//! - A binary (`<<"foo">>`).
+//! - A charlist (proper list of integer code points; the OTP `+fnu` UTF-8
+//!   default applies on Linux).
+//! - An atom (rare in modern code but historically valid -- OTP's
+//!   `prim_file:encode_path/1` accepts it).
+//!
+//! Anything else raises `badarg` at the BIF boundary. The standard error for
+//! "not a string" inside `prim_file` is `{error, badarg}`; raising the
+//! exception is the equivalent shape at the BIF boundary (the calling
+//! Erlang code catches it the same way).
+//!
+//! Reference: `erts/preloaded/src/prim_file.erl` `encode_path/1` and
+//! `read_file/1` (which converts the filename via `encode_path` before the
+//! NIF call).
+
+use std::path::PathBuf;
+
+use dreamvm_error::Exception;
+use dreamvm_term::{Repr, Term};
+
+/// Extract a filesystem path from a `Term` argument.
+///
+/// Returns `Err(badarg)` for a shape OTP would reject in
+/// `prim_file:encode_path/1`.
+pub(crate) fn extract_path(arg: &Term) -> Result<PathBuf, Exception> {
+    let bytes = path_bytes(arg).ok_or_else(Exception::badarg_no_interner)?;
+    // UTF-8 decode for the path; if the bytes are not valid UTF-8 we still
+    // accept them via the `OsStr::from_bytes` Unix path (Phase 1 targets
+    // Linux; non-UTF-8 paths are rare and the boot-path .app/sys.config/cert
+    // reads all live under UTF-8 directories).
+    match std::str::from_utf8(&bytes) {
+        Ok(s) => Ok(PathBuf::from(s)),
+        Err(_) => {
+            #[cfg(unix)]
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                Ok(PathBuf::from(OsStr::from_bytes(&bytes)))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(Exception::badarg_no_interner())
+            }
+        }
+    }
+}
+
+/// Collect the raw bytes of a filename argument.
+///
+/// Accepts:
+///
+/// - A binary -- bytes as-is.
+/// - A charlist -- each integer is a code point; encoded as UTF-8 into the
+///   output buffer.
+/// - An atom -- atom name bytes (OTP encodes atoms as their text).
+/// - The empty list `[]` -- empty path.
+///
+/// Returns `None` for an improper list, a non-integer / negative element, or
+/// any other Term shape.
+fn path_bytes(arg: &Term) -> Option<Vec<u8>> {
+    match &arg.0 {
+        Repr::Binary(bytes) => Some(bytes.clone()),
+        Repr::Atom(a) => Some(a.atom().as_str().as_bytes().to_vec()),
+        Repr::Nil => Some(Vec::new()),
+        Repr::Cons(_) => {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4];
+            let mut cur = arg;
+            loop {
+                match &cur.0 {
+                    Repr::Nil => return Some(out),
+                    Repr::Cons(cell) => {
+                        match &cell.0.0 {
+                            Repr::Int(n) if (0..=0x10FFFF).contains(n) => {
+                                let c = char::from_u32(*n as u32)?;
+                                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                            }
+                            _ => return None,
+                        }
+                        cur = &cell.1;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => None,
+    }
+}

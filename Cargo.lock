@@ -679,6 +679,7 @@ dependencies = [
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
+ "dreamvm-bif-file",
  "dreamvm-bif-inet",
  "dreamvm-bif-jiffy",
  "dreamvm-bif-lists",
@@ -801,6 +802,21 @@ dependencies = [
  "num-traits",
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "dreamvm-bif-file"
+version = "0.4.0"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-term",
+ "erly-file",
+ "erly-file-host-core",
+ "erly-symbols",
+ "tempfile",
 ]
 
 [[package]]
@@ -1558,6 +1574,27 @@ version = "0.0.0"
 dependencies = [
  "erly-symbols",
  "flate2",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-file"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-file-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-file",
+ "erly-node-substrate",
+ "erly-symbols",
  "thiserror",
 ]
 
