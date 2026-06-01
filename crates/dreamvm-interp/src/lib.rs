@@ -3886,21 +3886,53 @@ const APPLY2_COST: u32 = 5;
 /// Both the CallExt and CallExtOnly paths share the same validation +
 /// argument layout + closure-module resolution; they differ only in
 /// whether they push a return frame (CallExt -- non-tail) or tail-call
-/// directly (CallExtOnly). After this helper returns, the closure's
-/// args and captured env are already in `process.x_regs[0..arity+env]`
-/// and reductions have been charged.
-struct Apply2Setup {
-    /// The module hosting the closure body. The caller swaps `cur_module`
-    /// to this before resuming the dispatch loop.
-    target_module: Arc<DreamModule>,
-    /// The bytecode entry IP for the closure body.
-    entry_ip: usize,
-    /// Owned strings for `trace_dispatch` (the atoms aren't `'static`).
-    closure_mod_name: String,
-    closure_fun_name: String,
-    /// The effective arity (args.len()), distinct from
-    /// `closure.arity + env.len()`; needed by the trace call.
-    eff_arity: u32,
+/// directly (CallExtOnly).
+///
+/// ## Iter 39: external-fun -> BIF priority
+///
+/// For an external fun (`closure.fun_label == u32::MAX`) whose `(module,
+/// function, arity)` maps to a registered native BIF, the Phase 0
+/// BEAM-faithful BIF priority (task #71) dictates that the native body
+/// wins over the user module's auto-loaded `.beam` body (which for C-BIF
+/// declarations is just an `erlang:nif_error(undef)` stub). The
+/// [`BifResult`](Self::BifResult) variant carries the already-dispatched
+/// BIF result so the call sites can write it into `x_regs[0]` (CallExt)
+/// or tail-return it (CallExtOnly) without ever swapping `cur_module`.
+///
+/// The regular fast path lands in [`UserCall`](Self::UserCall): args +
+/// captured env laid into `process.x_regs[0..arity+env]`, reductions
+/// charged, target module + entry IP resolved.
+enum Apply2Setup {
+    /// Dispatch into a user-module closure body. The caller swaps
+    /// `cur_module` to `target_module`, sets `process.ip = entry_ip`,
+    /// and (CallExt only) pushes a return frame.
+    UserCall {
+        /// The module hosting the closure body.
+        target_module: Arc<DreamModule>,
+        /// The bytecode entry IP for the closure body.
+        entry_ip: usize,
+        /// Owned strings for `trace_dispatch` (the atoms aren't `'static`).
+        closure_mod_name: String,
+        closure_fun_name: String,
+        /// The effective arity (args.len()), distinct from
+        /// `closure.arity + env.len()`; needed by the trace call.
+        eff_arity: u32,
+    },
+    /// External fun targeted a registered native BIF; the BIF has already
+    /// been dispatched against `args` (read from x_regs before being
+    /// overwritten with env). The caller writes `value` into `x_regs[0]`
+    /// and advances IP (CallExt) or tail-returns (CallExtOnly).
+    /// `Err(exc)` means the BIF raised; the caller propagates as
+    /// `InterpError::Exception(exc)`.
+    BifResult {
+        /// The BIF's return value, or its raised exception.
+        value: Result<Term, Exception>,
+        /// Owned strings for `trace_dispatch`.
+        closure_mod_name: String,
+        closure_fun_name: String,
+        /// The effective arity.
+        eff_arity: u32,
+    },
 }
 
 /// Validate and prepare the dispatch for an `erlang:apply(Fun, Args)`
@@ -3926,6 +3958,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     proc_ctx: Option<&ProcessBifCtx<'_>>,
     cur_module: &Arc<DreamModule>,
+    bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<Apply2Setup, Exception> {
     let apply_fun = process.x_regs[0].clone();
     let apply_a = process.x_regs[1].clone();
@@ -3957,6 +3990,35 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         ));
     }
 
+    let closure_mod_name = closure.module.atom().as_str().to_owned();
+    let closure_fun_name = closure.function.atom().as_str().to_owned();
+
+    // Iter 39: external-fun -> BIF priority (Phase 0 task #71 BEAM-faithful
+    // BIF rule). If the external fun's M:F/A targets a registered native
+    // BIF, dispatch the BIF here -- BEFORE the module_table lookup that
+    // would otherwise route into the auto-loaded user-module body. For
+    // C-BIF declarations that body is `erlang:nif_error(undef)`, so without
+    // this check `fun erlang:atom_to_list/1` invoked via `erlang:apply/2`
+    // would surface as undef rather than executing the native BIF. The
+    // dispatch consumes `args` BEFORE we overwrite x_regs with env (env is
+    // empty for external funs anyway, but staying disciplined keeps the
+    // shape correct should that change). Returns BifResult so the call
+    // sites skip the cur_module swap and reduction-charge step. Mirrors
+    // the same priority `apply_fun_inner` already does in its external-fun
+    // arm and the regular CallExt / CallExtOnly arms do at top level.
+    if closure.fun_label == u32::MAX
+        && let Some(bif_ref) = bif_table.lookup(&closure_mod_name, &closure_fun_name, eff_arity)
+    {
+        let value = bif_table.dispatch(bif_ref, &expanded);
+        process.charge_reductions(APPLY2_COST);
+        return Ok(Apply2Setup::BifResult {
+            value,
+            closure_mod_name,
+            closure_fun_name,
+            eff_arity,
+        });
+    }
+
     // Lay out args + env into x_regs (the `call_fun` calling convention).
     let arity_usize = eff_arity as usize;
     let needed = arity_usize + closure.env.len();
@@ -3970,12 +4032,11 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         process.x_regs[arity_usize + i] = env_t.clone();
     }
 
-    let closure_mod_name = closure.module.atom().as_str().to_owned();
-    let closure_fun_name = closure.function.atom().as_str().to_owned();
-
     let (target_module, entry_ip) = if closure.fun_label == u32::MAX {
         // External fun (make_fun/3 form): closure.module:closure.function/arity
         // is the callable target -- look it up by name in the module table.
+        // (BIF priority was checked above; reaching here means the MFA is
+        // not a registered native BIF, so it must be a user-module export.)
         let target = proc_ctx
             .and_then(|ctx| ctx.module_table.as_ref())
             .and_then(|mt| mt.get(&closure.module).cloned())
@@ -4019,7 +4080,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
 
     process.charge_reductions(APPLY2_COST);
 
-    Ok(Apply2Setup {
+    Ok(Apply2Setup::UserCall {
         target_module,
         entry_ip,
         closure_mod_name,
@@ -4743,6 +4804,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // wherever it was when it invoked the HO BIF.
                     return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
                 }
+                // Env-gated per-Return trace (companion to
+                // `DREAMVM_TRACE_TAIL_RETURN`). The tail trace fires from
+                // `tail_return_step` (BIF-tail-pop, call_ext_only post-handle);
+                // this fires from the regular `Return` opcode (non-tail call
+                // unwinding). Together they cover every call_stack pop the
+                // dispatcher does, surfacing the cross-module-return chain
+                // when iter 43-class diagnostics need it.
+                if std::env::var("DREAMVM_TRACE_RETURN").is_ok() {
+                    eprintln!(
+                        "dreamvm-return pid={} from={} from_ip={} to_ip={} to_mod={:?}",
+                        self.process.pid.0.id(),
+                        self.cur_module.name.atom().as_str(),
+                        self.process.ip,
+                        frame.return_ip,
+                        frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
+                    );
+                }
                 self.process.ip = frame.return_ip;
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
@@ -4954,27 +5032,62 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip += 1;
         } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
             // erlang:apply/2 intercept (call path, non-tail). All the
-            // validation + arg-expansion + module resolution shared
+            // validation + arg-expansion + module-or-BIF resolution shared
             // with the CallExtOnly arm lives in `prepare_apply2_dispatch`;
             // here we just push the return frame and swap into the
-            // closure body. See that helper for the OTP citation and
-            // failure-shape contract.
-            match prepare_apply2_dispatch(self.process, self.proc_ctx.as_deref(), &self.cur_module)
-            {
-                Ok(setup) => {
+            // closure body, or (iter 39 BIF-priority path) consume the
+            // already-dispatched BIF result. See that helper for the OTP
+            // citation and failure-shape contract.
+            match prepare_apply2_dispatch(
+                self.process,
+                self.proc_ctx.as_deref(),
+                &self.cur_module,
+                self.bif_table,
+            ) {
+                Ok(Apply2Setup::UserCall {
+                    target_module,
+                    entry_ip,
+                    closure_mod_name,
+                    closure_fun_name,
+                    eff_arity,
+                }) => {
                     trace_dispatch(
                         "ApplyFun",
-                        &setup.closure_mod_name,
-                        &setup.closure_fun_name,
-                        setup.eff_arity,
+                        &closure_mod_name,
+                        &closure_fun_name,
+                        eff_arity,
                         DispatchOutcome::UserModule,
                     );
                     self.process.call_stack.push(ReturnFrame {
                         return_ip: self.process.ip + 1,
                         return_module: Some(Arc::clone(&self.cur_module)),
                     });
-                    self.cur_module = setup.target_module;
-                    self.process.ip = setup.entry_ip;
+                    self.cur_module = target_module;
+                    self.process.ip = entry_ip;
+                }
+                Ok(Apply2Setup::BifResult {
+                    value,
+                    closure_mod_name,
+                    closure_fun_name,
+                    eff_arity,
+                }) => {
+                    // Iter 39 external-fun -> BIF priority. The BIF has
+                    // already run; write the result (or raise) and advance
+                    // past the apply/2 call as if it were a regular BIF.
+                    trace_dispatch(
+                        "ApplyFun",
+                        &closure_mod_name,
+                        &closure_fun_name,
+                        eff_arity,
+                        DispatchOutcome::Bif,
+                    );
+                    match value {
+                        Ok(result) => {
+                            self.process.x_regs[0] = result;
+                            self.process.ip += 1;
+                        }
+                        Err(exc) => return Err(InterpError::Exception(exc)),
+                    }
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
@@ -5973,23 +6086,56 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(self.tail_return_step());
         } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
             // erlang:apply/2 intercept (tail-call path). Shared
-            // validation + module resolution in `prepare_apply2_dispatch`;
-            // tail-call semantics here means no return frame is pushed.
-            // The closure body returns through the existing frame --
-            // back to the caller of the function that did
-            // `erlang:apply(F, [])` in tail position.
-            match prepare_apply2_dispatch(self.process, self.proc_ctx.as_deref(), &self.cur_module)
-            {
-                Ok(setup) => {
+            // validation + module-or-BIF resolution in
+            // `prepare_apply2_dispatch`; tail-call semantics here means
+            // no return frame is pushed. The closure body returns through
+            // the existing frame -- back to the caller of the function
+            // that did `erlang:apply(F, [])` in tail position. The iter
+            // 39 BIF-priority path writes the result into X[0] and tail-
+            // returns (same shape as a tail-call to a BIF intercept).
+            match prepare_apply2_dispatch(
+                self.process,
+                self.proc_ctx.as_deref(),
+                &self.cur_module,
+                self.bif_table,
+            ) {
+                Ok(Apply2Setup::UserCall {
+                    target_module,
+                    entry_ip,
+                    closure_mod_name,
+                    closure_fun_name,
+                    eff_arity,
+                }) => {
                     trace_dispatch(
                         "ApplyFunLast",
-                        &setup.closure_mod_name,
-                        &setup.closure_fun_name,
-                        setup.eff_arity,
+                        &closure_mod_name,
+                        &closure_fun_name,
+                        eff_arity,
                         DispatchOutcome::UserModule,
                     );
-                    self.cur_module = setup.target_module;
-                    self.process.ip = setup.entry_ip;
+                    self.cur_module = target_module;
+                    self.process.ip = entry_ip;
+                }
+                Ok(Apply2Setup::BifResult {
+                    value,
+                    closure_mod_name,
+                    closure_fun_name,
+                    eff_arity,
+                }) => {
+                    trace_dispatch(
+                        "ApplyFunLast",
+                        &closure_mod_name,
+                        &closure_fun_name,
+                        eff_arity,
+                        DispatchOutcome::Bif,
+                    );
+                    match value {
+                        Ok(result) => {
+                            self.process.x_regs[0] = result;
+                            return Ok(self.tail_return_step());
+                        }
+                        Err(exc) => return Err(InterpError::Exception(exc)),
+                    }
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
