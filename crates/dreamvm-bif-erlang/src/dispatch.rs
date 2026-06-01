@@ -25,6 +25,10 @@ use erly_symbols::Atom;
 use crate::arith::{
     ARITH_COST, bif_add_inner, bif_div_inner, bif_mul_inner, bif_rem_inner, bif_sub_inner,
 };
+use crate::bitwise::{
+    BITWISE_COST, bif_band_inner, bif_bnot_inner, bif_bor_inner, bif_bsl_inner, bif_bsr_inner,
+    bif_bxor_inner,
+};
 use crate::cmp::{
     CMP_COST, bif_eq_inner, bif_exact_eq_inner, bif_exact_ne_inner, bif_gt_inner, bif_gte_inner,
     bif_lt_inner, bif_lte_inner, bif_ne_inner,
@@ -112,6 +116,36 @@ fn shim_div(args: &[Term]) -> Result<Term, Exception> {
 fn shim_rem(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_rem_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_band(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_band_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_bor(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_bor_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_bxor(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_bxor_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_bnot(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_bnot_inner(args[0].clone())
+}
+
+fn shim_bsl(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_bsl_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_bsr(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_bsr_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_eq(args: &[Term]) -> Result<Term, Exception> {
@@ -719,6 +753,49 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: ARITH_COST,
         func: shim_rem,
+    },
+    // --- Bitwise (cost = 2) ---
+    BifEntry {
+        module: "erlang",
+        function: "band",
+        arity: 2,
+        cost: BITWISE_COST,
+        func: shim_band,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "bor",
+        arity: 2,
+        cost: BITWISE_COST,
+        func: shim_bor,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "bxor",
+        arity: 2,
+        cost: BITWISE_COST,
+        func: shim_bxor,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "bnot",
+        arity: 1,
+        cost: BITWISE_COST,
+        func: shim_bnot,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "bsl",
+        arity: 2,
+        cost: BITWISE_COST,
+        func: shim_bsl,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "bsr",
+        arity: 2,
+        cost: BITWISE_COST,
+        func: shim_bsr,
     },
     // --- Comparison (cost = 1) ---
     BifEntry {

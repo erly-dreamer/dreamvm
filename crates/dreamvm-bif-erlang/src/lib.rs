@@ -41,6 +41,7 @@
 //! Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
 
 mod arith;
+mod bitwise;
 mod cmp;
 mod counters;
 mod dispatch;
