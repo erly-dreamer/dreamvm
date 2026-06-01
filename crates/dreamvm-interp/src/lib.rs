@@ -1403,33 +1403,43 @@ fn dispatch_init<P: SchedulingPolicy>(
     let args: Vec<Term> = (0..arity as usize)
         .map(|i| process.x_regs[i].clone())
         .collect();
-    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
     match (func_name, arity) {
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
-        //
-        // Maps to `request({get_argument, Arg})` in OTP's init.erl. The
-        // emulator stores command-line flag values as a list-of-lists
-        // (each `-flag v1 v2` instance contributes one inner list); a
-        // missing flag returns the bare atom `error`. DREAM has no
-        // command-line state plumbed through yet, so the answer is
-        // `error` for every key. peer:supervision_child_spec/0 matches
-        // on `{ok, [["peer"]]}` for the `user` flag and falls through
-        // to `none` on `error`, which is what unblocks kernel:init/1.
-        ("get_argument", 1) => {
-            // Only an atom is a valid Flag in OTP; non-atoms cause the
-            // request to land in init's gen-server-like loop unmatched
-            // and the caller blocks forever. We mirror the OTP arm by
-            // letting non-atom inputs fall through to module dispatch
-            // -- if anyone ever exercises that path, the resulting
-            // undef will be a more useful signal than a silent `error`.
-            if !matches!(args[0].0, Repr::Atom(_)) {
-                return None;
-            }
-            Some(atom("error"))
-        }
+        ("get_argument", 1) => init_get_argument_answer(&args[0]),
         _ => None,
     }
+}
+
+/// Compute `init:get_argument(Flag)`'s answer.
+///
+/// Pure function over the flag argument; returns `Some(atom("error"))` for
+/// any registered atom (today's "no command-line state" default) and `None`
+/// for non-atom inputs so the caller (a dispatch helper) falls through to
+/// the regular module-dispatch path.
+///
+/// `None` (fall-through) on a non-atom input mirrors OTP's behaviour
+/// faithfully: in OTP, `init ! {self(), {get_argument, NotAnAtom}}` is
+/// received by init's request loop but matches no clause; the caller
+/// blocks forever on `receive {init, Rep}`. We can't replicate the
+/// indefinite-block exactly, but autoload-then-undef is a more useful
+/// signal than a silent wrong `error`.
+///
+/// Future plumb-in point: when DREAM's command-line state lands (a
+/// dedicated InitArgs struct on the Scheduler, surfaced through
+/// `ProcessBifCtx`), this helper grows a second argument that consults
+/// it. For now the dispatcher passes nothing because there is nothing
+/// to pass.
+fn init_get_argument_answer(flag: &Term) -> Option<Term> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+    // Only an atom is a valid Flag in OTP. Non-atom inputs fall
+    // through to module dispatch (autoload + undef) -- see the
+    // function-level docstring.
+    if !matches!(flag.0, Repr::Atom(_)) {
+        return None;
+    }
+    Some(atom("error"))
 }
 
 /// `application_controller:load_application/1` (B1).
@@ -9118,6 +9128,233 @@ mod tests {
     /// Build a fresh atom table for tests.
     fn make_atom_table() -> AtomTable {
         AtomTable::default()
+    }
+
+    // -----------------------------------------------------------------------
+    // init_get_argument_answer -- pure helper covering dispatch_init's
+    // get_argument arm.
+    //
+    // Today's answer is hardcoded `error` for any atom flag (no command-
+    // line state plumbed through yet). Tests pin both the atom -> error
+    // shape AND the non-atom -> fall-through (None) contract so a future
+    // refactor that, for instance, returns `error` for non-atoms doesn't
+    // slip past preflight -- the regression would only surface via the
+    // ignored phase3 probe otherwise.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn init_get_argument_returns_error_for_any_atom_flag() {
+        let cases = ["user", "peer", "progname", "home", "boot", "made_up_flag"];
+        for name in cases {
+            let flag = Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
+            let answer = init_get_argument_answer(&flag);
+            assert_eq!(
+                answer,
+                Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap())),
+                "init:get_argument({name}) must return Some(atom(error))"
+            );
+        }
+    }
+
+    #[test]
+    fn init_get_argument_falls_through_on_non_atom() {
+        // Integer, binary, tuple, list -- none are valid Flag values in
+        // OTP, and the dispatch contract is fall-through (None) so the
+        // caller takes the autoload + undef path.
+        let cases = vec![
+            Term::from(42i64),
+            Term::binary(b"home".to_vec()),
+            Term(Repr::Tuple(vec![Term::atom(
+                erly_symbols::Atom::from_utf8(b"user").unwrap(),
+            )])),
+            Term(Repr::Cons(Box::new((Term::from(1i64), Term(Repr::Nil))))),
+            Term(Repr::Nil),
+        ];
+        for flag in cases {
+            assert_eq!(
+                init_get_argument_answer(&flag),
+                None,
+                "non-atom Flag must fall through to module dispatch (got Some): {flag:?}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // module_info_answer -- pure helper covering get_module_info/{1,2}'s
+    // answer-shape logic (the dispatcher wrapper does only the lookup).
+    //
+    // Pins:
+    // - /1 returns the OTP-ordered proplist.
+    // - /2 returns the per-key value.
+    // - exports vs functions are distinct: exports is the ExpT subset,
+    //   functions is everything in DreamModule.functions.
+    // - md5 comes through as the 16-byte binary.
+    // - attributes is the lowered Attr term when set; [] when None.
+    // - unknown Key on /2 raises badarg.
+    // - Key must be an atom; non-atom Key raises badarg.
+    // -----------------------------------------------------------------------
+
+    fn make_module_for_info(atom_table: &AtomTable) -> (DreamModule, erly_symbols::Atom) {
+        use dreamvm_ir::{FunctionIr, ModuleMetadata};
+        use erly_symbols::Atom as Sym;
+
+        let module_atom = Sym::from_utf8(b"test_mod").unwrap();
+        let module_idx = atom_table.intern("test_mod").unwrap();
+        let f_idx = atom_table.intern("public_fun").unwrap();
+        let g_idx = atom_table.intern("private_fun").unwrap();
+
+        // Two functions, only `public_fun/0` exported.
+        let functions = vec![
+            FunctionIr {
+                name: f_idx.clone(),
+                arity: 0,
+                entry: Label(1),
+            },
+            FunctionIr {
+                name: g_idx,
+                arity: 2,
+                entry: Label(2),
+            },
+        ];
+        let exports = vec![(f_idx, 0u32)];
+
+        // Attributes: [{vsn, [1]}] -- a typical OTP attribute shape.
+        let vsn_atom = Term::atom(Sym::from_utf8(b"vsn").unwrap());
+        let vsn_list = Term(Repr::Cons(Box::new((Term::from(1i64), Term(Repr::Nil)))));
+        let attributes = Some(Term(Repr::Cons(Box::new((
+            Term(Repr::Tuple(vec![vsn_atom, vsn_list])),
+            Term(Repr::Nil),
+        )))));
+
+        let metadata = ModuleMetadata {
+            exports,
+            attributes,
+            compile: None,
+            md5: [0xAB; 16],
+        };
+
+        let module = DreamModule {
+            name: module_idx,
+            functions,
+            instructions: vec![],
+            label_offsets: HashMap::new(),
+            metadata,
+        };
+        (module, module_atom)
+    }
+
+    #[test]
+    fn module_info_returns_full_proplist_on_arity_1() {
+        let atom_table = make_atom_table();
+        let (module, module_atom) = make_module_for_info(&atom_table);
+
+        let result = module_info_answer(&module_atom, &module, 1, None).unwrap();
+        // /1 returns a proper list; flatten and check each pair's key.
+        let mut keys: Vec<String> = Vec::new();
+        let mut cur = &result;
+        while let Repr::Cons(cell) = &cur.0 {
+            if let Repr::Tuple(elems) = &cell.0.0
+                && let Repr::Atom(a) = &elems[0].0
+            {
+                keys.push(a.atom().as_str().to_string());
+            }
+            cur = &cell.1;
+        }
+        assert_eq!(
+            keys,
+            vec![
+                "module",
+                "exports",
+                "attributes",
+                "compile",
+                "native",
+                "md5"
+            ],
+            "OTP canonical key order must be preserved"
+        );
+    }
+
+    #[test]
+    fn module_info_exports_lists_only_exported_functions() {
+        let atom_table = make_atom_table();
+        let (module, module_atom) = make_module_for_info(&atom_table);
+
+        let key = Term::atom(erly_symbols::Atom::from_utf8(b"exports").unwrap());
+        let result = module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        // Expect a single {public_fun, 0} pair.
+        let Repr::Cons(cell) = &result.0 else {
+            panic!("exports must be a non-empty list, got {result:?}");
+        };
+        let Repr::Tuple(elems) = &cell.0.0 else {
+            panic!("exports head must be a tuple");
+        };
+        let Repr::Atom(name) = &elems[0].0 else {
+            panic!("exports tuple's first must be an atom");
+        };
+        assert_eq!(name.atom().as_str(), "public_fun");
+        assert!(matches!(cell.1.0, Repr::Nil), "exports list has one entry");
+    }
+
+    #[test]
+    fn module_info_functions_lists_all_functions() {
+        let atom_table = make_atom_table();
+        let (module, module_atom) = make_module_for_info(&atom_table);
+
+        let key = Term::atom(erly_symbols::Atom::from_utf8(b"functions").unwrap());
+        let result = module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        // Both public_fun and private_fun must appear.
+        let mut names: Vec<String> = Vec::new();
+        let mut cur = &result;
+        while let Repr::Cons(cell) = &cur.0 {
+            if let Repr::Tuple(elems) = &cell.0.0
+                && let Repr::Atom(a) = &elems[0].0
+            {
+                names.push(a.atom().as_str().to_string());
+            }
+            cur = &cell.1;
+        }
+        assert_eq!(names, vec!["public_fun", "private_fun"]);
+    }
+
+    #[test]
+    fn module_info_md5_returns_binary() {
+        let atom_table = make_atom_table();
+        let (module, module_atom) = make_module_for_info(&atom_table);
+
+        let key = Term::atom(erly_symbols::Atom::from_utf8(b"md5").unwrap());
+        let result = module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        assert_eq!(result, Term::binary(vec![0xAB; 16]));
+    }
+
+    #[test]
+    fn module_info_attributes_returns_lowered_term() {
+        let atom_table = make_atom_table();
+        let (module, module_atom) = make_module_for_info(&atom_table);
+
+        let key = Term::atom(erly_symbols::Atom::from_utf8(b"attributes").unwrap());
+        let result = module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        // The lowered attributes term: [{vsn, [1]}].
+        assert!(matches!(result.0, Repr::Cons(_)));
+    }
+
+    #[test]
+    fn module_info_unknown_key_raises_badarg() {
+        let atom_table = make_atom_table();
+        let (module, module_atom) = make_module_for_info(&atom_table);
+
+        let key = Term::atom(erly_symbols::Atom::from_utf8(b"made_up_key").unwrap());
+        let err = module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap_err();
+        assert_eq!(err.class, dreamvm_error::Class::Error);
+    }
+
+    #[test]
+    fn module_info_non_atom_key_raises_badarg() {
+        let atom_table = make_atom_table();
+        let (module, module_atom) = make_module_for_info(&atom_table);
+
+        let key = Term::from(42i64);
+        let err = module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap_err();
+        assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
     #[test]
