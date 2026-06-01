@@ -61,7 +61,7 @@ canonical reference an agent reads BEFORE starting that phase.
 | 0 -- Dispatch foundation | DONE | native BIF wins over auto-loaded `nif_error` stubs at every dispatch site; exhaustive `build_bif_table()`; env-gated dispatch instrumentation (task #71) | `docs/decisions/0003-bif-dispatch.md` |
 | 1 -- File I/O (erly-first) | DONE | `file:consult` of a real `.app` works end-to-end; `prim_file:*` + `file:*` registered; erly-host adopted (task #70) | `docs/stewardship/erly-boundary.md` |
 | 2 -- Dual-impl + BIF gap-fill | DONE | OTP `.boot` executor + dual-AC selector (ADR 0011); survey-driven BIF gap-fill batches 1-5 | `docs/decisions/0011-dual-application-controller.md` |
-| 3 -- OTP kernel/stdlib boot | IN FLIGHT (iter 24) | `application:ensure_all_started(kernel)` reports kernel `running` on the probe at `crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]` flag dropped in the same commit when it goes green) | `docs/process/loop.md` + `docs/crates/dreamvm-interp.md` for dispatch arms |
+| 3 -- OTP kernel/stdlib boot | IN FLIGHT (iter 43) | `application:ensure_all_started(kernel)` reports kernel `running` on the probe at `crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]` flag dropped in the same commit when it goes green) | `docs/process/loop.md` + `docs/crates/dreamvm-interp.md` for dispatch arms |
 | 4 -- Elixir + `:logger` boot | next | `application:ensure_all_started(elixir)` runs and `:logger`'s handler chain accepts a `log/2` call -- known landmine: `logger:macro_log` short-circuits the OTP handler chain, see `backlog.md` | the iter trace + Elixir source under `~/github/elixir-lang/elixir/lib/elixir/` |
 | 5 -- Phoenix + bandit boot | after | the acceptance app at `acceptance/phoenix_app/` boots; the HTTPS endpoint listens on the per-node port; PubSub + Presence are registered cross-node | the acceptance app source + `acceptance/phoenix_app/lib/` |
 | 6 -- G1b assertions | gate | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) flip from `#[ignore]`-d to passing (task #25) | `crates/dreamvm-acceptance/tests/cluster.rs` |
@@ -108,103 +108,25 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 42 -- `Dispatcher<P>` extraction (lift the
-LLVM compilation-size ceiling, land the right architecture).**
+**Phase 3 iteration 43 -- `kernel:init(on_load)` worker exits
+`badmatch undefined` without a stacktrace.** With iter 42 done
+the per-opcode method shape exists (108 `op_*` methods on
+`Dispatcher<P>`) -- hang trace knobs on `op_allocate`,
+`op_init_yregs`, `op_recv_marker_reserve`, `op_move`,
+`op_marker` (Line+Label) and walk from the on_load worker's
+entry (pid ~12 in the probe) through its first
+badmatch-raising call.
 
-Iters 36-41 made enormous forward progress but the ceiling
-actively blocked two intended changes (an env-gated
-`Return`-opcode trace in iter 38; the external-fun -> BIF
-priority fix in `prepare_apply2_dispatch` in iter 39), and
-iter 43's bare-badarg surface is in opcodes that need per-arm
-instrumentation the existing trace helpers cannot provide. The
-classification "v0.6 architecture pass" earlier in this plan
-was wrong -- this is Phase 3 enabling work.
-
-The framing matters: aim for the BEST OVERALL DESIGN, not the
-least work. A half-step (split the giant match into per-family
-sub-matches with macros still closing over loop-body locals)
-would lift the ceiling but leave the code in a transitional
-shape that future iters would have to undo and redo. The work
-to touch every opcode arm is the same either way; the type
-system protects the move; ending up in the right place avoids
-paying the same migration cost twice. The existing
-`// Dispatcher<P>` comment at lib.rs:3978 already names the
-destination -- iter 42 lands it.
-
-**What the iter must do** (see `docs/process/backlog.md`
-*Architecture follow-ups* for the full rationale + DoD
-assertions):
-
-1. Introduce `Dispatcher<'a, P>` struct that owns the per-slot
-   execution state references: `&'a mut ProcessImpl<P>`,
-   `cur_module: Arc<DreamModule>`, `bif_table: &'a BifTable`,
-   `proc_ctx: Option<&'a mut ProcessBifCtx<'a>>`, plus the
-   per-slot thread-local-like state currently held as locals
-   (the dispatch trace pid; the lazy `process.module` /
-   `process.bif_table` / `process.module_table` populate
-   flags). Generic over `SchedulingPolicy P` so the
-   `LatencyPolicy` / `CooperativePolicy` / `OsThreadPolicy`
-   specialisation keeps its `#[inline]` story.
-
-2. Body-local macros (`raise_exc!`, `tail_return!`,
-   `signal_autoload!`) become methods returning a strongly-
-   typed `DispatchStep` enum: `Continue`, `Yield { resume_ip }`
-   (carrying the iter-39 `dispatch_module` save), `Waiting
-   { resume_ip }`, `Trapped { resume_ip }`,
-   `Exception(Exception)`, `ModuleNotLoaded { module,
-   resume_ip }`, `Hibernate { ... }`, `NodeTerminated { ... }`.
-   The trampoline propagates Step to the existing `Result<Term,
-   InterpError>` boundary.
-
-3. Each opcode (or natural family where a family handler is
-   cleaner than per-opcode methods -- guards sharing an
-   operand-resolve pattern can share a method; the CallExt /
-   CallExtOnly family stays one method per opcode form, since
-   that's already the conceptual unit) becomes a method on
-   `Dispatcher<P>`.
-
-4. `fn dispatch_loop` becomes the trampoline: construct the
-   `Dispatcher`, loop on instruction fetch + reduction
-   accounting + step propagation. The trampoline body shrinks
-   to a few dozen lines.
-
-**Definition of done:**
-
-- All 176 existing `dreamvm-interp` lib tests pass.
-- `just preflight` is green.
-- **Ceiling-relief assertion #1**: re-add the iter-38
-  `Return`-opcode `DREAMVM_TRACE_RETURN=1` env-gated trace --
-  the change that tripped the ceiling in iter 38. Must compile
-  + test green.
-- **Ceiling-relief assertion #2**: re-add the iter-39
-  `prepare_apply2_dispatch` external-fun -> BIF priority
-  branch (with `Apply2Setup::BifResult` enum variant wired
-  through both CallExt and CallExtOnly apply/2 intercept arms).
-  Must compile + test green.
-- The phase3 probe stays at exactly the iter-41 surface (bare
-  badarg in on_load worker). No iter-43 work in this commit --
-  the extraction is structural only. iter 43 picks up the
-  on_load badarg root cause WITH per-opcode instrumentation
-  that the extraction enables.
-
-The same dump tool from iter 37 applies
-(`tests/iter37_ir_dump.rs`). Trace knobs:
-`DREAMVM_TRACE_DISPATCH=1`, `DREAMVM_TRACE_TAIL_RETURN=1`,
-`DREAMVM_TRACE_FUNCINFO=1`.
-
-## Up next
-
-**iter 43 -- `kernel:init(on_load)` worker exits `badarg`
-without a stacktrace.** After iter 42 lifts the ceiling, walk
-from the on_load worker's entry (pid ~12 in the probe) through
-its first badarg-raising call. The trace under iter 41 shows
-pid 12 enters `init:run_on_load_handlers/0` and then goes
-silent before reaching `monitor/2` (which would be
-CallExt-traced). The candidates are the opcodes between IP
-4408 (function entry) and IP 4415 (the monitor CallExt):
-`Allocate`, `InitYregs`, `RecvMarkerReserve`, `Move`, `Line`.
-With iter 42 done, per-opcode instrumentation is available
-and the bug is named in one trace run.
+The trace under iter 41 / iter 42 shows pid 12 enters
+`init:run_on_load_handlers/0` and goes silent before reaching
+`monitor/2` (which would be CallExt-traced). The candidates
+are the opcodes between IP 4408 (function entry) and IP 4415
+(the monitor CallExt): `Allocate`, `InitYregs`,
+`RecvMarkerReserve`, `Move`, `Line`. The plan-level surface
+shifted from "bare badarg" (iter-41 narrative wording) to
+"badmatch undefined" (the wrapped supervisor-child report
+surfaces the inner badmatch as `{badmatch, undefined}` in the
+`on_load` child error tuple); same iteration baseline.
 
 Worker body for context:
 
@@ -213,16 +135,96 @@ Worker body for context:
     proc_lib:init_ack({ok, self()}).
 
 The absent stacktrace means whichever process produced the
-badarg exited via `Class::Exit` (where DREAM's iter-37
+exception exited via `Class::Exit` (where DREAM's iter-37
 capture skips stack wrapping) rather than via Error.
+
+**Definition of done:** root-cause identified + fixed; the
+probe surface advances past on_load (next blocker exposed)
+OR kernel reports `running` (Phase 3 closes — drop the
+`#[ignore]` flag in the same commit).
+
+## Up next
+
+**Phase 3 close-out.** When `application:ensure_all_started(
+kernel)` reports `running` the `#[ignore]` flag on the probe
+drops in the same commit, Phase 3 flips to DONE, Phase 4
+promotes to IN FLIGHT, and the next iter pivots the probe (or
+a successor) to `application:ensure_all_started(elixir)`. See
+the *Phase 4 readiness items* in `backlog.md` for the
+landmines waiting (`logger:macro_log` short-circuit being the
+first).
 
 ## Last completed
 
-**iter 39 + 40 + 41 (+ `function_at_ip` fix) -- iter-3 wedge
-resolved, cascade through three kernel-boot gaps.** Four
-commits that together took the probe from the long-standing
-iter-3 wedge all the way to a bare-badarg surface deep inside
-the kernel supervisor's on_load worker.
+**iter 42 -- `Dispatcher<P>` extraction (lift the LLVM
+compilation-size ceiling, land the right architecture).** Four
+commits (`e3d3aa2`, `ff8fc50`, `d9c8930`, `93a6f99`,
+`b59945c`) that turn the v0.4 stateless `Dispatcher<P>` (a
+`PhantomData<P>` wrapper) + the 4720-line `dispatch_loop` free
+function with body-local macros into the per-slot
+`Dispatcher<'a, 'ctx, P>` struct + 108 `op_*` methods.
+
+- **Stage 1 (`e3d3aa2`, `ff8fc50`)**: scaffold the new
+  stateful `Dispatcher<'a, 'ctx, P>` struct (process,
+  cur_module, bif_table, proc_ctx, preemptible), the
+  `DispatchStep` enum (Continue / Halt / Yield / Wait /
+  WaitTimeout / Trap / Hibernate / ModuleNotLoaded), and the
+  four helper methods (`finalize_step`, `tail_return_step`,
+  `signal_autoload`, `float_op_result`). `dispatch_loop` is a
+  5-line trampoline; `Dispatcher::run` runs the per-slot loop
+  + reduction boundary; `dispatch_instr` holds the giant
+  match. The scheduler call site in `dreamvm-sched` updated
+  to the new API. First-pass shape had `#[inline(always)]` on
+  dispatch_instr + retained body-local macros (a half-step
+  that did not lift the LLVM ceiling).
+
+- **Stage 1.5 (`d9c8930`)**: review fix — dropped
+  `#[inline(always)]`, deleted the four body-local
+  `macro_rules!` blocks (`raise_exc!` / `signal_autoload!` /
+  `tail_return!` / `float_op_result!`), translated every arm
+  identifier to `self.process` / `self.proc_ctx` /
+  `self.bif_table` / `self.cur_module` so the helper-method
+  calls don't conflict with rebound locals borrowing self,
+  wired the four helpers live (dropped
+  `#[allow(dead_code)]`). 80 compiler-driven borrow fixups
+  (column-precise `&` / `&mut` insertion). Two manual
+  NLL-shape fixes in CallExt / CallExtOnly autoload paths
+  (capture `let can_autoload = ctx.code_server.is_some();`
+  before the `self.signal_autoload` re-borrow). Harness
+  thread stack reverted 256 MB → 48 MB. The system_limit
+  guard fires at depth 256 as before — confirming the
+  iter-41 thesis that the prior overflow was inline(always)
+  frame bloat, not a real per-level stack-cost increase.
+
+- **Stage 2 (`93a6f99`)**: extracted 108 opcode arm bodies
+  from `dispatch_instr` into per-variant `op_*` methods on
+  `Dispatcher`. `dispatch_instr` shrunk from ~4500 lines to
+  ~336 lines of one-liner dispatch arms. Method-level
+  granularity throughout (the plan accepted family
+  granularity for guards / float / bif / bitstring / map /
+  select / movement / misc; per-method gives iter 43+
+  instrumentation knobs a dedicated home without further
+  extraction). Per-opcode commentary moved into the
+  corresponding method's `///` doc block.
+
+- **Stage 3 (`b59945c`)**: ceiling-relief assertions landed.
+  iter-38 `DREAMVM_TRACE_RETURN` env-gated `eprintln!` in
+  `op_return` (companion to `DREAMVM_TRACE_TAIL_RETURN`).
+  iter-39 `Apply2Setup` reshaped into `UserCall` /
+  `BifResult` enum with the Phase 0 BEAM-faithful BIF
+  priority check added to `prepare_apply2_dispatch`'s
+  external-fun arm; both apply/2 intercept sites (CallExt
+  non-tail + CallExtOnly tail) handle the new variant —
+  write value into x_regs[0] and advance IP or
+  tail_return_step, route raise via
+  `InterpError::Exception`. Both changes previously tripped
+  the LLVM ceiling under the v0.4 dispatch_loop; both land
+  cleanly post-extraction.
+
+All 176 dreamvm-interp lib tests pass; `just preflight`
+green; Phase 3 probe surface unchanged (still
+`{badmatch, undefined}` in the kernel on_load worker).
+The architecture is now in the shape iter 43+ needs.
 
 - **iter 39** (commit `2571370`): the slot-budget yield path
   (when `fcalls <= 0` -> `YieldStrategy::should_yield` true)

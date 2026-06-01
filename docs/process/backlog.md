@@ -303,100 +303,16 @@ iter 11; it unblocks it. Subsequent iterations name the next gap.
 
 ### Architecture follow-ups (carried from plan.md *Recent discoveries*)
 
-- **`dispatch_loop` is at LLVM's compilation-size ceiling -- any
-  meaningful addition trips a debug-build stack overflow.** This
-  was originally framed as a v0.6 architecture pass; that framing
-  was wrong. The ceiling is a *Phase 3 enabler*: it actively
-  blocked the iter-38 `Return`-opcode diagnostic eprintln and the
-  iter-39 external-fun -> BIF priority fix in
-  `prepare_apply2_dispatch`, and iter 42's bare-badarg surface
-  (the `init:run_on_load_handlers/0` worker raises between
-  IP 4408 and IP 4415 -- inside `Allocate` / `InitYregs` /
-  `RecvMarkerReserve`, BEFORE the monitor BIF that CallExt would
-  trace) is going to need per-opcode instrumentation that can't
-  be hung off the existing trace helpers. Has been scheduled as
-  iter 42 (see plan.md *Now*).
-
-  **Symptom**: adding code to or under `dispatch_loop` causes the
-  *unittest binary's* test-runner harness thread to overflow its
-  stack *after* all 176 named tests pass green. The dispatch
-  loop body is a 10k+ line `match` inside one function; LLVM in
-  debug mode produces a frame that, combined with compiler-
-  allocated scratch space for the giant match, overflows the
-  harness thread. `RUST_MIN_STACK=16777216` does not help (the
-  overflow is on the harness thread, not the spawned-test
-  thread).
-
-  **Target shape: full Dispatcher<P> extraction.** The existing
-  `// Dispatcher<P>` comment at lib.rs:3978 already names the
-  destination -- iter 42 lands it. Best-design framing, not
-  least-work: the half-step (split the giant match into per-
-  family sub-matches with locals still closing weirdly over the
-  loop body) would lift the LLVM ceiling but leave the code in
-  a transitional shape that future iters would have to undo and
-  redo. Cleaner to land the final architecture in one pass --
-  the work to touch every opcode arm is the same either way,
-  the type system protects the move, and ending up in the right
-  place avoids paying the same migration cost twice.
-
-  Shape:
-  1. `Dispatcher<'a, P>` struct owns the per-slot execution
-     state references: `&'a mut ProcessImpl<P>`,
-     `cur_module: Arc<DreamModule>`,
-     `bif_table: &'a BifTable`,
-     `proc_ctx: Option<&'a mut ProcessBifCtx<'a>>`,
-     and any thread-local-like state currently held as
-     locals (the dispatch trace pid, the lazy `process.module` /
-     `process.bif_table` / `process.module_table` populate flags).
-     Generic over the `SchedulingPolicy P` so the existing
-     `LatencyPolicy` / `CooperativePolicy` / `OsThreadPolicy`
-     specialisation keeps its `#[inline]` story.
-  2. Body-local macros become methods returning a strongly-typed
-     `DispatchStep` enum:
-       - `Continue` -- next iteration of the trampoline
-       - `Yield { resume_ip }` -- reduction-boundary yield
-         (carrying the iter-39 `dispatch_module` save)
-       - `Waiting { resume_ip }` -- receive park
-       - `Trapped { resume_ip }` -- async-BIF trap
-       - `Exception(Exception)` -- exception propagation
-       - `ModuleNotLoaded { module, resume_ip }` -- autoload
-         signal
-       - `Hibernate { ... }`, `NodeTerminated { ... }`, etc.
-     `raise_exc!` becomes `self.raise(exc)`; `tail_return!`
-     becomes `self.tail_return()`; `signal_autoload!` becomes
-     `self.signal_autoload(...)`. Each returns a `DispatchStep`
-     and the trampoline propagates it. The current
-     `Result<Term, InterpError>` shape of the body stays, just
-     wraps Step at the boundary.
-  3. Each opcode (or natural family where a family handler is
-     cleaner than per-opcode methods) becomes a method on
-     `Dispatcher<P>`. Granularity should follow what the type
-     signature naturally wants -- guards that share an operand-
-     resolve pattern can share a method; the CallExt /
-     CallExtOnly family stays one method (it's already a single
-     conceptual dispatcher per opcode form).
-  4. `fn dispatch_loop` becomes the trampoline: construct
-     `Dispatcher`, loop on instruction fetch + reduction
-     accounting + step propagation. The trampoline body shrinks
-     to a few dozen lines.
-
-  Concrete DoD assertions (ceiling-relief tests):
-  - **All 176 existing `dreamvm-interp` lib tests pass.**
-  - **`just preflight` green.**
-  - **Re-add the iter-38 `Return`-opcode `DREAMVM_TRACE_RETURN=1`
-    env-gated trace** -- the change that previously tripped the
-    ceiling. Must compile + test green.
-  - **Re-add the iter-39 `prepare_apply2_dispatch` external-fun
-    -> BIF priority branch** -- the other change that tripped
-    the ceiling. Same.
-  - **`dreamvm-bif-erlang::prepare_apply2_dispatch::Apply2Setup`
-    enum variant `BifResult`** is wired through both CallExt and
-    CallExtOnly apply/2 intercept arms (the iter-39 draft).
-  - **The phase3 probe stays at exactly the iter-41 surface
-    (bare badarg in on_load worker).** No iter-43 work in this
-    extraction commit -- it is structural only. iter 43 picks
-    up the on_load badarg root cause WITH per-opcode
-    instrumentation that the extraction enables.
+- **`dispatch_loop` LLVM ceiling -- CLOSED by iter 42.** The full
+  `Dispatcher<'a, 'ctx, P>` extraction landed in commits
+  `e3d3aa2` + `ff8fc50` + `d9c8930` + `93a6f99` + `b59945c`:
+  stateful per-slot Dispatcher struct, `DispatchStep` enum, four
+  helper methods replacing the body-local macros, 108 `op_*`
+  methods (one per Instruction variant) on Dispatcher, slim
+  `dispatch_instr` dispatch table (~336 lines of one-liner
+  arms), iter-38 `DREAMVM_TRACE_RETURN` + iter-39
+  `Apply2Setup::BifResult` BIF-priority fix landed cleanly on
+  top. See plan.md *Last completed* for the full narrative.
 
 - **`dreamvm-term::float_fmt` retirement is blocked by a layer cycle.**
   The Phase 1 scope doc called for retiring `float_fmt` on contact with
