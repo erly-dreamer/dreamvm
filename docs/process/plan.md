@@ -108,31 +108,47 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 40 -- `kernel`'s `on_load` child fails to
-start: `proc_lib:my_info_1/3` raises badarg.** Iter 39's
-reduction-boundary `dispatch_module` save (the iter-3 wedge fix)
-let the probe walk past `code_server:init/3`'s code-path
-processing in full and through enough of kernel's boot sequence
-to reach the kernel supervisor's `on_load` child. That child
-spawns via `proc_lib:start_link(?MODULE, on_load, [])` and the
-spawned process raises `badarg` inside `proc_lib:my_info_1/3` at
-IP 1516 -- a Phase 3 boot-path BIF gap (likely a missing
-`process_info(self(), Key)` shape, an argument-list construction
-that depends on a BIF DREAM hasn't implemented, or a guard test
-that resolves wrong). The probe panic body now reads:
+**Phase 3 iteration 42 -- `kernel:init(on_load)` worker still
+exits `badarg`, but now without a stacktrace.** Iters 39-41
+landed three structural fixes that each unblocked the next layer:
+
+- iter 39: reduction-boundary yield saves `dispatch_module`
+  (closes the iter-3 wedge; the probe walks past code_server
+  fully and into kernel boot).
+- iter 40: `process_info/2` accepts the list-of-keys form with
+  OTP's `ALWAYS_WRAP` -- closes proc_lib's crash-report cascade
+  that was masking the real on_load worker error.
+- iter 41: `monitor/2` accepts a registered atom name (resolves
+  via the name registry, delivers immediate `noproc` DOWN when
+  unregistered) -- closes `init:run_on_load_handlers/0`.
+
+After all three the probe panic body is:
 
   `{returned_error, {kernel, {shutdown,
-    {failed_to_start_child, on_load,
-      {badarg, [{proc_lib, my_info_1, 3, [{ip, 1516}]},
-                {proc_lib, crash_report, 4, [{ip, 1459}]},
-                {proc_lib, exit_p, 3, [{ip, 527}]}]}}}}}`
+    {failed_to_start_child, on_load, badarg}}}}`
 
-**Definition of done:** open `proc_lib.erl` at
-`my_info_1/3`; trace what argument shape DREAM is delivering
-that OTP wouldn't see (e.g., a `process_info/2` whose return
-shape misses a key, or a guard test against a Term variant DREAM
-doesn't materialise yet). Add the missing BIF / fix the
-intercept, regression-test, and re-run the probe.
+A bare `badarg` atom -- no stacktrace this time, so the real
+chain landed *inside* the on_load worker after run_on_load_handlers
+returned. The worker's body is
+
+  init(on_load) ->
+    init:run_on_load_handlers(),
+    proc_lib:init_ack({ok, self()}).
+
+Either init_ack itself fails (its `[Parent|_] = get('$ancestors')`
++ `Parent ! Msg` chain), or run_on_load_handlers raised badarg via
+a different path than the monitor we fixed in iter 41. The
+absent stacktrace means whichever process produced the badarg
+exited *via Class::Exit* (where DREAM's iter-37 capture skips
+stack wrapping) rather than via Error.
+
+**Definition of done:** trace from the on_load worker's entry
+(pid ~12 in the probe) through its first badarg-raising call.
+Likely candidates: `erlang:get/1` of `$ancestors` returning
+`undefined` because the pdict path didn't intercept; `Pid ! Msg`
+with a non-pid first arg from a get-result chain;
+`proc_lib:init_ack/1`'s ancestor lookup. Add the missing BIF /
+fix the intercept, regression-test, and re-run the probe.
 
 The same dump + trace tooling from iter 37/38 applies
 (`tests/iter37_ir_dump.rs`, `DREAMVM_TRACE_DISPATCH=1`,
