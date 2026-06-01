@@ -1524,6 +1524,37 @@ fn bif_process_flag(
         };
         let prev = SignalDispatch::process_flag_min_heap_size(proc, size);
         Ok(Term::from(prev as i64))
+    } else if is_atom_named(&flag, "async_dist")
+        || is_atom_named(&flag, "sensitive")
+        || is_atom_named(&flag, "monitor_nodes")
+    {
+        // Iter 45: silent-accept the v0.5 unsupported boolean flags.
+        //
+        // `async_dist` (OTP 26+) -- per-process async distribution sends.
+        // DREAM's distribution layer at v0.5 does not differentiate sync
+        // vs async sends; accepting the flag lets global:init/1's
+        // `_ = process_flag(async_dist, true)` opening succeed (the
+        // `_ =` does NOT catch exceptions; it propagates them) so the
+        // global_name_server boot continues. Real async-dist semantics
+        // land alongside cluster perf work post-v0.5.
+        //
+        // `sensitive` -- debugging-tracer suppression flag. DREAM has no
+        // tracer to suppress.
+        //
+        // `monitor_nodes` -- legacy per-process node-monitor flag
+        // (superseded by net_kernel:monitor_nodes). Some OTP libs still
+        // toggle it for compatibility.
+        //
+        // For all three: accept `true`/`false`, return the previous
+        // value as `false` (DREAM never sets these flags internally;
+        // the OTP-faithful return value is the previous boolean, which
+        // is always false for a process that never had it set).
+        match &value.0 {
+            Repr::Atom(a) if is_atom_named_idx(a, "true") || is_atom_named_idx(a, "false") => {
+                Ok(cached_atom!("false"))
+            }
+            _ => Err(Exception::badarg_no_interner()),
+        }
     } else {
         Err(Exception::badarg_no_interner())
     }
