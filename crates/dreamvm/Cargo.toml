@@ -35,7 +35,10 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # Phase 3 OTP-boot empirical-loop instrument (crates/dreamvm/tests/phase3_otp_boot.rs):
 # the test builds a BootScript directly and runs it through BootExecutor, so it
 # pulls in dreamvm-code-server for the typed instruction set and erly-etf for
-# the `apply` directive arg term constructors.
+# the `apply` directive arg term constructors. dreamvm-atom-table is already a
+# `[dependencies]` entry; the probe also stages the `dreamvm_app_master.beam`
+# fixture to a tempdir on the scheduler's code path so the start-application
+# redirect auto-resolves it through the normal ensure_module_loaded path.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
 erly-etf = { workspace = true }
 tempfile = { workspace = true }
