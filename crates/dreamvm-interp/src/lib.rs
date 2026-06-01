@@ -11641,6 +11641,67 @@ mod tests {
         }
     }
 
+    // crash_capture_stack/0: `try error(boom) catch C:R:S -> {C,R,S} end`
+    // returns {error, boom, [{Mod, Fun, Arity, Loc} | _]}. Exercises the
+    // `build_stacktrace` opcode (OTP #153): the runtime materialises a raw
+    // stacktrace handle in X[2], the compiler emits `move x(2) -> x(0)` then
+    // `build_stacktrace`, and the opcode body materialises the list.
+    //
+    // The boot_executor integration test catches the v0.4 `x_regs[0] = Nil`
+    // placeholder at end-to-end level; this is the dedicated unit test that
+    // pins the opcode's contract to the simplest possible fixture so a
+    // regression fails one assertion instead of a multi-process boot.
+    #[test]
+    fn fixture_crash_capture_stack_returns_populated_trace() {
+        let result = run_fixture("try_catch_test", "crash_capture_stack", &[]).unwrap();
+        let elems = match &result.0 {
+            Repr::Tuple(e) if e.len() == 3 => e,
+            other => panic!("expected 3-tuple {{C, R, S}}, got {other:?}"),
+        };
+        // Class is the atom 'error'.
+        match &elems[0].0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be 'error'"),
+            other => panic!("expected class atom 'error', got {other:?}"),
+        }
+        // Reason is the atom 'boom' (matches erlang:error(boom)).
+        match &elems[1].0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "boom", "reason must be 'boom'"),
+            other => panic!("expected reason atom 'boom', got {other:?}"),
+        }
+        // Stack is a non-empty proper list whose innermost frame names
+        // try_catch_test:crash_capture_stack as the raise-site MFA. The
+        // v0.4 placeholder regressed this to Nil; assert non-empty
+        // explicitly so it cannot reappear silently.
+        let head = match &elems[2].0 {
+            Repr::Cons(pair) => &pair.0,
+            Repr::Nil => panic!(
+                "build_stacktrace produced an EMPTY list -- the v0.4 \
+                 x_regs[0] = Nil placeholder has regressed"
+            ),
+            other => panic!("expected stack to be a cons list, got {other:?}"),
+        };
+        let frame = match &head.0 {
+            Repr::Tuple(t) if t.len() == 4 => t,
+            other => panic!("expected innermost frame as {{M,F,A,Loc}}, got {other:?}"),
+        };
+        match &frame[0].0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "try_catch_test",
+                "innermost frame's module must be try_catch_test"
+            ),
+            other => panic!("expected module atom, got {other:?}"),
+        }
+        match &frame[1].0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "crash_capture_stack",
+                "innermost frame's function must be crash_capture_stack"
+            ),
+            other => panic!("expected function atom, got {other:?}"),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // v0.4 A1c -- fun_call_test fixture exercises
     // -----------------------------------------------------------------------

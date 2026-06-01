@@ -1,5 +1,5 @@
 -module(try_catch_test).
--export([safe_divide/2, catch_throw/1, try_error/1]).
+-export([safe_divide/2, catch_throw/1, try_error/1, crash_capture_stack/0]).
 
 %% safe_divide/2: uses try/catch to return {ok, Q} or {error, badarith}.
 %% Exercises the try/try_case/try_end opcode family.
@@ -21,4 +21,17 @@ try_error(Reason) ->
         _ -> ok
     catch
         error:R -> {caught, R}
+    end.
+
+%% crash_capture_stack/0: catches an error AND captures the stacktrace via
+%% the `Class:Reason:Stack` clause. The compiler emits the
+%% `build_stacktrace` opcode here (OTP #153) to materialise the raw
+%% stacktrace handle the runtime delivers in X[2] into a proper list of
+%% `{Mod, Fun, Arity, Loc}` tuples. Returns `{C, R, S}` so a test can
+%% assert that `S` is a non-empty list naming this function's MFA.
+crash_capture_stack() ->
+    try erlang:error(boom) of
+        _ -> ok
+    catch
+        C:R:S -> {C, R, S}
     end.

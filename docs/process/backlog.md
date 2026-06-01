@@ -31,26 +31,6 @@ Captured during the iteration-5 + design-pass + iteration-6-prep work;
 each one was flagged in a session retrospective and routed here pending
 schedule.
 
-- **`drain_spawn_intents` `code_server.lookup_current` fallback is now
-  dead.** Added during the design pass to compensate for the missing
-  `loaded_modules` drain. The drain (which also landed in the design
-  pass) runs BEFORE `drain_spawn_intents` in the slot-end batch, so the
-  primary `self.module_table.get` lookup always succeeds for same-slot
-  loads. The fallback never fires; `register_module` would be a no-op
-  re-insert if it did. Delete to keep the resolution chain clean and
-  make the actual invariant ("loaded_modules drain happens before
-  drain_spawn_intents") load-bearing rather than belt-and-suspenders.
-
-- **`BuildStacktrace` opcode has no dedicated test.** The integration
-  test in `boot_executor.rs::phase2_executor_surfaces_apply_crash`
-  catches the fix at end-to-end level, but a direct unit test would
-  prevent the v0.4 `x_regs[0] = Nil` placeholder from sneaking back.
-  Cheap fixture: one-function module with
-  `crash() -> try error(boom) catch C:R:S -> {C, R, S} end.`; run via
-  `Vm::call`, assert `S` is a non-empty list containing a frame whose
-  first two elements name the crash MFA. Cheap insurance against a
-  regression that already caused real harm.
-
 - **`cached_module_repr` uses `Mutex<HashMap>` keyed on byte-pointer.**
   Brief hold (lookup + Arc clone), but every concurrent `Scheduler::new`
   serialises on it. Per-fixture `OnceLock<Arc<ModuleRepr>>` would be
