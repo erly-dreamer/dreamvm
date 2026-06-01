@@ -66,6 +66,7 @@ use std::time::Instant;
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
+mod bif_gap_sweep;
 mod fixtures;
 mod oracle;
 
@@ -95,6 +96,7 @@ fn main() {
         Some("gen-logger-oracle") => exit_on_err(oracle::gen_logger_oracle()),
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
+        Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -150,6 +152,7 @@ fn usage() {
          distribution oracle; nonces are non-reproducible so no static wire oracle)"
     );
     eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");
+    eprintln!("  bif-gap-sweep      enumerate BIF MFAs DREAM doesn't yet implement vs OTP modules");
     eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
     eprintln!(
         "  verify-otp-fixtures  verify committed otp/*.beam match the pinned OTP install (drift check)"

@@ -11,6 +11,20 @@ cargo_metadata = { workspace = true }
 toml = { workspace = true }
 sha2 = { workspace = true }
 digest = { workspace = true }
+# `bif-gap-sweep` reads OTP `.beam` ImpT chunks and compares against the
+# union of DREAM's per-crate BIF registries. xtask is build-time tooling
+# (ADR 0001 exempts it from runtime layer rules), so pulling these
+# runtime crates here is intentional.
+erly-beam-format = { workspace = true }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
+dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
+dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
+dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
+dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 
 [lints]
 workspace = true
