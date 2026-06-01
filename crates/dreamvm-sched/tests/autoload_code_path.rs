@@ -371,3 +371,62 @@ fn unresolvable_callee_raises_catchable_undef() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Iter 36 regression: a closure body whose final action is a tail call to a
+/// **process BIF** (one resolved via `process_bif_table`, e.g.
+/// `erlang:self/0`, `erlang:spawn_link/1`, `erlang:put/2`) used to pop the
+/// `APPLY_FUN_RETURN_SENTINEL` and load `usize::MAX` as the next IP, surfacing
+/// as a synthetic `apply_fun_interp_fault:InstructionPointerOutOfRange { ip:
+/// 18446744073709551615 }`. The three CallExtOnly tail arms that dispatched
+/// process / ETS / ETS HO BIFs had no sentinel check (only the regular
+/// `bif_table` tail arm did). The fix routes them through `tail_return!()`
+/// which honours the sentinel.
+///
+/// This was the iter-36 wedge surface in the Phase 3 probe: code_server's
+/// `init/3` did `foreach(fun (M) -> ets:insert(...) end, erlang:pre_loaded())`.
+/// `erlang:pre_loaded()` is a regular BIF and traced fine; on the very next
+/// foreach iteration the closure body's tail action -- an `ets:insert/2` BIF
+/// (resolved through the ETS BIF table) -- popped the sentinel and crashed.
+/// With `pre_loaded() -> []` the foreach is empty and the actual call site
+/// here uses `erlang:self/0` (a `process_bif_table` entry) as the simplest
+/// triggering shape.
+///
+/// The fixture runs `lists:foreach(fun(_) -> self() end, [1])`. The closure
+/// body's tail BIF used to crash; now it returns and the foreach completes.
+#[test]
+fn closure_tail_process_bif_does_not_load_sentinel_as_ip() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sentinel36");
+    std::fs::create_dir_all(&dir).unwrap();
+    // `self()` is a process BIF; in a fun body whose tail call IS the BIF,
+    // the closure body's CallExtOnly path used to pop the sentinel. With the
+    // sentinel-aware pop, foreach returns `ok` and run/1 returns `done`.
+    compile(
+        &erlc,
+        &dir,
+        "iter36_sentinel",
+        "-module(iter36_sentinel).\n-export([run/1]).\n\
+         run(_) ->\n\
+         \x20   lists:foreach(fun(_) -> self() end, [1]),\n\
+         \x20   done.\n",
+    );
+    let (mut sched, entry) = setup(&dir, "iter36_sentinel", 0);
+    match drive(&mut sched, &entry) {
+        Outcome::Exited(v) => match &v.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "done",
+                "closure-tail process-BIF must not load APPLY_FUN_RETURN_SENTINEL as IP"
+            ),
+            other => panic!("expected atom `done`, got {other:?}"),
+        },
+        Outcome::Raised => {
+            panic!("process raised -- the sentinel-pop bug would crash via apply_fun_interp_fault")
+        }
+        Outcome::Drained => panic!("drained with no exit value"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

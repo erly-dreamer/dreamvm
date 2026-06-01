@@ -6260,8 +6260,24 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     ) {
                                         Ok(result) => {
                                             process.x_regs[0] = result;
-                                            // Tail: pop same as Return.
+                                            // Tail: pop same as Return. Must honour
+                                            // APPLY_FUN_RETURN_SENTINEL -- a closure
+                                            // body whose final action is a tail
+                                            // process-BIF call (e.g. `fun(M) -> ets:insert(...) end`
+                                            // in code_server:init/3's pre_loaded
+                                            // foreach) pops the sentinel here.
+                                            // Loading sentinel as `process.ip` would
+                                            // surface as `InstructionPointerOutOfRange`
+                                            // (the iter-36 wedge surface).
                                             match process.call_stack.pop() {
+                                                Some(frame)
+                                                    if frame.return_ip
+                                                        == APPLY_FUN_RETURN_SENTINEL =>
+                                                {
+                                                    ctx.signal_wakeups
+                                                        .extend(ctx.table.take_pending_wakeups());
+                                                    return Ok(process.x_regs[0].clone());
+                                                }
                                                 Some(frame) => {
                                                     process.ip = frame.return_ip;
                                                     if let Some(cm) = frame.return_module {
@@ -6351,17 +6367,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                 Ok(result) => {
                                                     process.x_regs[0] = result;
                                                     // Tail: pop same as Return.
-                                                    match process.call_stack.pop() {
-                                                        Some(frame) => {
-                                                            process.ip = frame.return_ip;
-                                                            if let Some(cm) = frame.return_module {
-                                                                cur_module = cm;
-                                                            }
-                                                        }
-                                                        None => {
-                                                            return Ok(process.x_regs[0].clone());
-                                                        }
-                                                    }
+                                                    // Sentinel-aware (see the
+                                                    // process_bif arm above).
+                                                    tail_return!();
                                                 }
                                                 Err(exc) => {
                                                     raise_exc!(exc);
@@ -6422,17 +6430,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                 Ok(result) => {
                                                     process.x_regs[0] = result;
                                                     // Tail: pop same as Return.
-                                                    match process.call_stack.pop() {
-                                                        Some(frame) => {
-                                                            process.ip = frame.return_ip;
-                                                            if let Some(cm) = frame.return_module {
-                                                                cur_module = cm;
-                                                            }
-                                                        }
-                                                        None => {
-                                                            return Ok(process.x_regs[0].clone());
-                                                        }
-                                                    }
+                                                    // Sentinel-aware (see the
+                                                    // process_bif arm above).
+                                                    tail_return!();
                                                 }
                                                 Err(exc) => {
                                                     raise_exc!(exc);

@@ -448,43 +448,115 @@ impl Scheduler {
     }
 
     /// Render a one-line-per-process snapshot of every live process in the
-    /// scheduler: `pid=N status=... module=... ip=N`.
+    /// scheduler: `pid=N [name=...] status=... module=... ip=N mbox=N`.
     ///
     /// Iter 36 wedge diagnostic: when [`BootExecutor::run`] hits the
     /// "run queue drained while target still alive" path, the previous
     /// error gave no information about *why* every process parked. With
     /// this snapshot the wedge reason names each parked process by pid,
-    /// status (Running / Waiting / ...), current module, and IP --
-    /// enough to grep the disasm and find the parked instruction.
+    /// status (Running / Waiting / ...), current module, IP, and mailbox
+    /// depth -- enough to grep the disasm and find the parked instruction.
+    ///
+    /// The module shown is the **currently-executing** module
+    /// (`process.dispatch_module`): a process redirected mid-call (e.g.
+    /// `application_controller:start_application` -> `dreamvm_app_master:boot`)
+    /// reports the redirect target, not the original spawn module. The
+    /// lazy `process.module` snapshot is the entry module only and was
+    /// misleading on the wedge path (iter 36 first-pass surfaced
+    /// `dreamvm_boot_driver` for a process actually parked inside
+    /// `dreamvm_app_master:init_loop`).
+    ///
+    /// Registered names from the `ProcessTable` are shown when present so
+    /// `logger_server`, `code_server`, `kernel_sup` etc. are named without
+    /// having to grep the disasm.
+    ///
+    /// Pid=1 -- the `application_controller` Rust-side placeholder owning
+    /// `ac_tab` -- has no BEAM task by design and is flagged
+    /// `[ac-placeholder]` rather than shown as `Runnable module=<no-task>`,
+    /// which read as "stuck runnable process" but is the AC placeholder's
+    /// permanent state.
     ///
     /// Read-only over `self`. Pool / table snapshots are by-pid scans,
     /// cost O(n_processes); only emitted on the wedge path.
     pub fn render_process_snapshot(&self) -> String {
         use std::fmt::Write;
         let mut out = String::from("live processes:\n");
-        let pids: Vec<ErlPid> = self.table.iter_pids().collect();
+        let mut pids: Vec<ErlPid> = self.table.iter_pids().collect();
+        // Deterministic order so a wedge reproduction reads the same way
+        // across runs.
+        pids.sort_by_key(|p| p.id());
+        let ac_placeholder = self.application_controller.controller_pid().clone();
         for pid in pids {
             let status_str = self
                 .table
                 .get(&pid)
                 .map(|p| format!("{:?}", p.status))
                 .unwrap_or_else(|| "<gone>".to_string());
-            let (module_name, ip) = match self.pool.get_task(&pid) {
-                Some(task) => (
-                    task.interp
-                        .module
+            let name = self
+                .table
+                .name_of_pid(&pid)
+                .map(|n| n.atom().as_str().to_owned());
+            let mailbox_len = self.table.get(&pid).map(|p| p.mailbox.len()).unwrap_or(0);
+            let (module_name, ip, kind) = match self.pool.get_task(&pid) {
+                Some(task) => {
+                    // dispatch_module is the actually-executing module (set
+                    // on every cross-module CallExt + on redirect); the
+                    // `module` field is the lazy first-entry snapshot.
+                    // Prefer dispatch_module so redirected processes
+                    // (start_application -> app_master:boot) show their
+                    // real current module.
+                    let m = task
+                        .interp
+                        .dispatch_module
                         .as_ref()
+                        .or(task.interp.module.as_ref())
                         .map(|m| m.name.atom().as_str().to_owned())
-                        .unwrap_or_else(|| "<no-module>".to_string()),
-                    task.interp.ip,
-                ),
-                None => ("<no-task>".to_string(), 0),
+                        .unwrap_or_else(|| "<no-module>".to_string());
+                    (m, task.interp.ip, "task")
+                }
+                None => {
+                    if pid == ac_placeholder {
+                        ("<ac-placeholder>".to_string(), 0, "placeholder")
+                    } else {
+                        ("<no-task>".to_string(), 0, "task")
+                    }
+                }
             };
-            let _ = writeln!(
-                out,
-                "  pid={pid_id} status={status_str} module={module_name} ip={ip}",
-                pid_id = pid.id()
-            );
+            let _ = match name {
+                Some(n) => writeln!(
+                    out,
+                    "  pid={pid_id} name={n} kind={kind} status={status_str} module={module_name} ip={ip} mbox={mailbox_len}",
+                    pid_id = pid.id()
+                ),
+                None => writeln!(
+                    out,
+                    "  pid={pid_id} kind={kind} status={status_str} module={module_name} ip={ip} mbox={mailbox_len}",
+                    pid_id = pid.id()
+                ),
+            };
+            // Preview mailbox contents: a parked process with an
+            // unmatched message tells us *why* it's parked (selective
+            // receive whose mailbox holds a `{'EXIT', ...}` from a
+            // crashed link means the link partner died). Cap each
+            // rendered term so a giant state record doesn't blow the
+            // panic message length out.
+            if mailbox_len > 0
+                && let Some(proc) = self.table.get(&pid)
+            {
+                for (i, msg) in proc.mailbox.peek_all().into_iter().enumerate() {
+                    let rendered = format!("{msg}");
+                    let preview = if rendered.len() > 200 {
+                        format!(
+                            "{}...<{} bytes truncated>",
+                            &rendered[..200],
+                            rendered.len() - 200
+                        )
+                    } else {
+                        rendered
+                    };
+                    let _ = writeln!(out, "      msg[{i}]={preview}");
+                }
+            }
         }
         out
     }
