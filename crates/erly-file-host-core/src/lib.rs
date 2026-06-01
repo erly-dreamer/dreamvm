@@ -36,9 +36,9 @@
 mod config;
 mod encoding;
 mod error;
-mod fs_ops;
+pub mod fs_ops;
 mod host;
-mod posix;
+pub mod posix;
 mod request;
 
 pub use config::{FileHostConfig, FileRoot};
