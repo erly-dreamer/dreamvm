@@ -122,6 +122,107 @@ schedule.
   exercising other parts); a `just check` recipe would have
   caught it at iter 22's commit instead.
 
+### Phase 3 iter-36 follow-up items (raised but not landed)
+
+Identified during the iter-24-35 retrospective + the iter-36 follow-up
+commits. The five biggest items (pre_loaded list, root derivation,
+apply/2 dedup, dispatch trace pid, wedge process snapshot) landed in
+iter-36; these are the remainder, deferred either because they have
+no current consumer or because they touch deeper invariants and need
+their own focused iter.
+
+- **`init:get_arguments/0` does not include `mode -> ["embedded"]`.**
+  Iter 31 added `mode` to `init:get_argument/1`'s answer (returns
+  `{ok, [["embedded"]]}`) but `init:get_arguments/0` only includes the
+  `root` entry. A caller walking the args list won't find `mode` even
+  though `get_argument(mode)` answers. Two-line fix in
+  `init_get_arguments_answer`; pin with a test that asserts
+  `lists:keyfind(mode, 1, init:get_arguments()) =/= false` when root is
+  known. **Trigger to fix:** any boot-path caller that walks the args
+  list looking for `mode` (currently none observed).
+
+- **`set_trace_pid(Some(_))` never gets a clearing call.** The
+  thread-local pid set at `dispatch_loop` entry persists across the
+  loop's exit. If a test or non-dispatch code path later calls
+  `trace_dispatch(...)` (e.g. from a BIF body invoked outside a
+  scheduler slot), the wrong pid attaches to the line. Fix: wrap the
+  `set_trace_pid(Some(...))` in a `DispatchTraceGuard` struct whose
+  `Drop` calls `set_trace_pid(None)`, and hold one for the loop body.
+  Cosmetic at v0.5 (the only `trace_dispatch` callers ARE inside the
+  dispatch loop); becomes a real bug if/when traces fire outside it.
+
+- **`render_process_snapshot` shows the `application_controller`
+  Rust-side placeholder pid as `Runnable module=<no-task>`.** That pid
+  has no BEAM task by design (Scheduler::new line 339-343: the
+  placeholder owns `ac_tab` and is the link target for application
+  masters, but never runs bytecode). Listing it as `Runnable` is
+  misleading -- it's not actually runnable. Fix options: (a) the
+  snapshot scans `table.registered_names` and labels recognised
+  Rust-side controllers with their registered name (e.g.
+  `pid=1 [application_controller -- rust-side, no task]`), or (b)
+  spawn the placeholder with a new `ProcessStatus::Placeholder` and
+  filter from the snapshot. (a) is the cheaper diagnostic fix; (b)
+  is the cleaner invariant fix but reshapes ProcessStatus, which has
+  callers across the workspace. Defer (b) to a v0.6 status-cleanup
+  pass.
+
+- **External fun → BIF mis-routes through the user-module body.** A
+  `make_fun(erlang, +, 2)` invoked via `erlang:apply/2` (or any
+  closure with `fun_label == u32::MAX` whose target is a registered
+  BIF) currently looks up `module_table` and dispatches into the
+  auto-loaded `.beam` body. For BIFs that body is
+  `erlang:nif_error(undef)` (the stub OTP compiles for C-BIF
+  declarations). The fast-path **BIF table lookup** that the regular
+  CallExt arm does ahead of user-module dispatch is missing from the
+  external-fun path in both the `apply_fun_inner` external-fun arm
+  and `prepare_apply2_dispatch`'s external-fun arm. Latent (no
+  Phase 3 surface has hit this yet -- closures-to-BIFs are common in
+  `lists:map(fun erlang:atom_to_list/1, Atoms)`-style code that DREAM
+  hasn't reached) but the fix is mechanical: add a `bif_table.lookup`
+  pass before the module-table lookup in both sites, matching the
+  Phase 0 BEAM-faithful BIF priority (task #71). The same logic is
+  already present in the regular `CallExt` / `CallExtOnly` arms;
+  consolidating into a shared "resolve a closure target" helper would
+  also fix iter-32's apply/2 module-swap divergence as a class.
+
+- **`whereis_returns_tid_for_named_table` test in `ets_bif_table.rs`
+  is now misnamed.** The test uses `EtsRegistry::new_table` (internal
+  API) and asserts `whereis(Name)` returns a Tid. Iter 32's
+  `shim_new_2` change made `ets:new(Name, [named_table, ...])`
+  return the atom Name (not a Tid), per OTP. The internal test is
+  still correct -- `whereis` does map name → tid, that's its job --
+  but the test name reads as if it pins `ets:new`'s return shape too.
+  Rename to `whereis_resolves_named_table_to_tid` or similar; add a
+  one-line comment about the iter-32 change.
+
+- **`prepare_apply2_dispatch` allocates owned strings on every call**
+  for `closure_mod_name` / `closure_fun_name` (used only by
+  `trace_dispatch`). With trace disabled, the allocations are dead
+  work. A `Cow<'_, str>` or a lazy formatter would skip the copy on
+  the cold path. Perf micro-opt; defer until profiling shows it
+  matters.
+
+- **Iter-30's refresh does `Arc::clone(ctx.module_table)` on every
+  dispatch entry.** O(1) (atomic increment) but it does fire per slot
+  on a hot path. If the slot count dominates over a long-running
+  daemon (~10^9 slots), the atomic ops could be measurable. Defer
+  until a profile points at it; the correctness alternative (only
+  refresh on first-touch) has the iter-30 staleness bug, so any
+  optimisation has to preserve the invariant.
+
+- **The phase3 probe is `#[ignore]`-d.** preflight runs the regression
+  nets added in iter 36 (boot_executor `{error,_}` surfacing,
+  cross-module-closure-after-autoload) which catch the two
+  highest-cost iter-30 / iter-29-class regressions, BUT the probe
+  itself only runs when an operator passes `--ignored --nocapture`.
+  When kernel boot eventually goes green (Phase 3 close-out), the
+  probe should flip from `#[ignore]` to a regular preflight test --
+  if a regression breaks kernel boot, preflight should catch it.
+  Pinned by the comment at the top of `phase3_otp_boot.rs`: "When the
+  last iteration lands the assertion goes green; the `#[ignore]`
+  attribute is removed in the same commit and the test joins the
+  regular gate."
+
 ### Phase 4 readiness items
 
 Phase 4 opens when Phase 3 closes (probe reports kernel `running`).
