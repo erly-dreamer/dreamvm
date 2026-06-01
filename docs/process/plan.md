@@ -96,47 +96,64 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 7 -- `erlang:spawn_opt/2` BIF.** With iteration 6's
-`apply/3` auto-load + `ets:whereis/1` landed, the probe descends through
-gen_server -> proc_lib -> logger_server:init/1 -> logger_config (now
-green) -> logger_proxy -> logger_olp -> logger_simple_h:adding_handler/1,
-which raises `erlang:spawn_opt/2 -> undef`. gen_server catches the undef
-and returns `{error, undef}` to the boot driver, surfacing as
-`KernelProcess { server: "logger", reason: {bad_return, {error, undef}} }`.
+**Phase 3 iteration 8 -- application_controller doesn't flip kernel to
+`running` after `ensure_all_started/1` returns.** With iter 7's three
+landings (spawn_opt/2 BIF, type-test BIF batch, boot-driver
+no-double-register), the probe now drives all the way through:
+`logger` kernelProcess starts cleanly, `application:ensure_all_started(
+kernel)` runs `kernel:start/2`, descends into `logger:
+internal_init_logger`, threads through the application controller
+intercepts, returns normally to the boot driver -- the apply has
+*succeeded*. But `ctrl.is_running("kernel")` is still false, so the
+probe's tail assertion fires.
 
-Iteration 7 wires `erlang:spawn_opt/2` (the two-arg form: `Fun, Opts`).
-OTP: a regular BIF (`erts/preloaded/src/erlang.erl` exports it via
-`bif spawn_opt/2`; the C side is `spawn_3` lowered with an empty options
-arg, semantically -- the /2 form takes the fun directly and the opts list,
-no separate M/F/A). The fun's `Mod:Fun/Arity` becomes the entry point;
-opts include `monitor`, `link`, `priority`, etc. logger_simple_h's call
-site just needs link + monitor support to satisfy the simple handler.
+Two further BIF gaps surfaced along the way and are tracked for
+iteration 9: `erlang:spawn_monitor/1` and `erlang:get/0` (pdict).
+gen_server catches both undefs so they're not what breaks
+ensure_all_started -- the *controller never receives the running
+notification* is what does.
 
-**Definition of done:** the probe's typed reason names a surface other
-than `{bad_return, {error, undef}}` driven by `spawn_opt/2`. The next
-real surface is likely a follow-on BIF inside the logger_simple_h boot
-chain (start its proc, then write the first log line).
+The most likely root cause: `application:ensure_all_started/1`'s success
+path expects to receive a `{ack, started}` message from the application
+master, which the Rust-side `dreamvm_app_master` intercept either does
+not send or sends shaped differently than the controller expects. The
+controller intercept (`dispatch_application_controller`) needs to flip
+`AppState::running` on the `start_application/2` success path, or the
+master's reply needs to land where the controller pattern-matches.
+
+**Definition of done:** `ctrl.is_running("kernel")` returns true after
+the probe's apply succeeds. This may break out into a structural fix
+on the AC / app_master seam rather than a single BIF; if so, the
+fix lands as multiple commits and a follow-on iteration 9 surfaces
+the `spawn_monitor/1` + `get/0` gaps next.
 
 ## Last completed
 
-**Phase 3 iteration 6 -- `erlang:apply/3` auto-load + `ets:whereis/1`.**
-The apply/3 intercept in both call and tail-call arms used to raise
-`undef` on a missing target module, bypassing the regular `CallExt`
-auto-load path. Reordered so the autoload decision runs BEFORE the
-destructive `x_regs[0..N]` splat (which would otherwise clobber the
-M/F/Args the re-run reads from). `ets:whereis/1` landed alongside it
-(named-table tid lookup; consumed by `logger_config:new/1` after every
-`ets:new`). The empirical effect: the probe now descends through
-gen_server / proc_lib / logger_server / logger_config / logger_proxy
-/ logger_olp into logger_simple_h before hitting the new
-`erlang:spawn_opt/2` surface -- a substantially deeper boot path than
-iteration 5's stop at the boot-driver frame.
+**Phase 3 iteration 7 -- spawn_opt/2 + type-test BIFs + boot-driver
+no-double-register.** Three pieces landed: `erlang:spawn_opt/2` as a
+native BIF (closure spawn via the existing spawn_intent path, encoded
+as `intent.args = closure.env` so the generated function's arity
+matches); the type-test BIF family (`is_list/1`, `is_tuple/1`,
+`is_binary/1`, `is_bitstring/1`, `is_pid/1`, `is_reference/1`,
+`is_port/1`, `is_function/{1,2}`, `is_map/1`, `is_number/1`,
+`is_float/1`, `is_boolean/1`) to unblock IR lowering of stdlib modules
+that emit BIF-form type tests (queue.beam's `unknown BIF
+erlang:is_list/1` was the surface); and the boot-driver fix to drop
+the post-apply `register(Server, Pid)` that raced with gen_server's
+internal `{local, Name}` registration and always raised
+`badarg`. The combined effect: the kernel apply now reaches normal
+return, exposing the controller-state gap as iteration 8.
 
 ## Up next
 
-Once iteration 7 lands and the next surface is named, that becomes
-*Now*. The `backlog.md` *Phase 3 design-pass follow-ups* section carries
-the queued items behind iteration 6 (small cleanups + opcode test +
+Iteration 9 -- the two BIF gaps surfaced in iter 7's trace but caught by
+gen_server's defensive catches, so non-blocking: `erlang:spawn_monitor/1`
+(spawn + monitor in one BIF -- `bif.c::spawn_monitor_1`) and `erlang:get/0`
+(read the entire process dictionary). Both fit the iteration cadence;
+queue them once the iter-8 controller-state work lands.
+
+The `backlog.md` *Phase 3 design-pass follow-ups* section carries the
+queued items behind iteration 6 (small cleanups + opcode test +
 documentation fixes) -- pull from there when an iteration window opens.
 
 ## Soon
