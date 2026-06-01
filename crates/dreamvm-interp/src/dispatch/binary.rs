@@ -599,6 +599,46 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_get_utf16 {fail, ms, flags, dst}` -- decode one UTF-16 code point
+/// (one 16-bit code unit, or a surrogate pair) and bind it as a small
+/// integer in `dst`. The endianness comes from `flags.little`/`native`.
+///
+/// Failure shape mirrors OTP's `erts_bs_get_utf16`
+/// (`erl_bits.c:2210`): truncated input, an isolated low surrogate as the
+/// lead word, or a high surrogate not followed by a valid low surrogate
+/// branches to `fail` without committing.
+pub(crate) fn get_utf16<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    flags: BsFieldFlags,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_get_utf16: source register did not hold a match context",
+        })?;
+
+    match ctx.get_utf16(term_flags(flags)) {
+        Ok(cp) => {
+            store_register(ms_reg, ctx_term, process)?;
+            store_register(dst, cp, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+            branch_fail(process, module, fail)
+        }
+        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            name: "bs_get_utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
+        }),
+    }
+}
+
 /// `bs_init_writable` -- replace X(0) with a fresh empty binary.
 ///
 /// In C BEAM this allocates a refc binary marked `BIN_FLAG_WRITABLE` whose

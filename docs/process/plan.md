@@ -108,48 +108,51 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 25 -- `bs_get_utf16` IR-lowering gap is the
-next `unicode.beam` blocker.** iter 24 landed `bs_get_utf8`
-(IR + interp + match_context decode + tests at every layer +
-4 interp E2E shapes); the probe immediately re-surfaces with
-`unsupported opcode in v0.1: Opcode { num: 140, name: "bs_get_utf16",
-arity: 5, deprecated: false }`. Same family, parametric on
-endianness (BSF_LITTLE flag): read 16 bits, accept it as a code
-point unless it lands in the high-surrogate range
-`0xD800..=0xDBFF` (then read another 16 bits as the low surrogate
-and combine via the UTF-16 surrogate-pair formula). Truncation
-or any mid-surrogate failure branches to fail. OTP source:
-`erts/emulator/beam/erl_bits.c:2210` (`erts_bs_get_utf16`).
+**Phase 3 iteration 26 -- `bs_get_utf32` IR-lowering gap is the
+final `unicode.beam` blocker.** iter 25 landed `bs_get_utf16`
+(IR + interp + match_context decode with surrogate-pair join + BE/LE
+endianness + tests at every layer); the probe re-surfaces with
+`unsupported opcode in v0.1: Opcode { num: 142, name: "bs_get_utf32",
+arity: 5, deprecated: false }`. OTP lowers this opcode differently:
+not its own emulator body but a composition -- `bs_get_integer2` to
+read 32 bits with the BSF_LITTLE flag, then
+`i_bs_validate_unicode_retract` to verify the result is a valid
+codepoint (>= 0, <= 0x10FFFF, not in `0xD800..=0xDFFF`) and rewind
+the position by 32 bits on validation failure (`ops.tab:1296`).
+DREAM has a natural alternative thanks to commit-on-success: a
+single `BsGetUtf32 { fail, ms, flags, dst }` IR variant whose
+interp handler reads + validates + only commits on success. No
+explicit retract step needed.
 
-**Definition of done:** add `BsGetUtf16 { fail, ms, flags, dst }`
-to the IR; lower from genop 140 (`Fail Ms Live Flags Dst`,
-dropping Live as a GC hint); add `BinaryMatchContext::get_utf16(flags)`
-mirroring the OTP body (BE/LE word read, surrogate-pair join,
-malformed-input failure); wire interp dispatch with the same
-commit-on-success discipline used by `bs_get_utf8`; lower-tests
-+ interp E2E + match_context unit tests. Update the `unicode`
-entry in `BOOT_CRITICAL_MODULES` to the next surface (`bs_get_utf32`)
-if utf16 closes cleanly.
+**Definition of done:** add `BsGetUtf32` IR variant; lower from
+genop 142 (`Fail Ms Live Flags Dst`, dropping Live); add
+`BinaryMatchContext::get_utf32(flags)` (read 32 bits big- or
+little-endian, validate the codepoint, return `InvalidUtf8` on
+out-of-range or surrogate); wire interp dispatch with the same
+commit-on-success discipline; lower-tests + interp E2E +
+match_context unit tests. Flip the `unicode` entry in
+`BOOT_CRITICAL_MODULES` from `KnownGap` to `Expect::Ok` when
+unicode.beam lowers cleanly.
 
 ## Last completed
 
-**iter 24 -- `bs_get_utf8` IR + interp + match_context.** Three-
-layer landing for the UTF-8 codepoint match opcode (genop 138,
-arity 5): `BinaryMatchContext::get_utf8` with the OTP-table
-`utf8_trailing_bytes` helper (1-4 byte sequences, overlong
-rejection, surrogate rejection, > 0x10FFFF rejection, bad-
-continuation rejection); new `BitExtractError::InvalidUtf8`
-variant routed to the same fail-branch path as `NotEnoughBits`;
-`BsGetUtf8 { fail, ms, dst }` IR variant (Live + Flags dropped
-per OTP's `ops.tab:1286` rewrite); lowering arm with strict
-arity-5 check; interp dispatch in `dispatch::binary::get_utf8`
-with commit-on-success on the context register; 12 match-context
-unit tests covering each length class, the malformed-input
-families, and a byte-unaligned context; 4 interp E2E tests
-through a real `bs_start_match3` + `bs_get_utf8` instruction
-sequence. The `unicode` entry in `BOOT_CRITICAL_MODULES` is
-recorded as `KnownGap("bs_get_utf16")` -- the next surface in
-the same family, picked up immediately as iter 25 in *Now*.
+**iter 25 -- `bs_get_utf16` IR + interp + match_context.** Same
+three-layer pattern as iter 24 plus an endianness axis: new
+`BinaryMatchContext::get_utf16(flags)` decoding BMP code points
+(single 16-bit word) and supplementary code points via the
+UTF-16 surrogate-pair formula `0x10000 + ((hi & 0x3FF) << 10) |
+(lo & 0x3FF)`, with `flags.little`/`native` selecting the byte
+order through `resolved_little()`. Rejects lone low surrogates as
+the lead word, high surrogates not followed by a valid low
+surrogate, and truncated buffers (with the two-step length check
+mirroring OTP's `erts_bs_get_utf16`). `BsGetUtf16 { fail, ms,
+flags, dst }` IR variant keeps Flags (UTF-16 has an endianness
+choice) but drops Live (GC hint). 9 new match-context unit tests
+(BE/LE BMP, BE/LE surrogate pair, lone low surrogate, high
+surrogate without low, both truncation paths, non-byte-aligned
+context). 5 new interp E2E tests. 2 lower_tests pinning the
+default-BE and BSF_LITTLE-flip. The `unicode` entry now records
+`KnownGap("bs_get_utf32")` as the next iter-26 surface.
 
 ## Up next
 

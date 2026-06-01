@@ -1856,6 +1856,30 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_get_utf16/5 -- one UTF-16 code point from a match context.
+        //
+        // Operands: Fail Ms Live Flags Dst. OTP's `ops.tab:1291` rewrite
+        // expands to a get_utf16(...) macro; DREAM keeps Flags because
+        // UTF-16 carries an endianness choice but drops the Live GC hint.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1291`.
+        // ------------------------------------------------------------------
+        "bs_get_utf16" => {
+            expect_arg_count(op, args, 5)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            // args[2] = Live (GC hint), dropped.
+            let flags = bs_flags(op, args, 3, "flags")?;
+            let dst = require_dst_reg(op, args, 4, "dst")?;
+            out.push(Instruction::BsGetUtf16 {
+                fail,
+                ms,
+                flags,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // bs_init_writable/0 -- initialise a writable binary in X(0).
         //
         // Zero-arity opcode; the size source and destination wrapper moves

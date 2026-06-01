@@ -1346,6 +1346,36 @@ pub enum Instruction {
         dst: Register,
     },
 
+    /// `bs_get_utf16 {fail, ms, flags, dst}` -- read one UTF-16-encoded code
+    /// point (one 16-bit code unit, or a surrogate pair forming a
+    /// supplementary character).
+    ///
+    /// Sibling of `bs_get_utf8`; the OTP genop is `bs_get_utf16 {Fail, Ms,
+    /// Live, Flags, Dst}` (arity 5) and the loader rewrites it via the
+    /// `get_utf16(...)` macro at `ops.tab:1291`. DREAM drops `Live` (GC
+    /// hint) and keeps `Flags` because UTF-16 has an endianness choice
+    /// (`BSF_LITTLE`).
+    ///
+    /// Reads 16 bits and, if those bits land in `0xD800..=0xDBFF`
+    /// (high-surrogate range), an additional 16 bits expected to be a low
+    /// surrogate (`0xDC00..=0xDFFF`). A lone low surrogate as the first
+    /// word, a high surrogate not followed by a valid low surrogate, or a
+    /// truncated buffer branches to `fail`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1291`,
+    /// `erts/emulator/beam/erl_bits.c:2210` (`erts_bs_get_utf16`).
+    BsGetUtf16 {
+        /// Failure label.
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Endianness flags (only `little`/`native` carry meaning; UTF-16 has
+        /// no signed form).
+        flags: BsFieldFlags,
+        /// Destination register for the decoded code point.
+        dst: Register,
+    },
+
     /// `bs_init_writable` -- initialise a writable binary in X(0).
     ///
     /// Zero-operand opcode. On entry X(0) holds the desired initial capacity

@@ -2390,6 +2390,81 @@ fn bs_get_utf8_rejects_wrong_arity() {
     assert!(matches!(err, IrError::OperandMismatch { .. }));
 }
 
+// ---------------------------------------------------------------------------
+// bs_get_utf16/5 -- same shape as get_utf8 except Flags is preserved (UTF-16
+// carries an endianness choice). Pin both the BE default and the BSF_LITTLE
+// flip lower correctly.
+// ---------------------------------------------------------------------------
+
+fn bs_get_utf16_module(flags_bits: u64) -> dreamvm_loader::ModuleRepr {
+    use std::str::FromStr;
+    one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_get_utf16", 140, 5),
+                vec![
+                    DisasmOperand::Label(1),      // Fail
+                    DisasmOperand::XReg(0),       // Ms
+                    DisasmOperand::U(2),          // Live (dropped)
+                    DisasmOperand::U(flags_bits), // Flags
+                    DisasmOperand::XReg(1),       // Dst
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    )
+}
+
+#[test]
+fn bs_get_utf16_default_flags_is_big_endian() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_get_utf16_module(0);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let got = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsGetUtf16 { flags, dst, .. } => Some((*flags, *dst)),
+            _ => None,
+        })
+        .expect("BsGetUtf16 emitted");
+    assert!(!got.0.little, "default flags must be big-endian");
+    assert_eq!(got.1, Register::X(1), "dst carried through");
+}
+
+#[test]
+fn bs_get_utf16_little_flag_is_carried() {
+    // BSF_LITTLE = 0x02 per erl_bits.h:461.
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_get_utf16_module(0x02);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let little = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsGetUtf16 { flags, .. } => Some(flags.little),
+            _ => None,
+        })
+        .expect("BsGetUtf16 emitted");
+    assert!(little, "BSF_LITTLE must lower to flags.little = true");
+}
+
 #[test]
 fn bs_init_writable_rejects_extra_operand() {
     // A miscompiled bs_init_writable carrying an operand must be rejected --

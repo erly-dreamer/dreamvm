@@ -8408,6 +8408,20 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // bs_get_utf16 {fail, ms, flags, dst} -- decode one UTF-16 code
+            // point (single 16-bit word or a surrogate pair) from the match
+            // context in `ms`. Endianness comes from `flags`.
+            // ------------------------------------------------------------------
+            Instruction::BsGetUtf16 {
+                fail,
+                ms,
+                flags,
+                dst,
+            } => {
+                dispatch::binary::get_utf16(process, &cur_module, *fail, ms, *flags, *dst)?;
+            }
+
+            // ------------------------------------------------------------------
             // bs_init_writable -- replace X(0) with an empty binary. The size
             // hint X(0) previously held is discarded; DREAM's immutable binary
             // representation can't use it.
@@ -15056,6 +15070,120 @@ mod tests {
             Term::from(-1i64),
             "expected fail branch sentinel"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // bs_get_utf16 -- one UTF-16 code point per call; surrogate pairs join,
+    // malformed lead and truncated buffers branch to fail. Endianness is
+    // selected by the BsFieldFlags `little` bit.
+    // -----------------------------------------------------------------------
+
+    fn bs_get_utf16_module(flags: dreamvm_ir::BsFieldFlags) -> DreamModule {
+        use dreamvm_ir::Label;
+
+        let fail = Label(1);
+        let return_label = Label(2);
+        let instructions = vec![
+            Instruction::Label { n: 3 },
+            Instruction::BsStartMatch3 {
+                fail,
+                src: Operand::Register(Register::X(0)),
+                live: 1,
+                dst: Register::X(0),
+            },
+            Instruction::BsGetUtf16 {
+                fail,
+                ms: Operand::Register(Register::X(0)),
+                flags,
+                dst: Register::X(1),
+            },
+            Instruction::Jump {
+                label: return_label,
+            },
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(-1i64)),
+                dst: Register::X(1),
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ];
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("bs_get_utf16_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(3), 0usize);
+        label_offsets.insert(Label(1), 4usize);
+        label_offsets.insert(Label(2), 6usize);
+        DreamModule::with_defaults(name, Vec::new(), instructions, label_offsets)
+    }
+
+    #[test]
+    fn bs_get_utf16_decodes_bmp_big_endian() {
+        // U+00E4 = 0x00 0xE4 (BE).
+        let module = bs_get_utf16_module(dreamvm_ir::BsFieldFlags::default());
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0x00, 0xE4]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf16 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(0x00E4i64));
+    }
+
+    #[test]
+    fn bs_get_utf16_decodes_surrogate_pair_big_endian() {
+        // U+1F600 = surrogate pair D83D / DE00 in BE bytes.
+        let module = bs_get_utf16_module(dreamvm_ir::BsFieldFlags::default());
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xD8, 0x3D, 0xDE, 0x00]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf16 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(0x1F600i64));
+    }
+
+    #[test]
+    fn bs_get_utf16_decodes_bmp_little_endian() {
+        // U+00E4 little-endian = 0xE4 0x00.
+        let flags = dreamvm_ir::BsFieldFlags {
+            little: true,
+            ..Default::default()
+        };
+        let module = bs_get_utf16_module(flags);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xE4, 0x00]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf16 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(0x00E4i64));
+    }
+
+    #[test]
+    fn bs_get_utf16_truncated_branches_to_fail() {
+        // One byte is not enough for a 16-bit code unit.
+        let module = bs_get_utf16_module(dreamvm_ir::BsFieldFlags::default());
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xD8]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf16 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(-1i64));
+    }
+
+    #[test]
+    fn bs_get_utf16_lone_low_surrogate_branches_to_fail() {
+        // 0xDC00 alone is a low surrogate -- invalid lead.
+        let module = bs_get_utf16_module(dreamvm_ir::BsFieldFlags::default());
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xDC, 0x00]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_utf16 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(-1i64));
     }
 
     #[test]

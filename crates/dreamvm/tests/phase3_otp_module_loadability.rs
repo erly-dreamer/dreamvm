@@ -88,11 +88,11 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // here too; a future opcode regression in the erts erlang module
     // will fail the smoke loudly.
     ("erlang", Expect::Ok),
-    // iter 24: `bs_get_utf8` IR + interp landed. `unicode.beam` (the
-    // UTF-decoding workhorse) still fences on `bs_get_utf16`, the next
-    // surface in the UTF segment family. Tracked here so an opcode
-    // regression on either surface fires loudly.
-    ("unicode", Expect::KnownGap("bs_get_utf16")),
+    // iters 24-25: `bs_get_utf8` + `bs_get_utf16` IR + interp landed.
+    // `unicode.beam` (the UTF-decoding workhorse) still fences on
+    // `bs_get_utf32`, the final surface in the UTF segment family. Tracked
+    // here so an opcode regression on the utf8/utf16 surfaces fires loudly.
+    ("unicode", Expect::KnownGap("bs_get_utf32")),
 ];
 
 #[derive(Debug, Clone, Copy)]

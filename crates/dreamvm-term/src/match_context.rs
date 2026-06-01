@@ -380,6 +380,64 @@ impl BinaryMatchContext {
         Ok(Term::int(code_point as i64))
     }
 
+    /// Extract one UTF-16-encoded Unicode code point and advance the position.
+    ///
+    /// OTP analogue: `erts_bs_get_utf16` (`erts/emulator/beam/erl_bits.c:2210`),
+    /// the body of the `i_bs_get_utf16` emulator op. Reads either one 16-bit
+    /// code unit (BMP code point not in the surrogate range) or a surrogate
+    /// pair (high `0xD800..=0xDBFF` followed by low `0xDC00..=0xDFFF`, joined
+    /// to produce a supplementary code point in `0x10000..=0x10FFFF`).
+    ///
+    /// `flags.little` selects little-endian word order (per the BSF_LITTLE
+    /// bit); the `signed` / `native` flags carry no meaning here -- `native`
+    /// is resolved to a concrete LE/BE at the call site by
+    /// [`FieldFlags::resolved_little`], and UTF-16 has no signed form.
+    ///
+    /// Returns the decoded code point as a `Term::int`. Failure modes:
+    ///
+    /// - [`BitExtractError::NotEnoughBits`] when fewer than 16 bits remain,
+    ///   or when the first word is a high surrogate and fewer than 32 bits
+    ///   total are available (mirrors OTP's two-step length check).
+    /// - [`BitExtractError::InvalidUtf8`] -- reused for UTF-16 failures too,
+    ///   since the call-site fail-branch path is identical -- for: an
+    ///   isolated low surrogate as the first word (`0xDC00..=0xDFFF`); a
+    ///   high surrogate not followed by a valid low surrogate.
+    ///
+    /// Both failure variants leave the position unchanged. Non-byte-aligned
+    /// match contexts are supported via the same `peek_byte` helper used by
+    /// `get_utf8` -- bytes are assembled MSB-first via `bit_at`.
+    pub fn get_utf16(&mut self, flags: FieldFlags) -> Result<Term, BitExtractError> {
+        let remaining = self.bits_remaining();
+        if remaining < 16 {
+            return Err(BitExtractError::NotEnoughBits);
+        }
+        let little = flags.resolved_little();
+
+        let w1 = read_u16(self.peek_byte(0), self.peek_byte(1), little);
+
+        // BMP code point (not in the surrogate range): single word.
+        if !(0xD800..=0xDFFF).contains(&w1) {
+            self.bit_pos += 16;
+            return Ok(Term::int(w1 as i64));
+        }
+        // First word is a low surrogate (`0xDC00..=0xDFFF`) -- invalid as
+        // the lead of a pair.
+        if w1 > 0xDBFF {
+            return Err(BitExtractError::InvalidUtf8);
+        }
+        // First word is a high surrogate; need a second 16-bit word.
+        if remaining < 32 {
+            return Err(BitExtractError::NotEnoughBits);
+        }
+        let w2 = read_u16(self.peek_byte(2), self.peek_byte(3), little);
+        if !(0xDC00..=0xDFFF).contains(&w2) {
+            return Err(BitExtractError::InvalidUtf8);
+        }
+        let cp = (((w1 as u32 & 0x3FF) << 10) | (w2 as u32 & 0x3FF)).wrapping_add(0x10000);
+        self.bit_pos += 32;
+        Ok(Term::int(cp as i64))
+    }
+
     /// Read 8 bits MSB-first at `byte_offset` bytes past the current position,
     /// without advancing. Mirrors OTP's `erts_align_utf8_bytes` for the
     /// non-aligned case: each source bit is sampled in stream order.
@@ -440,6 +498,15 @@ impl BinaryMatchContext {
         let start_byte = start_bit / 8;
         let num_bytes = num_bits / 8;
         Ok(self.base[start_byte..start_byte + num_bytes].to_vec())
+    }
+}
+
+/// Compose a 16-bit value from two source bytes by endianness.
+fn read_u16(b0: u8, b1: u8, little: bool) -> u16 {
+    if little {
+        u16::from(b0) | (u16::from(b1) << 8)
+    } else {
+        (u16::from(b0) << 8) | u16::from(b1)
     }
 }
 
@@ -682,6 +749,107 @@ mod tests {
         // Lead 0xC3 wants a continuation byte 0x80..=0xBF; 0x41 ('A') is not.
         let mut c = ctx(&[0xC3, 0x41]);
         assert_eq!(c.get_utf8(), Err(BitExtractError::InvalidUtf8));
+    }
+
+    // -----------------------------------------------------------------------
+    // get_utf16 -- BMP / surrogate-pair / endianness / malformed shapes.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn get_utf16_bmp_big_endian() {
+        // 'A' = U+0041 -> BE bytes 0x00 0x41.
+        let mut c = ctx(&[0x00, 0x41]);
+        let cp = c.get_utf16(FieldFlags::default()).unwrap();
+        assert_eq!(cp, Term::int(0x0041));
+        assert_eq!(c.bit_pos(), 16);
+    }
+
+    #[test]
+    fn get_utf16_bmp_little_endian() {
+        // 'A' = U+0041 -> LE bytes 0x41 0x00.
+        let mut c = ctx(&[0x41, 0x00]);
+        let f = FieldFlags {
+            little: true,
+            ..Default::default()
+        };
+        let cp = c.get_utf16(f).unwrap();
+        assert_eq!(cp, Term::int(0x0041));
+    }
+
+    #[test]
+    fn get_utf16_surrogate_pair() {
+        // U+1F600 -- high D83D, low DE00 (BE).
+        let mut c = ctx(&[0xD8, 0x3D, 0xDE, 0x00]);
+        let cp = c.get_utf16(FieldFlags::default()).unwrap();
+        assert_eq!(cp, Term::int(0x1F600));
+        assert_eq!(c.bit_pos(), 32);
+    }
+
+    #[test]
+    fn get_utf16_surrogate_pair_little_endian() {
+        // U+1F600 in little-endian: 3D D8 00 DE.
+        let mut c = ctx(&[0x3D, 0xD8, 0x00, 0xDE]);
+        let f = FieldFlags {
+            little: true,
+            ..Default::default()
+        };
+        let cp = c.get_utf16(f).unwrap();
+        assert_eq!(cp, Term::int(0x1F600));
+    }
+
+    #[test]
+    fn get_utf16_lone_low_surrogate_invalid() {
+        // 0xDC00 alone is a low surrogate without a preceding high one.
+        let mut c = ctx(&[0xDC, 0x00]);
+        assert_eq!(
+            c.get_utf16(FieldFlags::default()),
+            Err(BitExtractError::InvalidUtf8)
+        );
+        assert_eq!(c.bit_pos(), 0);
+    }
+
+    #[test]
+    fn get_utf16_high_surrogate_without_low_invalid() {
+        // 0xD83D followed by a BMP character (not a low surrogate) is invalid.
+        let mut c = ctx(&[0xD8, 0x3D, 0x00, 0x41]);
+        assert_eq!(
+            c.get_utf16(FieldFlags::default()),
+            Err(BitExtractError::InvalidUtf8)
+        );
+        assert_eq!(c.bit_pos(), 0);
+    }
+
+    #[test]
+    fn get_utf16_high_surrogate_truncated() {
+        // 0xD83D with no second word.
+        let mut c = ctx(&[0xD8, 0x3D]);
+        assert_eq!(
+            c.get_utf16(FieldFlags::default()),
+            Err(BitExtractError::NotEnoughBits)
+        );
+    }
+
+    #[test]
+    fn get_utf16_truncated_first_word() {
+        // Only one byte: cannot even attempt the first word.
+        let mut c = ctx(&[0xD8]);
+        assert_eq!(
+            c.get_utf16(FieldFlags::default()),
+            Err(BitExtractError::NotEnoughBits)
+        );
+    }
+
+    #[test]
+    fn get_utf16_non_byte_aligned_context() {
+        // After skipping 4 bits, bytes 0x?0 0x41 align to a U+0041 read.
+        // Pack the source bytes so bits 4..20 spell 0x0041:
+        //   nibble-aligned LE: top nibble of first byte is junk, then 0x00 0x41
+        //   shifted into 0x00 0x41 at bit offset 4 -- bytes 0x00 0x04 0x10.
+        let mut c = ctx(&[0x00, 0x04, 0x10]);
+        c.skip(4).unwrap();
+        let cp = c.get_utf16(FieldFlags::default()).unwrap();
+        assert_eq!(cp, Term::int(0x0041));
+        assert_eq!(c.bit_pos(), 4 + 16);
     }
 
     #[test]
