@@ -48,11 +48,12 @@ use crate::stdlib::{
     bif_list_to_tuple_inner, bif_make_fun_3_inner, bif_make_ref_0_inner, bif_map_get_inner,
     bif_map_size_inner, bif_max_inner, bif_min_inner, bif_monotonic_time_0_inner,
     bif_monotonic_time_1_inner, bif_nif_error_1_inner, bif_nif_error_2_inner, bif_node_0_inner,
-    bif_node_1_inner, bif_or_inner, bif_prepare_loading_inner, bif_put_2_inner, bif_raise_3_inner,
-    bif_raise_inner, bif_size_inner, bif_subtract_op_inner, bif_system_time_0_inner,
-    bif_system_time_1_inner, bif_time_offset_0_inner, bif_time_offset_1_inner, bif_tl_inner,
-    bif_tuple_size_inner, bif_tuple_to_list_inner, bif_unique_integer_0_inner,
-    bif_unique_integer_1_inner, bif_yield_0_inner,
+    bif_node_1_inner, bif_or_inner, bif_os_perf_counter_0_inner, bif_os_perf_counter_1_inner,
+    bif_os_system_time_0_inner, bif_os_system_time_1_inner, bif_prepare_loading_inner,
+    bif_put_2_inner, bif_raise_3_inner, bif_raise_inner, bif_size_inner, bif_subtract_op_inner,
+    bif_system_time_0_inner, bif_system_time_1_inner, bif_time_offset_0_inner,
+    bif_time_offset_1_inner, bif_tl_inner, bif_tuple_size_inner, bif_tuple_to_list_inner,
+    bif_unique_integer_0_inner, bif_unique_integer_1_inner, bif_yield_0_inner,
 };
 use crate::term_to_binary::{
     TERM_TO_BINARY_COST, bif_binary_to_term_1_inner, bif_binary_to_term_2_inner,
@@ -392,6 +393,28 @@ fn shim_system_time_0(args: &[Term]) -> Result<Term, Exception> {
 fn shim_system_time_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_system_time_1_inner(args[0].clone())
+}
+
+fn shim_os_system_time_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let _ = args;
+    bif_os_system_time_0_inner()
+}
+
+fn shim_os_system_time_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_os_system_time_1_inner(args[0].clone())
+}
+
+fn shim_os_perf_counter_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let _ = args;
+    bif_os_perf_counter_0_inner()
+}
+
+fn shim_os_perf_counter_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_os_perf_counter_1_inner(args[0].clone())
 }
 
 fn shim_time_offset_0(args: &[Term]) -> Result<Term, Exception> {
@@ -1106,6 +1129,34 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: STDLIB_COST,
         func: shim_system_time_1,
+    },
+    BifEntry {
+        module: "os",
+        function: "system_time",
+        arity: 0,
+        cost: STDLIB_COST,
+        func: shim_os_system_time_0,
+    },
+    BifEntry {
+        module: "os",
+        function: "system_time",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_os_system_time_1,
+    },
+    BifEntry {
+        module: "os",
+        function: "perf_counter",
+        arity: 0,
+        cost: STDLIB_COST,
+        func: shim_os_perf_counter_0,
+    },
+    BifEntry {
+        module: "os",
+        function: "perf_counter",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_os_perf_counter_1,
     },
     BifEntry {
         module: "erlang",

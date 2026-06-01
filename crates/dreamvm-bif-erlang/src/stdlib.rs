@@ -848,6 +848,72 @@ pub fn bif_system_time_1(unit: Term) -> Result<Term, Exception> {
     Ok(Term(Repr::Int(convert_time(ns, NATIVE_TIME_UNIT, hz))))
 }
 
+/// `os:system_time/0` -- OS wall-clock time in native units (nanoseconds).
+///
+/// OTP `os.erl:224` defines this as a NIF stub (`erlang:nif_error(undef)`);
+/// the real body lives in the emulator. Functionally identical to
+/// `erlang:system_time/0` -- in a no-time-warp node (DREAM's mode) both
+/// return the OS wall-clock; the difference matters only under
+/// `multi_time_warp` mode where `erlang:system_time` tracks the Erlang
+/// abstraction and `os:system_time` always tracks the real OS clock.
+///
+/// Surfaced by Phase 3: `logger:macro_log/4` timestamps every log call via
+/// `os:system_time(microsecond)` to stamp the metadata `time` field. Without
+/// this BIF the very first logger event during `kernel:start/2` raises
+/// undef.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::os_system_time_0`.
+#[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 0, cost = 1)]
+pub fn bif_os_system_time_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Int(os_system_time_ns())))
+}
+
+/// `os:system_time/1` -- OS wall-clock time in the given unit.
+///
+/// `os.erl:242` is a NIF stub; the real body is the emulator's. OTP's doc
+/// (`os.erl:228`) defines this as
+/// `erlang:convert_time_unit(os:system_time(), native, Unit)`. DREAM
+/// computes the same value directly to avoid the double conversion.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::os_system_time_1`.
+#[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 1, cost = 1)]
+pub fn bif_os_system_time_1(unit: Term) -> Result<Term, Exception> {
+    let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
+    let ns = os_system_time_ns();
+    Ok(Term(Repr::Int(convert_time(ns, NATIVE_TIME_UNIT, hz))))
+}
+
+/// `os:perf_counter/0` -- OS high-resolution performance counter, native units.
+///
+/// `os.erl` declares this as a NIF stub. The emulator backs it with whatever
+/// high-resolution clock the OS provides (`CLOCK_MONOTONIC_RAW` on Linux,
+/// `mach_absolute_time` on macOS, `QueryPerformanceCounter` on Windows); the
+/// value is monotonically increasing within a node and may step independently
+/// of `monotonic_time` (different clock source). DREAM uses the monotonic
+/// clock here -- same source as `erlang:monotonic_time/0` -- because DREAM's
+/// native unit is nanoseconds (1 GHz, matching OTP 28 on 64-bit) and we have
+/// no separate perf-counter source.
+///
+/// OTP source: `erts/emulator/sys/unix/erl_unix_sys_ddll.c` /
+/// `erts/emulator/beam/erl_bif_info.c::os_perf_counter_0`.
+#[dreamvm_bif_macro::bif(module = "os", name = "perf_counter", arity = 0, cost = 1)]
+pub fn bif_os_perf_counter_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Int(monotonic_time_ns())))
+}
+
+/// `os:perf_counter/1` -- OS performance counter in the given unit.
+///
+/// Same semantics as `/0` but converted into `Unit` per OTP's
+/// `time_unit_conversion`. OTP's `os.erl` documents the equivalence
+/// `os:perf_counter(Unit) == erlang:convert_time_unit(os:perf_counter(),
+/// perf_counter, Unit)`.
+#[dreamvm_bif_macro::bif(module = "os", name = "perf_counter", arity = 1, cost = 1)]
+pub fn bif_os_perf_counter_1(unit: Term) -> Result<Term, Exception> {
+    let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
+    let ns = monotonic_time_ns();
+    Ok(Term(Repr::Int(convert_time(ns, NATIVE_TIME_UNIT, hz))))
+}
+
 /// `erlang:time_offset/0` -- offset between monotonic and system time, native units.
 ///
 /// Returns the fixed offset captured at the VM time epoch, in native units
