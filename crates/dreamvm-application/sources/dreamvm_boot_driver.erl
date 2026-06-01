@@ -115,9 +115,19 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
 
 handle_apply(Mod, Fun, Args) ->
     Arity = length(Args),
-    try
-        _ = apply(Mod, Fun, Args),
-        ok
+    try apply(Mod, Fun, Args) of
+        %% `application:ensure_all_started/_` and friends report startup
+        %% failure as `{error, Reason}` rather than raising. Surfacing those
+        %% as boot_failed is what the empirical Phase 3 loop needs: a silent
+        %% swallow here would let the probe report "kernel not running"
+        %% with no reason, blocking diagnosis. Any genuine boot apply that
+        %% legitimately returns `{error, _}` should be re-shaped or
+        %% scripted around -- there are no known such callers in DREAM's
+        %% real boot scripts.
+        {error, Reason} ->
+            exit({boot_failed, {apply, Mod, Fun, Arity, {returned_error, Reason}}});
+        _Other ->
+            ok
     catch
         Class:Reason:Stack ->
             exit({boot_failed,

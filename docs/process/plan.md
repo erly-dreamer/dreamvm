@@ -108,43 +108,59 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 29 -- silent kernel-boot failure deep inside
-the logger init path.** iter 28 landed `init:get_arguments/0` and
-the probe sailed through *much* further: code_server init now
-runs, logger_simple_h gains its handler, `logger:internal_init_logger/0`
-runs, multiple `set_primary_config/2` calls succeed, and several
-`persistent_term:put/2` sequences land before a final
-`persistent_term:get/1` triggers the logger-error-then-exit
-cascade. The exit reason is not directly visible from the dispatch
-trace -- nothing is undef, nothing autoloads-then-fails. The next
-iteration needs to capture the actual exception (boot_executor
-already grabs it; the panic message swallows the reason). Adding
-a one-line reason print in the assertion path will name the
-culprit.
+**Phase 3 iteration 30 -- `erl_features:init_features/0` raises
+`badfun` on its `lists:foldl/3` callback (a 2-arity fun with
+env_len=1).** iter 29 instrumented the boot driver to surface
+`{error, _}` returns from `apply/3` (previously swallowed); the
+probe now names the real failure. The decoded exception:
 
-**Definition of done:** instrument the probe so the
-`is_running("kernel") == false` panic prints the most recent
-exception reason from the controller / boot driver path. Then
-re-run, identify the failing operation (likely a missing
-`persistent_term` key or a logger config invariant DREAM does not
-satisfy), implement, and commit. May span more than one commit if
-the underlying gap is large.
+```
+{boot_failed,
+ {apply, application, ensure_all_started, 1,
+  {returned_error,
+   {kernel, shutdown,
+    {failed_to_start_child, code_server,
+     {'EXIT',
+      {{badfun, Fun(`-init_features/0-fun-5-`/2/env_len=1)},
+       [{erl_features, init_features, 0, []},
+        {erl_features, enabled, 0, []},
+        {code, load_code_server_prerequisites, 0, []},
+        {code, do_start, 0, []},
+        {supervisor, do_start_child_i, 3, []}, ...]}}}}}}}
+```
+
+The fun is `erl_features.erl:447`: `fun(Ftr, {Ftrs, Keys}) -> ...
+end`, captures one variable (`Map`). It's the foldl callback over
+`Features`. With `init:get_arguments/0` returning `[]` the foldl
+is *non-empty* because `collect_features([], approved())` returns
+the full approved-features list as Features. The fun-call itself
+is what fails: DREAM either builds a fun whose dispatch surface
+doesn't match the arity 2 + env_len 1 shape, or `lists:foldl`'s
+`apply_fun` mishandles a 2-arity fun with a non-empty env.
+
+**Definition of done:** identify whether the bug is fun
+construction (`make_fun3` / env vector) or fun invocation
+(`apply_fun` for fun_arity=2 with env_len=1). Reproduce in a
+focused interp test (a small `lists:foldl` with a closure that
+captures one variable, against a 2-element list); fix; preflight
+green; re-run the probe and name iter 31.
 
 ## Last completed
 
-**iter 28 -- `init:get_arguments/0` intercept.** Singular sibling
-`init:get_argument/1` already had a "no command-line state" intercept
-returning `error` on any atom flag. The plural form needed by
-kernel boot now returns the empty proper list `[]` (the
-zero-flags shape), matching what an unconfigured node would yield.
-One unit test pinning the helper output. The probe now walks
-*much* further: code_server starts, logger_simple_h is added,
-logger:internal_init_logger runs, multiple set_primary_config
-calls succeed, and several persistent_term sequences run before
-a final persistent_term:get/1 (or its caller) triggers the
-logger-then-exit cascade. The exit reason is not directly visible
-in the trace -- iter 29 in *Now* instruments the probe to print
-it.
+**iter 29 -- boot driver surfaces `{error, _}` apply returns.**
+The phase3 probe sailed all the way through code_server init
+plus logger setup then panicked silently because
+`application:ensure_all_started/1` returns `{error, Reason}`
+without raising, and the boot driver swallowed the result with
+`_ = apply(...)`. Patched `handle_apply` in
+`crates/dreamvm-application/sources/dreamvm_boot_driver.erl` to
+match `{error, Reason}` and re-raise as `{boot_failed, {apply,
+Mod, Fun, Arity, {returned_error, Reason}}}`. Regenerated the
+embedded `.beam` via `cargo xtask gen-fixtures`. Existing
+`boot_executor` tests still green (no test relied on a swallowed
+`{error, _}`). The probe now surfaces the real failure: a
+`badfun` raised inside `erl_features:init_features/0`'s
+`lists:foldl/3` callback -- queued as iter 30 in *Now*.
 
 ## Up next
 
