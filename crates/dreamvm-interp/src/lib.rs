@@ -7699,11 +7699,26 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 raise_exc!(exc);
             }
 
-            // build_stacktrace -- build proper stacktrace list from X[0].
-            // OTP opcode 153. At v0.4, replaces X[0] with [] (no real trace support).
+            // build_stacktrace -- materialise the raw stacktrace handle in X[0]
+            // into a proper `[{M, F, A, Loc}, ...]` list. OTP opcode 153.
+            //
+            // OTP semantics: `x(0) = build_stacktrace(c_p, x(0))`. The compiler
+            // emits a `move x(2) -> x(0)` (copying the raw handle the try_case
+            // delivered into X[2]) immediately before this opcode, so on entry
+            // X[0] is the handle.
+            //
+            // DREAM has no raw stacktrace handles -- the list is materialised
+            // eagerly at raise time by `build_stacktrace_term` and stored in
+            // X[2] (and copied to X[0] by the same compiler-emitted move). The
+            // value in X[0] is therefore already the proper list this opcode
+            // would otherwise build; pass through unchanged.
+            //
+            // The previous v0.4 placeholder clobbered X[0] with `Nil`, which
+            // silently dropped every catch'd stacktrace -- the Phase 3 design
+            // pass surfaced this when the boot driver's `Class:Reason:Stack`
+            // catch reported `Stack = []` on every BIF crash even though
+            // `build_stacktrace_term` had produced a populated list at raise.
             Instruction::BuildStacktrace => {
-                // Minimal implementation: return empty stacktrace.
-                process.x_regs[0] = Term(Repr::Nil);
                 process.ip += 1;
             }
 

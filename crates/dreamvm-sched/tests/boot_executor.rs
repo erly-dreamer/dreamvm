@@ -177,11 +177,21 @@ fn phase2_executor_surfaces_apply_crash() {
             module,
             function,
             arity,
-            ..
+            reason,
         } => {
             assert_eq!(module, "boot_apply_crasher");
             assert_eq!(function, "go");
             assert_eq!(arity, 0);
+            // The driver's `Class:Reason:Stack` catch puts the OTP-shaped
+            // stacktrace list in the third element of the inner reason
+            // tuple. We expect at least the apply'd function's frame
+            // (`boot_apply_crasher:go/0`) -- richer chains land as the
+            // interpreter starts pushing frames for non-cross-module
+            // intermediate calls.
+            assert!(
+                reason.contains("boot_apply_crasher") && reason.contains("\"go\""),
+                "stacktrace must name the raising MFA; got: {reason}"
+            );
         }
         other => panic!("expected BootExecError::ApplyFailed, got {other:?}"),
     }

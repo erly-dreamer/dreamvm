@@ -33,10 +33,20 @@
 %%   {kernel_process, Server, Mod, Fun, Arity, FailReason}
 %%      -- the start MFA returned a non-pid/{ok,Pid} value, register
 %%         failed, or the start MFA raised; FailReason is
-%%         {bad_return, Term} | {register_failed, Term} | {Class, Reason}.
-%%   {apply, Mod, Fun, Arity, {Class, Reason}}
+%%         {bad_return, Term} | {register_failed, Term}
+%%         | {Class, Reason, Stack}.
+%%   {apply, Mod, Fun, Arity, {Class, Reason, Stack}}
 %%      -- the apply MFA raised; class is error|exit|throw, reason is
-%%         the raised term.
+%%         the raised term, Stack is the OTP-shaped stacktrace list
+%%         (`[{M, F, A, Loc}, ...]`).
+%%
+%% The three-element catch form (`Class:Reason:Stack`) preserves the
+%% stack across the exit envelope so a typed `BootExecError::ApplyFailed`
+%% (or `KernelProcess`) carries the originating frame chain back to the
+%% caller. Without it, every Phase 3+ iteration that hits a missing BIF
+%% inside `gen_server`/`proc_lib`'s start path would surface only the
+%% innermost reason atom; the stack names *where* (which OTP module + line)
+%% the gap actually lives.
 %%
 %% Note: `process_flag(trap_exit, true)` is intentional. A linked
 %% process exiting *normally* is ignored by BEAM regardless of
@@ -80,9 +90,10 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
         try
             apply(Mod, Fun, Args)
         catch
-            Class:Reason ->
+            Class:Reason:Stack ->
                 exit({boot_failed,
-                      {kernel_process, Server, Mod, Fun, Arity, {Class, Reason}}})
+                      {kernel_process, Server, Mod, Fun, Arity,
+                       {Class, Reason, Stack}}})
         end,
     Pid =
         case Res of
@@ -91,14 +102,16 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
             P when is_pid(P) -> P;
             Other ->
                 exit({boot_failed,
-                      {kernel_process, Server, Mod, Fun, Arity, {bad_return, Other}}})
+                      {kernel_process, Server, Mod, Fun, Arity,
+                       {bad_return, Other}}})
         end,
     try
         register(Server, Pid)
     catch
-        error:Reason2 ->
+        error:Reason2:Stack2 ->
             exit({boot_failed,
-                  {kernel_process, Server, Mod, Fun, Arity, {register_failed, Reason2}}})
+                  {kernel_process, Server, Mod, Fun, Arity,
+                   {register_failed, Reason2, Stack2}}})
     end.
 
 handle_apply(Mod, Fun, Args) ->
@@ -107,6 +120,7 @@ handle_apply(Mod, Fun, Args) ->
         _ = apply(Mod, Fun, Args),
         ok
     catch
-        Class:Reason ->
-            exit({boot_failed, {apply, Mod, Fun, Arity, {Class, Reason}}})
+        Class:Reason:Stack ->
+            exit({boot_failed,
+                  {apply, Mod, Fun, Arity, {Class, Reason, Stack}}})
     end.
