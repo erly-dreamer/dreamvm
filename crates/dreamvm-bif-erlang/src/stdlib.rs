@@ -314,6 +314,37 @@ pub fn bif_or(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(av || bv))
 }
 
+// ---------------------------------------------------------------------------
+// erlang:not/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:not/1` -- boolean NOT.
+///
+/// Raises `error:badarg` if the argument is not a boolean atom.
+///
+/// OTP source: `bif.c` `not_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "not", arity = 1, cost = 1)]
+pub fn bif_not(a: Term) -> Result<Term, Exception> {
+    let av = bool_val(&a)?;
+    Ok(bool_term(!av))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:xor/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:xor/2` -- boolean XOR.
+///
+/// Raises `error:badarg` if either argument is not a boolean atom.
+///
+/// OTP source: `bif.c` `xor_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "xor", arity = 2, cost = 1)]
+pub fn bif_xor(a: Term, b: Term) -> Result<Term, Exception> {
+    let av = bool_val(&a)?;
+    let bv = bool_val(&b)?;
+    Ok(bool_term(av ^ bv))
+}
+
 /// Extract a boolean from a `Term`, raising `badarg` on non-booleans.
 #[inline]
 fn bool_val(t: &Term) -> Result<bool, Exception> {

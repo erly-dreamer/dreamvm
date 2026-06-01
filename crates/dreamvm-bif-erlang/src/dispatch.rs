@@ -23,8 +23,8 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::arith::{
-    ARITH_COST, bif_add_inner, bif_div_inner, bif_mul_inner, bif_neg_inner, bif_rem_inner,
-    bif_round_inner, bif_sub_inner, bif_trunc_inner,
+    ARITH_COST, bif_abs_inner, bif_add_inner, bif_ceil_inner, bif_div_inner, bif_floor_inner,
+    bif_mul_inner, bif_neg_inner, bif_rem_inner, bif_round_inner, bif_sub_inner, bif_trunc_inner,
 };
 use crate::bitwise::{
     BITWISE_COST, bif_band_inner, bif_bnot_inner, bif_bor_inner, bif_bsl_inner, bif_bsr_inner,
@@ -53,13 +53,13 @@ use crate::stdlib::{
     bif_list_to_tuple_inner, bif_make_fun_3_inner, bif_make_ref_0_inner, bif_map_get_inner,
     bif_map_size_inner, bif_max_inner, bif_min_inner, bif_monotonic_time_0_inner,
     bif_monotonic_time_1_inner, bif_nif_error_1_inner, bif_nif_error_2_inner, bif_node_0_inner,
-    bif_node_1_inner, bif_or_inner, bif_os_getenv_1_inner, bif_os_getenv_2_inner,
+    bif_node_1_inner, bif_not_inner, bif_or_inner, bif_os_getenv_1_inner, bif_os_getenv_2_inner,
     bif_os_perf_counter_0_inner, bif_os_perf_counter_1_inner, bif_os_system_time_0_inner,
     bif_os_system_time_1_inner, bif_prepare_loading_inner, bif_put_2_inner, bif_raise_3_inner,
     bif_raise_inner, bif_size_inner, bif_subtract_op_inner, bif_system_time_0_inner,
     bif_system_time_1_inner, bif_time_offset_0_inner, bif_time_offset_1_inner, bif_tl_inner,
     bif_tuple_size_inner, bif_tuple_to_list_inner, bif_unique_integer_0_inner,
-    bif_unique_integer_1_inner, bif_yield_0_inner,
+    bif_unique_integer_1_inner, bif_xor_inner, bif_yield_0_inner,
 };
 use crate::term_to_binary::{
     TERM_TO_BINARY_COST, bif_binary_to_term_1_inner, bif_binary_to_term_2_inner,
@@ -153,6 +153,21 @@ fn shim_trunc(args: &[Term]) -> Result<Term, Exception> {
 fn shim_round(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_round_inner(args[0].clone())
+}
+
+fn shim_abs(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_abs_inner(args[0].clone())
+}
+
+fn shim_ceil(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_ceil_inner(args[0].clone())
+}
+
+fn shim_floor(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_floor_inner(args[0].clone())
 }
 
 fn shim_bsl(args: &[Term]) -> Result<Term, Exception> {
@@ -360,6 +375,16 @@ fn shim_and(args: &[Term]) -> Result<Term, Exception> {
 fn shim_or(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_or_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_not(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_not_inner(args[0].clone())
+}
+
+fn shim_xor(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_xor_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_raise(args: &[Term]) -> Result<Term, Exception> {
@@ -859,6 +884,28 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: ARITH_COST,
         func: shim_round,
     },
+    // iter 44 numeric gap-fill (gap was holding up global.beam autoload).
+    BifEntry {
+        module: "erlang",
+        function: "abs",
+        arity: 1,
+        cost: ARITH_COST,
+        func: shim_abs,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "ceil",
+        arity: 1,
+        cost: ARITH_COST,
+        func: shim_ceil,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "floor",
+        arity: 1,
+        cost: ARITH_COST,
+        func: shim_floor,
+    },
     // --- Comparison (cost = 1) ---
     BifEntry {
         module: "erlang",
@@ -1135,6 +1182,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: STDLIB_COST,
         func: shim_or,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "not",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_not,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "xor",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_xor,
     },
     BifEntry {
         module: "erlang",

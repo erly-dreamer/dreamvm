@@ -342,6 +342,89 @@ pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
 /// check; DREAM's `Term::bigint_or_int` plus `f64::trunc`-via-`as i64`
 /// avoids the explicit check by routing values past `i64::MAX` through
 /// the BigInt construction path.
+/// `erlang:abs/1` -- absolute value.
+///
+/// Accepts integer (small or big) and float. Negative integers flip sign
+/// (with bignum promotion so `abs(i64::MIN)` doesn't overflow); positive
+/// integers pass through. Floats use `f64::abs`. Any other type is badarg.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_misc.c::abs_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "abs", arity = 1, cost = 1)]
+pub fn bif_abs(a: Term) -> Result<Term, Exception> {
+    match &a.0 {
+        Repr::Int(n) => {
+            // Promote to BigInt on i64::MIN so `-i64::MIN` doesn't overflow.
+            if *n == i64::MIN {
+                let big = num_bigint::BigInt::from(*n);
+                Ok(Term::bigint_or_int(-big))
+            } else {
+                Ok(Term::from(n.abs()))
+            }
+        }
+        Repr::BigInt(n) => {
+            use num_traits::Signed;
+            Ok(Term::bigint_or_int(n.abs()))
+        }
+        Repr::Float(f) => Ok(Term(Repr::Float(f.abs()))),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `erlang:ceil/1` -- round toward +infinity.
+///
+/// Integers pass through; floats use `f64::ceil` with the same
+/// overflow-to-bignum promotion `trunc` uses; non-finite floats and
+/// non-numbers raise badarg.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_misc.c::ceil_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "ceil", arity = 1, cost = 2)]
+pub fn bif_ceil(a: Term) -> Result<Term, Exception> {
+    match &a.0 {
+        Repr::Int(_) | Repr::BigInt(_) => Ok(a),
+        Repr::Float(f) => {
+            if !f.is_finite() {
+                return Err(Exception::badarg_no_interner());
+            }
+            let v = f.ceil();
+            if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+                Ok(Term::from(v as i64))
+            } else {
+                let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(v)
+                    .ok_or_else(Exception::badarg_no_interner)?;
+                Ok(Term::bigint_or_int(big))
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `erlang:floor/1` -- round toward -infinity.
+///
+/// Integers pass through; floats use `f64::floor`; non-finite floats and
+/// non-numbers raise badarg.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_misc.c::floor_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "floor", arity = 1, cost = 2)]
+pub fn bif_floor(a: Term) -> Result<Term, Exception> {
+    match &a.0 {
+        Repr::Int(_) | Repr::BigInt(_) => Ok(a),
+        Repr::Float(f) => {
+            if !f.is_finite() {
+                return Err(Exception::badarg_no_interner());
+            }
+            let v = f.floor();
+            if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+                Ok(Term::from(v as i64))
+            } else {
+                let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(v)
+                    .ok_or_else(Exception::badarg_no_interner)?;
+                Ok(Term::bigint_or_int(big))
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "trunc", arity = 1, cost = 2)]
 pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
     match &a.0 {

@@ -67,9 +67,58 @@ const SOCKNAME_COST: u32 = 3;
 /// `inet:port/1` -- cached local port; minimal cost.
 const PORT_COST: u32 = 2;
 
+/// `prim_inet:open/6` -- preloaded NIF stub. v0.5 Phase 3 returns
+/// `{error, eafnosupport}` unconditionally; see [`shim_prim_inet_open_6`].
+const PRIM_INET_OPEN_COST: u32 = 5;
+
 // ---------------------------------------------------------------------------
 // Per-arity shims
 // ---------------------------------------------------------------------------
+
+/// `prim_inet:open/{3,4}` -- kernel-on_load boot stub.
+///
+/// `prim_inet.beam` is the preloaded module that bridges Erlang to the
+/// inet port driver; its body ends at `open/6` which calls
+/// `erlang:open_port({spawn_driver, Drv}, _)` -- a port-driver primitive
+/// DREAM does not implement at v0.5 Phase 3 (port drivers land for real
+/// in Phase 5 alongside the Phoenix HTTPS endpoint).
+///
+/// The cross-module call sites that need shadowing are `open/3` /
+/// `open/4` (called from `inet:open_opts/8`, `inet_udp:open/2`, etc.).
+/// `open/6` is a *local* call within prim_inet.beam and does not go
+/// through the BIF dispatch table, so a stub there would not fire.
+///
+/// Returning `{error, eafnosupport}` lets `inet_config:set_hostname/0`
+/// fall through to its `{ok, []}` branch ("nohost"), so
+/// `inet_db:start_link/0` completes initialization without resolver
+/// state and the kernel supervisor's child boot continues.
+///
+/// Honest stub: DNS lookups (`inet:getaddr/2` etc.) and TCP listen /
+/// accept will surface the missing-socket reality when they next run.
+/// The right replacement is a real port-driver host (Phase 5 work,
+/// paired with `gen_tcp:listen` actually binding) -- not a
+/// pretend-this-works synthetic socket.
+///
+/// OTP source: `erts/preloaded/src/prim_inet.erl` `open/{3,4,6}`.
+fn shim_prim_inet_open_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    let _ = args;
+    Ok(eafnosupport_error())
+}
+
+fn shim_prim_inet_open_4(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    let _ = args;
+    Ok(eafnosupport_error())
+}
+
+fn eafnosupport_error() -> Term {
+    use crate::atoms::{atom_eafnosupport, atom_error};
+    Term(dreamvm_term::Repr::Tuple(vec![
+        Term::atom(atom_error()),
+        Term::atom(atom_eafnosupport()),
+    ]))
+}
 
 fn shim_listen_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
@@ -290,6 +339,28 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: PORT_COST,
         func: shim_port_1,
+    },
+    // v0.5 Phase 3 (iter 44): minimal stub to unblock the kernel
+    // on_load chain's downstream child boot via inet_db. Returns
+    // `{error, eafnosupport}` so inet_config:set_hostname/0 falls
+    // through to "nohost". Real port-driver-backed implementation
+    // lands in Phase 5 alongside the Phoenix HTTPS endpoint. Both
+    // /3 and /4 arities are shadowed because they're the cross-
+    // module entry points (open/6 is a local call within
+    // prim_inet.beam and doesn't go through BIF dispatch).
+    BifEntry {
+        module: "prim_inet",
+        function: "open",
+        arity: 3,
+        cost: PRIM_INET_OPEN_COST,
+        func: shim_prim_inet_open_3,
+    },
+    BifEntry {
+        module: "prim_inet",
+        function: "open",
+        arity: 4,
+        cost: PRIM_INET_OPEN_COST,
+        func: shim_prim_inet_open_4,
     },
 ];
 
