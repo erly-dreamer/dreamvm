@@ -96,58 +96,58 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 13 -- run queue drains while boot driver still
-alive.** Iter 12 landed the BEAM-compat undef-stack synthesis (DREAM
-now prepends `{MissingMod, MissingFun, Args, []}` as the top frame
-when raising `error:undef` from a missing dispatch). That fix carried
-`logger:set_handler_config/3` through `logger_server`'s `call_h`:
-`logger_simple_h` doesn't export `changing_config/3`, so call_h's
-undef-pattern match now picks the "callback isn't exported" arm and
-returns `{ok, Config}` instead of `{error, {callback_crashed, ...}}`,
-unwinding the cascade that was crashing `kernel:start` silently.
+**Phase 3 iteration 14 -- `os:internal_init_cmd_shell/0` autoload
+resolves but dispatches as undef.** Iter 13 closed the hung
+`gen_server:call` by adding the `application_controller:set_env/4`
+intercept (the previous trace's call was application.erl's set_env/4
+falling through to user_module because only set_env/3 was intercepted;
+application_controller.erl's set_env/4 then did
+`gen_server:call(?AC, ...)` against a non-existent gen_server). With
+set_env/4 + unset_env/3 intercepted, boot now drives the
+`init_kernel_handlers` set_env chain to completion and reaches
+`os:internal_init_cmd_shell/0`, which OTP's `os.beam` exports but
+DREAM dispatches as undef immediately after autoload. Either the
+autoload didn't actually publish the module, the exports list isn't
+being honoured, or the dispatch is matching against the wrong arity
+slot.
 
-The probe's new surface: with the trace following the full
-`init_kernel_handlers` chain (set_handler_config -> set_config ->
-gen_server:call -> ... -> set_env via application_controller ->
-proplists:get_value), a final `gen_server:call/3 -> user_module`
-followed by `gen:call/4 -> user_module` parks the caller on a receive,
-the run queue drains, and the probe panics with `run queue drained
-while boot driver still alive`. The reply never arrives -- either the
-target gen_server is not running (no listener for the call), or some
-sent message isn't waking it up.
-
-**Definition of done:** name the gen_server target of the hung call,
-identify why it isn't replying (missing process? unrouted message?
-trap_exit + linked-process crash?), implement the fix. When
-`is_running("kernel")` flips green, drop `#[ignore]` on the probe in
-the same commit and Phase 3 joins the regular gate.
+**Definition of done:** name why `os:internal_init_cmd_shell/0`
+resolves to undef despite being exported by `os.beam` (autoload
+failure? module-table publish gap? exports-lookup mismatch?),
+implement the fix, and confirm the boot continues past
+`persistent_term:put(?KERNEL_OS_CMD_SHELL_KEY, Shell)` into whatever
+the next surface is. When `is_running("kernel")` flips green, drop
+`#[ignore]` on the probe in the same commit and Phase 3 joins the
+regular gate.
 
 ## Last completed
 
-**Phase 3 iteration 12 -- synthesise missing-MFA top frame for
-`error:undef`.** OTP's `call_error_handler` synthesises a phantom
-`{Module, Function, Args, []}` top frame for undef raised from a
-missing dispatch; DREAM was raising undef with the stack starting at
-the caller, so `logger_server:call_h`'s pattern-match on
-`[{Module, Function, Args, _} | _]` misclassified
-`logger_simple_h:changing_config/3` (legitimately not exported) as a
-genuinely-crashing callback, returning `{error, {callback_crashed,
-...}}`. That tuple flowed through `set_handler_config` into a
-case_clause inside `logger:internal_init_logger` whose outer catch was
-THROW-class only -- error class propagated up and crashed
-`kernel:start` silently.
+**Phase 3 iteration 13 -- `application_controller:set_env/4` +
+`unset_env/3` intercept.** Iter 12's trace ended on a hung
+`gen_server:call/3 -> gen:call/4` chain that drained the run queue.
+The trace tail showed `application:set_env/4 -> user_module ->
+application_controller:set_env/4 -> autoload -> user_module`: only
+`set_env/3` was intercepted, so the arity-4 call fell through to the
+real `application_controller.beam`, which is a `gen_server` and dials
+`gen_server:call(?AC, {set_env, ...})` against a name DREAM never
+registers (the controller is Rust). The caller parked on a receive
+and the run queue drained while the boot driver waited.
 
-The fix carries the missing MFA on the exception
-(`Exception::synthetic_top_frame`) and prepends it in
-`build_stacktrace_term`. Every dispatch site that raises undef now
-carries the MFA -- apply/3 paths use the actual args list; CallExt /
-Apply / signal_autoload paths use arity. New `try_catch_test:
-undef_capture_stack/0` fixture asserts the top frame names the
-missing MFA. Boot now drives all four `set_primary_config` calls,
-`set_handler_config`, AND the init_kernel_handlers `application:
-set_env` clauses before reaching iter 13's hung gen_server:call.
+The fix adds `set_env/4` and `unset_env/3` clauses to
+`dispatch_application_controller`, extends the controller's
+`set_env` / `unset_env` to take a `persistent: bool` flag (when true,
+the value is keystored into / removed from the loaded application's
+`env` list so it survives an unload/load cycle -- OTP's `change_app_env`
+path), and adds a `proplist_bool` helper that recognises both the
+canonical `{Key, true}` tuple and the bare-atom shorthand. New unit
+tests cover the persistent/non-persistent split on both arms and the
+helper's tuple/bare/missing-key cases. With this, `logger:internal_init_logger`'s
+`application:set_env(kernel, logger, NewLoggerEnv, [{timeout,infinity}])`
+returns `ok` synchronously, the run queue keeps moving, and the probe
+advances to iter 14's `os:internal_init_cmd_shell/0` undef surface.
 
-Earlier iters (11/10/9/7/6) added the catch-stack double-pop fix +
+Earlier iters (12/11/10/9/7/6) added the missing-MFA top frame
+synthesis for undef (iter 12), the catch-stack double-pop fix +
 logger_formatter:check_config/1 stub + apply/3 no-ctx fallback (iter
 11), `os:*` time BIFs (iter 10), spawn_monitor/1 + pdict /0 family
 (iter 9), spawn_opt/2 + type-test BIF batch + boot-driver no-double-
@@ -155,11 +155,11 @@ register (iter 7), and apply/3 auto-load + ets:whereis/1 (iter 6).
 
 ## Up next
 
-Iter 13: name and fix the hung gen_server:call observed at end of the
-iter-12 trace. The `backlog.md` *Phase 3 design-pass follow-ups*
-section carries the remaining low-priority cleanups (cached_module_repr
-Mutex, dispatch_code_bif splice helper) -- pull from there when an
-iteration window opens.
+Iter 14: trace why `os:internal_init_cmd_shell/0` resolves as undef
+after autoload and unblock the next OTP-boot surface. The `backlog.md`
+*Phase 3 design-pass follow-ups* section carries the remaining
+low-priority cleanups (cached_module_repr Mutex, dispatch_code_bif
+splice helper) -- pull from there when an iteration window opens.
 
 ## Soon
 
@@ -226,15 +226,11 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iter 12 + follow-ups routed: the synthetic-top-frame
-mechanism is the durable artefact; the BEAM-compat invariant is now
-symmetric across every undef-raising dispatch site (including
-hibernate); the dispatch trace stream has no remaining silent
-success-path dispatches (CallExt / CallExtOnly / Apply / ApplyLast /
-Apply3 / ApplyFun / ApplyFunLast / CallFun all emit Bif / ProcessBif
-/ UserModule as appropriate); the `logger:macro_log/{3,4,5}` BIFs
-short-circuit the OTP handler chain -- documented as a latent bug
-in `backlog.md` and as a caveat on the BIF stub.)
+(empty -- iter 13 routed: the set_env/4 + unset_env/3 intercepts
+along with the persistent-flag plumbing on the controller are the
+durable artefacts; the surface iter 14 chases (autoload-then-undef
+on an exported function) names a real dispatch-resolution gap, not
+a missing BIF.)
 
 ## Open questions
 
