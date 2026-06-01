@@ -127,19 +127,19 @@ schedule.
 Identified during the iter-24-35 retrospective + the iter-36 follow-up
 commits. The five biggest items (pre_loaded list, root derivation,
 apply/2 dedup, dispatch trace pid, wedge process snapshot) landed in
-iter-36; these are the remainder, deferred either because they have
-no current consumer or because they touch deeper invariants and need
-their own focused iter.
+iter-36; remaining items are tracked below. After the iter 36/37/38
+diagnostic landing + this iter's follow-up sweep:
 
-- **`init:get_arguments/0` does not include `mode -> ["embedded"]`.**
-  Iter 31 added `mode` to `init:get_argument/1`'s answer (returns
-  `{ok, [["embedded"]]}`) but `init:get_arguments/0` only includes the
-  `root` entry. A caller walking the args list won't find `mode` even
-  though `get_argument(mode)` answers. Two-line fix in
-  `init_get_arguments_answer`; pin with a test that asserts
-  `lists:keyfind(mode, 1, init:get_arguments()) =/= false` when root is
-  known. **Trigger to fix:** any boot-path caller that walks the args
-  list looking for `mode` (currently none observed).
+- **DONE (this iter)** -- `init:get_arguments/0` includes
+  `{mode, ["embedded"]}` for parity with `init:get_argument/1`.
+- **DONE (this iter)** -- `whereis_returns_tid_for_named_table`
+  renamed to `whereis_resolves_named_table_to_tid` with a comment
+  about the iter-32 `ets:new` return-shape change.
+- **DONE (iter 36)** -- `render_process_snapshot` no longer shows the
+  `application_controller` placeholder as `Runnable module=<no-task>`;
+  it is labelled `kind=placeholder` explicitly.
+
+Still open:
 
 - **`set_trace_pid(Some(_))` never gets a clearing call.** The
   thread-local pid set at `dispatch_loop` entry persists across the
@@ -150,21 +150,6 @@ their own focused iter.
   `Drop` calls `set_trace_pid(None)`, and hold one for the loop body.
   Cosmetic at v0.5 (the only `trace_dispatch` callers ARE inside the
   dispatch loop); becomes a real bug if/when traces fire outside it.
-
-- **`render_process_snapshot` shows the `application_controller`
-  Rust-side placeholder pid as `Runnable module=<no-task>`.** That pid
-  has no BEAM task by design (Scheduler::new line 339-343: the
-  placeholder owns `ac_tab` and is the link target for application
-  masters, but never runs bytecode). Listing it as `Runnable` is
-  misleading -- it's not actually runnable. Fix options: (a) the
-  snapshot scans `table.registered_names` and labels recognised
-  Rust-side controllers with their registered name (e.g.
-  `pid=1 [application_controller -- rust-side, no task]`), or (b)
-  spawn the placeholder with a new `ProcessStatus::Placeholder` and
-  filter from the snapshot. (a) is the cheaper diagnostic fix; (b)
-  is the cleaner invariant fix but reshapes ProcessStatus, which has
-  callers across the workspace. Defer (b) to a v0.6 status-cleanup
-  pass.
 
 - **External fun → BIF mis-routes through the user-module body.** A
   `make_fun(erlang, +, 2)` invoked via `erlang:apply/2` (or any
@@ -185,15 +170,16 @@ their own focused iter.
   consolidating into a shared "resolve a closure target" helper would
   also fix iter-32's apply/2 module-swap divergence as a class.
 
-- **`whereis_returns_tid_for_named_table` test in `ets_bif_table.rs`
-  is now misnamed.** The test uses `EtsRegistry::new_table` (internal
-  API) and asserts `whereis(Name)` returns a Tid. Iter 32's
-  `shim_new_2` change made `ets:new(Name, [named_table, ...])`
-  return the atom Name (not a Tid), per OTP. The internal test is
-  still correct -- `whereis` does map name → tid, that's its job --
-  but the test name reads as if it pins `ets:new`'s return shape too.
-  Rename to `whereis_resolves_named_table_to_tid` or similar; add a
-  one-line comment about the iter-32 change.
+  **Suspected relation to iter-38 wedge:** the iter-3 strip_path
+  crash lands at `erlang.beam:989` (FuncInfo of fun_info_mfa/1).
+  The synthetic top frame names `erlang:fun_info_mfa(<charlist>)`,
+  suggesting *something* invoked fun_info_mfa with a charlist arg.
+  An external fun targeting fun_info_mfa/1 via apply_fun would
+  route through the user-module body (per this latent bug) and
+  could surface this shape via a different control-flow path than
+  any direct CallExt. Worth pulling forward as iter 39 -- the fix
+  is mechanical, and even if it doesn't resolve the wedge, it
+  closes a Phase 0 BEAM-faithfulness gap on the path to Phoenix.
 
 - **`prepare_apply2_dispatch` allocates owned strings on every call**
   for `closure_mod_name` / `closure_fun_name` (used only by
