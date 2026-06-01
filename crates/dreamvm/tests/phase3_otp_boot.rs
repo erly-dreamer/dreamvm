@@ -90,18 +90,24 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// Phase 3 probe: drive `application:ensure_all_started(kernel)` through the
 /// OTP-path boot executor and verify the controller actually marked kernel as
 /// running afterwards. Until the empirical loop reaches its goal, this panics
-/// with the current iteration's surface in the message.
+/// with the current iteration's surface.
 ///
-/// **Iteration 5 surface (current):** while driving the `kernelProcess`
-/// directive for `logger_server:start_link/0`, the interpreter raises an
-/// `InterpError::UnsupportedInstruction { name: "call_ext_only" }` -- i.e.
-/// the bytecode reached a `call_ext_only` opcode whose target MFA could not
-/// be resolved through any of the dispatch fallbacks (BIF table /
-/// process-BIF table / lists-HO / maps-HO / ETS-HO / module table /
-/// auto-load). Most likely a primitive used by `logger_server`/`gen_server`/
-/// `proc_lib`'s `start_link` chain that is not yet in DREAM's BIF surface.
-/// Next iteration: enable `DREAMVM_TRACE_DISPATCH=1` and re-run; the trace
-/// names the failing `M:F/A`, which becomes the next BIF gap to wire.
+/// **Iteration churn moves faster than this docstring.** The authoritative
+/// current surface lives in `docs/process/plan.md` *Now* (and the prior
+/// surfaces in *Last completed* + the git log). The probe's panic messages
+/// distinguish the two failure modes the empirical loop can reach:
+///
+/// - Apply *crashed* (BootExecutor returned `Err`): the boot driver raised
+///   an exception that didn't unwind cleanly to the controller. The error
+///   string + stacktrace (now populated since the iter-12 undef-MFA fix)
+///   names the failing M:F/A.
+/// - Apply *returned normally* but `is_running("kernel") == false`: the body
+///   returned an error term (e.g. `{error, {bad_config, _}}`) without
+///   crashing. Re-run with `DREAMVM_TRACE_DISPATCH=1` and read the dispatch
+///   trace tail to name the next BIF/call gap.
+///
+/// When `is_running("kernel")` flips green, drop the `#[ignore]` attribute
+/// in the same commit and Phase 3 joins the regular gate.
 #[test]
 #[ignore = "phase3 empirical-loop probe: pass --ignored to iterate"]
 fn phase3_application_ensure_all_started_kernel() {

@@ -226,12 +226,15 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iter 12 findings routed: the synthetic-top-frame mechanism
-is the durable artefact; `HibernateSetup::Undef` drops the MFA before
-the raise site -- left at v0.5 since hibernate isn't on the boot
-critical path; the dispatch trace gained `UserModule` outcome
-emission on the CallExt / CallExtOnly / Apply3 success paths, no
-longer Apply-only.)
+(empty -- iter 12 + follow-ups routed: the synthetic-top-frame
+mechanism is the durable artefact; the BEAM-compat invariant is now
+symmetric across every undef-raising dispatch site (including
+hibernate); the dispatch trace stream has no remaining silent
+success-path dispatches (CallExt / CallExtOnly / Apply / ApplyLast /
+Apply3 / ApplyFun / ApplyFunLast / CallFun all emit Bif / ProcessBif
+/ UserModule as appropriate); the `logger:macro_log/{3,4,5}` BIFs
+short-circuit the OTP handler chain -- documented as a latent bug
+in `backlog.md` and as a caveat on the BIF stub.)
 
 ## Open questions
 
