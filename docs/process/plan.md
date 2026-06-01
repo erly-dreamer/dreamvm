@@ -179,12 +179,39 @@ Phase 2 gap-fill, ordered by the **survey at
 inventoried; 9 walked before `application:start(kernel)` returns;
 ~35 distinct missing BIFs on the boot-critical path. Three of the
 plan's named gaps (`persistent_term`, `send/3` noconnect,
-`cancel_timer/2` opts) are already covered -- no work there. The
-first chunk targets the top-3 P0 trio (`erlang:module_loaded/1`,
-`erlang:system_info/1`, `erlang:display/1`), each of which the init
-primLoad loop hits before it can do anything useful. The remaining
-P0/P1 entries fall out in subsequent commits per the prioritized
-list.
+`cancel_timer/2` opts) are already covered.
+
+**Batch 1 landed:** six pure `erlang:*` BIFs --
+`atom_to_list/1`, `list_to_atom/1`, `integer_to_list/1`,
+`iolist_to_binary/1`, `display/1`, `nif_error/1,2` (43 unit tests;
+gate + preflight green). These are P0/P1 bootstrap primitives that
+need no scheduler-state interception.
+
+**Batch 2 (next):** the scheduler-state-aware items from the
+survey's prioritized list. The natural next set is
+`erlang:module_loaded/1` (needs the code-server registry --
+mirrors `code:is_loaded/1`'s interception in
+`dreamvm-interp::dispatch_code_bif`) and `erlang:system_info/1`
+(needs scheduler/atom-table state for a handful of common keys:
+`otp_release`, `wordsize`, `system_version`, `scheduler_id`,
+`logical_processors`). Add a small `dispatch_erlang_runtime_bif`
+interception alongside the existing `code:*` / `application_controller:*`
+ones; reuse the dispatch shape rather than inventing new
+infrastructure.
+
+**Batch 3+:** module-loading pipeline
+(`erlang:prepare_loading/2`, `finish_loading/1`,
+`has_prepared_code_on_load/1`, `finish_after_on_load/2`),
+process lifecycle (`group_leader/0,2`, `garbage_collect/0,1`),
+plus the `erts_internal:*` entries (`purge_module/2`,
+`request_system_task/4`) that the kernel-process bootstrap calls.
+
+**Architectural follow-up (Phase 3 blocker):** the OTP-path
+executor's per-`apply` spawn diverges from OTP's "apply inline on
+`do_boot`" semantics (`self()` identity + `trap_exit`); the fix is
+to drive apply directives through an `init`-like long-lived
+process (or load + use the real `init.beam`). Captured in
+`crates/dreamvm-sched/src/boot_executor.rs` rustdoc.
 
 ## Soon
 
