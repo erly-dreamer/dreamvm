@@ -2642,6 +2642,56 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Term::atom(a)
     }
 
+    /// Return the entire process dictionary as a proper list of `{Key, Value}`
+    /// tuples.
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` `get_0`. The list element order is the
+    /// internal storage order; OTP makes no ordering guarantee either.
+    pub fn pdict_to_list(&self) -> Term {
+        let mut list = Term(Repr::Nil);
+        for (k, v) in self.pdict.iter().rev() {
+            let pair = Term(Repr::Tuple(vec![k.clone(), v.clone()]));
+            list = Term(Repr::Cons(Box::new((pair, list))));
+        }
+        list
+    }
+
+    /// Erase the entire process dictionary and return its previous contents
+    /// as a proper list of `{Key, Value}` tuples.
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` `erase_0`.
+    pub fn pdict_erase_all(&mut self) -> Term {
+        let prior = self.pdict_to_list();
+        self.pdict.clear();
+        prior
+    }
+
+    /// Return the keys of the process dictionary as a proper list.
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` `get_keys_0`.
+    pub fn pdict_keys(&self) -> Term {
+        let mut list = Term(Repr::Nil);
+        for (k, _) in self.pdict.iter().rev() {
+            list = Term(Repr::Cons(Box::new((k.clone(), list))));
+        }
+        list
+    }
+
+    /// Return the keys of the process dictionary whose value matches `value`
+    /// (under `==`, the same coercive equality the rest of the pdict API
+    /// uses).
+    ///
+    /// OTP: `erts/emulator/beam/bif.c` `get_keys_1`.
+    pub fn pdict_keys_for_value(&self, value: &Term) -> Term {
+        let mut list = Term(Repr::Nil);
+        for (k, v) in self.pdict.iter().rev() {
+            if v.cmp_equiv_eq(value) {
+                list = Term(Repr::Cons(Box::new((k.clone(), list))));
+            }
+        }
+        list
+    }
+
     /// Load argument terms into `X[0..args.len()]`.
     ///
     /// Called before `run()` to place the entry-point arguments where the
@@ -3878,30 +3928,47 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                 }
-                // Pdict intercept: erlang:get/1, erlang:put/2, erlang:erase/1.
+                // Pdict intercept: erlang:get/0, erlang:get/1, erlang:put/2,
+                // erlang:erase/0, erlang:erase/1, erlang:get_keys/0,
+                // erlang:get_keys/1.
                 //
-                // The static BIF registry carries stub bodies for these that return
-                // `undefined` unconditionally (they were placeholders until the
-                // process dictionary was implemented). Intercept here so the real
-                // per-process pdict is used instead.
+                // The static BIF registry carries stub bodies for the /1+ forms
+                // (they were placeholders until the process dictionary was
+                // implemented). The /0 forms are intercept-only -- they need
+                // the running process's pdict and would not be expressible as
+                // a stateless BIF.
                 if module_name == "erlang"
-                    && ((func_name == "get" && dest.arity == 1)
+                    && ((func_name == "get" && (dest.arity == 0 || dest.arity == 1))
                         || (func_name == "put" && dest.arity == 2)
-                        || (func_name == "erase" && dest.arity == 1))
+                        || (func_name == "erase" && (dest.arity == 0 || dest.arity == 1))
+                        || (func_name == "get_keys" && (dest.arity == 0 || dest.arity == 1)))
                 {
-                    match func_name {
-                        "get" => {
+                    match (func_name, dest.arity) {
+                        ("get", 0) => {
+                            process.x_regs[0] = process.pdict_to_list();
+                        }
+                        ("get", 1) => {
                             let key = process.x_regs[0].clone();
                             process.x_regs[0] = process.pdict_get(&key);
                         }
-                        "put" => {
+                        ("put", 2) => {
                             let key = process.x_regs[0].clone();
                             let val = process.x_regs[1].clone();
                             process.x_regs[0] = process.pdict_put(key, val);
                         }
-                        "erase" => {
+                        ("erase", 0) => {
+                            process.x_regs[0] = process.pdict_erase_all();
+                        }
+                        ("erase", 1) => {
                             let key = process.x_regs[0].clone();
                             process.x_regs[0] = process.pdict_erase(&key);
+                        }
+                        ("get_keys", 0) => {
+                            process.x_regs[0] = process.pdict_keys();
+                        }
+                        ("get_keys", 1) => {
+                            let val = process.x_regs[0].clone();
+                            process.x_regs[0] = process.pdict_keys_for_value(&val);
                         }
                         _ => unreachable!(),
                     }
@@ -4832,23 +4899,37 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 // Pdict intercept (tail-call path): same as CallExt but acts
                 // as a tail call (pop call stack / return if empty).
                 if module_name == "erlang"
-                    && ((func_name == "get" && dest.arity == 1)
+                    && ((func_name == "get" && (dest.arity == 0 || dest.arity == 1))
                         || (func_name == "put" && dest.arity == 2)
-                        || (func_name == "erase" && dest.arity == 1))
+                        || (func_name == "erase" && (dest.arity == 0 || dest.arity == 1))
+                        || (func_name == "get_keys" && (dest.arity == 0 || dest.arity == 1)))
                 {
-                    match func_name {
-                        "get" => {
+                    match (func_name, dest.arity) {
+                        ("get", 0) => {
+                            process.x_regs[0] = process.pdict_to_list();
+                        }
+                        ("get", 1) => {
                             let key = process.x_regs[0].clone();
                             process.x_regs[0] = process.pdict_get(&key);
                         }
-                        "put" => {
+                        ("put", 2) => {
                             let key = process.x_regs[0].clone();
                             let val = process.x_regs[1].clone();
                             process.x_regs[0] = process.pdict_put(key, val);
                         }
-                        "erase" => {
+                        ("erase", 0) => {
+                            process.x_regs[0] = process.pdict_erase_all();
+                        }
+                        ("erase", 1) => {
                             let key = process.x_regs[0].clone();
                             process.x_regs[0] = process.pdict_erase(&key);
+                        }
+                        ("get_keys", 0) => {
+                            process.x_regs[0] = process.pdict_keys();
+                        }
+                        ("get_keys", 1) => {
+                            let val = process.x_regs[0].clone();
+                            process.x_regs[0] = process.pdict_keys_for_value(&val);
                         }
                         _ => unreachable!(),
                     }
