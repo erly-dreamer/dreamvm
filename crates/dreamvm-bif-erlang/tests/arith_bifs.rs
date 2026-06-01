@@ -449,6 +449,43 @@ fn neg_non_number_raises_badarith() {
     assert_eq!(err.value, badarith_term());
 }
 
+// ---------------------------------------------------------------------------
+// erlang:round/1 -- round half away from zero.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn round_small_int_passes_through() {
+    assert_eq!(call("round", 1, &[int(5)]).unwrap(), int(5));
+    assert_eq!(call("round", 1, &[int(-7)]).unwrap(), int(-7));
+}
+
+#[test]
+fn round_float_to_nearest() {
+    assert_eq!(call("round", 1, &[float(3.4)]).unwrap(), int(3));
+    assert_eq!(call("round", 1, &[float(3.6)]).unwrap(), int(4));
+    assert_eq!(call("round", 1, &[float(-3.4)]).unwrap(), int(-3));
+    assert_eq!(call("round", 1, &[float(-3.6)]).unwrap(), int(-4));
+}
+
+#[test]
+fn round_half_goes_away_from_zero() {
+    // OTP semantics: round(0.5) = 1, round(-0.5) = -1. Rust's
+    // f64::round matches this convention. NOT banker's rounding
+    // (which would give 0 for 0.5).
+    assert_eq!(call("round", 1, &[float(0.5)]).unwrap(), int(1));
+    assert_eq!(call("round", 1, &[float(-0.5)]).unwrap(), int(-1));
+    assert_eq!(call("round", 1, &[float(1.5)]).unwrap(), int(2));
+    assert_eq!(call("round", 1, &[float(-1.5)]).unwrap(), int(-2));
+}
+
+#[test]
+fn round_non_number_raises_badarg() {
+    use erly_symbols::Atom;
+    let atom = Term::atom(Atom::from_utf8(b"hello").unwrap());
+    let err = call("round", 1, &[atom]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+}
+
 #[test]
 fn trunc_large_float_promotes_to_bigint() {
     use dreamvm_term::Repr;

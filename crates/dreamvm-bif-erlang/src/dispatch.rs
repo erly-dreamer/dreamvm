@@ -24,7 +24,7 @@ use erly_symbols::Atom;
 
 use crate::arith::{
     ARITH_COST, bif_add_inner, bif_div_inner, bif_mul_inner, bif_neg_inner, bif_rem_inner,
-    bif_sub_inner, bif_trunc_inner,
+    bif_round_inner, bif_sub_inner, bif_trunc_inner,
 };
 use crate::bitwise::{
     BITWISE_COST, bif_band_inner, bif_bnot_inner, bif_bor_inner, bif_bsl_inner, bif_bsr_inner,
@@ -147,6 +147,11 @@ fn shim_bnot(args: &[Term]) -> Result<Term, Exception> {
 fn shim_trunc(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_trunc_inner(args[0].clone())
+}
+
+fn shim_round(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_round_inner(args[0].clone())
 }
 
 fn shim_bsl(args: &[Term]) -> Result<Term, Exception> {
@@ -827,6 +832,15 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: ARITH_COST,
         func: shim_trunc,
+    },
+    // erlang:round/1 -- round half away from zero, returning an integer.
+    // iter 23 surface (gap was holding up gb_sets.beam autoload).
+    BifEntry {
+        module: "erlang",
+        function: "round",
+        arity: 1,
+        cost: ARITH_COST,
+        func: shim_round,
     },
     // --- Comparison (cost = 1) ---
     BifEntry {

@@ -375,3 +375,45 @@ pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
         _ => Err(Exception::badarg_no_interner()),
     }
 }
+
+// ---------------------------------------------------------------------------
+// erlang:round/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:round/1` -- round to the nearest integer, ties away from zero.
+///
+/// Same surface as `bif_trunc` but with rounding instead of truncation.
+/// Integers pass through; floats round via `f64::round` (which is
+/// round-half-away-from-zero -- matches OTP's `erts_double_to_integer`
+/// when called from `round_1` after the `rint` mode is set to "to
+/// nearest, ties away from zero" by `fd_rint`). Non-finite floats and
+/// non-numbers raise `badarg`.
+///
+/// Tie-breaking: `round(0.5) = 1`, `round(-0.5) = -1`, `round(1.5) = 2`
+/// (away from zero, NOT banker's rounding which would give 0/0/2).
+/// Rust's `f64::round` matches this convention (verified against
+/// `f64::round` IEEE 754 specification and the OTP test suite).
+///
+/// OTP source: `erts/emulator/beam/erl_bif_misc.c::round_1` -- routes
+/// to `double_to_integer(p, fd_rint(fp.fd))` where `fd_rint` sets the
+/// hardware rounding mode to FE_TOWARDZERO + the half-away adjustment.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "round", arity = 1, cost = 2)]
+pub fn bif_round(a: Term) -> Result<Term, Exception> {
+    match &a.0 {
+        Repr::Int(_) | Repr::BigInt(_) => Ok(a),
+        Repr::Float(f) => {
+            if !f.is_finite() {
+                return Err(Exception::badarg_no_interner());
+            }
+            let rounded = f.round();
+            if rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64 {
+                Ok(Term::from(rounded as i64))
+            } else {
+                let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(rounded)
+                    .ok_or_else(Exception::badarg_no_interner)?;
+                Ok(Term::bigint_or_int(big))
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}

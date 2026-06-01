@@ -86,3 +86,12 @@ fn iter_22_erlang_unary_minus_bif_is_registered() {
     let t = table();
     assert_resolves(&t, "erlang", "-", 1);
 }
+
+#[test]
+fn iter_23_erlang_round_bif_is_registered() {
+    // gb_sets.beam (autoloaded after binary loads during kernel boot)
+    // emits a `bif1 erlang:round/1`. Pre-iter-23 the IR lowerer raised
+    // "unknown BIF erlang:round/1" and gb_sets.beam failed to lower.
+    let t = table();
+    assert_resolves(&t, "erlang", "round", 1);
+}

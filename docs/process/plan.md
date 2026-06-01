@@ -96,31 +96,39 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 23 -- `erlang:round/1` missing BIF (gb_sets
-autoload).** iter 22 registered `erlang:-/1`; the probe now
-autoloads `binary.beam` cleanly and continues. Next surface:
-`gb_sets.beam` lowers with `unknown BIF erlang:round/1` -- the
-half-away-from-zero rounding BIF, sibling of iter 19's `trunc/1`.
-Same shape as iter 19: register the BIF in `bif-erlang`.
+**Phase 3 iteration 24 -- `bs_get_utf8` IR-lowering gap blocks
+`unicode.beam` autoload.** iter 23 registered `erlang:round/1`;
+the probe now autoloads `gb_sets.beam` cleanly, then `unicode.beam`
+which the IR lower bails on: `unsupported opcode in v0.1: Opcode
+{ num: 138, name: "bs_get_utf8", arity: 5, deprecated: false }`.
+It's the UTF-8 codepoint extraction match opcode (sibling of
+`bs_get_utf16` / `bs_get_utf32`). `bs_match` (OTP 25+) covers
+most binary-match shapes but UTF segments are still emitted as
+separate `bs_get_utf*` opcodes per the scope doc's Deferred
+note. Adding `bs_get_utf8` (the only utf variant actually used
+on the kernel boot path -- unicode.beam is the surface) is the
+fix.
 
-**Definition of done:** register `erlang:round/1` -- rounds a
-number to the nearest integer (`round(0.5)` ties go away from
-zero in OTP; matches `erts/emulator/beam/erl_bif_misc.c::round_1`
-which calls `double_to_integer(p, fd_rint(fp))` -- `rint` with
-round-half-away-from-zero mode). Integers pass through; floats
-round; non-numbers `badarg`. Pin in `bif_registry_wiring`.
+**Definition of done:** implement `bs_get_utf8 {fail, ms, live,
+flags, dst}` -- read one UTF-8 codepoint from the match context
+(1-4 bytes), advance the position, and bind the codepoint as an
+integer in `dst`. On a malformed or truncated UTF-8 sequence,
+branch to `fail`. Mirrors OTP's `i_bs_get_utf8` body in
+`bs_instrs.tab`. Lower test + interp tests; flip `unicode` in
+phase3_otp_module_loadability if it goes green.
 
 ## Last completed
 
-**Phase 3 iteration 22 -- `erlang:-/1` (unary minus) BIF.**
-Numeric negation: integers stay integers (small/big), floats
-stay floats, non-numbers raise `badarith`. `i64::MIN` negation
-promotes to BigInt via the same `checked_neg` fallback the
-arity-2 sibling uses. Registered next to `erlang:-/2` in
-`BIF_REGISTRY` so a reader scanning the family sees both;
-pinned in `bif_registry_wiring`. iter 22 unblocked
-`binary.beam`'s autoload; probe advances into the next blocker
-(`erlang:round/1` for gb_sets.beam, iter 23).
+**Phase 3 iteration 23 -- `erlang:round/1` BIF.** Numeric
+rounding: integers pass through (small/big), floats route
+through `f64::round` (round-half-away-from-zero per IEEE 754,
+which matches OTP's `fd_rint`-with-FE_TOWARDZERO + half-away
+adjustment in `erl_bif_misc.c::round_1`), non-finite floats and
+non-numbers raise `badarg`. Out-of-`i64`-range floats route
+through `BigInt::from_f64`. Registered next to `trunc` in
+`BIF_REGISTRY`; pinned in `bif_registry_wiring`. Probe advances
+through `gb_sets` autoload; next blocker is `bs_get_utf8`
+opcode for `unicode.beam` (iter 24).
 
 ## Up next
 
