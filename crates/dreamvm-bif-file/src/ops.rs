@@ -27,12 +27,13 @@
 use std::env;
 
 use dreamvm_error::Exception;
-use dreamvm_term::Term;
+use dreamvm_term::{Repr, Term};
 use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
 
 use crate::path::extract_path;
 use crate::reply::{
-    error_atom, error_posix, ok_atom, ok_binary, ok_charlist, ok_charlist_list, ok_file_info,
+    TimeFormat, error_atom, error_posix, ok_atom, ok_binary, ok_charlist, ok_charlist_list,
+    ok_file_info,
 };
 
 // ---------------------------------------------------------------------------
@@ -100,14 +101,11 @@ pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
 
 /// `prim_file:read_file_info(Filename) -> {ok, #file_info{}} | {error, Posix}`.
 ///
-/// Times are posix-integer seconds (the NIF boundary shape); the calendar
-/// conversion is `file.erl`'s `read_file_info/1,2` client-side job.
+/// OTP defaults to `{time, local}` (`prim_file.erl:648` -> `read_info_1(_, 1,
+/// local)`); the three time fields come back as `{{Y,M,D},{H,M,S}}` in the
+/// system's local timezone.
 pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception> {
-    let path = extract_path(&filename)?;
-    match fs_ops::read_file_info(&path) {
-        Ok(info) => Ok(ok_file_info(info)),
-        Err(p) => Ok(error_posix(p)),
-    }
+    read_file_info_with_time(&filename, TimeFormat::Local)
 }
 
 // ---------------------------------------------------------------------------
@@ -117,18 +115,50 @@ pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception>
 /// `prim_file:read_file_info(Filename, Opts) -> {ok, #file_info{}} | {error, Posix}`.
 ///
 /// `Opts` carries `{time, posix | local | universal}` (default `local` per
-/// OTP `prim_file.erl:650`). DREAM ignores the `time` value and returns
-/// posix-integer seconds in every variant -- the existing `/1` convention
-/// (raw NIF-boundary shape), since the v0.5 boot-path callers that reach
-/// this BIF (`os:internal_init_cmd_shell`, `code:where_is_file` autoload
-/// path, etc.) inspect `{ok, _}` shape only, not time fields. A future
-/// follow-up will close the OTP gap by converting to calendar tuples when
-/// `local` / `universal` is requested (and back-fitting `/1`'s contract);
-/// tracked in `backlog.md`. The `Opts` proplist is accepted but otherwise
-/// inert here -- the function call must succeed for `[raw]`-style options
-/// the BEAM-side `file:read_file_info/2` builds.
-pub fn bif_prim_file_read_file_info_2(filename: Term, _opts: Term) -> Result<Term, Exception> {
-    bif_prim_file_read_file_info_1(filename)
+/// OTP `prim_file.erl:650`). The `time` value selects the encoding of the
+/// `atime` / `mtime` / `ctime` fields (`prim_file.erl:909-912`); other
+/// `Opts` entries are inert (`raw` is accepted but does not affect the
+/// reply shape -- it is purely a transport hint on the BEAM-side).
+pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
+    read_file_info_with_time(&filename, time_format_from_opts(&opts))
+}
+
+fn read_file_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, Exception> {
+    let path = extract_path(filename)?;
+    match fs_ops::read_file_info(&path) {
+        Ok(info) => Ok(ok_file_info(info, time)),
+        Err(p) => Ok(error_posix(p)),
+    }
+}
+
+/// Parse the `{time, _}` entry from a proplist, defaulting to `local`.
+///
+/// OTP `prim_file.erl:650` reads `proplist_get_value(time, Opts, local)`;
+/// unknown atoms fall through to the default. Anything that isn't a
+/// proper list (improper list, atom, anything else) reads as the default
+/// -- there is no badarg path for malformed Opts here, because OTP's
+/// `proplist_get_value` is itself tolerant.
+fn time_format_from_opts(opts: &Term) -> TimeFormat {
+    let mut cur = opts.clone();
+    loop {
+        let Repr::Cons(pair) = &cur.0 else {
+            return TimeFormat::Local;
+        };
+        if let Repr::Tuple(elems) = &pair.0.0
+            && elems.len() == 2
+            && let Repr::Atom(key) = &elems[0].0
+            && key.atom().as_str() == "time"
+            && let Repr::Atom(val) = &elems[1].0
+        {
+            match val.atom().as_str() {
+                "posix" => return TimeFormat::Posix,
+                "universal" => return TimeFormat::Universal,
+                "local" => return TimeFormat::Local,
+                _ => return TimeFormat::Local,
+            }
+        }
+        cur = pair.1.clone();
+    }
 }
 
 // ---------------------------------------------------------------------------

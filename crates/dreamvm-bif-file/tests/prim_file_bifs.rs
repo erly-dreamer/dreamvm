@@ -45,6 +45,14 @@ fn tuple<I: IntoIterator<Item = Term>>(items: I) -> Term {
     Term(Repr::Tuple(items.into_iter().collect()))
 }
 
+fn list<I: IntoIterator<Item = Term>>(items: I) -> Term {
+    let mut acc = Term(Repr::Nil);
+    for item in items.into_iter().collect::<Vec<_>>().into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((item, acc))));
+    }
+    acc
+}
+
 fn write_fixture(dir: &TempDir, name: &str, body: &[u8]) -> std::path::PathBuf {
     let path = dir.path().join(name);
     let mut f = fs::File::create(&path).expect("create fixture");
@@ -233,13 +241,114 @@ fn prim_file_read_file_info_regular_file_shape() {
     assert_eq!(info[2], atom_term("regular"));
     // info[3] (access) varies by umask; just assert it is an atom.
     assert!(matches!(info[3].0, Repr::Atom(_)));
-    // info[4..7] (atime/mtime/ctime) are posix-integer seconds.
+    // info[4..7] (atime/mtime/ctime) for /1 are `{{Y,M,D},{H,M,S}}` calendar
+    // tuples in the LOCAL timezone -- OTP's `prim_file:read_file_info/1`
+    // defaults to `{time, local}`. Shape: `{{int,int,int},{int,int,int}}`.
+    for (i, field) in info.iter().enumerate().take(7).skip(4) {
+        let Repr::Tuple(outer) = &field.0 else {
+            panic!("time field {i} should be a calendar tuple, got {field:?}");
+        };
+        assert_eq!(outer.len(), 2, "calendar shape is {{Date, Time}}");
+        let Repr::Tuple(date) = &outer[0].0 else {
+            panic!("date side of time field {i} should be a tuple");
+        };
+        let Repr::Tuple(time) = &outer[1].0 else {
+            panic!("time side of time field {i} should be a tuple");
+        };
+        assert_eq!(date.len(), 3, "date is {{Y,M,D}}");
+        assert_eq!(time.len(), 3, "time is {{H,M,S}}");
+        for component in date.iter().chain(time.iter()) {
+            assert!(
+                matches!(component.0, Repr::Int(_)),
+                "calendar components must be integers, got {component:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prim_file_read_file_info_2_time_posix_returns_seconds() {
+    // `{time, posix}` in Opts is the integer-seconds shape -- the same shape
+    // every `/1` returned pre-iter-17 and that `os:internal_init_cmd_shell`
+    // / other boot-path callers tolerate either way.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "info.txt", b"12345");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let opts = tuple([atom_term("time"), atom_term("posix")]);
+    let opts_list = list([opts]);
+    let arg = binary_term(path.to_str().unwrap().as_bytes());
+    let reply = (bif.func)(&[arg, opts_list]).expect("BIF body ok");
+
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected outer tuple, got {reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+    let Repr::Tuple(info) = &outer[1].0 else {
+        panic!("expected #file_info{{}} tuple");
+    };
     for (i, field) in info.iter().enumerate().take(7).skip(4) {
         assert!(
             matches!(field.0, Repr::Int(_)),
             "time field {i} should be a posix-integer Int, got {field:?}"
         );
     }
+}
+
+#[test]
+fn prim_file_read_file_info_2_time_universal_returns_utc_calendar() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "info.txt", b"12345");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let opts = tuple([atom_term("time"), atom_term("universal")]);
+    let opts_list = list([opts]);
+    let arg = binary_term(path.to_str().unwrap().as_bytes());
+    let reply = (bif.func)(&[arg, opts_list]).expect("BIF body ok");
+
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected outer tuple");
+    };
+    let Repr::Tuple(info) = &outer[1].0 else {
+        panic!("expected #file_info{{}} tuple");
+    };
+    // mtime in UTC: positive year, month/day/hour/min/sec in valid ranges.
+    let Repr::Tuple(mtime) = &info[5].0 else {
+        panic!("mtime must be a calendar tuple under {{time, universal}}");
+    };
+    let Repr::Tuple(date) = &mtime[0].0 else {
+        panic!("date side")
+    };
+    let Repr::Int(year) = date[0].0 else {
+        panic!("year")
+    };
+    assert!(year >= 1970, "fresh file's mtime year cannot be pre-epoch");
+}
+
+#[test]
+fn prim_file_read_file_info_2_default_time_is_local_calendar() {
+    // OTP `prim_file.erl:650` defaults to `{time, local}` when Opts omits
+    // the entry -- the empty opts list MUST yield calendar tuples, not
+    // posix seconds.
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "info.txt", b"12345");
+
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let arg = binary_term(path.to_str().unwrap().as_bytes());
+    let reply = (bif.func)(&[arg, Term(Repr::Nil)]).expect("BIF body ok");
+
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected outer tuple");
+    };
+    let Repr::Tuple(info) = &outer[1].0 else {
+        panic!("expected #file_info{{}} tuple");
+    };
+    // mtime must be a calendar tuple, not an Int.
+    assert!(
+        matches!(info[5].0, Repr::Tuple(_)),
+        "default mtime must be a calendar tuple, got {:?}",
+        info[5]
+    );
 }
 
 #[test]

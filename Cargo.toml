@@ -117,6 +117,11 @@ criterion = { version = "0.8", features = ["html_reports"] }
 ring = "0.17"
 num-bigint = "0.4"
 num-traits = "0.2"
+# Calendar-time conversion at BIF boundaries (e.g.
+# `prim_file:read_file_info/{1,2}` `{time, local|universal}` opt).
+# Default features OFF: pulls in `clock` (which needs `iana-time-zone`)
+# only for crates that explicitly opt into reading the system TZ.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 # v0.5 C4: the base dist crate, for the public `NodeDownReason` carried by
 # `DistEvent::Closed` (the tokio facade re-exports DistEvent but not its reason
