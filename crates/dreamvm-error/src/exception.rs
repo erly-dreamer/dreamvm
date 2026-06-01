@@ -88,6 +88,27 @@ pub struct Exception {
     /// common-case `Exception` pointer-sized here and only allocates on the
     /// rare arglist path.
     pub top_frame_args: Option<Box<Term>>,
+    /// A synthesised top stack frame to prepend BEFORE the raise-site frame
+    /// when materialising the stacktrace, used for `error:undef` raised
+    /// from a missing-dispatch path.
+    ///
+    /// OTP's `call_error_handler` (`beam_emu.c`) routes a missing
+    /// `call_ext`/`apply` through `error_handler:undefined_function/3`,
+    /// whose stacktrace starts with `{Module, Function, Args, []}` for the
+    /// MFA the runtime failed to resolve. The standard pattern-match on
+    /// undef stacks (`{error, undef, [{Mod, Fun, Args, _} | _]}` in
+    /// `logger_server:call_h`, `gen_server` terminate paths, etc.)
+    /// depends on that synthesised top frame existing.
+    ///
+    /// `None` for every exception class except undef-from-dispatch.
+    ///
+    /// The tuple is `(Module, Function, ArgsOrArity)`; the location slot is
+    /// always `[]` (DREAM has no source location at v0.4-v0.5, matching
+    /// OTP's `Loc = []` for the synthesised frame).
+    ///
+    /// Boxed so the common-case `None` keeps `Exception` pointer-sized,
+    /// matching the same trade-off as `top_frame_args`.
+    pub synthetic_top_frame: Option<Box<(Term, Term, Term)>>,
 }
 
 impl Exception {
@@ -112,6 +133,7 @@ impl Exception {
             value,
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
+            synthetic_top_frame: None,
         }
     }
 
@@ -239,6 +261,7 @@ impl Exception {
             value,
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
+            synthetic_top_frame: None,
         }
     }
 
@@ -323,6 +346,32 @@ impl Exception {
             .clone();
         let value = dreamvm_term::Term::atom(atom);
         Self::error_with_code(value, 9)
+    }
+
+    /// `error:undef` with a synthesised top stack frame naming the missing
+    /// `M:F/Args` (or `M:F/Arity`).
+    ///
+    /// OTP's `call_error_handler` routes a missing dispatch through
+    /// `error_handler:undefined_function/3`, whose stacktrace starts with
+    /// `{Module, Function, Args, []}` for the MFA the runtime failed to
+    /// resolve. Several OTP call sites (`logger_server:call_h`,
+    /// `gen_server` terminate paths) match `[{Mod, Fun, Args, _} | _]`
+    /// against undef stacks to distinguish "callback isn't exported" from
+    /// "callback genuinely crashed". DREAM raises undef directly from the
+    /// interpreter without going through `error_handler`, so the missing
+    /// MFA must be synthesised into the stacktrace explicitly.
+    ///
+    /// `m`/`f`/`args_or_arity` go into the top frame as
+    /// `{m, f, args_or_arity, []}`. Pass the args LIST when known (apply
+    /// path); pass the arity integer otherwise (direct dispatch path).
+    pub fn undef_with_mfa_no_interner(
+        m: dreamvm_term::Term,
+        f: dreamvm_term::Term,
+        args_or_arity: dreamvm_term::Term,
+    ) -> Self {
+        let mut exc = Self::undef_no_interner();
+        exc.synthetic_top_frame = Some(Box::new((m, f, args_or_arity)));
+        exc
     }
 
     /// `error:timeout_value` -- a `receive ... after T` had an invalid `T`.
@@ -446,6 +495,7 @@ impl Exception {
             value,
             stack_trace: crate::stack_trace::StackTrace::empty(),
             top_frame_args: None,
+            synthetic_top_frame: None,
         }
     }
 
@@ -523,6 +573,7 @@ impl Exception {
             value,
             stack_trace: crate::stack_trace::StackTrace::empty(),
             top_frame_args: None,
+            synthetic_top_frame: None,
         }
     }
 
@@ -560,6 +611,7 @@ impl Exception {
             value: reason,
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
+            synthetic_top_frame: None,
         }
     }
 
@@ -588,6 +640,7 @@ impl Exception {
             value: reason,
             stack_trace: StackTrace::empty(),
             top_frame_args: Some(Box::new(args)),
+            synthetic_top_frame: None,
         }
     }
 
@@ -603,6 +656,7 @@ impl Exception {
             value: reason,
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
+            synthetic_top_frame: None,
         }
     }
 
@@ -620,6 +674,7 @@ impl Exception {
             value,
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
+            synthetic_top_frame: None,
         }
     }
 

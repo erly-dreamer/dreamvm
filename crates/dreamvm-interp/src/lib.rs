@@ -3630,22 +3630,31 @@ fn dispatch_loop<P: SchedulingPolicy>(
     // Like `raise_exc!`, the undef arm may expand to `continue`, so this is only
     // usable inside the dispatch loop body.
     macro_rules! signal_autoload {
-        ($site:expr, $target:expr, $function:expr, $arity:expr, $can:expr) => {{
-            let target_module = $target;
+        ($site:expr, $target:expr, $function:expr, $arity:expr, $args_or_arity:expr, $can:expr) => {{
+            let target_module: AtomIndex = $target;
+            let function_atom: AtomIndex = $function;
+            let function_name: &str = function_atom.atom().as_str();
             if !$can || process.autoload_already_failed(&target_module) {
                 trace_dispatch(
                     $site,
                     target_module.atom().as_str(),
-                    $function,
+                    function_name,
                     $arity,
                     DispatchOutcome::Undef,
                 );
-                raise_exc!(Exception::undef_no_interner());
+                // Synthesise the missing-MFA top frame so callers
+                // pattern-matching on undef stacktraces (call_h,
+                // gen_server terminate paths) match correctly.
+                raise_exc!(Exception::undef_with_mfa_no_interner(
+                    Term(Repr::Atom(target_module.clone())),
+                    Term(Repr::Atom(function_atom.clone())),
+                    $args_or_arity,
+                ));
             }
             trace_dispatch(
                 $site,
                 target_module.atom().as_str(),
-                $function,
+                function_name,
                 $arity,
                 DispatchOutcome::Autoload,
             );
@@ -4204,8 +4213,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         signal_autoload!(
                             "CallExtApply3",
                             m_idx.clone(),
-                            &target_fun_name,
+                            f_idx.clone(),
                             eff_arity,
+                            apply_a.clone(),
                             can_autoload
                         );
                     }
@@ -4307,7 +4317,16 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             false
                         };
                         if !dispatched {
-                            raise_exc!(Exception::undef_no_interner());
+                            // Synthesise the missing-MFA top frame so callers
+                            // pattern-matching on undef stacktraces (call_h,
+                            // gen_server terminate paths) can detect the
+                            // unexported callback. apply_a is the original
+                            // args list term, used directly as the args slot.
+                            raise_exc!(Exception::undef_with_mfa_no_interner(
+                                apply_m.clone(),
+                                apply_f.clone(),
+                                apply_a.clone(),
+                            ));
                         }
                     }
                 } else if module_name == "application_controller"
@@ -4707,11 +4726,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // the export table pointer. DREAM's IP is module-local
                                     // so cross-module calls need an explicit save/restore.
                                     //
-                                    // Clone the target module atom up front (owned), so the
-                                    // D1b auto-load fallback below does not borrow `dest`
-                                    // (which is tied to `cur_module`) across the
-                                    // `cur_module` reassignment in the dispatched branch.
+                                    // Clone the target module + function atoms up front (owned),
+                                    // so the D1b auto-load fallback and the undef-with-MFA
+                                    // synthesis below do not borrow `dest` (which is tied to
+                                    // `cur_module`) across the `cur_module` reassignment in
+                                    // the dispatched branch.
                                     let target_module = dest.module.clone();
+                                    let target_function = dest.function.clone();
                                     let module_present = ctx
                                         .module_table
                                         .as_ref()
@@ -4774,9 +4795,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         if !module_present {
                                             signal_autoload!(
                                                 "CallExt",
-                                                target_module,
-                                                func_name,
+                                                target_module.clone(),
+                                                target_function.clone(),
                                                 dest_arity,
+                                                Term(Repr::Int(dest_arity as i64)),
                                                 ctx.code_server.is_some()
                                             );
                                         }
@@ -4787,7 +4809,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             dest_arity,
                                             DispatchOutcome::Undef,
                                         );
-                                        raise_exc!(Exception::undef_no_interner());
+                                        raise_exc!(Exception::undef_with_mfa_no_interner(
+                                            Term(Repr::Atom(target_module)),
+                                            Term(Repr::Atom(target_function)),
+                                            Term(Repr::Int(dest_arity as i64)),
+                                        ));
                                     }
                                 }
                             } else {
@@ -4803,6 +4829,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // the outer match arm above; this branch only
                                 // handles cross-module user code.
                                 let target_module = dest.module.clone();
+                                let target_function = dest.function.clone();
                                 let module_present = process
                                     .module_table
                                     .as_ref()
@@ -4861,9 +4888,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     if !module_present {
                                         signal_autoload!(
                                             "CallExt",
-                                            target_module,
-                                            func_name,
+                                            target_module.clone(),
+                                            target_function.clone(),
                                             dest_arity,
+                                            Term(Repr::Int(dest_arity as i64)),
                                             false
                                         );
                                     }
@@ -4874,7 +4902,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         dest_arity,
                                         DispatchOutcome::Undef,
                                     );
-                                    raise_exc!(Exception::undef_no_interner());
+                                    raise_exc!(Exception::undef_with_mfa_no_interner(
+                                        Term(Repr::Atom(target_module)),
+                                        Term(Repr::Atom(target_function)),
+                                        Term(Repr::Int(dest_arity as i64)),
+                                    ));
                                 }
                             }
                         }
@@ -5164,8 +5196,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         signal_autoload!(
                             "CallExtOnlyApply3",
                             m_idx.clone(),
-                            &target_fun_name,
+                            f_idx.clone(),
                             eff_arity,
+                            apply_a.clone(),
                             can_autoload
                         );
                     }
@@ -5280,7 +5313,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             false
                         };
                         if !dispatched {
-                            raise_exc!(Exception::undef_no_interner());
+                            // Synthesise the missing-MFA top frame -- see the
+                            // call-path arm for the rationale (`call_h` etc).
+                            raise_exc!(Exception::undef_with_mfa_no_interner(
+                                apply_m.clone(),
+                                apply_f.clone(),
+                                apply_a.clone(),
+                            ));
                         }
                     }
                 } else if module_name == "application_controller"
@@ -5687,6 +5726,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // Clone the target atom up front -- see the non-tail
                                     // CallExt arm for the borrow rationale (D1b).
                                     let target_module = dest.module.clone();
+                                    let target_function = dest.function.clone();
                                     let module_present = ctx
                                         .module_table
                                         .as_ref()
@@ -5738,9 +5778,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         if !module_present {
                                             signal_autoload!(
                                                 "CallExtOnly",
-                                                target_module,
-                                                func_name,
+                                                target_module.clone(),
+                                                target_function.clone(),
                                                 dest_arity,
+                                                Term(Repr::Int(dest_arity as i64)),
                                                 ctx.code_server.is_some()
                                             );
                                         }
@@ -5751,7 +5792,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             dest_arity,
                                             DispatchOutcome::Undef,
                                         );
-                                        raise_exc!(Exception::undef_no_interner());
+                                        raise_exc!(Exception::undef_with_mfa_no_interner(
+                                            Term(Repr::Atom(target_module)),
+                                            Term(Repr::Atom(target_function)),
+                                            Term(Repr::Int(dest_arity as i64)),
+                                        ));
                                     }
                                 }
                             } else {
@@ -5760,6 +5805,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 // for cross-module tail dispatch so a fun body
                                 // can tail-call user code in another module.
                                 let target_module = dest.module.clone();
+                                let target_function = dest.function.clone();
                                 let module_present = process
                                     .module_table
                                     .as_ref()
@@ -5810,9 +5856,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     if !module_present {
                                         signal_autoload!(
                                             "CallExtOnly",
-                                            target_module,
-                                            func_name,
+                                            target_module.clone(),
+                                            target_function.clone(),
                                             dest_arity,
+                                            Term(Repr::Int(dest_arity as i64)),
                                             false
                                         );
                                     }
@@ -5823,7 +5870,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                         dest_arity,
                                         DispatchOutcome::Undef,
                                     );
-                                    raise_exc!(Exception::undef_no_interner());
+                                    raise_exc!(Exception::undef_with_mfa_no_interner(
+                                        Term(Repr::Atom(target_module)),
+                                        Term(Repr::Atom(target_function)),
+                                        Term(Repr::Int(dest_arity as i64)),
+                                    ));
                                 }
                             }
                         }
@@ -7472,15 +7523,20 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     *arity,
                                     DispatchOutcome::Undef,
                                 );
-                                raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                                raise_exc!(dreamvm_error::Exception::undef_with_mfa_no_interner(
+                                    Term(Repr::Atom(mod_idx.clone())),
+                                    Term(Repr::Atom(fun_idx.clone())),
+                                    Term(Repr::Int(*arity as i64)),
+                                ));
                             }
                         }
                     } else if let Some(ctx) = proc_ctx.as_ref() {
                         signal_autoload!(
                             "Apply",
                             mod_idx.clone(),
-                            &fun_name_str,
+                            fun_idx.clone(),
                             *arity,
+                            Term(Repr::Int(*arity as i64)),
                             ctx.code_server.is_some()
                         );
                     } else {
@@ -7493,7 +7549,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             *arity,
                             DispatchOutcome::Undef,
                         );
-                        raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                        raise_exc!(dreamvm_error::Exception::undef_with_mfa_no_interner(
+                            Term(Repr::Atom(mod_idx.clone())),
+                            Term(Repr::Atom(fun_idx.clone())),
+                            Term(Repr::Int(*arity as i64)),
+                        ));
                     }
                 }
             }
@@ -7558,8 +7618,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     signal_autoload!(
                         "ApplyLast",
                         mod_idx.clone(),
-                        &fun_name_str,
+                        fun_idx.clone(),
                         *arity,
+                        Term(Repr::Int(*arity as i64)),
                         can_autoload
                     );
                 }
@@ -7659,7 +7720,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 *arity,
                                 DispatchOutcome::Undef,
                             );
-                            raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                            raise_exc!(dreamvm_error::Exception::undef_with_mfa_no_interner(
+                                Term(Repr::Atom(mod_idx.clone())),
+                                Term(Repr::Atom(fun_idx.clone())),
+                                Term(Repr::Int(*arity as i64)),
+                            ));
                         }
                     }
                 } else {
@@ -7672,7 +7737,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         *arity,
                         DispatchOutcome::Undef,
                     );
-                    raise_exc!(dreamvm_error::Exception::undef_no_interner());
+                    raise_exc!(dreamvm_error::Exception::undef_with_mfa_no_interner(
+                        Term(Repr::Atom(mod_idx.clone())),
+                        Term(Repr::Atom(fun_idx.clone())),
+                        Term(Repr::Int(*arity as i64)),
+                    ));
                 }
             }
 
@@ -8190,6 +8259,7 @@ fn build_stacktrace_term(
     cur_ip: usize,
     call_stack: &[ReturnFrame],
     top_frame_args: Option<&Term>,
+    synthetic_top_frame: Option<&(Term, Term, Term)>,
 ) -> Term {
     let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
     let mut frames: Vec<Term> = Vec::with_capacity(cap);
@@ -8219,7 +8289,27 @@ fn build_stacktrace_term(
             }
         };
 
-    // Innermost frame: the raise site. error/2 supplies the arglist here.
+    // Synthesised top frame: only set for `error:undef` raised from a
+    // missing-dispatch path. OTP's `call_error_handler` routes such a
+    // dispatch through `error_handler:undefined_function/3`, whose
+    // stacktrace starts with `{M, F, Args, []}` for the MFA the runtime
+    // failed to resolve. DREAM raises undef directly, so the synthesised
+    // frame is carried on the exception (`synthetic_top_frame`) and
+    // prepended here. Callers like `logger_server:call_h` match on
+    // `[{Mod, Fun, Args, _} | _]` to detect "callback isn't exported"
+    // versus "callback genuinely crashed".
+    if let Some((m, f, args_or_arity)) = synthetic_top_frame {
+        frames.push(Term(Repr::Tuple(vec![
+            m.clone(),
+            f.clone(),
+            args_or_arity.clone(),
+            Term(Repr::Nil),
+        ])));
+    }
+
+    // Raise-site frame. error/2 supplies the arglist here. When a
+    // `synthetic_top_frame` is present, this is the SECOND frame (the
+    // actual code that triggered the failed dispatch).
     push_frame(cur_module, cur_ip, top_frame_args, &mut frames);
 
     // Walk the call stack from top (most recent caller) to bottom.
@@ -8292,7 +8382,7 @@ fn process_info_self_exec_state(
             // {current_stacktrace, [{M,F,A,[]}, ...]}. The running ip is the
             // caller of process_info, which is exactly where OTP starts the
             // trace for the self case (it skips the process_info pc).
-            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None);
+            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None, None);
             Some(Term(Repr::Tuple(vec![key.clone(), trace])))
         }
         "current_function" | "current_location" => {
@@ -8426,6 +8516,7 @@ fn raise_exception<P: SchedulingPolicy>(
             process.ip,
             &process.call_stack,
             exc.top_frame_args.as_deref(),
+            exc.synthetic_top_frame.as_deref(),
         );
 
         // Unwind the call stack to the depth it was at the catch/try entry.
@@ -9831,7 +9922,7 @@ mod tests {
             })
             .collect();
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, None);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None);
 
         // Count list elements.
         let mut count = 0usize;
@@ -9902,7 +9993,7 @@ mod tests {
             Term(Repr::Cons(Box::new((Term::from(2i64), Term(Repr::Nil))))),
         ))));
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list));
+        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None);
 
         // Innermost (head) frame must carry the Args LIST as its 3rd element,
         // not the integer arity 2.
@@ -11699,6 +11790,56 @@ mod tests {
                 "innermost frame's function must be crash_capture_stack"
             ),
             other => panic!("expected function atom, got {other:?}"),
+        }
+    }
+
+    // undef_capture_stack/0: `try apply(nonexistent, missing_fn, [arg])
+    // catch C:R:S -> {C,R,S} end` -- exercises undef raised from a missing
+    // dispatch. OTP synthesises a top frame `{nonexistent, missing_fn,
+    // [arg], _}` so callers like `logger_server:call_h` can pattern-match
+    // `[{Module, Function, Args, _} | _]` against the undef stack to
+    // detect "undefined callback" vs "callback genuinely crashed".
+    //
+    // This test pins DREAM's BEAM-compat on that synthesised top frame.
+    #[test]
+    fn fixture_undef_capture_stack_synthesises_missing_mfa_top_frame() {
+        let result = run_fixture("try_catch_test", "undef_capture_stack", &[]).unwrap();
+        let elems = match &result.0 {
+            Repr::Tuple(e) if e.len() == 3 => e,
+            other => panic!("expected 3-tuple {{C, R, S}}, got {other:?}"),
+        };
+        match &elems[0].0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be 'error'"),
+            other => panic!("expected class atom 'error', got {other:?}"),
+        }
+        match &elems[1].0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "undef", "reason must be 'undef'"),
+            other => panic!("expected reason atom 'undef', got {other:?}"),
+        }
+        let head = match &elems[2].0 {
+            Repr::Cons(pair) => &pair.0,
+            Repr::Nil => panic!("undef stack should not be empty"),
+            other => panic!("expected stack to be a cons list, got {other:?}"),
+        };
+        let frame = match &head.0 {
+            Repr::Tuple(t) if t.len() == 4 => t,
+            other => panic!("expected top frame as {{M,F,A,Loc}}, got {other:?}"),
+        };
+        match &frame[0].0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "nonexistent",
+                "top frame's module must be the missing-MFA module 'nonexistent', got {a:?}"
+            ),
+            other => panic!("expected module atom 'nonexistent', got {other:?}"),
+        }
+        match &frame[1].0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "missing_fn",
+                "top frame's function must be the missing-MFA function 'missing_fn', got {a:?}"
+            ),
+            other => panic!("expected function atom 'missing_fn', got {other:?}"),
         }
     }
 

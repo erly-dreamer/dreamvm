@@ -1,5 +1,6 @@
 -module(try_catch_test).
--export([safe_divide/2, catch_throw/1, try_error/1, crash_capture_stack/0]).
+-export([safe_divide/2, catch_throw/1, try_error/1, crash_capture_stack/0,
+         undef_capture_stack/0]).
 
 %% safe_divide/2: uses try/catch to return {ok, Q} or {error, badarith}.
 %% Exercises the try/try_case/try_end opcode family.
@@ -31,6 +32,23 @@ try_error(Reason) ->
 %% assert that `S` is a non-empty list naming this function's MFA.
 crash_capture_stack() ->
     try erlang:error(boom) of
+        _ -> ok
+    catch
+        C:R:S -> {C, R, S}
+    end.
+
+%% undef_capture_stack/0: invokes a non-existent function via apply/3
+%% and captures the resulting `error:undef`'s stacktrace.
+%%
+%% OTP synthesises a phantom frame for the missing MFA as the top frame
+%% (via call_error_handler -> error_handler:undefined_function/3 's stack);
+%% the standard OTP discipline of pattern-matching on `[{Module,Function,
+%% Args,_}|_]` against undef stacktraces (logger_server:call_h, gen_server's
+%% terminate paths, etc.) relies on that frame existing. Returns
+%% `{C, R, S}` so a test can assert the top frame is `{nonexistent,
+%% missing_fn, [arg], _}`.
+undef_capture_stack() ->
+    try apply(nonexistent, missing_fn, [arg]) of
         _ -> ok
     catch
         C:R:S -> {C, R, S}

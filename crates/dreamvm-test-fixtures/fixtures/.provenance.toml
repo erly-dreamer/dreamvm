@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "28.3"
-generated_at = "2026-06-01T11:26:36Z"
-git_commit   = "f26103ebde55f12d860ac3445935df0a20f2976c"
+generated_at = "2026-06-01T11:30:16Z"
+git_commit   = "88e14874d93bec8bec509b177ea6328f45b39244"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -59,6 +59,6 @@ recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 select_arity_test = "761991ac806c14805fef8a977ff4faa722d0f34e257afd6746b81233a78cc6c9"
 trim_test = "299b18911d74a6176a94361d2a635ff6ed33b1fd7e4b174805a5fddd24992ee0"
-try_catch_test = "6b3e10cf78ef42397e3760602d5fa39f237c1a22eed8f0ee3b8bb2f396ff0e42"
+try_catch_test = "896530565da4ceed5c8897029f12ceea19753bc3eae9ee0e23924b0eb7bd19a5"
 update_record_test = "74036d6eb852861f1a48fa832e3af1ebdd2d0aff872584a5a386efb6fe7ea789"
 wait_timeout_test = "1e9801d2de6d4c70c3a5dfac929e5aeecf8d42ce9067d42b97f73e0ba4aa36bf"
