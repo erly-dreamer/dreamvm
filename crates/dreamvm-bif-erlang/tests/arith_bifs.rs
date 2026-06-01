@@ -340,3 +340,82 @@ fn rem_i64_min_by_negative_one_is_zero() {
     // avoid the intermediate i64 overflow, then demotes back to Int(0).
     assert_eq!(result, int(0));
 }
+
+// ---------------------------------------------------------------------------
+// erlang:trunc/1 -- truncate toward zero.
+//
+// Integers pass through (small and big); floats truncate to integer with
+// the input's sign; non-numbers raise badarg. Pinning each behaviour
+// independently because the surface is small but the dispatch wiring
+// (registry entry + shim) is easy to break silently.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trunc_small_int_passes_through() {
+    assert_eq!(call("trunc", 1, &[int(0)]).unwrap(), int(0));
+    assert_eq!(call("trunc", 1, &[int(5)]).unwrap(), int(5));
+    assert_eq!(call("trunc", 1, &[int(-7)]).unwrap(), int(-7));
+}
+
+#[test]
+fn trunc_bigint_passes_through() {
+    use dreamvm_term::Repr;
+    use num_bigint::BigInt as NumBigInt;
+
+    let big = Term::bigint(NumBigInt::from(i64::MAX) * NumBigInt::from(2u32));
+    let result = call("trunc", 1, std::slice::from_ref(&big)).unwrap();
+    assert_eq!(result, big);
+    assert!(matches!(result.0, Repr::BigInt(_)));
+}
+
+#[test]
+fn trunc_positive_float_truncates_toward_zero() {
+    assert_eq!(call("trunc", 1, &[float(3.0)]).unwrap(), int(3));
+    assert_eq!(call("trunc", 1, &[float(3.7)]).unwrap(), int(3));
+    assert_eq!(call("trunc", 1, &[float(3.999_999)]).unwrap(), int(3));
+}
+
+#[test]
+fn trunc_negative_float_truncates_toward_zero() {
+    // BEAM's trunc rounds toward zero, NOT toward negative infinity:
+    // trunc(-3.7) = -3, not -4. This is the difference between trunc and
+    // floor.
+    assert_eq!(call("trunc", 1, &[float(-3.0)]).unwrap(), int(-3));
+    assert_eq!(call("trunc", 1, &[float(-3.7)]).unwrap(), int(-3));
+    assert_eq!(call("trunc", 1, &[float(-0.5)]).unwrap(), int(0));
+}
+
+#[test]
+fn trunc_non_finite_float_raises_badarg() {
+    // OTP's double_to_integer asserts the input is finite; DREAM mirrors
+    // the contract by raising badarg rather than silently saturating.
+    let err = call("trunc", 1, &[float(f64::INFINITY)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    let err = call("trunc", 1, &[float(f64::NEG_INFINITY)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+    let err = call("trunc", 1, &[float(f64::NAN)]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+}
+
+#[test]
+fn trunc_non_number_raises_badarg() {
+    use erly_symbols::Atom;
+    // Atom argument -> badarg (NOT badarith; trunc/1 is in BIF_LIST and
+    // its C body raises BADARG on non-number, per erl_bif_misc.c trunc_1).
+    let atom = Term::atom(Atom::from_utf8(b"hello").unwrap());
+    let err = call("trunc", 1, &[atom]).unwrap_err();
+    assert_eq!(err.class, Class::Error);
+}
+
+#[test]
+fn trunc_large_float_promotes_to_bigint() {
+    use dreamvm_term::Repr;
+    // 2^60 fits i64 (i64::MAX ~ 9.22e18, 2^60 ~ 1.15e18). 2^70 doesn't,
+    // so trunc must promote to BigInt rather than saturate the `as i64`
+    // cast.
+    let result = call("trunc", 1, &[float(2.0_f64.powi(70))]).unwrap();
+    assert!(
+        matches!(result.0, Repr::BigInt(_)),
+        "trunc(2^70) must promote to BigInt; got {result:?}"
+    );
+}

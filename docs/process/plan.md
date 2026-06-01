@@ -96,47 +96,38 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 19 -- `erlang:trunc/1` missing BIF surfaces
-as `beam_lib.beam` autoload-to-undef.** With iter 18 closed
-(`init:get_argument/1` intercept lets `peer:supervision_child_spec/0`
-return `none`), the boot advances far further: `kernel_sup`
-starts logger, code_server, and a chain of supporting modules.
-Eventually the boot path calls `beam_lib:module_info/1` (likely
-from a code-loading helper inside `code:start_link/0` or
-`code_server`). The autoload finds `beam_lib.beam` but lowering
-bails on `unknown BIF erlang:trunc/1`, which leaves the function
-unresolved on re-run -- the canonical autoload-then-undef shape.
-The fix is the same as iter 14's bitwise-BIF batch: register
-`erlang:trunc/1` (and any other `erlang:*` numeric BIFs that the
-gap-sweep / probe surfaces alongside it) in the `bif-erlang`
-crate so `beam_lib.beam` lowers cleanly.
+**Phase 3 iteration 20 -- `bs_skip_bits2` IR-lowering gap blocks
+`beam_lib.beam` autoload.** iter 19 closed the `erlang:trunc/1`
+gap; the probe now advances further but lands on the next
+opcode beam_lib.beam needs: `bs_skip_bits2` (opcode 120, arity
+5). It is the legacy "skip N*Unit bits in a match context"
+opcode -- a `bs_match`-with-a-single-Skip-command equivalent
+that the OTP 28 compiler still emits standalone in some
+binary-decoding paths. The fix is the same shape as iter 17b:
+new IR variant + lowering arm + interp handler.
 
-**Definition of done:** register `erlang:trunc/1` (semantics:
-truncate a number towards zero, returning an integer; integers
-pass through unchanged; floats are truncated; `badarg` on
-non-numbers -- `erlang.erl:trunc/1` doc). Re-run the probe to
-confirm `beam_lib.beam` autoloads cleanly and the next boot
-blocker surfaces, then update *Now* to that surface.
+**Definition of done:** implement `bs_skip_bits2 {fail, ms, sz,
+unit, _flags}` (matches OTP's `i_bs_skip_bits2` -- advance the
+match context by `sz*unit` bits, branch to `fail` on shortfall).
+Confirm `beam_lib.beam` lowers cleanly and the next boot blocker
+surfaces.
 
 ## Last completed
 
-**Phase 3 iteration 18 -- `init:get_argument/1` intercept.**
-Wired a new `dispatch_init` helper alongside the existing
-`dispatch_application_controller` / `dispatch_code_bif`
-machinery. The default arm for `get_argument/1` returns the bare
-atom `error` -- the exact shape OTP's `init.erl:391-395` returns
-for a missing flag -- because DREAM has no command-line state
-plumbed through yet; when that surface lands, the same helper
-is the lookup point. The intercept fires at both `CallExt` and
-`CallExtOnly` dispatch sites; unmodelled `init:*` calls fall
-through to the regular module path so they surface as autoload
-+ undef (a louder signal than a wrong answer).
-
-Probe re-run: `peer:supervision_child_spec/0` now returns `none`
-cleanly; `kernel:init/1` advances past the peer child spec into
-the rest of the kernel supervision tree, through
-`logger:start_link`, `code:start_link`, and onward, surfacing
-the iter-19 blocker (`erlang:trunc/1` missing BIF, see *Now*).
+**Phase 3 iteration 19 -- `erlang:trunc/1` registered as a BIF.**
+Numeric conversion BIF (truncate toward zero, integer result):
+integers pass through (small and big), floats truncate with the
+input's sign (`trunc(-3.7) = -3` -- toward zero, not toward
+negative infinity, which is what `floor/1` would do), non-finite
+floats and non-numbers raise `badarg` (mirrors
+`erl_bif_misc.c:trunc_1`'s `double_to_integer` finite-assert).
+Out-of-`i64`-range floats route through `BigInt::from_f64` so a
+`2.0f64.powi(70)` truncate produces a BigInt instead of
+saturating an `as i64` cast. Wired in `bif-erlang::arith` and
+registered next to the bitwise family in `BIF_REGISTRY`; pinned
+in `bif_registry_wiring`. Probe advances past `beam_lib.beam`'s
+`bif1 erlang:trunc/1` reference into the next IR-lowering gap
+(`bs_skip_bits2`, see *Now*).
 
 ## Up next
 
@@ -209,13 +200,14 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iter 18 routed: `init:get_argument/1` intercept fires,
-boot advances by many steps before tripping on the iter-19
-surface (`erlang:trunc/1`). The intercept design generalises to
-the rest of the `init:*` surface; when a future iteration adds
-DREAM-side startup-flag plumbing the same helper picks up the
-real values. The `nif_start` opcode follow-on from iter 17 still
-parked -- prim_file.beam bodies never execute in DREAM's path.)
+(empty -- iter 19 routed: `erlang:trunc/1` lands in the BIF
+registry; boot advances to the next IR-lowering gap
+(`bs_skip_bits2`) on the same beam_lib.beam autoload. The
+empirical-loop pattern is holding: each iter closes one
+primitive and surfaces the next. Backlog still carries the
+`nif_start` opcode (iter 17 follow-on) and the `init:*` startup-
+flag plumbing (iter 18 follow-on) -- neither is load-bearing
+yet.)
 
 ## Open questions
 

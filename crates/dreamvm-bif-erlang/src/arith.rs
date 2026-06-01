@@ -282,3 +282,64 @@ pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// erlang:trunc/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:trunc/1` -- truncate a number toward zero, returning an integer.
+///
+/// Integers (both small and big) pass through unchanged. Floats are
+/// truncated: the fractional part is discarded, and the result is the
+/// integer representation of the remaining magnitude with the sign of
+/// the input. `trunc(3.7) -> 3`; `trunc(-3.7) -> -3`. Non-finite floats
+/// (`infinity`, `NaN`) -- which DREAM does not currently produce since
+/// the float arithmetic family raises `badarith` on non-finite results
+/// -- and any non-number argument raise `error:badarg`.
+///
+/// `trunc/1` is allowed in guard tests; the BEAM compiler emits it via
+/// `gc_bif1` (opcode 124) when used in a guard context, and as an
+/// external call (opcode 70 / 124) at the body level. Both surfaces
+/// reach the same `_inner` body through the BIF table.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_misc.c` `trunc_1` -- small int
+/// returns the arg, big int returns the arg, float is converted via
+/// `double_to_integer` (which itself truncates toward zero by feeding
+/// `f.fd` through `dsave_qd` then keeping the integer part), and any
+/// other type raises `BADARG`. The C path also folds in a bignum-overflow
+/// check; DREAM's `Term::bigint_or_int` plus `f64::trunc`-via-`as i64`
+/// avoids the explicit check by routing values past `i64::MAX` through
+/// the BigInt construction path.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "trunc", arity = 1, cost = 2)]
+pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
+    match &a.0 {
+        // Integers (small and big) pass through.
+        Repr::Int(_) | Repr::BigInt(_) => Ok(a),
+        Repr::Float(f) => {
+            if !f.is_finite() {
+                // OTP's double_to_integer asserts finite; the caller must
+                // never reach here with a non-finite float because the
+                // float-arith family raises badarith first. Mirror that
+                // contract: a non-finite arg is a badarg, not a silent
+                // overflow.
+                return Err(Exception::badarg_no_interner());
+            }
+            let truncated = f.trunc();
+            // Stay in i64 if it fits; otherwise promote via BigInt so we
+            // never silently saturate on an `as i64` cast of an out-of-
+            // range float (which is undefined in older Rust and clamps
+            // in newer versions -- either way wrong).
+            if truncated >= i64::MIN as f64 && truncated <= i64::MAX as f64 {
+                Ok(Term::from(truncated as i64))
+            } else {
+                // `from_f64` returns None for NaN / Infinity; we already
+                // ruled those out via the is_finite check above, so a None
+                // here is a contract violation.
+                let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(truncated)
+                    .ok_or_else(Exception::badarg_no_interner)?;
+                Ok(Term::bigint_or_int(big))
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}

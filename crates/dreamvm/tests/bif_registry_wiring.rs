@@ -66,3 +66,13 @@ fn iter_16_prim_file_read_file_info_arities_are_registered() {
     assert_resolves(&t, "prim_file", "read_file_info", 1);
     assert_resolves(&t, "prim_file", "read_file_info", 2);
 }
+
+#[test]
+fn iter_19_erlang_trunc_bif_is_registered() {
+    // beam_lib.beam (autoloaded during kernel boot's code_server start)
+    // emits a `bif1 erlang:trunc/1` call; without this entry the IR
+    // lowerer raises "unknown BIF erlang:trunc/1" and beam_lib.beam fails
+    // to lower, which then surfaces as autoload-then-undef during boot.
+    let t = table();
+    assert_resolves(&t, "erlang", "trunc", 1);
+}

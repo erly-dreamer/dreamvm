@@ -24,6 +24,7 @@ use erly_symbols::Atom;
 
 use crate::arith::{
     ARITH_COST, bif_add_inner, bif_div_inner, bif_mul_inner, bif_rem_inner, bif_sub_inner,
+    bif_trunc_inner,
 };
 use crate::bitwise::{
     BITWISE_COST, bif_band_inner, bif_bnot_inner, bif_bor_inner, bif_bsl_inner, bif_bsr_inner,
@@ -136,6 +137,11 @@ fn shim_bxor(args: &[Term]) -> Result<Term, Exception> {
 fn shim_bnot(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_bnot_inner(args[0].clone())
+}
+
+fn shim_trunc(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_trunc_inner(args[0].clone())
 }
 
 fn shim_bsl(args: &[Term]) -> Result<Term, Exception> {
@@ -796,6 +802,17 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: BITWISE_COST,
         func: shim_bsr,
+    },
+    // --- Numeric conversion (cost shared with arithmetic family) ---
+    // erlang:trunc/1 -- truncate a number toward zero, returning an integer.
+    // Used by beam_lib's binary-decoding path and various OTP modules; iter
+    // 19 surface (gap was holding up beam_lib.beam autoload).
+    BifEntry {
+        module: "erlang",
+        function: "trunc",
+        arity: 1,
+        cost: ARITH_COST,
+        func: shim_trunc,
     },
     // --- Comparison (cost = 1) ---
     BifEntry {
