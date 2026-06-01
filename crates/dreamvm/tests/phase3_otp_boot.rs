@@ -92,16 +92,21 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// running afterwards. Until the empirical loop reaches its goal, this panics
 /// with the current iteration's surface in the message.
 ///
-/// **Iteration 1 surface (current):** the apply returns normally but the
-/// process result is `{error, {kernel, {no_app_resource, kernel}}}` -- DREAM's
-/// `application_controller:load_application/1` Rust intercept short-circuits
-/// bare-atom args (no in-line resource) with `{error, {no_app_resource, X}}`
-/// (`dreamvm-interp/src/lib.rs::handle_load_application`), so
-/// `application:ensure_all_started/1`'s `ensure_loaded` step never reads
-/// `<otp_root>/lib/kernel-*/ebin/kernel.app` off disk. Phase 1's file BIFs
-/// (`prim_file:read_file` / `erl_prim_loader:read_file`) are in place; the
-/// next iteration wires the intercept to consult the `.app` resource from the
-/// code path and pass the parsed keys to `ApplicationController::load`.
+/// **Iteration 2 surface (current):** the apply crashes with
+/// `{badmatch, undefined}`. `application:ensure_all_started/1`'s
+/// `enqueue_or_start_app` pattern-matches
+/// `{ok, OptionalApps} = application_controller:get_key(Name, optional_applications)`
+/// (`~/github/erlang/otp/lib/kernel/src/application.erl:403`); DREAM's
+/// `dispatch_application_controller("get_key", 2)` intercept routes through
+/// `ApplicationController::get_key` (`dreamvm-application/src/controller.rs:642`)
+/// which only recognises `description / vsn / applications / mod / env` --
+/// `optional_applications` falls into the `_ => None` arm, the wrapper turns
+/// `None` into the `undefined` atom, and the BEAM-side `{ok, _}` destructure
+/// raises `{badmatch, undefined}`. Next iteration: extend `AppKeys` with the
+/// `optional_applications: Vec<String>` field, wire it through
+/// `dreamvm-config::app_to_keys`, and add the matching arm to
+/// `ApplicationController::get_key` (`{ok, []}` for kernel since its
+/// `.app` carries no entry).
 #[test]
 #[ignore = "phase3 empirical-loop probe: pass --ignored to iterate"]
 fn phase3_application_ensure_all_started_kernel() {
@@ -131,10 +136,20 @@ fn phase3_application_ensure_all_started_kernel() {
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {
-        // The apply *crashed* -- a different surface than the iteration-1
-        // pass-through error term. Re-run with `DREAMVM_TRACE_DISPATCH=1` for
-        // the precise `undef` / shadow site emitted to stderr.
-        panic!("phase3 probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}");
+        // The apply crashed. Re-run with `DREAMVM_TRACE_DISPATCH=1` for the
+        // precise `undef` / shadow site emitted to stderr.
+        //
+        // Current iteration 2 surface: `{badmatch, undefined}` from
+        // `application:ensure_all_started/1`'s `enqueue_or_start_app` doing
+        // `{ok, OptionalApps} = get_key(Name, optional_applications)` --
+        // `ApplicationController::get_key` doesn't recognise the
+        // `optional_applications` key, so the BIF returns `undefined` and the
+        // BEAM-side destructure raises. Next iteration: extend `AppKeys` +
+        // wire `optional_applications` through `get_key`.
+        panic!(
+            "phase3 probe: apply crashed (iteration 2 surface; \
+             run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}"
+        );
     }
 
     // The apply returning normally is necessary but not sufficient: the body
@@ -145,11 +160,8 @@ fn phase3_application_ensure_all_started_kernel() {
     assert!(
         ctrl.is_running("kernel"),
         "phase3 probe: apply returned normally but kernel is NOT running. \
-         Current iteration surface: `application_controller:load_application(atom, [])` \
-         in `dreamvm-interp/src/lib.rs::handle_load_application` short-circuits the \
-         bare-atom case with `{{error, {{no_app_resource, X}}}}`, so \
-         `application:ensure_all_started/1`'s `ensure_loaded` step never reads \
-         `kernel.app` from the code path. Next iteration: wire disk-based .app \
-         resource resolution into the intercept (Phase 1 file BIFs are in place)."
+         Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace to \
+         name the new iteration surface; update the probe's panic / iteration \
+         comments to match."
     );
 }

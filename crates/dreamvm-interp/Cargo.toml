@@ -18,6 +18,12 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # and `application_controller:*` interceptions). Same layer (7); same-layer
 # DAG (code-server does not depend on interp, so no cycle).
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+# Phase 3 disk-based .app loading: the application_controller:load_application
+# intercept needs to resolve a bare-atom name to an on-disk `<name>.app`,
+# parse it, and project it into AppKeys. dreamvm-config already pulls in
+# erly-app-resource + dreamvm-etf for the seed-env path; same-layer DAG edge
+# (both layer 7; config does not depend on interp -- no cycle).
+dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-ir = { path = "../dreamvm-ir" }

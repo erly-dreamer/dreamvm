@@ -37,12 +37,12 @@
 //!
 //! The net order is therefore `set_env > sys.config > .app env`, matching OTP.
 
-use dreamvm_application::ApplicationController;
+use dreamvm_application::{AppCallback, AppKeys, ApplicationController};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream;
 use dreamvm_ets::EtsRegistry;
 use dreamvm_term::{AtomIndex, Repr, Term};
-use erly_app_resource::App;
+use erly_app_resource::{App, Vsn};
 use erly_config::SysConfig;
 
 /// Error converting a parsed config value into a DREAM term while seeding.
@@ -53,6 +53,87 @@ pub enum SeedError {
     /// appear in a config file but is structurally rejected by the codec).
     #[error("failed to convert config value to a DREAM term: {0}")]
     TermConversion(#[from] dreamvm_etf::EtfError),
+}
+
+/// Error parsing a `.app` resource off disk into [`AppKeys`].
+#[derive(Debug, thiserror::Error)]
+pub enum LoadAppError {
+    /// `erly-app-resource` failed to parse the source bytes (not a
+    /// well-formed `{application, Name, Properties}.` term).
+    #[error("parse: {0}")]
+    Parse(#[from] erly_app_resource::AppResourceError),
+    /// A `mod`-callback `StartArgs` or an `env` value did not convert to
+    /// a DREAM term.
+    #[error("term conversion: {0}")]
+    Term(#[from] dreamvm_etf::EtfError),
+}
+
+/// Parse an OTP `.app` / `.app.src` source byte stream and project it into the
+/// controller-shaped [`AppKeys`].
+///
+/// Returns `(Name, AppKeys)` so the caller can pass both straight into
+/// [`ApplicationController::load`]. The keys cover the boot-path-relevant
+/// subset (`vsn`, `description`, `applications` deps, `mod` callback, `env`);
+/// other properties are ignored at v0.5 per [`AppKeys`]'s scope doc.
+///
+/// `Vsn::Literal` is mapped to `Some(s)`; the rebar3 directive forms
+/// ([`Vsn::Vcs`] / [`Vsn::Cmd`] / [`Vsn::File`] / [`Vsn::VcsTagged`]) yield
+/// `None` -- OTP's `.app` files (the boot-path consumers) always carry literal
+/// strings; directive forms appear only in `.app.src` sources tools resolve at
+/// build time.
+///
+/// OTP source: `application_controller.erl::make_appl_i/1` parses the same
+/// 3-tuple shape; this is the equivalent end-to-end for the DREAM
+/// `application_controller:load_application/1` intercept's disk path.
+pub fn load_app_keys_from_source(
+    bytes: &[u8],
+    atoms: &AtomTable,
+) -> Result<(String, AppKeys), LoadAppError> {
+    let app = erly_app_resource::from_source_bytes(bytes)?;
+    let name = app.name.as_str().to_string();
+    let keys = app_to_keys(&app, atoms)?;
+    Ok((name, keys))
+}
+
+/// Project a parsed [`App`] resource into the controller-shaped [`AppKeys`].
+///
+/// Public alongside [`load_app_keys_from_source`] for callers that already
+/// have a parsed [`App`] (e.g. via [`erly_app_resource::from_term`] from an
+/// ETF source rather than text).
+pub fn app_to_keys(app: &App, atoms: &AtomTable) -> Result<AppKeys, LoadAppError> {
+    let vsn = match &app.vsn {
+        Some(Vsn::Literal(s)) => Some(s.clone()),
+        Some(Vsn::Vcs(_) | Vsn::Cmd(_) | Vsn::File(_) | Vsn::VcsTagged { .. }) | None => None,
+    };
+    let dependencies = app
+        .applications
+        .iter()
+        .map(|a| a.as_str().to_string())
+        .collect();
+    let callback = match &app.mod_callback {
+        Some(mc) => {
+            let module = intern(atoms, mc.module.as_str());
+            let start_args = etf_to_dream(&mc.args, atoms)?;
+            Some(AppCallback { module, start_args })
+        }
+        None => None,
+    };
+    let env = app
+        .env
+        .iter()
+        .map(|(k, v)| {
+            let k_term = atom_term(atoms, k.as_str());
+            let v_term = etf_to_dream(v, atoms)?;
+            Ok::<(Term, Term), LoadAppError>((k_term, v_term))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AppKeys {
+        vsn,
+        description: app.description.clone(),
+        callback,
+        dependencies,
+        env,
+    })
 }
 
 /// Seed an application's `.app` env section into `ac_tab` (precedence rung 1).

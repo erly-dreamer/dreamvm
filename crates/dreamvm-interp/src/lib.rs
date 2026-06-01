@@ -1281,11 +1281,13 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
 
 /// `application_controller:load_application/1` (B1).
 ///
-/// Accepts the OTP `.app` resource term `{application, Name, Keys}` (the shape
-/// `application:load/1` passes through after reading the `.app` file) or a bare
-/// `Name` atom for an application whose keys were pre-registered out of band.
-/// OTP `application_controller.erl` `load_application` -> `make_appl` parses
-/// the same `{application, Name, Opts}` shape.
+/// Accepts the OTP `.app` resource term `{application, Name, Keys}` (the
+/// shape `application:load/1` passes through when the caller has already
+/// read the file) **or** a bare `Name` atom, which is resolved to
+/// `<Name>.app` on the runtime code path (D1b), read off disk, and parsed
+/// via `dreamvm_config::load_app_keys_from_source` -- the standard OTP
+/// disk-resolution path. OTP `application_controller.erl` `load_application`
+/// -> `make_appl` parses the same `{application, Name, Opts}` shape.
 fn handle_load_application(ctx: &mut ProcessBifCtx<'_>, arg: &Term) -> Result<Term, Exception> {
     let ok = Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"));
     let already = |name: &str| {
@@ -1298,22 +1300,10 @@ fn handle_load_application(ctx: &mut ProcessBifCtx<'_>, arg: &Term) -> Result<Te
 
     let (name, keys) = match parse_app_resource(arg) {
         Some(parsed) => parsed,
-        None => {
-            // Bare atom name with no resource handed in -> not loadable here.
-            // OTP would read the .app file (dreamvm-code-server / D1 territory);
-            // B1 surfaces a structured error rather than fabricating keys.
-            let nm = match atom_name_of(arg) {
-                Some(n) => n,
-                None => return Err(Exception::badarg_no_interner()),
-            };
-            return Ok(Term(Repr::Tuple(vec![
-                Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom")),
-                Term(Repr::Tuple(vec![
-                    Term::atom(erly_symbols::Atom::from_utf8(b"no_app_resource").expect("atom")),
-                    Term::atom(erly_symbols::Atom::from_utf8(nm.as_bytes()).expect("atom")),
-                ])),
-            ])));
-        }
+        None => match resolve_app_from_code_path(ctx, arg) {
+            Ok(parsed) => parsed,
+            Err(err_term) => return Ok(err_term),
+        },
     };
 
     let Some(ets) = ctx.ets_registry.as_deref_mut() else {
@@ -1322,6 +1312,55 @@ fn handle_load_application(ctx: &mut ProcessBifCtx<'_>, arg: &Term) -> Result<Te
     let ctrl = ctx.application.as_mut().expect("controller present");
     let newly = ctrl.load(&name, keys, ets, ctx.atom_table);
     if newly { Ok(ok) } else { Ok(already(&name)) }
+}
+
+/// Resolve a bare-atom `application:load(Name)` to `(Name, AppKeys)` by walking
+/// the runtime code path (D1b) for `<Name>.app`, reading the source, and
+/// projecting the parsed [`erly_app_resource::App`] into [`dreamvm_application::AppKeys`].
+///
+/// Returns the structured OTP error term `{error, {Reason, Name}}` -- the same
+/// shape `application:load/1` would observe from OTP's `application_controller`
+/// for each failure mode -- on:
+/// - **`no_app_resource`**: the bare atom isn't actually an atom; the code
+///   path is not threaded into the context (a test setup with no code server);
+///   `<Name>.app` is not on the code path; the source bytes do not parse or
+///   the term conversion fails (a malformed `.app`).
+/// - **`file_error`**: `<Name>.app` was on the code path but `std::fs::read`
+///   failed (permissions / I/O fault), so the controller can distinguish a
+///   missing file from a found-but-unreadable one.
+fn resolve_app_from_code_path(
+    ctx: &ProcessBifCtx<'_>,
+    arg: &Term,
+) -> Result<(String, dreamvm_application::AppKeys), Term> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let err = |reason: &str, name: &str| {
+        Term(Repr::Tuple(vec![
+            atom("error"),
+            Term(Repr::Tuple(vec![atom(reason), atom(name)])),
+        ]))
+    };
+
+    let nm = atom_name_of(arg).ok_or_else(|| err("no_app_resource", ""))?;
+
+    // No code path threaded in (unit-test paths without a code server): the
+    // intercept cannot resolve a bare atom; surface `no_app_resource` so the
+    // caller observes a consistent shape rather than a panic.
+    let Some(code_path) = ctx.code_path.as_deref() else {
+        return Err(err("no_app_resource", &nm));
+    };
+
+    let filename = format!("{nm}.app");
+    let Some(path) = code_path.where_is_file(&filename) else {
+        return Err(err("no_app_resource", &nm));
+    };
+
+    let bytes = std::fs::read(&path).map_err(|_| err("file_error", &nm))?;
+
+    let (parsed_name, parsed_keys) =
+        dreamvm_config::load_app_keys_from_source(&bytes, ctx.atom_table)
+            .map_err(|_| err("no_app_resource", &nm))?;
+
+    Ok((parsed_name, parsed_keys))
 }
 
 /// `application_controller:start_application/2` (B1 / B1b).

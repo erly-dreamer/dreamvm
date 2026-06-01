@@ -92,7 +92,9 @@ mod seed;
 mod vm_args;
 mod vm_config;
 
-pub use seed::{SeedError, seed_app_env, seed_sys_config};
+pub use seed::{
+    LoadAppError, SeedError, app_to_keys, load_app_keys_from_source, seed_app_env, seed_sys_config,
+};
 pub use vm_args::vm_arg_value;
 pub use vm_config::{
     BootConfig, BootController, BootTable, CliOverrides, CodeTable, ConfigError, CrashdumpConfig,
