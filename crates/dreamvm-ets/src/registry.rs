@@ -337,6 +337,30 @@ impl EtsRegistry {
     }
 
     // -----------------------------------------------------------------------
+    // ets:all/0
+    // -----------------------------------------------------------------------
+
+    /// Return every visible table as a Term. Named tables surface under their
+    /// atom name; anonymous tables under their numeric `TableId`. The
+    /// ordering is unspecified (OTP itself does not guarantee an order).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_all_0`.
+    pub fn all_table_terms(&self) -> Vec<Term> {
+        let mut out: Vec<Term> = Vec::with_capacity(self.tables.len());
+        for (id, arc) in &self.tables {
+            let t = arc.read().unwrap();
+            // A named table reports its name atom; an anonymous one reports
+            // its numeric tid (mirrors OTP `ets:all/0` -> table identifier
+            // which is the atom for named tables, the integer otherwise).
+            match &t.name {
+                Some(name_term) => out.push(name_term.clone()),
+                None => out.push(id.to_term()),
+            }
+        }
+        out
+    }
+
+    // -----------------------------------------------------------------------
     // ets:insert/2
     // -----------------------------------------------------------------------
 
@@ -362,6 +386,55 @@ impl EtsRegistry {
             t.insert_one(obj)?;
         }
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:insert_new/2
+    // -----------------------------------------------------------------------
+
+    /// Insert objects only if none of their keys already exist in the table.
+    /// Returns `true` and inserts all objects on success; returns `false` and
+    /// inserts NOTHING if any key is already present. Atomic w.r.t. the
+    /// concurrent-write semantics of the table backend (the OTP doc-string
+    /// guarantee: "Inserting all of the objects is guaranteed to be done
+    /// atomically").
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_insert_new_2`.
+    pub fn insert_new(&self, tid: &Term, caller: &ErlPid, objects: Term) -> Result<bool, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        drop(t);
+
+        let objs = if matches!(objects.0, Repr::Tuple(_)) {
+            vec![objects]
+        } else {
+            term_to_list(&objects).ok_or(EtsError::BadArg)?
+        };
+
+        let t = arc.read().unwrap();
+        // Pre-scan: collect keys + reject if any already present. Done under
+        // the same read lock that subsequently insert_one acquires under its
+        // own write lock; at v0.5 single-scheduler that's atomic-enough (a
+        // multi-scheduler design will need a single write-lock pass).
+        let mut keys = Vec::with_capacity(objs.len());
+        for obj in &objs {
+            let key = t.extract_key(obj)?.clone();
+            if t.member(&key) {
+                return Ok(false);
+            }
+            // A duplicate within the input batch also blocks the whole
+            // insertion (OTP behaviour: `ets:insert_new` rejects internally
+            // duplicated keys too).
+            if keys.contains(&key) {
+                return Ok(false);
+            }
+            keys.push(key);
+        }
+        for obj in objs {
+            t.insert_one(obj)?;
+        }
+        Ok(true)
     }
 
     // -----------------------------------------------------------------------

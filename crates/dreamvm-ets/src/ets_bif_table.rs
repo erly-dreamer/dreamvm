@@ -93,6 +93,29 @@ fn shim_insert_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Resul
     Ok(atom_term("true"))
 }
 
+fn shim_insert_new_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    let inserted = ets
+        .insert_new(&args[0], caller, args[1].clone())
+        .map_err(|e| e.into_exception())?;
+    Ok(atom_term(if inserted { "true" } else { "false" }))
+}
+
+fn shim_all_0(_caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let tids = ets.all_table_terms();
+    // Build a proper list from the Vec<Term>.
+    let mut acc = Term(Repr::Nil);
+    for t in tids.into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((t, acc))));
+    }
+    Ok(acc)
+}
+
 fn shim_lookup_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     ets.lookup(&args[0], caller, args[1].clone())
@@ -328,6 +351,20 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         arity: 2,
         cost: 5,
         func: shim_insert_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "insert_new",
+        arity: 2,
+        cost: 5,
+        func: shim_insert_new_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "all",
+        arity: 0,
+        cost: 5,
+        func: shim_all_0,
     },
     EtsBifEntry {
         module: "ets",
@@ -751,17 +788,21 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_26_entries() {
-        // 26 BIFs: new/2, insert/2, lookup/2, delete/1, delete/2,
-        // delete_object/2, member/2, tab2list/1, first/1, next/2,
-        // last/1, prev/2, info/1, info/2, select/2, select/3, select/1,
-        // select_delete/2, match_delete/2, match_object/2, match/2,
-        // lookup_element/3, lookup_element/4, give_away/3,
-        // update_element/3, update_counter/3.
+    fn registry_has_exactly_28_entries() {
+        // 28 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+        // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
+        // first/1, next/2, last/1, prev/2, info/1, info/2, select/2,
+        // select/3, select/1, select_delete/2, match_delete/2,
+        // match_object/2, match/2, lookup_element/3, lookup_element/4,
+        // give_away/3, update_element/3, update_counter/3.
+        // (insert_new/2 + all/0 landed in v0.5 Phase 2 batch 2 -- the
+        // OTP code_server queries `ets:all/0` during module management
+        // and `global`/supervisor use `ets:insert_new/2` as the atomic
+        // insert-if-absent primitive.)
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            26,
-            "ETS_BIF_REGISTRY must contain exactly 26 entries"
+            28,
+            "ETS_BIF_REGISTRY must contain exactly 28 entries"
         );
     }
 
