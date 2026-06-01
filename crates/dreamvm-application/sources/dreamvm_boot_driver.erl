@@ -31,10 +31,9 @@
 %%   {prim_load, Module, Reason}
 %%      -- code:ensure_loaded(Module) returned {error, Reason}.
 %%   {kernel_process, Server, Mod, Fun, Arity, FailReason}
-%%      -- the start MFA returned a non-pid/{ok,Pid} value, register
-%%         failed, or the start MFA raised; FailReason is
-%%         {bad_return, Term} | {register_failed, Term}
-%%         | {Class, Reason, Stack}.
+%%      -- the start MFA returned a non-pid/{ok,Pid} value or the start
+%%         MFA raised; FailReason is {bad_return, Term} |
+%%         {Class, Reason, Stack}.
 %%   {apply, Mod, Fun, Arity, {Class, Reason, Stack}}
 %%      -- the apply MFA raised; class is error|exit|throw, reason is
 %%         the raised term, Stack is the OTP-shaped stacktrace list
@@ -95,23 +94,23 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
                       {kernel_process, Server, Mod, Fun, Arity,
                        {Class, Reason, Stack}}})
         end,
-    Pid =
-        case Res of
-            {ok, P} when is_pid(P) -> P;
-            {ok, P, _Info} when is_pid(P) -> P;
-            P when is_pid(P) -> P;
-            Other ->
-                exit({boot_failed,
-                      {kernel_process, Server, Mod, Fun, Arity,
-                       {bad_return, Other}}})
-        end,
-    try
-        register(Server, Pid)
-    catch
-        error:Reason2:Stack2 ->
+    %% Sanity-check the apply returned a runnable pid; OTP's
+    %% `init.erl::start_in_kernel/5` does the same shape match (it expects
+    %% the started kernel process to either be a pid or `{ok, Pid}`-shaped).
+    %% Registration is the started MFA's own responsibility (gen_server's
+    %% `{local, Name}` start arg, etc.) -- OTP's `start_in_kernel` does NOT
+    %% double-register, and an explicit `register/2` here would race with
+    %% gen_server's internal registration and raise `badarg` (already
+    %% registered) every time a kernelProcess is a gen_server with
+    %% `{local, Name}`.
+    case Res of
+        {ok, P} when is_pid(P) -> ok;
+        {ok, P, _Info} when is_pid(P) -> ok;
+        P when is_pid(P) -> ok;
+        Other ->
             exit({boot_failed,
                   {kernel_process, Server, Mod, Fun, Arity,
-                   {register_failed, Reason2, Stack2}}})
+                   {bad_return, Other}}})
     end.
 
 handle_apply(Mod, Fun, Args) ->

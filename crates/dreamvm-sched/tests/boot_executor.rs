@@ -293,16 +293,18 @@ fn phase2_executor_kernel_process_failure_stops_subsequent_instructions() {
     }
 }
 
-/// `kernelProcess` directives drive the start MFA to normal exit and register
-/// the pid the MFA *returned*, mirroring OTP `init.erl::start_in_kernel/5`
-/// (`Res = apply(Mod, Fun, Args)`, then extract `Pid` from `{ok, Pid}` |
-/// `{ok, Pid, _}` | `Pid` and register it under `Server`).
+/// `kernelProcess` directives drive the start MFA and validate the result
+/// is `{ok, Pid}` / `{ok, Pid, _Info}` / `Pid` -- the same shape OTP's
+/// `init.erl::start_in_kernel/5` checks. Registration is the started MFA's
+/// own responsibility (gen_server's `{local, Name}` start arg, or an explicit
+/// `register/2` inside the start MFA itself); the boot driver does NOT
+/// double-register, matching OTP.
 ///
-/// The `start_link`-shaped MFA used here spawns a long-lived child and
-/// returns `{ok, ChildPid}`; the caller process exits normally after
-/// returning, but the child stays alive (BEAM ignores `Normal` link-exit
-/// signals at the receiver), and the registered name resolves to the
-/// child -- the same observable shape OTP's `kernelProcess` produces.
+/// The `start_link`-shaped MFA used here spawns a long-lived child, registers
+/// the child under the server name itself (OTP's `gen_server:start_link(
+/// {local, Name}, ...)` does the equivalent internally), and returns
+/// `{ok, ChildPid}`. The boot driver returning normally + the registered
+/// name resolving to a live pid is the observable success shape.
 #[test]
 fn phase2_executor_registers_kernel_processes() {
     let Some(erlc) = erlc_path() else {
@@ -319,6 +321,7 @@ fn phase2_executor_registers_kernel_processes() {
          -export([start_link/0, child/0]).\n\
          start_link() ->\n\
              Pid = spawn(boot_kp_target, child, []),\n\
+             true = register(kp_under_test, Pid),\n\
              {ok, Pid}.\n\
          child() -> receive _ -> child() end.\n",
     );
@@ -338,11 +341,13 @@ fn phase2_executor_registers_kernel_processes() {
 
     BootExecutor::new(&mut sched)
         .run(&script)
-        .expect("phase2: kernelProcess must spawn-and-register");
+        .expect("phase2: kernelProcess apply must succeed");
 
-    // The registered name must resolve to a live pid (the *child*, which the
-    // start MFA returned via `{ok, Pid}` -- not the caller pid that ran the
-    // start MFA itself).
+    // The start MFA self-registered the child under `kp_under_test`; that
+    // mirrors a real gen_server `{local, Name}` registration. The
+    // boot driver no longer double-registers (OTP-faithful), so the test
+    // asserts the *MFA's* registration is observable rather than the
+    // driver's.
     let server_idx = sched
         .atom_table()
         .intern("kp_under_test")
@@ -350,7 +355,7 @@ fn phase2_executor_registers_kernel_processes() {
     let resolved = sched
         .process_table()
         .whereis_name(&server_idx)
-        .expect("kernelProcess must register `kp_under_test` under its server name");
+        .expect("the start MFA must self-register `kp_under_test`");
     let pid = match resolved {
         dreamvm_process::RegName::Pid(p) => p,
         other => panic!("expected RegName::Pid, got {other:?}"),
