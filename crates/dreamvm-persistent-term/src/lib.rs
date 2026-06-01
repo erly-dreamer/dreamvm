@@ -56,3 +56,16 @@ mod helpers;
 mod store;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+
+/// Diagnostic-only: take a snapshot of the entire store as `Vec<(Key, Value)>`.
+///
+/// Used by ad-hoc instrumentation (the Phase 3 probe's iter-11 seam reader,
+/// for example). Not a stable surface; intended for test introspection where
+/// running a `persistent_term:get/1` BIF from outside an interpreter frame
+/// would be awkward.
+pub fn diag_snapshot() -> Vec<(dreamvm_term::Term, dreamvm_term::Term)> {
+    store::store_read()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
