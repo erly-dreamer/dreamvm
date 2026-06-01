@@ -1268,18 +1268,64 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
                 },
             ))
         }
+        // set_env/3 is OTP's `set_env(AppName, Key, Val) -> call({set_env,
+        // AppName, Key, Val, []})` -- equivalent to set_env/4 with no
+        // persistent option (application_controller.erl:499).
         ("set_env", 3) => {
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref_mut()?;
             let ctrl = ctx.application.as_mut().unwrap();
-            ctrl.set_env(&name, args[1].clone(), args[2].clone(), ets, ctx.atom_table);
+            ctrl.set_env(
+                &name,
+                args[1].clone(),
+                args[2].clone(),
+                false,
+                ets,
+                ctx.atom_table,
+            );
             Some(AcOutcome::Value(ok()))
         }
+        // set_env/4 -- the arity application.erl's set_env/4 calls. Opts
+        // carries `{persistent, bool}` (default false) which controls
+        // whether the value survives a load/unload cycle, plus a
+        // `{timeout, _}` that's a gen_server call concern only and is
+        // irrelevant to the Rust intercept. Other Opts entries (per
+        // application_controller.erl:926) are ignored by OTP itself.
+        ("set_env", 4) => {
+            let name = atom_name_of(&args[0])?;
+            let persistent = proplist_bool(&args[3], "persistent");
+            let ets = ctx.ets_registry.as_deref_mut()?;
+            let ctrl = ctx.application.as_mut().unwrap();
+            ctrl.set_env(
+                &name,
+                args[1].clone(),
+                args[2].clone(),
+                persistent,
+                ets,
+                ctx.atom_table,
+            );
+            Some(AcOutcome::Value(ok()))
+        }
+        // unset_env/2 is OTP's `unset_env(AppName, Key) -> call({unset_env,
+        // AppName, Key, []})` -- equivalent to unset_env/3 with no
+        // persistent option (application_controller.erl:505).
         ("unset_env", 2) => {
             let name = atom_name_of(&args[0])?;
             let ets = ctx.ets_registry.as_deref_mut()?;
             let ctrl = ctx.application.as_mut().unwrap();
-            ctrl.unset_env(&name, &args[1], ets, ctx.atom_table);
+            ctrl.unset_env(&name, &args[1], false, ets, ctx.atom_table);
+            Some(AcOutcome::Value(ok()))
+        }
+        // unset_env/3 mirrors set_env/4: Opts carries `{persistent, bool}`
+        // and `{timeout, _}`; the persistent flag pulls the env entry out
+        // of the loaded keys so a subsequent unload/load doesn't restore
+        // it (application_controller.erl:936).
+        ("unset_env", 3) => {
+            let name = atom_name_of(&args[0])?;
+            let persistent = proplist_bool(&args[2], "persistent");
+            let ets = ctx.ets_registry.as_deref_mut()?;
+            let ctrl = ctx.application.as_mut().unwrap();
+            ctrl.unset_env(&name, &args[1], persistent, ets, ctx.atom_table);
             Some(AcOutcome::Value(ok()))
         }
         ("stop_application", 1) => {
@@ -2538,6 +2584,25 @@ fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
             None
         }
     })
+}
+
+/// Lookup a boolean-valued option in an OTP-style proplist, matching the
+/// shape `proplists:get_value(Key, Opts, false)` returns. Accepts both
+/// `{Key, true}` tuples (the canonical OTP form) and a bare `Key` atom
+/// (proplists' shorthand for `{Key, true}`). Anything else, including a
+/// `{Key, false}` tuple, an absent key, or a non-list term, reads as
+/// `false` -- the default OTP's `application_controller` clauses use.
+fn proplist_bool(opts: &Term, key: &str) -> bool {
+    for entry in proper_list_iter(opts) {
+        match &entry.0 {
+            Repr::Atom(a) if a.atom().as_str() == key => return true,
+            Repr::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some(key) => {
+                return matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "true");
+            }
+            _ => continue,
+        }
+    }
+    false
 }
 
 /// The default process type, using the BEAM-compatible [`LatencyPolicy`].
@@ -8717,6 +8782,46 @@ mod tests {
     /// Build a fresh atom table for tests.
     fn make_atom_table() -> AtomTable {
         AtomTable::default()
+    }
+
+    #[test]
+    fn proplist_bool_recognises_tuple_and_bare_atom() {
+        let opts = Term(Repr::Cons(Box::new((
+            // {persistent, true} - the canonical OTP form.
+            Term(Repr::Tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"persistent").unwrap()),
+                Term::atom(erly_symbols::Atom::from_utf8(b"true").unwrap()),
+            ])),
+            Term::nil(),
+        ))));
+        assert!(proplist_bool(&opts, "persistent"));
+
+        let bare = Term(Repr::Cons(Box::new((
+            // bare atom - proplists shorthand for {persistent, true}.
+            Term::atom(erly_symbols::Atom::from_utf8(b"persistent").unwrap()),
+            Term::nil(),
+        ))));
+        assert!(proplist_bool(&bare, "persistent"));
+
+        let false_tuple = Term(Repr::Cons(Box::new((
+            Term(Repr::Tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"persistent").unwrap()),
+                Term::atom(erly_symbols::Atom::from_utf8(b"false").unwrap()),
+            ])),
+            Term::nil(),
+        ))));
+        assert!(!proplist_bool(&false_tuple, "persistent"));
+
+        assert!(!proplist_bool(&Term::nil(), "persistent"));
+        // Missing key reads as false even when the proplist carries other entries.
+        let timeout_only = Term(Repr::Cons(Box::new((
+            Term(Repr::Tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"timeout").unwrap()),
+                Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap()),
+            ])),
+            Term::nil(),
+        ))));
+        assert!(!proplist_bool(&timeout_only, "persistent"));
     }
 
     /// AtomLowerer impl backed by an AtomTable.

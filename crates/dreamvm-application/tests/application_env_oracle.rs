@@ -129,7 +129,14 @@ fn eval(entry: &EnvOracleEntry) -> Term {
         }
         "set_then_get_env" => {
             let key = atom(&atoms, "k3");
-            ctrl.set_env(APP, key.clone(), atom(&atoms, "hello"), &mut ets, &atoms);
+            ctrl.set_env(
+                APP,
+                key.clone(),
+                atom(&atoms, "hello"),
+                false,
+                &mut ets,
+                &atoms,
+            );
             wrap_get_env(ctrl.get_env(APP, &key, &ets, &atoms), &atoms)
         }
         "get_key" => {

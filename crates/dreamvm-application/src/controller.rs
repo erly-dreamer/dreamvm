@@ -733,26 +733,56 @@ impl ApplicationController {
         }
     }
 
-    /// `set_env(App, Key, Val)`: insert/overwrite the env object. OTP
-    /// application_controller.erl:499.
+    /// `set_env(App, Key, Val, Opts)`: insert/overwrite the env object.
+    /// OTP application_controller.erl:926 (`handle_call({set_env, AppName,
+    /// Key, Val, Opts}, ...)`).
+    ///
+    /// When `persistent` is true, also keystore the `{Key, Val}` pair into
+    /// the loaded application's `env` list so a subsequent `unload` /
+    /// `load` cycle replays the value -- matching OTP's `change_app_env`
+    /// path. Non-persistent sets touch only `ac_tab`.
     pub fn set_env(
         &mut self,
         app: &str,
         key: Term,
         val: Term,
+        persistent: bool,
         ets: &mut EtsRegistry,
         atoms: &AtomTable,
     ) {
         self.ensure_ac_tab(ets, atoms);
-        self.put_env_object(app, key, val, ets, atoms);
+        self.put_env_object(app, key.clone(), val.clone(), ets, atoms);
+        if persistent && let Some(keys) = self.loaded.get_mut(app) {
+            if let Some(slot) = keys.env.iter_mut().find(|(k, _)| k == &key) {
+                slot.1 = val;
+            } else {
+                keys.env.push((key, val));
+            }
+        }
     }
 
-    /// `unset_env(App, Key)`: delete the env object. OTP
-    /// application_controller.erl unset_env clause.
-    pub fn unset_env(&mut self, app: &str, key: &Term, ets: &mut EtsRegistry, atoms: &AtomTable) {
-        let Some(tid) = self.ac_tab else { return };
-        let env_key = self.env_key(app, key, atoms);
-        let _ = ets.delete_key(&tid.to_term(), &self.controller_pid, env_key);
+    /// `unset_env(App, Key, Opts)`: delete the env object. OTP
+    /// application_controller.erl:936 (`handle_call({unset_env, AppName,
+    /// Key, Opts}, ...)`).
+    ///
+    /// When `persistent` is true, also drop the matching key from the
+    /// loaded application's `env` list so a subsequent `unload` / `load`
+    /// cycle doesn't restore it -- matching OTP's `change_app_env` path.
+    pub fn unset_env(
+        &mut self,
+        app: &str,
+        key: &Term,
+        persistent: bool,
+        ets: &mut EtsRegistry,
+        atoms: &AtomTable,
+    ) {
+        if let Some(tid) = self.ac_tab {
+            let env_key = self.env_key(app, key, atoms);
+            let _ = ets.delete_key(&tid.to_term(), &self.controller_pid, env_key);
+        }
+        if persistent && let Some(keys) = self.loaded.get_mut(app) {
+            keys.env.retain(|(k, _)| k != key);
+        }
     }
 
     // -- internal helpers ----------------------------------------------------
@@ -905,7 +935,7 @@ mod tests {
         let (mut ctrl, mut ets, atoms) = setup();
         let key = intern(&atoms, "maybe");
         let undefined = intern(&atoms, "undefined");
-        ctrl.set_env("a", key.clone(), undefined.clone(), &mut ets, &atoms);
+        ctrl.set_env("a", key.clone(), undefined.clone(), false, &mut ets, &atoms);
         // Present with value `undefined` -- NOT None.
         assert_eq!(ctrl.get_env("a", &key, &ets, &atoms), Some(undefined));
         // A genuinely absent key is None.
@@ -919,14 +949,82 @@ mod tests {
     fn set_env_overwrites_and_unset_env_removes() {
         let (mut ctrl, mut ets, atoms) = setup();
         let key = intern(&atoms, "k");
-        ctrl.set_env("a", key.clone(), intern(&atoms, "v1"), &mut ets, &atoms);
-        ctrl.set_env("a", key.clone(), intern(&atoms, "v2"), &mut ets, &atoms);
+        ctrl.set_env(
+            "a",
+            key.clone(),
+            intern(&atoms, "v1"),
+            false,
+            &mut ets,
+            &atoms,
+        );
+        ctrl.set_env(
+            "a",
+            key.clone(),
+            intern(&atoms, "v2"),
+            false,
+            &mut ets,
+            &atoms,
+        );
         assert_eq!(
             ctrl.get_env("a", &key, &ets, &atoms),
             Some(intern(&atoms, "v2"))
         );
 
-        ctrl.unset_env("a", &key, &mut ets, &atoms);
+        ctrl.unset_env("a", &key, false, &mut ets, &atoms);
+        assert_eq!(ctrl.get_env("a", &key, &ets, &atoms), None);
+    }
+
+    #[test]
+    fn set_env_persistent_survives_reload() {
+        // OTP `handle_call({set_env, AppName, Key, Val, Opts}, ...)`: when
+        // `persistent` is true the value is also keystored into the loaded
+        // application's `env` list. The `unload` strips ETS clean; a
+        // re-`load` of the same keys (i.e. the now-mutated set) seeds the
+        // persisted value back -- non-persistent writes do not survive.
+        let (mut ctrl, mut ets, atoms) = setup();
+        let key = intern(&atoms, "endpoint");
+        let val = intern(&atoms, "live");
+
+        // Initial load with no env entry for `endpoint`.
+        ctrl.load("a", AppKeys::default(), &mut ets, &atoms);
+        ctrl.set_env("a", key.clone(), val.clone(), true, &mut ets, &atoms);
+
+        // The loaded keys carry the persisted entry now.
+        let keys = ctrl.loaded.get("a").expect("loaded");
+        assert!(keys.env.iter().any(|(k, v)| k == &key && v == &val));
+
+        // Unload (clears ETS for this app) and re-load the mutated keys;
+        // the env should come back from keys.env.
+        let snapshot = ctrl.loaded.get("a").unwrap().clone();
+        ctrl.unload("a", &mut ets, &atoms);
+        ctrl.load("a", snapshot, &mut ets, &atoms);
+        assert_eq!(ctrl.get_env("a", &key, &ets, &atoms), Some(val));
+    }
+
+    #[test]
+    fn set_env_non_persistent_does_not_touch_loaded_keys() {
+        let (mut ctrl, mut ets, atoms) = setup();
+        let key = intern(&atoms, "transient");
+        ctrl.load("a", AppKeys::default(), &mut ets, &atoms);
+        ctrl.set_env(
+            "a",
+            key.clone(),
+            intern(&atoms, "v"),
+            false,
+            &mut ets,
+            &atoms,
+        );
+        assert!(ctrl.loaded.get("a").unwrap().env.is_empty());
+    }
+
+    #[test]
+    fn unset_env_persistent_removes_from_loaded_keys() {
+        let (mut ctrl, mut ets, atoms) = setup();
+        let key = intern(&atoms, "k");
+        ctrl.load("a", keys_with_env(&atoms), &mut ets, &atoms);
+        // keys_with_env seeded {k, v} into both ETS (via load) and keys.env.
+        ctrl.unset_env("a", &key, true, &mut ets, &atoms);
+        assert!(ctrl.loaded.get("a").unwrap().env.is_empty());
         assert_eq!(ctrl.get_env("a", &key, &ets, &atoms), None);
     }
 
@@ -950,6 +1048,7 @@ mod tests {
             "a",
             intern(&atoms, "k"),
             intern(&atoms, "v"),
+            false,
             &mut ets,
             &atoms,
         );
@@ -987,6 +1086,7 @@ mod tests {
             "a",
             intern(&atoms, "extra"),
             intern(&atoms, "val"),
+            false,
             &mut ets,
             &atoms,
         );

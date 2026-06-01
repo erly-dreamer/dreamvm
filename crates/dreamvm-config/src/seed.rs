@@ -184,7 +184,7 @@ pub fn seed_app_env(
     for (key, val) in &app.env {
         let key_term = atom_term(atoms, key.as_str());
         let val_term = etf_to_dream(val, atoms)?;
-        ctrl.set_env(app_name, key_term, val_term, ets, atoms);
+        ctrl.set_env(app_name, key_term, val_term, false, ets, atoms);
     }
     Ok(())
 }
@@ -213,7 +213,7 @@ pub fn seed_sys_config(
         for (key, val) in env {
             let key_term = atom_term(atoms, key.as_str());
             let val_term = etf_to_dream(&val, atoms)?;
-            ctrl.set_env(app_name, key_term, val_term, ets, atoms);
+            ctrl.set_env(app_name, key_term, val_term, false, ets, atoms);
             seeded += 1;
         }
     }
@@ -339,7 +339,7 @@ mod tests {
 
         // Simulate the runtime set_env/3 write (same ac_tab key path).
         let key = Term(Repr::Atom(atoms.intern("port").unwrap()));
-        ctrl.set_env("myapp", key, Term::int(9000), &mut ets, &atoms);
+        ctrl.set_env("myapp", key, Term::int(9000), false, &mut ets, &atoms);
         assert_eq!(
             get_env(&ctrl, &ets, &atoms, "myapp", "port"),
             Some(Term::int(9000))
