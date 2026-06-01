@@ -3793,6 +3793,163 @@ fn splice_module_table(
     *table = Some(Arc::new(map));
 }
 
+/// Reduction cost for `erlang:apply/2`.
+///
+/// OTP charges roughly the same as other simple BIFs (`bif.c` `apply_2`
+/// uses the default reduction increment for a BIF call). The intercept
+/// before iter 36 didn't charge any reductions, which is a divergence
+/// from OTP -- a tight loop of `apply(F, [])` would consume zero
+/// reductions and never yield. Five lines up with the cost of
+/// `erlang:apply/3` and the lists HO BIFs.
+const APPLY2_COST: u32 = 5;
+
+/// The result of validating and preparing an `erlang:apply/2` call.
+///
+/// Both the CallExt and CallExtOnly paths share the same validation +
+/// argument layout + closure-module resolution; they differ only in
+/// whether they push a return frame (CallExt -- non-tail) or tail-call
+/// directly (CallExtOnly). After this helper returns, the closure's
+/// args and captured env are already in `process.x_regs[0..arity+env]`
+/// and reductions have been charged.
+struct Apply2Setup {
+    /// The module hosting the closure body. The caller swaps `cur_module`
+    /// to this before resuming the dispatch loop.
+    target_module: Arc<DreamModule>,
+    /// The bytecode entry IP for the closure body.
+    entry_ip: usize,
+    /// Owned strings for `trace_dispatch` (the atoms aren't `'static`).
+    closure_mod_name: String,
+    closure_fun_name: String,
+    /// The effective arity (args.len()), distinct from
+    /// `closure.arity + env.len()`; needed by the trace call.
+    eff_arity: u32,
+}
+
+/// Validate and prepare the dispatch for an `erlang:apply(Fun, Args)`
+/// intercept. Iter-36 dedup of the previously-duplicated apply/2 bodies in
+/// the CallExt and CallExtOnly arms. Adds reduction charging at the same
+/// time (closing iter-36's "apply/2 didn't charge reductions" gap).
+///
+/// On success, returns the dispatch setup with args+env already laid into
+/// `process.x_regs` and reductions charged. The caller chooses the return
+/// semantics: CallExt pushes a `ReturnFrame { return_ip: ip+1, ... }`
+/// before swapping `cur_module`; CallExtOnly just swaps.
+///
+/// Errors are propagated via `Result` and re-raised by the caller (the
+/// `raise_exc!` macro expands to `continue` and cannot be used from a
+/// helper). Failure modes:
+/// - non-fun `Fun` -> `error:{badfun, Fun}`
+/// - improper-list `Args` -> `error:badarg`
+/// - arity mismatch -> `error:{badarity, {Fun, Args}}`
+/// - external fun's module not loaded, or `M:F/A` export missing ->
+///   `error:{badfun, Fun}`
+/// - local closure's defining module not loaded -> `error:{badfun, Fun}`
+fn prepare_apply2_dispatch<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    proc_ctx: Option<&ProcessBifCtx<'_>>,
+    cur_module: &Arc<DreamModule>,
+) -> Result<Apply2Setup, Exception> {
+    let apply_fun = process.x_regs[0].clone();
+    let apply_a = process.x_regs[1].clone();
+
+    let closure = match &apply_fun.0 {
+        Repr::Fun(f) => f.as_ref().clone(),
+        _ => return Err(dreamvm_error::Exception::badfun_no_interner(apply_fun)),
+    };
+
+    // Expand the args list; a non-proper list is badarg.
+    let mut expanded: Vec<Term> = Vec::new();
+    {
+        let mut cur_arg = &apply_a;
+        loop {
+            match &cur_arg.0 {
+                Repr::Nil => break,
+                Repr::Cons(pair) => {
+                    expanded.push(pair.0.clone());
+                    cur_arg = &pair.1;
+                }
+                _ => return Err(Exception::badarg_no_interner()),
+            }
+        }
+    }
+    let eff_arity = expanded.len() as u32;
+    if closure.arity != eff_arity {
+        return Err(dreamvm_error::Exception::badarity_no_interner(
+            apply_fun, apply_a,
+        ));
+    }
+
+    // Lay out args + env into x_regs (the `call_fun` calling convention).
+    let arity_usize = eff_arity as usize;
+    let needed = arity_usize + closure.env.len();
+    if needed > process.x_regs.len() {
+        process.x_regs.resize(needed, Term(Repr::Nil));
+    }
+    for (i, arg) in expanded.into_iter().enumerate() {
+        process.x_regs[i] = arg;
+    }
+    for (i, env_t) in closure.env.iter().enumerate() {
+        process.x_regs[arity_usize + i] = env_t.clone();
+    }
+
+    let closure_mod_name = closure.module.atom().as_str().to_owned();
+    let closure_fun_name = closure.function.atom().as_str().to_owned();
+
+    let (target_module, entry_ip) = if closure.fun_label == u32::MAX {
+        // External fun (make_fun/3 form): closure.module:closure.function/arity
+        // is the callable target -- look it up by name in the module table.
+        let target = proc_ctx
+            .and_then(|ctx| ctx.module_table.as_ref())
+            .and_then(|mt| mt.get(&closure.module).cloned())
+            .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun.clone()))?;
+        let entry = target
+            .functions
+            .iter()
+            .find(|f| f.name == closure.function && f.arity == eff_arity)
+            .and_then(|f| target.label_offsets.get(&f.entry).copied())
+            .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun.clone()))?;
+        (target, entry)
+    } else {
+        // Regular closure: resolve the closure's defining module via
+        // ctx.module_table (with process.module_table fallback for the
+        // non-scheduler call paths). Iter 32 surface: erlang:apply/2 in
+        // erlang.beam tail-calling a closure built in another module --
+        // `cur_module` is the wrong instruction stream.
+        let target_mod: Arc<DreamModule> = if closure.module == cur_module.name {
+            Arc::clone(cur_module)
+        } else if let Some(m) = proc_ctx
+            .and_then(|ctx| ctx.module_table.as_ref())
+            .and_then(|mt| mt.get(&closure.module))
+        {
+            Arc::clone(m)
+        } else if let Some(m) = process
+            .module_table
+            .as_ref()
+            .and_then(|mt| mt.get(&closure.module))
+        {
+            Arc::clone(m)
+        } else {
+            return Err(dreamvm_error::Exception::badfun_no_interner(apply_fun));
+        };
+        let entry_ip = target_mod
+            .label_offsets
+            .get(&Label(closure.fun_label))
+            .copied()
+            .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun))?;
+        (target_mod, entry_ip)
+    };
+
+    process.charge_reductions(APPLY2_COST);
+
+    Ok(Apply2Setup {
+        target_module,
+        entry_ip,
+        closure_mod_name,
+        closure_fun_name,
+        eff_arity,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Dispatcher<P>
 // ---------------------------------------------------------------------------
@@ -4598,145 +4755,29 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     process.x_regs[0] = reply;
                     process.ip += 1;
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
-                    // erlang:apply/2 intercept (call path, non-tail).
-                    //
-                    // OTP: `erlang:apply/2` is special-cased by the emulator like
-                    // apply/3; it expands the arg list and dispatches to the fun
-                    // via the same `apply_fun` machinery the `call_fun` opcode uses
-                    // (bif.c `apply_2`; beam_common.c apply / call_fun handling).
-                    //
-                    // x0 = Fun, x1 = Args (proper list). The fun is invoked with
-                    // the expanded args; this is `call_fun` with a runtime arg list.
-                    let apply_fun = process.x_regs[0].clone();
-                    let apply_a = process.x_regs[1].clone();
-                    // x0 must be a fun -- otherwise error:badfun (OTP raises badfun
-                    // when the apply target is not callable as a fun).
-                    let closure = match &apply_fun.0 {
-                        Repr::Fun(f) => f.as_ref().clone(),
-                        _ => {
-                            let exc =
-                                dreamvm_error::Exception::badfun_no_interner(apply_fun.clone());
-                            raise_exc!(exc);
+                    // erlang:apply/2 intercept (call path, non-tail). All the
+                    // validation + arg-expansion + module resolution shared
+                    // with the CallExtOnly arm lives in `prepare_apply2_dispatch`;
+                    // here we just push the return frame and swap into the
+                    // closure body. See that helper for the OTP citation and
+                    // failure-shape contract.
+                    match prepare_apply2_dispatch(process, proc_ctx.as_deref(), &cur_module) {
+                        Ok(setup) => {
+                            trace_dispatch(
+                                "ApplyFun",
+                                &setup.closure_mod_name,
+                                &setup.closure_fun_name,
+                                setup.eff_arity,
+                                DispatchOutcome::UserModule,
+                            );
+                            process.call_stack.push(ReturnFrame {
+                                return_ip: process.ip + 1,
+                                return_module: Some(Arc::clone(&cur_module)),
+                            });
+                            cur_module = setup.target_module;
+                            process.ip = setup.entry_ip;
                         }
-                    };
-                    // Expand the args list; a non-proper list is badarg.
-                    let mut expanded: Vec<Term> = Vec::new();
-                    {
-                        let mut cur_arg = &apply_a;
-                        loop {
-                            match &cur_arg.0 {
-                                Repr::Nil => break,
-                                Repr::Cons(pair) => {
-                                    expanded.push(pair.0.clone());
-                                    cur_arg = &pair.1;
-                                }
-                                _ => {
-                                    let exc = Exception::badarg_no_interner();
-                                    raise_exc!(exc);
-                                }
-                            }
-                        }
-                    }
-                    let eff_arity = expanded.len() as u32;
-                    // Arity mismatch is error:badarity, carrying {Fun, Args} per OTP.
-                    if closure.arity != eff_arity {
-                        let exc = dreamvm_error::Exception::badarity_no_interner(
-                            apply_fun.clone(),
-                            apply_a.clone(),
-                        );
-                        raise_exc!(exc);
-                    }
-                    let arity_usize = eff_arity as usize;
-                    // Lay the args into X[0..arity), then bind the captured env into
-                    // X[arity..arity+num_free) -- the `call_fun` calling convention.
-                    let needed = arity_usize + closure.env.len();
-                    if needed > process.x_regs.len() {
-                        process.x_regs.resize(needed, Term(Repr::Nil));
-                    }
-                    for (i, arg) in expanded.into_iter().enumerate() {
-                        process.x_regs[i] = arg;
-                    }
-                    for (i, env_t) in closure.env.iter().enumerate() {
-                        process.x_regs[arity_usize + i] = env_t.clone();
-                    }
-                    // Dispatch the closure body (mirrors the `call_fun` opcode).
-                    if closure.fun_label == u32::MAX {
-                        // External fun: closure.module:closure.function/arity.
-                        let closure_mod_name = closure.module.atom().as_str().to_owned();
-                        let closure_fun_name = closure.function.atom().as_str().to_owned();
-                        let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
-                            if let Some(ref mt) = ctx.module_table {
-                                if let Some(target_mod) = mt.get(&closure.module) {
-                                    let entry = target_mod
-                                        .functions
-                                        .iter()
-                                        .find(|f| {
-                                            f.name == closure.function && f.arity == eff_arity
-                                        })
-                                        .and_then(|f| {
-                                            target_mod.label_offsets.get(&f.entry).copied()
-                                        });
-                                    if let Some(ip) = entry {
-                                        trace_dispatch(
-                                            "ApplyFun",
-                                            &closure_mod_name,
-                                            &closure_fun_name,
-                                            eff_arity,
-                                            DispatchOutcome::UserModule,
-                                        );
-                                        process.call_stack.push(ReturnFrame {
-                                            return_ip: process.ip + 1,
-                                            return_module: Some(Arc::clone(&cur_module)),
-                                        });
-                                        cur_module = Arc::clone(target_mod);
-                                        process.ip = ip;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !dispatched {
-                            let exc = dreamvm_error::Exception::badfun_no_interner(apply_fun);
-                            raise_exc!(exc);
-                        }
-                    } else {
-                        // Regular closure: resolve the closure's defining module
-                        // and dispatch there. Cannot assume intra-module: the
-                        // canonical iter-32 surface is `erlang:apply(Fun, Args)`
-                        // tail-calling a closure built in a different module
-                        // (`code_server:start_link/1`'s `Init = fun() -> init(...)
-                        // end` invoked by the child process's
-                        // `erlang:apply/2` entry).
-                        let target_mod: Arc<DreamModule> = if closure.module == cur_module.name {
-                            Arc::clone(&cur_module)
-                        } else if let Some(ctx) = proc_ctx.as_ref()
-                            && let Some(mt) = ctx.module_table.as_ref()
-                            && let Some(m) = mt.get(&closure.module)
-                        {
-                            Arc::clone(m)
-                        } else if let Some(mt) = process.module_table.as_ref()
-                            && let Some(m) = mt.get(&closure.module)
-                        {
-                            Arc::clone(m)
-                        } else {
-                            let exc = dreamvm_error::Exception::badfun_no_interner(apply_fun);
-                            raise_exc!(exc);
-                        };
-                        let entry_ip = resolve_label(&target_mod, Label(closure.fun_label))?;
-                        process.call_stack.push(ReturnFrame {
-                            return_ip: process.ip + 1,
-                            return_module: Some(Arc::clone(&cur_module)),
-                        });
-                        cur_module = target_mod;
-                        process.ip = entry_ip;
+                        Err(exc) => raise_exc!(exc),
                     }
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
                     // erlang:apply/3 intercept (call path, non-tail).
@@ -5717,127 +5758,25 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // Tail: pop same as Return.
                     tail_return!();
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
-                    // erlang:apply/2 intercept (tail-call path).
-                    // Same as the CallExt version but uses the tail-call return
-                    // mechanism: no return frame is pushed, so the dispatched
-                    // closure body returns through the caller's frame.
-                    let apply_fun = process.x_regs[0].clone();
-                    let apply_a = process.x_regs[1].clone();
-                    let closure = match &apply_fun.0 {
-                        Repr::Fun(f) => f.as_ref().clone(),
-                        _ => {
-                            let exc =
-                                dreamvm_error::Exception::badfun_no_interner(apply_fun.clone());
-                            raise_exc!(exc);
+                    // erlang:apply/2 intercept (tail-call path). Shared
+                    // validation + module resolution in `prepare_apply2_dispatch`;
+                    // tail-call semantics here means no return frame is pushed.
+                    // The closure body returns through the existing frame --
+                    // back to the caller of the function that did
+                    // `erlang:apply(F, [])` in tail position.
+                    match prepare_apply2_dispatch(process, proc_ctx.as_deref(), &cur_module) {
+                        Ok(setup) => {
+                            trace_dispatch(
+                                "ApplyFunLast",
+                                &setup.closure_mod_name,
+                                &setup.closure_fun_name,
+                                setup.eff_arity,
+                                DispatchOutcome::UserModule,
+                            );
+                            cur_module = setup.target_module;
+                            process.ip = setup.entry_ip;
                         }
-                    };
-                    let mut expanded: Vec<Term> = Vec::new();
-                    {
-                        let mut cur_arg = &apply_a;
-                        loop {
-                            match &cur_arg.0 {
-                                Repr::Nil => break,
-                                Repr::Cons(pair) => {
-                                    expanded.push(pair.0.clone());
-                                    cur_arg = &pair.1;
-                                }
-                                _ => {
-                                    let exc = Exception::badarg_no_interner();
-                                    raise_exc!(exc);
-                                }
-                            }
-                        }
-                    }
-                    let eff_arity = expanded.len() as u32;
-                    if closure.arity != eff_arity {
-                        let exc = dreamvm_error::Exception::badarity_no_interner(
-                            apply_fun.clone(),
-                            apply_a.clone(),
-                        );
-                        raise_exc!(exc);
-                    }
-                    let arity_usize = eff_arity as usize;
-                    let needed = arity_usize + closure.env.len();
-                    if needed > process.x_regs.len() {
-                        process.x_regs.resize(needed, Term(Repr::Nil));
-                    }
-                    for (i, arg) in expanded.into_iter().enumerate() {
-                        process.x_regs[i] = arg;
-                    }
-                    for (i, env_t) in closure.env.iter().enumerate() {
-                        process.x_regs[arity_usize + i] = env_t.clone();
-                    }
-                    if closure.fun_label == u32::MAX {
-                        // External fun: tail-call dispatch (swap cur_module, no frame).
-                        let closure_mod_name = closure.module.atom().as_str().to_owned();
-                        let closure_fun_name = closure.function.atom().as_str().to_owned();
-                        let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
-                            if let Some(ref mt) = ctx.module_table {
-                                if let Some(target_mod) = mt.get(&closure.module) {
-                                    let entry = target_mod
-                                        .functions
-                                        .iter()
-                                        .find(|f| {
-                                            f.name == closure.function && f.arity == eff_arity
-                                        })
-                                        .and_then(|f| {
-                                            target_mod.label_offsets.get(&f.entry).copied()
-                                        });
-                                    if let Some(ip) = entry {
-                                        trace_dispatch(
-                                            "ApplyFunLast",
-                                            &closure_mod_name,
-                                            &closure_fun_name,
-                                            eff_arity,
-                                            DispatchOutcome::UserModule,
-                                        );
-                                        cur_module = Arc::clone(target_mod);
-                                        process.ip = ip;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !dispatched {
-                            let exc = dreamvm_error::Exception::badfun_no_interner(apply_fun);
-                            raise_exc!(exc);
-                        }
-                    } else {
-                        // Regular closure: resolve the closure's defining module
-                        // (which may differ from cur_module -- the canonical
-                        // surface is `erlang:apply/2` in `erlang.beam` tail-
-                        // calling a closure built in another module, e.g.
-                        // `code_server:start_link/1`'s `Init = fun() -> init(...)
-                        // end`. Without swapping cur_module the closure's
-                        // bytecode runs against the wrong instruction stream and
-                        // either silently exits or crashes on a stale
-                        // label_offset lookup -- iter 32's surface).
-                        let target_mod: Arc<DreamModule> = if closure.module == cur_module.name {
-                            Arc::clone(&cur_module)
-                        } else if let Some(ctx) = proc_ctx.as_ref()
-                            && let Some(mt) = ctx.module_table.as_ref()
-                            && let Some(m) = mt.get(&closure.module)
-                        {
-                            Arc::clone(m)
-                        } else if let Some(mt) = process.module_table.as_ref()
-                            && let Some(m) = mt.get(&closure.module)
-                        {
-                            Arc::clone(m)
-                        } else {
-                            let exc = dreamvm_error::Exception::badfun_no_interner(apply_fun);
-                            raise_exc!(exc);
-                        };
-                        let entry_ip = resolve_label(&target_mod, Label(closure.fun_label))?;
-                        cur_module = target_mod;
-                        process.ip = entry_ip;
+                        Err(exc) => raise_exc!(exc),
                     }
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
                     // erlang:apply/3 intercept (tail-call path).
