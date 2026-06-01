@@ -1197,9 +1197,21 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
     }
 
     fn bif_name(bif: dreamvm_term::BifRef, bifs: &BifTable) -> String {
-        bifs.entry_view(bif)
-            .map(|e| format!("{}:{}/{}", e.module, e.function, e.arity))
-            .unwrap_or_else(|| format!("bif#{}", bif.index()))
+        // An unresolvable BifRef in the lowered IR is a real bug: the
+        // dispatch loop would crash on first call. Surface it loudly at
+        // snapshot time rather than silently emitting `bif#<N>` into the
+        // golden file, where it would either land as the new expected
+        // value (if the snapshot is regenerated) or trip the equality
+        // check with a confusing diff.
+        bifs.entry_view(bif).map_or_else(
+            || {
+                panic!(
+                    "BifRef #{} not in BifTable -- corrupt IR or stale snapshot",
+                    bif.index()
+                )
+            },
+            |e| format!("{}:{}/{}", e.module, e.function, e.arity),
+        )
     }
 
     fn operand_str(op: &Operand, table: &AtomTable) -> String {
@@ -1448,6 +1460,94 @@ fn factorial_ir_matches_golden_snapshot() {
     assert_eq!(
         snapshot, stored,
         "factorial IR snapshot mismatch; run with DREAMVM_UPDATE_SNAPSHOT=1 to regenerate"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Loader -> DreamModule.metadata integration
+//
+// The unit tests for `module_info_answer` (in dreamvm-interp) construct
+// `ModuleMetadata` by hand, so they don't exercise the loader-side path
+// that lifts `.beam` chunks (Attr, CInf, MD5, ExpT) into the lowered IR.
+// If `convert_etf_to_term` mis-handled an Attr variant, or `lower()`
+// dropped a field on the floor, those unit tests would not notice.
+//
+// This test lowers a real `.beam` fixture and verifies the metadata
+// fields are populated through the loader path. Coverage is necessarily
+// shape-only (factorial.erl has no `-vsn` / `-export_type` / etc.
+// attributes beyond the defaults the compiler injects), but a future
+// fixture with richer attributes can extend it.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lower_populates_metadata_from_real_beam_fixture() {
+    use dreamvm_term::Repr;
+
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    // md5: lifted from `ParsedBeam::module_md5()`. A real `.beam` file
+    // always produces a non-zero hash -- the all-zeros sentinel means
+    // "not preserved" per `ModuleMetadata::md5`'s contract.
+    assert_ne!(
+        dm.metadata.md5, [0u8; 16],
+        "real .beam fixtures must produce a non-zero md5; got the \
+         'not preserved' sentinel which means the loader dropped it"
+    );
+    assert_eq!(
+        dm.metadata.md5, module.md5,
+        "DreamModule.metadata.md5 must equal ModuleRepr.md5 verbatim",
+    );
+
+    // compile_info: every OTP-compiled module has a CInf chunk. The
+    // lowered Term is whatever shape the compiler emitted -- typically
+    // a list of `{Key, Value}` tuples -- so we don't pin the value, but
+    // it must NOT be None (which would indicate the loader's chunk-decode
+    // bailed silently) and it must NOT be `Nil` (an empty proplist is
+    // an OTP-faithful answer for a stripped `.beam`, which our fixture
+    // is not).
+    let compile = dm
+        .metadata
+        .compile
+        .as_ref()
+        .expect("real .beam fixtures must populate metadata.compile from CInf");
+    assert!(
+        !matches!(compile.0, Repr::Nil),
+        "factorial.beam is not stripped; metadata.compile must be a non-empty list",
+    );
+
+    // exports: at least the auto-generated `module_info/{0,1}` plus
+    // any user-exported functions. factorial.erl exports `fact/1`,
+    // making the chunk-order list [fact/1, module_info/0, module_info/1]
+    // (the compiler appends auto-generated exports last).
+    let exports = &dm.metadata.exports;
+    assert!(
+        exports.len() >= 3,
+        "factorial.beam must expose at least 3 exports (fact/1 + \
+         module_info/{{0,1}}); got {}",
+        exports.len()
+    );
+    let names: Vec<&str> = exports.iter().map(|(n, _)| n.atom().as_str()).collect();
+    assert!(
+        names.contains(&"fact"),
+        "exports must include the user-defined fact/1: {names:?}"
+    );
+    assert!(
+        names.iter().filter(|n| **n == "module_info").count() == 2,
+        "exports must include module_info/0 + module_info/1: {names:?}"
+    );
+
+    // attributes: the OTP compiler always injects an empty `[]` here
+    // for modules without user-declared `-vsn`/`-deprecated`/etc. So
+    // for factorial.erl we expect Some(Nil). If the loader dropped the
+    // chunk, we'd see None; if a future iteration of the .erl source
+    // adds attributes, this assertion can be tightened.
+    assert!(
+        dm.metadata.attributes.is_some(),
+        "metadata.attributes must be Some (chunk present) for an OTP-compiled module",
     );
 }
 
