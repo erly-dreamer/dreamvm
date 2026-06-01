@@ -96,65 +96,72 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 8 -- application_controller doesn't flip kernel to
-`running` after `ensure_all_started/1` returns.** With iter 7's three
-landings (spawn_opt/2 BIF, type-test BIF batch, boot-driver
-no-double-register), the probe now drives all the way through:
-`logger` kernelProcess starts cleanly, `application:ensure_all_started(
-kernel)` runs `kernel:start/2`, descends into `logger:
-internal_init_logger`, threads through the application controller
-intercepts, returns normally to the boot driver -- the apply has
-*succeeded*. But `ctrl.is_running("kernel")` is still false, so the
-probe's tail assertion fires.
+**Phase 3 iteration 10 -- `os:system_time/1` + investigate "run queue
+drained while boot driver still alive".** With iter 9 landed
+(spawn_monitor/1 + the pdict /0 forms), the probe descends much
+further: `kernel:start/2` runs `logger:internal_init_logger`,
+`logger:set_primary_config/2`, `logger:allow/2`, then hits
+`os:system_time/1 -> undef` (called from logger's macro_log machinery
+to stamp the boot message) repeatedly. The driver then stalls with
+`run queue drained while boot driver still alive` -- the boot driver
+is parked waiting on a message from a process that has nothing more
+to do.
 
-Two further BIF gaps surfaced along the way and are tracked for
-iteration 9: `erlang:spawn_monitor/1` and `erlang:get/0` (pdict).
-gen_server catches both undefs so they're not what breaks
-ensure_all_started -- the *controller never receives the running
-notification* is what does.
+Two surfaces to close in iter 10:
 
-The most likely root cause: `application:ensure_all_started/1`'s success
-path expects to receive a `{ack, started}` message from the application
-master, which the Rust-side `dreamvm_app_master` intercept either does
-not send or sends shaped differently than the controller expects. The
-controller intercept (`dispatch_application_controller`) needs to flip
-`AppState::running` on the `start_application/2` success path, or the
-master's reply needs to land where the controller pattern-matches.
+1. **`os:system_time/1`** -- OTP `bif.c::os_system_time_1`. Takes a time
+   unit atom (`seconds`/`millisecond`/`microsecond`/`nanosecond`/
+   `native`) or a positive integer (per-second resolution) and returns
+   the wall-clock time in that unit. DREAM already has the time epoch
+   infrastructure under `bif_erlang::stdlib::monotonic_time/1`; mirror
+   it for `os:` with wall-clock-anchored rather than monotonic.
 
-**Definition of done:** `ctrl.is_running("kernel")` returns true after
-the probe's apply succeeds. This may break out into a structural fix
-on the AC / app_master seam rather than a single BIF; if so, the
-fix lands as multiple commits and a follow-on iteration 9 surfaces
-the `spawn_monitor/1` + `get/0` gaps next.
+2. **Run-queue stall.** The driver's `handle_kernel_process` after the
+   iter-7 register-drop returns immediately on `{ok, Pid}`. So the
+   stall is most likely inside the *kernel apply* itself: `kernel:start
+   /2`'s `supervisor:start_link({local, kernel_sup}, kernel, [])` spawns
+   a supervisor child that waits in `proc_lib:init_ack` for the
+   parent's `{Init, ok, Pid}` message. The DREAM scheduler runs the
+   parent (boot driver) until it issues `receive`, then has no other
+   runnable processes; the supervisor child never gets scheduled
+   because its `spawn_intent` was never drained. Investigate whether
+   the iter-7 spawn_opt/2 path correctly enqueues the new process for
+   scheduling, vs only recording the intent.
+
+**Definition of done:** the probe surfaces a different stall reason
+than `run queue drained` AND the trace shows logger emitting at least
+one `macro_log` -> backend dispatch (proving the kernel:start init
+chain ran end-to-end). When the stall is fully resolved,
+`ctrl.is_running("kernel")` will follow from the `start_application
+/2` success path; if that requires extra wiring it becomes iter 11.
 
 ## Last completed
 
-**Phase 3 iteration 7 -- spawn_opt/2 + type-test BIFs + boot-driver
-no-double-register.** Three pieces landed: `erlang:spawn_opt/2` as a
-native BIF (closure spawn via the existing spawn_intent path, encoded
-as `intent.args = closure.env` so the generated function's arity
-matches); the type-test BIF family (`is_list/1`, `is_tuple/1`,
-`is_binary/1`, `is_bitstring/1`, `is_pid/1`, `is_reference/1`,
-`is_port/1`, `is_function/{1,2}`, `is_map/1`, `is_number/1`,
-`is_float/1`, `is_boolean/1`) to unblock IR lowering of stdlib modules
-that emit BIF-form type tests (queue.beam's `unknown BIF
-erlang:is_list/1` was the surface); and the boot-driver fix to drop
-the post-apply `register(Server, Pid)` that raced with gen_server's
-internal `{local, Name}` registration and always raised
-`badarg`. The combined effect: the kernel apply now reaches normal
-return, exposing the controller-state gap as iteration 8.
+**Phase 3 iteration 9 -- `erlang:spawn_monitor/1` + the pdict /0
+intercepts.** spawn_monitor/1 implemented as a thin shim over
+`spawn_opt/2` with `[monitor]` synthesised inline; closes the
+spawn-side gap for OTP behaviours that monitor their workers
+atomically. The pdict /0 family (`get/0`, `erase/0`, `get_keys/0,1`)
+landed as inline intercept arms next to `get/1` / `put/2` /
+`erase/1` -- each /0 form needs the running process's pdict, which a
+stateless BIF cannot reach, so the intercept is the right home.
+The two together pushed the probe from the iter-8 controller-state
+stall into a substantially deeper boot path (logger config + primary
+config setup all green); the new surface is iteration 10's
+`os:system_time/1` + run-queue stall.
+
+**Iteration 8** never materialised as a standalone surface: the
+iter-9 BIFs unblocked enough of `kernel:start/2` that the controller
+state gap became a downstream symptom of the scheduling stall rather
+than its own surface. Iter 10 picks up there.
 
 ## Up next
 
-Iteration 9 -- the two BIF gaps surfaced in iter 7's trace but caught by
-gen_server's defensive catches, so non-blocking: `erlang:spawn_monitor/1`
-(spawn + monitor in one BIF -- `bif.c::spawn_monitor_1`) and `erlang:get/0`
-(read the entire process dictionary). Both fit the iteration cadence;
-queue them once the iter-8 controller-state work lands.
-
-The `backlog.md` *Phase 3 design-pass follow-ups* section carries the
-queued items behind iteration 6 (small cleanups + opcode test +
-documentation fixes) -- pull from there when an iteration window opens.
+Once iter 10's two pieces land and the next surface is named, that
+becomes *Now*. The `backlog.md` *Phase 3 design-pass follow-ups*
+section carries the queued items behind iteration 6 (small cleanups +
+opcode test + documentation fixes) -- pull from there when an
+iteration window opens.
 
 ## Soon
 
