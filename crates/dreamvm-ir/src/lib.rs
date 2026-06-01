@@ -1157,6 +1157,51 @@ pub enum Instruction {
         commands: Vec<BsMatchCommand>,
     },
 
+    /// `bs_get_binary2 {fail, ms, live, size, unit, flags, dst}` -- extract
+    /// `size * unit` bits from a match context as a sub-binary.
+    ///
+    /// The legacy fixed-size binary-fetch opcode. `bs_match` (OTP 25+) folds
+    /// most binary extractions into a `Binary` command in a command list, but
+    /// the OTP 28 compiler still emits standalone `bs_get_binary2` for the
+    /// dynamic-size case where `size` is a register and for whole-binary
+    /// extracts (`size = all`). Verified against the shipped OTP 28.3
+    /// `peer.beam`, `prim_file.beam`, and `erlang.beam`, all of which carry
+    /// it -- `peer`'s use is what surfaced this gap during the Phase 3 boot.
+    ///
+    /// When `size_all` is `true`, all remaining bits are extracted (the
+    /// `i_bs_get_binary_all2` lowering); the tail length must be a multiple
+    /// of `unit` or control branches to `fail`. Otherwise `size` resolves
+    /// to a non-negative integer at runtime (a register read or an integer
+    /// literal) and `size * unit` bits are extracted; on a length shortfall
+    /// control branches to `fail`. `flags` carries the BSF_* layout bits
+    /// (only endianness/signedness; for a binary extract these affect
+    /// nothing observable but are carried through for completeness).
+    /// `live` is the GC-live-register hint (unused).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1190` (`bs_get_binary2`),
+    /// lowered to `i_bs_get_binary2` / `i_bs_get_binary_imm2` /
+    /// `i_bs_get_binary_all2` per the size shape; bodies at
+    /// `erts/emulator/beam/emu/bs_instrs.tab:144-226`.
+    BsGetBinary2 {
+        /// Failure label (or `Label::NO_FAIL`).
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Field size in units; ignored when `size_all` is `true`.
+        size: Operand,
+        /// True when the original `Sz` operand was the atom `all`.
+        size_all: bool,
+        /// Bits-per-unit multiplier.
+        unit: u32,
+        /// Endianness / signedness flags (passed through; only layout
+        /// matters for binary extracts).
+        flags: BsFieldFlags,
+        /// Destination register for the extracted sub-binary.
+        dst: Register,
+    },
+
     /// `bs_start_match3 {fail, src, live, dst}` -- begin a binary match.
     ///
     /// The pre-OTP-26 start-match opcode. `bs_start_match4` lowers to this in

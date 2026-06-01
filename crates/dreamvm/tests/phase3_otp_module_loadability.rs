@@ -66,21 +66,28 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // iter 14: bitwise BIFs let `os.beam` lower (it uses `band/2`).
     // Regression here would surface as "iter 14 unwound."
     ("os", Expect::Ok),
-    // iter 17 surface: `peer.beam` uses `bs_init_writable`, an
-    // IR-lowering gap. Flip to `Expect::Ok` once that opcode lands.
-    ("peer", Expect::KnownGap("bs_init_writable")),
+    // iter 17a + 17b: `bs_init_writable` and `bs_get_binary2` land,
+    // so `peer.beam` now lowers cleanly. The previous KnownGap reason
+    // here was the diagnostic anchor for iter 17.
+    ("peer", Expect::Ok),
     // `file.beam` lowers (uses no opcodes DREAM doesn't support); this
     // is the BEAM-side wrapper that delegates to `prim_file:*` NIFs.
     // Pin it as a load gate so the iter-15 file shim regression net
     // covers the autoload step.
     ("file", Expect::Ok),
-    // `prim_file.beam` references `bs_get_binary2`. DREAM's prim_file:*
-    // surface is implemented as BIFs (the boot path never executes
-    // prim_file.beam's bodies), but we pin the gap so a future opcode
-    // close-out is observed here. Flip to `Expect::Ok` when
-    // `bs_get_binary2` lands.
-    ("prim_file", Expect::KnownGap("bs_get_binary2")),
-    ("erlang", Expect::KnownGap("bs_get_binary2")),
+    // `prim_file.beam` previously fenced on `bs_get_binary2`; with that
+    // landed (iter 17b), the next surface is `nif_start` -- the BIF /
+    // NIF-stub entry-point marker. DREAM does not load NIFs so the
+    // implementation will be a no-op opcode, but it stays a KnownGap
+    // until that lowering arm lands. The boot path never executes
+    // prim_file.beam's bodies (DREAM's `prim_file:*` are BIFs), so
+    // this is a regression net rather than a boot blocker.
+    ("prim_file", Expect::KnownGap("nif_start")),
+    // iter 17b unblocked `erlang.beam` -- it used `bs_get_binary2`
+    // (plus a handful of already-supported ops). Pin the loader green
+    // here too; a future opcode regression in the erts erlang module
+    // will fail the smoke loudly.
+    ("erlang", Expect::Ok),
 ];
 
 #[derive(Debug, Clone, Copy)]

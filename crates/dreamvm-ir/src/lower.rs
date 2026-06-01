@@ -1734,6 +1734,45 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_get_binary2/7 -- legacy fixed-size binary extract from a match
+        // context.
+        //
+        // Operands: Fail Ms Live Sz Unit Flags Dst. `Sz` is `sq` (source or
+        // literal): an integer (unit count), a register, or the atom `all`
+        // (take all remaining bits). The atom case is split out into the
+        // `size_all` flag so the interpreter does not have to compare against
+        // an interned atom every dispatch.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1190`.
+        // ------------------------------------------------------------------
+        "bs_get_binary2" => {
+            expect_arg_count(op, args, 7)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            let live = require_u(op, args, 2, "live")?;
+            let (size, size_all) = match get_arg(op, args, 3, "size")? {
+                DisasmOperand::Atom(Some(a)) if a.to_string() == "all" => {
+                    // Placeholder size operand; ignored when size_all is set.
+                    (Operand::Literal(Term::from(0i64)), true)
+                }
+                raw => (lower_operand_val(op, raw, "size", atom_table)?, false),
+            };
+            let unit = require_u(op, args, 4, "unit")?;
+            let flags = bs_flags(op, args, 5, "flags")?;
+            let dst = require_dst_reg(op, args, 6, "dst")?;
+            out.push(Instruction::BsGetBinary2 {
+                fail,
+                ms,
+                live,
+                size,
+                size_all,
+                unit,
+                flags,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // bs_init_writable/0 -- initialise a writable binary in X(0).
         //
         // Zero-arity opcode; the size source and destination wrapper moves

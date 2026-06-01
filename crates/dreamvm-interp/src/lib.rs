@@ -8063,6 +8063,33 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // bs_get_binary2 {fail, ms, live, size, unit, flags, dst} --
+            // legacy fixed-size binary extract from a match context. `bs_match`
+            // (OTP 25+) handles most patterns, but standalone bs_get_binary2
+            // still appears in OTP 28 stdlib modules (peer/prim_file/erlang).
+            // ------------------------------------------------------------------
+            Instruction::BsGetBinary2 {
+                fail,
+                ms,
+                size,
+                size_all,
+                unit,
+                dst,
+                ..
+            } => {
+                dispatch::binary::get_binary2(
+                    process,
+                    &cur_module,
+                    *fail,
+                    ms,
+                    size,
+                    *size_all,
+                    *unit,
+                    *dst,
+                )?;
+            }
+
+            // ------------------------------------------------------------------
             // bs_init_writable -- replace X(0) with an empty binary. The size
             // hint X(0) previously held is discarded; DREAM's immutable binary
             // representation can't use it.
@@ -14169,6 +14196,144 @@ mod tests {
                 "X(0) must be empty binary after bs_init_writable (hint {hint:?})"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // bs_get_binary2 -- legacy fixed-size / all-remaining binary extract.
+    //
+    // The opcode reads the match context from `ms`, optionally branches to
+    // `fail` on a shortfall, and lands the extracted sub-binary in `dst`.
+    // We pin both shapes: a fixed-size read that succeeds (advances the
+    // context, populates dst) and a shortfall that branches without
+    // mutating the source register.
+    // -----------------------------------------------------------------------
+
+    fn bs_get_binary2_module(size: Operand, size_all: bool) -> DreamModule {
+        use dreamvm_ir::{BsFieldFlags, Label};
+
+        let fail = Label(1);
+        let return_label = Label(2);
+        let instructions = vec![
+            Instruction::Label { n: 3 },
+            // bs_start_match3 X[0] -> X[0]; non-binary src branches to fail.
+            Instruction::BsStartMatch3 {
+                fail,
+                src: Operand::Register(Register::X(0)),
+                live: 1,
+                dst: Register::X(0),
+            },
+            // bs_get_binary2 X[0] -> X[1]; shortfall branches to fail.
+            Instruction::BsGetBinary2 {
+                fail,
+                ms: Operand::Register(Register::X(0)),
+                live: 2,
+                size,
+                size_all,
+                unit: 8,
+                flags: BsFieldFlags::default(),
+                dst: Register::X(1),
+            },
+            // Success path: leave X[0]=ctx, X[1]=extracted, return.
+            Instruction::Jump {
+                label: return_label,
+            },
+            // Fail label -- mark by writing the atom 'fail_branch' into X[1]
+            // so the test can distinguish success from branch.
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(-1i64)),
+                dst: Register::X(1),
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ];
+
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("bs_get_binary2_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        // Index of each Label{n} in `instructions`.
+        label_offsets.insert(Label(3), 0usize);
+        label_offsets.insert(Label(1), 4usize);
+        label_offsets.insert(Label(2), 6usize);
+        DreamModule {
+            name,
+            functions: Vec::new(),
+            instructions,
+            label_offsets,
+        }
+    }
+
+    #[test]
+    fn bs_get_binary2_fixed_size_extracts_prefix() {
+        // 4-byte input; extract 2 bytes (size=2, unit=8 = 16 bits).
+        // Expect X[1] to hold the first 2 bytes as a binary.
+        let module = bs_get_binary2_module(Operand::Literal(Term::from(2i64)), false);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_binary2 run failed: {result:?}");
+        assert_eq!(
+            process.x_regs[1],
+            Term::binary(vec![0xAA, 0xBB]),
+            "extracted prefix mismatch"
+        );
+    }
+
+    #[test]
+    fn bs_get_binary2_shortfall_branches_to_fail() {
+        // 4-byte input; ask for 5 bytes (40 bits). Must branch to fail.
+        let module = bs_get_binary2_module(Operand::Literal(Term::from(5i64)), false);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_binary2 run failed: {result:?}");
+        // Fail-branch sentinel: Move -1 into X[1].
+        assert_eq!(
+            process.x_regs[1],
+            Term::from(-1i64),
+            "expected fail branch sentinel; got {:?}",
+            process.x_regs[1]
+        );
+    }
+
+    #[test]
+    fn bs_get_binary2_size_all_takes_remainder() {
+        // size_all extracts the whole remaining tail. With a fresh context
+        // that's the whole 4-byte input.
+        let module = bs_get_binary2_module(Operand::Literal(Term::from(0i64)), true);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0x01, 0x02, 0x03, 0x04]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_binary2 run failed: {result:?}");
+        assert_eq!(
+            process.x_regs[1],
+            Term::binary(vec![0x01, 0x02, 0x03, 0x04]),
+            "all-remaining tail mismatch"
+        );
+    }
+
+    #[test]
+    fn bs_get_binary2_negative_size_branches_to_fail() {
+        // A negative size is invalid in BEAM; the match fails (no badarg
+        // raised) -- mirrors the C-side behaviour of erts_bs_get_binary_2.
+        let module = bs_get_binary2_module(Operand::Literal(Term::from(-1i64)), false);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_get_binary2 run failed: {result:?}");
+        assert_eq!(
+            process.x_regs[1],
+            Term::from(-1i64),
+            "expected fail branch sentinel"
+        );
     }
 
     #[test]

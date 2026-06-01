@@ -418,6 +418,86 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_get_binary2 {fail, ms, live, size, unit, flags, dst}` -- extract a
+/// fixed-size (or all-remaining) sub-binary from the match context in `ms`.
+///
+/// On `size_all` the entire remaining tail is bound, subject to the unit
+/// alignment check; otherwise `size` resolves to a non-negative integer and
+/// `size * unit` bits are extracted. On a length shortfall the handler
+/// branches to `fail` with the context register left at its prior position
+/// -- the BEAM convention is "commit on success only," and we mirror it by
+/// working against a mutable borrow and writing the advanced context back
+/// only after the read succeeds.
+///
+/// `flags` is carried for completeness; for a binary extract only layout
+/// bits matter and DREAM's `Repr::Binary` is byte-granular, so the flags
+/// have no observable effect at v0.5.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_binary2<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    size: &Operand,
+    size_all: bool,
+    unit: u32,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+
+    // Resolve the requested bit-count up-front so a bad size operand fails
+    // before any context mutation.
+    let num_bits: Option<usize> = if size_all {
+        None
+    } else {
+        let value = eval_operand(size, process)?;
+        let n = i64::try_from(value).map_err(|_| InterpError::UnsupportedInstruction {
+            name: "bs_get_binary2: size operand was not an integer",
+        })?;
+        if n < 0 {
+            // Negative size in BEAM fails the match (badarg path -> Fail).
+            return branch_fail(process, module, fail);
+        }
+        Some((n as usize) * (unit as usize))
+    };
+
+    // Work against the context held in the register. `eval_operand` returns
+    // a clone, but a successful read advances the position, so we write the
+    // advanced context back -- mirroring the `bs_match` Binary command path.
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_get_binary2: source register did not hold a match context",
+        })?;
+
+    let result = match num_bits {
+        Some(bits) => ctx.get_binary(bits),
+        None => {
+            // i_bs_get_binary_all2: the remaining length must be a multiple
+            // of unit; otherwise branch to fail.
+            if unit > 1 && !ctx.bits_remaining().is_multiple_of(unit as usize) {
+                return branch_fail(process, module, fail);
+            }
+            ctx.get_tail()
+        }
+    };
+
+    match result {
+        Ok(term) => {
+            // Commit: advanced context, then the extracted binary.
+            store_register(ms_reg, ctx_term, process)?;
+            store_register(dst, term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) => branch_fail(process, module, fail),
+        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            name: "bs_get_binary2: non-byte-aligned sub-binary (bitstring deferred)",
+        }),
+    }
+}
+
 /// `bs_init_writable` -- replace X(0) with a fresh empty binary.
 ///
 /// In C BEAM this allocates a refc binary marked `BIN_FLAG_WRITABLE` whose

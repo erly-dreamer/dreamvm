@@ -2041,6 +2041,91 @@ fn bs_init_writable_lowers_to_zero_operand_variant() {
     assert!(found, "BsInitWritable not emitted: {:?}", dm.instructions);
 }
 
+// ---------------------------------------------------------------------------
+// bs_get_binary2/7 -- legacy binary extract. Two shapes worth pinning:
+// fixed-size (Sz is an integer or register) and all-remaining (Sz is the
+// atom `all`). The `size_all` flag is what the interpreter dispatches on,
+// so getting the lowering split right is what keeps the runtime hot path
+// from comparing against an interned atom.
+// ---------------------------------------------------------------------------
+
+fn bs_get_binary2_module(size_arg: DisasmOperand) -> dreamvm_loader::ModuleRepr {
+    use std::str::FromStr;
+    one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_get_binary2", 119, 7),
+                vec![
+                    DisasmOperand::Label(1), // Fail label = 1
+                    DisasmOperand::XReg(0),  // Ms
+                    DisasmOperand::U(2),     // Live
+                    size_arg,                // Sz (varies per test)
+                    DisasmOperand::U(8),     // Unit
+                    DisasmOperand::U(0),     // Flags
+                    DisasmOperand::XReg(1),  // Dst
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    )
+}
+
+#[test]
+fn bs_get_binary2_fixed_size_lowers_with_size_all_false() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_get_binary2_module(DisasmOperand::U(4));
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let got = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsGetBinary2 {
+                size_all,
+                unit,
+                dst,
+                ..
+            } => Some((*size_all, *unit, *dst)),
+            _ => None,
+        })
+        .expect("BsGetBinary2 emitted");
+    assert!(!got.0, "fixed-size must produce size_all=false");
+    assert_eq!(got.1, 8, "unit carried unchanged");
+    assert_eq!(got.2, Register::X(1), "dst carried unchanged");
+}
+
+#[test]
+fn bs_get_binary2_size_all_atom_lowers_with_size_all_true() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_get_binary2_module(DisasmOperand::Atom(Some(Atom::from_str("all").unwrap())));
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let size_all = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsGetBinary2 { size_all, .. } => Some(*size_all),
+            _ => None,
+        })
+        .expect("BsGetBinary2 emitted");
+    assert!(size_all, "atom `all` must produce size_all=true");
+}
+
 #[test]
 fn bs_init_writable_rejects_extra_operand() {
     // A miscompiled bs_init_writable carrying an operand must be rejected --
