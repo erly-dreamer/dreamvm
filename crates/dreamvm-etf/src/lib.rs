@@ -35,5 +35,5 @@ mod conv;
 mod error;
 
 pub use codec::{binary_to_term, term_to_binary};
-pub use conv::{dream_to_etf, etf_to_dream};
+pub use conv::{dream_to_etf, dream_to_etf_unindexed, etf_to_dream, etf_to_dream_unindexed};
 pub use error::EtfError;

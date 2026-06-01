@@ -794,6 +794,8 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "dreamvm-timer",
+ "erly-etf",
+ "erly-io-lib",
  "erly-symbols",
  "num-bigint",
  "num-traits",
@@ -1556,6 +1558,15 @@ version = "0.0.0"
 dependencies = [
  "erly-symbols",
  "flate2",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-io-lib"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
  "thiserror",
 ]
 

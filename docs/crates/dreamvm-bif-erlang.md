@@ -560,22 +560,33 @@ counter now lives). `cargo xtask gen-counters-oracle` (wired into
 `gen-all-oracles`) re-verifies the deterministic cases live against the
 pinned OTP (ADR 0008).
 
-## v0.5 Phase 1: adopt `erly-io-lib` (planned -- io_lib, erly-first)
+## v0.5 Phase 1: adopt `erly-io-lib` (landed -- io_lib, erly-first)
 
-`src/io_format.rs` is an explicit **subset** of `io_lib:format/2`. The erly-first
-policy (`docs/stewardship/erly-boundary.md`) plus the boot-substrate program
-(`docs/process/plan.md` Phase 1) call for switching DREAM to consume
-`erly-io-lib` -- the complete, oracle-tested OTP port (number / float / `~p` /
-`~w` / `~s` formatting) -- and **deleting the subset**. The motivation is
-load-bearing: `io_lib:format` is on the boot path (every crash report and error
-message renders through it), and the subset is a known gap (survey gap #10). The
-DREAM side keeps only the thin BIF registration / dispatch wrapper around the
-erly formatter; it owns none of the formatting semantics.
+`src/io_format.rs` was an explicit **subset** of `io_lib:format/2` through
+v0.4. The erly-first policy (`docs/stewardship/erly-boundary.md`) plus the
+boot-substrate program (`docs/process/plan.md` Phase 1) called for switching
+DREAM to consume `erly-io-lib` -- the complete, oracle-tested OTP port
+(number / float / `~p` / `~w` / `~s` formatting) -- and **deleting the
+subset**. The motivation was load-bearing: `io_lib:format` is on the boot
+path (every crash report and error message renders through it), and the
+subset was a known gap (survey gap #10).
 
-This is bundled with Phase 1 (file I/O) because both are boot-path I/O
-primitives sourced from erly. It also retires the `dreamvm-term::float_fmt`
-float-formatting path on contact (erly-io-lib's `float` / `write` cover it). DoD
-detail and the cross-reference live in `docs/crates/dreamvm-bif-file.md`.
+**Landed.** `io_format.rs` is now a thin BIF-side wrapper: it extracts the
+format string from a Term (charlist / binary, with atom rejected per OTP),
+flattens the args list, converts each arg through
+`dreamvm_etf::dream_to_etf_unindexed`, and hands the pair to
+`erly_io_lib::format`. DREAM owns none of the formatting semantics. The 1000+
+lines of in-tree directive parsing + ~w / ~p / ~s / ~b / ~c / ~f / ~e / ~g /
+width / precision / `~t` modifier / `~i` / `~~` / `~n` rendering are gone.
+
+**Not retired in this chunk.** `dreamvm-term::float_fmt` still backs the
+`Display for Term` impl (`Term::fmt -> display_term -> float_fmt::format_float`).
+Routing Display through `erly-io-lib` would require a `dreamvm-term ->
+dreamvm-etf -> erly-io-lib` dependency chain, but `dreamvm-etf` already
+depends on `dreamvm-term`. The cycle is real, not a bookkeeping issue; killing
+float_fmt is a separate sweep that needs the Display impl moved up the
+layer stack first. Logged as a follow-up; `io:format` (the boot-path consumer)
+already uses the erly renderer, which is what Phase 1's DoD calls for.
 
 ## Dependencies
 

@@ -15,6 +15,8 @@ dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-timer = { path = "../dreamvm-timer" }
+erly-etf = { workspace = true }
+erly-io-lib = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
