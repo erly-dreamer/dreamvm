@@ -203,16 +203,42 @@ reply shape; the interpreted `erl_scan`/`erl_parse` half of
 
 ## Up next
 
-The next Phase 3 iteration: wire disk-based `.app` resource loading
-into `dreamvm-interp/src/lib.rs::handle_load_application`. When called
-with a bare-atom arg (no inline keys), the intercept must locate
-`<name>.app` on the code path via `CodePath::where_is_file` (or
-equivalent), read it through Phase 1's `prim_file`-backed surface,
-parse the resource via `erly-app-resource::from_source_bytes` (already
-the path the daemon's `seed_app_env` uses), then call
-`ApplicationController::load(...)`. The instrument's panic message
-then becomes the next iteration's surface; iterate until the probe
-goes green.
+The Phase 3 empirical loop is in flight; iterations 1-5 landed as their
+own commits. The probe is `#[ignore]`d so `just preflight` stays green;
+each iteration updates its panic message with the next surface so the
+diff names the work.
+
+**Iterations 1-5 (landed):**
+
+1. Probe scaffolded (`crates/dreamvm/tests/phase3_otp_boot.rs`).
+2. Disk-based `.app` loading in `handle_load_application` (via the new
+   `dreamvm-config::load_app_keys_from_source` helper).
+3. `optional_applications` key end-to-end (`AppKeys` field +
+   `app_to_keys` projection + `get_key` arm).
+4. Probe pre-stages `dreamvm_app_master.beam` (DREAM-shipped, not
+   OTP-shipped; see production-gap note below).
+5. `BootExecutor::kernel_process` now drives the start MFA to normal
+   exit and registers the pid the MFA *returned* (`{ok, Pid}` /
+   `{ok, Pid, _}` / bare `Pid`) -- matches OTP `start_in_kernel/5`.
+
+**Iteration 6 (next):** the `kernelProcess` for
+`logger_server:start_link/0` now actually runs but the interpreter
+raises `InterpError::UnsupportedInstruction { name: "call_ext_only" }`
+on some MFA in the `logger_server`/`gen_server`/`proc_lib` start chain
+that the dispatch fallbacks (BIF / process-BIF / lists-HO / maps-HO /
+ETS-HO / module-table / auto-load) can't resolve. Run the probe with
+`DREAMVM_TRACE_DISPATCH=1` to identify the failing M:F/A, then wire
+the missing primitive. The empirical loop continues until the probe's
+`is_running("kernel")` assertion goes green.
+
+**Production gap (parallel to the loop):** the daemon's OTP-path boot
+will need a production load path for `dreamvm_app_master.beam` -- the
+probe stages it from `dreamvm-test-fixtures` (a dev-only crate) into
+a tempdir on the code path. The matching production move is to embed
+the master fixture in `dreamvm-sched` (or `dreamvm-application`) and
+pre-register it on `Scheduler::new` when the application controller
+is set up. Not on the Phase 3 probe critical path; can land in
+parallel or after the loop closes.
 
 ## Soon
 
