@@ -96,64 +96,48 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 10 -- `os:system_time/1` + investigate "run queue
-drained while boot driver still alive".** With iter 9 landed
-(spawn_monitor/1 + the pdict /0 forms), the probe descends much
-further: `kernel:start/2` runs `logger:internal_init_logger`,
-`logger:set_primary_config/2`, `logger:allow/2`, then hits
-`os:system_time/1 -> undef` (called from logger's macro_log machinery
-to stamp the boot message) repeatedly. The driver then stalls with
-`run queue drained while boot driver still alive` -- the boot driver
-is parked waiting on a message from a process that has nothing more
-to do.
+**Phase 3 iteration 11 -- application_controller doesn't flip kernel to
+`running` after `kernel:start/2` returns `{ok, Pid}`.** With iter 10's
+`os:system_time/0,1` + `os:perf_counter/0,1` landed, the kernel apply
+returns normally end-to-end -- no more "run queue drained" stall, no
+more `undef` along the boot path. But the probe still trips on its
+tail assertion: `ctrl.is_running("kernel")` returns false. This is the
+seam issue iter 8 named.
 
-Two surfaces to close in iter 10:
+`application:ensure_all_started(kernel)` returns successfully, which
+means the AC intercept's `start_application/2` flow ran:
+`start_application` returns `Redirect` to `dreamvm_app_master:boot/4`,
+boot/4 runs `kernel:start(normal, [])`, gets back `{ok, KernelSupPid}`,
+then is supposed to call `application_controller:register_started/4`
+(handled by `handle_register_started` -> `ctrl.record_started`). One of
+those steps is silently failing -- either the redirect isn't returning
+to a code path that calls register_started, or register_started is
+being called with a shape the dispatcher rejects.
 
-1. **`os:system_time/1`** -- OTP `bif.c::os_system_time_1`. Takes a time
-   unit atom (`seconds`/`millisecond`/`microsecond`/`nanosecond`/
-   `native`) or a positive integer (per-second resolution) and returns
-   the wall-clock time in that unit. DREAM already has the time epoch
-   infrastructure under `bif_erlang::stdlib::monotonic_time/1`; mirror
-   it for `os:` with wall-clock-anchored rather than monotonic.
-
-2. **Run-queue stall.** The driver's `handle_kernel_process` after the
-   iter-7 register-drop returns immediately on `{ok, Pid}`. So the
-   stall is most likely inside the *kernel apply* itself: `kernel:start
-   /2`'s `supervisor:start_link({local, kernel_sup}, kernel, [])` spawns
-   a supervisor child that waits in `proc_lib:init_ack` for the
-   parent's `{Init, ok, Pid}` message. The DREAM scheduler runs the
-   parent (boot driver) until it issues `receive`, then has no other
-   runnable processes; the supervisor child never gets scheduled
-   because its `spawn_intent` was never drained. Investigate whether
-   the iter-7 spawn_opt/2 path correctly enqueues the new process for
-   scheduling, vs only recording the intent.
-
-**Definition of done:** the probe surfaces a different stall reason
-than `run queue drained` AND the trace shows logger emitting at least
-one `macro_log` -> backend dispatch (proving the kernel:start init
-chain ran end-to-end). When the stall is fully resolved,
-`ctrl.is_running("kernel")` will follow from the `start_application
-/2` success path; if that requires extra wiring it becomes iter 11.
+**Definition of done:** `ctrl.is_running("kernel")` returns true after
+the probe's apply succeeds, and the embedded `dreamvm_app_master.beam`
+unambiguously routes `{ok, SupPid}` through `register_started/4` on
+success. Once green, drop `#[ignore]` on the probe in the same commit
+and Phase 3 joins the regular gate.
 
 ## Last completed
 
-**Phase 3 iteration 9 -- `erlang:spawn_monitor/1` + the pdict /0
-intercepts.** spawn_monitor/1 implemented as a thin shim over
-`spawn_opt/2` with `[monitor]` synthesised inline; closes the
-spawn-side gap for OTP behaviours that monitor their workers
-atomically. The pdict /0 family (`get/0`, `erase/0`, `get_keys/0,1`)
-landed as inline intercept arms next to `get/1` / `put/2` /
-`erase/1` -- each /0 form needs the running process's pdict, which a
-stateless BIF cannot reach, so the intercept is the right home.
-The two together pushed the probe from the iter-8 controller-state
-stall into a substantially deeper boot path (logger config + primary
-config setup all green); the new surface is iteration 10's
-`os:system_time/1` + run-queue stall.
+**Phase 3 iteration 10 -- `os:system_time/0,1` + `os:perf_counter/0,1`.**
+OTP `os.erl` declares these as NIF stubs; the emulator owns them. DREAM
+adds them at the BIF layer (same time epoch as `erlang:system_time` and
+`erlang:monotonic_time` -- DREAM is a no-time-warp node, so the OS and
+Erlang surfaces coincide). The four BIFs unblocked `logger:macro_log/4`'s
+boot-time metadata stamping, which was the run-queue stall's actual
+root cause: the boot driver was parked on a receive while the only
+runnable process was logging machinery that crashed mid-frame on the
+undef -- no surviving runnable, no progress. With the BIFs landed the
+kernel apply returns normally and the original iter-8 controller-state
+gap is now the next surface.
 
-**Iteration 8** never materialised as a standalone surface: the
-iter-9 BIFs unblocked enough of `kernel:start/2` that the controller
-state gap became a downstream symptom of the scheduling stall rather
-than its own surface. Iter 10 picks up there.
+**Iter 9** (spawn_monitor/1 + the pdict /0 intercepts) and **iter 7**
+(spawn_opt/2, type-test BIFs, boot-driver no-double-register) and
+**iter 6** (apply/3 auto-load + ets:whereis/1) were the prior runs;
+each took a discrete step closer to a working `kernel:start/2`.
 
 ## Up next
 
