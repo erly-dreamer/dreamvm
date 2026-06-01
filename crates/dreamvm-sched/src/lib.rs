@@ -42,10 +42,14 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-sched.md`.
 
+#[cfg(feature = "otp-interp-boot")]
+mod boot_executor;
 mod pool;
 mod queue;
 mod task;
 
+#[cfg(feature = "otp-interp-boot")]
+pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use pool::Pool;
 pub use queue::Priority;
 pub use task::Task;

@@ -75,8 +75,8 @@ pub use artifacts::{
 };
 pub use async_loader::{AsyncLoaderError, load_beam_file};
 pub use boot::{
-    BootContext, BootInstruction, BootScript, BootScriptError, interpret_boot_script,
-    parse_boot_script,
+    ApplyEntry, BootContext, BootInstruction, BootScript, BootScriptError, KernelProcessEntry,
+    interpret_boot_script, parse_boot_script,
 };
 pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
 pub use purger::PurgerState;

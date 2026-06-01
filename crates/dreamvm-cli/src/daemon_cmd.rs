@@ -102,6 +102,15 @@ pub struct DaemonArgs {
     #[arg(long = "boot-app", value_name = "FILE")]
     pub boot_app: Vec<PathBuf>,
 
+    /// Path to a `.boot` release script (`-boot` equivalent). When `dream.toml
+    /// [boot] controller = "otp"` (the default) and a path is supplied, the
+    /// OTP-path boot-script executor (ADR 0011) drives it before the node
+    /// idles/serves: primLoad + kernelProcess + apply per OTP semantics. Absent,
+    /// or `controller = "rust"`, leaves the daemon in the lazy-load-only path
+    /// (apps started by an explicit `application:start` over the wire).
+    #[arg(long = "boot", value_name = "FILE")]
+    pub boot: Option<PathBuf>,
+
     /// Distribution listen port. `0` (the default) binds an ephemeral port. A
     /// `dream.toml [dist] port_min` is used when this is unset.
     #[arg(long = "listen-port", value_name = "PORT")]
@@ -360,6 +369,13 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // hundreds of modules lazily on first call.
     configure_code_path(&mut scheduler, &args, &config)?;
 
+    // ADR 0011: drive the OTP-path `.boot`-script executor when the selector
+    // is `otp` (the default) and a boot file is configured. The OTP path runs
+    // the real OTP `init` / `application_controller` in the interpreter; the
+    // Rust path uses `dreamvm-application`'s native controller and does not
+    // execute `.boot` apply directives.
+    run_boot_script(&mut scheduler, &args, &config)?;
+
     // A node without a name is a non-distributed node: boot the substrate, print
     // the banner (already done), and idle until signalled. With a name, bring up
     // distribution.
@@ -513,6 +529,79 @@ fn configure_code_path(
         );
     }
     Ok(())
+}
+
+/// ADR 0011: drive the OTP-path `.boot`-script executor when the resolved
+/// `[boot] controller` is `"otp"` (the default) and a `--boot` path was
+/// supplied. Walks the script in order: primLoad + kernelProcess + apply,
+/// blocking each apply until its MFA reaches a terminal state. A failure is
+/// fatal (a real boot cannot proceed past a failed primLoad or a crashed
+/// apply); the daemon surfaces it as a load error and exits.
+///
+/// When the selector is `"rust"`, this is a no-op: the existing daemon flow
+/// (B1's Rust `ApplicationController` + the auto-load hook + an
+/// `application:start` driven later by the acceptance harness over the wire)
+/// remains the path.
+///
+/// When `controller = "otp"` but no `--boot` was supplied, the daemon emits a
+/// diagnostic and continues with the lazy-load-only flow rather than blocking
+/// startup -- the OTP path expects a release boot script, but pre-Phase-3 we
+/// still want a daemon that comes up without one for the cluster tests.
+///
+/// When the `otp-interp-boot` Cargo feature is *compiled out* (the pure-Rust
+/// single-binary build), `controller = "otp"` is itself a configuration error
+/// the daemon refuses loudly rather than silently falling back.
+fn run_boot_script(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    config: &VmConfig,
+) -> Result<(), DaemonError> {
+    use dreamvm_config::BootController;
+
+    match config.boot.controller {
+        BootController::Rust => Ok(()),
+        BootController::Otp => run_otp_boot(scheduler, args),
+    }
+}
+
+#[cfg(feature = "otp-interp-boot")]
+fn run_otp_boot(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+    use dreamvm_code_server::parse_boot_script;
+    use dreamvm_sched::BootExecutor;
+
+    let Some(path) = &args.boot else {
+        eprintln!(
+            "dreamvm daemon: [boot] controller = \"otp\" but no --boot supplied; \
+             continuing with lazy-load-only flow (apps must be started over the wire)"
+        );
+        return Ok(());
+    };
+
+    let bytes = std::fs::read(path)
+        .map_err(|e| DaemonError::usage(format!("cannot read --boot {}: {e}", path.display())))?;
+    let script = parse_boot_script(&bytes)
+        .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
+
+    println!(
+        "dreamvm daemon: executing .boot script ({} instructions) via OTP path (ADR 0011)",
+        script.instructions.len()
+    );
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("boot script: {e}")))?;
+
+    println!("dreamvm daemon: .boot script complete");
+    Ok(())
+}
+
+#[cfg(not(feature = "otp-interp-boot"))]
+fn run_otp_boot(_scheduler: &mut Scheduler, _args: &DaemonArgs) -> Result<(), DaemonError> {
+    Err(DaemonError::usage(
+        "dream.toml [boot] controller = \"otp\" but this build does not include the \
+         OTP-interp boot path (the `otp-interp-boot` feature is off). Set controller = \
+         \"rust\" or rebuild with the feature enabled (ADR 0011).",
+    ))
 }
 
 /// Drive the unified single-scheduler node loop until a shutdown signal fires

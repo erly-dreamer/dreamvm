@@ -103,8 +103,37 @@ shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 2 -- Dual-impl scaffolding + BIF gap-fill** is the next chunk;
-see *Soon* below for the brief. Pull it into *Now* when work begins.
+**Phase 2 -- Dual-impl scaffolding + BIF gap-fill.** The scaffolding
+half has LANDED:
+
+- **`[boot] controller = "otp" | "rust"`** in `dream.toml` (default
+  `"otp"`, ADR 0011): `dreamvm-config` parses + validates eagerly
+  (unknown values are a loud `BadBootController`), resolves into
+  `VmConfig::boot.controller`.
+- **`BootExecutor`** in `dreamvm-sched::boot_executor` (behind the
+  `otp-interp-boot` Cargo feature, default on; the pure-Rust single-
+  binary build excludes it). Implements `BootContext` against a live
+  `Scheduler`: `primLoad` -> `ensure_module_loaded` per module,
+  `kernelProcess` -> spawn + `register_name`, `apply` -> spawn + drive
+  `run_one` until the target pid reaches a terminal state. End-to-end
+  proof via `tests/boot_executor.rs` against real `erlc`-compiled
+  `.beam` fixtures (happy path, NoFile, apply-crash, kernel-process
+  registration).
+- **Daemon dispatch** in `dreamvm-cli`: new `--boot` flag, the daemon
+  parses the `.boot` and runs the executor when
+  `controller = "otp"` (default). `controller = "rust"` is a no-op
+  (existing flow). When the feature is compiled out *and* the file
+  asks for the OTP path, the daemon refuses loudly rather than
+  silently falling back.
+
+What remains in Phase 2:
+
+- **Survey-driven BIF gap-fill** -- the 18 OTP bootstrap modules + the
+  10 named gaps (persistent_term, erts_code_purger, erl_prim_loader,
+  io_lib_format [-> `erly-io-lib`], monitor/3 alias, send/3 noconnect,
+  cancel_timer/2 opts, ETS completeness, code-loading pipeline,
+  processes_iterator). A parallel Elixir-side BIF audit runs alongside
+  (Elixir's `:elixir` / `:logger` deps are not in the OTP survey).
 
 ## Last completed
 
@@ -145,23 +174,11 @@ when the empirical Phase 3 boot loop loads kernel/stdlib.
 
 ## Up next
 
-Phase 1 has no follow-on item before Phase 2; the next chunk is *Soon*.
+Phase 2 gap-fill: survey the OTP bootstrap-module BIF inventory and
+fill what DREAM is missing. The scaffolding above is the substrate the
+empirical loop (Phases 3-5) runs on top of.
 
 ## Soon
-
-**Phase 2 -- Dual-impl scaffolding + BIF gap-fill.** The `.boot`-script
-*executor* (the OTP path) in `dreamvm-code-server::boot.rs` consuming
-`erly-boot-script`, plus the Cargo-feature gate + `dream.toml [boot]
-controller = otp|rust` runtime selector (ADR 0011). Survey-driven BIF
-gap-fill (verify-and-fill against the OTP-stdlib-BIF inventory: the 18
-bootstrap modules + the 10 named gaps -- persistent_term,
-erts_code_purger, erl_prim_loader, io_lib_format [-> `erly-io-lib`],
-monitor/3 alias, send/3 noconnect, cancel_timer/2 opts, ETS
-completeness, code-loading pipeline, processes_iterator). A parallel
-Elixir-side BIF audit runs alongside (Elixir's `:elixir` / `:logger`
-deps are not in the OTP survey). See
-`docs/crates/dreamvm-code-server.md` (boot executor + dual-AC selector)
-and `docs/crates/dreamvm-application.md` (the Rust path).
 
 **Phase 3 -- OTP kernel/stdlib boot (empirical loop).** The daemon
 drives `application:load` (real `file:consult` from Phase 1) +
@@ -201,7 +218,7 @@ the foundation ("what already works" above).
 | ----- | ---------- |
 | 0 -- Dispatch foundation | (done; #71 closed) |
 | 1 -- File I/O | (done; #70 closed via 1A+1B+1C+1E+1F) |
-| 2 -- Dual-impl + gap-fill | #72 setup (boot executor + selector); survey gap-fill |
+| 2 -- Dual-impl + gap-fill | #72 setup (boot executor + selector -- scaffolding LANDED); survey gap-fill (open) |
 | 3 -- OTP boot | #72 (empirical loop, OTP leg) |
 | 4 -- Elixir/:logger boot | #72 (empirical loop, Elixir leg) |
 | 5 -- Phoenix/bandit boot | #72 (empirical loop, Phoenix leg) |

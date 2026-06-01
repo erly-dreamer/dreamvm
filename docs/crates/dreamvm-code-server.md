@@ -6,9 +6,12 @@ Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
   code search path + on-disk lazy loading + release-artifact ingestion;
   boot.rs migrated onto erly-boot-script -- ADR 0010); v0.5 D3 (`can_load`
   prepare-time purge-state probe + `rollback_to_old` reverse-swap for the
-  cluster-reload rollback); v0.5 boot-substrate Phase 2 (PLANNED -- the `.boot`
-  *executor* that drives the OTP application-controller bootstrap + the dual-AC
-  Cargo-feature/runtime selector, ADR 0011)
+  cluster-reload rollback); v0.5 boot-substrate Phase 2 (scaffolding LANDED --
+  `BootContext` trait/seam stays here; the live `.boot` executor (a `BootContext`
+  impl that drives `Scheduler::ensure_module_loaded` / `Scheduler::spawn` /
+  `Scheduler::run_one`) ships in `dreamvm-sched::boot_executor` behind the
+  `otp-interp-boot` Cargo feature; the runtime selector is `dream.toml [boot]
+  controller = "otp" | "rust"` -- ADR 0011)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -64,7 +67,9 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `Stop` variant (no `eval_script/2` clause in OTP) was dropped in the
   migration.
 - **Boot-script *executor* (the OTP application-controller path, ADR 0011;
-  planned -- Phase 2).** Beyond seeding the initial module set, the executor
+  scaffolding LANDED at v0.5 Phase 2 -- the `BootContext` trait/seam ships
+  here, the live impl ships in `dreamvm-sched::boot_executor`).** Beyond
+  seeding the initial module set, the executor
   drives the *full* OTP bootstrap the way `erl -boot` does: it walks the
   release `.boot` instruction stream (`preLoaded` / `primLoad` /
   `kernelProcess` / `apply` / `path` / `kernel_load_completed`), lazy-loads each
@@ -77,7 +82,7 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   dual application-controller (ADR 0011) and the v0.5 headline boot driver. The
   parser stays `erly-boot-script`; the *executor* (the side-effecting walk that
   loads + spawns + applies) is owned here.
-- **Dual-AC runtime selector (ADR 0011; planned -- Phase 2).** The OTP-interp
+- **Dual-AC runtime selector (ADR 0011; scaffolding LANDED at v0.5 Phase 2).** The OTP-interp
   boot path (this executor's load+spawn+apply of `init` /
   `application_controller`) is behind a **Cargo feature gate**; the pure-Rust
   single-binary build excludes it. When both controllers are compiled in, the

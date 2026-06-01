@@ -1321,6 +1321,7 @@ dependencies = [
  "dreamvm-bif-ssl",
  "dreamvm-code-server",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-gc",
  "dreamvm-interp",
@@ -1333,8 +1334,10 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "dreamvm-timer",
+ "erly-etf",
  "erly-symbols",
  "serde",
+ "thiserror",
  "tokio",
  "toml 0.8.23",
 ]

@@ -35,8 +35,25 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 dreamvm-timer = { path = "../dreamvm-timer" }
+# Phase 2 OTP-path boot executor: converts ETF args from .boot apply/kernelProcess
+# directives into DREAM Terms before spawning. Optional -- the pure-Rust
+# single-binary build excludes the OTP-interp boot path (ADR 0011).
+dreamvm-etf = { path = "../dreamvm-etf", optional = true }
+erly-etf = { workspace = true, optional = true }
 erly-symbols = { workspace = true }
+thiserror = { workspace = true, optional = true }
 tokio = { workspace = true }
+
+[features]
+# `otp-interp-boot`: compile in the OTP-path `.boot`-script executor that
+# drives the real OTP `init` / `application_controller` bootstrap in the
+# interpreter (ADR 0011). Default-on for the workstation build; excluded
+# from the pure-Rust single-binary build, which carries only
+# `dreamvm-application`'s native controller. When both are compiled in,
+# `dream.toml [boot] controller = "otp" | "rust"` picks at boot which one
+# drives.
+default = ["otp-interp-boot"]
+otp-interp-boot = ["dep:dreamvm-etf", "dep:erly-etf", "dep:thiserror"]
 
 [dev-dependencies]
 dreamvm-loader = { path = "../dreamvm-loader" }
