@@ -31,27 +31,6 @@ Captured during the iteration-5 + design-pass + iteration-6-prep work;
 each one was flagged in a session retrospective and routed here pending
 schedule.
 
-- **`erlang:apply/3` does not trigger auto-load on an unknown module
-  (iteration 6's structural blocker).** The intercept in
-  `dreamvm-interp/src/lib.rs` (both the call and tail-call arms, around
-  the `if !dispatched { raise_exc!(undef) }` fallback) raises `undef`
-  immediately when `dest.module` is absent from `ctx.module_table`.
-  Regular `CallExt` has `signal_autoload!` for the same case (returns
-  `InterpError::ModuleNotLoaded { resume_ip }`, scheduler loads the
-  `.beam`, retries the same opcode). Mirror the pattern in both apply/3
-  arms with `resume_ip = process.ip` so the retry re-runs the same
-  apply with the now-loaded module. **Closes the structural half of
-  iteration 6** (the BIF half is `ets:whereis/1`); after this lands the
-  probe's stack will actually descend into `logger_server` / `gen_server`
-  / `proc_lib` and the next real BIF gap will surface.
-
-- **`ets:whereis/1` missing (Phase 2 survey P2).** Dispatch trace named
-  it inside `logger_config:new/1`
-  (`~/github/erlang/otp/lib/kernel/src/logger_config.erl:49`); already
-  flagged at `docs/process/phase2-bif-survey.md:586`. Implement after
-  apply/3 auto-load so the chain actually descends far enough to
-  exercise it from the probe.
-
 - **`drain_spawn_intents` `code_server.lookup_current` fallback is now
   dead.** Added during the design pass to compensate for the missing
   `loaded_modules` drain. The drain (which also landed in the design
@@ -79,15 +58,6 @@ schedule.
   fixture (currently two: `dreamvm_app_master` + `dreamvm_boot_driver`),
   or a profile showing the contention is real in `cargo test`'s parallel
   harness.
-
-- **`build_stacktrace_term` doc needs the cross-module-only caveat.**
-  Stack traces only include frames from `call_stack` (cross-module
-  return frames); intra-module local calls don't push frames, so a deep
-  intra-module chain shows up as a single innermost frame plus the
-  cross-module callers. A real fix is bigger (push-on-call-local with
-  reduction-cost implications and OTP-matching behaviour); documenting
-  the limitation in the rustdoc would save the next reader the "why
-  doesn't the trace show this function I called?" detour.
 
 - **`dispatch_code_bif::ensure_loaded` does the `splice` + `loaded_modules`
   push as two separate steps** under the same `if let Some(dm) = ...`
