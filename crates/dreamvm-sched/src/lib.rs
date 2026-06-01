@@ -1504,30 +1504,18 @@ impl Scheduler {
                 None => continue,
             };
 
-            // Resolve the target module. Three fallbacks in order:
+            // Resolve the target module. Two fallbacks in order:
             // 1. `self.module_table` -- the authoritative cross-module
-            //    dispatch table.
-            // 2. `self.code_server.lookup_current` -- catches modules loaded
-            //    *this slot* via the `code:ensure_loaded` intercept, which
-            //    writes to the code server but not to `self.module_table`
-            //    (the autoload hook does that asynchronously after the
-            //    slot). Without this fallback, a same-slot
-            //    `code:ensure_loaded(M)` followed by `spawn(M, F, A)` would
-            //    leave the spawn intent stranded -- the drain would not find
-            //    M in `module_table` and exit the child with `noproc`. We
-            //    mirror the loaded module into `self.module_table` here so
-            //    subsequent dispatch sees it too.
-            // 3. `pool.any_module()` -- single-module-test fallback (v0.2
+            //    dispatch table. The slot-end `loaded_modules` drain
+            //    (in `run_one`) registers same-slot loads here BEFORE
+            //    `drain_spawn_intents` runs, so a `code:ensure_loaded(M)`
+            //    + `spawn(M, F, A)` in the same slot is fully resolved
+            //    by this lookup.
+            // 2. `pool.any_module()` -- single-module-test fallback (v0.2
             //    legacy).
             let arity = intent.args.len() as u32;
             let module: Arc<DreamModule> = if let Some(m) = self.module_table.get(&intent.module) {
                 Arc::clone(m)
-            } else if let Some(m) = self
-                .code_server
-                .lookup_current(&intent.module.atom().clone())
-            {
-                self.register_module(Arc::clone(&m));
-                m
             } else {
                 match self.pool.any_module() {
                     Some(m) => Arc::new(m.clone()),
