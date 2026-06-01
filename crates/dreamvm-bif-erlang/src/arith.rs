@@ -117,6 +117,38 @@ pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:-/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:-/1` -- numeric negation.
+///
+/// Integers stay integers (small/big), floats stay floats, anything else
+/// raises `error:badarith`. `i64::MIN` negation overflows the i64 range
+/// and promotes to BigInt -- same shape as `bif_sub`'s `0 - i64::MIN`
+/// path, just one operand.
+///
+/// OTP source: `erts/emulator/beam/bif.c::minus_1` -- routes to
+/// `erts_mixed_minus(p, SMALL_ZERO, arg)` for the integer case, which
+/// is exactly the `0 - arg` shape; for floats it negates the IEEE
+/// double; non-numbers BADARITH.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 1, cost = 2)]
+pub fn bif_neg(a: Term) -> Result<Term, Exception> {
+    match &a.0 {
+        Repr::Int(x) => {
+            if let Some(result) = x.checked_neg() {
+                Ok(Term::from(result))
+            } else {
+                // -i64::MIN overflows: promote to BigInt.
+                Ok(Term::bigint_or_int(-NumBigInt::from(*x)))
+            }
+        }
+        Repr::BigInt(n) => Ok(Term::bigint_or_int(-n.clone())),
+        Repr::Float(f) => Ok(Term::from(-f)),
+        _ => Err(Exception::badarith_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // erlang:-/2
 // ---------------------------------------------------------------------------
 

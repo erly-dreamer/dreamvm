@@ -23,8 +23,8 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::arith::{
-    ARITH_COST, bif_add_inner, bif_div_inner, bif_mul_inner, bif_rem_inner, bif_sub_inner,
-    bif_trunc_inner,
+    ARITH_COST, bif_add_inner, bif_div_inner, bif_mul_inner, bif_neg_inner, bif_rem_inner,
+    bif_sub_inner, bif_trunc_inner,
 };
 use crate::bitwise::{
     BITWISE_COST, bif_band_inner, bif_bnot_inner, bif_bor_inner, bif_bsl_inner, bif_bsr_inner,
@@ -102,6 +102,11 @@ fn shim_add(args: &[Term]) -> Result<Term, Exception> {
 fn shim_sub(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_sub_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_neg(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_neg_inner(args[0].clone())
 }
 
 fn shim_mul(args: &[Term]) -> Result<Term, Exception> {
@@ -738,6 +743,15 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: ARITH_COST,
         func: shim_sub,
+    },
+    // erlang:-/1 -- unary minus (numeric negation). Lives next to its
+    // arity-2 sibling so a reader scanning the family sees both.
+    BifEntry {
+        module: "erlang",
+        function: "-",
+        arity: 1,
+        cost: ARITH_COST,
+        func: shim_neg,
     },
     BifEntry {
         module: "erlang",

@@ -96,41 +96,31 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 22 -- `erlang:-/1` (unary minus) missing
-BIF surfaces as `binary.beam` autoload-to-undef.** iter 21
-intercepted `erlang:get_module_info/{1,2}` so
-`beam_lib:module_info/1` returns cleanly. The boot then
-autoloads `binary.beam`, which the IR lower bails on:
-`unknown BIF erlang:-/1`. DREAM has `erlang:-/2` (binary
-subtract) but not `erlang:-/1` (unary minus / negation). The
-fix is the same shape as iter 19's `erlang:trunc/1`: register
-the BIF in `bif-erlang`.
+**Phase 3 iteration 23 -- `erlang:round/1` missing BIF (gb_sets
+autoload).** iter 22 registered `erlang:-/1`; the probe now
+autoloads `binary.beam` cleanly and continues. Next surface:
+`gb_sets.beam` lowers with `unknown BIF erlang:round/1` -- the
+half-away-from-zero rounding BIF, sibling of iter 19's `trunc/1`.
+Same shape as iter 19: register the BIF in `bif-erlang`.
 
-**Definition of done:** register `erlang:-/1` -- negation,
-returning the numeric negation of the argument; integers stay
-integers (small/big), floats stay floats, non-numbers raise
-`badarith` (mirrors `erts/emulator/beam/bif.c::minus_1`).
-Pinned in `bif_registry_wiring`. Confirm `binary.beam` lowers
-cleanly and the next boot blocker surfaces.
+**Definition of done:** register `erlang:round/1` -- rounds a
+number to the nearest integer (`round(0.5)` ties go away from
+zero in OTP; matches `erts/emulator/beam/erl_bif_misc.c::round_1`
+which calls `double_to_integer(p, fd_rint(fp))` -- `rint` with
+round-half-away-from-zero mode). Integers pass through; floats
+round; non-numbers `badarg`. Pin in `bif_registry_wiring`.
 
 ## Last completed
 
-**Phase 3 iteration 21 -- `erlang:get_module_info/{1,2}`
-intercepts.** Wired into `dispatch_erlang_runtime_bif` (alongside
-the existing `module_loaded/1`, `system_info/1`, `finish_loading/1`
-intercepts) since the answer needs access to the loaded module
-table (via `ProcessBifCtx`). /1 returns the full proplist
-(module, exports, attributes, compile, native, md5 in OTP's
-canonical order); /2 returns the value for a single key. Module
-and exports come from the loaded `DreamModule` (functions list);
-md5 is a 16-zero-byte placeholder and attributes/compile/nifs
-are empty lists since DREAM does not yet preserve that .beam
-metadata in DreamModule -- backlog item for when a real boot
-consumer reads them (e.g. behaviour resolution). Unknown Key
-raises `badarg` (BEAM-compat). The placeholder shape unblocks
-`beam_lib:module_info/1` (the kernel boot's first caller);
-probe advances into the next blocker (`erlang:-/1` missing BIF,
-beam_lib for `binary.beam`'s lower; iter 22).
+**Phase 3 iteration 22 -- `erlang:-/1` (unary minus) BIF.**
+Numeric negation: integers stay integers (small/big), floats
+stay floats, non-numbers raise `badarith`. `i64::MIN` negation
+promotes to BigInt via the same `checked_neg` fallback the
+arity-2 sibling uses. Registered next to `erlang:-/2` in
+`BIF_REGISTRY` so a reader scanning the family sees both;
+pinned in `bif_registry_wiring`. iter 22 unblocked
+`binary.beam`'s autoload; probe advances into the next blocker
+(`erlang:round/1` for gb_sets.beam, iter 23).
 
 ## Up next
 

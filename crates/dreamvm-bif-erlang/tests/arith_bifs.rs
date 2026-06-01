@@ -407,6 +407,48 @@ fn trunc_non_number_raises_badarg() {
     assert_eq!(err.class, Class::Error);
 }
 
+// ---------------------------------------------------------------------------
+// erlang:-/1 -- unary minus / negation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn neg_small_int() {
+    assert_eq!(call("-", 1, &[int(0)]).unwrap(), int(0));
+    assert_eq!(call("-", 1, &[int(5)]).unwrap(), int(-5));
+    assert_eq!(call("-", 1, &[int(-7)]).unwrap(), int(7));
+}
+
+#[test]
+fn neg_i64_min_promotes_to_bigint() {
+    use dreamvm_term::Repr;
+    use num_bigint::BigInt as NumBigInt;
+    use std::ops::Neg;
+    // -i64::MIN overflows i64 (i64 has one more negative value than
+    // positive). DREAM promotes to BigInt via checked_neg fallback.
+    let result = call("-", 1, &[int(i64::MIN)]).unwrap();
+    assert!(matches!(result.0, Repr::BigInt(_)));
+    if let Repr::BigInt(n) = &result.0 {
+        assert_eq!(n, &NumBigInt::from(i64::MIN).neg());
+    }
+}
+
+#[test]
+fn neg_float() {
+    assert_eq!(call("-", 1, &[float(1.5)]).unwrap(), float(-1.5));
+    assert_eq!(call("-", 1, &[float(-2.5)]).unwrap(), float(2.5));
+    // -0.0 negates to +0.0; pin the bit pattern to confirm DREAM matches.
+    let r = call("-", 1, &[float(0.0)]).unwrap();
+    assert_eq!(r, float(-0.0));
+}
+
+#[test]
+fn neg_non_number_raises_badarith() {
+    use erly_symbols::Atom;
+    let atom = Term::atom(Atom::from_utf8(b"hello").unwrap());
+    let err = call("-", 1, &[atom]).unwrap_err();
+    assert_eq!(err.value, badarith_term());
+}
+
 #[test]
 fn trunc_large_float_promotes_to_bigint() {
     use dreamvm_term::Repr;

@@ -76,3 +76,13 @@ fn iter_19_erlang_trunc_bif_is_registered() {
     let t = table();
     assert_resolves(&t, "erlang", "trunc", 1);
 }
+
+#[test]
+fn iter_22_erlang_unary_minus_bif_is_registered() {
+    // binary.beam (autoloaded after beam_lib loads during kernel boot)
+    // emits a `bif1 erlang:-/1` (unary minus). DREAM had `erlang:-/2`
+    // (binary subtract) registered pre-iter-22 but not the negation
+    // arity; without /1 the IR lowerer raised "unknown BIF erlang:-/1".
+    let t = table();
+    assert_resolves(&t, "erlang", "-", 1);
+}
