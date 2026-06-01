@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use dreamvm_term::{Repr, Term};
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 use erly_symbols::Atom;
+use num_bigint::BigInt;
 
 // ---------------------------------------------------------------------------
 // Cached atom helpers
@@ -153,23 +154,43 @@ fn proper_list(items: Vec<Term>) -> Term {
 ///  MajorDevice, MinorDevice, Inode, Uid, Gid}`. Times are posix-integer
 /// seconds (the NIF boundary shape; `file.erl`'s `read_file_info/1` then
 /// converts to a calendar tuple via the `{time, _}` option).
+///
+/// `size` / `major_device` / `minor_device` / `inode` are `u64` in erly's
+/// `FileInfo` but OTP's `#file_info{}` types them as `integer()`, which has
+/// no upper bound. A naive `as i64` would silently sign-flip on values past
+/// `i64::MAX` (ZFS / large-XFS inodes can reach there); [`u64_term`]
+/// promotes to a `Repr::BigInt` on overflow to preserve the BEAM contract.
 fn file_info_to_record(info: FileInfo) -> Term {
     Term(Repr::Tuple(vec![
         term_atom(atom_file_info()),
-        Term::from(info.size as i64),
+        u64_term(info.size),
         file_type_atom(info.file_type),
         access_atom(info.access),
         file_time(info.atime),
         file_time(info.mtime),
         file_time(info.ctime),
-        Term::from(info.mode as i64),
-        Term::from(info.links as i64),
-        Term::from(info.major_device as i64),
-        Term::from(info.minor_device as i64),
-        Term::from(info.inode as i64),
-        Term::from(info.uid as i64),
-        Term::from(info.gid as i64),
+        Term::from(info.mode),
+        Term::from(info.links),
+        u64_term(info.major_device),
+        u64_term(info.minor_device),
+        u64_term(info.inode),
+        Term::from(info.uid),
+        Term::from(info.gid),
     ]))
+}
+
+/// Build an integer `Term` from a `u64`, promoting to `Repr::BigInt` when
+/// the value does not fit in `i64`.
+///
+/// The boot path's `.app` / `sys.config` / cert reads never trip the
+/// overflow arm in practice (size, inode, dev for those files are all
+/// small), but the BEAM contract demands `integer()`, not "u63", so the
+/// promotion is correctness, not paranoia.
+fn u64_term(v: u64) -> Term {
+    match i64::try_from(v) {
+        Ok(n) => Term::from(n),
+        Err(_) => Term::from(BigInt::from(v)),
+    }
 }
 
 fn file_type_atom(t: FileType) -> Term {
@@ -195,13 +216,15 @@ fn access_atom(a: Access) -> Term {
 fn file_time(t: FileTime) -> Term {
     match t {
         FileTime::Posix { seconds } => Term::from(seconds),
-        FileTime::Calendar { .. } => {
-            // erly's `fs_ops::read_file_info` produces posix integers (see
-            // `crates/erly-file-host-core/src/fs_ops.rs` -- the comment at
-            // `read_file_info` documents the NIF-boundary shape). A Calendar
-            // variant would only appear if a caller pre-converted; we do not
-            // produce one here. Fall through to the int form for safety.
-            Term::from(0i64)
-        }
+        // erly's `fs_ops::read_file_info` only ever produces `FileTime::Posix`
+        // (confirmed at `crates/erly-file-host-core/src/fs_ops.rs`: every
+        // `FileTime` it constructs goes through `FileTime::Posix { seconds }`
+        // -- the calendar-tuple conversion is `file.erl`'s client-side job).
+        // A Calendar variant here would mean the erly contract drifted; fail
+        // fast per the resilience discipline rather than silently substitute.
+        FileTime::Calendar { .. } => unreachable!(
+            "erly_file_host_core::fs_ops::read_file_info contract: \
+             only FileTime::Posix is produced at the NIF-boundary shape"
+        ),
     }
 }

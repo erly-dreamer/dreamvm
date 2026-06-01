@@ -817,6 +817,7 @@ dependencies = [
  "erly-file",
  "erly-file-host-core",
  "erly-symbols",
+ "num-bigint",
  "tempfile",
 ]
 

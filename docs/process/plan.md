@@ -287,7 +287,37 @@ consumable. Check erly's `docs/process/plan.md` *Last completed* / erly
 
 ## Recent discoveries
 
-(empty)
+Surfaced during the Phase 1 buildout; none block Phase 2, but worth picking up
+when the related areas are next in scope:
+
+- **`dreamvm-term::float_fmt` retirement is blocked by a layer cycle.** The
+  Phase 1 scope doc called for retiring `float_fmt` on contact with the
+  `erly-io-lib` adoption, but `Display for Term` routes through `float_fmt`
+  in `dreamvm-term`, which is below `dreamvm-etf` (which depends on
+  `dreamvm-term`). Routing `Display` through `erly-io-lib` would need
+  `dreamvm-term -> dreamvm-etf -> erly-io-lib`, a real cycle. The
+  `io:format` boot-path consumer already uses the erly renderer (which is
+  what Phase 1's DoD needed); retiring `float_fmt` proper needs the
+  `Display` impl moved up the layer stack first. Logged in
+  `docs/crates/dreamvm-bif-erlang.md`.
+- **`prim_file:get_cwd/0` calls `std::env::current_dir()` directly** rather
+  than `erly_file_host_core::fs_ops`, because `fs_ops::get_cwd` takes a
+  `FileRoot` and the daemon has no sandbox. A tiny leak of file-host
+  semantics into DREAM; the clean fix is an erly-side `fs_ops::cwd_raw()`
+  helper. Not on the boot-path critical path.
+- **Phase 1's "application:load reads a real .app off disk without undef"
+  DoD is only verified at the BIF level.** The full traversal
+  (application_controller -> prim_consult -> erl_scan/erl_parse) lights up
+  in the empirical Phase 3 boot loop once kernel/stdlib are lazy-loaded.
+  The `phase1_*` tests in `dreamvm::tests` prove the BIF surface end to
+  end from interpreted Erlang; the interpreted `erl_scan`/`erl_parse` leg
+  is Phase 3's surface.
+- **`prim_file:set_cwd/1` has no body-level test.** The dispatch wiring +
+  path extraction are covered by the other tests; the actual `std::fs`
+  call is not, because `set_cwd` mutates global process state and would
+  race with parallel test execution. Acceptable at v0.5 (the body is a
+  one-line `std::env::set_current_dir` + `io_error_to_posix` mapping --
+  both exercised elsewhere); revisit if a real consumer surfaces.
 
 ## Open questions
 
