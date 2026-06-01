@@ -545,11 +545,15 @@ impl Scheduler {
             {
                 for (i, msg) in proc.mailbox.peek_all().into_iter().enumerate() {
                     let rendered = format!("{msg}");
-                    let preview = if rendered.len() > 200 {
+                    // Cap at 2KB per message: long enough for a 6-8 frame
+                    // stacktrace with `[{ip, N}]` slots; short enough that
+                    // a panic body with a few wedged processes stays
+                    // readable.
+                    let preview = if rendered.len() > 2048 {
                         format!(
                             "{}...<{} bytes truncated>",
-                            &rendered[..200],
-                            rendered.len() - 200
+                            &rendered[..2048],
+                            rendered.len() - 2048
                         )
                     } else {
                         rendered
@@ -1117,7 +1121,24 @@ impl Scheduler {
                 // Only `Class::Exit` with reason atom `normal` qualifies; all
                 // other exception classes (error, throw) and non-normal exit
                 // reasons are treated as abnormal exits.
-                let reason_term = exc.value.clone();
+                //
+                // OTP `beam_common.c::handle_error` -> `terminate_proc` shapes
+                // the exit reason as `{Value, Stack}` for the error class so a
+                // linked process / supervisor sees the failure site in
+                // `{'EXIT', From, Reason}`. DREAM mirrors: when
+                // `exc.captured_stack` is present (set by `raise_exception`
+                // at the uncaught-raise site for `Class::Error`), the
+                // propagated reason is `{value, stack}`; otherwise the bare
+                // value (Throw / Exit class, or no stack captured).
+                let reason_term = match (&exc.class, exc.captured_stack.as_deref()) {
+                    (ExceptionClass::Error, Some(stack)) => {
+                        dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![
+                            exc.value.clone(),
+                            stack.clone(),
+                        ]))
+                    }
+                    _ => exc.value.clone(),
+                };
                 let is_normal_exit = exc.class == ExceptionClass::Exit
                     && matches!(&reason_term.0, dreamvm_term::Repr::Atom(a)
                         if a.atom().as_str() == "normal");

@@ -109,6 +109,28 @@ pub struct Exception {
     /// Boxed so the common-case `None` keeps `Exception` pointer-sized,
     /// matching the same trade-off as `top_frame_args`.
     pub synthetic_top_frame: Option<Box<(Term, Term, Term)>>,
+    /// Materialised stacktrace term captured at the uncaught-raise site, in
+    /// OTP's `[{M, F, Args_or_Arity, Loc}, ...]` shape.
+    ///
+    /// Set by `raise_exception` when no catch frame is found AND
+    /// `exc.class == Error`, so the exception bubbling up through any
+    /// `apply_fun` re-throws carries the *original* stack to the
+    /// scheduler. The scheduler reads it at exit-propagation time and
+    /// builds the exit reason as `{value, captured_stack}` -- mirroring
+    /// OTP `beam_common.c::handle_error`'s `terminate_proc` with
+    /// `{Value, Stack}` for error class.
+    ///
+    /// Capturing at raise (not in the scheduler) keeps the wrap idempotent
+    /// across re-throws and preserves the *innermost* stack (the frames at
+    /// raise time are the ones that name the failure site); a re-throw
+    /// from an outer dispatch_loop would have a shallower stack with no
+    /// diagnostic value.
+    ///
+    /// `None` for the common in-flight case (caught, throw / exit class,
+    /// uncaught but not yet bubbled to the top). Boxed to keep the
+    /// `Exception` hot path pointer-sized; the stack list itself is the
+    /// only large allocation here.
+    pub captured_stack: Option<Box<Term>>,
 }
 
 impl Exception {
@@ -134,6 +156,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            captured_stack: None,
         }
     }
 
@@ -262,6 +285,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            captured_stack: None,
         }
     }
 
@@ -496,6 +520,7 @@ impl Exception {
             stack_trace: crate::stack_trace::StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            captured_stack: None,
         }
     }
 
@@ -574,6 +599,7 @@ impl Exception {
             stack_trace: crate::stack_trace::StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            captured_stack: None,
         }
     }
 
@@ -612,6 +638,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            captured_stack: None,
         }
     }
 
@@ -641,6 +668,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: Some(Box::new(args)),
             synthetic_top_frame: None,
+            captured_stack: None,
         }
     }
 
@@ -657,6 +685,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            captured_stack: None,
         }
     }
 
@@ -675,6 +704,7 @@ impl Exception {
             stack_trace: StackTrace::empty(),
             top_frame_args: None,
             synthetic_top_frame: None,
+            captured_stack: None,
         }
     }
 

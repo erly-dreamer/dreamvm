@@ -4554,8 +4554,41 @@ fn dispatch_loop<P: SchedulingPolicy>(
             // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
             // Semantics: `c_p->freason = EXC_FUNCTION_CLAUSE; goto find_func_info;`
             // ------------------------------------------------------------------
-            Instruction::FuncInfo { .. } => {
-                let exc = dreamvm_error::Exception::function_clause_no_interner();
+            Instruction::FuncInfo {
+                module: fi_module,
+                function: fi_function,
+                arity: fi_arity,
+            } => {
+                // The `func_info` opcode is the fall-through target when no
+                // clause head matched. OTP's `find_func_info` walks back to
+                // the surrounding `func_info` to name the failing function;
+                // DREAM has the M:F:A in the opcode operand directly, so
+                // attach it as the synthetic top frame on the exception
+                // (the IP-based lookup in `build_stacktrace_term` would name
+                // the *previous* function whose entry label lies below the
+                // FuncInfo of THIS function -- a real off-by-one when the
+                // failing function is the immediate successor of another).
+                //
+                // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`
+                // sets `c_p->current = ip - 3` (the FuncInfo MFA), which is
+                // what `build_stacktrace` reads via `erts_lookup_function_info`.
+                // The synthetic-top-frame field already exists for `undef`'s
+                // missing-MFA shape and serves the same purpose here.
+                //
+                // Build the args list from x_regs[0..arity] so the top frame
+                // reports actual arguments (matching OTP's behaviour for the
+                // failing-function frame).
+                let mut args_list = Term(Repr::Nil);
+                for i in (0..*fi_arity as usize).rev() {
+                    let arg = process.x_regs.get(i).cloned().unwrap_or(Term(Repr::Nil));
+                    args_list = Term(Repr::Cons(Box::new((arg, args_list))));
+                }
+                let mut exc = dreamvm_error::Exception::function_clause_no_interner();
+                exc.synthetic_top_frame = Some(Box::new((
+                    Term(Repr::Atom(fi_module.clone())),
+                    Term(Repr::Atom(fi_function.clone())),
+                    args_list,
+                )));
                 raise_exc!(exc);
             }
 
@@ -9097,6 +9130,7 @@ fn build_stacktrace_term(
     call_stack: &[ReturnFrame],
     top_frame_args: Option<&Term>,
     synthetic_top_frame: Option<&(Term, Term, Term)>,
+    with_ip_diagnostic: bool,
 ) -> Term {
     let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
     let mut frames: Vec<Term> = Vec::with_capacity(cap);
@@ -9116,7 +9150,26 @@ fn build_stacktrace_term(
                     Some(args) => args.clone(),
                     None => Term(Repr::Int(func.arity as i64)),
                 };
-                let info_term = Term(Repr::Nil); // [] -- no source location at v0.4
+                // OTP-compat location: `[]` matches BEAM's `Loc` slot when no
+                // source info is available. The `with_ip_diagnostic` flag is
+                // for the uncaught-error capture path only (the propagated exit
+                // reason -- see `raise_exception`); live `process_info(self(),
+                // current_stacktrace)` callers (and any BEAM code reading the
+                // stacktrace as a value) get OTP-faithful `[]`.
+                let info_term = if with_ip_diagnostic {
+                    Term(Repr::Cons(Box::new((
+                        Term(Repr::Tuple(vec![
+                            Term::atom(
+                                erly_symbols::Atom::from_utf8(b"ip")
+                                    .expect("ip is a valid ASCII atom"),
+                            ),
+                            Term::from(ip as i64),
+                        ])),
+                        Term(Repr::Nil),
+                    ))))
+                } else {
+                    Term(Repr::Nil)
+                };
                 frames.push(Term(Repr::Tuple(vec![
                     mod_term,
                     fun_term,
@@ -9219,7 +9272,10 @@ fn process_info_self_exec_state(
             // {current_stacktrace, [{M,F,A,[]}, ...]}. The running ip is the
             // caller of process_info, which is exactly where OTP starts the
             // trace for the self case (it skips the process_info pc).
-            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None, None);
+            // process_info reads the live trace as a BEAM term -- callers
+            // pattern-match `[{M, F, A, []} | _]` per OTP -- so the location
+            // slot stays empty (no `with_ip_diagnostic`).
+            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, false);
             Some(Term(Repr::Tuple(vec![key.clone(), trace])))
         }
         "current_function" | "current_location" => {
@@ -9348,12 +9404,16 @@ fn raise_exception<P: SchedulingPolicy>(
         // trace from the live call stack before truncation.
         //
         // G2-main post-mortem #I.
+        //
+        // This is the CAUGHT path: the trace lands in X[2] as a value a
+        // catch handler will pattern-match. Stays OTP-faithful (`[]` loc).
         let stacktrace_term = build_stacktrace_term(
             module,
             process.ip,
             &process.call_stack,
             exc.top_frame_args.as_deref(),
             exc.synthetic_top_frame.as_deref(),
+            false,
         );
 
         // Unwind the call stack to the depth it was at the catch/try entry.
@@ -9416,7 +9476,41 @@ fn raise_exception<P: SchedulingPolicy>(
         let handler_ip = resolve_label(&handler_mod, Label(frame.label))?;
         Ok((handler_ip, handler_mod))
     } else {
-        Err(InterpError::Exception(exc))
+        // Uncaught exception: capture a materialised stacktrace onto the
+        // exception so the scheduler can build the propagated exit reason
+        // (`{Value, Stack}` for error class, per OTP).
+        //
+        // Capture happens HERE (at the raise site) so the call stack is
+        // still live. The exception then bubbles up through any apply_fun
+        // re-entries unchanged (the outer dispatch_loop does not re-wrap).
+        // The scheduler reads `captured_stack` at exit-propagation time
+        // and builds the final exit reason there -- which keeps the wrap
+        // idempotent across re-throws.
+        //
+        // Throw and Exit classes propagate without a stack-wrap, matching
+        // OTP: throw / exit reasons are user-controlled and not augmented
+        // with the call site.
+        if exc.class == dreamvm_error::Class::Error && exc.captured_stack.is_none() {
+            // UNCAUGHT path: the trace is for the propagated exit reason and
+            // the panic-snapshot mailbox preview. Embed the relative IP into
+            // the location slot (`[{ip, N}]`) so a wedge can be grep'd
+            // against the module disasm to name the failing opcode. This is
+            // the only call site that opts in -- BEAM code that reads a
+            // stack trace as a value continues to see OTP-faithful `[]`.
+            let stacktrace_term = build_stacktrace_term(
+                module,
+                process.ip,
+                &process.call_stack,
+                exc.top_frame_args.as_deref(),
+                exc.synthetic_top_frame.as_deref(),
+                true,
+            );
+            let mut exc = exc;
+            exc.captured_stack = Some(Box::new(stacktrace_term));
+            Err(InterpError::Exception(exc))
+        } else {
+            Err(InterpError::Exception(exc))
+        }
     }
 }
 
@@ -11176,7 +11270,7 @@ mod tests {
             })
             .collect();
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, false);
 
         // Count list elements.
         let mut count = 0usize;
@@ -11247,7 +11341,7 @@ mod tests {
             Term(Repr::Cons(Box::new((Term::from(2i64), Term(Repr::Nil))))),
         ))));
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, false);
 
         // Innermost (head) frame must carry the Args LIST as its 3rd element,
         // not the integer arity 2.
