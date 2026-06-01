@@ -224,6 +224,20 @@ pub fn bif_logger_allow_2(level: Term, module: Term) -> Result<Term, Exception> 
 
 // ---------------------------------------------------------------------------
 // logger:macro_log/3,4,5  -- the ?LOG_* macro expansion target
+//
+// CAVEAT (latent divergence, see backlog.md `Known bugs (latent)`):
+// these BIFs win Phase-0 precedence over the OTP user-module body. They
+// emit directly to DREAM's `backend::emit` -- which feeds the
+// tracing-bridge backend + the ring buffer -- and `return ok`. They do
+// NOT walk the configured OTP handler chain
+// (`logger_backend:log_allowed/3` -> `call_handlers` -> each handler's
+// `log/2`). At v0.5 boot this is fine: the only registered handler is
+// `logger_simple_h` and the tracing bridge replaces it. Phase 4/5 may
+// install real handlers (Phoenix's logger formatter, Elixir's
+// `:logger_std_h`) whose `log/2` callback would silently never fire
+// through this BIF path. Fix options are documented in the backlog
+// entry; revisit when the empirical loop surfaces a handler that
+// DREAM's tracing bridge does not subsume.
 // ---------------------------------------------------------------------------
 
 /// `logger:macro_log/3`: `(Location, Level, StringOrReport)`.

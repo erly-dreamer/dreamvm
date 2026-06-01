@@ -152,6 +152,36 @@ Carried from plan.md; off the v0.5 boot critical path.
 
 ## Known bugs (latent)
 
+- **`logger:macro_log/{3,4,5}` BIF short-circuits before the OTP
+  handler chain.** `logger_server:do_internal_log` ends with
+  `spawn(logger, macro_log, [Location, Level | Data] ++ [Meta])`;
+  in OTP the spawned process runs `macro_log` -> `log_allowed/4` ->
+  `do_log_allowed/5` -> `logger_backend:log_allowed/3`, which walks
+  the configured handler list and invokes each handler's `log/2`
+  callback. DREAM's `bif_logger_macro_log_*` BIFs win precedence
+  over the user-module body (Phase 0 BEAM-faithful BIF priority,
+  task #71); they emit to DREAM's `backend::emit` (which feeds the
+  tracing-bridge backend + the ring) and `return ok`. The
+  configured OTP handler chain never runs. This was invisible at
+  iter 12 (DREAM's tracing-bridge backend caught the events; the
+  configured handler at that point is `logger_simple_h` which has
+  already been "primed" before the kernel sup starts), but the
+  moment user code installs a real handler (Phoenix's
+  `LoggerJSON.Formatters.Basic`, an Elixir `:logger_std_h`, etc.)
+  the handler's `log/2` callback will silently never fire. Trigger:
+  Phase 5 / Phoenix boot installs a handler and a downstream log
+  call goes through the `?LOG_INTERNAL` -> `do_internal_log` ->
+  `spawn(logger, macro_log, ...)` path. Fix options: (a) remove the
+  BIFs and let the user-module `macro_log/4` body run (loses the
+  fast-path emit to DREAM's backend; need a backend shim at
+  `logger_backend:log_allowed/3` instead), (b) make the BIF fall
+  through to the user-module body when DREAM detects a handler
+  beyond the simple bridge is installed, (c) replicate the
+  filter/handler chain inside `do_log` so DREAM's BIF is
+  observably equivalent. (c) is the most BEAM-compat-correct but
+  duplicates OTP code; (a) is the cleanest if the perf cost is
+  acceptable.
+
 - **`spawn_opt(F, O)` with `fun_arity != 0` raises `badarg` at the
   parent.** OTP semantics: the spawn succeeds (returns the pid) and
   the child crashes with `{badarity, {F, []}}` when its first action
