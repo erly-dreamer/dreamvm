@@ -34,6 +34,8 @@ use dreamvm_term::{Repr, Term};
 use num_bigint::BigInt as NumBigInt;
 use num_traits::ToPrimitive;
 
+use crate::numeric::as_bigint;
+
 /// Reduction cost for arithmetic BIFs.
 ///
 /// At v0.2 this is supplied via `#[bif(cost = 2)]`.
@@ -42,18 +44,6 @@ pub const ARITH_COST: u32 = 2;
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-/// Extract the integer value of a `Term` as a `BigInt`, or return `None`.
-///
-/// Accepts both `Int(i64)` and `BigInt(NumBigInt)`; rejects all other variants.
-#[inline]
-fn as_bigint(t: &Term) -> Option<NumBigInt> {
-    match &t.0 {
-        Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(n) => Some(n.clone()),
-        _ => None,
-    }
-}
 
 /// Integer to f64 for mixed Float+Integer arithmetic.
 ///

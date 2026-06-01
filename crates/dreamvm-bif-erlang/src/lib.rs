@@ -47,6 +47,7 @@ mod counters;
 mod dispatch;
 mod exc;
 pub(crate) mod io_format;
+mod numeric;
 mod phash2;
 pub mod process;
 pub(crate) mod stdlib;

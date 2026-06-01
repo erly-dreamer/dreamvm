@@ -26,8 +26,9 @@
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
-use num_bigint::BigInt as NumBigInt;
 use num_traits::ToPrimitive;
+
+use crate::numeric::as_bigint;
 
 /// Reduction cost for bitwise BIFs. Matches the arithmetic family (`cost = 2`).
 pub const BITWISE_COST: u32 = 2;
@@ -38,16 +39,6 @@ pub const BITWISE_COST: u32 = 2;
 /// generous enough that any legitimate user code stays within it while
 /// stopping `1 bsl 10_000_000_000` from allocating gigabytes.
 const MAX_SHIFT_BITS: i64 = 1 << 24; // ~16 million bits ~ 2 MiB of bignum.
-
-/// Extract an integer term as `NumBigInt`. Accepts both `Int` and `BigInt`.
-#[inline]
-fn as_bigint(t: &Term) -> Option<NumBigInt> {
-    match &t.0 {
-        Repr::Int(n) => Some(NumBigInt::from(*n)),
-        Repr::BigInt(n) => Some(n.clone()),
-        _ => None,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // erlang:band/2
@@ -214,6 +205,7 @@ fn shift(a: Term, b: Term, right_shift: bool) -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_bigint::BigInt as NumBigInt;
 
     fn int(n: i64) -> Term {
         Term::from(n)
