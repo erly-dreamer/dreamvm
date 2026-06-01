@@ -96,73 +96,69 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 12 -- next surface in `init_kernel_handlers` /
-`os:internal_init_cmd_shell` chain.** Iter 11 closed with three
-landings:
+**Phase 3 iteration 13 -- run queue drains while boot driver still
+alive.** Iter 12 landed the BEAM-compat undef-stack synthesis (DREAM
+now prepends `{MissingMod, MissingFun, Args, []}` as the top frame
+when raising `error:undef` from a missing dispatch). That fix carried
+`logger:set_handler_config/3` through `logger_server`'s `call_h`:
+`logger_simple_h` doesn't export `changing_config/3`, so call_h's
+undef-pattern match now picks the "callback isn't exported" arm and
+returns `{ok, Config}` instead of `{error, {callback_crashed, ...}}`,
+unwinding the cascade that was crashing `kernel:start` silently.
 
-- **Catch-stack double-pop fix** (`raise_exception` leaves the catch
-  frame in place; only `TryCase` decrements). The real iter-11 root
-  cause -- nested try-catch with a class mismatch silently lost the
-  outer catch frame, so master_init's `(catch apply(...))` never
-  fired even though local try-catch worked.
-- **`logger_formatter:check_config/1` BIF stub** (returns `ok`,
-  satisfies `logger_server:check_formatter`'s callback validation).
-- **`apply/3` honours `process.module_table` fallback** (Vm::call
-  and fun-body dispatch paths see modules loaded before dispatch
-  started). Caught by the iter-11 reproduction; a real
-  no-proc_ctx-cross-module-apply regression from iter 6.
+The probe's new surface: with the trace following the full
+`init_kernel_handlers` chain (set_handler_config -> set_config ->
+gen_server:call -> ... -> set_env via application_controller ->
+proplists:get_value), a final `gen_server:call/3 -> user_module`
+followed by `gen:call/4 -> user_module` parks the caller on a receive,
+the run queue drains, and the probe panics with `run queue drained
+while boot driver still alive`. The reply never arrives -- either the
+target gen_server is not running (no listener for the call), or some
+sent message isn't waking it up.
 
-With those landed, the kernel apply still doesn't mark
-`is_running("kernel") = true`. The new surface: after the four
-`logger:set_primary_config/2` calls and the `os:system_time/1` log
-emission, the trace shows `logger_backend:log_allowed/3 ->
-autoload` then `erlang:exit/1 -> bif` -- something is calling
-`exit(_)` during init_kernel_handlers / log emission. Likely
-candidates: `os:internal_init_cmd_shell/0` (next kernel:start step;
-not yet a BIF, autoloads os.beam which is OK, body calls
-`os:type/0` which IS a BIF and the persistent_term:put internal
-calls), OR a logger backend path that exit-throws when the
-configured handler is absent.
-
-**Definition of done:** the trace shows
-`os:internal_init_cmd_shell` reaching its `persistent_term:put`
-end OR the next BIF gap is named. When `is_running("kernel")`
-flips green, drop `#[ignore]` on the probe in the same commit and
-Phase 3 joins the regular gate.
+**Definition of done:** name the gen_server target of the hung call,
+identify why it isn't replying (missing process? unrouted message?
+trap_exit + linked-process crash?), implement the fix. When
+`is_running("kernel")` flips green, drop `#[ignore]` on the probe in
+the same commit and Phase 3 joins the regular gate.
 
 ## Last completed
 
-**Phase 3 iteration 11 -- catch-stack double-pop + logger_formatter
-stub + apply/3 no-ctx fallback.** Three real bugs surfaced and
-landed in iter 11:
+**Phase 3 iteration 12 -- synthesise missing-MFA top frame for
+`error:undef`.** OTP's `call_error_handler` synthesises a phantom
+`{Module, Function, Args, []}` top frame for undef raised from a
+missing dispatch; DREAM was raising undef with the stack starting at
+the caller, so `logger_server:call_h`'s pattern-match on
+`[{Module, Function, Args, _} | _]` misclassified
+`logger_simple_h:changing_config/3` (legitimately not exported) as a
+genuinely-crashing callback, returning `{error, {callback_crashed,
+...}}`. That tuple flowed through `set_handler_config` into a
+case_clause inside `logger:internal_init_logger` whose outer catch was
+THROW-class only -- error class propagated up and crashed
+`kernel:start` silently.
 
-- **`raise_exception` no longer pops the catch frame.** The
-  double-pop with `TryCase` silently removed the outer catch
-  frame on any inner-catch class-mismatch re-raise (the
-  iter-11 kernel-boot shape: `logger:internal_init_logger`'s
-  `catch throw:R` running on an error-class case_clause).
-  Reproduction at `cross_module_try_apply.rs`. OTP parity:
-  `beam_common.c::handle_error` doesn't decrement `c_p->catches`;
-  TryCase does.
-- **`logger_formatter:check_config/1`** BIF stub returning `ok`
-  (the formatter callback validation that triggered the
-  case_clause).
-- **apply/3 honours `process.module_table` fallback** -- a
-  regression iter 6 introduced; Vm::call / fun-body dispatch
-  paths broke for cross-module apply because the autoload check
-  only consulted proc_ctx.
+The fix carries the missing MFA on the exception
+(`Exception::synthetic_top_frame`) and prepends it in
+`build_stacktrace_term`. Every dispatch site that raises undef now
+carries the MFA -- apply/3 paths use the actual args list; CallExt /
+Apply / signal_autoload paths use arity. New `try_catch_test:
+undef_capture_stack/0` fixture asserts the top frame names the
+missing MFA. Boot now drives all four `set_primary_config` calls,
+`set_handler_config`, AND the init_kernel_handlers `application:
+set_env` clauses before reaching iter 13's hung gen_server:call.
 
-Earlier iters (10/9/7/6) added the `os:*` time BIFs,
-spawn_monitor/1 + the pdict /0 family, spawn_opt/2 + the type-test
-BIF batch + boot-driver no-double-register, and apply/3 auto-load
-+ ets:whereis/1 respectively.
+Earlier iters (11/10/9/7/6) added the catch-stack double-pop fix +
+logger_formatter:check_config/1 stub + apply/3 no-ctx fallback (iter
+11), `os:*` time BIFs (iter 10), spawn_monitor/1 + pdict /0 family
+(iter 9), spawn_opt/2 + type-test BIF batch + boot-driver no-double-
+register (iter 7), and apply/3 auto-load + ets:whereis/1 (iter 6).
 
 ## Up next
 
-Once iter 10's two pieces land and the next surface is named, that
-becomes *Now*. The `backlog.md` *Phase 3 design-pass follow-ups*
-section carries the queued items behind iteration 6 (small cleanups +
-opcode test + documentation fixes) -- pull from there when an
+Iter 13: name and fix the hung gen_server:call observed at end of the
+iter-12 trace. The `backlog.md` *Phase 3 design-pass follow-ups*
+section carries the remaining low-priority cleanups (cached_module_repr
+Mutex, dispatch_code_bif splice helper) -- pull from there when an
 iteration window opens.
 
 ## Soon
@@ -230,10 +226,12 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iter 11 diagnostic findings routed to `backlog.md` *Phase 3
-iter 11* and *Known bugs (latent)*; the new smoke test
-`phase3_otp_module_loadability.rs` is the durable artefact of the
-session.)
+(empty -- iter 12 findings routed: the synthetic-top-frame mechanism
+is the durable artefact; `HibernateSetup::Undef` drops the MFA before
+the raise site -- left at v0.5 since hibernate isn't on the boot
+critical path; the dispatch trace gained `UserModule` outcome
+emission on the CallExt / CallExtOnly / Apply3 success paths, no
+longer Apply-only.)
 
 ## Open questions
 
