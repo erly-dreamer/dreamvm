@@ -635,6 +635,64 @@ pub enum InterpError {
 }
 
 // ---------------------------------------------------------------------------
+// DispatchStep -- outcome of a single dispatch_instr call
+// ---------------------------------------------------------------------------
+
+/// The outcome of a single [`Dispatcher::dispatch_instr`] call.
+///
+/// Most opcode arms return `Continue` (implicit fall-through to the next
+/// instruction). The remaining variants carry the data the trampoline needs
+/// to either finalize the slot (Halt) or save state and return a
+/// pause-variant to the scheduler (Yield/Wait/WaitTimeout/Trap/Hibernate/
+/// ModuleNotLoaded).
+#[derive(Debug)]
+pub enum DispatchStep {
+    /// Advance to the next iteration of the dispatch trampoline.
+    Continue,
+    /// The process executed a `return` with an empty call stack (or popped
+    /// the `apply_fun` sentinel): the term in `x_regs[0]` is the final result.
+    Halt(Term),
+    /// Reduction-boundary yield: the process surrendered its scheduler slot.
+    Yield {
+        /// IP to resume at on the next scheduler slot.
+        resume_ip: usize,
+    },
+    /// The process parked on a receive (empty mailbox, no timeout).
+    Wait {
+        /// IP to resume at when a message arrives (the `LoopRec` label).
+        resume_ip: usize,
+    },
+    /// The process parked on a receive with a finite timeout.
+    WaitTimeout {
+        /// IP to resume at when a message arrives (the `LoopRec` label).
+        resume_ip: usize,
+        /// IP to resume at when the timer fires (the `timeout` opcode).
+        timeout_ip: usize,
+        /// Relative timeout in monotonic milliseconds.
+        timeout_ms: u64,
+    },
+    /// The process trapped on an async BIF.
+    Trap {
+        /// IP to resume at when the async operation completes.
+        resume_ip: usize,
+    },
+    /// The process called `erlang:hibernate/3`.
+    Hibernate {
+        /// Resolved `Module:Function/arity` entry-point offset.
+        resume_ip: usize,
+        /// Expanded resume arguments for the hibernate GC.
+        resume_args: Vec<Term>,
+    },
+    /// A cross-module call targeted a module not yet in the module table.
+    ModuleNotLoaded {
+        /// The target module atom to auto-load.
+        module: AtomIndex,
+        /// IP of the call instruction to re-execute after the load.
+        resume_ip: usize,
+    },
+}
+
+// ---------------------------------------------------------------------------
 // ReturnFrame
 // ---------------------------------------------------------------------------
 
@@ -3971,613 +4029,381 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
 // Dispatcher<P>
 // ---------------------------------------------------------------------------
 
-/// The per-pool bytecode dispatcher, generic over [`SchedulingPolicy`].
+/// Per-slot bytecode dispatcher, generic over [`SchedulingPolicy`].
 ///
-/// At v0.2 this becomes the per-pool entry point used by `dreamvm-sched`.
-/// At v0.1 it is called directly via `run` and `call_function`. The struct
-/// carries no state; it exists as a named container for the generic so the
-/// pool-of-dispatchers design (`Pool<P>` holds a `Dispatcher<P>`) can be
-/// assembled later without an API change.
-pub struct Dispatcher<P: SchedulingPolicy> {
-    _policy: std::marker::PhantomData<P>,
-}
-
-impl<P: SchedulingPolicy> Dispatcher<P> {
-    /// Create a new dispatcher for policy `P`.
-    pub fn new() -> Self {
-        Self {
-            _policy: std::marker::PhantomData,
-        }
-    }
-
-    /// Run `process` against `module` until it returns or raises.
-    ///
-    /// This is the hot path. Every policy-specific knob (`SLOT_BUDGET`,
-    /// `ALLOW_PREEMPTION`, `CostModel::cost`, `YieldStrategy::should_yield`)
-    /// is a compile-time constant or inline function; the compiler folds them
-    /// into the generated machine code for each pool's monomorphized copy.
-    ///
-    /// `proc_ctx` carries the process table reference needed by
-    /// process-aware BIFs (`spawn/3`, `send/2`, `self/0`). Pass `None`
-    /// when process BIFs are not needed (unit tests, single-process
-    /// call paths).
-    pub fn run(
-        &self,
-        process: &mut ProcessImpl<P>,
-        module: &DreamModule,
-        bif_table: &dreamvm_bif_erlang::BifTable,
-        proc_ctx: Option<&mut ProcessBifCtx<'_>>,
-    ) -> Result<Term, InterpError> {
-        // Top-level slot entry: preemptible so the reduction boundary yields
-        // and handles signals (A.3 / A.15).
-        dispatch_loop::<P>(process, module, bif_table, proc_ctx, true)
-    }
-}
-
-impl<P: SchedulingPolicy> Default for Dispatcher<P> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// run -- public convenience entry using LatencyPolicy
-// ---------------------------------------------------------------------------
-
-/// Run a process against a module until it returns normally or raises.
+/// At Stage 1 (iter 42) this holds the mutable execution context for one
+/// scheduler slot so the giant opcode match can live in [`dispatch_instr`]
+/// without threading every field as a function argument. Stage 2 will
+/// extract per-opcode helpers; the public surface (`new` / `with_preemptible`
+/// / `run`) is the stable API the scheduler and tests see.
 ///
-/// Uses [`LatencyPolicy`] (the BEAM-compatible default). For other policies,
-/// construct a [`Dispatcher<P>`] directly.
-///
-/// Returns the value in `X[0]` at top-level `Return`, or an [`InterpError`]
-/// if an uncaught exception propagates or an interpreter fault occurs.
-///
-/// `proc_ctx` carries the process table for process-aware BIFs. Pass `None`
-/// when process BIFs are not needed.
-pub fn run(
-    process: &mut Process,
-    module: &DreamModule,
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    proc_ctx: Option<&mut ProcessBifCtx<'_>>,
-) -> Result<Term, InterpError> {
-    // `preemptible = false`: the free `run` surface runs to completion with no
-    // scheduler to yield into (v0.1 single-call semantics). The scheduler path
-    // drives processes via `Dispatcher::run`, which is preemptible.
-    dispatch_loop::<LatencyPolicy>(process, module, bif_table, proc_ctx, false)
-}
-
-// ---------------------------------------------------------------------------
-// call_function -- convenience entry point
-// ---------------------------------------------------------------------------
-
-/// Run a function by name and arity against a loaded [`DreamModule`].
-///
-/// Looks up the function in `module.functions` by `(name, arity)`, sets
-/// `X[0..arity]` from `args`, and runs the interpreter to completion using
-/// [`LatencyPolicy`].
-///
-/// Returns the value in `X[0]` on normal return, or an [`InterpError`] on
-/// an uncaught exception or interpreter fault.
-///
-/// Process-aware BIFs are not available through this path (pass `None`
-/// for `proc_ctx`). Use [`Dispatcher::run`] with an explicit
-/// [`ProcessBifCtx`] when process BIFs are needed.
-pub fn call_function(
-    module: &DreamModule,
-    function: AtomIndex,
-    args: &[Term],
-    bif_table: &dreamvm_bif_erlang::BifTable,
-) -> Result<Term, InterpError> {
-    call_function_with_policy::<LatencyPolicy>(module, function, args, bif_table)
-}
-
-/// Run a function by name and arity using a caller-specified policy.
-///
-/// Policy-generic companion to [`call_function`]. Used by v0.2+ pools
-/// (`dreamvm-sched`'s `Pool<P>`) to invoke functions without going through the
-/// `LatencyPolicy`-fixed convenience entry.
-pub fn call_function_with_policy<P: SchedulingPolicy>(
-    module: &DreamModule,
-    function: AtomIndex,
-    args: &[Term],
-    bif_table: &dreamvm_bif_erlang::BifTable,
-) -> Result<Term, InterpError> {
-    let arity = args.len() as u32;
-
-    let func_ir = module
-        .functions
-        .iter()
-        .find(|f| f.name == function && f.arity == arity)
-        .ok_or(InterpError::FunctionNotFound {
-            name: function,
-            arity,
-        })?;
-
-    let entry_ip = resolve_label(module, func_ir.entry)?;
-
-    let node = "nonode@nohost"
-        .parse::<erly_symbols::Atom>()
-        .expect("static node name is a valid atom");
-    let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
-    let pid = Pid::new(inner_pid);
-
-    let mut process = ProcessImpl::<P>::new(pid);
-    process.set_args(args);
-    process.ip = entry_ip;
-
-    // `preemptible = false`: single-call convenience with no scheduler.
-    dispatch_loop::<P>(&mut process, module, bif_table, None, false)
-}
-
-// ---------------------------------------------------------------------------
-// drain_signals -- shared signal-queue drain (A.15)
-// ---------------------------------------------------------------------------
-
-/// Drain and handle all pending signals for `caller_erl_pid`.
-///
-/// Shared by two dispatch-loop sites:
-///
-///   1. `LoopRec` (receive): OTP drains the middle queue at the `loop_rec__`
-///      entry point before scanning the mailbox.
-///   2. The reduction boundary (A.15): OTP calls `erts_proc_sig_handle_incoming`
-///      from the scheduler's reduction accounting, not only at receive. A
-///      non-`trap_exit` process carrying a queued abnormal-`Exit` signal must
-///      therefore terminate even while running a long non-receiving loop, not
-///      just when it next reaches a `receive`.
-///
-/// Per-signal handling is identical at both sites because the semantics are
-/// the same -- only the *trigger point* differs:
-///
-///   - `Exit`: routed through [`SignalDispatch::deliver_exit_signal`], which
-///     honours `trap_exit` (abnormal exit becomes an `{'EXIT', From, Reason}`
-///     mailbox message for trap processes; a kill bypasses `trap_exit`; a
-///     `normal`-reason exit to a non-trap process is silently consumed). When
-///     it reports the process died, this returns `Err(Exception::exit(reason))`
-///     carrying the actual exit reason (`kill` mapped to `killed`, matching
-///     `erl_proc_sig_queue.c:4768-4779`), so the caller propagates the
-///     termination via the normal exception path. The scheduler reads the
-///     recorded exit reason from process status; link/monitor observers read
-///     this term.
-///   - `Down`: converted to a `{'DOWN', Ref, process, Pid, Reason}` mailbox
-///     message regardless of `trap_exit`.
-///   - `Monitor` / `Link` / `Unlink`: update the process's monitor/link sets.
-///
-/// Returns `Ok(())` when the queue is drained and the process is still alive.
-///
-/// OTP source: `handle_exit_signal` / `convert_prepared_down_message` and the
-/// link/monitor signal handlers in `erl_proc_sig_queue.c`.
-fn drain_signals(
-    ctx: &mut ProcessBifCtx<'_>,
-    caller_erl_pid: &erly_symbols::Pid,
-) -> Result<(), InterpError> {
-    loop {
-        let signal = ctx
-            .table
-            .get_mut(caller_erl_pid)
-            .and_then(|p| p.next_signal());
-        match signal {
-            None => break,
-            Some(Signal::Exit {
-                from,
-                reason,
-                link_exit,
-                normal_kills,
-            }) => {
-                // Capture the actual exit reason as a Term before
-                // `deliver_exit_signal` consumes the `ExitReason`. OTP
-                // preserves `xsigd->reason` through `erts_set_self_exiting`
-                // and only rewrites `kill` to `killed` when the op is a direct
-                // `exit/2` (`op == ERTS_SIG_Q_OP_EXIT`,
-                // `erl_proc_sig_queue.c:4767`). A link-propagated kill
-                // (`op == EXIT_LINKED`) keeps reason `kill`, so observers see
-                // the real reason. The scheduler reads the recorded status
-                // reason, not this term, but link/monitor observers must see
-                // the right one -- a hardcoded `killed` would mislabel both
-                // `exit(Pid, die)` and a link-propagated `kill`.
-                let reason_term = if reason.is_kill() && link_exit {
-                    let idx = ctx
-                        .atom_table
-                        .intern("kill")
-                        .expect("atom table cap exceeded");
-                    Term(Repr::Atom(idx))
-                } else {
-                    reason.term_clone(ctx.atom_table)
-                };
-                let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    // A link-propagated exit (DOP_EXIT or local link death,
-                    // ERTS_SIG_Q_OP_EXIT_LINKED) is only acted on when the link
-                    // is still present in this process's link set. OTP looks the
-                    // link up (`erts_link_tree_lookup`) and, if it is gone,
-                    // ignores AND destroys the signal -- no death, no
-                    // `{'EXIT',...}` message (`erl_proc_sig_queue.c:4674-4682`,
-                    // `if (!lnk) ignore = destroy = !0;`). When the link is
-                    // present it is removed before delivery
-                    // (`erl_proc_sig_queue.c:4714`, `erts_link_tree_delete`).
-                    // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) never consults the
-                    // link set; it always applies.
-                    if link_exit && !proc.links.remove(from.inner()) {
-                        // Stale link: the signal has no effect. Continue draining.
-                        continue;
-                    }
-                    SignalDispatch::deliver_exit_signal(
-                        proc,
-                        &from,
-                        reason,
-                        link_exit,
-                        normal_kills,
-                        ctx.atom_table,
-                    )
-                } else {
-                    false
-                };
-                if died {
-                    return Err(InterpError::Exception(dreamvm_error::Exception::exit(
-                        reason_term,
-                    )));
-                }
-            }
-            Some(Signal::Down {
-                ref_id,
-                pid,
-                reason,
-            }) => {
-                let msg = dreamvm_process::signal_queue::down_message(
-                    &ref_id,
-                    &pid,
-                    reason,
-                    ctx.atom_table,
-                );
-                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    proc.mailbox.push(msg);
-                }
-            }
-            Some(Signal::Monitor { ref_id, by }) => {
-                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    let observer_erl_pid = by.inner().clone();
-                    proc.monitors_in.insert(ref_id, observer_erl_pid);
-                }
-            }
-            Some(Signal::Link { from }) => {
-                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    let from_erl_pid = from.inner().clone();
-                    proc.links.insert(from_erl_pid);
-                }
-            }
-            Some(Signal::Unlink { from }) => {
-                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    let from_erl_pid = from.inner().clone();
-                    proc.links.remove(&from_erl_pid);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// dispatch_loop -- the generic hot path
-// ---------------------------------------------------------------------------
-
-/// The inner dispatch loop, monomorphized per `P: SchedulingPolicy`.
-///
-/// All policy-specific constants (`P::SLOT_BUDGET`, `P::ALLOW_PREEMPTION`,
-/// `P::CostModel::cost`, `P::YieldStrategy::should_yield`) are compile-time
-/// or inlined pure functions. The compiler sees one concrete type per
-/// instantiation and generates code equivalent to a hand-written single-policy
-/// loop.
-///
-/// `proc_ctx` carries the process table and the process-aware BIF table.
-/// When `Some`, the loop checks the `ProcessBifTable` as a fallback when
-/// the main `BifTable` has no match for an MFA. When `None`, an unmatched
-/// external call returns `UnsupportedInstruction` (same as v0.1 behaviour).
-///
-/// Preemption (A.3 / A.15): the top-level invocation (the one the scheduler
-/// drives per slot) honours the reduction boundary -- it yields and handles
-/// signals when the budget is exhausted. Nested invocations (the recursive
-/// call from [`ProcessImpl::apply_fun`] driving a higher-order BIF's fun
-/// argument) pass `preemptible = false`: a BIF is not preempted mid-execution
-/// in OTP either (the yield happens at the next bytecode boundary, after the
-/// BIF returns), and `apply_fun` cannot resume a parked/yielded closure body --
-/// it would surface a `Yielded`/`WaitingForMessage` as an interpreter fault.
-/// So a long HO-BIF callback runs to completion within the slot, which is the
-/// BEAM-faithful behaviour (a BIF may overrun the reduction boundary).
-fn dispatch_loop<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
-    module: &DreamModule,
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    mut proc_ctx: Option<&mut ProcessBifCtx<'_>>,
+/// [`dispatch_instr`]: Dispatcher::dispatch_instr
+pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
+    process: &'a mut ProcessImpl<P>,
+    cur_module: Arc<DreamModule>,
+    bif_table: &'a dreamvm_bif_erlang::BifTable,
+    proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     preemptible: bool,
-) -> Result<Term, InterpError> {
-    // Current module Arc -- mutable to support cross-module CallExt dispatch.
-    //
-    // On first entry: starts as the entry module.
-    // On resume (after park/wake): restored from `process.dispatch_module` so
-    // that a process parked inside a cross-module callee (e.g. proc_lib:sync_start
-    // waiting in a receive) resumes in the correct instruction stream.
-    //
-    // `CallExt` to a known user module updates this to the target module.
-    // `Return` restores it from the ReturnFrame's `return_module` field.
-    // Whenever `cur_module` changes, `process.dispatch_module` is updated so
-    // the next resume (if any) sees the right module.
-    let mut cur_module: Arc<DreamModule> = match process.dispatch_module.take() {
-        Some(saved) => saved,
-        None => Arc::new(module.clone()),
-    };
+}
 
-    // Lazily populate the module and BIF table references on the process.
-    // These are used by BifProcess::apply_fun which needs to re-enter the
-    // dispatch loop from BIF code (e.g. lists:map/2 calling a user fun).
-    // Arc::clone is O(1); module.clone() only happens once per process lifetime.
-    process
-        .module
-        .get_or_insert_with(|| Arc::clone(&cur_module));
-    process
-        .bif_table
-        .get_or_insert_with(|| Arc::new(bif_table.clone()));
-    // Stash the module_table so `apply_fun` can resolve closures whose
-    // defining module differs from the process's home module (e.g. a fun
-    // built in `supervisor:check_startspec` invoked via `lists:all/2`
-    // from a process whose home module is `proc_lib`).
-    //
-    // Refresh on every dispatch entry, not just first-time: each slot's
-    // ctx carries the scheduler's latest module_table Arc, and modules
-    // autoloaded *after* this process first entered dispatch would
-    // otherwise be invisible to `apply_fun`'s closure-module resolution.
-    // The iter-30 surface was erl_features:init_features/0's fun-5
-    // closure: erl_features autoloaded mid-boot, the stale snapshot on
-    // process.module_table missed it, and apply_fun raised badfun for
-    // a closure whose module was already loaded by the scheduler.
-    // `Arc::clone` is O(1) (refcount bump only); no allocation.
-    if let Some(ctx) = proc_ctx.as_ref()
-        && let Some(mt) = ctx.module_table.as_ref()
-    {
-        process.module_table = Some(Arc::clone(mt));
+impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+    /// Create a new dispatcher for one scheduler slot.
+    ///
+    /// Performs the dispatch_loop prologue: restores `cur_module` from
+    /// `process.dispatch_module` (resume after park) or clones the entry
+    /// module (fresh entry), populates `process.module` / `bif_table` /
+    /// `module_table`, and sets the dispatch-trace pid thread-local.
+    pub fn new(
+        process: &'a mut ProcessImpl<P>,
+        module: &DreamModule,
+        bif_table: &'a dreamvm_bif_erlang::BifTable,
+        proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
+    ) -> Self {
+        let cur_module: Arc<DreamModule> = match process.dispatch_module.take() {
+            Some(saved) => saved,
+            None => Arc::new(module.clone()),
+        };
+
+        process
+            .module
+            .get_or_insert_with(|| Arc::clone(&cur_module));
+        process
+            .bif_table
+            .get_or_insert_with(|| Arc::new(bif_table.clone()));
+        if let Some(ctx) = proc_ctx.as_ref()
+            && let Some(mt) = ctx.module_table.as_ref()
+        {
+            process.module_table = Some(Arc::clone(mt));
+        }
+
+        set_trace_pid(Some(process.pid.0.id() as u64));
+
+        Self {
+            process,
+            cur_module,
+            bif_table,
+            proc_ctx,
+            preemptible: true,
+        }
     }
 
-    // Stash the current process pid into the dispatch trace's thread-local
-    // so every `dreamvm-dispatch ...` line emitted from this slot carries
-    // a `pid=N` prefix. Iter 36 follow-up: iter 32 needed me to manually
-    // grep "id: 8" to disentangle parent/child traces; the pid field on
-    // every line removes that step. The thread-local is left set across
-    // re-entries from `apply_fun` (which dispatches another closure body)
-    // so nested calls stay attributed to the outermost process running.
-    set_trace_pid(Some(process.pid.0.id() as u64));
+    /// Builder: set whether this slot is preemptible (reduction-boundary yield).
+    ///
+    /// Defaults to `true`. Pass `false` for the `run` / `call_function` /
+    /// `apply_fun` recursive paths that must run to completion.
+    pub fn with_preemptible(mut self, preemptible: bool) -> Self {
+        self.preemptible = preemptible;
+        self
+    }
 
-    // raise_exc!(exc) -- raise an exception through the catch/try frame stack.
-    //
-    // If process.catch_stack is non-empty, routes to the nearest handler by
-    // setting up X[0..=3] and jumping to the handler IP (continuing the loop).
-    // If empty, propagates as Err(InterpError::Exception(exc)).
-    //
-    // raise_exc!(exc) -- raise an exception through the catch/try frame stack.
-    //
-    // Must be used only inside the dispatch loop body (it expands to `continue`).
-    // Uses `module` which is the per-iteration rebind of `&*cur_module`.
-    //
-    // Cross-module exception unwinding: raise_exception returns the module that
-    // owns the handler. raise_exc! restores cur_module to that module before
-    // continuing. The next iteration resolves `module = &*cur_module` correctly.
-    //
-    // IMPORTANT: this macro is defined OUTSIDE the loop but uses `cur_module`
-    // which is a loop-local variable. In Rust, macros are hygiene-checked at the
-    // call site, so `cur_module` resolves to the loop-body's binding at each site.
-    macro_rules! raise_exc {
-        ($exc:expr) => {{
-            // Capture the current module reference at the call site (per-iteration binding).
-            let cur = &*cur_module;
-            match raise_exception(process, cur, $exc) {
-                Ok((handler_ip, handler_mod)) => {
-                    // Restore cur_module to the module that owns the handler.
-                    // For cross-module exception unwinding (e.g. exception in gen
-                    // but try frame was pushed in proc_lib), handler_mod is proc_lib.
-                    // The next loop iteration resolves `module = &*cur_module` from
-                    // the restored Arc so subsequent instructions run in the right module.
-                    cur_module = handler_mod;
-                    process.ip = handler_ip;
-                    continue;
+    /// Run the dispatch trampoline until the process halts, parks, or yields.
+    pub fn run(mut self) -> Result<Term, InterpError> {
+        loop {
+            let module_arc = Arc::clone(&self.cur_module);
+            let instr = match module_arc.instructions.get(self.process.ip) {
+                Some(i) => i,
+                None => {
+                    return Err(InterpError::InstructionPointerOutOfRange {
+                        ip: self.process.ip,
+                        module: module_arc.name.atom().as_str().to_owned(),
+                    });
+                }
+            };
+
+            let cost = P::CostModel::cost(instr);
+            self.process.fcalls = self.process.fcalls.saturating_sub(cost as i32);
+
+            if self.preemptible
+                && P::ALLOW_PREEMPTION
+                && P::YieldStrategy::should_yield(self.process.fcalls)
+            {
+                if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                    let caller_erl_pid = self.process.pid.inner().clone();
+                    drain_signals(ctx, &caller_erl_pid)?;
+                }
+                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                return Err(InterpError::Yielded {
+                    resume_ip: self.process.ip,
+                });
+            }
+
+            let module: &DreamModule = &*module_arc;
+            match self.dispatch_instr(instr, module) {
+                Ok(DispatchStep::Continue) => continue,
+                Ok(step) => return self.finalize_step(step),
+                Err(InterpError::Exception(exc)) => {
+                    let cur = &*self.cur_module;
+                    match raise_exception(self.process, cur, exc) {
+                        Ok((handler_ip, handler_mod)) => {
+                            self.cur_module = handler_mod;
+                            self.process.ip = handler_ip;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 Err(e) => return Err(e),
             }
-        }};
+        }
     }
 
-    // signal_autoload!(target_module, autoload_possible) -- the D1b
-    // cross-module-miss decision, factored so every miss site behaves
-    // identically. `$target` is the owned target module atom; `$can` is whether
-    // an auto-load can actually be satisfied here (a code server is reachable --
-    // the top-level scheduler loop, or the apply_fun inline-load retry):
-    //
-    //   * If a prior load for this module already failed (the `failed_autoload`
-    //     hint matches), OR no auto-load is possible here, raise a catchable
-    //     `error:undef` now (OTP `error_handler:undefined_function/3` raises
-    //     undef after a failed `code:ensure_loaded/1`).
-    //   * Otherwise persist `cur_module` into `process.dispatch_module` (so the
-    //     re-run after the load resumes in the SAME module stream, not the entry
-    //     module) and return `ModuleNotLoaded`, which the scheduler loop /
-    //     apply_fun retry fulfils by loading + re-running at `resume_ip`.
-    //
-    // Like `raise_exc!`, the undef arm may expand to `continue`, so this is only
-    // usable inside the dispatch loop body.
-    macro_rules! signal_autoload {
-        ($site:expr, $target:expr, $function:expr, $arity:expr, $args_or_arity:expr, $can:expr) => {{
-            let target_module: AtomIndex = $target;
-            let function_atom: AtomIndex = $function;
-            let function_name: &str = function_atom.atom().as_str();
-            if !$can || process.autoload_already_failed(&target_module) {
+    /// Map a terminal `DispatchStep` to the matching `Result`.
+    fn finalize_step(&mut self, step: DispatchStep) -> Result<Term, InterpError> {
+        match step {
+            DispatchStep::Continue => {
+                unreachable!("finalize_step called with Continue")
+            }
+            DispatchStep::Halt(term) => Ok(term),
+            DispatchStep::Yield { resume_ip } => {
+                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                Err(InterpError::Yielded { resume_ip })
+            }
+            DispatchStep::Wait { resume_ip } => {
+                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                Err(InterpError::WaitingForMessage { resume_ip })
+            }
+            DispatchStep::WaitTimeout {
+                resume_ip,
+                timeout_ip,
+                timeout_ms,
+            } => {
+                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                Err(InterpError::WaitingForTimeout {
+                    resume_ip,
+                    timeout_ip,
+                    timeout_ms,
+                })
+            }
+            DispatchStep::Trap { resume_ip } => {
+                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                Err(InterpError::Trapped { resume_ip })
+            }
+            DispatchStep::Hibernate {
+                resume_ip,
+                resume_args,
+            } => {
+                // do_hibernate3 already set process.dispatch_module; no save needed.
+                Err(InterpError::Hibernate {
+                    resume_ip,
+                    resume_args,
+                })
+            }
+            DispatchStep::ModuleNotLoaded { module, resume_ip } => {
+                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                Err(InterpError::ModuleNotLoaded { module, resume_ip })
+            }
+        }
+    }
+
+    /// Pop the call stack for a tail exit (tail call whose result is in X[0]).
+    #[allow(dead_code)] // Stage 2 will call this from per-opcode helper methods.
+    fn tail_return_step(&mut self) -> DispatchStep {
+        match self.process.call_stack.pop() {
+            Some(frame) => {
+                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                    return DispatchStep::Halt(self.process.x_regs[0].clone());
+                }
+                if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
+                    eprintln!(
+                        "dreamvm-tail-return pid={} from={} to_ip={} to_mod={:?}",
+                        self.process.pid.0.id(),
+                        self.cur_module.name.atom().as_str(),
+                        frame.return_ip,
+                        frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
+                    );
+                }
+                self.process.ip = frame.return_ip;
+                if let Some(caller_module) = frame.return_module {
+                    self.cur_module = caller_module;
+                }
+                DispatchStep::Continue
+            }
+            None => DispatchStep::Halt(self.process.x_regs[0].clone()),
+        }
+    }
+
+    /// Signal the D1b auto-load hook for a cross-module miss.
+    #[allow(dead_code)] // Stage 2 will call this from per-opcode helper methods.
+    fn signal_autoload(
+        &mut self,
+        site: &'static str,
+        target_module: AtomIndex,
+        function_atom: AtomIndex,
+        arity: u32,
+        args_or_arity: Term,
+        autoload_possible: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        let function_name: &str = function_atom.atom().as_str();
+        if !autoload_possible || self.process.autoload_already_failed(&target_module) {
+            trace_dispatch(
+                site,
+                target_module.atom().as_str(),
+                function_name,
+                arity,
+                DispatchOutcome::Undef,
+            );
+            let exc = Exception::undef_with_mfa_no_interner(
+                Term(Repr::Atom(target_module.clone())),
+                Term(Repr::Atom(function_atom.clone())),
+                args_or_arity,
+            );
+            return Err(InterpError::Exception(exc));
+        }
+        trace_dispatch(
+            site,
+            target_module.atom().as_str(),
+            function_name,
+            arity,
+            DispatchOutcome::Autoload,
+        );
+        self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+        Ok(DispatchStep::ModuleNotLoaded {
+            module: target_module,
+            resume_ip: self.process.ip,
+        })
+    }
+
+    /// Commit a float-arithmetic result to `dst`, raising `badarith` if not finite.
+    #[allow(dead_code)] // Stage 2 will call this from per-opcode helper methods.
+    fn float_op_result(&mut self, dst: FReg, value: f64) -> Result<DispatchStep, InterpError> {
+        if value.is_finite() {
+            write_freg(self.process, dst, value);
+            self.process.ip += 1;
+            Ok(DispatchStep::Continue)
+        } else {
+            let exc = Exception::badarith_no_interner();
+            Err(InterpError::Exception(exc))
+        }
+    }
+
+    /// Dispatch a single instruction, returning the step outcome.
+    ///
+    /// Contains the full opcode match, mechanically translated from the
+    /// `dispatch_loop` body (iter 42 Stage 1). Stage 2 will extract
+    /// per-opcode methods; the match is unchanged here.
+    /// The `#[inline(always)]` attribute merges this function's frame into
+    /// `Dispatcher::run()`'s loop so the per-level stack cost is the same as
+    /// the original `dispatch_loop` (one large frame per recursion level, not
+    /// two frames stacked). Without it the frame accumulates with each nested
+    /// `apply_fun` call, potentially causing a native stack overflow before the
+    /// `APPLY_FUN_MAX_DEPTH` guard fires.
+    #[allow(clippy::too_many_lines)]
+    #[inline(always)]
+    fn dispatch_instr(
+        &mut self,
+        instr: &Instruction,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        // Rebind fields as locals for the match body so the opcode arms
+        // can use the same identifiers as the original dispatch_loop.
+        //
+        // `cur_module` is bound as `&mut Arc<DreamModule>`:
+        //   - reads auto-deref through the reference (no changes needed)
+        //   - assignments `cur_module = X` become `*cur_module = X`
+        //   - `&mut cur_module` passes become `cur_module` (already &mut)
+        let process = &mut *self.process;
+        let proc_ctx = &mut self.proc_ctx;
+        let bif_table = self.bif_table;
+        let cur_module = &mut self.cur_module;
+        let preemptible = self.preemptible;
+
+        // raise_exc! -- equivalent of the dispatch_loop macro.
+        // Returns Ok(DispatchStep::Continue) when a handler is found
+        // (the trampoline loop continues), or Err when uncaught.
+        macro_rules! raise_exc {
+            ($exc:expr) => {{
+                let cur = &**cur_module;
+                match raise_exception(process, cur, $exc) {
+                    Ok((handler_ip, handler_mod)) => {
+                        *cur_module = handler_mod;
+                        process.ip = handler_ip;
+                        return Ok(DispatchStep::Continue);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }};
+        }
+
+        // signal_autoload! -- equivalent of the dispatch_loop macro.
+        macro_rules! signal_autoload {
+            ($site:expr, $target:expr, $function:expr, $arity:expr, $args_or_arity:expr, $can:expr) => {{
+                let target_module: AtomIndex = $target;
+                let function_atom: AtomIndex = $function;
+                let function_name: &str = function_atom.atom().as_str();
+                if !$can || process.autoload_already_failed(&target_module) {
+                    trace_dispatch(
+                        $site,
+                        target_module.atom().as_str(),
+                        function_name,
+                        $arity,
+                        DispatchOutcome::Undef,
+                    );
+                    raise_exc!(Exception::undef_with_mfa_no_interner(
+                        Term(Repr::Atom(target_module.clone())),
+                        Term(Repr::Atom(function_atom.clone())),
+                        $args_or_arity,
+                    ));
+                }
                 trace_dispatch(
                     $site,
                     target_module.atom().as_str(),
                     function_name,
                     $arity,
-                    DispatchOutcome::Undef,
+                    DispatchOutcome::Autoload,
                 );
-                // Synthesise the missing-MFA top frame so callers
-                // pattern-matching on undef stacktraces (call_h,
-                // gen_server terminate paths) match correctly.
-                raise_exc!(Exception::undef_with_mfa_no_interner(
-                    Term(Repr::Atom(target_module.clone())),
-                    Term(Repr::Atom(function_atom.clone())),
-                    $args_or_arity,
-                ));
-            }
-            trace_dispatch(
-                $site,
-                target_module.atom().as_str(),
-                function_name,
-                $arity,
-                DispatchOutcome::Autoload,
-            );
-            process.dispatch_module = Some(Arc::clone(&cur_module));
-            return Err(InterpError::ModuleNotLoaded {
-                module: target_module,
-                resume_ip: process.ip,
-            });
-        }};
-    }
-
-    // tail_return!() -- pop the call stack for a TAIL exit (a tail call whose
-    // BIF/pdict result is already in X[0], or a tail dispatch that completed
-    // inline) and continue at the caller, OR return the result if the stack is
-    // empty / the popped frame is the `apply_fun` barrier sentinel.
-    //
-    // This is the tail-exit twin of the `Return` opcode arm. CRITICALLY it
-    // honours `APPLY_FUN_RETURN_SENTINEL`: a closure body invoked via
-    // `apply_fun` ends with the sentinel as its only return frame, and a closure
-    // whose final action is a TAIL call (e.g. `fun(N) -> put(k, f(N)) end`,
-    // whose `put/2` lowers to `call_ext_only`) pops that sentinel here. Without
-    // the sentinel check the sentinel's `usize::MAX` return_ip would be loaded
-    // as the next IP -> `InstructionPointerOutOfRange`. Mirrors the `Return`
-    // arm's barrier (`apply_fun` expects `Ok(X[0])` back). Expands to a
-    // `continue` or `return`, so dispatch-loop-body only.
-    macro_rules! tail_return {
-        () => {{
-            match process.call_stack.pop() {
-                Some(frame) => {
-                    if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                        return Ok(process.x_regs[0].clone());
-                    }
-                    if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
-                        eprintln!(
-                            "dreamvm-tail-return pid={} from={} to_ip={} to_mod={:?}",
-                            process.pid.0.id(),
-                            cur_module.name.atom().as_str(),
-                            frame.return_ip,
-                            frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
-                        );
-                    }
-                    process.ip = frame.return_ip;
-                    if let Some(caller_module) = frame.return_module {
-                        cur_module = caller_module;
-                    }
-                    continue;
-                }
-                None => return Ok(process.x_regs[0].clone()),
-            }
-        }};
-    }
-
-    // float_op_result!(process, dst, value) -- commit a float-arith result.
-    //
-    // Implements OTP's per-operation FP-exception check (`FLOAT_OP` in
-    // `float_instrs.tab`): if the computed result is not finite (overflow ->
-    // +/-inf, division-by-zero -> inf/NaN), raise `error:badarith` through the
-    // catch/try stack rather than storing a non-finite double. Otherwise write
-    // the result into `dst` and advance the IP.
-    //
-    // Like `raise_exc!`, this may expand to `continue`, so it must be used only
-    // inside the dispatch loop body.
-    macro_rules! float_op_result {
-        ($process:expr, $dst:expr, $value:expr) => {{
-            let value = $value;
-            if value.is_finite() {
-                write_freg($process, $dst, value);
-                $process.ip += 1;
-            } else {
-                let exc = Exception::badarith_no_interner();
-                raise_exc!(exc);
-            }
-        }};
-    }
-
-    loop {
-        // Rebind `module` to the current active module for this iteration.
-        // Derefs Arc<DreamModule> -> &DreamModule; all existing `module.*` and
-        // `resolve_label(module, ...)` calls in the iteration body work unchanged.
-        // Cross-module CallExt/CallExtOnly updates `cur_module` then `continue`s
-        // so the next iteration picks up the new binding automatically.
-        let module: &DreamModule = &cur_module;
-
-        let instr = module.instructions.get(process.ip).ok_or_else(|| {
-            InterpError::InstructionPointerOutOfRange {
-                ip: process.ip,
-                module: module.name.atom().as_str().to_owned(),
-            }
-        })?;
-
-        // Reduction accounting.
-        //
-        // `P::CostModel::cost(instr)` is a compile-time constant for all v0.1
-        // opcodes (StandardCost returns 1 unconditionally). The compiler folds
-        // this to a single `sub` instruction. `saturating_sub` keeps `fcalls`
-        // from wrapping below i32::MIN on very long-running programs.
-        let cost = P::CostModel::cost(instr);
-        process.fcalls = process.fcalls.saturating_sub(cost as i32);
-
-        // Reduction boundary (A.3 preemption + A.15 signal check).
-        //
-        // When `P::ALLOW_PREEMPTION = false` (CooperativePolicy, OsThreadPolicy)
-        // the compiler sees `if false { ... }` here and removes the block
-        // entirely -- the hot path pays nothing. When `true`,
-        // `P::YieldStrategy::should_yield` is inlined; on the `LatencyPolicy`
-        // path it fires when `fcalls <= 0`, i.e. once per slot of `SLOT_BUDGET`
-        // reductions. This is DREAM's reduction boundary: the point where OTP's
-        // `erl_process.c` reschedules and runs `erts_proc_sig_handle_incoming`.
-        //
-        // We do BOTH things OTP does at this boundary, in OTP's order:
-        //
-        //   1. (A.15) Handle pending signals. A non-`trap_exit` process carrying
-        //      a queued abnormal `Exit` signal must terminate here even though it
-        //      is not in a `receive` -- otherwise a long non-receiving loop would
-        //      ignore a linked process's death until it happened to hit a
-        //      `LoopRec`. `drain_signals` returns `Err(Exception)` on a kill,
-        //      which propagates (bypassing catch frames, like the `LoopRec`
-        //      drain) so the scheduler observes the abnormal exit.
-        //
-        //   2. (A.3) Yield. Returning `Yielded { resume_ip }` surrenders the
-        //      slot to the scheduler, which re-enqueues this process as
-        //      `Runnable` and runs another runnable process before resuming it
-        //      here. `resume_ip` is the not-yet-executed instruction (the yield
-        //      check precedes the instruction body), so resume re-fetches it.
-        //      The scheduler resets `fcalls` to `P::SLOT_BUDGET` at the next
-        //      slot, so the predicate does not re-fire immediately on resume.
-        //
-        // `erlang:yield/0` forces this path by zeroing `fcalls` at its dispatch
-        // site (see the BIF-dispatch arms), matching `bif.c` `yield_0`.
-        if preemptible && P::ALLOW_PREEMPTION && P::YieldStrategy::should_yield(process.fcalls) {
-            if let Some(ctx) = proc_ctx.as_mut() {
-                let caller_erl_pid = process.pid.inner().clone();
-                drain_signals(ctx, &caller_erl_pid)?;
-            }
-            // Save cur_module so the NEXT slot's dispatch_loop entry
-            // restores it via `process.dispatch_module.take()`. Without
-            // this, `cur_module` resets to the task's *entry* module on
-            // resume, and the dispatcher then indexes the resume IP (a
-            // valid IP in the cross-module callee at yield time) against
-            // the wrong instructions array -- surfacing as either
-            // `InstructionPointerOutOfRange` (entry module is smaller
-            // than the resume IP) or a silent function_clause /
-            // mis-dispatched opcode (entry module happens to have an IP
-            // that index-lands on a foreign FuncInfo / Label).
-            //
-            // Identical to the save Wait / WaitTimeout do before parking.
-            // Reduction-boundary yield is the third place a slot's
-            // execution can suspend mid-cross-module dispatch; all three
-            // need the same save.
-            process.dispatch_module = Some(Arc::clone(&cur_module));
-            return Err(InterpError::Yielded {
-                resume_ip: process.ip,
-            });
+                process.dispatch_module = Some(Arc::clone(cur_module));
+                return Ok(DispatchStep::ModuleNotLoaded {
+                    module: target_module,
+                    resume_ip: process.ip,
+                });
+            }};
         }
+
+        // tail_return! -- equivalent of the dispatch_loop macro.
+        macro_rules! tail_return {
+            () => {{
+                match process.call_stack.pop() {
+                    Some(frame) => {
+                        if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                            return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
+                        }
+                        if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
+                            eprintln!(
+                                "dreamvm-tail-return pid={} from={} to_ip={} to_mod={:?}",
+                                process.pid.0.id(),
+                                cur_module.name.atom().as_str(),
+                                frame.return_ip,
+                                frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
+                            );
+                        }
+                        process.ip = frame.return_ip;
+                        if let Some(caller_module) = frame.return_module {
+                            *cur_module = caller_module;
+                        }
+                        return Ok(DispatchStep::Continue);
+                    }
+                    None => return Ok(DispatchStep::Halt(process.x_regs[0].clone())),
+                }
+            }};
+        }
+
+        // float_op_result! -- equivalent of the dispatch_loop macro.
+        macro_rules! float_op_result {
+            ($process:expr, $dst:expr, $value:expr) => {{
+                let value = $value;
+                if value.is_finite() {
+                    write_freg($process, $dst, value);
+                    $process.ip += 1;
+                } else {
+                    let exc = Exception::badarith_no_interner();
+                    raise_exc!(exc);
+                }
+            }};
+        }
+
+        // Suppress unused-variable warning: `preemptible` was used in the
+        // reduction boundary (now in the trampoline), not in individual arms.
+        let _ = preemptible;
 
         match instr {
             // ------------------------------------------------------------------
@@ -4680,15 +4506,15 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         // result in X[0] to the recursive dispatch_loop caller
                         // (`apply_fun`). The outer dispatch_loop continues from
                         // wherever it was when it invoked the HO BIF.
-                        return Ok(process.x_regs[0].clone());
+                        return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
                     }
                     process.ip = frame.return_ip;
                     // Cross-module return: switch cur_module back to the caller's module.
                     if let Some(caller_module) = frame.return_module {
-                        cur_module = caller_module;
+                        *cur_module = caller_module;
                     }
                 }
-                None => return Ok(process.x_regs[0].clone()),
+                None => return Ok(DispatchStep::Halt(process.x_regs[0].clone())),
             },
 
             // ------------------------------------------------------------------
@@ -4754,7 +4580,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     process.x_regs[0] = Term::atom(
                         erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
                     );
-                    return Err(InterpError::WaitingForMessage {
+                    return Ok(DispatchStep::Wait {
                         resume_ip: process.ip + 1,
                     });
                 }
@@ -4774,8 +4600,8 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             module: target_mod,
                             args,
                         } => {
-                            do_hibernate3(process, &mut cur_module, entry_ip, target_mod, &args);
-                            return Err(InterpError::Hibernate {
+                            do_hibernate3(process, cur_module, entry_ip, target_mod, &args);
+                            return Ok(DispatchStep::Hibernate {
                                 resume_ip: process.ip,
                                 resume_args: args,
                             });
@@ -4885,7 +4711,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 return_ip: process.ip + 1,
                                 return_module: Some(Arc::clone(&cur_module)),
                             });
-                            cur_module = setup.target_module;
+                            *cur_module = setup.target_module;
                             process.ip = setup.entry_ip;
                         }
                         Err(exc) => raise_exc!(exc),
@@ -5023,7 +4849,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 process.x_regs[0] = result;
                                 process.ip += 1;
                                 if dreamvm_resources::async_bif::take_pending_trap() {
-                                    return Err(InterpError::Trapped {
+                                    return Ok(DispatchStep::Trap {
                                         resume_ip: process.ip,
                                     });
                                 }
@@ -5097,7 +4923,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     return_ip: process.ip + 1,
                                     return_module: Some(Arc::clone(&cur_module)),
                                 });
-                                cur_module = target_mod;
+                                *cur_module = target_mod;
                                 process.ip = entry_ip;
                                 true
                             } else {
@@ -5157,7 +4983,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 return_module: Some(Arc::clone(&cur_module)),
                             });
                             load_redirect_args(process, &args);
-                            cur_module = redir_mod;
+                            *cur_module = redir_mod;
                             process.ip = entry_ip;
                         }
                     }
@@ -5318,7 +5144,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     // result into X[0] on resume). OTP analogue:
                                     // `ERTS_BIF_YIELD` / trap (`bif.h`).
                                     if dreamvm_resources::async_bif::take_pending_trap() {
-                                        return Err(InterpError::Trapped {
+                                        return Ok(DispatchStep::Trap {
                                             resume_ip: process.ip,
                                         });
                                     }
@@ -5601,7 +5427,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                                 &cur_module,
                                                             )),
                                                         });
-                                                        cur_module = Arc::clone(target_mod);
+                                                        *cur_module = Arc::clone(target_mod);
                                                         process.ip = entry_ip;
                                                         true
                                                     }
@@ -5697,7 +5523,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                     return_ip: process.ip + 1,
                                                     return_module: Some(Arc::clone(&cur_module)),
                                                 });
-                                                cur_module = target_mod;
+                                                *cur_module = target_mod;
                                                 process.ip = entry_ip;
                                                 true
                                             } else {
@@ -5774,7 +5600,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     process.x_regs[0] = Term::atom(
                         erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
                     );
-                    return Err(InterpError::WaitingForMessage {
+                    return Ok(DispatchStep::Wait {
                         resume_ip: process.ip + 1,
                     });
                 }
@@ -5787,8 +5613,8 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             module: target_mod,
                             args,
                         } => {
-                            do_hibernate3(process, &mut cur_module, entry_ip, target_mod, &args);
-                            return Err(InterpError::Hibernate {
+                            do_hibernate3(process, cur_module, entry_ip, target_mod, &args);
+                            return Ok(DispatchStep::Hibernate {
                                 resume_ip: process.ip,
                                 resume_args: args,
                             });
@@ -5884,7 +5710,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 setup.eff_arity,
                                 DispatchOutcome::UserModule,
                             );
-                            cur_module = setup.target_module;
+                            *cur_module = setup.target_module;
                             process.ip = setup.entry_ip;
                         }
                         Err(exc) => raise_exc!(exc),
@@ -6013,14 +5839,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                     name: "trap_from_top_level_tail_call",
                                                 });
                                             }
-                                            return Ok(process.x_regs[0].clone());
+                                            return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
                                         }
                                         process.ip = frame.return_ip;
                                         if let Some(cm) = frame.return_module {
-                                            cur_module = cm;
+                                            *cur_module = cm;
                                         }
                                         if trap {
-                                            return Err(InterpError::Trapped {
+                                            return Ok(DispatchStep::Trap {
                                                 resume_ip: process.ip,
                                             });
                                         }
@@ -6031,7 +5857,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                 name: "trap_from_top_level_tail_call",
                                             });
                                         }
-                                        return Ok(process.x_regs[0].clone());
+                                        return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
                                     }
                                 }
                             }
@@ -6093,7 +5919,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     eff_arity,
                                     DispatchOutcome::UserModule,
                                 );
-                                cur_module = target_mod;
+                                *cur_module = target_mod;
                                 process.ip = entry_ip;
                                 true
                             } else {
@@ -6145,7 +5971,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             // start_application/2, so boot/4 returns directly to
                             // start_application's caller).
                             load_redirect_args(process, &args);
-                            cur_module = redir_mod;
+                            *cur_module = redir_mod;
                             process.ip = entry_ip;
                         }
                     }
@@ -6306,7 +6132,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                         },
                                                     );
                                                 }
-                                                return Ok(process.x_regs[0].clone());
+                                                return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
                                             }
                                             if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
                                                 eprintln!(
@@ -6325,10 +6151,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             }
                                             process.ip = frame.return_ip;
                                             if let Some(cm) = frame.return_module {
-                                                cur_module = cm;
+                                                *cur_module = cm;
                                             }
                                             if trap {
-                                                return Err(InterpError::Trapped {
+                                                return Ok(DispatchStep::Trap {
                                                     resume_ip: process.ip,
                                                 });
                                             }
@@ -6351,7 +6177,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                     name: "trap_from_top_level_tail_call",
                                                 });
                                             }
-                                            return Ok(process.x_regs[0].clone());
+                                            return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
                                         }
                                     }
                                 }
@@ -6393,19 +6219,19 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                 {
                                                     ctx.signal_wakeups
                                                         .extend(ctx.table.take_pending_wakeups());
-                                                    return Ok(process.x_regs[0].clone());
+                                                    return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
                                                 }
                                                 Some(frame) => {
                                                     process.ip = frame.return_ip;
                                                     if let Some(cm) = frame.return_module {
-                                                        cur_module = cm;
+                                                        *cur_module = cm;
                                                     }
                                                 }
                                                 None => {
                                                     // Drain before returning.
                                                     ctx.signal_wakeups
                                                         .extend(ctx.table.take_pending_wakeups());
-                                                    return Ok(process.x_regs[0].clone());
+                                                    return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
                                                 }
                                             }
                                         }
@@ -6597,7 +6423,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                         // touching the call stack (the existing
                                                         // return frame already points back to the
                                                         // right place).
-                                                        cur_module = Arc::clone(target_mod);
+                                                        *cur_module = Arc::clone(target_mod);
                                                         process.ip = entry_ip;
                                                         true
                                                     }
@@ -6676,7 +6502,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                     DispatchOutcome::UserModule,
                                                 );
                                                 // Tail call: NO return frame push.
-                                                cur_module = target_mod;
+                                                *cur_module = target_mod;
                                                 process.ip = entry_ip;
                                                 true
                                             } else {
@@ -7292,7 +7118,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 // Save cur_module so the process resumes in the correct module
                 // if it was parked inside a cross-module callee.
                 process.dispatch_module = Some(Arc::clone(&cur_module));
-                return Err(InterpError::WaitingForMessage { resume_ip });
+                return Ok(DispatchStep::Wait { resume_ip });
             }
 
             // ==================================================================
@@ -7443,7 +7269,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         // Not a tuple: branch to fail (compiler always guards with
                         // is_tuple first; reaching here indicates a logic bug).
                         process.ip = resolve_label(&cur_module, *fail)?;
-                        continue;
+                        return Ok(DispatchStep::Continue);
                     }
                 };
                 let target = cases
@@ -7601,7 +7427,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
 
                     match timeout_ms {
                         // infinity: park forever, no timer (identical to `wait`).
-                        None => return Err(InterpError::WaitingForMessage { resume_ip }),
+                        None => return Ok(DispatchStep::Wait { resume_ip }),
                         // Zero: do not park; run the `after` clause immediately by
                         // falling through to the `timeout` opcode at ip+1.
                         Some(0) => {
@@ -7621,9 +7447,9 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 .map(|p| p.receive_timer.is_some())
                                 .unwrap_or(false);
                             if already_armed {
-                                return Err(InterpError::WaitingForMessage { resume_ip });
+                                return Ok(DispatchStep::Wait { resume_ip });
                             }
-                            return Err(InterpError::WaitingForTimeout {
+                            return Ok(DispatchStep::WaitTimeout {
                                 resume_ip,
                                 timeout_ip: process.ip + 1,
                                 timeout_ms: ms,
@@ -8034,7 +7860,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 process.x_regs[0] = result;
                                 process.ip += 1;
                                 if dreamvm_resources::async_bif::take_pending_trap() {
-                                    return Err(InterpError::Trapped {
+                                    return Ok(DispatchStep::Trap {
                                         resume_ip: process.ip,
                                     });
                                 }
@@ -8091,7 +7917,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             return_ip: process.ip + 1,
                                             return_module: Some(Arc::clone(&cur_module)),
                                         });
-                                        cur_module = Arc::clone(target_mod);
+                                        *cur_module = Arc::clone(target_mod);
                                         process.ip = ip;
                                         true
                                     } else {
@@ -8167,7 +7993,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                 process.x_regs[0] = result;
                                 process.ip += 1;
                                 if dreamvm_resources::async_bif::take_pending_trap() {
-                                    return Err(InterpError::Trapped {
+                                    return Ok(DispatchStep::Trap {
                                         resume_ip: process.ip,
                                     });
                                 }
@@ -8209,7 +8035,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             return_ip: process.ip + 1,
                                             return_module: Some(Arc::clone(&cur_module)),
                                         });
-                                        cur_module = Arc::clone(target_mod);
+                                        *cur_module = Arc::clone(target_mod);
                                         process.ip = ip;
                                         true
                                     } else {
@@ -8297,7 +8123,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             // and resumes at the post-apply IP. See the CallExt
                             // arm for the convention.
                             if dreamvm_resources::async_bif::take_pending_trap() {
-                                return Err(InterpError::Trapped {
+                                return Ok(DispatchStep::Trap {
                                     resume_ip: process.ip,
                                 });
                             }
@@ -8374,7 +8200,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                     },
                                 });
                                 if cross_module {
-                                    cur_module = target_mod_arc;
+                                    *cur_module = target_mod_arc;
                                 }
                                 process.ip = entry_ip;
                             }
@@ -8519,7 +8345,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             // inline (no frame popped here), so resume at the
                             // post-apply IP exactly like the Apply arm.
                             if dreamvm_resources::async_bif::take_pending_trap() {
-                                return Err(InterpError::Trapped {
+                                return Ok(DispatchStep::Trap {
                                     resume_ip: process.ip,
                                 });
                             }
@@ -8571,7 +8397,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             );
                             let entry_ip = resolve_label(&target_mod_arc, fi.entry)?;
                             if mod_idx != module.name {
-                                cur_module = target_mod_arc;
+                                *cur_module = target_mod_arc;
                             }
                             process.ip = entry_ip;
                         }
@@ -8999,7 +8825,282 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 raise_exc!(exc);
             }
         }
+        Ok(DispatchStep::Continue)
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// run -- public convenience entry using LatencyPolicy
+// ---------------------------------------------------------------------------
+
+/// Run a process against a module until it returns normally or raises.
+///
+/// Uses [`LatencyPolicy`] (the BEAM-compatible default). For other policies,
+/// construct a [`Dispatcher<P>`] directly.
+///
+/// Returns the value in `X[0]` at top-level `Return`, or an [`InterpError`]
+/// if an uncaught exception propagates or an interpreter fault occurs.
+///
+/// `proc_ctx` carries the process table for process-aware BIFs. Pass `None`
+/// when process BIFs are not needed.
+pub fn run(
+    process: &mut Process,
+    module: &DreamModule,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    proc_ctx: Option<&mut ProcessBifCtx<'_>>,
+) -> Result<Term, InterpError> {
+    // `preemptible = false`: the free `run` surface runs to completion with no
+    // scheduler to yield into (v0.1 single-call semantics). The scheduler path
+    // drives processes via `Dispatcher::run`, which is preemptible.
+    dispatch_loop::<LatencyPolicy>(process, module, bif_table, proc_ctx, false)
+}
+
+// ---------------------------------------------------------------------------
+// call_function -- convenience entry point
+// ---------------------------------------------------------------------------
+
+/// Run a function by name and arity against a loaded [`DreamModule`].
+///
+/// Looks up the function in `module.functions` by `(name, arity)`, sets
+/// `X[0..arity]` from `args`, and runs the interpreter to completion using
+/// [`LatencyPolicy`].
+///
+/// Returns the value in `X[0]` on normal return, or an [`InterpError`] on
+/// an uncaught exception or interpreter fault.
+///
+/// Process-aware BIFs are not available through this path (pass `None`
+/// for `proc_ctx`). Use [`Dispatcher::run`] with an explicit
+/// [`ProcessBifCtx`] when process BIFs are needed.
+pub fn call_function(
+    module: &DreamModule,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<Term, InterpError> {
+    call_function_with_policy::<LatencyPolicy>(module, function, args, bif_table)
+}
+
+/// Run a function by name and arity using a caller-specified policy.
+///
+/// Policy-generic companion to [`call_function`]. Used by v0.2+ pools
+/// (`dreamvm-sched`'s `Pool<P>`) to invoke functions without going through the
+/// `LatencyPolicy`-fixed convenience entry.
+pub fn call_function_with_policy<P: SchedulingPolicy>(
+    module: &DreamModule,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<Term, InterpError> {
+    let arity = args.len() as u32;
+
+    let func_ir = module
+        .functions
+        .iter()
+        .find(|f| f.name == function && f.arity == arity)
+        .ok_or(InterpError::FunctionNotFound {
+            name: function,
+            arity,
+        })?;
+
+    let entry_ip = resolve_label(module, func_ir.entry)?;
+
+    let node = "nonode@nohost"
+        .parse::<erly_symbols::Atom>()
+        .expect("static node name is a valid atom");
+    let inner_pid = erly_symbols::Pid::new(node, 0, 0, 0);
+    let pid = Pid::new(inner_pid);
+
+    let mut process = ProcessImpl::<P>::new(pid);
+    process.set_args(args);
+    process.ip = entry_ip;
+
+    // `preemptible = false`: single-call convenience with no scheduler.
+    dispatch_loop::<P>(&mut process, module, bif_table, None, false)
+}
+
+// ---------------------------------------------------------------------------
+// drain_signals -- shared signal-queue drain (A.15)
+// ---------------------------------------------------------------------------
+
+/// Drain and handle all pending signals for `caller_erl_pid`.
+///
+/// Shared by two dispatch-loop sites:
+///
+///   1. `LoopRec` (receive): OTP drains the middle queue at the `loop_rec__`
+///      entry point before scanning the mailbox.
+///   2. The reduction boundary (A.15): OTP calls `erts_proc_sig_handle_incoming`
+///      from the scheduler's reduction accounting, not only at receive. A
+///      non-`trap_exit` process carrying a queued abnormal-`Exit` signal must
+///      therefore terminate even while running a long non-receiving loop, not
+///      just when it next reaches a `receive`.
+///
+/// Per-signal handling is identical at both sites because the semantics are
+/// the same -- only the *trigger point* differs:
+///
+///   - `Exit`: routed through [`SignalDispatch::deliver_exit_signal`], which
+///     honours `trap_exit` (abnormal exit becomes an `{'EXIT', From, Reason}`
+///     mailbox message for trap processes; a kill bypasses `trap_exit`; a
+///     `normal`-reason exit to a non-trap process is silently consumed). When
+///     it reports the process died, this returns `Err(Exception::exit(reason))`
+///     carrying the actual exit reason (`kill` mapped to `killed`, matching
+///     `erl_proc_sig_queue.c:4768-4779`), so the caller propagates the
+///     termination via the normal exception path. The scheduler reads the
+///     recorded exit reason from process status; link/monitor observers read
+///     this term.
+///   - `Down`: converted to a `{'DOWN', Ref, process, Pid, Reason}` mailbox
+///     message regardless of `trap_exit`.
+///   - `Monitor` / `Link` / `Unlink`: update the process's monitor/link sets.
+///
+/// Returns `Ok(())` when the queue is drained and the process is still alive.
+///
+/// OTP source: `handle_exit_signal` / `convert_prepared_down_message` and the
+/// link/monitor signal handlers in `erl_proc_sig_queue.c`.
+fn drain_signals(
+    ctx: &mut ProcessBifCtx<'_>,
+    caller_erl_pid: &erly_symbols::Pid,
+) -> Result<(), InterpError> {
+    loop {
+        let signal = ctx
+            .table
+            .get_mut(caller_erl_pid)
+            .and_then(|p| p.next_signal());
+        match signal {
+            None => break,
+            Some(Signal::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+            }) => {
+                // Capture the actual exit reason as a Term before
+                // `deliver_exit_signal` consumes the `ExitReason`. OTP
+                // preserves `xsigd->reason` through `erts_set_self_exiting`
+                // and only rewrites `kill` to `killed` when the op is a direct
+                // `exit/2` (`op == ERTS_SIG_Q_OP_EXIT`,
+                // `erl_proc_sig_queue.c:4767`). A link-propagated kill
+                // (`op == EXIT_LINKED`) keeps reason `kill`, so observers see
+                // the real reason. The scheduler reads the recorded status
+                // reason, not this term, but link/monitor observers must see
+                // the right one -- a hardcoded `killed` would mislabel both
+                // `exit(Pid, die)` and a link-propagated `kill`.
+                let reason_term = if reason.is_kill() && link_exit {
+                    let idx = ctx
+                        .atom_table
+                        .intern("kill")
+                        .expect("atom table cap exceeded");
+                    Term(Repr::Atom(idx))
+                } else {
+                    reason.term_clone(ctx.atom_table)
+                };
+                let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    // A link-propagated exit (DOP_EXIT or local link death,
+                    // ERTS_SIG_Q_OP_EXIT_LINKED) is only acted on when the link
+                    // is still present in this process's link set. OTP looks the
+                    // link up (`erts_link_tree_lookup`) and, if it is gone,
+                    // ignores AND destroys the signal -- no death, no
+                    // `{'EXIT',...}` message (`erl_proc_sig_queue.c:4674-4682`,
+                    // `if (!lnk) ignore = destroy = !0;`). When the link is
+                    // present it is removed before delivery
+                    // (`erl_proc_sig_queue.c:4714`, `erts_link_tree_delete`).
+                    // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) never consults the
+                    // link set; it always applies.
+                    if link_exit && !proc.links.remove(from.inner()) {
+                        // Stale link: the signal has no effect. Continue draining.
+                        continue;
+                    }
+                    SignalDispatch::deliver_exit_signal(
+                        proc,
+                        &from,
+                        reason,
+                        link_exit,
+                        normal_kills,
+                        ctx.atom_table,
+                    )
+                } else {
+                    false
+                };
+                if died {
+                    return Err(InterpError::Exception(dreamvm_error::Exception::exit(
+                        reason_term,
+                    )));
+                }
+            }
+            Some(Signal::Down {
+                ref_id,
+                pid,
+                reason,
+            }) => {
+                let msg = dreamvm_process::signal_queue::down_message(
+                    &ref_id,
+                    &pid,
+                    reason,
+                    ctx.atom_table,
+                );
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    proc.mailbox.push(msg);
+                }
+            }
+            Some(Signal::Monitor { ref_id, by }) => {
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    let observer_erl_pid = by.inner().clone();
+                    proc.monitors_in.insert(ref_id, observer_erl_pid);
+                }
+            }
+            Some(Signal::Link { from }) => {
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    let from_erl_pid = from.inner().clone();
+                    proc.links.insert(from_erl_pid);
+                }
+            }
+            Some(Signal::Unlink { from }) => {
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    let from_erl_pid = from.inner().clone();
+                    proc.links.remove(&from_erl_pid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// dispatch_loop -- the generic hot path
+// ---------------------------------------------------------------------------
+
+/// The inner dispatch loop, monomorphized per `P: SchedulingPolicy`.
+///
+/// All policy-specific constants (`P::SLOT_BUDGET`, `P::ALLOW_PREEMPTION`,
+/// `P::CostModel::cost`, `P::YieldStrategy::should_yield`) are compile-time
+/// or inlined pure functions. The compiler sees one concrete type per
+/// instantiation and generates code equivalent to a hand-written single-policy
+/// loop.
+///
+/// `proc_ctx` carries the process table and the process-aware BIF table.
+/// When `Some`, the loop checks the `ProcessBifTable` as a fallback when
+/// the main `BifTable` has no match for an MFA. When `None`, an unmatched
+/// external call returns `UnsupportedInstruction` (same as v0.1 behaviour).
+///
+/// Preemption (A.3 / A.15): the top-level invocation (the one the scheduler
+/// drives per slot) honours the reduction boundary -- it yields and handles
+/// signals when the budget is exhausted. Nested invocations (the recursive
+/// call from [`ProcessImpl::apply_fun`] driving a higher-order BIF's fun
+/// argument) pass `preemptible = false`: a BIF is not preempted mid-execution
+/// in OTP either (the yield happens at the next bytecode boundary, after the
+/// BIF returns), and `apply_fun` cannot resume a parked/yielded closure body --
+/// it would surface a `Yielded`/`WaitingForMessage` as an interpreter fault.
+/// So a long HO-BIF callback runs to completion within the slot, which is the
+/// BEAM-faithful behaviour (a BIF may overrun the reduction boundary).
+fn dispatch_loop<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    proc_ctx: Option<&mut ProcessBifCtx<'_>>,
+    preemptible: bool,
+) -> Result<Term, InterpError> {
+    Dispatcher::new(process, module, bif_table, proc_ctx)
+        .with_preemptible(preemptible)
+        .run()
 }
 
 /// Whether an `ets:*` function is part of the full-table-scan family, whose
@@ -10999,9 +11100,9 @@ mod tests {
         process.set_args(&[Term::from(20i64)]);
         process.ip = entry_ip;
 
-        let dispatcher = Dispatcher::<LatencyPolicy>::new();
-        let result = dispatcher
-            .run(&mut process, &module, &bif_table, None)
+        let result = Dispatcher::new(&mut process, &module, &bif_table, None)
+            .with_preemptible(false)
+            .run()
             .unwrap();
         assert_eq!(
             result,
@@ -11812,13 +11913,15 @@ mod tests {
     /// frame is large in debug builds (measured ~88 KB per nested `apply_fun`
     /// level; ~8.5 KB in release), and libtest's default thread stack is only
     /// ~2 MB -- far too small to reach the [`APPLY_FUN_MAX_DEPTH`] cap before
-    /// the *thread itself* overflows. A 48 MB stack comfortably holds the full
-    /// 256-level chain in both profiles (256 * 88 KB ~= 22 MB worst case), so
-    /// the guard -- not a real overflow -- is what stops the recursion. This is
-    /// the whole point of the test: prove the cap fires *before* the stack dies.
+    /// the *thread itself* overflows. After iter 42 Stage 1, the per-level
+    /// frame spans `dispatch_loop` (thin wrapper) + `Dispatcher::run` +
+    /// `dispatch_instr` (the giant match); debug builds measure larger than the
+    /// old single `dispatch_loop` frame (~88 KB), so we use 256 MB to
+    /// comfortably hold all 256 guard-cap levels in both profiles and leave the
+    /// guard -- not a real overflow -- as what stops the recursion.
     fn run_foreach_recursion() -> Result<Term, InterpError> {
         std::thread::Builder::new()
-            .stack_size(48 * 1024 * 1024)
+            .stack_size(256 * 1024 * 1024)
             .spawn(run_foreach_recursion_inner)
             .expect("spawn recursion thread")
             .join()

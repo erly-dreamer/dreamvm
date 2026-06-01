@@ -805,18 +805,18 @@ impl Scheduler {
                 code_path: Some(&mut self.code_path),
                 loaded_modules: Vec::new(),
             };
-            let dispatcher = Dispatcher::<LatencyPolicy>::new();
             // K1: publish the running pid so a blocking-I/O BIF that traps can
             // recover its own pid to arm its trap under the correct owner. Set
             // before the dispatch, cleared after, so a BIF reads exactly the pid
             // of the process executing it.
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
-            let outcome = dispatcher.run(
+            let outcome = Dispatcher::new(
                 &mut task.interp,
                 &task.module,
                 &self.bif_table,
                 Some(&mut proc_ctx),
-            );
+            )
+            .run();
             async_bif::clear_current_pid();
             let wakeups = proc_ctx.wakeups;
             let signal_wakeups = proc_ctx.signal_wakeups;
