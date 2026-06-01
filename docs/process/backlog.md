@@ -303,6 +303,33 @@ iter 11; it unblocks it. Subsequent iterations name the next gap.
 
 ### Architecture follow-ups (carried from plan.md *Recent discoveries*)
 
+- **`dispatch_loop` is at LLVM's compilation-size ceiling -- any
+  meaningful addition trips a debug-build stack overflow.** Adding
+  an `eprintln!()` (env-gated diagnostic) to the `Return` opcode
+  arm in iter 38, and adding a 30-line BIF-priority branch to
+  `prepare_apply2_dispatch` (called only from the dispatch loop's
+  apply/2 intercept arms) -- both caused the *unittest binary's*
+  test-runner thread to overflow its stack post-test (after all
+  176 named tests passed). The pattern: tests complete green, then
+  a parallel/background thread aborts with `fatal runtime error:
+  stack overflow`. `RUST_MIN_STACK=16777216` does not help; the
+  overflow is on the test runner's harness thread, not the
+  configurable spawned-test thread. The dispatch loop body is a
+  10k+ line `match` inside `fn dispatch_loop`; LLVM in debug mode
+  produces a frame that, combined with the compiler-allocated
+  scratch space for the giant match, overflows the harness thread.
+  **Workaround for this iter:** the iter-38 trace addition was
+  scoped to the existing `tail_return!()` macro and the per-BIF
+  arm only; the prepare_apply2_dispatch BIF-priority change was
+  reverted, deferred for a focused iter that lands it alongside
+  any `dispatch_loop` extraction. **Real fix:** split the
+  dispatch_loop body into per-opcode-family methods on a Dispatcher
+  struct (the `// Dispatcher<P>` comment at lib.rs:3978 already
+  acknowledges the intent). That refactor is a v0.6 architecture
+  pass; v0.5 lives with the ceiling and tracks it here so future
+  attempts at adding to dispatch_loop don't get bitten again
+  without warning.
+
 - **`dreamvm-term::float_fmt` retirement is blocked by a layer cycle.**
   The Phase 1 scope doc called for retiring `float_fmt` on contact with
   the `erly-io-lib` adoption, but `Display for Term` routes through
