@@ -108,37 +108,47 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 34 -- `erl_prim_loader:get_path/0` is the next
-surface.** iter 33 wired `init:fetch_loaded/0` as a no-op intercept;
-the child now reaches `code_server.erl:104` which (despite Mode =
-embedded) still calls `erl_prim_loader:get_path/0` via paths DREAM
-hasn't traced through yet. `erl_prim_loader.beam` autoloaded then
-dispatched to its body, which sends a request to the
-`erl_prim_loader` named process -- absent in DREAM. The intercept
-should return DREAM's current `CodePath` (the `code:get_path/0`
-already wired through `dispatch_code_bif`), formatted as a list of
-charlist paths.
+**Phase 3 iteration 35 -- `erl_prim_loader:read_file_info/1` is the
+next surface.** iter 34 wired three small intercepts
+(`erl_prim_loader:get_path/0`, `init:code_path_choice/0`,
+`init:archive_extension/0`). The probe now walks deep into
+`code_server.beam`'s code-path-resolution logic and surfaces
+`erl_prim_loader:read_file_info/1`. This is real filesystem
+access: code_server probes each directory in the code path to
+verify it exists.
 
-**Definition of done:** add `erl_prim_loader:get_path/0` intercept
-(possibly as a new `dispatch_erl_prim_loader` helper) returning
-`{ok, [string()]}` per OTP's `erl_prim_loader:get_path/0`
-contract. Other sibling functions (`list_dir/1`, `read_file_info/1`,
-etc.) likely surface in subsequent iterations -- handle as they
-appear.
+**Definition of done:** add `erl_prim_loader:read_file_info/1`
+intercept that delegates to DREAM's existing `prim_file:read_file_info`
+BIF (already wired and shape-tested). Sibling `erl_prim_loader:list_dir/1`
+will likely surface immediately after; handle similarly. Iter 35
+should be the smallest possible delta that gets the probe past
+file-info reads -- defer richer erl_prim_loader semantics until
+demanded.
 
 ## Last completed
 
-**iter 33 -- `init:fetch_loaded/0` intercept (no-op for v0.5).**
-`code_server:init/3:100-102` calls `init:fetch_loaded/0` to seed
-its `moddb` ETS table; the returned `[{Mod, File}]` list is the
-"already loaded" set queried later via `is_loaded/1`. DREAM
-autoloads on demand through its own code-server registry, so the
-moddb cache is redundant -- returning `[]` keeps it empty and
-keeps `is_loaded/1` returning `false` for every module, which
-makes `code:ensure_loaded` always fall through to DREAM's
-autoload. Single-line addition to the existing `dispatch_init`
-intercept + a docstring-level note on the v0.6+ optimisation
-trajectory.
+**iter 34 -- `erl_prim_loader:*` + `init:*` intercept expansion.**
+After iter 33 the probe walked into code_server's code-path
+resolution and surfaced three OTP-named-process requests in
+sequence:
+
+1. `erl_prim_loader:get_path/0` -> `{ok, [Charlist...]}` (intercept
+   reads the scheduler's `CodePath` and formats it as the OTP
+   shape). New `dispatch_erl_prim_loader` helper wired in both
+   CallExt and CallExtOnly arms next to the existing `init:*`,
+   `code:*`, and `application_controller:*` intercepts.
+2. `init:code_path_choice/0` -> `relaxed` (the canonical v0.5
+   default; `strict` would force symlink-resolved paths which
+   DREAM does not yet model).
+3. `init:archive_extension/0` -> `"ez"` (OTP's
+   command-line-overridable canonical default).
+
+Each is a small intercept (no BIF table entries needed). The
+batch is named iter 34 because they're a cohesive unit -- the
+single trace tail after iter 33 surfaced all three in the same
+slot's progression through code_server.beam. The next surface
+is `erl_prim_loader:read_file_info/1` (real filesystem read) --
+iter 35 in *Now*.
 iter 32 unblocked the `code_server` child's progress through
 `erlang:register/2`, `erlang:process_flag/2`, `ets:new/2`,
 `ets:whereis/1`, and `erlang:pre_loaded/0`. The child now reaches

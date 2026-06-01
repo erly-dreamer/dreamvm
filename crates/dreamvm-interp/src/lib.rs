@@ -1416,6 +1416,21 @@ fn dispatch_init<P: SchedulingPolicy>(
         ("get_arguments", 0) => Some(init_get_arguments_answer(root.as_deref())),
         // init:fetch_loaded() -> [{Mod, File}]
         ("fetch_loaded", 0) => Some(init_fetch_loaded_answer()),
+        // init:code_path_choice() -> strict | relaxed
+        ("code_path_choice", 0) => Some(Term::atom(
+            erly_symbols::Atom::from_utf8(b"relaxed").expect("atom"),
+        )),
+        // init:archive_extension() -> string() (the archive file extension,
+        // canonically `"ez"`). OTP returns the value baked at emulator
+        // startup; DREAM has no command-line override, so the default is
+        // fine.
+        ("archive_extension", 0) => {
+            let mut acc = Term(Repr::Nil);
+            for ch in "ez".chars().rev() {
+                acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+            }
+            Some(acc)
+        }
         _ => None,
     }
 }
@@ -1512,6 +1527,65 @@ fn init_get_argument_answer(flag: &Term, root: Option<&str>) -> Option<Term> {
 /// `init.erl` accepts the empty list (the no-args default) but kernel-
 /// configuration paths that walk the args list (e.g. erl_features's
 /// feature-flag filter) get the `root` entry when it's known.
+/// Dispatch `erl_prim_loader:*` requests.
+///
+/// OTP runs `erl_prim_loader` as a named process spawned at emulator startup;
+/// every call in `erl_prim_loader.beam` is a request/reply against that
+/// process. DREAM doesn't run it, so the API is intercepted at the dispatch
+/// layer (same pattern as `init:*` from iter 18, `application_controller:*`
+/// from B1, and `code:*` from D1b).
+///
+/// Returns `Some(Term)` for handled functions, `None` to fall through (the
+/// regular dispatch chain then autoloads erl_prim_loader.beam and either
+/// raises undef or runs the body -- only safe when DREAM has nothing useful
+/// to answer; the body deadlocks on the missing named process).
+///
+/// Currently handled:
+///
+/// - `get_path/0` -> `{ok, [Charlist...]}` -- the same paths
+///   `code:get_path/0` returns. `code_server.erl:104-114` (the embedded
+///   Mode init path) and a few sibling boot paths read this.
+///
+/// Future additions land here as the empirical loop surfaces them.
+fn dispatch_erl_prim_loader(
+    ctx: &mut ProcessBifCtx<'_>,
+    func_name: &str,
+    arity: u32,
+) -> Option<Term> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let charlist = |s: &str| {
+        let mut acc = Term(Repr::Nil);
+        for ch in s.chars().rev() {
+            acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        }
+        acc
+    };
+
+    match (func_name, arity) {
+        ("get_path", 0) => {
+            // Translate the scheduler's CodePath to OTP's `{ok, [Charlist]}`
+            // shape. Empty path -> `{ok, []}` -- same shape OTP emits for an
+            // unconfigured emulator.
+            let dirs: Vec<Term> = ctx
+                .code_path
+                .as_deref()
+                .map(|cp| {
+                    cp.get_path()
+                        .iter()
+                        .map(|p| charlist(&p.to_string_lossy()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut list = Term(Repr::Nil);
+            for d in dirs.into_iter().rev() {
+                list = Term(Repr::Cons(Box::new((d, list))));
+            }
+            Some(Term(Repr::Tuple(vec![atom("ok"), list])))
+        }
+        _ => None,
+    }
+}
+
 /// Compute `init:fetch_loaded/0`'s answer -- the list of loaded modules in
 /// the OTP shape `[{Mod, File}]`.
 ///
@@ -4943,6 +5017,27 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     );
                     process.x_regs[0] = init_result;
                     process.ip += 1;
+                } else if module_name == "erl_prim_loader"
+                    && let Some(epl_result) = proc_ctx
+                        .as_mut()
+                        .and_then(|ctx| dispatch_erl_prim_loader(ctx, func_name, dest.arity))
+                {
+                    // erl_prim_loader:* interception (iter 34, call path). The
+                    // OTP module sends requests to the named `erl_prim_loader`
+                    // process spawned during emulator startup; DREAM doesn't
+                    // run that process, so calls to its API would hang. The
+                    // intercept resolves the small subset code_server's init
+                    // sequence touches against DREAM's own code_path /
+                    // file primitives.
+                    trace_dispatch(
+                        "CallExt",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
+                    process.x_regs[0] = epl_result;
+                    process.ip += 1;
                 } else if (module_name == "erlang" || module_name == "erts_internal")
                     && let Some(rt_result) = proc_ctx.as_mut().and_then(|ctx| {
                         let args: Vec<Term> = (0..dest.arity as usize)
@@ -5999,6 +6094,22 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         DispatchOutcome::Intercept,
                     );
                     process.x_regs[0] = init_result;
+                    tail_return!();
+                } else if module_name == "erl_prim_loader"
+                    && let Some(epl_result) = proc_ctx
+                        .as_mut()
+                        .and_then(|ctx| dispatch_erl_prim_loader(ctx, func_name, dest.arity))
+                {
+                    // erl_prim_loader:* interception (iter 34, tail-call path).
+                    // See the CallExt arm.
+                    trace_dispatch(
+                        "CallExtOnly",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
+                    process.x_regs[0] = epl_result;
                     tail_return!();
                 } else if (module_name == "erlang" || module_name == "erts_internal")
                     && let Some(rt_result) = proc_ctx.as_mut().and_then(|ctx| {
