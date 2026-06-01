@@ -108,7 +108,37 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 33 -- `init:fetch_loaded/0` is the next surface.**
+**Phase 3 iteration 34 -- `erl_prim_loader:get_path/0` is the next
+surface.** iter 33 wired `init:fetch_loaded/0` as a no-op intercept;
+the child now reaches `code_server.erl:104` which (despite Mode =
+embedded) still calls `erl_prim_loader:get_path/0` via paths DREAM
+hasn't traced through yet. `erl_prim_loader.beam` autoloaded then
+dispatched to its body, which sends a request to the
+`erl_prim_loader` named process -- absent in DREAM. The intercept
+should return DREAM's current `CodePath` (the `code:get_path/0`
+already wired through `dispatch_code_bif`), formatted as a list of
+charlist paths.
+
+**Definition of done:** add `erl_prim_loader:get_path/0` intercept
+(possibly as a new `dispatch_erl_prim_loader` helper) returning
+`{ok, [string()]}` per OTP's `erl_prim_loader:get_path/0`
+contract. Other sibling functions (`list_dir/1`, `read_file_info/1`,
+etc.) likely surface in subsequent iterations -- handle as they
+appear.
+
+## Last completed
+
+**iter 33 -- `init:fetch_loaded/0` intercept (no-op for v0.5).**
+`code_server:init/3:100-102` calls `init:fetch_loaded/0` to seed
+its `moddb` ETS table; the returned `[{Mod, File}]` list is the
+"already loaded" set queried later via `is_loaded/1`. DREAM
+autoloads on demand through its own code-server registry, so the
+moddb cache is redundant -- returning `[]` keeps it empty and
+keeps `is_loaded/1` returning `false` for every module, which
+makes `code:ensure_loaded` always fall through to DREAM's
+autoload. Single-line addition to the existing `dispatch_init`
+intercept + a docstring-level note on the v0.6+ optimisation
+trajectory.
 iter 32 unblocked the `code_server` child's progress through
 `erlang:register/2`, `erlang:process_flag/2`, `ets:new/2`,
 `ets:whereis/1`, and `erlang:pre_loaded/0`. The child now reaches

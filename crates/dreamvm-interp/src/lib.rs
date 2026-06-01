@@ -1414,6 +1414,8 @@ fn dispatch_init<P: SchedulingPolicy>(
         ("get_argument", 1) => init_get_argument_answer(&args[0], root.as_deref()),
         // init:get_arguments() -> [{Flag, [Value, ...]}]
         ("get_arguments", 0) => Some(init_get_arguments_answer(root.as_deref())),
+        // init:fetch_loaded() -> [{Mod, File}]
+        ("fetch_loaded", 0) => Some(init_fetch_loaded_answer()),
         _ => None,
     }
 }
@@ -1510,6 +1512,24 @@ fn init_get_argument_answer(flag: &Term, root: Option<&str>) -> Option<Term> {
 /// `init.erl` accepts the empty list (the no-args default) but kernel-
 /// configuration paths that walk the args list (e.g. erl_features's
 /// feature-flag filter) get the `root` entry when it's known.
+/// Compute `init:fetch_loaded/0`'s answer -- the list of loaded modules in
+/// the OTP shape `[{Mod, File}]`.
+///
+/// `code_server.erl:100-102` uses this only to populate its `?moddb` ETS
+/// table; once populated, `code_server` queries it via `is_loaded(Mod)` to
+/// short-circuit `code:ensure_loaded`. DREAM autoloads on demand through
+/// its own code-server registry, so the `moddb` is a redundant cache.
+/// Returning `[]` keeps `moddb` empty and `is_loaded/1` returning `false`
+/// for every module -- which is correct: every code:* path
+/// will then fall through to DREAM's autoload, matching the v0.5
+/// "code:ensure_loaded routes through CodeServer" semantics.
+///
+/// A meaningful list becomes interesting once code:ensure_loaded honours
+/// the moddb cache (v0.6+ hot-code-loading optimisation).
+fn init_fetch_loaded_answer() -> Term {
+    Term(Repr::Nil)
+}
+
 fn init_get_arguments_answer(root: Option<&str>) -> Term {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
     let charlist = |s: &str| {
