@@ -1043,13 +1043,27 @@ impl Scheduler {
                 // (OTP error_handler:undefined_function/3 -> code:ensure_loaded/1),
                 // then RE-RUN the slot at `resume_ip` (the same call instruction).
                 //
-                // On a successful load the module is now present, so the re-run
-                // dispatches normally. On NoFile (or a parse/lower failure -- a
-                // user-supplied .beam is data, so we degrade per resilience.md
-                // rather than crash the VM) we set the process's `failed_autoload`
-                // hint and re-run: the dispatch site sees the still-missing module
-                // + matching hint and raises a real `undef` through the process's
-                // own fail/catch machinery -- breaking the load/retry loop.
+                // The two failure modes both arm `failed_autoload` so the
+                // dispatch site re-runs and raises a catchable undef
+                // (degrade-not-crash per resilience.md), but they have
+                // very different debugging stories:
+                //
+                // - **`Ok(false)` (NoFile).** The module name has no
+                //   `<module>.beam` on the code path. This is the OTP-compat
+                //   case (`code:ensure_loaded/1` returns `{error, nofile}`);
+                //   silent is correct.
+                // - **`Err(_)` (Parse / Lower / Io).** The `.beam` was
+                //   resolved on disk but loading failed. This is *almost
+                //   certainly a DREAM gap* (a missing BIF the lower needs,
+                //   a malformed user `.beam` is the only legitimate case),
+                //   and silently armed undef is what made the iter-14
+                //   "autoload-then-undef on an exported function" trace
+                //   misleading -- the dispatch site raised undef on the
+                //   MFA it was *trying* to resolve, never naming the
+                //   load error on the (different) module. Route the
+                //   error to the trace stream so a
+                //   `DREAMVM_TRACE_DISPATCH=1` run surfaces "load failed:
+                //   UnknownBif erlang:band/2" directly.
                 let load = self.ensure_module_loaded(&module);
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                     task.interp.ip = resume_ip;
@@ -1058,8 +1072,13 @@ impl Scheduler {
                             // Loaded (or already present): clear any stale hint.
                             task.interp.failed_autoload = None;
                         }
-                        Ok(false) | Err(_) => {
-                            // Unresolvable: arm the undef-on-retry hint.
+                        Ok(false) => {
+                            // NoFile: OTP-compat undef. Silent.
+                            task.interp.failed_autoload = Some(module);
+                        }
+                        Err(detail) => {
+                            // Real load failure: surface for debuggability.
+                            dreamvm_interp::trace_autoload_error(module.atom().as_str(), &detail);
                             task.interp.failed_autoload = Some(module);
                         }
                     }

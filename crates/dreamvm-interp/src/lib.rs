@@ -28,6 +28,8 @@ mod dispatch_trace;
 
 use dispatch_trace::{DispatchOutcome, trace as trace_dispatch};
 
+pub use dispatch_trace::trace_autoload_error;
+
 // ---------------------------------------------------------------------------
 // ProcessBifCtx
 // ---------------------------------------------------------------------------

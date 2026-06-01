@@ -108,6 +108,32 @@ pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: Disp
     );
 }
 
+/// Emit an autoload-failure diagnostic if `DREAMVM_TRACE_DISPATCH` is enabled.
+///
+/// Distinct from [`trace`]'s per-dispatch-site stream: this fires from the
+/// scheduler's autoload arm when `ensure_module_loaded` returned `Err(_)`
+/// (a real load failure -- parse / lower / I/O), as opposed to `Ok(false)`
+/// (NoFile, the OTP-compat "undef without a corresponding `.beam`" path).
+///
+/// Without this, a lower failure on one module (e.g. `os.beam`'s lower
+/// raising `UnknownBif { erlang:band/2 }`) silently arms the
+/// `failed_autoload` hint, and the dispatch site raises undef on the
+/// *unrelated* MFA the caller was resolving -- making the trace read
+/// "autoload-then-undef on an exported function" when the real cause was
+/// a load failure on a different file. Surfacing the error here cuts
+/// diagnosis time from "write a one-shot probe to load the suspect .beam"
+/// to "read the trace line."
+///
+/// The shape is `dreamvm-autoload-error {module}: {detail}` on stderr so
+/// it interleaves with the existing `dreamvm-dispatch` stream and is grep-
+/// addressable.
+pub fn trace_autoload_error(module: &str, error: &str) {
+    if !trace_enabled() {
+        return;
+    }
+    eprintln!("dreamvm-autoload-error {module}: {error}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
