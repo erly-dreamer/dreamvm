@@ -2303,6 +2303,11 @@ fn parse_app_resource(term: &Term) -> Option<(String, dreamvm_application::AppKe
                     .filter_map(|d| atom_name_of(&d))
                     .collect();
             }
+            Some("optional_applications") => {
+                keys.optional_applications = proper_list_iter(&kv[1])
+                    .filter_map(|d| atom_name_of(&d))
+                    .collect();
+            }
             Some("env") => {
                 keys.env = proper_list_iter(&kv[1])
                     .filter_map(|e| {

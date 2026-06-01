@@ -120,6 +120,11 @@ pub struct AppKeys {
     /// The `applications` key: apps that must be running first. OTP
     /// `#appl.apps`; checked by `ensure_all_started`.
     pub dependencies: Vec<String>,
+    /// The `optional_applications` key: apps started if available, no error
+    /// if missing. OTP `#appl.optional`; `ensure_all_started` pattern-matches
+    /// `{ok, OptionalApps} = get_key(Name, optional_applications)` so an
+    /// absent entry is `[]`, not `undefined`.
+    pub optional_applications: Vec<String>,
     /// The `env` key: initial `{Key, Val}` environment, seeded into `ac_tab`
     /// on load. OTP seeds these as `{{env, App, Key}, Val}` objects.
     pub env: Vec<(Term, Term)>,
@@ -650,6 +655,12 @@ impl ApplicationController {
                     .map(|d| intern_app(atoms, d))
                     .collect(),
             )),
+            "optional_applications" => Some(list_from_vec(
+                keys.optional_applications
+                    .iter()
+                    .map(|d| intern_app(atoms, d))
+                    .collect(),
+            )),
             "mod" => match &keys.callback {
                 // OTP returns {Module, StartArgs} for `mod`, or `[]` (the
                 // #appl_data{mod=[]} default) for a library application.
@@ -807,6 +818,7 @@ mod tests {
             description: Some("test".into()),
             callback: None,
             dependencies: vec![],
+            optional_applications: vec![],
             env: vec![(intern(atoms, "k"), intern(atoms, "v"))],
         }
     }
@@ -955,6 +967,7 @@ mod tests {
                 start_args: Term::nil(),
             }),
             dependencies: vec!["dep_a".into(), "dep_b".into()],
+            optional_applications: vec!["opt_a".into()],
             env: vec![(intern(&atoms, "k"), intern(&atoms, "v"))],
         };
         ctrl.load("a", keys, &mut ets, &atoms);
@@ -980,6 +993,12 @@ mod tests {
                 Term(Repr::Atom(modidx)),
                 Term::nil(),
             ])))
+        );
+        // optional_applications is a list of atoms (empty when none configured;
+        // the seeded `[opt_a]` here exercises the non-empty path).
+        assert_eq!(
+            ctrl.get_key("a", "optional_applications", &atoms),
+            Some(list_from_vec(vec![intern(&atoms, "opt_a")]))
         );
         // A key B1 does not parse -> None (OTP `undefined`).
         assert_eq!(ctrl.get_key("a", "maxP", &atoms), None);

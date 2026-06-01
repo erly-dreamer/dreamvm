@@ -80,6 +80,7 @@ fn seeded() -> (ApplicationController, EtsRegistry, AtomTable) {
         description: Some("My App".into()),
         callback: None,
         dependencies: vec!["kernel".into(), "stdlib".into()],
+        optional_applications: vec![],
         env: vec![
             (atom(&atoms, "k1"), atom(&atoms, "v1")),
             (atom(&atoms, "k2"), atom(&atoms, "undefined")),

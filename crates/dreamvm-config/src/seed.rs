@@ -110,6 +110,11 @@ pub fn app_to_keys(app: &App, atoms: &AtomTable) -> Result<AppKeys, LoadAppError
         .iter()
         .map(|a| a.as_str().to_string())
         .collect();
+    let optional_applications = app
+        .optional_applications
+        .iter()
+        .map(|a| a.as_str().to_string())
+        .collect();
     let callback = match &app.mod_callback {
         Some(mc) => {
             let module = intern(atoms, mc.module.as_str());
@@ -132,6 +137,7 @@ pub fn app_to_keys(app: &App, atoms: &AtomTable) -> Result<AppKeys, LoadAppError
         description: app.description.clone(),
         callback,
         dependencies,
+        optional_applications,
         env,
     })
 }

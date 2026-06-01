@@ -92,21 +92,22 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// running afterwards. Until the empirical loop reaches its goal, this panics
 /// with the current iteration's surface in the message.
 ///
-/// **Iteration 2 surface (current):** the apply crashes with
-/// `{badmatch, undefined}`. `application:ensure_all_started/1`'s
-/// `enqueue_or_start_app` pattern-matches
-/// `{ok, OptionalApps} = application_controller:get_key(Name, optional_applications)`
-/// (`~/github/erlang/otp/lib/kernel/src/application.erl:403`); DREAM's
-/// `dispatch_application_controller("get_key", 2)` intercept routes through
-/// `ApplicationController::get_key` (`dreamvm-application/src/controller.rs:642`)
-/// which only recognises `description / vsn / applications / mod / env` --
-/// `optional_applications` falls into the `_ => None` arm, the wrapper turns
-/// `None` into the `undefined` atom, and the BEAM-side `{ok, _}` destructure
-/// raises `{badmatch, undefined}`. Next iteration: extend `AppKeys` with the
-/// `optional_applications: Vec<String>` field, wire it through
-/// `dreamvm-config::app_to_keys`, and add the matching arm to
-/// `ApplicationController::get_key` (`{ok, []}` for kernel since its
-/// `.app` carries no entry).
+/// **Iteration 3 surface (current):** the apply crashes with `undef`.
+/// `application:ensure_all_started/1` got past `ensure_loaded` and through the
+/// `get_key(Name, optional_applications)` BEAM-side destructure, then
+/// `application_controller:start_application(kernel, temporary)` redirected
+/// (via `dispatch_application_controller("start_application", 2)` -- see
+/// `dreamvm-interp/src/lib.rs::handle_start_application`) into the
+/// `dreamvm_app_master:boot/4` BEAM protocol -- and `dreamvm_app_master.beam`
+/// is not on the code path. The master fixture lives in
+/// `dreamvm-test-fixtures` (it is DREAM's mirror of OTP `application_master`;
+/// not OTP-shipped); the Phase 3 probe needs it loaded into the scheduler so
+/// the start-application redirect can resolve. Next iteration: load
+/// `dreamvm_app_master.beam` into the scheduler's module table at probe
+/// startup (the same pattern `Vm`'s G1b/B1b tests use). The matching
+/// production gap -- the daemon's OTP-path boot has the same dependency
+/// and currently no production loader -- is captured as a follow-up beyond
+/// Phase 3 and tracked in the plan's "Up next".
 #[test]
 #[ignore = "phase3 empirical-loop probe: pass --ignored to iterate"]
 fn phase3_application_ensure_all_started_kernel() {
@@ -136,18 +137,12 @@ fn phase3_application_ensure_all_started_kernel() {
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {
-        // The apply crashed. Re-run with `DREAMVM_TRACE_DISPATCH=1` for the
-        // precise `undef` / shadow site emitted to stderr.
-        //
-        // Current iteration 2 surface: `{badmatch, undefined}` from
-        // `application:ensure_all_started/1`'s `enqueue_or_start_app` doing
-        // `{ok, OptionalApps} = get_key(Name, optional_applications)` --
-        // `ApplicationController::get_key` doesn't recognise the
-        // `optional_applications` key, so the BIF returns `undefined` and the
-        // BEAM-side destructure raises. Next iteration: extend `AppKeys` +
-        // wire `optional_applications` through `get_key`.
+        // Current iteration 3 surface: `undef` from
+        // `handle_start_application`'s `dreamvm_app_master:boot/4` redirect.
+        // The master fixture is not on the code path. Next iteration loads it
+        // into the scheduler's module table at probe startup.
         panic!(
-            "phase3 probe: apply crashed (iteration 2 surface; \
+            "phase3 probe: apply crashed (iteration 3 surface; \
              run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}"
         );
     }
