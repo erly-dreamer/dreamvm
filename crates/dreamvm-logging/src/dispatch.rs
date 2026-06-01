@@ -24,7 +24,8 @@ use crate::bifs::{
     bif_logger_critical_3_inner, bif_logger_debug_1_inner, bif_logger_debug_2_inner,
     bif_logger_debug_3_inner, bif_logger_emergency_1_inner, bif_logger_emergency_2_inner,
     bif_logger_emergency_3_inner, bif_logger_error_1_inner, bif_logger_error_2_inner,
-    bif_logger_error_3_inner, bif_logger_format_report_1_inner, bif_logger_get_config_0_inner,
+    bif_logger_error_3_inner, bif_logger_format_report_1_inner,
+    bif_logger_formatter_check_config_1_inner, bif_logger_get_config_0_inner,
     bif_logger_get_handler_config_1_inner, bif_logger_get_primary_config_0_inner,
     bif_logger_get_process_metadata_0_inner, bif_logger_info_1_inner, bif_logger_info_2_inner,
     bif_logger_info_3_inner, bif_logger_log_2_inner, bif_logger_log_3_inner,
@@ -200,6 +201,10 @@ shim2!(
 shim1!(
     shim_remove_primary_filter_1,
     bif_logger_remove_primary_filter_1_inner
+);
+shim1!(
+    shim_logger_formatter_check_config_1,
+    bif_logger_formatter_check_config_1_inner
 );
 shim3!(shim_add_handler_3, bif_logger_add_handler_3_inner);
 shim1!(shim_remove_handler_1, bif_logger_remove_handler_1_inner);
@@ -573,6 +578,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: shim_remove_primary_filter_1,
     },
     BifEntry {
+        module: "logger_formatter",
+        function: "check_config",
+        arity: 1,
+        cost: 1,
+        func: shim_logger_formatter_check_config_1,
+    },
+    BifEntry {
         module: "logger",
         function: "add_handler",
         arity: 3,
@@ -723,7 +735,7 @@ mod tests {
     fn registry_modules_are_logger_or_error_logger() {
         for e in BIF_REGISTRY {
             assert!(
-                matches!(e.module, "logger" | "error_logger"),
+                matches!(e.module, "logger" | "error_logger" | "logger_formatter"),
                 "unexpected module {}:{}/{}",
                 e.module,
                 e.function,

@@ -765,6 +765,38 @@ pub fn bif_logger_remove_primary_filter_1(_filter_id: Term) -> Result<Term, Exce
     Ok(atom_ok())
 }
 
+/// `logger_formatter:check_config/1`: `(Config) -> ok | {error,_}`.
+///
+/// OTP source: `logger_formatter.erl:718` -- validates a formatter's config
+/// map (chars_limit / single_line / legacy_header / depth / max_size /
+/// report_cb / template / time_designator / time_offset).
+///
+/// DREAM's native log emit path bypasses the OTP formatter pipeline -- the
+/// `tracing` bridge backend formats events directly -- so an unsupported
+/// formatter config doesn't actually reach a formatter call. But
+/// `logger_server:check_formatter/1` calls `Mod:check_config(Config)` on
+/// every handler config set/update; without a registered
+/// `logger_formatter:check_config/1` the call raises `undef`, which OTP's
+/// catch wraps as `{callback_crashed, {error, undef, ...}}` and propagates
+/// back to `logger:set_handler_config/3` as the gen_server reply. That
+/// breaks `internal_init_logger`'s `case set_handler_config of ok -> ok;
+/// {error,{not_found,simple}} -> ok end` (case_clause on the unexpected
+/// shape), which was the Phase 3 iter-11 kernel-boot blocker.
+///
+/// Native return: always `ok`. The formatter chain is documented elsewhere
+/// as a divergence; for boot correctness the validation result is what
+/// matters, and the config terms we receive from OTP-shipped kernel are
+/// always well-formed.
+#[dreamvm_bif_macro::bif(
+    module = "logger_formatter",
+    name = "check_config",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_logger_formatter_check_config_1(_config: Term) -> Result<Term, Exception> {
+    Ok(atom_ok())
+}
+
 /// `logger:add_handler/3`: `(HandlerId, Module, Config) -> ok | {error,_}`.
 ///
 /// OTP source: `logger.erl:849`. DREAM records the handler id + its configured
