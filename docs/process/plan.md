@@ -119,22 +119,39 @@ phase3_otp_module_loadability if it goes green.
 
 ## Last completed
 
-**Phase 3 iteration 23 -- `erlang:round/1` BIF.** Numeric
-rounding: integers pass through (small/big), floats route
-through `f64::round` (round-half-away-from-zero per IEEE 754,
-which matches OTP's `fd_rint`-with-FE_TOWARDZERO + half-away
-adjustment in `erl_bif_misc.c::round_1`), non-finite floats and
-non-numbers raise `badarg`. Out-of-`i64`-range floats route
-through `BigInt::from_f64`. Registered next to `trunc` in
-`BIF_REGISTRY`; pinned in `bif_registry_wiring`. Probe advances
-through `gb_sets` autoload; next blocker is `bs_get_utf8`
-opcode for `unicode.beam` (iter 24).
+**Post-iter-23 design-review cleanup.** Five-commit followup
+after the user asked "any design issues worth addressing?"
+post-iter-23. Landed: (1) module reflection metadata plumbed
+through the loader -> IR (`compile_info` lifted from `ParsedBeam`
+into `ModuleRepr`; `ModuleMetadata` sub-struct on `DreamModule`;
+`get_module_info` reads real attributes / md5 / exports + adds
+code_server fallback to lookup). (2) Snapshot test was silently
+stale since iter 22's BIF index shift; switched `bif_name` from
+`bif=<index>` to `bif=<module>:<fun>/<arity>` (stable across
+registry layout changes). (3) Pure-helper extraction +
+9 unit tests for `init_get_argument_answer` /
+`module_info_answer` (closes the "phase3 probe is `#[ignore]`d,
+intercepts have no preflight regression net" gap). (4) Split
+`erly_etf_term_to_dream_term` on `LiteralContext` so chunk-data
+lowering (attributes / CInf) no longer fakes a synthetic
+`Opcode` for error formatting; new `IrError::ChunkDecode`
+variant. (5) `DreamModule::with_defaults` constructor + 48 test
+sites converted, plus a loader-to-metadata integration test
+that exercises the real `.beam` -> `metadata` path the unit
+tests cannot. Two backlog entries also captured (`bs_init_writable`
+perf gap, `bif-gap-sweep` process note, `init:get_argument`
+plumb-in design). Empirical-loop iter chain pauses at 23; iter
+24 (`bs_get_utf8`) is the next named step in *Now*.
 
 ## Up next
 
-Iter 19: whatever iter 18 surfaces next. Cleanups parked in
-`backlog.md` *Phase 3 design-pass follow-ups* -- pull when an
-iteration window opens.
+When iter 24 closes, the next blocker is whatever the probe
+trace surfaces beyond `unicode.beam`. The `backlog.md` *Phase 3
+design-pass follow-ups* section carries lower-priority cleanups
+(`cached_module_repr` Mutex, `dispatch_code_bif` splice helper,
+the `prim_file:read_file_info` calendar-time follow-up,
+`init:get_argument` plumb-in) -- pull when an iteration window
+opens.
 
 ## Soon
 
@@ -201,14 +218,16 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iter 19 routed: `erlang:trunc/1` lands in the BIF
-registry; boot advances to the next IR-lowering gap
-(`bs_skip_bits2`) on the same beam_lib.beam autoload. The
-empirical-loop pattern is holding: each iter closes one
-primitive and surfaces the next. Backlog still carries the
-`nif_start` opcode (iter 17 follow-on) and the `init:*` startup-
-flag plumbing (iter 18 follow-on) -- neither is load-bearing
-yet.)
+(empty -- post-iter-23 design-review surfaced four addressable
+issues + one process gap (`just gate` doesn't run tests, so the
+factorial snapshot regression slipped past iters 19/22/23
+locally; only caught when I ran a workspace test during the
+Round 1 metadata refactor). Four issues landed as code (see
+*Last completed*); the process gap was flagged but not fixed --
+preferred fix would be a thin `just check` recipe between gate
+and preflight that runs fast `cargo test --lib --tests` to
+catch test regressions on the local-commit workflow without
+the full preflight overhead.)
 
 ## Open questions
 
