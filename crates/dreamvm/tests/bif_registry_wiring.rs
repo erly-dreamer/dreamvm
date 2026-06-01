@@ -1,0 +1,68 @@
+//! Pin the BIF MFAs the v0.5 Phase 3 iters 13-16 wired up.
+//!
+//! The phase3 boot probe (`phase3_otp_boot.rs`) is the integration
+//! verifier but is `#[ignore]`-d because it fails by design until kernel
+//! boots. The crate-local unit tests in `dreamvm-bif-erlang::bitwise`,
+//! `dreamvm-bif-file::ops`, etc. cover the BIF BODIES (math correctness,
+//! reply shape, etc.). What neither covers is the registry WIRING -- "the
+//! BIF table built by `dreamvm::build_bif_table()` actually contains
+//! these MFAs at the expected arities."
+//!
+//! This test pins that wiring. A regression where a BIF body's
+//! registration is accidentally removed from a `BIF_REGISTRY` slice (e.g.
+//! during a refactor) would slip past every other test today; it would
+//! re-surface only when the phase3 probe is manually run.
+//!
+//! Add new MFAs as future iters land a BIF; remove an MFA only if the
+//! BIF itself is intentionally retired.
+
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_term::BifResolver;
+
+fn table() -> BifTable {
+    dreamvm::build_bif_table()
+}
+
+fn assert_resolves(table: &BifTable, module: &str, function: &str, arity: u32) {
+    assert!(
+        table
+            .resolve_bif(
+                &erly_symbols::Atom::from_utf8(module.as_bytes()).expect("valid atom"),
+                &erly_symbols::Atom::from_utf8(function.as_bytes()).expect("valid atom"),
+                arity,
+            )
+            .is_some(),
+        "{module}:{function}/{arity} must be registered in the canonical BIF table"
+    );
+}
+
+#[test]
+fn iter_14_bitwise_bifs_are_registered() {
+    let t = table();
+    for (m, f, a) in [
+        ("erlang", "band", 2),
+        ("erlang", "bor", 2),
+        ("erlang", "bxor", 2),
+        ("erlang", "bnot", 1),
+        ("erlang", "bsl", 2),
+        ("erlang", "bsr", 2),
+    ] {
+        assert_resolves(&t, m, f, a);
+    }
+}
+
+#[test]
+fn iter_15_file_native_name_encoding_bif_is_registered() {
+    let t = table();
+    assert_resolves(&t, "file", "native_name_encoding", 0);
+}
+
+#[test]
+fn iter_16_prim_file_read_file_info_arities_are_registered() {
+    let t = table();
+    // /1 was there pre-iter-16; /2 was the iter-16 addition. Pin both
+    // arities so a refactor that collapses one onto the other surfaces
+    // the change here, not at boot time.
+    assert_resolves(&t, "prim_file", "read_file_info", 1);
+    assert_resolves(&t, "prim_file", "read_file_info", 2);
+}

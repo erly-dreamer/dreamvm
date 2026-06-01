@@ -12,11 +12,14 @@
 //! fails specifically on that module instead of the failure showing up as
 //! a confusing `undef` inside a longer chain.
 //!
-//! `#[ignore]`d for the same reason as the phase3 probe: it depends on the
-//! mise-pinned OTP install being present (CI provisions it). Run with:
+//! Runs by default and skips cleanly when the mise-pinned OTP install is
+//! absent (the eprintln + early `return` arm). On dev boxes and CI runners
+//! that have run `mise install`, this test gates against loader
+//! regressions in `BOOT_CRITICAL_MODULES` -- a net the `#[ignore]`'d
+//! phase3 probe cannot provide. Run it directly:
 //!
 //! ```sh
-//! cargo test -p dreamvm --test phase3_otp_module_loadability -- --ignored --nocapture
+//! cargo test -p dreamvm --test phase3_otp_module_loadability -- --nocapture
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -60,6 +63,23 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     ("logger_config", Expect::Ok),
     ("logger_backend", Expect::Ok),
     ("persistent_term", Expect::Ok),
+    // iter 14: bitwise BIFs let `os.beam` lower (it uses `band/2`).
+    // Regression here would surface as "iter 14 unwound."
+    ("os", Expect::Ok),
+    // iter 17 surface: `peer.beam` uses `bs_init_writable`, an
+    // IR-lowering gap. Flip to `Expect::Ok` once that opcode lands.
+    ("peer", Expect::KnownGap("bs_init_writable")),
+    // `file.beam` lowers (uses no opcodes DREAM doesn't support); this
+    // is the BEAM-side wrapper that delegates to `prim_file:*` NIFs.
+    // Pin it as a load gate so the iter-15 file shim regression net
+    // covers the autoload step.
+    ("file", Expect::Ok),
+    // `prim_file.beam` references `bs_get_binary2`. DREAM's prim_file:*
+    // surface is implemented as BIFs (the boot path never executes
+    // prim_file.beam's bodies), but we pin the gap so a future opcode
+    // close-out is observed here. Flip to `Expect::Ok` when
+    // `bs_get_binary2` lands.
+    ("prim_file", Expect::KnownGap("bs_get_binary2")),
     ("erlang", Expect::KnownGap("bs_get_binary2")),
 ];
 
@@ -70,7 +90,6 @@ enum Expect {
 }
 
 #[test]
-#[ignore = "requires mise OTP 28.3 install; run with --ignored"]
 fn phase3_otp_boot_modules_lower_cleanly() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping: mise OTP 28.3 not installed");
