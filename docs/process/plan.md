@@ -108,91 +108,187 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 42 -- `kernel:init(on_load)` worker still
-exits `badarg`, but now without a stacktrace.** Iters 39-41
-landed three structural fixes that each unblocked the next layer:
+**Phase 3 iteration 42 -- `Dispatcher<P>` extraction (lift the
+LLVM compilation-size ceiling, land the right architecture).**
 
-- iter 39: reduction-boundary yield saves `dispatch_module`
-  (closes the iter-3 wedge; the probe walks past code_server
-  fully and into kernel boot).
-- iter 40: `process_info/2` accepts the list-of-keys form with
-  OTP's `ALWAYS_WRAP` -- closes proc_lib's crash-report cascade
-  that was masking the real on_load worker error.
-- iter 41: `monitor/2` accepts a registered atom name (resolves
-  via the name registry, delivers immediate `noproc` DOWN when
-  unregistered) -- closes `init:run_on_load_handlers/0`.
+Iters 36-41 made enormous forward progress but the ceiling
+actively blocked two intended changes (an env-gated
+`Return`-opcode trace in iter 38; the external-fun -> BIF
+priority fix in `prepare_apply2_dispatch` in iter 39), and
+iter 43's bare-badarg surface is in opcodes that need per-arm
+instrumentation the existing trace helpers cannot provide. The
+classification "v0.6 architecture pass" earlier in this plan
+was wrong -- this is Phase 3 enabling work.
 
-After all three the probe panic body is:
+The framing matters: aim for the BEST OVERALL DESIGN, not the
+least work. A half-step (split the giant match into per-family
+sub-matches with macros still closing over loop-body locals)
+would lift the ceiling but leave the code in a transitional
+shape that future iters would have to undo and redo. The work
+to touch every opcode arm is the same either way; the type
+system protects the move; ending up in the right place avoids
+paying the same migration cost twice. The existing
+`// Dispatcher<P>` comment at lib.rs:3978 already names the
+destination -- iter 42 lands it.
 
-  `{returned_error, {kernel, {shutdown,
-    {failed_to_start_child, on_load, badarg}}}}`
+**What the iter must do** (see `docs/process/backlog.md`
+*Architecture follow-ups* for the full rationale + DoD
+assertions):
 
-A bare `badarg` atom -- no stacktrace this time, so the real
-chain landed *inside* the on_load worker after run_on_load_handlers
-returned. The worker's body is
+1. Introduce `Dispatcher<'a, P>` struct that owns the per-slot
+   execution state references: `&'a mut ProcessImpl<P>`,
+   `cur_module: Arc<DreamModule>`, `bif_table: &'a BifTable`,
+   `proc_ctx: Option<&'a mut ProcessBifCtx<'a>>`, plus the
+   per-slot thread-local-like state currently held as locals
+   (the dispatch trace pid; the lazy `process.module` /
+   `process.bif_table` / `process.module_table` populate
+   flags). Generic over `SchedulingPolicy P` so the
+   `LatencyPolicy` / `CooperativePolicy` / `OsThreadPolicy`
+   specialisation keeps its `#[inline]` story.
+
+2. Body-local macros (`raise_exc!`, `tail_return!`,
+   `signal_autoload!`) become methods returning a strongly-
+   typed `DispatchStep` enum: `Continue`, `Yield { resume_ip }`
+   (carrying the iter-39 `dispatch_module` save), `Waiting
+   { resume_ip }`, `Trapped { resume_ip }`,
+   `Exception(Exception)`, `ModuleNotLoaded { module,
+   resume_ip }`, `Hibernate { ... }`, `NodeTerminated { ... }`.
+   The trampoline propagates Step to the existing `Result<Term,
+   InterpError>` boundary.
+
+3. Each opcode (or natural family where a family handler is
+   cleaner than per-opcode methods -- guards sharing an
+   operand-resolve pattern can share a method; the CallExt /
+   CallExtOnly family stays one method per opcode form, since
+   that's already the conceptual unit) becomes a method on
+   `Dispatcher<P>`.
+
+4. `fn dispatch_loop` becomes the trampoline: construct the
+   `Dispatcher`, loop on instruction fetch + reduction
+   accounting + step propagation. The trampoline body shrinks
+   to a few dozen lines.
+
+**Definition of done:**
+
+- All 176 existing `dreamvm-interp` lib tests pass.
+- `just preflight` is green.
+- **Ceiling-relief assertion #1**: re-add the iter-38
+  `Return`-opcode `DREAMVM_TRACE_RETURN=1` env-gated trace --
+  the change that tripped the ceiling in iter 38. Must compile
+  + test green.
+- **Ceiling-relief assertion #2**: re-add the iter-39
+  `prepare_apply2_dispatch` external-fun -> BIF priority
+  branch (with `Apply2Setup::BifResult` enum variant wired
+  through both CallExt and CallExtOnly apply/2 intercept arms).
+  Must compile + test green.
+- The phase3 probe stays at exactly the iter-41 surface (bare
+  badarg in on_load worker). No iter-43 work in this commit --
+  the extraction is structural only. iter 43 picks up the
+  on_load badarg root cause WITH per-opcode instrumentation
+  that the extraction enables.
+
+The same dump tool from iter 37 applies
+(`tests/iter37_ir_dump.rs`). Trace knobs:
+`DREAMVM_TRACE_DISPATCH=1`, `DREAMVM_TRACE_TAIL_RETURN=1`,
+`DREAMVM_TRACE_FUNCINFO=1`.
+
+## Up next
+
+**iter 43 -- `kernel:init(on_load)` worker exits `badarg`
+without a stacktrace.** After iter 42 lifts the ceiling, walk
+from the on_load worker's entry (pid ~12 in the probe) through
+its first badarg-raising call. The trace under iter 41 shows
+pid 12 enters `init:run_on_load_handlers/0` and then goes
+silent before reaching `monitor/2` (which would be
+CallExt-traced). The candidates are the opcodes between IP
+4408 (function entry) and IP 4415 (the monitor CallExt):
+`Allocate`, `InitYregs`, `RecvMarkerReserve`, `Move`, `Line`.
+With iter 42 done, per-opcode instrumentation is available
+and the bug is named in one trace run.
+
+Worker body for context:
 
   init(on_load) ->
     init:run_on_load_handlers(),
     proc_lib:init_ack({ok, self()}).
 
-Either init_ack itself fails (its `[Parent|_] = get('$ancestors')`
-+ `Parent ! Msg` chain), or run_on_load_handlers raised badarg via
-a different path than the monitor we fixed in iter 41. The
-absent stacktrace means whichever process produced the badarg
-exited *via Class::Exit* (where DREAM's iter-37 capture skips
-stack wrapping) rather than via Error.
-
-**Definition of done:** trace from the on_load worker's entry
-(pid ~12 in the probe) through its first badarg-raising call.
-Likely candidates: `erlang:get/1` of `$ancestors` returning
-`undefined` because the pdict path didn't intercept; `Pid ! Msg`
-with a non-pid first arg from a get-result chain;
-`proc_lib:init_ack/1`'s ancestor lookup. Add the missing BIF /
-fix the intercept, regression-test, and re-run the probe.
-
-The same dump + trace tooling from iter 37/38 applies
-(`tests/iter37_ir_dump.rs`, `DREAMVM_TRACE_DISPATCH=1`,
-`DREAMVM_TRACE_TAIL_RETURN=1`, `DREAMVM_TRACE_FUNCINFO=1`).
+The absent stacktrace means whichever process produced the
+badarg exited via `Class::Exit` (where DREAM's iter-37
+capture skips stack wrapping) rather than via Error.
 
 ## Last completed
 
-**iter 39 -- reduction-boundary yield must save `dispatch_module`.**
-The slot-budget yield path (when `fcalls <= 0`) returned
-`InterpError::Yielded { resume_ip }` WITHOUT saving `cur_module`
-into `process.dispatch_module`. On the next slot's
-`dispatch_loop` entry, `dispatch_module.take()` returned `None`,
-`cur_module` fell back to the task's *entry* module, and the
-dispatcher then indexed the resume IP (a valid IP in the
-cross-module callee at yield time) against the wrong instructions
-array -- surfacing as `InstructionPointerOutOfRange` (small entry
-module) or a silent function_clause / mis-dispatched opcode
-(entry module happens to have an IP that index-lands on a foreign
-FuncInfo / Label).
+**iter 39 + 40 + 41 (+ `function_at_ip` fix) -- iter-3 wedge
+resolved, cascade through three kernel-boot gaps.** Four
+commits that together took the probe from the long-standing
+iter-3 wedge all the way to a bare-badarg surface deep inside
+the kernel supervisor's on_load worker.
 
-The bug fires at *exactly* 3 cross-module CallExts in a row,
-because the slot budget (4000 reductions for `LatencyPolicy`)
-runs out mid-third-iteration of any caller doing
-`f(P) -> g(P), ...` over a list with that pattern. The phase3
-probe's wedge "iter-3 of strip_path crashes inside filename:join"
-was a direct consequence -- not a filename:join bug, not a
-strip_path bug, just the dispatcher dropping `cur_module` on
-yield. Identical fix to what `Wait` / `WaitTimeout` already do
-when parking on receive.
+- **iter 39** (commit `2571370`): the slot-budget yield path
+  (when `fcalls <= 0` -> `YieldStrategy::should_yield` true)
+  returned `InterpError::Yielded { resume_ip }` WITHOUT saving
+  `cur_module` into `process.dispatch_module`. On resume,
+  `cur_module` fell back to the task's *entry* module via
+  `Arc::new(module.clone())`, and the dispatcher then indexed
+  the resume IP against the wrong instructions array --
+  surfacing as `InstructionPointerOutOfRange` (small entry
+  module) or a silent `function_clause` / mis-dispatched opcode
+  (entry module happens to have an IP that index-lands on a
+  foreign FuncInfo / Label). The bug fires at *exactly* 3
+  cross-module CallExts in a row, because the slot budget
+  (4000 reductions for `LatencyPolicy`) runs out mid-third-
+  iteration of any caller doing `f(P) -> g(P), ...` over a list
+  with that pattern. The phase3 probe's iter-3 wedge ("iter-3
+  of strip_path crashes inside filename:join") was a direct
+  consequence -- not a filename:join bug, not a strip_path bug,
+  just the dispatcher dropping `cur_module` on yield. ONE LINE
+  FIX: identical to what `Wait` / `WaitTimeout` already do when
+  parking on receive. Isolation test
+  `crates/dreamvm/tests/iter39_filename_join_iso.rs` drives the
+  same shape (`walk([P|R]) -> J = filename:join([P]), [J |
+  walk(R)]`) over 3 ebin paths; PASS post-fix, CRASH pre-fix.
+  `InstructionPointerOutOfRange` now carries the `module` name
+  so future desyncs surface with diagnostic context.
 
-Isolation test `crates/dreamvm/tests/iter39_filename_join_iso.rs`
-drives the same shape (`walk([]) -> []; walk([P|R]) -> J =
-filename:join([P]), [J | walk(R)]`) over 3 ebin paths. PASS
-after the fix; CRASH before. Pre-fix the probe surfaced as the
-iter-3 wedge described in iter 36-38; post-fix the probe walks
-through `code_server:init/3`, `add_loader_path`, `strip_path`'s
-full code-path processing, the kernel supervisor's child boot,
-and lands at `proc_lib:my_info_1/3` raising `badarg` (iter 40 in
-*Now*).
+- **iter 40** (commit `0a0b932`): `erlang:process_info/2`
+  accepts the list-of-keys form with OTP's `ERTS_PI_IX_ALWAYS_
+  WRAP` semantics (bare `[]` absence sentinels from the single-
+  key form get wrapped as `{key, []}` in the list form, or the
+  FIRST one crashes `lists:keyfind`). Closes proc_lib's
+  crash-report cascade (`exit_p -> crash_report/4 ->
+  my_info_1/3 -> process_info(self(), [Keys])`) that was
+  swallowing the *real* on_load error as `undefined ->
+  lists:keyfind badarg`. Also stubs `dictionary` / `heap_size`
+  / `stack_size` / `reductions` keys.
 
-The iter-37 `function_at_ip` FuncInfo fast-path landed in the
-same set (it surfaced while diagnosing iter 39's stack traces);
-the iter-3 wedge stacktrace that previously misnamed the raise
-site `fun_info/2` now correctly names `fun_info_mfa/1`.
+- **iter 41** (commit `938db7c`): `erlang:monitor/2` accepts a
+  registered atom-name target. Resolves via the name registry;
+  on miss, delivers an immediate
+  `{'DOWN', Ref, process, Name, noproc}` to the caller's
+  mailbox carrying the atom name as the target field.
+  `init:run_on_load_handlers/0`'s `monitor(process,
+  init__boot__on_load_handler)` now returns a real ref and the
+  DOWN message, so the receive matches the no-handler case.
+  `deliver_immediate_down_term` is the new generalized helper
+  the existing pid-only `deliver_immediate_down` delegates to.
+
+- **`function_at_ip` FuncInfo fast-path** (commit `ba649f6`):
+  When `ip` lands on a `FuncInfo` opcode, resolve through its
+  operand directly instead of via the largest-entry-label-<=
+  ip heuristic (which off-by-ones at every function boundary).
+  Real bug that previously misnamed Return-frame mappings and
+  live `process_info` stacktraces. Regression test in
+  `dreamvm-ir/tests/lower_tests.rs`. Surfaced while diagnosing
+  iter-3 stack traces; the iter-3 wedge stacktrace that
+  previously misnamed the raise site `fun_info/2` now
+  correctly names `fun_info_mfa/1`.
+
+Architectural concern surfaced + scheduled: `dispatch_loop` is
+at LLVM's debug-build compilation-size ceiling. Initially
+classified as v0.6 -- that was wrong, it's a Phase 3 enabler.
+Scheduled as iter 42 (the *Now* item). See
+`docs/process/backlog.md` *Architecture follow-ups* for the
+minimum-viable-fix shape.
 
 **iter 36 + 37 + 38 -- Phase 3 diagnostic infrastructure.**
 Three cohesive commits that together turned the iter-36 "silent
