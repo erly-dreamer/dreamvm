@@ -1158,30 +1158,80 @@ fn bif_monitor_2(
         return Err(Exception::badarg_no_interner());
     }
 
-    let target_erl: ErlPid = match &target.0 {
-        Repr::Pid(p) => p.inner().clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
+    // Target can be a Pid, a registered atom name, or a `{Name, Node}`
+    // tuple. OTP `bif.c` `erts_monitor` resolves the atom-name form via
+    // `erts_whereis_name_to_id`; if no live process is registered, the
+    // monitor is set up against an *unresolved name* and an immediate
+    // `noproc` DOWN is delivered (mirroring the dead-pid path).
+    //
+    // For DREAM at v0.5: resolve the atom-name to a pid via the process
+    // table's name registry; on miss, fabricate a dead-pid path and
+    // deliver the immediate DOWN with the *atom name* as the target so
+    // the DOWN message's third element is the atom (OTP shape:
+    // `{'DOWN', Ref, process, Name | Pid, Reason}`). `init:run_on_load_
+    // handlers/0` exercises this path via `monitor(process,
+    // init__boot__on_load_handler)` -- the on-load handler proc isn't
+    // started in DREAM's boot, so the monitor returns a ref and an
+    // immediate `noproc` DOWN, which init's `receive` matches as
+    // success ("there is no on_load handler process").
     let mref = fresh_ref();
     let term_ref = Term(Repr::Ref(Ref::new(mref.clone())));
     let caller_erl = caller.inner().clone();
+    let resolved: Result<ErlPid, Term> = match &target.0 {
+        Repr::Pid(p) => Ok(p.inner().clone()),
+        Repr::Atom(name) => match table.whereis_name(name) {
+            Some(RegName::Pid(p)) => Ok(p),
+            // Unregistered name or registered to a non-process target:
+            // OTP delivers immediate DOWN. Carry the atom name through
+            // so the DOWN message names the right target.
+            _ => Err(target.clone()),
+        },
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            // `{Name, Node}` form -- local-node optimisation: if Node
+            // equals the local node atom (or the v0.5 nonode placeholder),
+            // resolve the Name; otherwise badarg until distribution lands
+            // for the cross-node monitor signal.
+            let Repr::Atom(_name) = &elems[0].0 else {
+                return Err(Exception::badarg_no_interner());
+            };
+            let Repr::Atom(_node) = &elems[1].0 else {
+                return Err(Exception::badarg_no_interner());
+            };
+            // v0.5: distribution-aware {Name, Node} monitor is deferred
+            // (multi-node monitors require the dist signal channel).
+            // Return badarg loud so the gap is surfaced by the empirical
+            // loop rather than silently faked.
+            return Err(Exception::badarg_no_interner());
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
 
-    if table
-        .monitor(&caller_erl, &target_erl, mref.clone())
-        .is_none()
-    {
-        // Target is dead: deliver immediate DOWN with reason `noproc`.
-        // OTP: `erl_proc_sig_queue.c` -- when the target does not exist,
-        // `erts_proc_sig_send_monitor` detects dead pid and sends DOWN immediately.
-        deliver_immediate_down(caller, &mref, &target_erl, "noproc", table);
-    } else {
-        // Push Signal::Monitor into the target's signal queue.
-        if let Some(target_proc) = table.get_mut(&target_erl) {
-            target_proc.push_signal(Signal::Monitor {
-                ref_id: mref,
-                by: caller.clone(),
-            });
+    match resolved {
+        Ok(target_erl) => {
+            if table
+                .monitor(&caller_erl, &target_erl, mref.clone())
+                .is_none()
+            {
+                // Target is dead: deliver immediate DOWN with reason `noproc`.
+                // OTP: `erl_proc_sig_queue.c` -- when the target does not exist,
+                // `erts_proc_sig_send_monitor` detects dead pid and sends DOWN
+                // immediately.
+                deliver_immediate_down(caller, &mref, &target_erl, "noproc", table);
+            } else {
+                // Push Signal::Monitor into the target's signal queue.
+                if let Some(target_proc) = table.get_mut(&target_erl) {
+                    target_proc.push_signal(Signal::Monitor {
+                        ref_id: mref,
+                        by: caller.clone(),
+                    });
+                }
+            }
+        }
+        Err(name_target) => {
+            // Unregistered atom-name target: immediate DOWN with the
+            // atom name as the target field. Mirror `deliver_immediate_down`
+            // but with the term-form target rather than a pid.
+            deliver_immediate_down_term(caller, &mref, &name_target, "noproc", table);
         }
     }
 
@@ -2795,17 +2845,38 @@ fn deliver_immediate_down(
     reason: &str,
     table: &mut ProcessTable,
 ) {
+    deliver_immediate_down_term(
+        caller,
+        mref,
+        &Term(Repr::Pid(Pid::new(dead_pid.clone()))),
+        reason,
+        table,
+    );
+}
+
+/// Generalized immediate-DOWN delivery: the target may be a Pid OR a
+/// bare atom (the unregistered-name `monitor(process, AtomName)` shape).
+/// OTP's `{'DOWN', Ref, process, Target, Reason}` carries the target in
+/// the same shape the monitor was placed against -- a pid stays a pid,
+/// an atom name stays an atom -- so the receiving process can pattern-
+/// match the original target without round-tripping through the registry.
+fn deliver_immediate_down_term(
+    caller: &Pid,
+    mref: &ErlRef,
+    target: &Term,
+    reason: &str,
+    table: &mut ProcessTable,
+) {
     let caller_erl = caller.inner().clone();
     if let Some(caller_proc) = table.get_mut(&caller_erl) {
         use dreamvm_atom_table::AtomTable;
         let at = AtomTable::default();
         let reason_term = Term(Repr::Atom(at.intern(reason).expect("reason atom intern")));
-        let dead_pid_term = Term(Repr::Pid(Pid::new(dead_pid.clone())));
         let down = Term(Repr::Tuple(vec![
             cached_atom!("DOWN"),
             Term(Repr::Ref(Ref::new(mref.clone()))),
             cached_atom!("process"),
-            dead_pid_term,
+            target.clone(),
             reason_term,
         ]));
         caller_proc.mailbox.push(down);
