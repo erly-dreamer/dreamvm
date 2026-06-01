@@ -138,6 +138,73 @@ fn prim_file_read_file_bad_arg_shape_is_badarg() {
 }
 
 // ---------------------------------------------------------------------------
+// ADR 0008 differential oracle: posix error taxonomy envelopes.
+//
+// Each case stages a real on-disk condition the OTP posix() type names
+// (file.erl:315-333) and asserts the BIF returns {error, Posix} with the
+// documented atom. The PosixError -> atom mapping itself is exhaustively
+// round-trip-tested in `erly-file::posix_to_atom_str_round_trips`; this
+// pins the BIF-side envelope shape and the std::io::Error -> PosixError
+// mapping wiring.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_read_file_on_directory_is_eisdir() {
+    // POSIX EISDIR: open(2) of a directory with O_RDONLY succeeds, but
+    // read(2)/readdir(2) on the descriptor returns EISDIR -- OTP's
+    // file.erl:315-333 documents `eisdir` as the corresponding atom.
+    let dir = TempDir::new().unwrap();
+    let bif = lookup("prim_file", "read_file", 1);
+    let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
+    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("eisdir")]));
+}
+
+#[test]
+fn prim_file_list_dir_on_regular_file_is_enotdir() {
+    // POSIX ENOTDIR: opendir(3) on a non-directory returns ENOTDIR; OTP's
+    // file.erl posix() type names this `enotdir`.
+    let dir = TempDir::new().unwrap();
+    let file_path = write_fixture(&dir, "not_a_dir.txt", b"x");
+
+    let bif = lookup("prim_file", "list_dir", 1);
+    let arg = binary_term(file_path.to_str().unwrap().as_bytes());
+    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enotdir")]));
+}
+
+#[test]
+fn prim_file_read_file_info_on_nonexistent_parent_is_enoent() {
+    // POSIX ENOENT: stat(2) of a path whose parent does not exist returns
+    // ENOENT (not ENOTDIR). OTP `enoent`.
+    let dir = TempDir::new().unwrap();
+    let nested = dir.path().join("no_such_subdir").join("file.txt");
+
+    let bif = lookup("prim_file", "read_file_info", 1);
+    let arg = binary_term(nested.to_str().unwrap().as_bytes());
+    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
+}
+
+#[test]
+fn erl_prim_loader_read_file_collapses_eisdir_to_bare_error() {
+    // The bare-`error` collapse is taxonomy-blind: any prim_file posix
+    // failure -- enoent, eisdir, eacces -- becomes the same `error` atom
+    // at the erl_prim_loader BIF boundary. (Matches `check_file_result` in
+    // erl_prim_loader.erl.) The eisdir branch exercises a different
+    // std::io::Error kind from the enoent test above.
+    let dir = TempDir::new().unwrap();
+    let bif = lookup("erl_prim_loader", "read_file", 1);
+    let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
+    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+
+    assert_eq!(reply, atom_term("error"));
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:read_file_info/1
 // ---------------------------------------------------------------------------
 

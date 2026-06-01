@@ -103,16 +103,45 @@ shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 1 -- File I/O, erly-first (task #70).** Consume an erly
-`erly-file-host` (the local file-server / `prim_file` host erly does not
-yet have -- built there per the erly-first policy); DREAM adds a thin
-wrapper registering the `file:` / `prim_file:` BIFs + the `file_server_2`
-process, and lazy-loads `file.beam` / `file_server.beam` from the code
-path. Also adopt `erly-io-lib` (delete the `io_format.rs` subset). Prove
-`file:consult` of a real `.app`. DoD: `application:load/1` reads a real
-`.app` off disk without `undef`. See
-`docs/crates/dreamvm-bif-file.md` (file I/O consumption + registration)
-and `docs/crates/dreamvm-bif-erlang.md` (io_lib adoption).
+**Phase 2 -- Dual-impl scaffolding + BIF gap-fill** is the next chunk;
+see *Soon* below for the brief. Pull it into *Now* when work begins.
+
+## Last completed
+
+**Phase 1 -- File I/O, erly-first (task #70).** Landed across four
+chunks:
+
+- **1A**: `dreamvm-bif-erlang` consumes `erly-io-lib`; the in-tree
+  `io_format.rs` control-sequence subset (~1000 lines) deleted. The
+  boot-path `io:format` / `io:fwrite` BIFs now render through the
+  complete oracle-tested OTP port. Float / pretty-print / `~p` /
+  `~w` / `~s` gaps closed.
+- **1B + 1C**: new `dreamvm-bif-file` crate (layer 6) ships the
+  boot-path BIFs the `application:load/1` disk traversal needs:
+  `prim_file:read_file/1`, `prim_file:read_file_info/1`,
+  `prim_file:list_dir/1`, `prim_file:get_cwd/0`, `prim_file:set_cwd/1`,
+  and `erl_prim_loader:read_file/1` (with the gen_server bare-`error`
+  collapse). Backed by `erly-file-host-core`'s `fs_ops` + `posix`
+  modules (consumed directly without the `FileHost` gen-call routing;
+  that machinery is post-v0.5 north-star work alongside the
+  `NodeSubstrate` impl on DREAM's process table). Wired into
+  `dreamvm::build_bif_table`. Erly side exposes `fs_ops` + `posix` as
+  pub modules in a paired commit.
+- **1E + 1F**: end-to-end proof + posix-taxonomy oracle. New fixture
+  `file_bif_test.beam` drives each BIF from interpreted Erlang;
+  integration tests in `dreamvm::tests` stage real on-disk `.app`
+  files and assert the BIFs reach BEAM with the right reply shape.
+  Posix-envelope coverage extended to `enoent`, `eisdir`, `enotdir`,
+  and the bare-`error` collapse across multiple error kinds.
+
+Deferred to Phase 3-5 (engineering reason: not on the Phase 1 DoD
+critical path): `file_server_2` registered process, the streaming
+`file:open`/`read`/`pwrite` surface, lazy-loading
+`file.beam` / `file_server.beam` / `prim_file.beam` /
+`erl_prim_loader.beam`, async file I/O off the scheduler thread, and
+the `FileHost` + `NodeSubstrate` consumption path. The full
+`prim_consult` interpreted leg (`erl_scan` + `erl_parse`) lights up
+when the empirical Phase 3 boot loop loads kernel/stdlib.
 
 ## Up next
 
@@ -171,7 +200,7 @@ the foundation ("what already works" above).
 | Phase | Open tasks |
 | ----- | ---------- |
 | 0 -- Dispatch foundation | (done; #71 closed) |
-| 1 -- File I/O | #70 (file / prim_file + file_server); io_lib adoption |
+| 1 -- File I/O | (done; #70 closed via 1A+1B+1C+1E+1F) |
 | 2 -- Dual-impl + gap-fill | #72 setup (boot executor + selector); survey gap-fill |
 | 3 -- OTP boot | #72 (empirical loop, OTP leg) |
 | 4 -- Elixir/:logger boot | #72 (empirical loop, Elixir leg) |
