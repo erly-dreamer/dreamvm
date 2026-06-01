@@ -701,6 +701,169 @@ fn shim_spawn_opt_4(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:spawn_opt/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:spawn_opt/2` -- spawn a process running a fun, with options.
+///
+/// OTP body (`erts/preloaded/src/erlang.erl`):
+///
+/// ```erlang
+/// spawn_opt(F, O) when erlang:is_function(F) ->
+///     erlang:spawn_opt(erlang, apply, [F, []], O);
+/// spawn_opt({M,F}=MF, O) when erlang:is_atom(M), erlang:is_atom(F) ->
+///     erlang:spawn_opt(erlang, apply, [MF, []], O);
+/// spawn_opt(F, O) ->
+///     badarg_with_info([F, O]).
+/// ```
+///
+/// DREAM implements this as a native BIF: the OTP body lowers through
+/// `apply(F, [])` which is a closure invocation, and DREAM's spawn_intent
+/// MFA path can resolve a closure's generated function directly when the
+/// closure's defining module is in `module_table` (the common case --
+/// the closure was just created in the caller's module). Implementing
+/// it natively also short-circuits the auto-loaded `erlang.beam` stub
+/// body (`erlang:nif_error(undef)` for `bif spawn_opt/2`), which would
+/// otherwise raise undef before the apply could resolve.
+///
+/// ## Fun encoding into a spawn intent
+///
+/// A `FunClosure` carries `(module, function, fun_arity, env)`. The
+/// generated function this closure points to has Erlang-visible arity
+/// `fun_arity + env.len()`; on call, the calling convention loads
+/// `env` into `x_regs[0..env.len()]` and the user args into
+/// `x_regs[env.len()..]`. `spawn_opt(F, O)` invokes `F()` -- zero user
+/// args -- so the entry function we want to dispatch into has arity
+/// exactly `env.len()`. Setting `intent.args = env` makes
+/// `drain_spawn_intents` look up `(function, env.len())` in the
+/// module's function table and land on the correct entry IP, with the
+/// captured environment loaded into the right registers.
+///
+/// `fun_arity != 0` is rejected here as `badarg` -- the OTP body would
+/// reach `apply(F, [])` which raises `{badarity, ...}` inside the new
+/// process; rejecting it at the parent surface keeps the failure
+/// observable on the spawn call rather than as a phantom child crash.
+///
+/// ## Options
+///
+/// `link` and `monitor` are honoured (mirroring `spawn_opt/4`). Other
+/// options are silently accepted for OTP-lib compatibility, matching
+/// the spawn_opt/4 surface.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_opt/2` body
+/// (lowering rule) + `erts/emulator/beam/bif.c` `spawn_opt_4` (the
+/// BIF the OTP body delegates to).
+const SPAWN_OPT2_COST: u32 = 5;
+
+fn bif_spawn_opt_2_inner(
+    caller: &Pid,
+    fun_or_mf: Term,
+    opts_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    use dreamvm_term::{FunKind, Repr};
+    // Decompose F into (module, function, env, fun_arity). The two
+    // accepted shapes are a local/external fun closure and a `{M, F}`
+    // tuple of two atoms (OTP `spawn_opt(MF=...) when is_atom(M),
+    // is_atom(F)`).
+    let (mod_idx, fun_idx, env, fun_arity) = match &fun_or_mf.0 {
+        Repr::Fun(closure) => (
+            closure.module.clone(),
+            closure.function.clone(),
+            closure.env.clone(),
+            closure.arity,
+        ),
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            let m = match &elems[0].0 {
+                Repr::Atom(a) => a.clone(),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            let f = match &elems[1].0 {
+                Repr::Atom(a) => a.clone(),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            // `{M, F}` form: the child will run `M:F()`. No captured env.
+            (m, f, Vec::new(), 0)
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Reject fun_arity != 0. The OTP body's `apply(F, [])` requires F
+    // to take zero user args; non-zero would raise `{badarity, ...}`
+    // in the child. We surface that as `badarg` on the parent's
+    // `spawn_opt/2` call so the failure is observable at the spawn
+    // site rather than as a phantom child crash. For external funs
+    // (FunKind::External / make_fun/3), the same rule applies.
+    if fun_arity != 0 {
+        return Err(Exception::badarg_no_interner());
+    }
+    // External funs are M:F/A references, not closures with captured
+    // env. They behave like the `{M, F}` form (no env); the `arity ==
+    // 0` check above already ensures the entry function has arity 0,
+    // so the empty `env` encoding is correct.
+    let _ = FunKind::Local; // silence unused-import; kind is encoded above
+
+    // Parse opts -- same surface as spawn_opt/4 (link, monitor; others
+    // silently accepted for OTP-lib compat).
+    let mut do_link = false;
+    let mut do_monitor = false;
+    let mut cur = &opts_term;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let head = &pair.0;
+                if is_atom_named(head, "link") {
+                    do_link = true;
+                } else if is_atom_named(head, "monitor") {
+                    do_monitor = true;
+                }
+                cur = &pair.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    let caller_erl = caller.inner().clone();
+    let child_erl = if do_link {
+        match table.spawn_link(&caller_erl, SpawnOpts::default()) {
+            Some(pid) => pid,
+            None => return Err(Exception::badarg_no_interner()),
+        }
+    } else {
+        table.spawn(SpawnOpts::default())
+    };
+
+    if let Some(proc) = table.get_mut(&child_erl) {
+        proc.spawn_intent = Some(SpawnIntent {
+            module: mod_idx,
+            function: fun_idx,
+            args: env,
+        });
+    }
+
+    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+
+    if do_monitor {
+        let mref = fresh_ref();
+        let mref_term = Term(Repr::Ref(Ref::new(mref.clone())));
+        table.monitor(&caller_erl, &child_erl, mref);
+        Ok(Term(Repr::Tuple(vec![child_pid_term, mref_term])))
+    } else {
+        Ok(child_pid_term)
+    }
+}
+
+fn shim_spawn_opt_2(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_spawn_opt_2_inner(caller, args[0].clone(), args[1].clone(), table)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:link/1
 // ---------------------------------------------------------------------------
 
@@ -2927,6 +3090,13 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 4,
         cost: SPAWN_OPT4_COST,
         func: shim_spawn_opt_4,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "spawn_opt",
+        arity: 2,
+        cost: SPAWN_OPT2_COST,
+        func: shim_spawn_opt_2,
     },
     ProcessBifEntry {
         module: "erlang",
