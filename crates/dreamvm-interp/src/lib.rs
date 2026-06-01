@@ -4065,7 +4065,10 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             raise_exc!(exc);
                         }
                     };
-                    // Expand args list into x_regs.
+                    // Expand args list (without writing into x_regs yet -- the
+                    // autoload decision below needs M/F/Args still live in
+                    // x_regs[0..2] so the re-run after `code:ensure_loaded` reads
+                    // the same intercept inputs).
                     let mut expanded: Vec<Term> = Vec::new();
                     {
                         let mut cur_arg = &apply_a;
@@ -4084,6 +4087,53 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                     let eff_arity = expanded.len() as u32;
+                    let target_mod_name = m_idx.atom().as_str().to_owned();
+                    let target_fun_name = f_idx.atom().as_str().to_owned();
+                    // D1b auto-load hook (apply/3 call path): if the MFA is
+                    // neither a native BIF nor in a loaded user module, signal
+                    // the scheduler to resolve M.beam and re-run this opcode.
+                    // MUST run BEFORE the destructive x_regs splat below, since
+                    // `resume_ip = process.ip` re-enters the same apply/3
+                    // intercept and reads M/F/Args from x_regs[0..2].
+                    let static_bif_ref =
+                        bif_table.lookup(&target_mod_name, &target_fun_name, eff_arity);
+                    let process_bif_ref = if static_bif_ref.is_none() {
+                        proc_ctx.as_ref().and_then(|ctx| {
+                            ctx.process_bif_table.lookup(
+                                &target_mod_name,
+                                &target_fun_name,
+                                eff_arity,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let target_module_present = proc_ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.module_table.as_ref())
+                        .map(|mt| mt.contains_key(&m_idx))
+                        .unwrap_or(false);
+                    if static_bif_ref.is_none()
+                        && process_bif_ref.is_none()
+                        && !target_module_present
+                    {
+                        let can_autoload = proc_ctx
+                            .as_ref()
+                            .map(|ctx| ctx.code_server.is_some())
+                            .unwrap_or(false);
+                        signal_autoload!(
+                            "CallExtApply3",
+                            m_idx.clone(),
+                            &target_fun_name,
+                            eff_arity,
+                            can_autoload
+                        );
+                    }
+                    // Now safe to splat args into x_regs for the user-module
+                    // dispatch path. BIF dispatch uses `expanded_args` directly
+                    // and does not read x_regs, but the splat is preserved so
+                    // post-BIF observers (trap/resume, traces) see the same
+                    // register shape they would after a regular call.
                     let expanded_args = expanded.clone();
                     for (i, arg) in expanded.into_iter().enumerate() {
                         if i >= process.x_regs.len() {
@@ -4094,11 +4144,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // BEAM-faithful precedence (Phase 0, task #71): native BIF
                     // wins over the auto-loaded `.beam` body for
                     // `apply(M, F, Args)` just as it does on a direct call.
-                    let target_mod_name = m_idx.atom().as_str().to_owned();
-                    let target_fun_name = f_idx.atom().as_str().to_owned();
-                    if let Some(bif_ref) =
-                        bif_table.lookup(&target_mod_name, &target_fun_name, eff_arity)
-                    {
+                    if let Some(bif_ref) = static_bif_ref {
                         match bif_table.dispatch(bif_ref, &expanded_args) {
                             Ok(result) => {
                                 process.x_regs[0] = result;
@@ -4111,10 +4157,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             }
                             Err(exc) => raise_exc!(exc),
                         }
-                    } else if let Some(idx) = proc_ctx.as_ref().and_then(|ctx| {
-                        ctx.process_bif_table
-                            .lookup(&target_mod_name, &target_fun_name, eff_arity)
-                    }) {
+                    } else if let Some(idx) = process_bif_ref {
                         let ctx = proc_ctx.as_mut().expect("checked above");
                         match ctx.process_bif_table.dispatch(
                             idx,
@@ -4131,6 +4174,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                     } else {
                         // Not a native BIF: dispatch into the user module.
+                        // The autoload check above guarantees the target module
+                        // is in the module_table here (or the autoload signal
+                        // already returned); a `!dispatched` outcome therefore
+                        // means the module is loaded but the export is missing
+                        // -- OTP raises `error:undef` (S1: `error_handler`
+                        // resolution after `code:ensure_loaded`).
                         let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
                             if let Some(ref mt) = ctx.module_table {
                                 if let Some(target_mod) = mt.get(&m_idx) {
@@ -4165,13 +4214,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             false
                         };
                         if !dispatched {
-                            // OTP `erlang:apply/3` with a non-existent
-                            // `M:F/A` raises `error:undef`, not `badarg`
-                            // (`beam_emu.c::apply_3` ->
-                            // `apply_setup_error_handler` sets
-                            // `freason = EXC_UNDEF`). The previous `badarg`
-                            // here was a v0.1 placeholder that masked the
-                            // OTP-faithful undef outcome.
                             raise_exc!(Exception::undef_no_interner());
                         }
                     }
@@ -4956,6 +4998,46 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     }
                     let eff_arity = expanded.len() as u32;
+                    let target_mod_name = m_idx.atom().as_str().to_owned();
+                    let target_fun_name = f_idx.atom().as_str().to_owned();
+                    // D1b auto-load hook (apply/3 tail-call path): mirror of the
+                    // CallExt arm. Must run BEFORE the destructive x_regs splat
+                    // so the post-load re-run reads M/F/Args intact from
+                    // x_regs[0..2].
+                    let static_bif_ref =
+                        bif_table.lookup(&target_mod_name, &target_fun_name, eff_arity);
+                    let process_bif_ref = if static_bif_ref.is_none() {
+                        proc_ctx.as_ref().and_then(|ctx| {
+                            ctx.process_bif_table.lookup(
+                                &target_mod_name,
+                                &target_fun_name,
+                                eff_arity,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let target_module_present = proc_ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.module_table.as_ref())
+                        .map(|mt| mt.contains_key(&m_idx))
+                        .unwrap_or(false);
+                    if static_bif_ref.is_none()
+                        && process_bif_ref.is_none()
+                        && !target_module_present
+                    {
+                        let can_autoload = proc_ctx
+                            .as_ref()
+                            .map(|ctx| ctx.code_server.is_some())
+                            .unwrap_or(false);
+                        signal_autoload!(
+                            "CallExtOnlyApply3",
+                            m_idx.clone(),
+                            &target_fun_name,
+                            eff_arity,
+                            can_autoload
+                        );
+                    }
                     let expanded_args = expanded.clone();
                     for (i, arg) in expanded.into_iter().enumerate() {
                         if i >= process.x_regs.len() {
@@ -4971,11 +5053,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // but BIF-as-tail-call has nothing else to run in this
                     // function, so we tail_return! after the BIF). Mirrors the
                     // existing CallExtOnly BIF arm at line ~4157.
-                    let target_mod_name = m_idx.atom().as_str().to_owned();
-                    let target_fun_name = f_idx.atom().as_str().to_owned();
-                    if let Some(bif_ref) =
-                        bif_table.lookup(&target_mod_name, &target_fun_name, eff_arity)
-                    {
+                    if let Some(bif_ref) = static_bif_ref {
                         match bif_table.dispatch(bif_ref, &expanded_args) {
                             Ok(result) => {
                                 process.x_regs[0] = result;
@@ -5012,10 +5090,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             }
                             Err(exc) => raise_exc!(exc),
                         }
-                    } else if let Some(idx) = proc_ctx.as_ref().and_then(|ctx| {
-                        ctx.process_bif_table
-                            .lookup(&target_mod_name, &target_fun_name, eff_arity)
-                    }) {
+                    } else if let Some(idx) = process_bif_ref {
                         let ctx = proc_ctx.as_mut().expect("checked above");
                         match ctx.process_bif_table.dispatch(
                             idx,
@@ -5032,7 +5107,11 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         }
                     } else {
                         // Not a native BIF: tail-call dispatch into the user
-                        // module (swap cur_module; no new frame pushed).
+                        // module (swap cur_module; no new frame pushed). The
+                        // autoload check above guarantees the module is loaded
+                        // here; a `!dispatched` outcome means the module is
+                        // present but the export is missing -- OTP raises
+                        // `error:undef` (S1 parity with CallExt).
                         let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
                             if let Some(ref mt) = ctx.module_table {
                                 if let Some(target_mod) = mt.get(&m_idx) {
@@ -5063,13 +5142,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             false
                         };
                         if !dispatched {
-                            // OTP `erlang:apply/3` with a non-existent
-                            // `M:F/A` raises `error:undef`, not `badarg`
-                            // (`beam_emu.c::apply_3` ->
-                            // `apply_setup_error_handler` sets
-                            // `freason = EXC_UNDEF`). The previous `badarg`
-                            // here was a v0.1 placeholder that masked the
-                            // OTP-faithful undef outcome.
                             raise_exc!(Exception::undef_no_interner());
                         }
                     }
