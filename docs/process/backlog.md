@@ -96,6 +96,58 @@ schedule.
   both `ensure_loaded` and `load_file` would centralise the contract.
   Cosmetic refactor; do alongside any future code:* intercept addition.
 
+### Phase 3 iter 11: cross-module exception propagation (active blocker)
+
+The phase3 probe's apply returns normally but `is_running("kernel")`
+stays false. Iter 11 diagnostic instrumentation isolated the chain:
+
+1. `logger:internal_init_logger/0` calls `logger:set_handler_config(
+   simple, filters, ...)`.
+2. The set_config gen_server call validates the filters' formatter:
+   `logger_server:check_formatter/1` invokes `Mod:check_config/1` on
+   the formatter; that raises `error:undef` because DREAM doesn't
+   have `logger_formatter:check_config/1` (the OTP body is in
+   `logger_formatter.beam` -- autoload would work but the surface is
+   not yet wired into the BIF table or the formatter resolution).
+3. `check_formatter` catches the undef and throws `{callback_crashed,
+   {error, undef, []}}`; the handle_call body catches the throw and
+   returns `{error, {callback_crashed, ...}}` as the gen_server reply.
+4. `internal_init_logger`'s `case set_handler_config of ok -> ok;
+   {error, {not_found, simple}} -> ok end` has no clause for
+   `{error, {callback_crashed, ...}}` -> raises `case_clause` error.
+5. **The actual bug:** that `case_clause` error should propagate up
+   through `kernel:start/2` and be caught by `master_init`'s
+   `(catch apply(Mod, start, [Type, Args]))` -- but it isn't. The
+   master process dies with the error escaping as a process exit;
+   `boot/4`'s init_loop receives the EXIT, returns `{error, _}`, and
+   `application:ensure_all_started` propagates the error.
+
+Self-test inside `master_init` confirmed that try-catch *does* fire
+for errors raised in the master's own frame -- so DREAM's basic
+try-catch is fine. The bug is specifically in exception propagation
+across `apply/3`-dispatched cross-module call frames.
+
+Two fix axes (likely both needed):
+- **`apply/3` exception propagation.** Investigate the apply/3
+  intercept's frame push vs `raise_exception`'s
+  `crosses_apply_fun_barrier` check. The likely root cause is that
+  the iter-6 apply/3 frame push uses the regular ReturnFrame shape,
+  but some intermediate dispatch in the kernel:start chain pushes
+  an `APPLY_FUN_RETURN_SENTINEL` that confuses the depth check, and
+  the exception is dropped instead of being re-raised in the outer
+  loop.
+- **`logger_formatter:check_config/1` (downstream).** Wire it as a
+  native BIF (cheap stub returning `ok`) so the formatter
+  validation passes and `callback_crashed` doesn't arise in the
+  first place. This doesn't fix the underlying bug but lets
+  iter 11 reach the next surface.
+
+The smoke test at `crates/dreamvm/tests/phase3_otp_module_loadability.
+rs` pins the OTP modules DREAM expects to lower; add a `logger_formatter`
+entry once the BIF lands. The iter-11 reproduction lives in
+`crates/dreamvm/tests/phase3_otp_boot.rs` -- it stays `#[ignore]`d
+until both fixes land.
+
 ### Architecture follow-ups (carried from plan.md *Recent discoveries*)
 
 - **`dreamvm-term::float_fmt` retirement is blocked by a layer cycle.**
@@ -166,8 +218,58 @@ Carried from plan.md; off the v0.5 boot critical path.
 
 ## Known bugs (latent)
 
-(none currently named -- the surface-during-session bugs the design
-pass found were fixed in the same pass)
+- **`spawn_opt(F, O)` with `fun_arity != 0` raises `badarg` at the
+  parent.** OTP semantics: the spawn succeeds (returns the pid) and
+  the child crashes with `{badarity, {F, []}}` when its first action
+  -- `apply(F, [])` -- mismatches the fun's arity. The
+  observable difference is whether the caller sees an exception or
+  not. The current native BIF rejects `fun_arity != 0` synchronously
+  for simplicity; matching OTP needs either a `SpawnIntent::Fun`
+  variant (closure-body spawn) or encoding the spawn as
+  `erlang:apply/2` MFA with `[F, []]` as args and relying on the
+  apply/2 intercept at the child's entry. In practice no
+  Phoenix/LiveView code spawns a fun with non-zero arity via
+  `spawn_opt/2`; the divergence is a paper cut, not a blocker.
+  Triggered when an OTP behaviour we don't yet exercise uses this
+  shape, or before the v0.5 close-out smoke runs against
+  third-party libraries.
+
+- **`erlang:apply/3` inside `apply_fun`-spawned dispatch loops cannot
+  cross-dispatch into user modules.** The iter-6 apply/3 intercept's
+  "no `proc_ctx`" path (the recursive `dispatch_loop` spawned by
+  `apply_fun`) handles BIF-table dispatch but falls back to
+  `process.module_table` for user-module dispatch. A closure body
+  that calls `apply(M, F, [...])` for a module M other than its own
+  defining module would dead-end with `badarg`. Latent because no
+  closure body in the boot path does cross-module apply via apply/3
+  -- but the moment one does, it's a silent gap. Fix is to thread
+  the cross-module dispatch path the same way the closure's defining
+  module is.
+
+- **`#[bif]` macro requires hand-written registry entries in
+  `dispatch.rs`.** Every BIF is added in two places (the `#[bif]`
+  annotation generates the `_inner` function; the registry entry in
+  `dispatch.rs` wires it into `BIF_REGISTRY`). A
+  `distributed_slice` / `inventory` crate would let the `#[bif]`
+  macro emit the registry entry inline. Tooling refactor that gets
+  more attractive as the BIF count grows; not urgent at v0.5.
+
+- **`erlang.beam` from OTP 28 cannot be IR-lowered** (uses
+  `bs_get_binary2`, an older binary-match opcode the DREAM lowerer
+  doesn't handle; modern OTP modules emit `bs_match` instead, which
+  IS supported). For v0.5 this is fine: every `erlang:*` BIF DREAM
+  needs is a native BIF that short-circuits before the autoload
+  would have run, and the few `erlang.erl` Erlang-body wrappers
+  (spawn_opt/2, etc.) we have native equivalents for. Trigger to
+  fix: Phase 4 / Elixir boot hits an `erlang.erl` wrapper we
+  haven't implemented natively, OR the `bs_get_binary2` opcode set
+  surfaces in another module on the boot critical path. Pinned by
+  the smoke test at `crates/dreamvm/tests/phase3_otp_module_loadability.
+  rs` (the smoke test fails loudly if erlang.beam suddenly starts
+  loading or fails with a different reason). The full fix is the
+  pre-OTP-26 binary-match opcode family
+  (`bs_get_binary2`/`bs_get_integer2`/`bs_skip_bits2`); the new
+  `bs_match` family already lands them in combined form.
 
 ## Per-crate deferrals (survey pointers; detail in each scope doc)
 

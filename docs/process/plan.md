@@ -96,29 +96,43 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 11 -- application_controller doesn't flip kernel to
-`running` after `kernel:start/2` returns `{ok, Pid}`.** With iter 10's
-`os:system_time/0,1` + `os:perf_counter/0,1` landed, the kernel apply
-returns normally end-to-end -- no more "run queue drained" stall, no
-more `undef` along the boot path. But the probe still trips on its
-tail assertion: `ctrl.is_running("kernel")` returns false. This is the
-seam issue iter 8 named.
+**Phase 3 iteration 11 -- cross-module exception propagation +
+`logger_formatter:check_config/1`.** Diagnostic instrumentation
+established the actual chain blocking the kernel boot:
+`logger:set_handler_config/3`'s gen_server call validates the
+formatter via `logger_server:check_formatter/1`, which calls
+`Mod:check_config/1` on the formatter -- raises `error:undef`
+because DREAM has no `logger_formatter:check_config/1`. That
+becomes `{error, {callback_crashed, ...}}` on the gen_server reply;
+`internal_init_logger`'s case on that value has no match and raises
+`case_clause`. **The case_clause error should propagate to
+`master_init`'s `(catch apply(Mod, start, [...]))` but does not** --
+master dies with the error escaping as a process exit. A self-test
+inside master_init (a local `error(...)` + `catch error:R`) confirmed
+the basic try-catch path works, so the bug is specifically in
+exception propagation across `apply/3`-dispatched cross-module frames.
 
-`application:ensure_all_started(kernel)` returns successfully, which
-means the AC intercept's `start_application/2` flow ran:
-`start_application` returns `Redirect` to `dreamvm_app_master:boot/4`,
-boot/4 runs `kernel:start(normal, [])`, gets back `{ok, KernelSupPid}`,
-then is supposed to call `application_controller:register_started/4`
-(handled by `handle_register_started` -> `ctrl.record_started`). One of
-those steps is silently failing -- either the redirect isn't returning
-to a code path that calls register_started, or register_started is
-being called with a shape the dispatcher rejects.
+Detail and reproduction notes are in `backlog.md` *Phase 3 iter 11*.
 
-**Definition of done:** `ctrl.is_running("kernel")` returns true after
-the probe's apply succeeds, and the embedded `dreamvm_app_master.beam`
-unambiguously routes `{ok, SupPid}` through `register_started/4` on
-success. Once green, drop `#[ignore]` on the probe in the same commit
-and Phase 3 joins the regular gate.
+**Two fix axes (likely both needed):**
+
+1. **`apply/3` exception propagation.** Investigate the apply/3
+   intercept's frame push vs `raise_exception`'s
+   `crosses_apply_fun_barrier` check. Likely an
+   `APPLY_FUN_RETURN_SENTINEL` pushed somewhere in the kernel:start
+   descent confuses the depth check; the exception gets returned
+   from one inner dispatch_loop but the outer loop drops it instead
+   of re-raising into the catch frame.
+2. **`logger_formatter:check_config/1`** as a native BIF stub
+   (`-> ok`). Wires the formatter validation past the immediate
+   `callback_crashed`. Doesn't address the underlying bug but lets
+   iter 11 reach the next surface.
+
+**Definition of done:** `ctrl.is_running("kernel")` returns true and
+the new smoke test
+(`crates/dreamvm/tests/phase3_otp_module_loadability.rs`) gets a
+`logger_formatter` entry. Once green, drop `#[ignore]` on the probe
+in the same commit and Phase 3 joins the regular gate.
 
 ## Last completed
 
@@ -212,10 +226,10 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- the Phase 3 design pass routed prior discoveries to
-`backlog.md` *Architecture follow-ups* and `backlog.md` *Phase 3
-design-pass follow-ups*; see the *Update protocol* note above on the
-loop's expected state for this section.)
+(empty -- iter 11 diagnostic findings routed to `backlog.md` *Phase 3
+iter 11* and *Known bugs (latent)*; the new smoke test
+`phase3_otp_module_loadability.rs` is the durable artefact of the
+session.)
 
 ## Open questions
 
