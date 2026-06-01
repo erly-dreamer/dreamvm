@@ -1659,6 +1659,101 @@ fn bif_process_info(
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_function`.
         Ok(Term(Repr::Tuple(vec![key, cached_atom!("undefined")])))
+    } else if is_atom_named(&key, "dictionary") {
+        // OTP: `process_info(Pid, dictionary)` returns
+        // `{dictionary, [{Key, Value}, ...]}` of the process dictionary.
+        // The pdict lives on the interp's `ProcessImpl`, NOT on the
+        // dreamvm-process `Process` reachable from here. Cross-process
+        // pdict reads aren't exposed at v0.5 -- proc_lib's crash report
+        // path (via `my_info_1/3`) is the first real consumer, and it
+        // uses the value via `cleaned_dict/1` which tolerates `[]`
+        // (the empty proper list is a valid pdict snapshot for a
+        // process whose dictionary is empty or unreachable).
+        // OTP source: `erts/emulator/beam/erl_bif_info.c` ERTS_PI_IX_DICTIONARY.
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+    } else if is_atom_named(&key, "heap_size") {
+        // OTP: `{heap_size, N}` -- N is the number of WORDS allocated to
+        // the young heap. DREAM's `ProcessHeap` does not yet expose a
+        // word-level allocator the way OTP's `Eterm`-based heap does;
+        // we model this as 0 for v0.5 (the value is consumed by crash
+        // report formatters as opaque integer metadata, not as a
+        // control-flow signal).
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(0))])))
+    } else if is_atom_named(&key, "stack_size") {
+        // OTP: `{stack_size, N}` -- words allocated to the call/y-register
+        // stack (the BEAM emulator's "E" pointer space). Same opaque-
+        // metadata role as heap_size for v0.5; return 0.
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(0))])))
+    } else if is_atom_named(&key, "reductions") {
+        // OTP: `{reductions, N}` -- total reductions consumed since
+        // spawn. DREAM tracks the in-slot countdown (`fcalls`) but not
+        // a running total at v0.5; the BIF table doesn't have access
+        // to the interp-layer counters either. Return 0 as opaque
+        // metadata; crash report formatters consume it as an integer.
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(0))])))
+    } else if let Repr::Cons(_) | Repr::Nil = &key.0 {
+        // List-of-keys form: `process_info(Pid, [K1, K2, ...])` returns
+        // `[{K1, V1}, {K2, V2}, ...]`. Iterate over the proper list,
+        // dispatch each key via a recursive call, and accumulate.
+        // OTP source: `erts/emulator/beam/erl_bif_info.c` `process_info_2`
+        // -- the list form is the same per-key dispatch as the atom form,
+        // wrapped in list iteration.
+        //
+        // Used by `proc_lib:my_info_1/3` for crash reports and by
+        // `gen_server`/`gen_statem` introspection -- both pass a list
+        // of keys and pattern-match on the returned `{Key, Value}` tuples.
+        let mut result = Vec::new();
+        let mut cur = &key;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(pair) => {
+                    let inner_key = pair.0.clone();
+                    // Re-dispatch via a recursive BIF call. Reuse the same
+                    // borrow chain by inlining a re-entry: the inner key
+                    // MUST be a single atom (the list-form is one level
+                    // deep; nested lists are badarg per OTP).
+                    if !matches!(inner_key.0, Repr::Atom(_)) {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    // Build the sub-call's args and dispatch by atom name.
+                    // We can't recurse directly through the BIF macro
+                    // wrapper here, so call the inner body via the same
+                    // pid_term + key. The outer table borrow stays valid.
+                    let inner_key_for_wrap = inner_key.clone();
+                    let single =
+                        bif_process_info_inner(_caller, pid_term.clone(), inner_key, table)?;
+                    // OTP `ERTS_PI_FLAG_ALWAYS_WRAP`: when the LIST form
+                    // is used, every entry is a `{Key, Value}` tuple even
+                    // when the single-key form would have returned a bare
+                    // `[]` absence sentinel (e.g. registered_name on an
+                    // unregistered process). proc_lib's `my_info_1/3`
+                    // immediately follows with `lists:keyfind(K, 1, PInfo)`,
+                    // which raises badarg when PInfo contains a non-tuple
+                    // element -- ALWAYS wrapping here is what keeps the
+                    // crash-report pipeline alive (without this, the
+                    // first `[]` entry crashes keyfind and gets caught by
+                    // `get_process_info`'s `catch`, returning `undefined`
+                    // (an atom), which then crashes the OUTER keyfind in
+                    // my_info_1 with badarg). OTP source:
+                    // `erl_bif_info.c:1274` `process_info_bif(..., always_wrap
+                    // = !is_atom(opt))`.
+                    let wrapped = match &single.0 {
+                        Repr::Tuple(_) => single,
+                        _ => Term(Repr::Tuple(vec![inner_key_for_wrap, single])),
+                    };
+                    result.push(wrapped);
+                    cur = &pair.1;
+                }
+                _ => return Err(Exception::badarg_no_interner()),
+            }
+        }
+        // Build the proper Erlang list.
+        let mut list = Term(Repr::Nil);
+        for entry in result.into_iter().rev() {
+            list = Term(Repr::Cons(Box::new((entry, list))));
+        }
+        Ok(list)
     } else {
         // Unknown key: raise badarg per OTP semantics.
         Err(Exception::badarg_no_interner())
@@ -4061,6 +4156,121 @@ mod tests {
         } else {
             panic!("process_info must return a tuple");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:process_info/2 -- list-of-keys form (iter 40).
+    // -----------------------------------------------------------------------
+
+    /// `proc_lib:my_info_1/3`'s crash-report pipeline calls
+    /// `process_info(self(), [registered_name, dictionary, ...])` with a
+    /// LIST of keys -- the form OTP returns `[{Key, Value}, ...]` from. The
+    /// pre-iter-40 BIF only matched single-atom keys; a list-shaped key
+    /// fell through every `is_atom_named` arm and raised `badarg`, which
+    /// `get_process_info`'s `catch` swallowed as `undefined`, which then
+    /// raised `badarg` again at the immediately-following `lists:keyfind/3`.
+    /// This pins the list form to keep my_info_1's chain alive.
+    #[test]
+    fn process_info_list_of_keys_returns_per_key_tuples_in_order() {
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let caller = make_pid();
+        let a_term = Term(Repr::Pid(Pid::new(a_erl.clone())));
+
+        // Build the same key list proc_lib uses.
+        let keys_atoms = [
+            "registered_name",
+            "dictionary",
+            "message_queue_len",
+            "links",
+            "trap_exit",
+            "status",
+            "heap_size",
+            "stack_size",
+            "reductions",
+        ];
+        let mk_atom =
+            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("ascii atom"));
+        let mut keys = Term(Repr::Nil);
+        for name in keys_atoms.iter().rev() {
+            keys = Term(Repr::Cons(Box::new((mk_atom(name), keys))));
+        }
+
+        let result =
+            bif_process_info_inner(&caller, a_term, keys, &mut pt).expect("must not badarg");
+
+        // Result MUST be a proper list of {Key, Value} tuples in input order.
+        let entries: Vec<Term> = {
+            let mut out = Vec::new();
+            let mut cur = result.clone();
+            loop {
+                match cur.0 {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (head, tail) = *cell;
+                        out.push(head);
+                        cur = tail;
+                    }
+                    other => panic!("expected proper list, got {other:?}"),
+                }
+            }
+            out
+        };
+        assert_eq!(
+            entries.len(),
+            keys_atoms.len(),
+            "one entry per requested key"
+        );
+        for (i, entry) in entries.iter().enumerate() {
+            // OTP's list-form returns the same per-key shape as the
+            // single-key form: a `{Key, Value}` tuple for resolved keys,
+            // OR a bare `[]` for the "process has no registered name yet"
+            // case (and similar absence sentinels). proc_lib downstream
+            // uses `lists:keyfind(Key, 1, PInfo)` which simply returns
+            // `false` for `[]` entries, so both shapes round-trip
+            // through the crash-report pipeline.
+            match &entry.0 {
+                Repr::Tuple(elems) => {
+                    assert_eq!(elems.len(), 2, "tuple entries are {{Key, Value}}");
+                    assert!(
+                        is_atom_named(&elems[0], keys_atoms[i]),
+                        "entry {i} key must be {} (got {:?})",
+                        keys_atoms[i],
+                        elems[0]
+                    );
+                }
+                Repr::Nil => {
+                    // Bare `[]` is the OTP absence sentinel (e.g.
+                    // registered_name for an unregistered process).
+                }
+                other => panic!("entry {i} must be tuple or [], got {other:?}"),
+            }
+        }
+    }
+
+    /// A list with a non-atom element must raise badarg -- OTP does not
+    /// recurse into nested lists or accept arbitrary keys.
+    #[test]
+    fn process_info_list_with_non_atom_element_is_badarg() {
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let caller = make_pid();
+        let a_term = Term(Repr::Pid(Pid::new(a_erl.clone())));
+
+        // [registered_name, 42] -- 42 is not a valid key.
+        let reg_name =
+            Term::atom(erly_symbols::Atom::from_utf8(b"registered_name").expect("ascii atom"));
+        let bad_keys = Term(Repr::Cons(Box::new((
+            reg_name,
+            Term(Repr::Cons(Box::new((Term::from(42i64), Term(Repr::Nil))))),
+        ))));
+
+        let err = bif_process_info_inner(&caller, a_term, bad_keys, &mut pt)
+            .expect_err("non-atom inner key must badarg");
+        assert!(
+            format!("{err:?}").contains("badarg"),
+            "expected badarg, got {err:?}"
+        );
     }
 
     // -----------------------------------------------------------------------
