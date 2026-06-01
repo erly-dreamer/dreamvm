@@ -7153,6 +7153,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
+        // Iter 43: pdict BIFs need process access; the BifTable stubs
+        // (which return `undefined` regardless of inputs) cannot mutate
+        // the per-process dictionary. The CallExt / CallExtOnly arms
+        // already route them through `self.process.pdict_*`; route the
+        // Bif2 path the same way. The OTP bytecode emits `bif` ops for
+        // these (see `bif.tab`: `bif erlang:put/2`), so proc_lib's
+        // `init_p` setting `$ancestors` via `put('$ancestors', X)`
+        // lands here, not in CallExt — pre-fix, the result was a
+        // silent no-op and the badmatch in `init_ack/1` surfaced as
+        // the kernel on_load child crash.
+        if let Some(result) = self.try_pdict_bif_2(*bif, &av, &bv) {
+            store_register(*dst, result, self.process)?;
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
         match self.bif_table.dispatch(*bif, &[av, bv]) {
             Ok(result) => {
                 store_register(*dst, result, self.process)?;
@@ -7180,6 +7195,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let av = eval_operand(a, self.process)?;
+        // Iter 43: pdict BIFs need process access — see op_bif2 for the
+        // full rationale. Route get/1, erase/1, get_keys/1 through the
+        // process pdict instead of the BifTable stub.
+        if let Some(result) = self.try_pdict_bif_1(*bif, &av) {
+            store_register(*dst, result, self.process)?;
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
         match self.bif_table.dispatch(*bif, &[av]) {
             Ok(result) => {
                 store_register(*dst, result, self.process)?;
@@ -7193,6 +7216,53 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
         Ok(DispatchStep::Continue)
+    }
+
+    /// Route a `Bif0` opcode dispatching the zero-arg pdict BIFs
+    /// (`erlang:get/0`, `erlang:erase/0`, `erlang:get_keys/0`) through
+    /// `self.process.pdict_*` instead of the BifTable stubs (which
+    /// return `undefined` without observing or mutating per-process
+    /// state). Returns `Some(result)` if the call was a pdict BIF and
+    /// has been handled; `None` to fall through to the regular BIF
+    /// table. Iter 43.
+    fn try_pdict_bif_0(&mut self, mod_name: &str, fun_name: &str) -> Option<Term> {
+        if mod_name != "erlang" {
+            return None;
+        }
+        match fun_name {
+            "get" => Some(self.process.pdict_to_list()),
+            "erase" => Some(self.process.pdict_erase_all()),
+            "get_keys" => Some(self.process.pdict_keys()),
+            _ => None,
+        }
+    }
+
+    /// Route a `Bif1` opcode dispatching the one-arg pdict BIFs
+    /// (`erlang:get/1`, `erlang:erase/1`, `erlang:get_keys/1`) through
+    /// `self.process.pdict_*`. See `try_pdict_bif_0` for context.
+    /// Iter 43.
+    fn try_pdict_bif_1(&mut self, bif: BifRef, arg: &Term) -> Option<Term> {
+        let entry = self.bif_table.entry_view(bif)?;
+        if entry.module != "erlang" {
+            return None;
+        }
+        match entry.function {
+            "get" => Some(self.process.pdict_get(arg)),
+            "erase" => Some(self.process.pdict_erase(arg)),
+            "get_keys" => Some(self.process.pdict_keys_for_value(arg)),
+            _ => None,
+        }
+    }
+
+    /// Route a `Bif2` opcode dispatching `erlang:put/2` through
+    /// `self.process.pdict_put`. See `try_pdict_bif_0` for context.
+    /// Iter 43.
+    fn try_pdict_bif_2(&mut self, bif: BifRef, key: &Term, val: &Term) -> Option<Term> {
+        let entry = self.bif_table.entry_view(bif)?;
+        if entry.module != "erlang" || entry.function != "put" {
+            return None;
+        }
+        Some(self.process.pdict_put(key.clone(), val.clone()))
     }
 
     /// Float-arithmetic family (v0.5 A3).
@@ -7370,6 +7440,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let module_name = dest.module.atom().as_str();
         let func_name = dest.function.atom().as_str();
+        // Iter 43: route the zero-arg pdict BIFs through the process
+        // pdict (see op_bif2 for the full rationale).
+        if let Some(result) = self.try_pdict_bif_0(module_name, func_name) {
+            store_register(*dst, result, self.process)?;
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
         // Try pure BIF table first.
         if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, 0) {
             let result = self
