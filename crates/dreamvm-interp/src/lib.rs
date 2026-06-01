@@ -8063,6 +8063,15 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // bs_init_writable -- replace X(0) with an empty binary. The size
+            // hint X(0) previously held is discarded; DREAM's immutable binary
+            // representation can't use it.
+            // ------------------------------------------------------------------
+            Instruction::BsInitWritable => {
+                dispatch::binary::init_writable(process)?;
+            }
+
+            // ------------------------------------------------------------------
             // G1 type-test extensions
             // ------------------------------------------------------------------
 
@@ -14086,6 +14095,80 @@ mod tests {
             matches!(result, Err(InterpError::UnsupportedInstruction { .. })),
             "bs_set_position with negative pos must return UnsupportedInstruction; got {result:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // bs_init_writable -- X(0) must come back as an empty binary regardless
+    // of what the size hint was. DREAM's binary representation is immutable;
+    // the writable-binary optimisation collapses into copy-on-append so the
+    // size hint is intentionally ignored.
+    // -----------------------------------------------------------------------
+
+    fn bs_init_writable_module() -> DreamModule {
+        use dreamvm_ir::Label;
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::BsInitWritable,
+            Instruction::Return,
+        ];
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("bs_init_writable_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        DreamModule {
+            name,
+            functions: Vec::new(),
+            instructions,
+            label_offsets,
+        }
+    }
+
+    #[test]
+    fn bs_init_writable_replaces_x0_with_empty_binary() {
+        let module = bs_init_writable_module();
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        // X(0) carries an arbitrary size hint -- the implementation must
+        // overwrite it with an empty binary regardless of the value.
+        process.x_regs[0] = Term::from(1024i64);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_init_writable run failed: {result:?}");
+        assert_eq!(
+            process.x_regs[0],
+            Term::binary(Vec::new()),
+            "X(0) must be an empty binary after bs_init_writable"
+        );
+    }
+
+    #[test]
+    fn bs_init_writable_accepts_negative_or_non_int_size_hint() {
+        // C BEAM falls back to a 1024-byte default when the size is non-small
+        // or negative (`erl_bits.c:2007`); the visible result is still an
+        // empty binary. Pin that DREAM matches the visible outcome rather
+        // than crashing on non-integer / negative inputs.
+        let module = bs_init_writable_module();
+        let bif_table = BifTable::new();
+
+        for hint in [
+            Term::from(-1i64),
+            Term::from(0i64),
+            Term::binary(b"not-an-int".to_vec()),
+        ] {
+            let mut process = make_process();
+            process.x_regs[0] = hint.clone();
+            process.ip = 0;
+            let result = run(&mut process, &module, &bif_table, None);
+            assert!(
+                result.is_ok(),
+                "bs_init_writable must accept size hint {hint:?}; got {result:?}"
+            );
+            assert_eq!(
+                process.x_regs[0],
+                Term::binary(Vec::new()),
+                "X(0) must be empty binary after bs_init_writable (hint {hint:?})"
+            );
+        }
     }
 
     #[test]

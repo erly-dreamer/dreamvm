@@ -418,6 +418,24 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_init_writable` -- replace X(0) with a fresh empty binary.
+///
+/// In C BEAM this allocates a refc binary marked `BIN_FLAG_WRITABLE` whose
+/// `orig_size` is rounded up from the size hint in X(0); the buffer is then
+/// destructively appended into by later `bs_create_bin` segments tagged
+/// `append_string_to_writable` (`erl_bits.c:2007`). DREAM's `Repr::Binary`
+/// is immutable, so the writable optimisation collapses into copy-on-append.
+/// The observable BEAM semantics still match: X(0) becomes an empty binary,
+/// and the bs_create_bin path that consumes it builds the appended result
+/// from `Append { value }` segments by copying.
+pub(crate) fn init_writable<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+) -> Result<(), InterpError> {
+    store_register(Register::X(0), Term::binary(Vec::new()), process)?;
+    process.ip += 1;
+    Ok(())
+}
+
 /// Append one construction segment to `builder`.
 ///
 /// Returns `Ok(None)` on success, `Ok(Some(err))` on a BEAM-level build

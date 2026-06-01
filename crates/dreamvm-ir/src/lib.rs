@@ -1239,6 +1239,28 @@ pub enum Instruction {
         segments: Vec<BsConstructSegment>,
     },
 
+    /// `bs_init_writable` -- initialise a writable binary in X(0).
+    ///
+    /// Zero-operand opcode. On entry X(0) holds the desired initial capacity
+    /// (a small integer); on return X(0) holds a fresh, empty binary. The
+    /// surrounding code is shaped as `move Size, X(0); bs_init_writable;
+    /// move X(0), Dst` -- the size is consumed and the result lands in X(0)
+    /// so the next `move` can place it in the real destination register
+    /// (`beam_ssa_codegen.erl:2368` `cg_instr(bs_init_writable, Args, Dst)`).
+    ///
+    /// In C BEAM this allocates a refc binary with an `apparent_size` of 0
+    /// and `orig_size` rounded up from `Size`, marked `BIN_FLAG_WRITABLE` so
+    /// subsequent `bs_create_bin` segments with `append_string_to_writable`
+    /// can mutate the same buffer (`erl_bits.c:2007` `erts_bs_init_writable`).
+    /// DREAM's binary representation is immutable (`Repr::Binary(Vec<u8>)`),
+    /// so the size hint cannot accelerate later appends; the writable-binary
+    /// optimisation collapses into a copy-on-append. The visible BEAM
+    /// semantics still match: X(0) becomes an empty binary on return.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1321` (`bs_init_writable`)
+    /// and `erts/emulator/beam/emu/bs_instrs.tab:285` (the emulator body).
+    BsInitWritable,
+
     // -----------------------------------------------------------------------
     // v0.5 A3: float-arithmetic opcode family
     //

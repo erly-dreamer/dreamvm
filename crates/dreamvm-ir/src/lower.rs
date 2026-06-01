@@ -1734,6 +1734,21 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_init_writable/0 -- initialise a writable binary in X(0).
+        //
+        // Zero-arity opcode; the size source and destination wrapper moves
+        // are emitted by the compiler around it (see the Instruction docs).
+        // The IR variant carries no operands -- the interpreter overwrites
+        // X(0) with an empty binary directly.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1321`.
+        // ------------------------------------------------------------------
+        "bs_init_writable" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::BsInitWritable);
+        }
+
+        // ------------------------------------------------------------------
         // G1 opcodes: type-test extensions needed by OTP stdlib modules.
         // ------------------------------------------------------------------
 

@@ -1999,3 +1999,81 @@ fn fmove_with_two_fregs_is_rejected() {
     let err = lower(&module, &lowerer, &make_bif_table()).expect_err("two-FR fmove must fail");
     assert!(matches!(err, IrError::OperandMismatch { .. }));
 }
+
+// ---------------------------------------------------------------------------
+// bs_init_writable/0 -- zero-arity init for the writable-binary path. The
+// opcode in `.beam` carries no operands; the IR variant likewise carries no
+// fields. Pinning the wire shape here guards against accidentally landing a
+// non-zero arity arm (the OTP genop arity is 0, opcode 133).
+// ---------------------------------------------------------------------------
+#[test]
+fn bs_init_writable_lowers_to_zero_operand_variant() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        0,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(0),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(opcode("bs_init_writable", 133, 0), vec![]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .any(|i| matches!(i, Instruction::BsInitWritable));
+    assert!(found, "BsInitWritable not emitted: {:?}", dm.instructions);
+}
+
+#[test]
+fn bs_init_writable_rejects_extra_operand() {
+    // A miscompiled bs_init_writable carrying an operand must be rejected --
+    // the genop arity is zero. Catch the regression at lowering time.
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        0,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(0),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_init_writable", 133, 0),
+                vec![DisasmOperand::U(7)],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let err =
+        lower(&module, &lowerer, &make_bif_table()).expect_err("extra operand must be rejected");
+    assert!(matches!(err, IrError::OperandMismatch { .. }));
+}
