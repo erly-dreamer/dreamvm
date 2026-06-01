@@ -96,57 +96,41 @@ schedule.
   both `ensure_loaded` and `load_file` would centralise the contract.
   Cosmetic refactor; do alongside any future code:* intercept addition.
 
-### Phase 3 iter 11: cross-module exception propagation (active blocker)
+### Phase 3 iter 11 root cause (closed)
 
-The phase3 probe's apply returns normally but `is_running("kernel")`
-stays false. Iter 11 diagnostic instrumentation isolated the chain:
+The iter-11 kernel-boot blocker turned out to be **two distinct bugs**
+combined, both now fixed:
 
-1. `logger:internal_init_logger/0` calls `logger:set_handler_config(
-   simple, filters, ...)`.
-2. The set_config gen_server call validates the filters' formatter:
-   `logger_server:check_formatter/1` invokes `Mod:check_config/1` on
-   the formatter; that raises `error:undef` because DREAM doesn't
-   have `logger_formatter:check_config/1` (the OTP body is in
-   `logger_formatter.beam` -- autoload would work but the surface is
-   not yet wired into the BIF table or the formatter resolution).
-3. `check_formatter` catches the undef and throws `{callback_crashed,
-   {error, undef, []}}`; the handle_call body catches the throw and
-   returns `{error, {callback_crashed, ...}}` as the gen_server reply.
-4. `internal_init_logger`'s `case set_handler_config of ok -> ok;
-   {error, {not_found, simple}} -> ok end` has no clause for
-   `{error, {callback_crashed, ...}}` -> raises `case_clause` error.
-5. **The actual bug:** that `case_clause` error should propagate up
-   through `kernel:start/2` and be caught by `master_init`'s
-   `(catch apply(Mod, start, [Type, Args]))` -- but it isn't. The
-   master process dies with the error escaping as a process exit;
-   `boot/4`'s init_loop receives the EXIT, returns `{error, _}`, and
-   `application:ensure_all_started` propagates the error.
+1. **catch-stack double-pop (the real one).** `raise_exception` popped
+   the catch frame when routing to a handler, *and* the handler's
+   `TryCase` opcode popped it again. This silently removed the *outer*
+   catch frame whenever an inner catch re-raised due to a class
+   mismatch -- which is exactly the kernel boot's shape
+   (`logger:internal_init_logger`'s `catch throw:R` running on an
+   error-class case_clause: the inner catch's re-raise lost
+   `master_init`'s outer frame). OTP's `beam_common.c::handle_error`
+   does NOT decrement `c_p->catches`; only `try_case` does. DREAM now
+   mirrors via `.last().cloned()` in `raise_exception`.
+   Reproduction at `crates/dreamvm/tests/cross_module_try_apply.rs`
+   (`*_nested_throw_only` cases).
 
-Self-test inside `master_init` confirmed that try-catch *does* fire
-for errors raised in the master's own frame -- so DREAM's basic
-try-catch is fine. The bug is specifically in exception propagation
-across `apply/3`-dispatched cross-module call frames.
+2. **`logger_formatter:check_config/1` undef.** The downstream symptom
+   that triggered the case_clause in the first place. Native BIF stub
+   returning `ok` (DREAM's tracing-bridge backend bypasses the OTP
+   formatter pipeline, so config validation is a no-op for us).
 
-Two fix axes (likely both needed):
-- **`apply/3` exception propagation.** Investigate the apply/3
-  intercept's frame push vs `raise_exception`'s
-  `crosses_apply_fun_barrier` check. The likely root cause is that
-  the iter-6 apply/3 frame push uses the regular ReturnFrame shape,
-  but some intermediate dispatch in the kernel:start chain pushes
-  an `APPLY_FUN_RETURN_SENTINEL` that confuses the depth check, and
-  the exception is dropped instead of being re-raised in the outer
-  loop.
-- **`logger_formatter:check_config/1` (downstream).** Wire it as a
-  native BIF (cheap stub returning `ok`) so the formatter
-  validation passes and `callback_crashed` doesn't arise in the
-  first place. This doesn't fix the underlying bug but lets
-  iter 11 reach the next surface.
+3. **`apply/3` no-proc_ctx fallback regression** (caught by writing
+   the iter-11 reproduction). Iter 6 introduced an autoload check that
+   only consulted `proc_ctx.module_table`; Vm::call / fun-body
+   dispatch (which run without a proc_ctx) saw target_module_present
+   = false and raised a phantom undef instead of dispatching. Fixed
+   by mirroring CallExt's two-source lookup (`process.module_table`
+   as the fallback).
 
-The smoke test at `crates/dreamvm/tests/phase3_otp_module_loadability.
-rs` pins the OTP modules DREAM expects to lower; add a `logger_formatter`
-entry once the BIF lands. The iter-11 reproduction lives in
-`crates/dreamvm/tests/phase3_otp_boot.rs` -- it stays `#[ignore]`d
-until both fixes land.
+The probe still fails after these three landings -- a different
+surface (probably `os:internal_init_cmd_shell/0` or further BIF gaps
+inside `init_kernel_handlers`). The catch-stack work doesn't close
+iter 11; it unblocks it. Subsequent iterations name the next gap.
 
 ### Architecture follow-ups (carried from plan.md *Recent discoveries*)
 

@@ -96,62 +96,66 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 11 -- cross-module exception propagation +
-`logger_formatter:check_config/1`.** Diagnostic instrumentation
-established the actual chain blocking the kernel boot:
-`logger:set_handler_config/3`'s gen_server call validates the
-formatter via `logger_server:check_formatter/1`, which calls
-`Mod:check_config/1` on the formatter -- raises `error:undef`
-because DREAM has no `logger_formatter:check_config/1`. That
-becomes `{error, {callback_crashed, ...}}` on the gen_server reply;
-`internal_init_logger`'s case on that value has no match and raises
-`case_clause`. **The case_clause error should propagate to
-`master_init`'s `(catch apply(Mod, start, [...]))` but does not** --
-master dies with the error escaping as a process exit. A self-test
-inside master_init (a local `error(...)` + `catch error:R`) confirmed
-the basic try-catch path works, so the bug is specifically in
-exception propagation across `apply/3`-dispatched cross-module frames.
+**Phase 3 iteration 12 -- next surface in `init_kernel_handlers` /
+`os:internal_init_cmd_shell` chain.** Iter 11 closed with three
+landings:
 
-Detail and reproduction notes are in `backlog.md` *Phase 3 iter 11*.
+- **Catch-stack double-pop fix** (`raise_exception` leaves the catch
+  frame in place; only `TryCase` decrements). The real iter-11 root
+  cause -- nested try-catch with a class mismatch silently lost the
+  outer catch frame, so master_init's `(catch apply(...))` never
+  fired even though local try-catch worked.
+- **`logger_formatter:check_config/1` BIF stub** (returns `ok`,
+  satisfies `logger_server:check_formatter`'s callback validation).
+- **`apply/3` honours `process.module_table` fallback** (Vm::call
+  and fun-body dispatch paths see modules loaded before dispatch
+  started). Caught by the iter-11 reproduction; a real
+  no-proc_ctx-cross-module-apply regression from iter 6.
 
-**Two fix axes (likely both needed):**
+With those landed, the kernel apply still doesn't mark
+`is_running("kernel") = true`. The new surface: after the four
+`logger:set_primary_config/2` calls and the `os:system_time/1` log
+emission, the trace shows `logger_backend:log_allowed/3 ->
+autoload` then `erlang:exit/1 -> bif` -- something is calling
+`exit(_)` during init_kernel_handlers / log emission. Likely
+candidates: `os:internal_init_cmd_shell/0` (next kernel:start step;
+not yet a BIF, autoloads os.beam which is OK, body calls
+`os:type/0` which IS a BIF and the persistent_term:put internal
+calls), OR a logger backend path that exit-throws when the
+configured handler is absent.
 
-1. **`apply/3` exception propagation.** Investigate the apply/3
-   intercept's frame push vs `raise_exception`'s
-   `crosses_apply_fun_barrier` check. Likely an
-   `APPLY_FUN_RETURN_SENTINEL` pushed somewhere in the kernel:start
-   descent confuses the depth check; the exception gets returned
-   from one inner dispatch_loop but the outer loop drops it instead
-   of re-raising into the catch frame.
-2. **`logger_formatter:check_config/1`** as a native BIF stub
-   (`-> ok`). Wires the formatter validation past the immediate
-   `callback_crashed`. Doesn't address the underlying bug but lets
-   iter 11 reach the next surface.
-
-**Definition of done:** `ctrl.is_running("kernel")` returns true and
-the new smoke test
-(`crates/dreamvm/tests/phase3_otp_module_loadability.rs`) gets a
-`logger_formatter` entry. Once green, drop `#[ignore]` on the probe
-in the same commit and Phase 3 joins the regular gate.
+**Definition of done:** the trace shows
+`os:internal_init_cmd_shell` reaching its `persistent_term:put`
+end OR the next BIF gap is named. When `is_running("kernel")`
+flips green, drop `#[ignore]` on the probe in the same commit and
+Phase 3 joins the regular gate.
 
 ## Last completed
 
-**Phase 3 iteration 10 -- `os:system_time/0,1` + `os:perf_counter/0,1`.**
-OTP `os.erl` declares these as NIF stubs; the emulator owns them. DREAM
-adds them at the BIF layer (same time epoch as `erlang:system_time` and
-`erlang:monotonic_time` -- DREAM is a no-time-warp node, so the OS and
-Erlang surfaces coincide). The four BIFs unblocked `logger:macro_log/4`'s
-boot-time metadata stamping, which was the run-queue stall's actual
-root cause: the boot driver was parked on a receive while the only
-runnable process was logging machinery that crashed mid-frame on the
-undef -- no surviving runnable, no progress. With the BIFs landed the
-kernel apply returns normally and the original iter-8 controller-state
-gap is now the next surface.
+**Phase 3 iteration 11 -- catch-stack double-pop + logger_formatter
+stub + apply/3 no-ctx fallback.** Three real bugs surfaced and
+landed in iter 11:
 
-**Iter 9** (spawn_monitor/1 + the pdict /0 intercepts) and **iter 7**
-(spawn_opt/2, type-test BIFs, boot-driver no-double-register) and
-**iter 6** (apply/3 auto-load + ets:whereis/1) were the prior runs;
-each took a discrete step closer to a working `kernel:start/2`.
+- **`raise_exception` no longer pops the catch frame.** The
+  double-pop with `TryCase` silently removed the outer catch
+  frame on any inner-catch class-mismatch re-raise (the
+  iter-11 kernel-boot shape: `logger:internal_init_logger`'s
+  `catch throw:R` running on an error-class case_clause).
+  Reproduction at `cross_module_try_apply.rs`. OTP parity:
+  `beam_common.c::handle_error` doesn't decrement `c_p->catches`;
+  TryCase does.
+- **`logger_formatter:check_config/1`** BIF stub returning `ok`
+  (the formatter callback validation that triggered the
+  case_clause).
+- **apply/3 honours `process.module_table` fallback** -- a
+  regression iter 6 introduced; Vm::call / fun-body dispatch
+  paths broke for cross-module apply because the autoload check
+  only consulted proc_ctx.
+
+Earlier iters (10/9/7/6) added the `os:*` time BIFs,
+spawn_monitor/1 + the pdict /0 family, spawn_opt/2 + the type-test
+BIF batch + boot-driver no-double-register, and apply/3 auto-load
++ ets:whereis/1 respectively.
 
 ## Up next
 
