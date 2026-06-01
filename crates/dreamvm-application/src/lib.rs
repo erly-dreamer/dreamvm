@@ -84,3 +84,20 @@ pub use controller::{
     AppCallback, AppKeys, ApplicationController, ControllerError, StartOutcome, StartType,
     StartedApp,
 };
+
+/// DREAM-shipped application-master boot protocol (`dreamvm_app_master.beam`),
+/// embedded at compile time so any caller that initialises an application
+/// controller can pre-register the module without disk / fixture-crate
+/// coupling.
+///
+/// `application_controller:start_application/2`'s intercept redirects callback
+/// applications into `dreamvm_app_master:boot/4` (mirrors OTP
+/// `application_master:start_link/2`). The master is DREAM-authored
+/// production code, not a test fixture; its `.erl` source lives at
+/// `crates/dreamvm-application/fixtures/dreamvm_app_master.erl` and the
+/// compiled `.beam` (regenerated via `cargo xtask gen-fixtures`) ships
+/// alongside it. `dreamvm-sched` consumes this constant in `Scheduler::new`
+/// to lower + register the module before any boot-script directive runs, so
+/// the start-application redirect always resolves regardless of which code
+/// path the operator configured.
+pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_app_master.beam");

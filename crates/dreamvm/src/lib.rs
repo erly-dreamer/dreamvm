@@ -1813,10 +1813,9 @@ mod tests {
             .expect("b1_app_driver.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1_simple_app"))
             .expect("b1_simple_app.beam must load");
-        // B1b: the application_master boot protocol the start_application
-        // interception redirects into.
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("dreamvm_app_master"))
-            .expect("dreamvm_app_master.beam must load");
+        // dreamvm_app_master is auto-registered by Scheduler::new (the
+        // start_application redirect target ships embedded in
+        // dreamvm-application); no explicit load needed here.
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("lists").unwrap())
             .expect("otp/lists.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
@@ -1870,8 +1869,7 @@ mod tests {
         let mut vm = build_supervisor_vm();
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
             .expect("otp/application.beam must load");
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("dreamvm_app_master"))
-            .expect("dreamvm_app_master.beam must load");
+        // dreamvm_app_master is auto-registered by Scheduler::new.
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_sup_app"))
             .expect("b1b_sup_app.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_app_driver"))
@@ -1969,8 +1967,7 @@ mod tests {
         let mut vm = build_gen_server_vm();
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
             .expect("otp/application.beam must load");
-        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("dreamvm_app_master"))
-            .expect("dreamvm_app_master.beam must load");
+        // dreamvm_app_master is auto-registered by Scheduler::new.
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_badboot_app"))
             .expect("b1b_badboot_app.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("b1b_badboot_driver"))

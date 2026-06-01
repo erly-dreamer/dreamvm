@@ -30,6 +30,54 @@ use sha2::Sha256;
 
 use crate::oracle::{mise_available, read_pinned_otp_version, workspace_root};
 
+/// A pair of (sources, outputs) directories the `gen-fixtures` and
+/// `verify-fixtures` passes operate on.
+///
+/// `dreamvm-test-fixtures` holds the bulk of the `.erl` fixtures used by tests
+/// (the historical home); `dreamvm-application` holds production fixtures
+/// embedded into the runtime (`dreamvm_app_master.beam` -- DREAM-shipped
+/// application-master boot protocol, used by `Scheduler::new` to pre-register
+/// the start_application redirect target). Each location has its own
+/// `.provenance.toml` so source-hash churn in one does not invalidate the
+/// other.
+struct FixtureLocation {
+    /// Display label for diagnostic output.
+    label: &'static str,
+    /// Directory holding `.erl` (or future `.ex`/`.gleam`) source files.
+    sources_dir: PathBuf,
+    /// Directory `.beam` artefacts are written to. Also holds
+    /// `.provenance.toml`.
+    fixtures_dir: PathBuf,
+}
+
+/// All `gen-fixtures` / `verify-fixtures` source <-> artefact locations.
+fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
+    vec![
+        FixtureLocation {
+            label: "dreamvm-test-fixtures",
+            sources_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-test-fixtures")
+                .join("sources"),
+            fixtures_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-test-fixtures")
+                .join("fixtures"),
+        },
+        FixtureLocation {
+            label: "dreamvm-application",
+            sources_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-application")
+                .join("sources"),
+            fixtures_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-application")
+                .join("fixtures"),
+        },
+    ]
+}
+
 pub fn cmd_gen_fixtures() -> Result<(), String> {
     let start = Instant::now();
 
@@ -40,19 +88,31 @@ pub fn cmd_gen_fixtures() -> Result<(), String> {
     }
 
     let workspace_root = workspace_root()?;
-
-    let fixture_crate = workspace_root.join("crates").join("dreamvm-test-fixtures");
-    let sources_dir = fixture_crate.join("sources");
-    let fixtures_dir = fixture_crate.join("fixtures");
-
-    std::fs::create_dir_all(&fixtures_dir).map_err(|e| format!("creating fixtures dir: {e}"))?;
-
-    // Read the pinned OTP version for provenance.
     let otp_version = read_pinned_otp_version(&workspace_root)?;
 
+    let mut compiled_total = 0usize;
+    for loc in fixture_locations(&workspace_root) {
+        compiled_total += gen_one_location(&loc, &workspace_root, &otp_version)?;
+    }
+
+    let elapsed = start.elapsed().as_secs_f32();
+    eprintln!(
+        "gen-fixtures: {compiled_total} fixture(s) regenerated against OTP {otp_version} in {elapsed:.1}s"
+    );
+    Ok(())
+}
+
+fn gen_one_location(
+    loc: &FixtureLocation,
+    workspace_root: &Path,
+    otp_version: &str,
+) -> Result<usize, String> {
+    std::fs::create_dir_all(&loc.fixtures_dir)
+        .map_err(|e| format!("creating fixtures dir {}: {e}", loc.fixtures_dir.display()))?;
+
     // Walk sources/ and classify by extension.
-    let entries = std::fs::read_dir(&sources_dir)
-        .map_err(|e| format!("reading sources dir {}: {e}", sources_dir.display()))?;
+    let entries = std::fs::read_dir(&loc.sources_dir)
+        .map_err(|e| format!("reading sources dir {}: {e}", loc.sources_dir.display()))?;
 
     let mut erl_sources: Vec<PathBuf> = Vec::new();
 
@@ -64,15 +124,17 @@ pub fn cmd_gen_fixtures() -> Result<(), String> {
             Some("ex") => {
                 // v0.2+: Elixir sources are reserved; skip at v0.1.
                 eprintln!(
-                    "gen-fixtures: skipping {} (Elixir support is v0.2+)",
-                    path.display()
+                    "gen-fixtures [{label}]: skipping {} (Elixir support is v0.2+)",
+                    path.display(),
+                    label = loc.label
                 );
             }
             Some("gleam") => {
                 // v0.3+: Gleam sources are reserved; skip at v0.1.
                 eprintln!(
-                    "gen-fixtures: skipping {} (Gleam support is v0.3+)",
-                    path.display()
+                    "gen-fixtures [{label}]: skipping {} (Gleam support is v0.3+)",
+                    path.display(),
+                    label = loc.label
                 );
             }
             _ => {} // ignore other files (e.g. .gitkeep)
@@ -83,19 +145,14 @@ pub fn cmd_gen_fixtures() -> Result<(), String> {
 
     if erl_sources.is_empty() {
         return Err(format!(
-            "no .erl sources found in {}",
-            sources_dir.display()
+            "gen-fixtures [{}]: no .erl sources found in {}",
+            loc.label,
+            loc.sources_dir.display()
         ));
     }
 
-    // Compute sha256 for each source file BEFORE compiling.
-    // Used in provenance; also enables idempotency checks.
-    //
-    // Post-mortem #T (provenance hashes): sha256 of each .erl next to its
-    // .beam so that stale-fixture detection is possible without re-running
-    // the OTP compiler.
-    // Post-mortem #16 (idempotency): the timestamp-only churn is reduced by
-    // tying content changes to source hashes.
+    // Compute sha256 for each source file BEFORE compiling. Used in provenance;
+    // also enables idempotency checks (post-mortem #T + #16).
     let mut source_hashes: Vec<(String, String)> = Vec::new();
     for source in &erl_sources {
         let stem = source
@@ -107,33 +164,29 @@ pub fn cmd_gen_fixtures() -> Result<(), String> {
         source_hashes.push((stem, sha256_hex));
     }
 
-    // Read existing provenance hashes so we can detect whether anything changed.
-    let provenance_path = fixtures_dir.join(".provenance.toml");
+    let provenance_path = loc.fixtures_dir.join(".provenance.toml");
     let existing_hashes = read_existing_source_hashes(&provenance_path);
 
-    // Determine whether any source hash has changed relative to the existing
-    // provenance. If the set of stems or any individual hash differs, the
-    // provenance (including generated_at and git_commit) must be rewritten.
     let hashes_changed = source_hashes
         .iter()
         .any(|(stem, hash)| existing_hashes.get(stem.as_str()).map(String::as_str) != Some(hash))
         || existing_hashes.len() != source_hashes.len();
 
-    // Compile each .erl source.
     let mut compiled = 0usize;
     for source in &erl_sources {
         let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
-        eprintln!("gen-fixtures: compiling {stem}.erl ...");
-        compile_erl(source, &sources_dir, &fixtures_dir)?;
+        eprintln!(
+            "gen-fixtures [{label}]: compiling {stem}.erl ...",
+            label = loc.label
+        );
+        compile_erl(source, &loc.sources_dir, &loc.fixtures_dir)?;
         compiled += 1;
     }
 
-    // Write provenance only when source hashes changed (idempotency, post-mortem #16).
     if hashes_changed {
-        let git_commit = current_git_commit(&workspace_root)?;
+        let git_commit = current_git_commit(workspace_root)?;
         let generated_at = chrono_free_timestamp();
 
-        // Build the [sources] section: one `stem = "sha256hex"` entry per .erl.
         let mut sources_section = String::new();
         for (stem, hash) in &source_hashes {
             sources_section.push_str(&format!("{stem} = \"{hash}\"\n"));
@@ -155,16 +208,18 @@ pub fn cmd_gen_fixtures() -> Result<(), String> {
         );
         std::fs::write(&provenance_path, &provenance)
             .map_err(|e| format!("writing {}: {e}", provenance_path.display()))?;
-        eprintln!("gen-fixtures: provenance updated (source hashes changed)");
+        eprintln!(
+            "gen-fixtures [{label}]: provenance updated (source hashes changed)",
+            label = loc.label
+        );
     } else {
-        eprintln!("gen-fixtures: provenance unchanged (all source hashes match)");
+        eprintln!(
+            "gen-fixtures [{label}]: provenance unchanged (all source hashes match)",
+            label = loc.label
+        );
     }
 
-    let elapsed = start.elapsed().as_secs_f32();
-    eprintln!(
-        "gen-fixtures: {compiled} fixtures regenerated against OTP {otp_version} in {elapsed:.1}s"
-    );
-    Ok(())
+    Ok(compiled)
 }
 
 /// Compute the SHA-256 of a file's bytes and return it as a lowercase hex string.
@@ -243,45 +298,47 @@ pub fn read_existing_source_hashes(provenance_path: &Path) -> HashMap<String, St
 /// `.provenance.toml`. Read-only by design so it is safe to run in CI.
 pub fn cmd_verify_fixtures() -> Result<(), String> {
     let workspace_root = workspace_root()?;
-    let fixture_crate = workspace_root.join("crates").join("dreamvm-test-fixtures");
-    let sources_dir = fixture_crate.join("sources");
-    let fixtures_dir = fixture_crate.join("fixtures");
-    let provenance_path = fixtures_dir.join(".provenance.toml");
-
-    let recorded = read_existing_source_hashes(&provenance_path);
-    if recorded.is_empty() {
-        return Err(format!(
-            "verify-fixtures: {} is missing or has no [sources] table; \
-             run `cargo xtask gen-fixtures` first",
-            provenance_path.display()
-        ));
-    }
 
     let mut mismatches: Vec<String> = Vec::new();
     let mut ok_count = 0usize;
 
-    // Sort stems for deterministic output.
-    let mut stems: Vec<&str> = recorded.keys().map(String::as_str).collect();
-    stems.sort();
-
-    for stem in &stems {
-        let erl_path = sources_dir.join(format!("{stem}.erl"));
-        if !erl_path.exists() {
-            mismatches.push(format!(
-                "MISSING source: {stem}.erl (recorded in provenance but not found in sources/)"
+    for loc in fixture_locations(&workspace_root) {
+        let provenance_path = loc.fixtures_dir.join(".provenance.toml");
+        let recorded = read_existing_source_hashes(&provenance_path);
+        if recorded.is_empty() {
+            return Err(format!(
+                "verify-fixtures [{}]: {} is missing or has no [sources] table; \
+                 run `cargo xtask gen-fixtures` first",
+                loc.label,
+                provenance_path.display()
             ));
-            continue;
         }
-        let actual = sha256_of_file(&erl_path)?;
-        let expected = &recorded[*stem];
-        if &actual == expected {
-            eprintln!("verify-fixtures: ok  {stem}.erl");
-            ok_count += 1;
-        } else {
-            mismatches.push(format!(
-                "HASH MISMATCH: {stem}.erl\n  provenance: {expected}\n  actual:     {actual}\n  \
-                 (source was edited without running `cargo xtask gen-fixtures`)"
-            ));
+
+        let mut stems: Vec<&str> = recorded.keys().map(String::as_str).collect();
+        stems.sort();
+
+        for stem in &stems {
+            let erl_path = loc.sources_dir.join(format!("{stem}.erl"));
+            if !erl_path.exists() {
+                mismatches.push(format!(
+                    "MISSING source [{}]: {stem}.erl (recorded in provenance but not found in {})",
+                    loc.label,
+                    loc.sources_dir.display()
+                ));
+                continue;
+            }
+            let actual = sha256_of_file(&erl_path)?;
+            let expected = &recorded[*stem];
+            if &actual == expected {
+                eprintln!("verify-fixtures [{}]: ok  {stem}.erl", loc.label);
+                ok_count += 1;
+            } else {
+                mismatches.push(format!(
+                    "HASH MISMATCH [{}]: {stem}.erl\n  provenance: {expected}\n  actual:     {actual}\n  \
+                     (source was edited without running `cargo xtask gen-fixtures`)",
+                    loc.label
+                ));
+            }
         }
     }
 

@@ -94,6 +94,32 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
     }
 }
 
+/// Lower + register the embedded `dreamvm_app_master.beam` bytes into a fresh
+/// module table.
+///
+/// Called once by [`Scheduler::new`]; an error is an unrecoverable wiring fault
+/// (the workspace shipped a broken `.beam` -- the `.beam` is embedded via
+/// `include_bytes!` against a committed file, so a parse/lower failure means
+/// the committed fixture is corrupt). Fail-fast keeps the master invariant
+/// loud: every `Scheduler` either has the master ready for the
+/// `start_application` redirect, or it never constructed at all.
+fn preload_app_master(
+    bytes: &[u8],
+    atom_table: &AtomTable,
+    bif_table: &BifTable,
+) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
+    let repr = dreamvm_loader::parse_beam(bytes)
+        .expect("dreamvm_app_master.beam: committed fixture failed to parse");
+    let module = dreamvm_ir::lower(&repr, &SchedAtomLowerer(atom_table), bif_table)
+        .expect("dreamvm_app_master.beam: committed fixture failed to lower");
+    let name_idx = atom_table
+        .intern(repr.name.as_str())
+        .expect("atom table cap exceeded interning dreamvm_app_master");
+    let mut map: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
+    map.insert(name_idx, Arc::new(module));
+    Arc::new(map)
+}
+
 // ---------------------------------------------------------------------------
 // Public re-exports from deps used by callers
 // ---------------------------------------------------------------------------
@@ -287,6 +313,22 @@ impl Scheduler {
             .register_name(ac_name, controller_pid.clone())
             .expect("application_controller name must be free at scheduler init");
 
+        // Pre-register `dreamvm_app_master.beam` -- the DREAM-shipped
+        // application-master boot protocol that the start_application
+        // intercept redirects callback applications into. The bytes ship
+        // embedded in `dreamvm-application` so this load is offline /
+        // path-independent: every Scheduler has the master available
+        // regardless of which code path the operator configured. A failure
+        // here is an unrecoverable wiring fault (the workspace shipped a
+        // broken .beam fixture); fail-fast at construction so the daemon /
+        // tests crash loud rather than silently degrading at the first
+        // application:start.
+        let module_table = preload_app_master(
+            dreamvm_application::APP_MASTER_BEAM,
+            &atom_table,
+            &bif_table,
+        );
+
         Self {
             pool: Pool::new(),
             table,
@@ -298,7 +340,7 @@ impl Scheduler {
             ets_bif_table: EtsBifTable::new(),
             ets_ho_bif_table: EtsHoBifTable::new(),
             ets_registry: EtsRegistry::new(),
-            module_table: Arc::new(HashMap::new()),
+            module_table,
             port_table: PortTable::new(),
             application_controller: ApplicationController::new(controller_pid),
             code_server: CodeServer::new(),

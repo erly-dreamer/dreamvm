@@ -121,31 +121,9 @@ fn phase3_application_ensure_all_started_kernel() {
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
-
-    // Stage `dreamvm_app_master.beam` (DREAM's mirror of OTP
-    // `application_master`; not OTP-shipped, lives in `dreamvm-test-fixtures`)
-    // to a tempdir on the code path and force-load it. `handle_start_application`
-    // looks up the master in `module_table` directly (no auto-load on miss; the
-    // master is a DREAM-shipped boot-protocol fixture, not user code), so the
-    // probe must populate it before driving `application:start`.
-    let master_dir = tempfile::tempdir().expect("master tempdir");
-    std::fs::write(
-        master_dir.path().join("dreamvm_app_master.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dreamvm_app_master"),
-    )
-    .expect("stage dreamvm_app_master.beam");
-    sched
-        .code_path_mut()
-        .add_pathz(master_dir.path().to_path_buf());
-    let master_idx = sched
-        .atom_table()
-        .intern("dreamvm_app_master")
-        .expect("intern dreamvm_app_master");
-    assert!(
-        matches!(sched.ensure_module_loaded(&master_idx), Ok(true)),
-        "dreamvm_app_master.beam must lower + register before driving \
-         application:start through the OTP path"
-    );
+    // `dreamvm_app_master.beam` -- the start_application redirect target --
+    // is auto-registered by Scheduler::new (embedded via
+    // `dreamvm_application::APP_MASTER_BEAM`); no probe-side staging needed.
 
     // Mirror OTP `start.boot`'s pre-apply `kernelProcess` directives. Real
     // boot starts heart + logger + application_controller before any apply;

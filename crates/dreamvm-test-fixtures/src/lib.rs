@@ -95,10 +95,6 @@ static B1_APP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1_app_driver.bea
 // v0.5 B1 minimal application callback (start/2 -> {ok, self()}; no supervisor
 // spawn-and-sync handshake).
 static B1_SIMPLE_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1_simple_app.beam");
-// v0.5 B1b: DREAM's application_master boot protocol (mirrors OTP
-// application_master.erl) -- spawns the master, runs the callback, awaits the
-// init ack, records the start, applies the start-type exit policy.
-static DREAMVM_APP_MASTER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_app_master.beam");
 // v0.5 B1b spawning-supervisor application callback (start/2 ->
 // g1_supervisor:start_link/0; SPAWNS + blocks-then-acks).
 static B1B_SUP_APP_BEAM: &[u8] = include_bytes!("../fixtures/b1b_sup_app.beam");
@@ -299,7 +295,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.5 B1 application boot driver + minimal callback.
         "b1_app_driver" => B1_APP_DRIVER_BEAM,
         "b1_simple_app" => B1_SIMPLE_APP_BEAM,
-        "dreamvm_app_master" => DREAMVM_APP_MASTER_BEAM,
+        // `dreamvm_app_master` moved to dreamvm-application as a production
+        // fixture; callers should use `dreamvm_application::APP_MASTER_BEAM`
+        // directly. Scheduler::new auto-registers it from there.
         "b1b_sup_app" => B1B_SUP_APP_BEAM,
         "b1b_app_driver" => B1B_APP_DRIVER_BEAM,
         "b1b_badboot_app" => B1B_BADBOOT_APP_BEAM,
@@ -408,7 +406,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_match",
         "compare",
         "cons_ops_test",
-        "dreamvm_app_master",
         "ets_basic_test",
         "exceptions",
         "factorial",
@@ -620,7 +617,6 @@ mod tests {
             "bignum_literal",
             "compare",
             "cons_ops_test",
-            "dreamvm_app_master",
             "ets_basic_test",
             "exceptions",
             "factorial",
