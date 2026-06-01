@@ -1318,49 +1318,80 @@ fn handle_load_application(ctx: &mut ProcessBifCtx<'_>, arg: &Term) -> Result<Te
 /// the runtime code path (D1b) for `<Name>.app`, reading the source, and
 /// projecting the parsed [`erly_app_resource::App`] into [`dreamvm_application::AppKeys`].
 ///
-/// Returns the structured OTP error term `{error, {Reason, Name}}` -- the same
-/// shape `application:load/1` would observe from OTP's `application_controller`
-/// for each failure mode -- on:
-/// - **`no_app_resource`**: the bare atom isn't actually an atom; the code
-///   path is not threaded into the context (a test setup with no code server);
-///   `<Name>.app` is not on the code path; the source bytes do not parse or
-///   the term conversion fails (a malformed `.app`).
-/// - **`file_error`**: `<Name>.app` was on the code path but `std::fs::read`
-///   failed (permissions / I/O fault), so the controller can distinguish a
-///   missing file from a found-but-unreadable one.
+/// On failure returns an OTP-shaped error term `{error, {Reason, FName}}` --
+/// matching `application_controller.erl::make_appl/1` which produces
+/// `{error, {file:format_error(Reason), FName}}` where `FName` is the
+/// `<Name>.app` filename and the first element is a formatted-charlist reason
+/// (`"no such file or directory"`, `"permission denied"`, etc.). The shape
+/// matches what `application:ensure_all_started/1`'s
+/// `{"no such file or directory", _} = Reason` clause
+/// (`lib/kernel/src/application.erl:386`) pattern-matches on.
+///
+/// Failure modes mapped:
+/// - **No code path / not on code path / parse failure**: returns
+///   `{error, {"no such file or directory", "<Name>.app"}}` (the parse failure
+///   collapses to the same reason because OTP's `prim_consult` raises a parse
+///   error tuple that `format_error` reshapes; v0.5 doesn't need the
+///   line/module precision).
+/// - **Found-but-unreadable**: returns `{error, {<io kind formatted>,
+///   "<Name>.app"}}` (the `format_error_for_io_kind` mapping below covers the
+///   posix kinds OTP's `file:format_error/1` reports).
 fn resolve_app_from_code_path(
     ctx: &ProcessBifCtx<'_>,
     arg: &Term,
 ) -> Result<(String, dreamvm_application::AppKeys), Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let err = |reason: &str, name: &str| {
+    let make_err = |reason: &str, fname: &str| {
         Term(Repr::Tuple(vec![
             atom("error"),
-            Term(Repr::Tuple(vec![atom(reason), atom(name)])),
+            Term(Repr::Tuple(vec![
+                charlist_from_str(reason),
+                charlist_from_str(fname),
+            ])),
         ]))
     };
 
-    let nm = atom_name_of(arg).ok_or_else(|| err("no_app_resource", ""))?;
+    // A bare-atom precondition is required; anything else is bad_application
+    // (OTP `application_controller.erl::get_appl_name`).
+    let Some(nm) = atom_name_of(arg) else {
+        return Err(Term(Repr::Tuple(vec![
+            atom("error"),
+            Term(Repr::Tuple(vec![atom("bad_application"), arg.clone()])),
+        ])));
+    };
+    let filename = format!("{nm}.app");
+    let enoent = || make_err("no such file or directory", &filename);
 
     // No code path threaded in (unit-test paths without a code server): the
-    // intercept cannot resolve a bare atom; surface `no_app_resource` so the
-    // caller observes a consistent shape rather than a panic.
-    let Some(code_path) = ctx.code_path.as_deref() else {
-        return Err(err("no_app_resource", &nm));
-    };
-
-    let filename = format!("{nm}.app");
-    let Some(path) = code_path.where_is_file(&filename) else {
-        return Err(err("no_app_resource", &nm));
-    };
-
-    let bytes = std::fs::read(&path).map_err(|_| err("file_error", &nm))?;
-
+    // intercept cannot resolve a bare atom; surface the same shape as a
+    // missing file so the caller observes a consistent error.
+    let code_path = ctx.code_path.as_deref().ok_or_else(enoent)?;
+    let path = code_path.where_is_file(&filename).ok_or_else(enoent)?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| make_err(format_error_for_io_kind(e.kind()), &filename))?;
     let (parsed_name, parsed_keys) =
-        dreamvm_config::load_app_keys_from_source(&bytes, ctx.atom_table)
-            .map_err(|_| err("no_app_resource", &nm))?;
+        dreamvm_config::load_app_keys_from_source(&bytes, ctx.atom_table).map_err(|_| enoent())?;
 
     Ok((parsed_name, parsed_keys))
+}
+
+/// Map an `std::io::ErrorKind` to the OTP charlist `file:format_error/1`
+/// returns for the corresponding posix code. The mappings come from
+/// `lib/kernel/src/file.erl::format_error/1` (which delegates to the C
+/// `erl_posix_msg.c`). Anything DREAM cannot match cleanly degrades to a
+/// generic "i/o error" charlist -- still tuple-shaped, still readable.
+fn format_error_for_io_kind(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind as K;
+    match kind {
+        K::NotFound => "no such file or directory",
+        K::PermissionDenied => "permission denied",
+        K::IsADirectory => "illegal operation on a directory",
+        K::NotADirectory => "not a directory",
+        K::AlreadyExists => "file exists",
+        K::InvalidInput | K::InvalidData => "invalid argument",
+        K::Interrupted => "interrupted system call",
+        _ => "i/o error",
+    }
 }
 
 /// `application_controller:start_application/2` (B1 / B1b).
@@ -2298,6 +2329,24 @@ fn parse_app_resource(term: &Term) -> Option<(String, dreamvm_application::AppKe
         match atom_str(&kv[0]) {
             Some("vsn") => keys.vsn = term_to_string(&kv[1]),
             Some("description") => keys.description = term_to_string(&kv[1]),
+            Some("id") => keys.id = term_to_string(&kv[1]),
+            Some("modules") => {
+                keys.modules = proper_list_iter(&kv[1])
+                    .filter_map(|m| atom_name_of(&m))
+                    .collect();
+            }
+            Some("registered") => {
+                keys.registered = proper_list_iter(&kv[1])
+                    .filter_map(|m| atom_name_of(&m))
+                    .collect();
+            }
+            Some("included_applications") => {
+                keys.included_applications = proper_list_iter(&kv[1])
+                    .filter_map(|d| atom_name_of(&d))
+                    .collect();
+            }
+            Some("maxP") => keys.max_p = parse_max_limit(&kv[1]),
+            Some("maxT") => keys.max_t = parse_max_limit(&kv[1]),
             Some("applications") => {
                 keys.dependencies = proper_list_iter(&kv[1])
                     .filter_map(|d| atom_name_of(&d))
@@ -2333,10 +2382,43 @@ fn parse_app_resource(term: &Term) -> Option<(String, dreamvm_application::AppKe
                     });
                 }
             }
+            Some("start_phases") => match &kv[1].0 {
+                Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+                    keys.start_phases = None;
+                }
+                _ => {
+                    let phases: Vec<(String, Term)> = proper_list_iter(&kv[1])
+                        .filter_map(|p| {
+                            let Repr::Tuple(pair) = &p.0 else {
+                                return None;
+                            };
+                            if pair.len() != 2 {
+                                return None;
+                            }
+                            let phase_name = atom_name_of(&pair[0])?;
+                            Some((phase_name, pair[1].clone()))
+                        })
+                        .collect();
+                    keys.start_phases = Some(phases);
+                }
+            },
             _ => {}
         }
     }
     Some((name, keys))
+}
+
+/// Parse a `maxP` / `maxT` value term into the controller's [`MaxLimit`].
+/// OTP semantics: a positive integer caps the limit; the atom `infinity` (and
+/// any unrecognised shape) yields [`MaxLimit::Infinity`], which is OTP's
+/// default for the field.
+fn parse_max_limit(term: &Term) -> dreamvm_application::MaxLimit {
+    use dreamvm_application::MaxLimit;
+    match &term.0 {
+        Repr::Int(n) if *n > 0 => MaxLimit::Limit(*n as u64),
+        Repr::Atom(a) if a.atom().as_str() == "infinity" => MaxLimit::Infinity,
+        _ => MaxLimit::Infinity,
+    }
 }
 
 /// The atom name of `term` as a `&str`, if it is an atom.

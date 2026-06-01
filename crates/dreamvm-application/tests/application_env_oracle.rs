@@ -78,13 +78,12 @@ fn seeded() -> (ApplicationController, EtsRegistry, AtomTable) {
     let keys = AppKeys {
         vsn: Some("1.2.3".into()),
         description: Some("My App".into()),
-        callback: None,
         dependencies: vec!["kernel".into(), "stdlib".into()],
-        optional_applications: vec![],
         env: vec![
             (atom(&atoms, "k1"), atom(&atoms, "v1")),
             (atom(&atoms, "k2"), atom(&atoms, "undefined")),
         ],
+        ..AppKeys::default()
     };
     ctrl.load(APP, keys, &mut ets, &atoms);
     (ctrl, ets, atoms)

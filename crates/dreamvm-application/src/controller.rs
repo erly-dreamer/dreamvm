@@ -97,37 +97,77 @@ impl StartType {
 /// The parsed key/value set of an application's `.app` resource, as handed in
 /// by [`ApplicationController::load`].
 ///
-/// This is the subset of the OTP `.app` keys B1 needs to boot an application:
-/// the application name, the `{Mod, StartArgs}` callback spec (the `mod` key),
-/// the dependency list (`applications`), the descriptive metadata
-/// (`description`, `vsn`), and the initial environment (`env`). OTP carries the
-/// full set in the `#appl{}` / `#appl_data{}` records
-/// (`application_controller.erl` and `application.hrl`); the remaining keys
-/// (`modules`, `registered`, `maxP`/`maxT`, `start_phases`, ...) are accepted
-/// and ignored at v0.5 -- they have no boot-path consumer yet, and
-/// `dreamvm-config` (B2) owns full `.app` parsing.
+/// Covers every key OTP's `application_controller:get_key/2`
+/// (`lib/kernel/src/application_controller.erl::get_key/2`) projects from
+/// `#appl{}` / `#appl_data{}`: `description`, `id`, `vsn`,
+/// `modules`, `maxP`, `maxT`, `registered`, `included_applications`,
+/// `optional_applications`, `applications`, `env`, `mod`, `start_phases`. A
+/// key absent from the `.app` source surfaces as the OTP default
+/// (`[]`, `infinity`, or `undefined`) so a boot path
+/// pattern-matching `{ok, _} = get_key(App, K)` never `badmatch`es on a key
+/// that simply wasn't in the source. The full-coverage shape was added in
+/// the Phase 3 design pass to batch-fix the iterative "next get_key clause
+/// raises {badmatch, undefined}" surfaces. `dreamvm-config` (B2) owns the
+/// `App` -> `AppKeys` projection.
 #[derive(Debug, Clone, Default)]
 pub struct AppKeys {
-    /// `{ok, Vsn}` value for `get_key(App, vsn)`. OTP `#appl.vsn`.
-    pub vsn: Option<String>,
     /// `{ok, Descr}` value for `get_key(App, description)`. OTP `#appl.descr`.
     pub description: Option<String>,
+    /// `{ok, Id}` value for `get_key(App, id)`. OTP `#appl.id`. Defaults to
+    /// `""` (the empty charlist) when the `.app` source omits the key.
+    pub id: Option<String>,
+    /// `{ok, Vsn}` value for `get_key(App, vsn)`. OTP `#appl.vsn`.
+    pub vsn: Option<String>,
+    /// `{ok, Modules}` value for `get_key(App, modules)`. OTP
+    /// `#appl_data.mods`. Defaults to `[]` when absent.
+    pub modules: Vec<String>,
+    /// `{ok, MaxP}` value for `get_key(App, maxP)`. OTP `#appl_data.maxP`,
+    /// `pos_integer() | infinity` (default `infinity`).
+    pub max_p: MaxLimit,
+    /// `{ok, MaxT}` value for `get_key(App, maxT)`. OTP `#appl_data.maxT`,
+    /// `pos_integer() | infinity` (default `infinity`).
+    pub max_t: MaxLimit,
+    /// `{ok, Registered}` value for `get_key(App, registered)`. OTP
+    /// `#appl_data.regs`. Defaults to `[]` when absent.
+    pub registered: Vec<String>,
+    /// `{ok, IncludedApps}` value for `get_key(App, included_applications)`.
+    /// OTP `#appl.inc_apps`. Defaults to `[]` when absent.
+    pub included_applications: Vec<String>,
+    /// The `optional_applications` key. OTP `#appl.opt_apps`;
+    /// `ensure_all_started` pattern-matches
+    /// `{ok, OptionalApps} = get_key(Name, optional_applications)` so an
+    /// absent entry is `[]`, not `undefined`.
+    pub optional_applications: Vec<String>,
+    /// The `applications` key: apps that must be running first. OTP
+    /// `#appl.apps`; checked by `ensure_all_started`.
+    pub dependencies: Vec<String>,
+    /// The `env` key: initial `{Key, Val}` environment, seeded into `ac_tab`
+    /// on load. OTP seeds these as `{{env, App, Key}, Val}` objects.
+    pub env: Vec<(Term, Term)>,
     /// The `mod` key: the callback module name and its start args term.
     /// `None` means a library application (no callback module) -- OTP's
     /// `#appl_data{mod=[]}` case in `spawn_starter` (line 1440), which
     /// "starts" immediately with `{ok, undefined}`.
     pub callback: Option<AppCallback>,
-    /// The `applications` key: apps that must be running first. OTP
-    /// `#appl.apps`; checked by `ensure_all_started`.
-    pub dependencies: Vec<String>,
-    /// The `optional_applications` key: apps started if available, no error
-    /// if missing. OTP `#appl.optional`; `ensure_all_started` pattern-matches
-    /// `{ok, OptionalApps} = get_key(Name, optional_applications)` so an
-    /// absent entry is `[]`, not `undefined`.
-    pub optional_applications: Vec<String>,
-    /// The `env` key: initial `{Key, Val}` environment, seeded into `ac_tab`
-    /// on load. OTP seeds these as `{{env, App, Key}, Val}` objects.
-    pub env: Vec<(Term, Term)>,
+    /// The `start_phases` key. OTP `#appl_data.phases`; either a list of
+    /// `{Phase, PhaseArgs}` pairs or the atom `undefined` (the OTP default
+    /// when the source omits the key). DREAM models the absence as `None`,
+    /// which `get_key` projects to the OTP atom `undefined` inside `{ok, _}`.
+    pub start_phases: Option<Vec<(String, Term)>>,
+}
+
+/// OTP `pos_integer() | infinity` shape used by `maxP` / `maxT`.
+///
+/// Defaults to [`MaxLimit::Infinity`] so an `AppKeys::default()` produces
+/// the same get_key value an OTP application without explicit `maxP` / `maxT`
+/// would return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaxLimit {
+    /// A positive integer cap.
+    Limit(u64),
+    /// The atom `infinity`. OTP default.
+    #[default]
+    Infinity,
 }
 
 /// The application callback spec from the `.app`'s `mod` key:
@@ -646,21 +686,23 @@ impl ApplicationController {
     /// field. `dreamvm-config` (B2) owns full `.app` parsing.
     pub fn get_key(&self, app: &str, key: &str, atoms: &AtomTable) -> Option<Term> {
         let keys = self.loaded.get(app)?;
+        let atom_list =
+            |xs: &[String]| list_from_vec(xs.iter().map(|s| intern_app(atoms, s)).collect());
+        let max_limit_term = |m: MaxLimit| match m {
+            MaxLimit::Infinity => intern_app(atoms, "infinity"),
+            MaxLimit::Limit(n) => Term::from(n as i64),
+        };
         match key {
             "description" => Some(charlist(keys.description.as_deref().unwrap_or_default())),
+            "id" => Some(charlist(keys.id.as_deref().unwrap_or_default())),
             "vsn" => Some(charlist(keys.vsn.as_deref().unwrap_or_default())),
-            "applications" => Some(list_from_vec(
-                keys.dependencies
-                    .iter()
-                    .map(|d| intern_app(atoms, d))
-                    .collect(),
-            )),
-            "optional_applications" => Some(list_from_vec(
-                keys.optional_applications
-                    .iter()
-                    .map(|d| intern_app(atoms, d))
-                    .collect(),
-            )),
+            "modules" => Some(atom_list(&keys.modules)),
+            "maxP" => Some(max_limit_term(keys.max_p)),
+            "maxT" => Some(max_limit_term(keys.max_t)),
+            "registered" => Some(atom_list(&keys.registered)),
+            "included_applications" => Some(atom_list(&keys.included_applications)),
+            "optional_applications" => Some(atom_list(&keys.optional_applications)),
+            "applications" => Some(atom_list(&keys.dependencies)),
             "mod" => match &keys.callback {
                 // OTP returns {Module, StartArgs} for `mod`, or `[]` (the
                 // #appl_data{mod=[]} default) for a library application.
@@ -676,6 +718,17 @@ impl ApplicationController {
                     .map(|(k, v)| Term(Repr::Tuple(vec![k.clone(), v.clone()])))
                     .collect(),
             )),
+            "start_phases" => Some(match &keys.start_phases {
+                None => intern_app(atoms, "undefined"),
+                Some(phases) => list_from_vec(
+                    phases
+                        .iter()
+                        .map(|(phase, args)| {
+                            Term(Repr::Tuple(vec![intern_app(atoms, phase), args.clone()]))
+                        })
+                        .collect(),
+                ),
+            }),
             _ => None,
         }
     }
@@ -816,10 +869,8 @@ mod tests {
         AppKeys {
             vsn: Some("1.0".into()),
             description: Some("test".into()),
-            callback: None,
-            dependencies: vec![],
-            optional_applications: vec![],
             env: vec![(intern(atoms, "k"), intern(atoms, "v"))],
+            ..AppKeys::default()
         }
     }
 
@@ -962,13 +1013,20 @@ mod tests {
         let keys = AppKeys {
             vsn: Some("2.3.4".into()),
             description: Some("desc".into()),
+            id: Some("id-42".into()),
             callback: Some(AppCallback {
                 module: modidx.clone(),
                 start_args: Term::nil(),
             }),
             dependencies: vec!["dep_a".into(), "dep_b".into()],
             optional_applications: vec!["opt_a".into()],
+            included_applications: vec!["inc_a".into()],
+            modules: vec!["mod_a".into(), "mod_b".into()],
+            registered: vec!["reg_a".into()],
+            max_p: MaxLimit::Limit(1024),
+            max_t: MaxLimit::Infinity,
             env: vec![(intern(&atoms, "k"), intern(&atoms, "v"))],
+            start_phases: Some(vec![("init".into(), Term::nil())]),
         };
         ctrl.load("a", keys, &mut ets, &atoms);
 
@@ -994,14 +1052,45 @@ mod tests {
                 Term::nil(),
             ])))
         );
-        // optional_applications is a list of atoms (empty when none configured;
-        // the seeded `[opt_a]` here exercises the non-empty path).
+        // Full key surface (Phase 3 audit batch): every key OTP's
+        // application_controller:get_key/2 projects from #appl/#appl_data
+        // returns a value -- never None -- for a loaded app, so a boot path
+        // pattern-matching `{ok, _} = get_key(App, K)` never `badmatch`es.
+        assert_eq!(ctrl.get_key("a", "id", &atoms), Some(charlist("id-42")));
         assert_eq!(
             ctrl.get_key("a", "optional_applications", &atoms),
             Some(list_from_vec(vec![intern(&atoms, "opt_a")]))
         );
-        // A key B1 does not parse -> None (OTP `undefined`).
-        assert_eq!(ctrl.get_key("a", "maxP", &atoms), None);
+        assert_eq!(
+            ctrl.get_key("a", "included_applications", &atoms),
+            Some(list_from_vec(vec![intern(&atoms, "inc_a")]))
+        );
+        assert_eq!(
+            ctrl.get_key("a", "modules", &atoms),
+            Some(list_from_vec(vec![
+                intern(&atoms, "mod_a"),
+                intern(&atoms, "mod_b"),
+            ]))
+        );
+        assert_eq!(
+            ctrl.get_key("a", "registered", &atoms),
+            Some(list_from_vec(vec![intern(&atoms, "reg_a")]))
+        );
+        assert_eq!(ctrl.get_key("a", "maxP", &atoms), Some(Term::from(1024i64)));
+        assert_eq!(
+            ctrl.get_key("a", "maxT", &atoms),
+            Some(intern(&atoms, "infinity"))
+        );
+        assert_eq!(
+            ctrl.get_key("a", "start_phases", &atoms),
+            Some(list_from_vec(vec![Term(Repr::Tuple(vec![
+                intern(&atoms, "init"),
+                Term::nil(),
+            ]))]))
+        );
+
+        // Genuinely unsupported key -> None (OTP `undefined`).
+        assert_eq!(ctrl.get_key("a", "no_such_key", &atoms), None);
         // An unloaded app -> None.
         assert_eq!(ctrl.get_key("ghost", "vsn", &atoms), None);
     }
@@ -1012,6 +1101,16 @@ mod tests {
         ctrl.load("lib", AppKeys::default(), &mut ets, &atoms);
         // Library app (no callback): OTP #appl_data{mod=[]} -> {ok, []}.
         assert_eq!(ctrl.get_key("lib", "mod", &atoms), Some(Term::nil()));
+        // Default AppKeys -> start_phases absent -> `undefined` atom.
+        assert_eq!(
+            ctrl.get_key("lib", "start_phases", &atoms),
+            Some(intern(&atoms, "undefined"))
+        );
+        // maxP/maxT default to `infinity`.
+        assert_eq!(
+            ctrl.get_key("lib", "maxP", &atoms),
+            Some(intern(&atoms, "infinity"))
+        );
     }
 
     // -- start-type exit policy ----------------------------------------------

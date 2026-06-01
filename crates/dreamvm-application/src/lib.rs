@@ -81,8 +81,8 @@
 mod controller;
 
 pub use controller::{
-    AppCallback, AppKeys, ApplicationController, ControllerError, StartOutcome, StartType,
-    StartedApp,
+    AppCallback, AppKeys, ApplicationController, ControllerError, MaxLimit, StartOutcome,
+    StartType, StartedApp,
 };
 
 /// DREAM-shipped application-master boot protocol (`dreamvm_app_master.beam`),

@@ -37,12 +37,14 @@
 //!
 //! The net order is therefore `set_env > sys.config > .app env`, matching OTP.
 
-use dreamvm_application::{AppCallback, AppKeys, ApplicationController};
+use dreamvm_application::{
+    AppCallback, AppKeys, ApplicationController, MaxLimit as ControllerMaxLimit,
+};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream;
 use dreamvm_ets::EtsRegistry;
 use dreamvm_term::{AtomIndex, Repr, Term};
-use erly_app_resource::{App, Vsn};
+use erly_app_resource::{App, MaxLimit as ResourceMaxLimit, StartPhase, Vsn};
 use erly_config::SysConfig;
 
 /// Error converting a parsed config value into a DREAM term while seeding.
@@ -105,16 +107,9 @@ pub fn app_to_keys(app: &App, atoms: &AtomTable) -> Result<AppKeys, LoadAppError
         Some(Vsn::Literal(s)) => Some(s.clone()),
         Some(Vsn::Vcs(_) | Vsn::Cmd(_) | Vsn::File(_) | Vsn::VcsTagged { .. }) | None => None,
     };
-    let dependencies = app
-        .applications
-        .iter()
-        .map(|a| a.as_str().to_string())
-        .collect();
-    let optional_applications = app
-        .optional_applications
-        .iter()
-        .map(|a| a.as_str().to_string())
-        .collect();
+    let atoms_to_strings = |xs: &[erly_symbols::Atom]| -> Vec<String> {
+        xs.iter().map(|a| a.as_str().to_string()).collect()
+    };
     let callback = match &app.mod_callback {
         Some(mc) => {
             let module = intern(atoms, mc.module.as_str());
@@ -132,14 +127,40 @@ pub fn app_to_keys(app: &App, atoms: &AtomTable) -> Result<AppKeys, LoadAppError
             Ok::<(Term, Term), LoadAppError>((k_term, v_term))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let start_phases = app
+        .start_phases
+        .as_ref()
+        .map(|phases| -> Result<Vec<(String, Term)>, LoadAppError> {
+            phases
+                .iter()
+                .map(|StartPhase { phase, args }| {
+                    Ok((phase.as_str().to_string(), etf_to_dream(args, atoms)?))
+                })
+                .collect()
+        })
+        .transpose()?;
     Ok(AppKeys {
-        vsn,
         description: app.description.clone(),
-        callback,
-        dependencies,
-        optional_applications,
+        id: app.id.clone(),
+        vsn,
+        modules: atoms_to_strings(&app.modules),
+        max_p: map_max_limit(app.max_p),
+        max_t: map_max_limit(app.max_t),
+        registered: atoms_to_strings(&app.registered),
+        included_applications: atoms_to_strings(&app.included_applications),
+        optional_applications: atoms_to_strings(&app.optional_applications),
+        dependencies: atoms_to_strings(&app.applications),
         env,
+        callback,
+        start_phases,
     })
+}
+
+fn map_max_limit(value: Option<ResourceMaxLimit>) -> ControllerMaxLimit {
+    match value {
+        None | Some(ResourceMaxLimit::Infinity) => ControllerMaxLimit::Infinity,
+        Some(ResourceMaxLimit::Limit(n)) => ControllerMaxLimit::Limit(n),
+    }
 }
 
 /// Seed an application's `.app` env section into `ac_tab` (precedence rung 1).
