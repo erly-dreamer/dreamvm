@@ -26,7 +26,7 @@ use thiserror::Error;
 mod dispatch;
 mod dispatch_trace;
 
-use dispatch_trace::{DispatchOutcome, trace as trace_dispatch};
+use dispatch_trace::{DispatchOutcome, set_current_pid as set_trace_pid, trace as trace_dispatch};
 
 pub use dispatch_trace::trace_autoload_error;
 
@@ -4316,6 +4316,15 @@ fn dispatch_loop<P: SchedulingPolicy>(
     {
         process.module_table = Some(Arc::clone(mt));
     }
+
+    // Stash the current process pid into the dispatch trace's thread-local
+    // so every `dreamvm-dispatch ...` line emitted from this slot carries
+    // a `pid=N` prefix. Iter 36 follow-up: iter 32 needed me to manually
+    // grep "id: 8" to disentangle parent/child traces; the pid field on
+    // every line removes that step. The thread-local is left set across
+    // re-entries from `apply_fun` (which dispatches another closure body)
+    // so nested calls stay attributed to the outermost process running.
+    set_trace_pid(Some(process.pid.0.id() as u64));
 
     // raise_exc!(exc) -- raise an exception through the catch/try frame stack.
     //

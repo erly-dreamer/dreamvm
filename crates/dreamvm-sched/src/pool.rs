@@ -88,6 +88,12 @@ impl<P: SchedulingPolicy> Pool<P> {
         self.tasks.get_mut(pid)
     }
 
+    /// Borrow a task immutably. Used by read-only snapshot paths
+    /// (`Scheduler::render_process_snapshot` -- iter 36 wedge diagnostic).
+    pub fn get_task(&self, pid: &ErlPid) -> Option<&Task<P>> {
+        self.tasks.get(pid)
+    }
+
     /// Remove a task from the pool (process has exited or raised).
     pub fn remove_task(&mut self, pid: &ErlPid) {
         self.tasks.remove(pid);

@@ -27,7 +27,33 @@
 //! `eprintln!` keeps the surface contained and the cost zero when the gate
 //! is off.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
+
+thread_local! {
+    /// The currently-dispatching process's pid label, for the trace line.
+    ///
+    /// Iter-36 follow-up: the iter 32 diagnostic needed me to grep dispatch
+    /// trace output by pid to disentangle the parent's and child's calls
+    /// (no pid in the line meant manually correlating with `id:` substring
+    /// matches). A thread-local holding the current pid lets the existing
+    /// `trace(...)` call sites stay unchanged while every emitted line
+    /// gains a `pid=...` field.
+    ///
+    /// Set at the top of `dispatch_loop` (via [`set_current_pid`]); read
+    /// by [`trace`] when the env gate is on. Disabled (`None`) outside a
+    /// dispatch slot -- the trace line simply omits the pid field then.
+    /// Holding a `u64` (the pid id) avoids cloning a `Pid` term on a
+    /// thread-local; the id is sufficient for grep-correlation.
+    static CURRENT_PID: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Set the trace-thread-local pid label. Called by the dispatch loop at
+/// every slot entry; the value lives until the slot returns. Cleared on
+/// slot end via the `Drop`-style guard the dispatch loop installs.
+pub fn set_current_pid(pid: Option<u64>) {
+    CURRENT_PID.with(|c| c.set(pid));
+}
 
 /// Dispatch outcome emitted on a trace line.
 #[derive(Debug, Clone, Copy)]
@@ -102,10 +128,17 @@ pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: Disp
     if !trace_enabled() {
         return;
     }
-    eprintln!(
-        "dreamvm-dispatch {site} {module}:{function}/{arity} -> {outcome}",
-        outcome = outcome.as_str()
-    );
+    let pid_label = CURRENT_PID.with(|c| c.get());
+    match pid_label {
+        Some(pid) => eprintln!(
+            "dreamvm-dispatch pid={pid} {site} {module}:{function}/{arity} -> {outcome}",
+            outcome = outcome.as_str()
+        ),
+        None => eprintln!(
+            "dreamvm-dispatch {site} {module}:{function}/{arity} -> {outcome}",
+            outcome = outcome.as_str()
+        ),
+    }
 }
 
 /// Emit an autoload-failure diagnostic if `DREAMVM_TRACE_DISPATCH` is enabled.

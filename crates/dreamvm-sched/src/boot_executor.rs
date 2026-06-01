@@ -252,11 +252,11 @@ impl<'a> BootExecutor<'a> {
                 arity: 1,
                 reason,
             }),
-            DriveOutcome::Wedged => Err(BootExecError::ApplyFailed {
+            DriveOutcome::Wedged(snapshot) => Err(BootExecError::ApplyFailed {
                 module: BOOT_DRIVER_MODULE.to_string(),
                 function: BOOT_DRIVER_FUNCTION.to_string(),
                 arity: 1,
-                reason: "run queue drained while boot driver still alive".to_string(),
+                reason: format!("run queue drained while boot driver still alive\n{snapshot}"),
             }),
             DriveOutcome::BudgetExceeded => Err(BootExecError::ApplyWedged {
                 module: BOOT_DRIVER_MODULE.to_string(),
@@ -366,7 +366,9 @@ enum DriveOutcome {
     /// The string is a diagnostic only.
     Crashed(String),
     /// Scheduler drained with the target still alive (nothing else can wake it).
-    Wedged,
+    /// Carries a rendered snapshot of every live process at the drain point
+    /// (`pid status module ip` per line) -- iter 36 wedge diagnostic.
+    Wedged(String),
     /// Slot budget exhausted; the target did not reach a terminal state.
     BudgetExceeded,
 }
@@ -406,7 +408,7 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
             RunResult::NodeTerminated(reason) => {
                 return DriveOutcome::Crashed(format!("node terminated: {reason:?}"));
             }
-            RunResult::Drained => return DriveOutcome::Wedged,
+            RunResult::Drained => return DriveOutcome::Wedged(scheduler.render_process_snapshot()),
             // Yielded / Waiting / other process's Exited|Exception -- keep
             // driving.
             _ => continue,

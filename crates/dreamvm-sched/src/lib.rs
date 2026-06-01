@@ -447,6 +447,48 @@ impl Scheduler {
         &self.module_table
     }
 
+    /// Render a one-line-per-process snapshot of every live process in the
+    /// scheduler: `pid=N status=... module=... ip=N`.
+    ///
+    /// Iter 36 wedge diagnostic: when [`BootExecutor::run`] hits the
+    /// "run queue drained while target still alive" path, the previous
+    /// error gave no information about *why* every process parked. With
+    /// this snapshot the wedge reason names each parked process by pid,
+    /// status (Running / Waiting / ...), current module, and IP --
+    /// enough to grep the disasm and find the parked instruction.
+    ///
+    /// Read-only over `self`. Pool / table snapshots are by-pid scans,
+    /// cost O(n_processes); only emitted on the wedge path.
+    pub fn render_process_snapshot(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::from("live processes:\n");
+        let pids: Vec<ErlPid> = self.table.iter_pids().collect();
+        for pid in pids {
+            let status_str = self
+                .table
+                .get(&pid)
+                .map(|p| format!("{:?}", p.status))
+                .unwrap_or_else(|| "<gone>".to_string());
+            let (module_name, ip) = match self.pool.get_task(&pid) {
+                Some(task) => (
+                    task.interp
+                        .module
+                        .as_ref()
+                        .map(|m| m.name.atom().as_str().to_owned())
+                        .unwrap_or_else(|| "<no-module>".to_string()),
+                    task.interp.ip,
+                ),
+                None => ("<no-task>".to_string(), 0),
+            };
+            let _ = writeln!(
+                out,
+                "  pid={pid_id} status={status_str} module={module_name} ip={ip}",
+                pid_id = pid.id()
+            );
+        }
+        out
+    }
+
     /// On-demand code loading (D1b): resolve `module` on the code path, read +
     /// parse + lower its `.beam`, and register it in both the cross-module
     /// dispatch table AND the code-server registry.
