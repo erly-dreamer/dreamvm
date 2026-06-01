@@ -4060,6 +4060,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // ProcessBifCtx. `None` (unhandled function) falls through
                     // to the module_table path below so OTP's
                     // application_controller.beam clauses still resolve.
+                    trace_dispatch(
+                        "CallExt",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
                     match ac_result {
                         AcOutcome::Value(result) => {
                             process.x_regs[0] = result;
@@ -4096,6 +4103,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // then hits the auto-load hook, which fails to find
                     // `code.beam` and raises undef -- the OTP outcome for an
                     // unknown `code` function.
+                    trace_dispatch(
+                        "CallExt",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
                     match code_result {
                         Ok(result) => {
                             process.x_regs[0] = result;
@@ -4126,6 +4140,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // `None` falls through to the pure `BifTable` so the
                     // bread-and-butter `erlang:*` BIFs registered via `#[bif]`
                     // continue to dispatch the same way.
+                    trace_dispatch(
+                        "CallExt",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
                     match rt_result {
                         Ok(result) => {
                             process.x_regs[0] = result;
@@ -4929,6 +4950,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // application_controller:* interception (B1, tail-call path).
                     // See the call-path arm for the rationale; the difference here
                     // is the tail-return (pop the current frame, no new frame).
+                    trace_dispatch(
+                        "CallExtOnly",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
                     match ac_result {
                         AcOutcome::Value(result) => {
                             process.x_regs[0] = result;
@@ -4959,6 +4987,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // code:* interception (D1b, tail-call path). See the CallExt
                     // arm; the difference is the tail-return (pop the frame, no
                     // new frame).
+                    trace_dispatch(
+                        "CallExtOnly",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
                     match code_result {
                         Ok(result) => {
                             process.x_regs[0] = result;
@@ -4985,6 +5020,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 {
                     // erlang:* / erts_internal:* runtime interception,
                     // tail-call path (v0.5 Phase 2 batch 2+5). See CallExt.
+                    trace_dispatch(
+                        "CallExtOnly",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
                     match rt_result {
                         Ok(result) => {
                             process.x_regs[0] = result;

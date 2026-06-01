@@ -36,6 +36,12 @@ pub enum DispatchOutcome {
     Bif,
     /// Dispatched as a `ProcessBifTable` BIF (e.g. `erlang:spawn/3`).
     ProcessBif,
+    /// Dispatched into a hard-coded interpreter intercept that bypasses the
+    /// BIF tables (`application_controller:*` -> Rust controller,
+    /// `code:*` -> Rust code-server registry, scheduler-state-aware
+    /// `erlang:*` / `erts_internal:*` -- see `dispatch_runtime_bif`, etc.).
+    /// The module name in the trace line names which intercept fired.
+    Intercept,
     /// Dispatched into a loaded user module's body.
     UserModule,
     /// Module is absent from the loaded set; auto-load signalled.
@@ -49,6 +55,7 @@ impl DispatchOutcome {
         match self {
             Self::Bif => "bif",
             Self::ProcessBif => "process_bif",
+            Self::Intercept => "intercept",
             Self::UserModule => "user_module",
             Self::Autoload => "autoload",
             Self::Undef => "undef",
@@ -89,4 +96,25 @@ pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: Disp
         "dreamvm-dispatch {site} {module}:{function}/{arity} -> {outcome}",
         outcome = outcome.as_str()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The trace is env-gated: a single one-shot smoke test over the in-process
+    /// `trace_enabled` decision proves the latch + outcome rendering at least
+    /// compiles and produces the documented shape. Cannot exercise the
+    /// env-on branch directly because `OnceLock` would latch a per-process
+    /// answer for every later test in this binary, so we drive the formatting
+    /// half independently of the gate.
+    #[test]
+    fn outcome_strings_match_documented_shape() {
+        assert_eq!(DispatchOutcome::Bif.as_str(), "bif");
+        assert_eq!(DispatchOutcome::ProcessBif.as_str(), "process_bif");
+        assert_eq!(DispatchOutcome::Intercept.as_str(), "intercept");
+        assert_eq!(DispatchOutcome::UserModule.as_str(), "user_module");
+        assert_eq!(DispatchOutcome::Autoload.as_str(), "autoload");
+        assert_eq!(DispatchOutcome::Undef.as_str(), "undef");
+    }
 }
