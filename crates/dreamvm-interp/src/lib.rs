@@ -189,6 +189,20 @@ pub struct ProcessBifCtx<'a> {
     /// The ordered `ebin` search dirs for the `code:*` BIFs (paired with
     /// `code_server`). `Some` together with `code_server` or both `None`.
     pub code_path: Option<&'a mut dreamvm_code_server::CodePath>,
+    /// Modules loaded *during* the current slot via the `code:ensure_loaded`
+    /// / `code:load_file` intercepts. Drained by the scheduler at slot end
+    /// into `Scheduler::module_table` so the next process's `ctx` snapshot
+    /// observes the load without going through the auto-load hook.
+    ///
+    /// `splice_module_table` updates THIS slot's `ctx.module_table`
+    /// snapshot eagerly (so same-slot dispatch sees the new module); this
+    /// list propagates the same updates to the scheduler's authoritative
+    /// table at the slot boundary. Without it, a cross-slot first-touch of
+    /// the freshly-loaded module would miss `Scheduler::module_table`,
+    /// trigger the auto-load hook, observe the code server already has the
+    /// module, splice it -- an extra roundtrip per cross-slot first
+    /// reference. Same drain pattern `spawn_requests` and `wakeups` use.
+    pub loaded_modules: Vec<Arc<DreamModule>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1621,16 +1635,19 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             };
             match server.ensure_loaded(&m, path, lower) {
                 Ok(_) => {
-                    // Mirror the freshly-loaded module into the dispatch
-                    // table snapshot held by this slot so a later CallExt or
-                    // `apply/3` in the *same* slot can resolve the target
-                    // without waiting for the auto-load hook (which fires
-                    // only when a dispatch arm misses the module_table; the
-                    // explicit ensure_loaded should observe the load here
-                    // and now). Without this, a same-slot `apply(M, F, A)`
-                    // raises badarg because the snapshot is stale.
+                    // Mirror the freshly-loaded module into:
+                    //   (a) `ctx.module_table` -- so same-slot dispatch
+                    //       (CallExt / apply/3) resolves the target without
+                    //       waiting for the auto-load hook;
+                    //   (b) `ctx.loaded_modules` -- so the scheduler can
+                    //       drain it into `Scheduler::module_table` at slot
+                    //       end (the next slot's `ctx` is cloned from there,
+                    //       so without this drain a cross-slot first-touch
+                    //       would still miss and trigger an extra auto-load
+                    //       roundtrip).
                     if let Some(dm) = ctx.code_server.as_deref().unwrap().lookup_current(&m) {
-                        splice_module_table(&mut ctx.module_table, dm);
+                        splice_module_table(&mut ctx.module_table, Arc::clone(&dm));
+                        ctx.loaded_modules.push(dm);
                     }
                     Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
                 }
@@ -9516,6 +9533,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -10080,6 +10098,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
@@ -11866,6 +11885,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         let result = run(&mut process, &module, &bif_table, Some(&mut ctx))
@@ -11930,6 +11950,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
@@ -12069,6 +12090,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -12153,6 +12175,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -12237,6 +12260,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -12385,6 +12409,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         // Return value is X(0) -- the first message received.
@@ -12508,6 +12533,7 @@ mod tests {
                 application: None,
                 code_server: None,
                 code_path: None,
+                loaded_modules: Vec::new(),
             };
 
             dispatch_loop::<LatencyPolicy>(
@@ -12600,6 +12626,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -12859,6 +12886,7 @@ mod tests {
                 application: None,
                 code_server: None,
                 code_path: None,
+                loaded_modules: Vec::new(),
             };
 
             let result = dispatch_loop::<LatencyPolicy>(
@@ -13006,6 +13034,7 @@ mod tests {
             application: None,
             code_server: None,
             code_path: None,
+            loaded_modules: Vec::new(),
         };
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }
@@ -13478,6 +13507,7 @@ mod tests {
                 application: Some(&mut controller),
                 code_server: None,
                 code_path: None,
+                loaded_modules: Vec::new(),
             };
             handle_register_started(&mut ctx, &app, &perm, &master, &sup)
                 .expect("register_started must succeed");

@@ -633,7 +633,7 @@ impl Scheduler {
         // process table. The block scope ensures `proc_ctx` (and thus the
         // mutable borrow of `self.table`) is dropped before the subsequent
         // `self.table.exit_process(...)` calls below.
-        let (result, wakeups, signal_wakeups) = {
+        let (result, wakeups, signal_wakeups, loaded_modules) = {
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
                 process_bif_table: &self.process_bif_table,
@@ -650,6 +650,7 @@ impl Scheduler {
                 application: Some(&mut self.application_controller),
                 code_server: Some(&mut self.code_server),
                 code_path: Some(&mut self.code_path),
+                loaded_modules: Vec::new(),
             };
             let dispatcher = Dispatcher::<LatencyPolicy>::new();
             // K1: publish the running pid so a blocking-I/O BIF that traps can
@@ -666,8 +667,22 @@ impl Scheduler {
             async_bif::clear_current_pid();
             let wakeups = proc_ctx.wakeups;
             let signal_wakeups = proc_ctx.signal_wakeups;
-            (outcome, wakeups, signal_wakeups)
+            // Drain any modules that the `code:ensure_loaded` / `code:load_file`
+            // intercepts loaded this slot. The intercepts already spliced
+            // them into `proc_ctx.module_table` (the slot's eager snapshot);
+            // here we mirror those loads into `Scheduler::module_table` so
+            // the *next* slot's `ProcessBifCtx` is cloned from a table that
+            // already has them. Without this drain, every cross-slot
+            // first-touch of a freshly-loaded module misses, triggers an
+            // auto-load roundtrip, and the auto-load hook converges -- the
+            // observable behaviour is the same but with an extra round
+            // through `error_handler:undefined_function/3`.
+            let loaded_modules = std::mem::take(&mut proc_ctx.loaded_modules);
+            (outcome, wakeups, signal_wakeups, loaded_modules)
         };
+        for dm in loaded_modules {
+            self.register_module(dm);
+        }
 
         // Process wakeups: re-enqueue any Waiting processes that received a message.
         // ProcessTable::send does NOT change process status; the scheduler is the
