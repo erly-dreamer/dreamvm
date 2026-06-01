@@ -108,59 +108,52 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 30 -- `erl_features:init_features/0` raises
-`badfun` on its `lists:foldl/3` callback (a 2-arity fun with
-env_len=1).** iter 29 instrumented the boot driver to surface
-`{error, _}` returns from `apply/3` (previously swallowed); the
-probe now names the real failure. The decoded exception:
+**Phase 3 iteration 31 -- `code:do_start/0` badmatches
+`init:get_argument(root)` against `{ok,[[Root0]]}` but DREAM's
+intercept returns `error` for every flag.** iter 30 fixed the
+stale module_table snapshot in `apply_fun_inner`; the kernel
+autoload sweep + `erl_features:init_features/0` now run cleanly.
+The next blocker is OTP's `code:do_start/0:1686`:
+`{ok,[[Root0]]} = init:get_argument(root)`. DREAM's
+`init_get_argument_answer` (iter 27 + earlier) returns the atom
+`error` for every atom flag because there is no command-line
+state. `root` needs to return the OTP installation root the
+scheduler is reading modules from -- it's not a true command-line
+arg, it's the path the boot driver / scheduler knows from its
+`code_path`.
 
-```
-{boot_failed,
- {apply, application, ensure_all_started, 1,
-  {returned_error,
-   {kernel, shutdown,
-    {failed_to_start_child, code_server,
-     {'EXIT',
-      {{badfun, Fun(`-init_features/0-fun-5-`/2/env_len=1)},
-       [{erl_features, init_features, 0, []},
-        {erl_features, enabled, 0, []},
-        {code, load_code_server_prerequisites, 0, []},
-        {code, do_start, 0, []},
-        {supervisor, do_start_child_i, 3, []}, ...]}}}}}}}
-```
-
-The fun is `erl_features.erl:447`: `fun(Ftr, {Ftrs, Keys}) -> ...
-end`, captures one variable (`Map`). It's the foldl callback over
-`Features`. With `init:get_arguments/0` returning `[]` the foldl
-is *non-empty* because `collect_features([], approved())` returns
-the full approved-features list as Features. The fun-call itself
-is what fails: DREAM either builds a fun whose dispatch surface
-doesn't match the arity 2 + env_len 1 shape, or `lists:foldl`'s
-`apply_fun` mishandles a 2-arity fun with a non-empty env.
-
-**Definition of done:** identify whether the bug is fun
-construction (`make_fun3` / env vector) or fun invocation
-(`apply_fun` for fun_arity=2 with env_len=1). Reproduce in a
-focused interp test (a small `lists:foldl` with a closure that
-captures one variable, against a 2-element list); fix; preflight
-green; re-run the probe and name iter 31.
+**Definition of done:** make the `init:get_argument(root)` (and
+likely `mode` + `nostick`) intercepts return real values rather
+than always `error`. Simplest fit: derive `root` from the first
+common ancestor of the scheduler's code path (or from a Rust-side
+`Scheduler::set_init_arg(...)` setter populated by the probe /
+daemon at startup). Add per-arg test coverage; re-run the probe;
+name iter 32.
 
 ## Last completed
 
-**iter 29 -- boot driver surfaces `{error, _}` apply returns.**
-The phase3 probe sailed all the way through code_server init
-plus logger setup then panicked silently because
-`application:ensure_all_started/1` returns `{error, Reason}`
-without raising, and the boot driver swallowed the result with
-`_ = apply(...)`. Patched `handle_apply` in
-`crates/dreamvm-application/sources/dreamvm_boot_driver.erl` to
-match `{error, Reason}` and re-raise as `{boot_failed, {apply,
-Mod, Fun, Arity, {returned_error, Reason}}}`. Regenerated the
-embedded `.beam` via `cargo xtask gen-fixtures`. Existing
-`boot_executor` tests still green (no test relied on a swallowed
-`{error, _}`). The probe now surfaces the real failure: a
-`badfun` raised inside `erl_features:init_features/0`'s
-`lists:foldl/3` callback -- queued as iter 30 in *Now*.
+**iter 30 -- `apply_fun_inner` module_table snapshot was stale.**
+iter 29 surfaced the kernel-boot crash as a `badfun` on
+`erl_features:init_features/0`'s 2-arity / env_len=1 closure passed
+to `lists:foldl/3`. A focused unit-level reproducer (closure
+captures one variable, foldl in the same process) ran clean -- the
+bug was scheduler-level. Tracing in `apply_fun_inner` named the
+shape: closure built in `erl_features`, BIF invoked from a process
+whose `home_module` was `proc_lib`, and `closure.module` was not
+in `self.module_table` despite `erl_features` being live in the
+scheduler. Root cause: `process.module_table` was sync'd from
+`ctx.module_table` only on first dispatch entry (line guarded by
+`is_none()`); modules autoloaded after that first entry never
+made it into the stale snapshot. Fix: always refresh from
+`ctx.module_table` on every dispatch entry (cheap -- `Arc::clone`
+is O(1)). Preflight green; the probe walks further now and
+surfaces `code:do_start/0`'s `init:get_argument(root)` badmatch
+as iter 31's surface.
+
+The reproducer fixture (`foldl_closure_env_test.erl` + two
+oracle entries) is kept as a positive regression net for the
+isolated foldl-closure-with-env shape, even though it didn't
+catch the snapshot-staleness bug on its own.
 
 ## Up next
 

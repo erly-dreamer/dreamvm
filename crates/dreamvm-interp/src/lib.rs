@@ -3937,8 +3937,17 @@ fn dispatch_loop<P: SchedulingPolicy>(
     // defining module differs from the process's home module (e.g. a fun
     // built in `supervisor:check_startspec` invoked via `lists:all/2`
     // from a process whose home module is `proc_lib`).
-    if process.module_table.is_none()
-        && let Some(ctx) = proc_ctx.as_ref()
+    //
+    // Refresh on every dispatch entry, not just first-time: each slot's
+    // ctx carries the scheduler's latest module_table Arc, and modules
+    // autoloaded *after* this process first entered dispatch would
+    // otherwise be invisible to `apply_fun`'s closure-module resolution.
+    // The iter-30 surface was erl_features:init_features/0's fun-5
+    // closure: erl_features autoloaded mid-boot, the stale snapshot on
+    // process.module_table missed it, and apply_fun raised badfun for
+    // a closure whose module was already loaded by the scheduler.
+    // `Arc::clone` is O(1) (refcount bump only); no allocation.
+    if let Some(ctx) = proc_ctx.as_ref()
         && let Some(mt) = ctx.module_table.as_ref()
     {
         process.module_table = Some(Arc::clone(mt));

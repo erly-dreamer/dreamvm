@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "28.3"
-generated_at = "2026-06-01T11:30:16Z"
-git_commit   = "88e14874d93bec8bec509b177ea6328f45b39244"
+generated_at = "2026-06-01T16:46:02Z"
+git_commit   = "8c96544f6eef5dc19569b442ad1dc41da39b58f9"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -32,6 +32,7 @@ exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
 file_bif_test = "aa5a25def7b6db46992308a169233e441fc0ea6479657a6802f0980dae838859"
 float_arith = "4cb9239cbd888dc4af013fde84e7ca3abbfed4149f134bb6762b6d4932f24202"
+foldl_closure_env_test = "2d69e5fc541ab00622ce9499ed1b71a67190716afeca7408feace1f734abbc75"
 fun_call_test = "e8e8ec9bb56d3960c1ce61096f1c599efd3f551f129e6f7d545941fc616af85c"
 function_clause_test = "220d6a77d9152fa669794801c64667166b3ddb796c78bd556111bc894c4bb5c5"
 g1_app = "a04ee3b9190397861ff4e07fd519d9ade311078326c97a3ef8eb511e5115c5a6"

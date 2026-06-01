@@ -286,6 +286,33 @@ function = "make_fun"
 args = []
 expected_value = "42"
 
+# Phase 3 iter 30 reproducer: a 2-arity closure with env_len=1 invoked via
+# lists:foldl/3. The shape is what fences kernel boot inside
+# erl_features:init_features/0 (`lists:foldl(fun(X, Acc) -> ... captured ...
+# end, Init, List)`). If apply_fun's env binding is broken for fun_arity > 1,
+# this raises badfun and the test fails loudly here -- well before the
+# kernel-boot path masks the same defect.
+[[entries]]
+name = "foldl_closure_env_test_captures_one_2_list"
+fixture = "foldl_closure_env_test"
+function = "foldl_captures_one"
+args = ["2", "[1, 2, 3]"]
+# foldl(fun(X, Acc) -> Acc + X*2 end, 0, [1,2,3]) = 0+2+4+6 = 12.
+# `scheduled = true` is required because lists:foldl/3 is a higher-order
+# BIF (HoBifTable) that the Vm::call single-process path cannot reach.
+scheduled = true
+expected_value = "12"
+
+[[entries]]
+name = "foldl_closure_env_test_captures_map"
+fixture = "foldl_closure_env_test"
+function = "foldl_captures_map"
+args = []
+# Map = #{a=>1,b=>2,c=>3}; fold [a,b,c] looking up each one;
+# Found is reversed (cons-prepend): [c, b, a].
+scheduled = true
+expected_value = "{6, [c, b, a]}"
+
 [[entries]]
 name = "fun_call_test_make_fun_env_5"
 fixture = "fun_call_test"

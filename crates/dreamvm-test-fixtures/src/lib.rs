@@ -133,6 +133,8 @@ static JUMP_TEST_BEAM: &[u8] = include_bytes!("../fixtures/jump_test.beam");
 static FUNCTION_CLAUSE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/function_clause_test.beam");
 static CONS_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/cons_ops_test.beam");
 static FUN_CALL_TEST_BEAM: &[u8] = include_bytes!("../fixtures/fun_call_test.beam");
+static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/foldl_closure_env_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
 static SELECT_ARITY_TEST_BEAM: &[u8] = include_bytes!("../fixtures/select_arity_test.beam");
 static TRIM_TEST_BEAM: &[u8] = include_bytes!("../fixtures/trim_test.beam");
@@ -322,6 +324,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cons_ops_test" => CONS_OPS_TEST_BEAM,
         // v0.4 A1c fun-call opcode-coverage fixture.
         "fun_call_test" => FUN_CALL_TEST_BEAM,
+        // v0.5 Phase 3 iter 30: closure-with-env passed to lists:foldl/3.
+        "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
         // v0.4 A1d receive-marker opcode-coverage fixture.
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
@@ -425,6 +429,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "factorial",
         "file_bif_test",
         "float_arith",
+        "foldl_closure_env_test",
         "fun_call_test",
         "function_clause_test",
         "g1_app",
