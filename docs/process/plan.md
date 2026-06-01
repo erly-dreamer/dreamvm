@@ -96,53 +96,47 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 18 -- `init:get_argument/1` invoked with
-`init` not registered.** With iter 17 closed, `peer.beam`
-autoloads and `peer:supervision_child_spec/0` dispatches; its
-body calls `init:get_argument(user)`. OTP's `init.erl` request
-loop is `init ! {self(),Req}, receive {init,Rep} -> Rep end` --
-it relies on the `init` process being registered, which in C
-BEAM it always is. DREAM has no init process; the dispatch
-trace ends with `erlang:exit/1`. The empirical loop's standard
-move here mirrors iter 13's `application_controller` intercept:
-intercept `init:get_argument/1` (and any sibling `init:*` the
-boot trips on next) and answer from DREAM's command-line state
-without spawning a real init proc.
+**Phase 3 iteration 19 -- `erlang:trunc/1` missing BIF surfaces
+as `beam_lib.beam` autoload-to-undef.** With iter 18 closed
+(`init:get_argument/1` intercept lets `peer:supervision_child_spec/0`
+return `none`), the boot advances far further: `kernel_sup`
+starts logger, code_server, and a chain of supporting modules.
+Eventually the boot path calls `beam_lib:module_info/1` (likely
+from a code-loading helper inside `code:start_link/0` or
+`code_server`). The autoload finds `beam_lib.beam` but lowering
+bails on `unknown BIF erlang:trunc/1`, which leaves the function
+unresolved on re-run -- the canonical autoload-then-undef shape.
+The fix is the same as iter 14's bitwise-BIF batch: register
+`erlang:trunc/1` (and any other `erlang:*` numeric BIFs that the
+gap-sweep / probe surfaces alongside it) in the `bif-erlang`
+crate so `beam_lib.beam` lowers cleanly.
 
-**Definition of done:** intercept `init:get_argument/1` (default
-arm = `error`; `{ok, [Values]}` when DREAM's startup state
-carries the flag); confirm `peer:supervision_child_spec/0`
-returns `none` cleanly and `kernel:init/1` advances past the
-peer child spec; update *Now* to the next iteration's surface.
+**Definition of done:** register `erlang:trunc/1` (semantics:
+truncate a number towards zero, returning an integer; integers
+pass through unchanged; floats are truncated; `badarg` on
+non-numbers -- `erlang.erl:trunc/1` doc). Re-run the probe to
+confirm `beam_lib.beam` autoloads cleanly and the next boot
+blocker surfaces, then update *Now* to that surface.
 
 ## Last completed
 
-**Phase 3 iteration 17 -- `peer.beam` IR-lowering unblocked
-(`bs_init_writable` + `bs_get_binary2`).** The
-`phase3_otp_module_loadability` regression-net diagnostic named
-the real surface on the first re-run: two binary opcodes the IR
-lowerer did not yet handle. 17a added the zero-arity
-`BsInitWritable` (writes empty binary to X(0); the size hint is
-ignored since DREAM's immutable `Repr::Binary` cannot exploit it
--- the writable-binary optimisation collapses into copy-on-
-append, visible BEAM semantics unchanged). 17b added the
-7-operand `BsGetBinary2` -- the legacy fixed-size / all-
-remaining extract the OTP 28 compiler still emits standalone for
-dynamic-size and whole-tail shapes (also in `prim_file.beam` and
-`erlang.beam`) -- with a `size_all` boolean so the runtime hot
-path dispatches on a bool rather than an interned atom; interp
-handler mirrors `BsMatchCommand::Binary` semantics (commit-on-
-success, fail-branch on shortfall/negative size,
-UnsupportedInstruction on unaligned sub-byte tails per the
-deferred bit-level rep note in dreamvm-term's scope-doc).
+**Phase 3 iteration 18 -- `init:get_argument/1` intercept.**
+Wired a new `dispatch_init` helper alongside the existing
+`dispatch_application_controller` / `dispatch_code_bif`
+machinery. The default arm for `get_argument/1` returns the bare
+atom `error` -- the exact shape OTP's `init.erl:391-395` returns
+for a missing flag -- because DREAM has no command-line state
+plumbed through yet; when that surface lands, the same helper
+is the lookup point. The intercept fires at both `CallExt` and
+`CallExtOnly` dispatch sites; unmodelled `init:*` calls fall
+through to the regular module path so they surface as autoload
++ undef (a louder signal than a wrong answer).
 
-Probe now advances `kernel:init/1` through
-`peer:supervision_child_spec/0` into `init:get_argument/1` (iter
-18 blocker). `phase3_otp_module_loadability` flipped: `peer` and
-`erlang` to `Expect::Ok`; `prim_file` to
-`KnownGap("nif_start")` (no-op marker opcode for NIF stubs --
-prim_file bodies never execute in DREAM's path so this is a
-regression net, not a boot blocker).
+Probe re-run: `peer:supervision_child_spec/0` now returns `none`
+cleanly; `kernel:init/1` advances past the peer child spec into
+the rest of the kernel supervision tree, through
+`logger:start_link`, `code:start_link`, and onward, surfacing
+the iter-19 blocker (`erlang:trunc/1` missing BIF, see *Now*).
 
 ## Up next
 
@@ -215,16 +209,13 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iter 17 routed: `bs_init_writable` + `bs_get_binary2`
-landed; `peer.beam` and `erlang.beam` flipped to `Expect::Ok` in
-phase3_otp_module_loadability; `prim_file.beam`'s KnownGap shifted
-to `nif_start` -- the opcode is a no-op marker for NIF stubs and
-DREAM does not load NIFs, so the lowering arm is trivial when the
-probe trips on it; flagged as a follow-on but not load-bearing
-for v0.5 boot since prim_file bodies never execute in DREAM's
-path. The iter-14 lesson held: the regression-net diagnostic
-named the real surface on the first re-run, no autoload-then-undef
-dead-ends.)
+(empty -- iter 18 routed: `init:get_argument/1` intercept fires,
+boot advances by many steps before tripping on the iter-19
+surface (`erlang:trunc/1`). The intercept design generalises to
+the rest of the `init:*` surface; when a future iteration adds
+DREAM-side startup-flag plumbing the same helper picks up the
+real values. The `nif_start` opcode follow-on from iter 17 still
+parked -- prim_file.beam bodies never execute in DREAM's path.)
 
 ## Open questions
 

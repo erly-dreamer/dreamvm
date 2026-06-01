@@ -1369,6 +1369,69 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
     }
 }
 
+/// `init:*` external-call interception.
+///
+/// In C BEAM `init` is the very first process: started by the runtime
+/// before kernel, registered under its own atom, and serving requests like
+/// `get_argument`, `get_arguments`, `script_id`, `boot/restart/stop`
+/// through `init ! {self(),Req}, receive {init,Rep} -> Rep end`
+/// (`erts/preloaded/src/init.erl:484`). DREAM has no init process: the
+/// Rust scheduler drives boot directly, and there is no place for that
+/// registered name to point at, so any call that auto-loaded `init.beam`
+/// and tried to run its request loop would hang or crash on the unregistered
+/// name. We intercept here at the dispatch level -- the same shape iter 13
+/// used for `application_controller:set_env/4 + unset_env/3`.
+///
+/// `get_argument/1` is the first request the OTP boot trips on (from
+/// `peer:supervision_child_spec/0`, asking whether the kernel was started
+/// with `-user peer`). The current command-line surface DREAM exposes is
+/// empty, so the answer is the atom `error` for every key -- the exact
+/// shape `init.erl` returns when the flag is absent
+/// (`erts/preloaded/src/init.erl:391-395`). When DREAM grows real
+/// startup-flag plumbing (the dreamvm-cli surface or a config seed), this
+/// helper is where the lookup wires in.
+///
+/// Returns `Some(Term)` for handled `init:*` MFAs; `None` falls through to
+/// the regular dispatch chain (autoload then user-module), which is what
+/// happens for any sibling `init:*` we have not modelled yet.
+fn dispatch_init<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    _ctx: &mut ProcessBifCtx<'_>,
+    func_name: &str,
+    arity: u32,
+) -> Option<Term> {
+    let args: Vec<Term> = (0..arity as usize)
+        .map(|i| process.x_regs[i].clone())
+        .collect();
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+    match (func_name, arity) {
+        // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
+        //
+        // Maps to `request({get_argument, Arg})` in OTP's init.erl. The
+        // emulator stores command-line flag values as a list-of-lists
+        // (each `-flag v1 v2` instance contributes one inner list); a
+        // missing flag returns the bare atom `error`. DREAM has no
+        // command-line state plumbed through yet, so the answer is
+        // `error` for every key. peer:supervision_child_spec/0 matches
+        // on `{ok, [["peer"]]}` for the `user` flag and falls through
+        // to `none` on `error`, which is what unblocks kernel:init/1.
+        ("get_argument", 1) => {
+            // Only an atom is a valid Flag in OTP; non-atoms cause the
+            // request to land in init's gen-server-like loop unmatched
+            // and the caller blocks forever. We mirror the OTP arm by
+            // letting non-atom inputs fall through to module dispatch
+            // -- if anyone ever exercises that path, the resulting
+            // undef will be a more useful signal than a silent `error`.
+            if !matches!(args[0].0, Repr::Atom(_)) {
+                return None;
+            }
+            Some(atom("error"))
+        }
+        _ => None,
+    }
+}
+
 /// `application_controller:load_application/1` (B1).
 ///
 /// Accepts the OTP `.app` resource term `{application, Name, Keys}` (the
@@ -4525,6 +4588,26 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             raise_exc!(exc);
                         }
                     }
+                } else if module_name == "init"
+                    && let Some(init_result) = proc_ctx
+                        .as_mut()
+                        .and_then(|ctx| dispatch_init(process, ctx, func_name, dest.arity))
+                {
+                    // init:* interception (iter 18, call path). DREAM has no
+                    // init process so the OTP request loop cannot run; we
+                    // answer get_argument/1 (and any sibling we model) here.
+                    // `None` falls through to the regular module-dispatch
+                    // path so any unmodelled init:* still autoloads init.beam
+                    // and raises undef -- a louder signal than a wrong answer.
+                    trace_dispatch(
+                        "CallExt",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
+                    process.x_regs[0] = init_result;
+                    process.ip += 1;
                 } else if (module_name == "erlang" || module_name == "erts_internal")
                     && let Some(rt_result) = proc_ctx.as_mut().and_then(|ctx| {
                         let args: Vec<Term> = (0..dest.arity as usize)
@@ -5542,6 +5625,22 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             raise_exc!(exc);
                         }
                     }
+                } else if module_name == "init"
+                    && let Some(init_result) = proc_ctx
+                        .as_mut()
+                        .and_then(|ctx| dispatch_init(process, ctx, func_name, dest.arity))
+                {
+                    // init:* interception (iter 18, tail-call path). See the
+                    // CallExt arm; the difference is the tail-return.
+                    trace_dispatch(
+                        "CallExtOnly",
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        DispatchOutcome::Intercept,
+                    );
+                    process.x_regs[0] = init_result;
+                    tail_return!();
                 } else if (module_name == "erlang" || module_name == "erts_internal")
                     && let Some(rt_result) = proc_ctx.as_mut().and_then(|ctx| {
                         let args: Vec<Term> = (0..dest.arity as usize)
