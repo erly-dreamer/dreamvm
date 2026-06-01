@@ -864,6 +864,49 @@ fn shim_spawn_opt_2(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:spawn_monitor/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:spawn_monitor/1` -- spawn a fun and monitor it atomically.
+///
+/// OTP body (`erts/preloaded/src/erlang.erl:10667`):
+///
+/// ```erlang
+/// spawn_monitor(F) when is_function(F, 0) ->
+///     erlang:spawn_opt(erlang, apply, [F, []], [monitor]).
+/// ```
+///
+/// Returns `{Pid, MonitorRef}`. Implemented as a thin shim over
+/// `bif_spawn_opt_2_inner` with a synthetic `[monitor]` options list,
+/// so the closure-spawn + atomic-monitor wiring is shared.
+const SPAWN_MONITOR_1_COST: u32 = 5;
+
+fn bif_spawn_monitor_1_inner(
+    caller: &Pid,
+    fun_arg: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    use dreamvm_term::Repr;
+    // Build the `[monitor]` opts list as a single-element cons. atom_or
+    // helpers aren't in this file's vocabulary; use the same cached_atom
+    // pattern as other BIFs.
+    let monitor_atom = Term::atom(
+        erly_symbols::Atom::from_utf8(b"monitor").expect("monitor is a valid ASCII atom"),
+    );
+    let opts = Term(Repr::Cons(Box::new((monitor_atom, Term(Repr::Nil)))));
+    bif_spawn_opt_2_inner(caller, fun_arg, opts, table)
+}
+
+fn shim_spawn_monitor_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_spawn_monitor_1_inner(caller, args[0].clone(), table)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:link/1
 // ---------------------------------------------------------------------------
 
@@ -3097,6 +3140,13 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 2,
         cost: SPAWN_OPT2_COST,
         func: shim_spawn_opt_2,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "spawn_monitor",
+        arity: 1,
+        cost: SPAWN_MONITOR_1_COST,
+        func: shim_spawn_monitor_1,
     },
     ProcessBifEntry {
         module: "erlang",
