@@ -13,7 +13,7 @@
 //! `EtsBifFn` carries an explicit `&mut EtsRegistry` parameter, matching the
 //! pattern established by `ProcessBifTable` for `ProcessTable`-dependent BIFs.
 //!
-//! # MFA surface (26 BIFs)
+//! # MFA surface
 //!
 //! Covers the OTP `ets:*` BIFs exercised by OTP behaviours and Phoenix:
 //! `new/2`, `insert/2`, `lookup/2`, `delete/1`, `delete/2`, `delete_object/2`,
@@ -21,7 +21,7 @@
 //! `info/1`, `info/2`, `select/1`, `select/2`, `select/3`,
 //! `select_delete/2`, `match/2`, `match_object/2`, `match_delete/2`,
 //! `lookup_element/3`, `lookup_element/4`, `give_away/3`,
-//! `update_element/3`, `update_counter/3`.
+//! `update_element/3`, `update_counter/3`, `whereis/1`.
 //!
 //! The `select/1,3` + `select_delete/2` + `match_delete/2` family unblocks
 //! Phoenix.Tracker.State's CRDT (join/leave/list use `select/3` batched folds,
@@ -40,7 +40,7 @@ use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
-use crate::registry::{EtsRegistry, parse_table_options};
+use crate::registry::{EtsRegistry, TableId, parse_table_options};
 use crate::table::atom_term;
 
 // ---------------------------------------------------------------------------
@@ -125,6 +125,28 @@ fn shim_lookup_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Resul
 fn shim_delete_1(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     ets.delete(&args[0], caller).map_err(|e| e.into_exception())
+}
+
+fn shim_whereis_1(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    // OTP `ets_whereis_1` (`erl_db.c::ets_whereis_1`): non-atom arg ->
+    // badarg; atom with no named table -> `undefined`; atom with a named
+    // table -> the tid.
+    let name = match &args[0].0 {
+        Repr::Atom(idx) => idx.atom().as_str().to_string(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    match ets.get_by_name(&name) {
+        Some(arc) => {
+            let id = arc.read().expect("ets table lock poisoned").id;
+            Ok(TableId(id).to_term())
+        }
+        None => Ok(atom_term("undefined")),
+    }
 }
 
 fn shim_delete_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
@@ -534,6 +556,13 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         cost: 5,
         func: shim_update_counter_3,
     },
+    EtsBifEntry {
+        module: "ets",
+        function: "whereis",
+        arity: 1,
+        cost: 5,
+        func: shim_whereis_1,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -788,21 +817,20 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_28_entries() {
-        // 28 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+    fn registry_has_exactly_29_entries() {
+        // 29 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
         // first/1, next/2, last/1, prev/2, info/1, info/2, select/2,
         // select/3, select/1, select_delete/2, match_delete/2,
         // match_object/2, match/2, lookup_element/3, lookup_element/4,
-        // give_away/3, update_element/3, update_counter/3.
-        // (insert_new/2 + all/0 landed in v0.5 Phase 2 batch 2 -- the
-        // OTP code_server queries `ets:all/0` during module management
-        // and `global`/supervisor use `ets:insert_new/2` as the atomic
-        // insert-if-absent primitive.)
+        // give_away/3, update_element/3, update_counter/3, whereis/1.
+        // (whereis/1 landed in v0.5 Phase 3 iteration 6 -- logger_config:new/1
+        // tail-calls it after every `ets:new` to obtain the tid for the
+        // table it just created as a named table.)
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            28,
-            "ETS_BIF_REGISTRY must contain exactly 28 entries"
+            29,
+            "ETS_BIF_REGISTRY must contain exactly 29 entries"
         );
     }
 
@@ -912,7 +940,16 @@ mod tests {
     }
 
     #[test]
-    fn all_22_entries_resolve_by_fa() {
+    fn lookup_whereis_1_resolves() {
+        let table = EtsBifTable::new();
+        assert!(
+            table.lookup("whereis", 1).is_some(),
+            "ets:whereis/1 must resolve"
+        );
+    }
+
+    #[test]
+    fn all_entries_resolve_by_fa() {
         // Every entry in the static registry must be findable by its own (function, arity).
         let table = EtsBifTable::new();
         for (i, entry) in ETS_BIF_REGISTRY.iter().enumerate() {
@@ -924,5 +961,61 @@ mod tests {
                 entry.arity,
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:whereis/1 behaviour (OTP `erl_db.c::ets_whereis_1`)
+    // -----------------------------------------------------------------------
+
+    fn caller_pid() -> ErlPid {
+        ErlPid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+            0,
+        )
+    }
+
+    fn atom_arg(name: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn whereis_returns_undefined_for_unknown_name() {
+        let mut ets = EtsRegistry::new();
+        let res = shim_whereis_1(&caller_pid(), &[atom_arg("no_such_table")], &mut ets).unwrap();
+        match res.0 {
+            Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "undefined"),
+            other => panic!("expected `undefined` atom, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn whereis_returns_tid_for_named_table() {
+        let mut ets = EtsRegistry::new();
+        let opts = crate::TableOptions {
+            named_table: true,
+            ..Default::default()
+        };
+        let created = ets
+            .new_table(atom_arg("logger_cfg"), opts, caller_pid())
+            .expect("create named table");
+        let res = shim_whereis_1(&caller_pid(), &[atom_arg("logger_cfg")], &mut ets).unwrap();
+        assert_eq!(
+            TableId::from_term(&res),
+            Some(created),
+            "whereis must return the tid for a named table",
+        );
+    }
+
+    #[test]
+    fn whereis_raises_badarg_for_non_atom() {
+        let mut ets = EtsRegistry::new();
+        let err =
+            shim_whereis_1(&caller_pid(), &[Term(Repr::Int(42))], &mut ets).expect_err("badarg");
+        assert!(
+            format!("{err:?}").contains("badarg"),
+            "non-atom whereis arg must raise badarg (got {err:?})",
+        );
     }
 }
