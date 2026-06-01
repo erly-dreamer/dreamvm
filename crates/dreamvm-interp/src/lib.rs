@@ -2101,6 +2101,119 @@ fn dispatch_erlang_runtime_bif(
                 atom("false")
             }))
         }
+        // erlang:get_module_info(Module) -> [Info]
+        // erlang:get_module_info(Module, Key) -> Value
+        //
+        // OTP: `erts/emulator/beam/erl_module.c::get_module_info_2` (and /1
+        // via beam_bif_load). The auto-generated `Mod:module_info/{0,1}`
+        // bodies that the compiler bakes into every BEAM module call
+        // `erlang:get_module_info(?MODULE, Key)`; the BIF reads the
+        // module's static metadata from the code-index entry.
+        //
+        // DREAM at v0.5 carries less metadata in `DreamModule` than C
+        // BEAM keeps in its module entry -- no attributes, no compile
+        // info, no md5 yet -- so we answer with what we have (module +
+        // exports from the loaded `DreamModule`) and return placeholders
+        // for the rest (`md5` -> 16 zero bytes; `attributes` / `compile`
+        // / `nifs` -> empty list; `native` -> `false`). Plumbing the
+        // attributes through the loader is a follow-up iter that lands
+        // when a real boot consumer reads them (e.g. behaviour
+        // resolution); the placeholder shape is enough to unblock
+        // `beam_lib:module_info/1`, which calls in here during the
+        // kernel boot's code_server start sequence.
+        //
+        // Unknown Key in /2 raises `badarg` (BEAM-compat). Unloaded
+        // module in /1 or /2 raises `badarg` (same).
+        ("get_module_info", 1) | ("get_module_info", 2) => {
+            let m_atom = match &args[0].0 {
+                Repr::Atom(a) => a.atom().clone(),
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            // The module must be loaded (in module_table or code_server).
+            let module_arc = ctx.module_table.as_ref().and_then(|mt| {
+                ctx.atom_table
+                    .intern(m_atom.as_str())
+                    .ok()
+                    .and_then(|idx| mt.get(&idx).cloned())
+            });
+            let Some(module_arc) = module_arc else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+
+            // Build the exports list: each function's {Name, Arity} as a
+            // 2-tuple. Sort is intentional: OTP's get_module_info returns
+            // exports in declaration order, but DREAM's FunctionIr vec is
+            // already in that order so no extra sort needed.
+            let exports = || -> Term {
+                let mut acc = Term(Repr::Nil);
+                for f in module_arc.functions.iter().rev() {
+                    let name = Term::atom(f.name.atom().clone());
+                    let arity = Term::from(i64::from(f.arity));
+                    let pair = Term(Repr::Tuple(vec![name, arity]));
+                    acc = Term(Repr::Cons(Box::new((pair, acc))));
+                }
+                acc
+            };
+
+            // The full per-key answers. Placeholders for metadata DREAM
+            // does not yet preserve in DreamModule.
+            let answer_for = |key: &str| -> Option<Term> {
+                match key {
+                    "module" => Some(Term::atom(m_atom.clone())),
+                    "exports" => Some(exports()),
+                    // md5: 16 zero bytes. Once the loader plumbs the .beam
+                    // MD5 into DreamModule, swap to the real value.
+                    "md5" => Some(Term::binary(vec![0u8; 16])),
+                    // Empty placeholders; backlog item for the real plumb.
+                    "attributes" | "compile" | "nifs" | "deprecated" => Some(Term(Repr::Nil)),
+                    "native" => Some(atom("false")),
+                    // Used by `code:module_md5/1` indirectly; we surface
+                    // a 0-length binary for symmetry with md5's
+                    // placeholder. A real value here is unusual outside
+                    // distributed-load scenarios.
+                    "functions" => {
+                        // `functions` (without /1 vs /2 distinction) is
+                        // sometimes interpreted as a synonym for
+                        // `exports` (the compiler-generated /0 body
+                        // includes only exports). Mirror OTP: same
+                        // shape as `exports`.
+                        Some(exports())
+                    }
+                    _ => None,
+                }
+            };
+
+            if arity == 1 {
+                // /1 returns the full proplist of {Key, Value} pairs.
+                // OTP's canonical order is module, exports, attributes,
+                // compile, native, md5 -- we mirror it so any caller
+                // matching by position works.
+                let pairs: Vec<(&str, Term)> = vec![
+                    ("module", answer_for("module").unwrap()),
+                    ("exports", answer_for("exports").unwrap()),
+                    ("attributes", answer_for("attributes").unwrap()),
+                    ("compile", answer_for("compile").unwrap()),
+                    ("native", answer_for("native").unwrap()),
+                    ("md5", answer_for("md5").unwrap()),
+                ];
+                let mut list = Term(Repr::Nil);
+                for (k, v) in pairs.into_iter().rev() {
+                    let pair = Term(Repr::Tuple(vec![atom(k), v]));
+                    list = Term(Repr::Cons(Box::new((pair, list))));
+                }
+                Some(Ok(list))
+            } else {
+                // /2 -- single-key answer.
+                let key = match &args[1].0 {
+                    Repr::Atom(a) => a.atom().as_str().to_string(),
+                    _ => return Some(Err(Exception::badarg_no_interner())),
+                };
+                match answer_for(&key) {
+                    Some(v) => Some(Ok(v)),
+                    None => Some(Err(Exception::badarg_no_interner())),
+                }
+            }
+        }
         // erlang:system_info(Key) -> Value
         //
         // OTP: `erts/emulator/beam/erl_bif_info.c::system_info_1`. A

@@ -96,46 +96,41 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 21 -- `erlang:get_module_info/2` falls
-through to `erlang:nif_error/1`.** iter 20 closed the
-`bs_skip_bits2` IR gap; `beam_lib.beam` now lowers and
-autoloads, and `beam_lib:module_info/1` dispatches into the
-auto-generated body, which calls `erlang:get_module_info(Module,
-Key)`. In C BEAM, `erlang:get_module_info/{1,2}` is a BIF (in
-`bif.tab`); in DREAM it isn't registered, so the dispatch falls
-through to user_module (autoload of `erlang.beam`), which has
-the standard OTP nif_error stub -- the body raises
-`error:undef`, and logger + gen:unregister_name + erlang:exit/1
-unwind the boot.
+**Phase 3 iteration 22 -- `erlang:-/1` (unary minus) missing
+BIF surfaces as `binary.beam` autoload-to-undef.** iter 21
+intercepted `erlang:get_module_info/{1,2}` so
+`beam_lib:module_info/1` returns cleanly. The boot then
+autoloads `binary.beam`, which the IR lower bails on:
+`unknown BIF erlang:-/1`. DREAM has `erlang:-/2` (binary
+subtract) but not `erlang:-/1` (unary minus / negation). The
+fix is the same shape as iter 19's `erlang:trunc/1`: register
+the BIF in `bif-erlang`.
 
-**Definition of done:** register `erlang:get_module_info/1` and
-`erlang:get_module_info/2` as BIFs in `bif-erlang`. /1 returns
-the full module-info proplist (exports, attributes, compile,
-md5, native, module); /2 returns the value for a single key.
-Both consume the module name as the first arg. The data sources
-are the loaded `DreamModule` (exports + attributes + md5) plus
-DREAM's per-VM state where applicable; see
-`erts/preloaded/src/erlang.erl:get_module_info` for the canonical
-shape. Confirm `beam_lib:module_info/1` returns cleanly and the
-next boot blocker surfaces.
+**Definition of done:** register `erlang:-/1` -- negation,
+returning the numeric negation of the argument; integers stay
+integers (small/big), floats stay floats, non-numbers raise
+`badarith` (mirrors `erts/emulator/beam/bif.c::minus_1`).
+Pinned in `bif_registry_wiring`. Confirm `binary.beam` lowers
+cleanly and the next boot blocker surfaces.
 
 ## Last completed
 
-**Phase 3 iteration 20 -- `bs_skip_bits2` IR opcode.** Legacy
-skip-bits opcode (OTP genop 120, arity 5): advance a match
-context by `Sz * Unit` bits, branch to `fail` on shortfall or
-negative size. `bs_match` (OTP 25+) folds most skips into a
-`Skip` command inside a command list, but the OTP 28 compiler
-still emits standalone `bs_skip_bits2` in some binary-decoding
-paths -- `beam_lib.beam` is the surface that named the gap. The
-IR variant carries `{fail, ms, size, unit}` (the flags operand
-is dropped: skip carries no bit layout). Interp handler mirrors
-`BsGetBinary2`'s commit-on-success discipline -- the advanced
-context is written back to its register only after the skip
-succeeds. Lower test + three interp tests pin the position
-advance, the shortfall branch, and the negative-size branch.
-Probe advances past `bs_skip_bits2` into `erlang:get_module_info/2`
-falling through to `erlang.beam`'s `nif_error` stub (iter 21).
+**Phase 3 iteration 21 -- `erlang:get_module_info/{1,2}`
+intercepts.** Wired into `dispatch_erlang_runtime_bif` (alongside
+the existing `module_loaded/1`, `system_info/1`, `finish_loading/1`
+intercepts) since the answer needs access to the loaded module
+table (via `ProcessBifCtx`). /1 returns the full proplist
+(module, exports, attributes, compile, native, md5 in OTP's
+canonical order); /2 returns the value for a single key. Module
+and exports come from the loaded `DreamModule` (functions list);
+md5 is a 16-zero-byte placeholder and attributes/compile/nifs
+are empty lists since DREAM does not yet preserve that .beam
+metadata in DreamModule -- backlog item for when a real boot
+consumer reads them (e.g. behaviour resolution). Unknown Key
+raises `badarg` (BEAM-compat). The placeholder shape unblocks
+`beam_lib:module_info/1` (the kernel boot's first caller);
+probe advances into the next blocker (`erlang:-/1` missing BIF,
+beam_lib for `binary.beam`'s lower; iter 22).
 
 ## Up next
 
