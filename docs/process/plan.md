@@ -96,70 +96,68 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 14 -- `os:internal_init_cmd_shell/0` autoload
-resolves but dispatches as undef.** Iter 13 closed the hung
-`gen_server:call` by adding the `application_controller:set_env/4`
-intercept (the previous trace's call was application.erl's set_env/4
-falling through to user_module because only set_env/3 was intercepted;
-application_controller.erl's set_env/4 then did
-`gen_server:call(?AC, ...)` against a non-existent gen_server). With
-set_env/4 + unset_env/3 intercepted, boot now drives the
-`init_kernel_handlers` set_env chain to completion and reaches
-`os:internal_init_cmd_shell/0`, which OTP's `os.beam` exports but
-DREAM dispatches as undef immediately after autoload. Either the
-autoload didn't actually publish the module, the exports list isn't
-being honoured, or the dispatch is matching against the wrong arity
-slot.
+**Phase 3 iteration 15 -- `file:native_name_encoding/0` is a NIF
+DREAM doesn't provide.** Iter 14 added the bitwise BIF family
+(band/bor/bxor/bsl/bsr/bnot), which unblocked `os.beam` loading and
+let `os:internal_init_cmd_shell/0` dispatch into user_module. That
+function takes the Unix branch and calls `file:read_file_info(
+"/bin/sh", [raw])` which converts the filename via
+`file:native_name_encoding/0` -- which OTP's `file.beam` defines as
+`erlang:nif_error(undef)` (the NIF placeholder). DREAM doesn't load
+NIFs, so the placeholder body raises `error:undef`, propagates past
+all the local catches, and crashes `kernel:start`. Net: the probe's
+trace tail is now `file:native_name_encoding/0 -> user_module ->
+erlang:nif_error/1 -> erlang:exit/1`.
 
-**Definition of done:** name why `os:internal_init_cmd_shell/0`
-resolves to undef despite being exported by `os.beam` (autoload
-failure? module-table publish gap? exports-lookup mismatch?),
-implement the fix, and confirm the boot continues past
-`persistent_term:put(?KERNEL_OS_CMD_SHELL_KEY, Shell)` into whatever
-the next surface is. When `is_running("kernel")` flips green, drop
-`#[ignore]` on the probe in the same commit and Phase 3 joins the
-regular gate.
+**Definition of done:** intercept `file:native_name_encoding/0`
+returning the platform's filename encoding atom (`utf8` on Linux,
+matching OTP's runtime default), confirm `file:read_file_info` then
+delegates into `prim_file:read_file_info/2` (the `raw` path), and
+name whichever blocker surfaces next (likely `prim_file:read_file_info/2`
+-- DREAM has `/1` but not `/2`). When `is_running("kernel")` flips
+green, drop `#[ignore]` on the probe in the same commit and Phase 3
+joins the regular gate.
 
 ## Last completed
 
-**Phase 3 iteration 13 -- `application_controller:set_env/4` +
-`unset_env/3` intercept.** Iter 12's trace ended on a hung
-`gen_server:call/3 -> gen:call/4` chain that drained the run queue.
-The trace tail showed `application:set_env/4 -> user_module ->
-application_controller:set_env/4 -> autoload -> user_module`: only
-`set_env/3` was intercepted, so the arity-4 call fell through to the
-real `application_controller.beam`, which is a `gen_server` and dials
-`gen_server:call(?AC, {set_env, ...})` against a name DREAM never
-registers (the controller is Rust). The caller parked on a receive
-and the run queue drained while the boot driver waited.
+**Phase 3 iteration 14 -- bitwise BIFs
+(`band/bor/bxor/bsl/bsr/bnot`).** Iter 13's trace surfaced
+`os:internal_init_cmd_shell/0 -> autoload -> undef`. The "autoload
+then immediate undef" pattern was misleading: the autoload didn't
+fail because the function was missing; it failed because `os.beam`'s
+`lower()` raised `UnknownBif { erlang:band/2 }`, the scheduler's
+`ensure_module_loaded` propagated the error, and the re-dispatch saw
+the `failed_autoload` hint armed and raised undef on the unrelated
+MFA the dispatch site was actually trying to resolve.
 
-The fix adds `set_env/4` and `unset_env/3` clauses to
-`dispatch_application_controller`, extends the controller's
-`set_env` / `unset_env` to take a `persistent: bool` flag (when true,
-the value is keystored into / removed from the loaded application's
-`env` list so it survives an unload/load cycle -- OTP's `change_app_env`
-path), and adds a `proplist_bool` helper that recognises both the
-canonical `{Key, true}` tuple and the bare-atom shorthand. New unit
-tests cover the persistent/non-persistent split on both arms and the
-helper's tuple/bare/missing-key cases. With this, `logger:internal_init_logger`'s
-`application:set_env(kernel, logger, NewLoggerEnv, [{timeout,infinity}])`
-returns `ok` synchronously, the run queue keeps moving, and the probe
-advances to iter 14's `os:internal_init_cmd_shell/0` undef surface.
+The root cause was a missing BIF family: DREAM had `+/-/*/div/rem`
+but not the bitwise operators. OTP's `os.beam` references
+`erlang:band/2` at lower-time via `gc_bif2`, so the load failed
+before `os:internal_init_cmd_shell` ever ran. The fix adds the full
+family in a new `bitwise.rs` module: bignum-aware semantics,
+demote-when-fits, shift-count direction-flip on negative count,
+`system_limit` on absurd left shifts. 10 unit tests cover the
+small/bignum/badarith/system-limit paths.
 
-Earlier iters (12/11/10/9/7/6) added the missing-MFA top frame
-synthesis for undef (iter 12), the catch-stack double-pop fix +
-logger_formatter:check_config/1 stub + apply/3 no-ctx fallback (iter
-11), `os:*` time BIFs (iter 10), spawn_monitor/1 + pdict /0 family
-(iter 9), spawn_opt/2 + type-test BIF batch + boot-driver no-double-
-register (iter 7), and apply/3 auto-load + ets:whereis/1 (iter 6).
+Earlier iters (13/12/11/10/9/7/6) added the
+`application_controller:set_env/4 + unset_env/3` intercept (iter 13),
+missing-MFA top frame synthesis for undef (iter 12), the catch-stack
+double-pop fix + logger_formatter:check_config/1 stub + apply/3
+no-ctx fallback (iter 11), `os:*` time BIFs (iter 10),
+spawn_monitor/1 + pdict /0 family (iter 9), spawn_opt/2 + type-test
+BIF batch + boot-driver no-double-register (iter 7), and apply/3
+auto-load + ets:whereis/1 (iter 6).
 
 ## Up next
 
-Iter 14: trace why `os:internal_init_cmd_shell/0` resolves as undef
-after autoload and unblock the next OTP-boot surface. The `backlog.md`
-*Phase 3 design-pass follow-ups* section carries the remaining
-low-priority cleanups (cached_module_repr Mutex, dispatch_code_bif
-splice helper) -- pull from there when an iteration window opens.
+Iter 15: add the `file:native_name_encoding/0` intercept (or a `file`
+BIF entry returning `utf8`) so `file:read_file_info` can compute the
+`file_name(...)` for the raw path. Probably surfaces a missing
+`prim_file:read_file_info/2` next (DREAM has `/1`); add it together
+or separately depending on the trace. The `backlog.md` *Phase 3
+design-pass follow-ups* section carries the remaining low-priority
+cleanups (cached_module_repr Mutex, dispatch_code_bif splice helper)
+-- pull from there when an iteration window opens.
 
 ## Soon
 
@@ -226,11 +224,15 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iter 13 routed: the set_env/4 + unset_env/3 intercepts
-along with the persistent-flag plumbing on the controller are the
-durable artefacts; the surface iter 14 chases (autoload-then-undef
-on an exported function) names a real dispatch-resolution gap, not
-a missing BIF.)
+(empty -- iter 14 routed: the durable artefact is the bitwise BIF
+family in `bitwise.rs`; the "autoload-then-undef on an exported
+function" pattern from iter 13's surface was a misleading symptom
+of a lower-time BIF resolution failure, not a dispatch / publish
+gap. The diagnostic discipline -- write a one-shot test that loads
+the suspect `.beam` and inspects the lowered functions vec --
+shortened the time-to-root-cause materially; consider keeping a
+crate-local helper for this when iter 17+ surfaces another
+"autoload -> undef" pair.)
 
 ## Open questions
 
