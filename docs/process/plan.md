@@ -96,57 +96,48 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 6 -- `apply/3` auto-load + `ets:whereis/1`.** The
-probe's typed `BootExecError::KernelProcess` from
-`logger_server:start_link/0` is currently `{error, undef}` with a
-stacktrace that stops at the boot-driver frames. The structural cause:
-`erlang:apply/3`'s intercept raises `undef` immediately when the target
-module is missing from `ctx.module_table`, bypassing the auto-load hook
-that regular `CallExt` uses. With auto-load wired in, `logger_server`
-will load, the call chain will descend into it, and the next real BIF
-gap (`ets:whereis/1`, named in the dispatch trace inside
-`logger_config:new/1`) surfaces.
+**Phase 3 iteration 7 -- `erlang:spawn_opt/2` BIF.** With iteration 6's
+`apply/3` auto-load + `ets:whereis/1` landed, the probe descends through
+gen_server -> proc_lib -> logger_server:init/1 -> logger_config (now
+green) -> logger_proxy -> logger_olp -> logger_simple_h:adding_handler/1,
+which raises `erlang:spawn_opt/2 -> undef`. gen_server catches the undef
+and returns `{error, undef}` to the boot driver, surfacing as
+`KernelProcess { server: "logger", reason: {bad_return, {error, undef}} }`.
 
-**Definition of done:** the probe's typed reason names a *different*
-surface than the current `undef` (likely `ets:whereis/1` undef) AND the
-captured stack includes at least one OTP frame
-(`logger_server` / `gen_server` / `proc_lib`). When the probe's
-`is_running("kernel")` assertion eventually goes green, drop `#[ignore]`
-in the same commit and Phase 3 joins the regular gate.
+Iteration 7 wires `erlang:spawn_opt/2` (the two-arg form: `Fun, Opts`).
+OTP: a regular BIF (`erts/preloaded/src/erlang.erl` exports it via
+`bif spawn_opt/2`; the C side is `spawn_3` lowered with an empty options
+arg, semantically -- the /2 form takes the fun directly and the opts list,
+no separate M/F/A). The fun's `Mod:Fun/Arity` becomes the entry point;
+opts include `monitor`, `link`, `priority`, etc. logger_simple_h's call
+site just needs link + monitor support to satisfy the simple handler.
+
+**Definition of done:** the probe's typed reason names a surface other
+than `{bad_return, {error, undef}}` driven by `spawn_opt/2`. The next
+real surface is likely a follow-on BIF inside the logger_simple_h boot
+chain (start its proc, then write the first log line).
 
 ## Last completed
 
-**Phase 3 design pass (5 commits between iteration 5 and iteration 6).**
-Six known design issues batched ahead of the loop so subsequent
-iterations name *new* surfaces rather than re-discovering the same
-structural ones. Detail in git log; collapsed per the overwrite rule.
-
-- Dispatch trace fires on intercepts (`DispatchOutcome::Intercept`
-  added; intercept arms emit).
-- `dreamvm_app_master.beam` moved from `dreamvm-test-fixtures` to
-  `dreamvm-application` as a production fixture; `Scheduler::new`
-  lowers + registers it.
-- `handle_load_application` emits OTP-shaped
-  `{error, {Charlist, FName}}` errors so
-  `application:ensure_all_started/1`'s explicit pattern-match fires.
-- `AppKeys` covers OTP's full `get_key` surface (13 keys; batch-closes
-  the `{badmatch, undefined}` iteration class).
-- `BootExecutor` drives the new `dreamvm_boot_driver.beam` -- inline
-  `apply` on a stable process with `trap_exit = true`, matching
-  `init.erl::do_boot/2`. Closes the Phase 3 architectural blocker.
-- `BuildStacktrace` opcode + boot-driver `Class:Reason:Stack` catches
-  -- typed `BootExecError`s now carry OTP-shaped stacktrace lists.
-
-**Earlier Phase 3 iterations 1-5** landed the probe + disk-based `.app`
-loading + `optional_applications` + master pre-staging +
-kernelProcess-pid extraction. Git log has the per-iteration narrative.
+**Phase 3 iteration 6 -- `erlang:apply/3` auto-load + `ets:whereis/1`.**
+The apply/3 intercept in both call and tail-call arms used to raise
+`undef` on a missing target module, bypassing the regular `CallExt`
+auto-load path. Reordered so the autoload decision runs BEFORE the
+destructive `x_regs[0..N]` splat (which would otherwise clobber the
+M/F/Args the re-run reads from). `ets:whereis/1` landed alongside it
+(named-table tid lookup; consumed by `logger_config:new/1` after every
+`ets:new`). The empirical effect: the probe now descends through
+gen_server / proc_lib / logger_server / logger_config / logger_proxy
+/ logger_olp into logger_simple_h before hitting the new
+`erlang:spawn_opt/2` surface -- a substantially deeper boot path than
+iteration 5's stop at the boot-driver frame.
 
 ## Up next
 
-Once iteration 6 lands and the next surface is named, that becomes
+Once iteration 7 lands and the next surface is named, that becomes
 *Now*. The `backlog.md` *Phase 3 design-pass follow-ups* section carries
 the queued items behind iteration 6 (small cleanups + opcode test +
-documentation fixes) -- pull from there when iteration 6 is done.
+documentation fixes) -- pull from there when an iteration window opens.
 
 ## Soon
 
