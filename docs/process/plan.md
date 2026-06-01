@@ -96,71 +96,59 @@ nodes" shortcut (mock-the-VM anti-pattern).
 
 ## Now
 
-**Phase 3 iteration 17 -- `peer:supervision_child_spec/0` autoloads
-to undef inside `kernel:init/1`.** Iters 15+16 closed the
-filesystem-NIF chain (`file:native_name_encoding/0` returns `utf8`;
-`prim_file:read_file_info/2` accepts `Opts` and returns the same
-posix-seconds shape `/1` does). With those gone, `kernel:start`
-advances through `kernel_sup:init/1` -> `supervisor:init/1` ->
-`kernel:init/1`, which builds the kernel supervision tree and
-inserts a `peer:supervision_child_spec/0` child for the peer-node
-subsystem (replaces the old `slave` module). DREAM's autoload finds
-`peer.beam` on the code path but the dispatch resolves to undef on
-re-run -- this is the same pattern iter 14 chased (autoload-then-undef
-where the autoload's load itself failed at lower-time on a missing
-BIF), so iter 17 starts by re-running the diagnostic (a one-shot
-test that loads `peer.beam` and prints its lowered functions vec)
-to either confirm the missing-BIF hypothesis or name the real gap.
+**Phase 3 iteration 18 -- `init:get_argument/1` invoked with
+`init` not registered.** With iter 17 closed, `peer.beam`
+autoloads and `peer:supervision_child_spec/0` dispatches; its
+body calls `init:get_argument(user)`. OTP's `init.erl` request
+loop is `init ! {self(),Req}, receive {init,Rep} -> Rep end` --
+it relies on the `init` process being registered, which in C
+BEAM it always is. DREAM has no init process; the dispatch
+trace ends with `erlang:exit/1`. The empirical loop's standard
+move here mirrors iter 13's `application_controller` intercept:
+intercept `init:get_argument/1` (and any sibling `init:*` the
+boot trips on next) and answer from DREAM's command-line state
+without spawning a real init proc.
 
-**Definition of done:** name why `peer:supervision_child_spec/0`
-resolves to undef despite OTP's `peer.beam` exporting it, implement
-the fix, and confirm `kernel:init/1` then advances into the next
-supervisor child spec (or whichever subsequent kernel-init step
-surfaces). When `is_running("kernel")` flips green, drop `#[ignore]`
-on the probe in the same commit and Phase 3 joins the regular gate.
+**Definition of done:** intercept `init:get_argument/1` (default
+arm = `error`; `{ok, [Values]}` when DREAM's startup state
+carries the flag); confirm `peer:supervision_child_spec/0`
+returns `none` cleanly and `kernel:init/1` advances past the
+peer child spec; update *Now* to the next iteration's surface.
 
 ## Last completed
 
-**Phase 3 iterations 14-16 -- filesystem-NIF chain unblocked.**
-Three-commit run: iter 14 added the bitwise BIF family (`band/bor/
-bxor/bsl/bsr/bnot`, which is what `os.beam`'s lower needed -- the
-"autoload-then-undef" pattern from iter 13's trace was misleading,
-it was a lower-time `UnknownBif { erlang:band/2 }` symptom);
-iter 15 added the `file:native_name_encoding/0` BIF returning
-`utf8` (OTP's body is `erlang:nif_error(undef)`; DREAM doesn't
-load NIFs so the placeholder propagated undef); iter 16 added
-`prim_file:read_file_info/2` as a thin pass-through to `/1` (the
-`raw` path in `file:read_file_info` goes straight to `prim_file/2`;
-the Opts proplist's `{time, _}` value is currently ignored -- the
-existing `/1` posix-seconds convention is preserved for both, with
-a backlog item to add calendar-tuple conversion when a real caller
-inspects time fields).
+**Phase 3 iteration 17 -- `peer.beam` IR-lowering unblocked
+(`bs_init_writable` + `bs_get_binary2`).** The
+`phase3_otp_module_loadability` regression-net diagnostic named
+the real surface on the first re-run: two binary opcodes the IR
+lowerer did not yet handle. 17a added the zero-arity
+`BsInitWritable` (writes empty binary to X(0); the size hint is
+ignored since DREAM's immutable `Repr::Binary` cannot exploit it
+-- the writable-binary optimisation collapses into copy-on-
+append, visible BEAM semantics unchanged). 17b added the
+7-operand `BsGetBinary2` -- the legacy fixed-size / all-
+remaining extract the OTP 28 compiler still emits standalone for
+dynamic-size and whole-tail shapes (also in `prim_file.beam` and
+`erlang.beam`) -- with a `size_all` boolean so the runtime hot
+path dispatches on a bool rather than an interned atom; interp
+handler mirrors `BsMatchCommand::Binary` semantics (commit-on-
+success, fail-branch on shortfall/negative size,
+UnsupportedInstruction on unaligned sub-byte tails per the
+deferred bit-level rep note in dreamvm-term's scope-doc).
 
-With these, boot advances past every filesystem touch
-`os:internal_init_cmd_shell` triggers and reaches
-`kernel:init/1`'s supervisor child-spec build.
-
-Earlier iters (13/12/11/10/9/7/6) added the
-`application_controller:set_env/4 + unset_env/3` intercept (iter
-13), missing-MFA top frame synthesis for undef (iter 12), the
-catch-stack double-pop fix + logger_formatter:check_config/1 stub +
-apply/3 no-ctx fallback (iter 11), `os:*` time BIFs (iter 10),
-spawn_monitor/1 + pdict /0 family (iter 9), spawn_opt/2 + type-test
-BIF batch + boot-driver no-double-register (iter 7), and apply/3
-auto-load + ets:whereis/1 (iter 6).
+Probe now advances `kernel:init/1` through
+`peer:supervision_child_spec/0` into `init:get_argument/1` (iter
+18 blocker). `phase3_otp_module_loadability` flipped: `peer` and
+`erlang` to `Expect::Ok`; `prim_file` to
+`KnownGap("nif_start")` (no-op marker opcode for NIF stubs --
+prim_file bodies never execute in DREAM's path so this is a
+regression net, not a boot blocker).
 
 ## Up next
 
-Iter 17: diagnose `peer:supervision_child_spec/0` undef. Apply the
-iter-14 lesson up front -- a one-shot test that loads `peer.beam`
-and prints the lowered functions vec distinguishes "module load
-failed at lower-time" (likely another missing BIF) from "function
-genuinely missing / exports gap" before the dispatch fix attempt.
-The `backlog.md` *Phase 3 design-pass follow-ups* section carries
-the remaining low-priority cleanups (cached_module_repr Mutex,
-dispatch_code_bif splice helper) plus the new
-`prim_file:read_file_info` calendar-time follow-up -- pull from
-there when an iteration window opens.
+Iter 19: whatever iter 18 surfaces next. Cleanups parked in
+`backlog.md` *Phase 3 design-pass follow-ups* -- pull when an
+iteration window opens.
 
 ## Soon
 
@@ -227,14 +215,16 @@ chunk.
 
 ## Recent discoveries
 
-(empty -- iters 14-16 routed: bitwise BIFs +
-file:native_name_encoding + prim_file:read_file_info/2 closed the
-filesystem-NIF chain; the misleading-trace lesson from iter 14
-(autoload-then-undef = often a lower-time BIF resolution failure)
-applies again at iter 17 -- run the load-and-inspect probe FIRST.
-The `prim_file:read_file_info` calendar-time conversion is a known
-divergence from OTP carrying to a backlog item; not load-bearing
-for v0.5 boot.)
+(empty -- iter 17 routed: `bs_init_writable` + `bs_get_binary2`
+landed; `peer.beam` and `erlang.beam` flipped to `Expect::Ok` in
+phase3_otp_module_loadability; `prim_file.beam`'s KnownGap shifted
+to `nif_start` -- the opcode is a no-op marker for NIF stubs and
+DREAM does not load NIFs, so the lowering arm is trivial when the
+probe trips on it; flagged as a follow-on but not load-bearing
+for v0.5 boot since prim_file bodies never execute in DREAM's
+path. The iter-14 lesson held: the regression-net diagnostic
+named the real surface on the first re-run, no autoload-then-undef
+dead-ends.)
 
 ## Open questions
 
