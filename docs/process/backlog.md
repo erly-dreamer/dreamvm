@@ -46,6 +46,65 @@ schedule.
   both `ensure_loaded` and `load_file` would centralise the contract.
   Cosmetic refactor; do alongside any future code:* intercept addition.
 
+- **`init:get_argument/1` answers `error` for every flag.** iter 18's
+  intercept hardcoded `error` as the default because DREAM has no
+  command-line state plumbed to the dispatcher. peer:supervision_child_spec/0
+  -- the only current consumer -- needs `error` for the `user` flag,
+  which matches today's answer. Future consumers (Phoenix release-mode
+  reads `progname`/`home`/`root`/`boot`/`cookie`; some OTP libs read
+  feature flags via `init:get_argument(feature)`) will need real
+  values. **Plumb-in point:** extend `init_get_argument_answer(flag)`
+  to take a second arg `args: Option<&InitArgs>` where `InitArgs`
+  carries a `HashMap<String, Vec<Vec<String>>>` (OTP's "list of value-
+  lists per flag" shape; see `erly_config::VmArgs::flags_named`). The
+  Scheduler holds it; dreamvm-cli populates from parsed VmArgs. **Why
+  not now:** speculative plumbing without a real consumer risks
+  reshaping on first use (per `docs/crates/dreamvm-loader.md`'s
+  rationale for deferring fields with no consumer). The empirical
+  loop will name the first concrete consumer; iter that lands it
+  designs the struct.
+
+- **`bs_init_writable` size hint is silently dropped (O(N^2)
+  append-binary perf).** OTP's `erts_bs_init_writable` allocates a
+  refc binary with `orig_size` rounded up from the X(0) size hint
+  and marks it `BIN_FLAG_WRITABLE`; subsequent `bs_create_bin`
+  segments tagged `append_string_to_writable` mutate the same buffer
+  in place, making `<<Acc/binary, X>>` build loops run in O(N).
+  DREAM's `Repr::Binary(Vec<u8>)` is immutable; every append copies,
+  collapsing tight build loops to O(N^2). Visible BEAM semantics
+  still match -- the result is the same binary -- so this is a perf
+  gap, not a correctness one. **Trigger to fix:** a Z4 perf-budget
+  miss on `<<Acc/binary, X>>` heavy workloads (Phoenix's chunked
+  encoder, ETF encode of large iolists, anything that hot-loops the
+  writable optimisation). Requires either a mutable binary repr
+  variant in `dreamvm-term` (a meaningful design change behind a
+  scope-doc *Open question*) or a buffer-coalescing fast path at
+  the `bs_create_bin` builder level (lighter weight: detect the
+  Append-then-Append pattern in `BinaryBuilder` and pre-size the
+  Vec).
+
+- **Run `cargo xtask bif-gap-sweep` before each iter that adds a
+  BIF.** The sweep enumerates `erlang:*` MFAs that DREAM's
+  `BIF_REGISTRY` is missing but OTP `.beam` modules import. Recent
+  iters (17b, 19, 22, 23) each surfaced one numeric/binary BIF and
+  added it singly -- the sweep would have batched `trunc`/`-`/`round`
+  (plus `abs/1`, `ceil/1`, `floor/1`, `bitstring_to_list/1`, ...)
+  into a single "numeric BIF gap-fill" commit. The empirical-loop
+  "one primitive per iter" discipline still makes sense for
+  *dispatch-level* gaps (the intercept arms each carry behaviour
+  that needs unit-testing) but BIF additions are mechanical (body
+  + cost + registry slot + wiring test) and can batch. **How:**
+  before opening a new BIF chunk, run the sweep, grep for likely
+  boot-path consumers (high caller count, called from kernel/
+  stdlib), and queue them together. Latest snapshot (June 2026):
+  163 erlang:* BIFs missing across 1310 OTP modules; high-caller
+  tail includes `erlang:apply/{2,3}`, `binary_to_list/{1,3}`,
+  `atom_to_binary/{1,2}`, `binary_to_integer/{1,2}`, `floor/1`,
+  `ceil/1`, `abs/1`. **Anti-pattern to avoid:** Adding BIFs from
+  the sweep without a known consumer -- the sweep is a forward
+  indicator, not a backlog. Use it to prioritise what's likely
+  to land next, not to pre-emptively implement everything.
+
 ### Phase 3 iter 11 root cause (closed)
 
 The iter-11 kernel-boot blocker turned out to be **two distinct bugs**
