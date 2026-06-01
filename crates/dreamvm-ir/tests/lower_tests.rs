@@ -2085,6 +2085,54 @@ fn bs_get_binary2_module(size_arg: DisasmOperand) -> dreamvm_loader::ModuleRepr 
 }
 
 #[test]
+fn bs_skip_bits2_lowers_with_fail_ms_size_unit() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_skip_bits2", 120, 5),
+                vec![
+                    DisasmOperand::Label(1), // Fail
+                    DisasmOperand::XReg(0),  // Ms
+                    DisasmOperand::U(3),     // Sz
+                    DisasmOperand::U(8),     // Unit
+                    DisasmOperand::U(0),     // Flags (ignored)
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let got = dm.instructions.iter().find_map(|i| match i {
+        Instruction::BsSkipBits2 { unit, .. } => Some(*unit),
+        _ => None,
+    });
+    assert_eq!(
+        got,
+        Some(8),
+        "BsSkipBits2 emitted with unit carried through"
+    );
+}
+
+#[test]
 fn bs_get_binary2_fixed_size_lowers_with_size_all_false() {
     let table = make_table();
     let lowerer = make_lowerer(&table);

@@ -1157,6 +1157,36 @@ pub enum Instruction {
         commands: Vec<BsMatchCommand>,
     },
 
+    /// `bs_skip_bits2 {fail, ms, size, unit}` -- advance a match context by
+    /// `size * unit` bits without producing a result.
+    ///
+    /// The legacy skip-bits opcode (OTP genop 120, arity 5). `bs_match`
+    /// (OTP 25+) folds this into a `Skip` command in a command list, but
+    /// the OTP 28 compiler still emits standalone `bs_skip_bits2` in some
+    /// binary-decoding paths (`beam_lib.beam` is the iter-20 surface). On
+    /// a length shortfall control branches to `fail`. The flags operand
+    /// is dropped because skip semantics carry no bit layout: nothing is
+    /// extracted, only the read position advances. `size` resolves to a
+    /// non-negative integer at runtime; a negative value branches to fail
+    /// (mirrors OTP's `BS_GET_FIELD_SIZE` macro, which surfaces the
+    /// negative-size error via the same FAIL path).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1208` (`bs_skip_bits2`
+    /// rewriting into `i_bs_skip_bits2`); body at
+    /// `erts/emulator/beam/emu/bs_instrs.tab:260-283`
+    /// (`i_bs_skip_bits2.execute`).
+    BsSkipBits2 {
+        /// Failure label.
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Bit-count source (register or literal); the multiplied value is
+        /// `size * unit`.
+        size: Operand,
+        /// Bits-per-unit multiplier.
+        unit: u32,
+    },
+
     /// `bs_get_binary2 {fail, ms, live, size, unit, flags, dst}` -- extract
     /// `size * unit` bits from a match context as a sub-binary.
     ///

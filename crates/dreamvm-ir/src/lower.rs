@@ -1734,6 +1734,29 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_skip_bits2/5 -- legacy skip-bits in a match context.
+        //
+        // Operands: Fail Ms Sz Unit Flags. The flags operand is ignored --
+        // skip semantics carry no bit-layout; only the position advances.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1208`.
+        // ------------------------------------------------------------------
+        "bs_skip_bits2" => {
+            expect_arg_count(op, args, 5)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            let size = lower_operand(op, args, 2, "size", atom_table)?;
+            let unit = require_u(op, args, 3, "unit")?;
+            // args[4] = Flags; ignored (skip carries no layout).
+            out.push(Instruction::BsSkipBits2 {
+                fail,
+                ms,
+                size,
+                unit,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // bs_get_binary2/7 -- legacy fixed-size binary extract from a match
         // context.
         //

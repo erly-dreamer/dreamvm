@@ -498,6 +498,53 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_skip_bits2 {fail, ms, size, unit}` -- advance the match context in
+/// `ms` by `size * unit` bits.
+///
+/// `size` resolves to a non-negative integer at runtime. A negative value
+/// or a length shortfall branches to `fail` (mirrors OTP's
+/// `BS_GET_FIELD_SIZE` + the `new_offset <= sb->end` guard in
+/// `i_bs_skip_bits2.execute`). The advanced context is written back to its
+/// register only on success -- same commit-on-success discipline as
+/// `bs_get_binary2`.
+pub(crate) fn skip_bits2<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    size: &Operand,
+    unit: u32,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+
+    // Resolve the requested bit-count before touching the context so a
+    // bad size operand fails atomically.
+    let size_value = eval_operand(size, process)?;
+    let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
+        name: "bs_skip_bits2: size operand was not an integer",
+    })?;
+    if n < 0 {
+        return branch_fail(process, module, fail);
+    }
+    let num_bits = (n as usize) * (unit as usize);
+
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_skip_bits2: source register did not hold a match context",
+        })?;
+
+    match ctx.skip(num_bits) {
+        Ok(()) => {
+            store_register(ms_reg, ctx_term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(_) => branch_fail(process, module, fail),
+    }
+}
+
 /// `bs_init_writable` -- replace X(0) with a fresh empty binary.
 ///
 /// In C BEAM this allocates a refc binary marked `BIN_FLAG_WRITABLE` whose

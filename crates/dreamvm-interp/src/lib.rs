@@ -8162,6 +8162,22 @@ fn dispatch_loop<P: SchedulingPolicy>(
             }
 
             // ------------------------------------------------------------------
+            // bs_skip_bits2 {fail, ms, size, unit} -- legacy skip-bits opcode
+            // (OTP genop 120). `bs_match` (OTP 25+) folds most skips into a
+            // Skip command in a command list, but the OTP 28 compiler still
+            // emits standalone bs_skip_bits2 in some binary-decoding paths
+            // (beam_lib.beam is the iter-20 surface).
+            // ------------------------------------------------------------------
+            Instruction::BsSkipBits2 {
+                fail,
+                ms,
+                size,
+                unit,
+            } => {
+                dispatch::binary::skip_bits2(process, &cur_module, *fail, ms, size, *unit)?;
+            }
+
+            // ------------------------------------------------------------------
             // bs_get_binary2 {fail, ms, live, size, unit, flags, dst} --
             // legacy fixed-size binary extract from a match context. `bs_match`
             // (OTP 25+) handles most patterns, but standalone bs_get_binary2
@@ -14295,6 +14311,102 @@ mod tests {
                 "X(0) must be empty binary after bs_init_writable (hint {hint:?})"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // bs_skip_bits2 -- legacy skip-bits opcode. Advances the match context
+    // by Sz*Unit bits; shortfalls branch to fail without mutating the
+    // context register.
+    // -----------------------------------------------------------------------
+
+    fn bs_skip_bits2_module(size: Operand, unit: u32) -> DreamModule {
+        use dreamvm_ir::Label;
+
+        let fail = Label(1);
+        let return_label = Label(2);
+        let instructions = vec![
+            Instruction::Label { n: 3 },
+            Instruction::BsStartMatch3 {
+                fail,
+                src: Operand::Register(Register::X(0)),
+                live: 1,
+                dst: Register::X(0),
+            },
+            Instruction::BsSkipBits2 {
+                fail,
+                ms: Operand::Register(Register::X(0)),
+                size,
+                unit,
+            },
+            // Save the new position into X[1] so the test can assert on it.
+            Instruction::BsGetPosition {
+                ctx: Operand::Register(Register::X(0)),
+                dst: Register::X(1),
+                live: 2,
+            },
+            Instruction::Jump {
+                label: return_label,
+            },
+            // Fail branch sentinel.
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(-1i64)),
+                dst: Register::X(1),
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Return,
+        ];
+
+        let atom_table = make_atom_table();
+        let name = atom_table.intern("bs_skip_bits2_test").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(3), 0usize);
+        label_offsets.insert(Label(1), 5usize);
+        label_offsets.insert(Label(2), 7usize);
+        DreamModule {
+            name,
+            functions: Vec::new(),
+            instructions,
+            label_offsets,
+        }
+    }
+
+    #[test]
+    fn bs_skip_bits2_advances_position() {
+        // Skip 2*8 = 16 bits of a 4-byte input; the position should be 16.
+        let module = bs_skip_bits2_module(Operand::Literal(Term::from(2i64)), 8);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_skip_bits2 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(16i64));
+    }
+
+    #[test]
+    fn bs_skip_bits2_shortfall_branches_to_fail() {
+        // Skip 5*8 = 40 bits of a 4-byte (32-bit) input -- shortfall.
+        let module = bs_skip_bits2_module(Operand::Literal(Term::from(5i64)), 8);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_skip_bits2 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(-1i64), "expected fail branch");
+    }
+
+    #[test]
+    fn bs_skip_bits2_negative_size_branches_to_fail() {
+        let module = bs_skip_bits2_module(Operand::Literal(Term::from(-1i64)), 8);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.x_regs[0] = Term::binary(vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None);
+        assert!(result.is_ok(), "bs_skip_bits2 run failed: {result:?}");
+        assert_eq!(process.x_regs[1], Term::from(-1i64), "expected fail branch");
     }
 
     // -----------------------------------------------------------------------
