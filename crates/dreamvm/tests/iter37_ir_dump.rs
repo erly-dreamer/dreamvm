@@ -107,6 +107,22 @@ fn dump_ip_in_function() {
         }
     }
 
+    // Scan all instructions for references to a given label number, so we
+    // can identify what jumps into a label (and from where).
+    if let Ok(ref_label) = std::env::var("DUMP_LABEL_REFS") {
+        let target: u32 = ref_label.parse().expect("DUMP_LABEL_REFS parses");
+        eprintln!("\n  IR references to label {target}:");
+        for (ip, instr) in m.instructions.iter().enumerate() {
+            let repr = format!("{instr:?}");
+            if repr.contains(&format!("Label({target})"))
+                || repr.contains(&format!("Label {{ n: {target} }}"))
+                || repr.contains(&format!("Label(n: {target}"))
+            {
+                eprintln!("    ip={ip:5}: {repr}");
+            }
+        }
+    }
+
     // Also dump every function-entry label_offset for diagnostic context.
     if std::env::var("DUMP_ENTRIES").is_ok() {
         eprintln!("\n  function entries (sorted by offset):");

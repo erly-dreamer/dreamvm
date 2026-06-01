@@ -4439,6 +4439,15 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
                         return Ok(process.x_regs[0].clone());
                     }
+                    if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
+                        eprintln!(
+                            "dreamvm-tail-return pid={} from={} to_ip={} to_mod={:?}",
+                            process.pid.0.id(),
+                            cur_module.name.atom().as_str(),
+                            frame.return_ip,
+                            frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
+                        );
+                    }
                     process.ip = frame.return_ip;
                     if let Some(caller_module) = frame.return_module {
                         cur_module = caller_module;
@@ -4582,6 +4591,31 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 for i in (0..*fi_arity as usize).rev() {
                     let arg = process.x_regs.get(i).cloned().unwrap_or(Term(Repr::Nil));
                     args_list = Term(Repr::Cons(Box::new((arg, args_list))));
+                }
+                if std::env::var("DREAMVM_TRACE_FUNCINFO").is_ok() {
+                    let frames: Vec<String> = process
+                        .call_stack
+                        .iter()
+                        .rev()
+                        .take(8)
+                        .map(|f| {
+                            format!(
+                                "(ret_ip={}, ret_mod={:?})",
+                                f.return_ip,
+                                f.return_module.as_ref().map(|m| m.name.atom().as_str())
+                            )
+                        })
+                        .collect();
+                    eprintln!(
+                        "dreamvm-funcinfo pid={} cur_module={} ip={} fi={}:{}/{} stack=[{}]",
+                        process.pid.0.id(),
+                        cur_module.name.atom().as_str(),
+                        process.ip,
+                        fi_module.atom().as_str(),
+                        fi_function.atom().as_str(),
+                        fi_arity,
+                        frames.join(", "),
+                    );
                 }
                 let mut exc = dreamvm_error::Exception::function_clause_no_interner();
                 exc.synthetic_top_frame = Some(Box::new((
@@ -6238,6 +6272,21 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                                     );
                                                 }
                                                 return Ok(process.x_regs[0].clone());
+                                            }
+                                            if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
+                                                eprintln!(
+                                                    "dreamvm-tail-return pid={} bif={}:{}/{} from={} to_ip={} to_mod={:?}",
+                                                    process.pid.0.id(),
+                                                    module_name,
+                                                    func_name,
+                                                    dest.arity,
+                                                    cur_module.name.atom().as_str(),
+                                                    frame.return_ip,
+                                                    frame
+                                                        .return_module
+                                                        .as_ref()
+                                                        .map(|m| m.name.atom().as_str()),
+                                                );
                                             }
                                             process.ip = frame.return_ip;
                                             if let Some(cm) = frame.return_module {

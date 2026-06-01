@@ -108,26 +108,114 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 36 -- silent child wedge after code_server's
-code-path walk.** iter 35 wired `erl_prim_loader:read_file_info/1`
-and `list_dir/1` as prim_file-delegating intercepts. The probe
-now walks much deeper: code_server's init/3 successfully probes
-each of the 3 ebin directories in the code path, runs through
-many `lists:reverse` + `os:type` + `filename:join` calls (the
-code-path normalization loop), and then the run queue drains.
-Boot driver still parked on its receive. The child either parked
-on a receive that's never satisfied (e.g., waiting for a process
-that doesn't exist) or completed but didn't send the parent reply.
+**Phase 3 iteration 38 -- iter-3 of `strip_path` crashes inside
+`filename:join1`'s tail-call chain to `erlang:fun_info_mfa/1`.**
+iter 36 + 37 + 38 added the diagnostic infrastructure that
+surfaced the wedge: improved `render_process_snapshot` (named
+processes, dispatch_module, mailbox preview), three unguarded
+`APPLY_FUN_RETURN_SENTINEL` tail-pop sites in `dispatch_loop`
+(closed in iter 36), `Exception::captured_stack` set by
+`raise_exception` for `Class::Error` so the propagated exit
+reason is OTP's `{Value, Stack}` shape (iter 37), and synthesized
+`FuncInfo` MFA on `function_clause` raises (iter 37, working
+around `function_at_ip`'s off-by-one at FuncInfo boundaries).
+The probe panic now reads:
 
-**Definition of done:** instrument the child's exit / wait state
-to surface where it parks. Likely candidate: code_server's
-`make_path/2` or one of the related helpers tries to verify the
-namedb (`create_namedb/2`) which may send to an absent process.
-Add per-process status logging to the wedge detector so the
-`run queue drained` panic names the parked process and its IP /
-last-call.
+  `{'EXIT', <0.8.0>, {function_clause,
+    [{erlang, fun_info_mfa, ["<path 3 charlist>"], []},
+     {erlang, fun_info, 2, [{ip, 989}]},   % function_at_ip
+                                          % misattribution
+     {code_server, strip_path, 2, [{ip, 1611}]},
+     {code_server, strip_path, 2, [{ip, 1628}]},
+     {code_server, strip_path, 2, [{ip, 1628}]},
+     {code_server, add_loader_path, 2, [{ip, 1467}]},
+     {code_server, init, 3, [{ip, 150}]}]}}`
+
+`code_server:init/3` -> `add_loader_path` -> `strip_path` walks
+3 OTP ebin paths; for paths 1 and 2 the chain
+`strip_path -> filename:join -> ... -> lists:reverse -> tail-return
+to code_server:1611` completes (we see the lists:reverse
+tail-return trace under `DREAMVM_TRACE_TAIL_RETURN=1`). For
+path 3 the chain returns from system_info into
+filename:major_os_type but never reaches `lists:reverse`, and
+instead lands in `erlang.beam`'s `fun_info_mfa/1` region
+(IP 989, the FuncInfo of fun_info_mfa/1 -- function_at_ip names
+the prior function, fun_info/2). The call stack at the crash
+has only the 5 code_server frames, so the chain must reach
+erlang.beam via a sequence of tail-calls that drops the filename
++ os frames before the crash. The next iter walks join1's
+intra-module call chain for path 3 (`compiler-9.0.4/ebin`) to
+identify which clause's tail-call into erlang.beam
+mis-resolves to fun_info_mfa.
+
+**Definition of done:** identify the opcode (in filename.beam or
+erlang.beam dispatch) whose tail-call lands at erlang IP 989
+instead of fun_info_mfa's body label 219 (IP 990); commit the fix
++ a focused regression. `tests/iter37_ir_dump.rs` is the dump
+tool (`DUMP_MODULE`, `DUMP_IP`, `DUMP_CONTEXT`, `DUMP_LABEL`,
+`DUMP_LABEL_REFS`, `DUMP_FN_NAME`/`DUMP_FN_ARITY`). Diagnostic
+env knobs: `DREAMVM_TRACE_DISPATCH=1` (CallExt/CallExtOnly),
+`DREAMVM_TRACE_TAIL_RETURN=1` (tail-return source/target),
+`DREAMVM_TRACE_FUNCINFO=1` (FuncInfo raise site + call_stack).
 
 ## Last completed
+
+**iter 36 + 37 + 38 -- Phase 3 diagnostic infrastructure.**
+Three cohesive commits that together turned the iter-36 "silent
+child wedge" into a named function-clause crash with a real
+stack trace and per-process snapshot:
+
+- **iter 36** (`render_process_snapshot` + sentinel-aware tail
+  pops): the wedge snapshot now reports each process's
+  registered name, current `dispatch_module` (the redirect
+  target, not the lazy first-entry module), mailbox depth, and
+  per-message preview, with the `application_controller`
+  placeholder flagged explicitly. Three unguarded
+  `APPLY_FUN_RETURN_SENTINEL` tail-pop sites in `dispatch_loop`
+  (the `process_bif_table` / `ets_bif_table` / `ets_ho_bif_table`
+  CallExtOnly arms) were routed through `tail_return!()` so a
+  closure body whose final action is a tail BIF no longer pops
+  the sentinel and loads `usize::MAX` as the next IP. Regression
+  in `autoload_code_path::closure_tail_process_bif_*`.
+
+- **iter 37** (uncaught-error stacktrace + FuncInfo MFA):
+  `Exception::captured_stack` carries a materialised
+  `[{M, F, ArgsOrArity, Loc}, ...]` trace set by
+  `raise_exception` at the uncaught-raise site, propagated up
+  through any apply_fun re-throws, and surfaced by the scheduler
+  as `{value, stack}` for `Class::Error` (matching OTP's
+  `terminate_proc`). The `FuncInfo` opcode synthesises its
+  M:F:A from the opcode operand directly (not via
+  `function_at_ip`, which off-by-ones at FuncInfo boundaries)
+  and packs the live `x_regs[0..arity]` as the args list of the
+  top stack frame. The relative IP is packed into the location
+  slot as `[{ip, N}]` on the uncaught-error capture path only
+  (opt-in via `with_ip_diagnostic` on `build_stacktrace_term`),
+  so BEAM code that pattern-matches the trace as a value keeps
+  the OTP-faithful `[]`.
+
+- **iter 38** (env-gated runtime traces): three env knobs --
+  `DREAMVM_TRACE_TAIL_RETURN=1` (every `tail_return!()` and the
+  BIF-tail-pop site emit `from -> to_ip + to_mod`),
+  `DREAMVM_TRACE_FUNCINFO=1` (the FuncInfo raise site dumps the
+  call_stack), and the existing `DREAMVM_TRACE_DISPATCH=1` --
+  composed surface the iter-3 wedge: paths 1 and 2 complete
+  through `lists:reverse -> code_server:1611`, but path 3
+  returns from `system_info` into `filename:major_os_type` and
+  never reaches `lists:reverse`; the next emitted event is the
+  FuncInfo raise at `erlang.beam:989`. Plus `iter37_ir_dump.rs`,
+  a `#[ignore]`-d IR walker (`DUMP_MODULE`, `DUMP_IP`,
+  `DUMP_CONTEXT`, `DUMP_LABEL`, `DUMP_LABEL_REFS`,
+  `DUMP_FN_NAME`/`DUMP_FN_ARITY`, `DUMP_ENTRIES`) to map
+  observed IPs back to opcodes.
+
+The iter-36 backlog item "render_process_snapshot shows the
+application_controller placeholder as Runnable module=<no-task>"
+is closed by iter 36's labelling path. Two of the four iter-36
+follow-ups still open in backlog (the `set_trace_pid` drop
+guard; the external-fun -> BIF mis-route through user-module
+body) remain; they did not affect the wedge surface so were not
+required to ship iter 36.
 
 **iter 35 -- `erl_prim_loader:read_file_info/1` + `list_dir/1`
 intercepts (delegate to `prim_file:*`).** After iter 34 the
