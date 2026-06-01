@@ -1730,6 +1730,29 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:pre_loaded/0
+// ---------------------------------------------------------------------------
+
+/// `erlang:pre_loaded/0` -- list of modules pre-loaded by the VM at startup.
+///
+/// OTP returns the modules baked into the emulator (`erlang`, `init`,
+/// `erl_prim_loader`, `prim_*`, `zlib`, etc.). Callers like
+/// `code_server.erl:96-99` use the list to mark each module as
+/// `preloaded`/`sticky` in the moddb ETS table -- once-only insertion that
+/// has no functional effect when the list is empty.
+///
+/// DREAM v0.5 returns the empty list: `code_server`'s `foreach` becomes a
+/// no-op, which is safe because every "real" DREAM module is autoloaded
+/// from the code path. A meaningful pre-loaded set is a v0.6+ concern when
+/// DREAM gains its own embedded module bundle.
+///
+/// OTP source: `erts/emulator/beam/erl_init.c::pre_loaded_modules`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
+pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Nil))
+}
+
+// ---------------------------------------------------------------------------
 // os:getenv/{1,2}
 // ---------------------------------------------------------------------------
 

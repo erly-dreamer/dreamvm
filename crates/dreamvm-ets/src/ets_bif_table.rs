@@ -80,10 +80,21 @@ pub struct EtsBifEntry {
 fn shim_new_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let opts = parse_table_options(&args[1]).map_err(|e| e.into_exception())?;
+    let named = opts.named_table;
     let id = ets
         .new_table(args[0].clone(), opts, caller.clone())
         .map_err(|e| e.into_exception())?;
-    Ok(id.to_term())
+    // OTP `ets:new/2` (`erl_db.c::ets_new_2`): with the `named_table`
+    // option the return value is the table's atom `Name` (not the Tid);
+    // without it, the return is the Tid. Callers like
+    // `code_server.erl:95` `Db = ets:whereis(ets:new(?moddb, [named_table,
+    // protected]))` depend on this -- ets:whereis(Tid) raises badarg
+    // (whereis expects an atom name).
+    if named {
+        Ok(args[0].clone())
+    } else {
+        Ok(id.to_term())
+    }
 }
 
 fn shim_insert_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {

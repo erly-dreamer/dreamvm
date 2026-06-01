@@ -108,51 +108,55 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 32 -- `code_server` child process spawns but
-something inside its `init/3` either crashes silently or parks
-waiting on a missing BIF, so the parent `start_link` receive
-never gets the `{Ref, {ok, Pid}}` reply.** iter 31 unblocked
-`code:do_start/0`: `init:get_argument(root)` now returns
-`{ok, [[Root]]}` (charlist of the OTP install dir derived from
-the code path) and `init:get_argument(mode)` returns
-`{ok, [["embedded"]]}` to skip the heavy `erl_prim_loader:list_dir`
-LibDir walk. The probe now reaches `code_server:start_link/1`
-which fans out to `spawn_link/1` then `spawn_link/3` and waits
-on `receive {Ref, Res}`. The trace ends there: the boot driver
-times out (`run queue drained while boot driver still alive`)
-because the spawned child does *not* return to `Parent !
-{Ref, {ok, self()}}` at `code_server.erl:124`.
+**Phase 3 iteration 33 -- `init:fetch_loaded/0` is the next surface.**
+iter 32 unblocked the `code_server` child's progress through
+`erlang:register/2`, `erlang:process_flag/2`, `ets:new/2`,
+`ets:whereis/1`, and `erlang:pre_loaded/0`. The child now reaches
+line 100 of `code_server.erl`:
+`Loaded0 = init:fetch_loaded()`. `init:fetch_loaded/0` is in
+`init.beam`, but its body sends a message to the registered `init`
+process and waits for a reply. DREAM has no `init` process; iter 18
+chose dispatch-layer intercepts for `init:*` instead of running
+init.beam's body, so we need a `fetch_loaded` intercept too.
 
-**Definition of done:** identify why the spawned child does not
-make it to its parent-reply. Likely candidates: `register/2`
-not wired for the `code_server` atom; `ets:new` with
-`named_table` semantics not honoured; `init:fetch_loaded()`
-absent; `process_flag(trap_exit, ...)` semantics off. Run with
-DREAMVM_TRACE_DISPATCH on a multi-process scheduler so the
-child's trace is visible; surface the actual crash via a
-diagnostic akin to iter 29's `{error, _}` shim. Commit + queue
-iter 33.
+**Definition of done:** add an `init:fetch_loaded/0` intercept
+returning the list of currently loaded modules (DREAM's
+`code_server.module_table` keys, or simpler: `[]` for v0.5 since
+code_server uses the list only to populate its moddb ETS table
+which is then queried by `is_loaded/1`; with `[]` the moddb is
+empty and `is_loaded/1` returns `false` for every module --
+matching DREAM's "module is loaded the moment code_server is
+asked" semantics).
 
 ## Last completed
 
-**iter 31 -- `init:get_argument({root, mode})` intercepts return
-real values.** OTP's `code:do_start/0:1686` badmatches
-`{ok,[[Root0]]} = init:get_argument(root)`; DREAM's intercept
-returned `error` for every atom flag. Added two intercept
-specialisations: `root` derives the OTP install dir from the
-first code path entry (`<root>/lib/<app-vsn>/ebin` -> walk up
-three components, verify the parent is `lib`) and returns
-`{ok, [[CharlistRoot]]}`; `mode` returns `{ok, [["embedded"]]}`
-to keep DREAM out of OTP's interactive code_server path that
-needs `erl_prim_loader:list_dir`. `init:get_arguments/0` also
-gains a `{root, [Root]}` entry when the root is derivable, for
-the kernel-config paths that walk the full args list. New
-`init_get_argument_answer(flag, root)` signature; six unit
-tests (root present/absent, mode + charlist shape, get_arguments
-both shapes, fall-through on non-atom flag). The probe now walks
-past `code:do_start/0`, reaches `code_server:start_link/1`, and
-parks at the child's `Parent ! {Ref, ...}` reply -- queued as
-iter 32 in *Now*.
+**iter 32 -- `code_server` child boot progress (apply/2 cross-
+module + ets:new named_table + erlang:pre_loaded/0).** Three
+distinct fixes that together let the spawned child run through
+the first ~30 instructions of `code_server:init/3`:
+
+1. `apply/2` intercept (both CallExt and CallExtOnly arms) was
+   assuming the closure's body lived in the calling module's
+   instruction stream -- correct when `code_server` invokes a
+   closure built inside `code_server`, wrong when the child's
+   entry MFA is `erlang:apply/2` invoking a closure from a
+   different module. The intercept now resolves the closure's
+   defining module via `ctx.module_table` (with the
+   `process.module_table` fallback iter 30 wired up) and swaps
+   `cur_module` before jumping.
+2. `ets:new(Name, [named_table, ...])` was always returning the
+   Tid; OTP returns the atom `Name` when `named_table` is set.
+   `code_server.erl:95` does `Db = ets:whereis(ets:new(...
+   [named_table, ...]))` and `whereis/1` requires an atom -- the
+   pre-fix path raised `badarg` inside the child silently.
+3. `erlang:pre_loaded/0` had no DREAM BIF; the child's
+   `foreach(fun(M) -> ets:insert(Db, ...) end, erlang:pre_loaded())`
+   raised `undef`. Wired a native BIF returning `[]` (the
+   foreach becomes a no-op; safe because DREAM autoloads from
+   the code path rather than embedding a pre-loaded module set).
+
+Probe now reaches `init:fetch_loaded/0` (the next intercept that
+needs to land) -- iter 33 in *Now*.
 
 ## Up next
 

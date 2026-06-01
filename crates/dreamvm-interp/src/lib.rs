@@ -4575,14 +4575,34 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             raise_exc!(exc);
                         }
                     } else {
-                        // Regular closure: intra-module dispatch. Save cur_module so
-                        // cross-module tail calls inside the closure do not corrupt
-                        // the caller's module context on return.
+                        // Regular closure: resolve the closure's defining module
+                        // and dispatch there. Cannot assume intra-module: the
+                        // canonical iter-32 surface is `erlang:apply(Fun, Args)`
+                        // tail-calling a closure built in a different module
+                        // (`code_server:start_link/1`'s `Init = fun() -> init(...)
+                        // end` invoked by the child process's
+                        // `erlang:apply/2` entry).
+                        let target_mod: Arc<DreamModule> = if closure.module == cur_module.name {
+                            Arc::clone(&cur_module)
+                        } else if let Some(ctx) = proc_ctx.as_ref()
+                            && let Some(mt) = ctx.module_table.as_ref()
+                            && let Some(m) = mt.get(&closure.module)
+                        {
+                            Arc::clone(m)
+                        } else if let Some(mt) = process.module_table.as_ref()
+                            && let Some(m) = mt.get(&closure.module)
+                        {
+                            Arc::clone(m)
+                        } else {
+                            let exc = dreamvm_error::Exception::badfun_no_interner(apply_fun);
+                            raise_exc!(exc);
+                        };
+                        let entry_ip = resolve_label(&target_mod, Label(closure.fun_label))?;
                         process.call_stack.push(ReturnFrame {
                             return_ip: process.ip + 1,
                             return_module: Some(Arc::clone(&cur_module)),
                         });
-                        let entry_ip = resolve_label(&cur_module, Label(closure.fun_label))?;
+                        cur_module = target_mod;
                         process.ip = entry_ip;
                     }
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
@@ -5632,8 +5652,32 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             raise_exc!(exc);
                         }
                     } else {
-                        // Regular closure: intra-module tail jump (no frame pushed).
-                        let entry_ip = resolve_label(&cur_module, Label(closure.fun_label))?;
+                        // Regular closure: resolve the closure's defining module
+                        // (which may differ from cur_module -- the canonical
+                        // surface is `erlang:apply/2` in `erlang.beam` tail-
+                        // calling a closure built in another module, e.g.
+                        // `code_server:start_link/1`'s `Init = fun() -> init(...)
+                        // end`. Without swapping cur_module the closure's
+                        // bytecode runs against the wrong instruction stream and
+                        // either silently exits or crashes on a stale
+                        // label_offset lookup -- iter 32's surface).
+                        let target_mod: Arc<DreamModule> = if closure.module == cur_module.name {
+                            Arc::clone(&cur_module)
+                        } else if let Some(ctx) = proc_ctx.as_ref()
+                            && let Some(mt) = ctx.module_table.as_ref()
+                            && let Some(m) = mt.get(&closure.module)
+                        {
+                            Arc::clone(m)
+                        } else if let Some(mt) = process.module_table.as_ref()
+                            && let Some(m) = mt.get(&closure.module)
+                        {
+                            Arc::clone(m)
+                        } else {
+                            let exc = dreamvm_error::Exception::badfun_no_interner(apply_fun);
+                            raise_exc!(exc);
+                        };
+                        let entry_ip = resolve_label(&target_mod, Label(closure.fun_label))?;
+                        cur_module = target_mod;
                         process.ip = entry_ip;
                     }
                 } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {

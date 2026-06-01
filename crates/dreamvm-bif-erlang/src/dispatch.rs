@@ -47,7 +47,7 @@ use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
 use crate::stdlib::{
     STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_atom_to_list_inner, bif_bit_size_inner,
     bif_byte_size_inner, bif_convert_time_unit_3_inner, bif_display_inner, bif_element_inner,
-    bif_fun_info_2_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
+    bif_erlang_pre_loaded_0_inner, bif_fun_info_2_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
     bif_has_prepared_code_on_load_inner, bif_hd_inner, bif_integer_to_list_inner,
     bif_iolist_to_binary_inner, bif_is_map_key_inner, bif_length_inner, bif_list_to_atom_inner,
     bif_list_to_tuple_inner, bif_make_fun_3_inner, bif_make_ref_0_inner, bif_map_get_inner,
@@ -466,6 +466,12 @@ fn shim_os_perf_counter_0(args: &[Term]) -> Result<Term, Exception> {
 fn shim_os_perf_counter_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_os_perf_counter_1_inner(args[0].clone())
+}
+
+fn shim_erlang_pre_loaded_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    let _ = args;
+    bif_erlang_pre_loaded_0_inner()
 }
 
 fn shim_os_getenv_1(args: &[Term]) -> Result<Term, Exception> {
@@ -1290,6 +1296,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: STDLIB_COST,
         func: shim_os_perf_counter_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "pre_loaded",
+        arity: 0,
+        cost: STDLIB_COST,
+        func: shim_erlang_pre_loaded_0,
     },
     BifEntry {
         module: "os",
