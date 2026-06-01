@@ -1396,7 +1396,7 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
 /// happens for any sibling `init:*` we have not modelled yet.
 fn dispatch_init<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
-    _ctx: &mut ProcessBifCtx<'_>,
+    ctx: &mut ProcessBifCtx<'_>,
     func_name: &str,
     arity: u32,
 ) -> Option<Term> {
@@ -1404,21 +1404,52 @@ fn dispatch_init<P: SchedulingPolicy>(
         .map(|i| process.x_regs[i].clone())
         .collect();
 
+    let root = ctx
+        .code_path
+        .as_deref()
+        .and_then(derive_otp_root_from_code_path);
+
     match (func_name, arity) {
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
-        ("get_argument", 1) => init_get_argument_answer(&args[0]),
+        ("get_argument", 1) => init_get_argument_answer(&args[0], root.as_deref()),
         // init:get_arguments() -> [{Flag, [Value, ...]}]
-        ("get_arguments", 0) => Some(init_get_arguments_answer()),
+        ("get_arguments", 0) => Some(init_get_arguments_answer(root.as_deref())),
         _ => None,
     }
 }
 
+/// Derive the OTP installation root from the current code path.
+///
+/// OTP layouts each library as `<root>/lib/<app>-<vsn>/ebin/`; walking up
+/// two levels from any `ebin` entry yields the lib dir, and one more yields
+/// the root. We sample the first entry and walk three components up; if
+/// the path is shorter than that or the parent is not `lib`, we return
+/// `None` (the intercept falls back to the OTP `error` shape).
+///
+/// Returns `None` for an empty code path. The first entry is used because
+/// it has the highest precedence (`code_path::add_patha` semantics).
+fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> Option<String> {
+    let dirs = code_path.get_path();
+    let first = dirs.first()?;
+    // <root>/lib/<app-vsn>/ebin -- walk up three components.
+    let lib_dir = first.parent()?.parent()?;
+    if lib_dir.file_name()? != "lib" {
+        return None;
+    }
+    let root = lib_dir.parent()?;
+    Some(root.to_string_lossy().into_owned())
+}
+
 /// Compute `init:get_argument(Flag)`'s answer.
 ///
-/// Pure function over the flag argument; returns `Some(atom("error"))` for
-/// any registered atom (today's "no command-line state" default) and `None`
-/// for non-atom inputs so the caller (a dispatch helper) falls through to
-/// the regular module-dispatch path.
+/// Returns `Some(atom("error"))` for an unknown atom flag (matching OTP's
+/// `init.erl:391` "flag not set" return) and `None` for non-atom inputs so
+/// the caller falls through to the regular module-dispatch path.
+///
+/// Special-cased flags:
+/// - `root` -> `{ok, [[Root]]}` when the OTP root can be derived from the
+///   code path; OTP's `code:do_start/0:1686` badmatches `{ok,[[Root0]]}`
+///   against the result, so this must resolve cleanly for kernel boot.
 ///
 /// `None` (fall-through) on a non-atom input mirrors OTP's behaviour
 /// faithfully: in OTP, `init ! {self(), {get_argument, NotAnAtom}}` is
@@ -1426,39 +1457,82 @@ fn dispatch_init<P: SchedulingPolicy>(
 /// blocks forever on `receive {init, Rep}`. We can't replicate the
 /// indefinite-block exactly, but autoload-then-undef is a more useful
 /// signal than a silent wrong `error`.
-///
-/// Future plumb-in point: when DREAM's command-line state lands (a
-/// dedicated InitArgs struct on the Scheduler, surfaced through
-/// `ProcessBifCtx`), this helper grows a second argument that consults
-/// it. For now the dispatcher passes nothing because there is nothing
-/// to pass.
-fn init_get_argument_answer(flag: &Term) -> Option<Term> {
+fn init_get_argument_answer(flag: &Term, root: Option<&str>) -> Option<Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let charlist = |s: &str| {
+        let mut acc = Term(Repr::Nil);
+        for ch in s.chars().rev() {
+            acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        }
+        acc
+    };
 
-    // Only an atom is a valid Flag in OTP. Non-atom inputs fall
-    // through to module dispatch (autoload + undef) -- see the
-    // function-level docstring.
-    if !matches!(flag.0, Repr::Atom(_)) {
-        return None;
+    let flag_name = match &flag.0 {
+        Repr::Atom(a) => a.atom().as_str().to_owned(),
+        _ => return None,
+    };
+
+    // Helper: shape `{ok, [[Value]]}` -- the one-sublist-of-one-value form
+    // every `init:get_argument/1` caller in OTP destructures into.
+    let ok_one_value = |value: Term| {
+        Term(Repr::Tuple(vec![
+            atom("ok"),
+            Term(Repr::Cons(Box::new((
+                Term(Repr::Cons(Box::new((value, Term(Repr::Nil))))),
+                Term(Repr::Nil),
+            )))),
+        ]))
+    };
+
+    match flag_name.as_str() {
+        // {ok, [[Root]]} -- code:do_start/0:1686 badmatches this exact
+        // shape, so the value must be a charlist.
+        "root" => match root {
+            Some(r) => Some(ok_one_value(charlist(r))),
+            None => Some(atom("error")),
+        },
+        // {ok, [["embedded"]]} -- DREAM does not run an interactive shell
+        // and has no `erl_prim_loader:list_dir` for the kernel
+        // code_server's `interactive` arm's LibDir walk. Embedded mode
+        // skips that walk (`code_server.erl:104-114` `IPath = []`),
+        // giving the boot path a hard-fast init.
+        "mode" => Some(ok_one_value(charlist("embedded"))),
+        // Everything else is unset.
+        _ => Some(atom("error")),
     }
-    Some(atom("error"))
 }
 
 /// Compute `init:get_arguments/0`'s answer -- the full list of
 /// command-line flag/value tuples, shape `[{atom(), [string()]}]`.
 ///
-/// DREAM's Scheduler has no command-line-args state at v0.5, so this
-/// returns the empty list (the same "no args" default the singular
-/// `init:get_argument/1` intercept implies by always answering `error`).
-/// Surfaced during kernel boot by parameter-validation paths that consult
-/// the full args list (`code_server`'s init reads it to seed the boot
-/// code path).
-///
-/// Future plumb-in: same trajectory as the singular helper -- when the
-/// Scheduler gains an `InitArgs` struct surfaced through `ProcessBifCtx`,
-/// both intercepts grow a second argument and consult it.
-fn init_get_arguments_answer() -> Term {
-    Term(Repr::Nil)
+/// When the scheduler exposes a derivable OTP root via the code path,
+/// the list contains `{root, [Root]}`; otherwise the list is empty.
+/// `init.erl` accepts the empty list (the no-args default) but kernel-
+/// configuration paths that walk the args list (e.g. erl_features's
+/// feature-flag filter) get the `root` entry when it's known.
+fn init_get_arguments_answer(root: Option<&str>) -> Term {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let charlist = |s: &str| {
+        let mut acc = Term(Repr::Nil);
+        for ch in s.chars().rev() {
+            acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        }
+        acc
+    };
+
+    let entries: Vec<Term> = match root {
+        Some(r) => vec![Term(Repr::Tuple(vec![
+            atom("root"),
+            Term(Repr::Cons(Box::new((charlist(r), Term(Repr::Nil))))),
+        ]))],
+        None => vec![],
+    };
+
+    let mut list = Term(Repr::Nil);
+    for entry in entries.into_iter().rev() {
+        list = Term(Repr::Cons(Box::new((entry, list))));
+    }
+    list
 }
 
 /// `application_controller:load_application/1` (B1).
@@ -9210,15 +9284,15 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn init_get_argument_returns_error_for_any_atom_flag() {
+    fn init_get_argument_returns_error_for_unknown_atom_flag() {
         let cases = ["user", "peer", "progname", "home", "boot", "made_up_flag"];
         for name in cases {
             let flag = Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
-            let answer = init_get_argument_answer(&flag);
+            let answer = init_get_argument_answer(&flag, None);
             assert_eq!(
                 answer,
                 Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap())),
-                "init:get_argument({name}) must return Some(atom(error))"
+                "init:get_argument({name}) must return Some(atom(error)) when no root"
             );
         }
     }
@@ -9239,7 +9313,7 @@ mod tests {
         ];
         for flag in cases {
             assert_eq!(
-                init_get_argument_answer(&flag),
+                init_get_argument_answer(&flag, None),
                 None,
                 "non-atom Flag must fall through to module dispatch (got Some): {flag:?}"
             );
@@ -9247,11 +9321,94 @@ mod tests {
     }
 
     #[test]
-    fn init_get_arguments_returns_empty_list_until_args_state_lands() {
-        // DREAM has no command-line-args state at v0.5; the helper returns
-        // the empty proper list. When the Scheduler grows an InitArgs
-        // struct, this test should be expanded to cover non-empty cases.
-        assert_eq!(init_get_arguments_answer(), Term(Repr::Nil));
+    fn init_get_argument_root_returns_ok_with_charlist_when_root_known() {
+        // code:do_start/0:1686 does `{ok,[[Root0]]} = init:get_argument(root)`;
+        // the value must be `{ok, [[CharlistRoot]]}` when the scheduler can
+        // derive a root from the code path. Surface for iter 31.
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"root").unwrap());
+        let answer = init_get_argument_answer(&flag, Some("/opt/otp")).expect("Some(...)");
+
+        // Walk the shape: {ok, [[$/, $o, $p, $t, $/, $o, $t, $p]]}.
+        let tuple = match answer.0 {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(tuple.len(), 2);
+        assert_eq!(
+            tuple[0],
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+        );
+        // tuple[1] is [[Charlist]] -- two layers of cons.
+        let outer = match &tuple[1].0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected outer Cons, got {other:?}"),
+        };
+        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
+        // outer.0 is the inner [Charlist] -- a one-element list of the
+        // charlist. Walk into the inner cons and assert the codepoints.
+        let inner_cons = match &outer.0.0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected inner Cons, got {other:?}"),
+        };
+        assert_eq!(inner_cons.1, Term(Repr::Nil), "inner list must be one elem");
+        let mut chars: Vec<char> = Vec::new();
+        let mut cur = inner_cons.0;
+        loop {
+            match cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (h, t) = *cell;
+                    let cp = match h.0 {
+                        Repr::Int(n) => n,
+                        other => panic!("expected Int codepoint, got {other:?}"),
+                    };
+                    chars.push(char::from_u32(cp as u32).unwrap());
+                    cur = t;
+                }
+                other => panic!("expected charlist Cons or Nil, got {other:?}"),
+            }
+        }
+        let got: String = chars.into_iter().collect();
+        assert_eq!(got, "/opt/otp");
+    }
+
+    #[test]
+    fn init_get_argument_root_returns_error_when_no_root() {
+        // Without a derivable root the answer falls back to the OTP "unset"
+        // shape (`error`), keeping pre-iter-31 behaviour for callers that
+        // ran without a code path.
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"root").unwrap());
+        let answer = init_get_argument_answer(&flag, None);
+        assert_eq!(
+            answer,
+            Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap()))
+        );
+    }
+
+    #[test]
+    fn init_get_arguments_returns_empty_list_with_no_root() {
+        assert_eq!(init_get_arguments_answer(None), Term(Repr::Nil));
+    }
+
+    #[test]
+    fn init_get_arguments_returns_root_tuple_when_root_known() {
+        // {root, [Root]} entry is the single element when the scheduler
+        // has derived a root from the code path.
+        let answer = init_get_arguments_answer(Some("/opt/otp"));
+        let cons = match answer.0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected Cons head, got {other:?}"),
+        };
+        assert_eq!(cons.1, Term(Repr::Nil), "must be a one-element list");
+        let tuple = match cons.0.0 {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(tuple.len(), 2);
+        assert_eq!(
+            tuple[0],
+            Term::atom(erly_symbols::Atom::from_utf8(b"root").unwrap())
+        );
     }
 
     // -----------------------------------------------------------------------

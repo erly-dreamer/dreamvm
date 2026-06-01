@@ -108,52 +108,51 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 31 -- `code:do_start/0` badmatches
-`init:get_argument(root)` against `{ok,[[Root0]]}` but DREAM's
-intercept returns `error` for every flag.** iter 30 fixed the
-stale module_table snapshot in `apply_fun_inner`; the kernel
-autoload sweep + `erl_features:init_features/0` now run cleanly.
-The next blocker is OTP's `code:do_start/0:1686`:
-`{ok,[[Root0]]} = init:get_argument(root)`. DREAM's
-`init_get_argument_answer` (iter 27 + earlier) returns the atom
-`error` for every atom flag because there is no command-line
-state. `root` needs to return the OTP installation root the
-scheduler is reading modules from -- it's not a true command-line
-arg, it's the path the boot driver / scheduler knows from its
-`code_path`.
+**Phase 3 iteration 32 -- `code_server` child process spawns but
+something inside its `init/3` either crashes silently or parks
+waiting on a missing BIF, so the parent `start_link` receive
+never gets the `{Ref, {ok, Pid}}` reply.** iter 31 unblocked
+`code:do_start/0`: `init:get_argument(root)` now returns
+`{ok, [[Root]]}` (charlist of the OTP install dir derived from
+the code path) and `init:get_argument(mode)` returns
+`{ok, [["embedded"]]}` to skip the heavy `erl_prim_loader:list_dir`
+LibDir walk. The probe now reaches `code_server:start_link/1`
+which fans out to `spawn_link/1` then `spawn_link/3` and waits
+on `receive {Ref, Res}`. The trace ends there: the boot driver
+times out (`run queue drained while boot driver still alive`)
+because the spawned child does *not* return to `Parent !
+{Ref, {ok, self()}}` at `code_server.erl:124`.
 
-**Definition of done:** make the `init:get_argument(root)` (and
-likely `mode` + `nostick`) intercepts return real values rather
-than always `error`. Simplest fit: derive `root` from the first
-common ancestor of the scheduler's code path (or from a Rust-side
-`Scheduler::set_init_arg(...)` setter populated by the probe /
-daemon at startup). Add per-arg test coverage; re-run the probe;
-name iter 32.
+**Definition of done:** identify why the spawned child does not
+make it to its parent-reply. Likely candidates: `register/2`
+not wired for the `code_server` atom; `ets:new` with
+`named_table` semantics not honoured; `init:fetch_loaded()`
+absent; `process_flag(trap_exit, ...)` semantics off. Run with
+DREAMVM_TRACE_DISPATCH on a multi-process scheduler so the
+child's trace is visible; surface the actual crash via a
+diagnostic akin to iter 29's `{error, _}` shim. Commit + queue
+iter 33.
 
 ## Last completed
 
-**iter 30 -- `apply_fun_inner` module_table snapshot was stale.**
-iter 29 surfaced the kernel-boot crash as a `badfun` on
-`erl_features:init_features/0`'s 2-arity / env_len=1 closure passed
-to `lists:foldl/3`. A focused unit-level reproducer (closure
-captures one variable, foldl in the same process) ran clean -- the
-bug was scheduler-level. Tracing in `apply_fun_inner` named the
-shape: closure built in `erl_features`, BIF invoked from a process
-whose `home_module` was `proc_lib`, and `closure.module` was not
-in `self.module_table` despite `erl_features` being live in the
-scheduler. Root cause: `process.module_table` was sync'd from
-`ctx.module_table` only on first dispatch entry (line guarded by
-`is_none()`); modules autoloaded after that first entry never
-made it into the stale snapshot. Fix: always refresh from
-`ctx.module_table` on every dispatch entry (cheap -- `Arc::clone`
-is O(1)). Preflight green; the probe walks further now and
-surfaces `code:do_start/0`'s `init:get_argument(root)` badmatch
-as iter 31's surface.
-
-The reproducer fixture (`foldl_closure_env_test.erl` + two
-oracle entries) is kept as a positive regression net for the
-isolated foldl-closure-with-env shape, even though it didn't
-catch the snapshot-staleness bug on its own.
+**iter 31 -- `init:get_argument({root, mode})` intercepts return
+real values.** OTP's `code:do_start/0:1686` badmatches
+`{ok,[[Root0]]} = init:get_argument(root)`; DREAM's intercept
+returned `error` for every atom flag. Added two intercept
+specialisations: `root` derives the OTP install dir from the
+first code path entry (`<root>/lib/<app-vsn>/ebin` -> walk up
+three components, verify the parent is `lib`) and returns
+`{ok, [[CharlistRoot]]}`; `mode` returns `{ok, [["embedded"]]}`
+to keep DREAM out of OTP's interactive code_server path that
+needs `erl_prim_loader:list_dir`. `init:get_arguments/0` also
+gains a `{root, [Root]}` entry when the root is derivable, for
+the kernel-config paths that walk the full args list. New
+`init_get_argument_answer(flag, root)` signature; six unit
+tests (root present/absent, mode + charlist shape, get_arguments
+both shapes, fall-through on non-atom flag). The probe now walks
+past `code:do_start/0`, reaches `code_server:start_link/1`, and
+parks at the child's `Parent ! {Ref, ...}` reply -- queued as
+iter 32 in *Now*.
 
 ## Up next
 
