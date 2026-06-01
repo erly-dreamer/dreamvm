@@ -174,9 +174,17 @@ when the empirical Phase 3 boot loop loads kernel/stdlib.
 
 ## Up next
 
-Phase 2 gap-fill: survey the OTP bootstrap-module BIF inventory and
-fill what DREAM is missing. The scaffolding above is the substrate the
-empirical loop (Phases 3-5) runs on top of.
+Phase 2 gap-fill, ordered by the **survey at
+`docs/process/phase2-bif-survey.md`**. 18 OTP preloaded modules
+inventoried; 9 walked before `application:start(kernel)` returns;
+~35 distinct missing BIFs on the boot-critical path. Three of the
+plan's named gaps (`persistent_term`, `send/3` noconnect,
+`cancel_timer/2` opts) are already covered -- no work there. The
+first chunk targets the top-3 P0 trio (`erlang:module_loaded/1`,
+`erlang:system_info/1`, `erlang:display/1`), each of which the init
+primLoad loop hits before it can do anything useful. The remaining
+P0/P1 entries fall out in subsequent commits per the prioritized
+list.
 
 ## Soon
 
