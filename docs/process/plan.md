@@ -203,42 +203,80 @@ reply shape; the interpreted `erl_scan`/`erl_parse` half of
 
 ## Up next
 
-The Phase 3 empirical loop is in flight; iterations 1-5 landed as their
-own commits. The probe is `#[ignore]`d so `just preflight` stays green;
-each iteration updates its panic message with the next surface so the
-diff names the work.
+The Phase 3 empirical loop is in flight. Iterations 1-5 landed, plus a
+design pass that closed six known issues batched ahead of the loop
+(`dreamvm_app_master` as a production fixture, `dreamvm_boot_driver` as
+the OTP-faithful inline-apply driver, full `AppKeys` coverage, etc.).
+The probe is `#[ignore]`d so `just preflight` stays green; each
+iteration updates its panic message with the next surface so the diff
+names the work.
 
 **Iterations 1-5 (landed):**
 
 1. Probe scaffolded (`crates/dreamvm/tests/phase3_otp_boot.rs`).
 2. Disk-based `.app` loading in `handle_load_application` (via the new
    `dreamvm-config::load_app_keys_from_source` helper).
-3. `optional_applications` key end-to-end (`AppKeys` field +
-   `app_to_keys` projection + `get_key` arm).
-4. Probe pre-stages `dreamvm_app_master.beam` (DREAM-shipped, not
-   OTP-shipped; see production-gap note below).
-5. `BootExecutor::kernel_process` now drives the start MFA to normal
-   exit and registers the pid the MFA *returned* (`{ok, Pid}` /
-   `{ok, Pid, _}` / bare `Pid`) -- matches OTP `start_in_kernel/5`.
+3. `optional_applications` key end-to-end.
+4. Probe pre-stages `dreamvm_app_master.beam` (now closed: see "design
+   pass" below).
+5. `BootExecutor::kernel_process` extracts the returned `{ok, Pid}` /
+   `{ok, Pid, _}` / bare `Pid` per OTP `start_in_kernel/5`.
 
-**Iteration 6 (next):** the `kernelProcess` for
-`logger_server:start_link/0` now actually runs but the interpreter
-raises `InterpError::UnsupportedInstruction { name: "call_ext_only" }`
-on some MFA in the `logger_server`/`gen_server`/`proc_lib` start chain
-that the dispatch fallbacks (BIF / process-BIF / lists-HO / maps-HO /
-ETS-HO / module-table / auto-load) can't resolve. Run the probe with
-`DREAMVM_TRACE_DISPATCH=1` to identify the failing M:F/A, then wire
-the missing primitive. The empirical loop continues until the probe's
+**Design pass (landed in 4 commits between iterations 5 and 6):**
+
+- **Dispatch trace fires on intercepts.** `DispatchOutcome::Intercept`
+  added; the three heavy intercept arms in `CallExt`/`CallExtOnly`
+  (`application_controller:*` / `code:*` / runtime `erlang:*`) now
+  emit it. The trace was previously silent on the boot path because
+  intercept arms short-circuited before reaching the bif/user-module
+  fallback chain.
+- **`dreamvm_app_master.beam` is a production fixture.** Moved from
+  `dreamvm-test-fixtures/{sources,fixtures}/` to
+  `dreamvm-application/{sources,fixtures}/`; `dreamvm-application`
+  exposes `APP_MASTER_BEAM`; `Scheduler::new` lowers + registers it
+  via the new `preload_embedded_modules` helper. The probe no longer
+  needs to stage from a dev-only crate, and the daemon's OTP-path boot
+  is no longer missing the master.
+- **OTP-shaped errors from `handle_load_application`.** Returns
+  `{error, {Charlist, FName}}` with `file:format_error/1`-style
+  reasons (`"no such file or directory"`, `"permission denied"`,
+  etc.) so `application:ensure_all_started/1`'s explicit
+  `{"no such file or directory", _}` pattern-match
+  (`lib/kernel/src/application.erl:386`) actually fires.
+- **`AppKeys` covers OTP's full `get_key` surface.** 13 keys end-to-end
+  (`id`, `modules`, `maxP`, `maxT`, `registered`,
+  `included_applications`, `start_phases` added alongside the existing
+  `description` / `vsn` / `applications` / `optional_applications` /
+  `env` / `mod`). Batch-closes the iterative "next get_key clause
+  raises `{badmatch, undefined}`" surfaces.
+- **`BootExecutor` drives a long-lived BEAM driver
+  (`dreamvm_boot_driver.beam`).** OTP-faithful inline apply: every
+  `apply`/`kernelProcess` directive runs *inline* on a stable process
+  with `trap_exit = true`, matching `init.erl::do_boot/2`. The
+  previous Rust walker spawned a fresh process per directive --
+  `self()` was unstable, `trap_exit` was false. Closes the Phase 3
+  blocker the plan named.
+
+**Two pre-existing bugs surfaced + fixed in the same pass:**
+
+- `code:ensure_loaded` intercept didn't splice into `ctx.module_table`,
+  so a same-slot `apply(M, F, A)` raised `badarg` because the snapshot
+  was stale. `drain_spawn_intents` had the parallel bug (couldn't
+  resolve a same-slot-loaded module's spawn intent and killed the
+  child with `noproc`). Both now fall back to / mirror the
+  CodeServer's `lookup_current`.
+- `erlang:apply/3` with a non-existent `M:F/A` raised `badarg` instead
+  of OTP's `undef`; both call and tail-call fallbacks now raise undef.
+
+**Iteration 6 (next):** with the architectural fixes in place, the
+probe now reports a typed `BootExecError::KernelProcess` with reason
+`{error, undef}` from `logger_server:start_link/0`. The dispatch
+trace already named the culprit: `ets:whereis/1` inside
+`logger_config:new/1` (`lib/kernel/src/logger_config.erl:49`), already
+flagged P2 MISSING in the Phase 2 survey
+(`docs/process/phase2-bif-survey.md:586`). Wire `ets:whereis/1`, then
+re-run; the empirical loop continues until the probe's
 `is_running("kernel")` assertion goes green.
-
-**Production gap (parallel to the loop):** the daemon's OTP-path boot
-will need a production load path for `dreamvm_app_master.beam` -- the
-probe stages it from `dreamvm-test-fixtures` (a dev-only crate) into
-a tempdir on the code path. The matching production move is to embed
-the master fixture in `dreamvm-sched` (or `dreamvm-application`) and
-pre-register it on `Scheduler::new` when the application controller
-is set up. Not on the Phase 3 probe critical path; can land in
-parallel or after the loop closes.
 
 ## Soon
 
