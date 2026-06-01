@@ -102,6 +102,15 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
 /// the committed fixture is corrupt). Fail-fast keeps the invariant loud:
 /// every `Scheduler` either has every embedded module ready, or it never
 /// constructed at all.
+///
+/// **Parse cache.** `Scheduler::new` is called repeatedly across the test
+/// suite (every `Vm::run_scheduled` builds a fresh Scheduler), and beam
+/// binary decoding (atom-table / literal / chunk parsing) is the dominant
+/// cost of preload. Parsing is a pure function of the embedded bytes, so
+/// each fixture's `ModuleRepr` is cached behind a process-wide `OnceLock`
+/// keyed by the byte pointer. The lowering step still runs per-Scheduler
+/// because it embeds the caller's `atom_table` + `bif_table` references in
+/// the resulting `DreamModule`.
 fn preload_embedded_modules(
     modules: &[(&'static str, &[u8])],
     atom_table: &AtomTable,
@@ -109,8 +118,7 @@ fn preload_embedded_modules(
 ) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
     let mut map: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
     for (label, bytes) in modules {
-        let repr = dreamvm_loader::parse_beam(bytes)
-            .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to parse: {e:?}"));
+        let repr = cached_module_repr(label, bytes);
         let module = dreamvm_ir::lower(&repr, &SchedAtomLowerer(atom_table), bif_table)
             .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to lower: {e:?}"));
         let name_idx = atom_table
@@ -119,6 +127,33 @@ fn preload_embedded_modules(
         map.insert(name_idx, Arc::new(module));
     }
     Arc::new(map)
+}
+
+/// Return the parsed `ModuleRepr` for a DREAM-shipped fixture, parsing on
+/// first call and caching the result for the rest of the process lifetime.
+///
+/// Uses the byte-slice pointer identity as the cache key (each fixture is a
+/// distinct `&'static [u8]` produced by `include_bytes!`, so the address is
+/// stable). The cache lives in a process-wide map; the first
+/// `Scheduler::new` for a given fixture pays the parse cost, every
+/// subsequent `Scheduler::new` reuses the cached `Arc<ModuleRepr>` and only
+/// pays the IR lowering cost.
+fn cached_module_repr(label: &'static str, bytes: &[u8]) -> Arc<dreamvm_loader::ModuleRepr> {
+    use std::sync::Mutex;
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<usize, Arc<dreamvm_loader::ModuleRepr>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = bytes.as_ptr() as usize;
+    let mut guard = cache.lock().expect("preload-repr cache poisoned");
+    if let Some(repr) = guard.get(&key) {
+        return Arc::clone(repr);
+    }
+    let repr = Arc::new(
+        dreamvm_loader::parse_beam(bytes)
+            .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to parse: {e:?}")),
+    );
+    guard.insert(key, Arc::clone(&repr));
+    repr
 }
 
 // ---------------------------------------------------------------------------
