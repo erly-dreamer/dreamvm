@@ -6,8 +6,14 @@
 //! BIF gap thereunder); if it does NOT reproduce, the failure depends on
 //! accumulated state from prior strip_path iterations.
 //!
-//! `#[ignore]`'d to keep `just preflight` green while diagnosis is in
-//! flight.
+//! Lands as a regression net for the reduction-boundary yield bug fix:
+//! the dispatcher's slot-yield path used to NOT save `cur_module` into
+//! `process.dispatch_module`, so on the next slot's resume `cur_module`
+//! reverted to the task's entry module and the dispatcher then indexed
+//! the resume IP against the wrong instructions array. Surfaces at
+//! exactly 3 cross-module CallExts in a row because by then `fcalls`
+//! drops below 0 mid-callee. Skipped cleanly if mise OTP 28.3 is not
+//! installed.
 
 use std::path::{Path, PathBuf};
 
@@ -102,7 +108,6 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Option<Ter
 }
 
 #[test]
-#[ignore]
 fn filename_join_isolated_does_not_crash() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP: mise OTP 28.3 not installed");

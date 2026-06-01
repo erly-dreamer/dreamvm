@@ -108,57 +108,75 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 38 -- iter-3 of `strip_path` crashes inside
-`filename:join1`'s tail-call chain to `erlang:fun_info_mfa/1`.**
-iter 36 + 37 + 38 added the diagnostic infrastructure that
-surfaced the wedge: improved `render_process_snapshot` (named
-processes, dispatch_module, mailbox preview), three unguarded
-`APPLY_FUN_RETURN_SENTINEL` tail-pop sites in `dispatch_loop`
-(closed in iter 36), `Exception::captured_stack` set by
-`raise_exception` for `Class::Error` so the propagated exit
-reason is OTP's `{Value, Stack}` shape (iter 37), and synthesized
-`FuncInfo` MFA on `function_clause` raises (iter 37, working
-around `function_at_ip`'s off-by-one at FuncInfo boundaries).
-The probe panic now reads:
+**Phase 3 iteration 40 -- `kernel`'s `on_load` child fails to
+start: `proc_lib:my_info_1/3` raises badarg.** Iter 39's
+reduction-boundary `dispatch_module` save (the iter-3 wedge fix)
+let the probe walk past `code_server:init/3`'s code-path
+processing in full and through enough of kernel's boot sequence
+to reach the kernel supervisor's `on_load` child. That child
+spawns via `proc_lib:start_link(?MODULE, on_load, [])` and the
+spawned process raises `badarg` inside `proc_lib:my_info_1/3` at
+IP 1516 -- a Phase 3 boot-path BIF gap (likely a missing
+`process_info(self(), Key)` shape, an argument-list construction
+that depends on a BIF DREAM hasn't implemented, or a guard test
+that resolves wrong). The probe panic body now reads:
 
-  `{'EXIT', <0.8.0>, {function_clause,
-    [{erlang, fun_info_mfa, ["<path 3 charlist>"], []},
-     {erlang, fun_info, 2, [{ip, 989}]},   % function_at_ip
-                                          % misattribution
-     {code_server, strip_path, 2, [{ip, 1611}]},
-     {code_server, strip_path, 2, [{ip, 1628}]},
-     {code_server, strip_path, 2, [{ip, 1628}]},
-     {code_server, add_loader_path, 2, [{ip, 1467}]},
-     {code_server, init, 3, [{ip, 150}]}]}}`
+  `{returned_error, {kernel, {shutdown,
+    {failed_to_start_child, on_load,
+      {badarg, [{proc_lib, my_info_1, 3, [{ip, 1516}]},
+                {proc_lib, crash_report, 4, [{ip, 1459}]},
+                {proc_lib, exit_p, 3, [{ip, 527}]}]}}}}}`
 
-`code_server:init/3` -> `add_loader_path` -> `strip_path` walks
-3 OTP ebin paths; for paths 1 and 2 the chain
-`strip_path -> filename:join -> ... -> lists:reverse -> tail-return
-to code_server:1611` completes (we see the lists:reverse
-tail-return trace under `DREAMVM_TRACE_TAIL_RETURN=1`). For
-path 3 the chain returns from system_info into
-filename:major_os_type but never reaches `lists:reverse`, and
-instead lands in `erlang.beam`'s `fun_info_mfa/1` region
-(IP 989, the FuncInfo of fun_info_mfa/1 -- function_at_ip names
-the prior function, fun_info/2). The call stack at the crash
-has only the 5 code_server frames, so the chain must reach
-erlang.beam via a sequence of tail-calls that drops the filename
-+ os frames before the crash. The next iter walks join1's
-intra-module call chain for path 3 (`compiler-9.0.4/ebin`) to
-identify which clause's tail-call into erlang.beam
-mis-resolves to fun_info_mfa.
+**Definition of done:** open `proc_lib.erl` at
+`my_info_1/3`; trace what argument shape DREAM is delivering
+that OTP wouldn't see (e.g., a `process_info/2` whose return
+shape misses a key, or a guard test against a Term variant DREAM
+doesn't materialise yet). Add the missing BIF / fix the
+intercept, regression-test, and re-run the probe.
 
-**Definition of done:** identify the opcode (in filename.beam or
-erlang.beam dispatch) whose tail-call lands at erlang IP 989
-instead of fun_info_mfa's body label 219 (IP 990); commit the fix
-+ a focused regression. `tests/iter37_ir_dump.rs` is the dump
-tool (`DUMP_MODULE`, `DUMP_IP`, `DUMP_CONTEXT`, `DUMP_LABEL`,
-`DUMP_LABEL_REFS`, `DUMP_FN_NAME`/`DUMP_FN_ARITY`). Diagnostic
-env knobs: `DREAMVM_TRACE_DISPATCH=1` (CallExt/CallExtOnly),
-`DREAMVM_TRACE_TAIL_RETURN=1` (tail-return source/target),
-`DREAMVM_TRACE_FUNCINFO=1` (FuncInfo raise site + call_stack).
+The same dump + trace tooling from iter 37/38 applies
+(`tests/iter37_ir_dump.rs`, `DREAMVM_TRACE_DISPATCH=1`,
+`DREAMVM_TRACE_TAIL_RETURN=1`, `DREAMVM_TRACE_FUNCINFO=1`).
 
 ## Last completed
+
+**iter 39 -- reduction-boundary yield must save `dispatch_module`.**
+The slot-budget yield path (when `fcalls <= 0`) returned
+`InterpError::Yielded { resume_ip }` WITHOUT saving `cur_module`
+into `process.dispatch_module`. On the next slot's
+`dispatch_loop` entry, `dispatch_module.take()` returned `None`,
+`cur_module` fell back to the task's *entry* module, and the
+dispatcher then indexed the resume IP (a valid IP in the
+cross-module callee at yield time) against the wrong instructions
+array -- surfacing as `InstructionPointerOutOfRange` (small entry
+module) or a silent function_clause / mis-dispatched opcode
+(entry module happens to have an IP that index-lands on a foreign
+FuncInfo / Label).
+
+The bug fires at *exactly* 3 cross-module CallExts in a row,
+because the slot budget (4000 reductions for `LatencyPolicy`)
+runs out mid-third-iteration of any caller doing
+`f(P) -> g(P), ...` over a list with that pattern. The phase3
+probe's wedge "iter-3 of strip_path crashes inside filename:join"
+was a direct consequence -- not a filename:join bug, not a
+strip_path bug, just the dispatcher dropping `cur_module` on
+yield. Identical fix to what `Wait` / `WaitTimeout` already do
+when parking on receive.
+
+Isolation test `crates/dreamvm/tests/iter39_filename_join_iso.rs`
+drives the same shape (`walk([]) -> []; walk([P|R]) -> J =
+filename:join([P]), [J | walk(R)]`) over 3 ebin paths. PASS
+after the fix; CRASH before. Pre-fix the probe surfaced as the
+iter-3 wedge described in iter 36-38; post-fix the probe walks
+through `code_server:init/3`, `add_loader_path`, `strip_path`'s
+full code-path processing, the kernel supervisor's child boot,
+and lands at `proc_lib:my_info_1/3` raising `badarg` (iter 40 in
+*Now*).
+
+The iter-37 `function_at_ip` FuncInfo fast-path landed in the
+same set (it surfaced while diagnosing iter 39's stack traces);
+the iter-3 wedge stacktrace that previously misnamed the raise
+site `fun_info/2` now correctly names `fun_info_mfa/1`.
 
 **iter 36 + 37 + 38 -- Phase 3 diagnostic infrastructure.**
 Three cohesive commits that together turned the iter-36 "silent

@@ -401,10 +401,20 @@ impl SchedulingPolicy for LatencyPolicy {
 #[derive(Debug, Error)]
 pub enum InterpError {
     /// The instruction pointer moved out of bounds.
-    #[error("instruction pointer out of range: {ip}")]
+    #[error("instruction pointer out of range: ip={ip} module={module}")]
     InstructionPointerOutOfRange {
         /// The out-of-range IP value.
         ip: usize,
+        /// The module the dispatcher tried to fetch from. Names *which*
+        /// module's instructions array the IP fell off the end of -- the
+        /// difference between "the IP is past the end of erlang.beam"
+        /// (probably real) and "the IP is past the end of a small caller
+        /// module, but the IP is a valid IP in some other module" (a real
+        /// bug: a popped Return frame's `(return_ip, return_module)`
+        /// desync, where the popped IP is valid for the frame's pusher-
+        /// module but the current `cur_module` is a different module the
+        /// dispatcher then mis-indexes).
+        module: String,
     },
 
     /// The interpreter encountered an opcode it does not implement.
@@ -4497,10 +4507,12 @@ fn dispatch_loop<P: SchedulingPolicy>(
         // so the next iteration picks up the new binding automatically.
         let module: &DreamModule = &cur_module;
 
-        let instr = module
-            .instructions
-            .get(process.ip)
-            .ok_or(InterpError::InstructionPointerOutOfRange { ip: process.ip })?;
+        let instr = module.instructions.get(process.ip).ok_or_else(|| {
+            InterpError::InstructionPointerOutOfRange {
+                ip: process.ip,
+                module: module.name.atom().as_str().to_owned(),
+            }
+        })?;
 
         // Reduction accounting.
         //
@@ -4546,6 +4558,22 @@ fn dispatch_loop<P: SchedulingPolicy>(
                 let caller_erl_pid = process.pid.inner().clone();
                 drain_signals(ctx, &caller_erl_pid)?;
             }
+            // Save cur_module so the NEXT slot's dispatch_loop entry
+            // restores it via `process.dispatch_module.take()`. Without
+            // this, `cur_module` resets to the task's *entry* module on
+            // resume, and the dispatcher then indexes the resume IP (a
+            // valid IP in the cross-module callee at yield time) against
+            // the wrong instructions array -- surfacing as either
+            // `InstructionPointerOutOfRange` (entry module is smaller
+            // than the resume IP) or a silent function_clause /
+            // mis-dispatched opcode (entry module happens to have an IP
+            // that index-lands on a foreign FuncInfo / Label).
+            //
+            // Identical to the save Wait / WaitTimeout do before parking.
+            // Reduction-boundary yield is the third place a slot's
+            // execution can suspend mid-cross-module dispatch; all three
+            // need the same save.
+            process.dispatch_module = Some(Arc::clone(&cur_module));
             return Err(InterpError::Yielded {
                 resume_ip: process.ip,
             });
