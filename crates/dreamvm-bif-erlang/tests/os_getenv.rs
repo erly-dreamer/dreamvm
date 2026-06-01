@@ -136,3 +136,48 @@ fn getenv_2_returns_value_on_hit_ignoring_default() {
     .expect("getenv/2");
     assert_eq!(flatten_charlist(&got).as_deref(), Some(host_path.as_str()));
 }
+
+// ---------------------------------------------------------------------------
+// erlang:pre_loaded/0 -- separate from os:getenv but parked here because the
+// same test file already wires the BifTable + atom helpers, and adding a
+// dedicated tests/erlang_pre_loaded.rs for one assertion would be busywork.
+// Pins iter 36's correction from `[]` to the four effectively-preloaded
+// modules DREAM treats as always-present.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pre_loaded_returns_dreams_effectively_preloaded_set() {
+    let t = BifTable::new();
+    let bif_ref = t
+        .lookup("erlang", "pre_loaded", 0)
+        .expect("erlang:pre_loaded/0 registered");
+    let result = t.dispatch(bif_ref, &[]).expect("pre_loaded dispatch");
+
+    // Walk the list, collect the atom names.
+    let mut names: Vec<String> = Vec::new();
+    let mut cur = result;
+    loop {
+        match cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match head.0 {
+                    Repr::Atom(a) => names.push(a.atom().as_str().to_owned()),
+                    other => panic!("pre_loaded entries must be atoms, got {other:?}"),
+                }
+                cur = tail;
+            }
+            other => panic!("pre_loaded must return a proper list, got {other:?}"),
+        }
+    }
+    names.sort();
+    let mut expected: Vec<String> = ["erlang", "erts_internal", "init", "erl_prim_loader"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(
+        names, expected,
+        "pre_loaded must include DREAM's effectively-preloaded set"
+    );
+}

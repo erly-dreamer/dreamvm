@@ -1438,23 +1438,32 @@ fn dispatch_init<P: SchedulingPolicy>(
 /// Derive the OTP installation root from the current code path.
 ///
 /// OTP layouts each library as `<root>/lib/<app>-<vsn>/ebin/`; walking up
-/// two levels from any `ebin` entry yields the lib dir, and one more yields
-/// the root. We sample the first entry and walk three components up; if
-/// the path is shorter than that or the parent is not `lib`, we return
-/// `None` (the intercept falls back to the OTP `error` shape).
+/// two levels from such an `ebin` entry yields the lib dir, and one more
+/// yields the root.
 ///
-/// Returns `None` for an empty code path. The first entry is used because
-/// it has the highest precedence (`code_path::add_patha` semantics).
+/// Sampling the FIRST entry alone would be fragile: a `-pa /tmp/myapp/ebin`
+/// override prepended by the user would derive `/tmp` as the root (wrong --
+/// `/tmp` has no `lib/<app>-<vsn>` layout). Instead, scan the path for the
+/// first entry whose grandparent (`<...>/lib`) is literally named `lib`;
+/// that entry is necessarily inside an OTP-layout install. Returns `None`
+/// when no such entry exists -- the intercept then falls back to OTP's
+/// `error` shape.
+///
+/// Skipping the verification entry by entry keeps the answer correct even
+/// when `-pa` prepends override paths that come from outside the OTP root.
 fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> Option<String> {
-    let dirs = code_path.get_path();
-    let first = dirs.first()?;
-    // <root>/lib/<app-vsn>/ebin -- walk up three components.
-    let lib_dir = first.parent()?.parent()?;
-    if lib_dir.file_name()? != "lib" {
-        return None;
+    for entry in code_path.get_path() {
+        let Some(lib_dir) = entry.parent().and_then(|p| p.parent()) else {
+            continue;
+        };
+        if lib_dir.file_name() != Some(std::ffi::OsStr::new("lib")) {
+            continue;
+        }
+        if let Some(root) = lib_dir.parent() {
+            return Some(root.to_string_lossy().into_owned());
+        }
     }
-    let root = lib_dir.parent()?;
-    Some(root.to_string_lossy().into_owned())
+    None
 }
 
 /// Compute `init:get_argument(Flag)`'s answer.
@@ -9607,23 +9616,87 @@ mod tests {
 
     #[test]
     fn init_get_arguments_returns_root_tuple_when_root_known() {
-        // {root, [Root]} entry is the single element when the scheduler
-        // has derived a root from the code path.
+        // The list MUST contain a {root, [Root]} entry when the scheduler
+        // has derived a root from the code path. We scan for it by name
+        // rather than positional indexing so adding sibling entries (e.g.
+        // mode/progname) does not silently break the test.
         let answer = init_get_arguments_answer(Some("/opt/otp"));
-        let cons = match answer.0 {
-            Repr::Cons(c) => c.as_ref().clone(),
-            other => panic!("expected Cons head, got {other:?}"),
-        };
-        assert_eq!(cons.1, Term(Repr::Nil), "must be a one-element list");
-        let tuple = match cons.0.0 {
-            Repr::Tuple(elems) => elems,
-            other => panic!("expected Tuple, got {other:?}"),
-        };
-        assert_eq!(tuple.len(), 2);
-        assert_eq!(
-            tuple[0],
-            Term::atom(erly_symbols::Atom::from_utf8(b"root").unwrap())
+        let mut found_root = false;
+        let mut cur = answer;
+        loop {
+            match cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    if let Repr::Tuple(elems) = &head.0
+                        && elems.len() == 2
+                        && let Repr::Atom(a) = &elems[0].0
+                        && a.atom().as_str() == "root"
+                    {
+                        found_root = true;
+                    }
+                    cur = tail;
+                }
+                other => panic!("get_arguments must be a proper list, got {other:?}"),
+            }
+        }
+        assert!(
+            found_root,
+            "get_arguments list must include a {{root, [Root]}} entry"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // derive_otp_root_from_code_path -- the OTP-layout root detector. Pins
+    // that `-pa` overrides which do NOT match the OTP layout are skipped
+    // rather than fed back as a wrong root (the iter-31 regression risk).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn derive_otp_root_handles_otp_layout() {
+        use dreamvm_code_server::CodePath;
+        use std::path::PathBuf;
+        let cp = CodePath::from_dirs(vec![PathBuf::from("/opt/otp/lib/kernel-10.5/ebin")]);
+        assert_eq!(
+            derive_otp_root_from_code_path(&cp).as_deref(),
+            Some("/opt/otp")
+        );
+    }
+
+    #[test]
+    fn derive_otp_root_skips_non_otp_first_entry() {
+        // A `-pa /tmp/myapp/ebin` prepend would derive `/tmp` under the
+        // first-entry-only sample. The robust path skips the non-OTP entry
+        // and picks the first OTP-layout one further in the path.
+        use dreamvm_code_server::CodePath;
+        use std::path::PathBuf;
+        let cp = CodePath::from_dirs(vec![
+            PathBuf::from("/tmp/myapp/ebin"),
+            PathBuf::from("/opt/otp/lib/kernel-10.5/ebin"),
+        ]);
+        assert_eq!(
+            derive_otp_root_from_code_path(&cp).as_deref(),
+            Some("/opt/otp")
+        );
+    }
+
+    #[test]
+    fn derive_otp_root_returns_none_for_empty_path() {
+        use dreamvm_code_server::CodePath;
+        let cp = CodePath::new();
+        assert_eq!(derive_otp_root_from_code_path(&cp), None);
+    }
+
+    #[test]
+    fn derive_otp_root_returns_none_when_no_lib_layout() {
+        // No entry has `lib` as the great-grandparent's filename.
+        use dreamvm_code_server::CodePath;
+        use std::path::PathBuf;
+        let cp = CodePath::from_dirs(vec![
+            PathBuf::from("/tmp/foo/ebin"),
+            PathBuf::from("/home/user/proj/ebin"),
+        ]);
+        assert_eq!(derive_otp_root_from_code_path(&cp), None);
     }
 
     // -----------------------------------------------------------------------

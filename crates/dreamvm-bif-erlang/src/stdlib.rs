@@ -1737,19 +1737,32 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 ///
 /// OTP returns the modules baked into the emulator (`erlang`, `init`,
 /// `erl_prim_loader`, `prim_*`, `zlib`, etc.). Callers like
-/// `code_server.erl:96-99` use the list to mark each module as
-/// `preloaded`/`sticky` in the moddb ETS table -- once-only insertion that
-/// has no functional effect when the list is empty.
+/// `code_server.erl:96-99` mark each module as `preloaded`/`sticky` in the
+/// moddb ETS table. Other callers (sticky-dir resolution, `code:is_loaded/1`
+/// fallback) also consult the list.
 ///
-/// DREAM v0.5 returns the empty list: `code_server`'s `foreach` becomes a
-/// no-op, which is safe because every "real" DREAM module is autoloaded
-/// from the code path. A meaningful pre-loaded set is a v0.6+ concern when
-/// DREAM gains its own embedded module bundle.
+/// DREAM treats the small set of "intercepted always-present" modules as
+/// preloaded: `erlang` (the BIF surface), `erts_internal` (runtime-detail
+/// BIFs), `init` (intercepted via `dispatch_init`), and `erl_prim_loader`
+/// (intercepted via `dispatch_erl_prim_loader`). These are non-purgeable
+/// from DREAM's perspective: their behaviour is in the interp dispatch
+/// table, not in user code that could be unloaded.
+///
+/// Returning at least these four prevents a future caller of
+/// `lists:member(erlang, erlang:pre_loaded())` from getting `false` for a
+/// module that is in fact always present. Iter 36 follow-up to iter 32,
+/// which landed `[]` as a safe minimum.
 ///
 /// OTP source: `erts/emulator/beam/erl_init.c::pre_loaded_modules`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
 pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
-    Ok(Term(Repr::Nil))
+    let mut acc = Term(Repr::Nil);
+    for name in ["erl_prim_loader", "init", "erts_internal", "erlang"] {
+        let atom =
+            erly_symbols::Atom::from_utf8(name.as_bytes()).expect("preloaded atom name is valid");
+        acc = Term(Repr::Cons(Box::new((Term::atom(atom), acc))));
+    }
+    Ok(acc)
 }
 
 // ---------------------------------------------------------------------------
