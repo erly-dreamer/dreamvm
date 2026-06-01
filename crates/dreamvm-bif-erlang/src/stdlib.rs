@@ -1521,3 +1521,131 @@ pub fn bif_nif_error_1(reason: Term) -> Result<Term, Exception> {
 pub fn bif_nif_error_2(reason: Term, _args: Term) -> Result<Term, Exception> {
     Err(Exception::error(reason))
 }
+
+// ---------------------------------------------------------------------------
+// erlang:prepare_loading/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:prepare_loading/2` -- parse + validate a BEAM binary and return an
+/// opaque prepared-code handle.
+///
+/// Signature: `erlang:prepare_loading(Module :: atom(), Beam :: binary()) ->
+///     PreparedCode | {error, Reason}`.
+///
+/// OTP returns a magic internal term (a process-heap binary that the emulator
+/// recognises by its pointer tags). DREAM uses the sentinel tuple
+/// `{'$dream_prepared_code', Module, Beam}` so the handle is round-trippable
+/// through the interpreter's term heap and recognisable to
+/// `has_prepared_code_on_load/1` and `finish_loading/1`.
+///
+/// Returns `{error, badfile}` on parse failure (no raise). OTP returns
+/// `{error, {Module, Reason}}` where `Reason` is a detailed atom; badfile
+/// is sufficient for the boot-path consumers, which only branch on
+/// success/failure.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_code.c:prepare_loading_2` (also
+/// mirrored in `erts/emulator/beam/beam_load.c`): calls `erts_alloc_loader_state`,
+/// validates the BEAM binary, then returns the loader state as an opaque term.
+///
+/// DREAM deviation: the handle is a tagged Erlang tuple, not a GC'd process
+/// binary. This is safe for the boot path (the handle is consumed in the same
+/// call sequence it was created in) but is not equivalent to OTP's ref-counted
+/// binary handle for long-lived code upgrade workflows. That distinction is
+/// irrelevant for v0.5's boot critical path.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "prepare_loading", arity = 2, cost = 10)]
+pub fn bif_prepare_loading(module: Term, beam_binary: Term) -> Result<Term, Exception> {
+    // Validate: first arg must be atom, second must be binary.
+    if !matches!(&module.0, Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    let bytes = match &beam_binary.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Attempt to parse -- this validates the BEAM header, chunk structure,
+    // and bytecode. A failure here is `{error, badfile}`, not a raise.
+    let error_term = |reason: &str| {
+        let e = Term::atom(erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("atom"));
+        Term(Repr::Tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom")),
+            e,
+        ]))
+    };
+
+    if dreamvm_loader::parse_beam(&bytes).is_err() {
+        return Ok(error_term("badfile"));
+    }
+
+    // Wrap as {'$dream_prepared_code', Module, Beam}. The sentinel atom in
+    // slot 0 lets the downstream BIFs detect this shape reliably without a
+    // separate type tag.
+    let sentinel =
+        Term::atom(erly_symbols::Atom::from_utf8(b"$dream_prepared_code").expect("atom"));
+    Ok(Term(Repr::Tuple(vec![sentinel, module, beam_binary])))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:has_prepared_code_on_load/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:has_prepared_code_on_load/1` -- return `true` if the prepared-code
+/// handle's module declares an `on_load` function, else `false`.
+///
+/// Raises `error:badarg` on a malformed (non-sentinel-tuple) handle.
+///
+/// Detection: walk the decoded function bodies and return `true` if any
+/// function carries an `on_load` instruction. The `Attr` chunk is NOT used
+/// -- `erlc` does not emit the on_load attribute in a way the chunk parser
+/// surfaces; the instruction is the authoritative signal. This mirrors the
+/// logic in `dreamvm_code_server::CodeServer::on_load_function` (see
+/// `dreamvm-code-server/src/registry.rs`), duplicated here to stay within
+/// layer 6 (code-server is layer 7; pulling it in would be an upward dep).
+///
+/// OTP source: `erts/emulator/beam/erl_bif_code.c:has_prepared_code_on_load_1`
+/// (also `beam_load.c`): inspects the loader state's `on_load` slot. DREAM
+/// re-parses from the binary rather than holding loader state.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "has_prepared_code_on_load",
+    arity = 1,
+    cost = 5
+)]
+pub fn bif_has_prepared_code_on_load(handle: Term) -> Result<Term, Exception> {
+    let bytes = extract_prepared_beam(&handle)?;
+    // parse_beam already succeeded when prepare_loading built the handle, so
+    // failure here is a logic error; treat as badarg.
+    let repr = dreamvm_loader::parse_beam(&bytes).map_err(|_| Exception::badarg_no_interner())?;
+    // Mirror dreamvm_code_server::CodeServer::on_load_function: a module has
+    // an on_load hook iff any function body carries the `on_load` instruction.
+    let has_on_load = repr
+        .functions
+        .iter()
+        .any(|f| f.instructions.iter().any(|ins| ins.op.name == "on_load"));
+    Ok(bool_term(has_on_load))
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers for the code-loading pipeline BIFs
+// ---------------------------------------------------------------------------
+
+/// Extract the raw BEAM bytes from a `{'$dream_prepared_code', _Mod, Binary}`
+/// handle. Returns `Err(badarg)` if the handle is not that shape.
+fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
+    let Repr::Tuple(elems) = &handle.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if elems.len() != 3 {
+        return Err(Exception::badarg_no_interner());
+    }
+    let Repr::Atom(sentinel) = &elems[0].0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if sentinel.atom().as_str() != "$dream_prepared_code" {
+        return Err(Exception::badarg_no_interner());
+    }
+    match &elems[2].0 {
+        Repr::Binary(b) => Ok(b.clone()),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}

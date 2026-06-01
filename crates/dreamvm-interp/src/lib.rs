@@ -1705,11 +1705,17 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
 /// survey at `docs/process/phase2-bif-survey.md` named as P0/P1. New
 /// scheduler-state-aware `erlang:*` BIFs land here so the per-arm dispatch
 /// in the call sites stays a single match against `module_name == "erlang"`.
+///
+/// `bif_resolver` is needed by the code-loading arms (`finish_loading/1`) to
+/// lower a freshly-parsed `ModuleRepr` to a `DreamModule` -- the same lowering
+/// `dispatch_code_bif` performs for `code:ensure_loaded`. The resolver is
+/// always the scheduler's `BifTable`, threaded in from the call sites.
 fn dispatch_erlang_runtime_bif(
     func_name: &str,
     arity: u32,
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
+    bif_resolver: &impl dreamvm_ir::BifResolver,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -1787,6 +1793,146 @@ fn dispatch_erlang_runtime_bif(
             };
             system_info_value(&key, ctx).map(Ok)
         }
+
+        // erlang:finish_loading([PreparedCode]) -> ok | {error, [{Mod, Reason}]}
+        //
+        // OTP: `erts/emulator/beam/erl_bif_code.c:finish_loading_1` (also
+        // `beam_load.c`). Takes a list of prepared-code handles from
+        // `erlang:prepare_loading/2`, validates all of them, and atomically
+        // commits them (all-or-nothing). Used by `erl_prim_loader` after every
+        // batch of `init:primLoad` modules.
+        //
+        // DREAM: the "atomicity" is advisory at v0.5 (single-scheduler; no
+        // concurrent loads). We parse + lower each handle in order; if ALL
+        // succeed, commit them to the `CodeServer` in one pass. If any fails,
+        // return `{error, [{Module, badfile}]}` for the failing entries and
+        // commit nothing. Loaded modules are visible to `erlang:module_loaded/1`
+        // via `CodeServer::is_loaded` immediately after return.
+        //
+        // Module-table mirror: `module_table` in `ProcessBifCtx` is an
+        // `Arc<HashMap<...>>` snapshot -- we cannot mutate it in place from
+        // inside the dispatcher. The freshly-loaded modules land in
+        // `CodeServer` here; the auto-load hook in `Scheduler::ensure_module_loaded`
+        // will mirror them into the dispatch table on the next cross-module
+        // call that names one of them (see `crates/dreamvm-sched/src/lib.rs::
+        // ensure_module_loaded`). An explicit `code:ensure_loaded/1` call will
+        // also pick them up. TODO(Phase 3): if the Phase 3 boot loop shows that
+        // modules committed via `finish_loading` need to be callable *before*
+        // the auto-load hook fires, wire `ctx.module_table` update through the
+        // scheduler's `register_module` seam.
+        ("finish_loading", 1) => {
+            // Both code_server and atom_table must be present; without them we
+            // cannot lower or register modules.
+            if ctx.code_server.is_none() {
+                return Some(Ok(atom("ok")));
+            }
+
+            // Walk the list, collecting (bytes, repr, module_atom) for each
+            // handle. Fail fast on shape errors.
+            let mut prepared: Vec<(Vec<u8>, erly_symbols::Atom)> = Vec::new();
+            let mut cur = args[0].clone();
+            loop {
+                match cur.0 {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (head, tail) = *cell;
+                        match extract_prepared_code_bytes(&head) {
+                            Ok((bytes, mod_atom)) => {
+                                prepared.push((bytes, mod_atom));
+                            }
+                            Err(_) => {
+                                return Some(Err(Exception::badarg_no_interner()));
+                            }
+                        }
+                        cur = tail;
+                    }
+                    _ => return Some(Err(Exception::badarg_no_interner())),
+                }
+            }
+
+            // Lower all modules. Accumulate failures; if any fail, return
+            // {error, [{Mod, badfile}]} and commit nothing.
+            let mut lowered: Vec<(dreamvm_ir::DreamModule, dreamvm_loader::ModuleRepr)> =
+                Vec::with_capacity(prepared.len());
+            let mut errors: Vec<Term> = Vec::new();
+
+            for (bytes, mod_atom) in &prepared {
+                let repr = match dreamvm_loader::parse_beam(bytes) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let entry = Term(Repr::Tuple(vec![
+                            Term::atom(mod_atom.clone()),
+                            atom("badfile"),
+                        ]));
+                        errors.push(entry);
+                        continue;
+                    }
+                };
+                let lower_result =
+                    dreamvm_ir::lower(&repr, &AtomTableLowerer(ctx.atom_table), bif_resolver);
+                match lower_result {
+                    Ok(dm) => lowered.push((dm, repr)),
+                    Err(e) => {
+                        let reason = atom(&e.to_string());
+                        let entry = Term(Repr::Tuple(vec![Term::atom(mod_atom.clone()), reason]));
+                        errors.push(entry);
+                    }
+                }
+            }
+
+            if !errors.is_empty() {
+                // Build {error, [Error]} and return without committing.
+                let mut err_list = Term(Repr::Nil);
+                for e in errors.into_iter().rev() {
+                    err_list = Term(Repr::Cons(Box::new((e, err_list))));
+                }
+                return Some(Ok(Term(Repr::Tuple(vec![atom("error"), err_list]))));
+            }
+
+            // All modules lowered successfully -- commit to CodeServer.
+            let server = ctx.code_server.as_deref_mut().unwrap();
+            for (dm, repr) in lowered {
+                server.load_module(std::sync::Arc::new(dm), std::sync::Arc::new(repr));
+            }
+
+            Some(Ok(atom("ok")))
+        }
+
+        // erlang:finish_after_on_load(Module, Keep) -> ok
+        //
+        // OTP: `erts/emulator/beam/erl_bif_info.c:finish_after_on_load_2`
+        // (also `erl_bif_code.c`). Called by `init` after an `on_load`
+        // function has been executed: Keep=true commits the new code,
+        // Keep=false rolls back to the old generation (or removes the module
+        // if there was no prior generation).
+        //
+        // DREAM stub: `on_load` hooks are not yet driven through a separate
+        // spawned process at v0.5 (deferred per `docs/crates/
+        // dreamvm-code-server.md` scope doc "on_load deferred to G1"). The
+        // empirical Phase 3 boot loop will surface whether this BIF is
+        // called before Phoenix boots; if it is, a real implementation will
+        // be needed. For now, return `ok` unconditionally.
+        //
+        // TODO(G1): implement real Keep=true/false state transition over
+        // `CodeServer::rollback_to_old` / the two-version swap. The
+        // `rollback_to_old` API already exists in `dreamvm-code-server`
+        // for the cluster-reload rollback path; the same mechanic applies
+        // here for the on_load failure path.
+        ("finish_after_on_load", 2) => {
+            // Validate Module is an atom and Keep is a boolean; badarg otherwise.
+            match &args[0].0 {
+                Repr::Atom(_) => {}
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            }
+            match args[1].0 {
+                Repr::Atom(ref a)
+                    if a.atom().as_str() == "true" || a.atom().as_str() == "false" => {}
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            }
+            // Stub: on_load dispatch is deferred to Phase G1 (see module doc).
+            Some(Ok(atom("ok")))
+        }
+
         _ => None,
     }
 }
@@ -1841,6 +1987,34 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
         // raise undef. (OTP would return some value or raise badarg; the
         // empirical loop in Phase 3 will surface specific keys to add.)
         _ => None,
+    }
+}
+
+/// Extract the BEAM bytes and module atom from a `{'$dream_prepared_code', Mod,
+/// Binary}` handle produced by `erlang:prepare_loading/2`.
+///
+/// Returns `(bytes, module_atom)` on success. Returns `Err(())` on shape mismatch;
+/// the caller maps this to `badarg`.
+fn extract_prepared_code_bytes(handle: &Term) -> Result<(Vec<u8>, erly_symbols::Atom), ()> {
+    let Repr::Tuple(elems) = &handle.0 else {
+        return Err(());
+    };
+    if elems.len() != 3 {
+        return Err(());
+    }
+    let Repr::Atom(sentinel) = &elems[0].0 else {
+        return Err(());
+    };
+    if sentinel.atom().as_str() != "$dream_prepared_code" {
+        return Err(());
+    }
+    let Repr::Atom(mod_atom_idx) = &elems[1].0 else {
+        return Err(());
+    };
+    let mod_atom = mod_atom_idx.atom().clone();
+    match &elems[2].0 {
+        Repr::Binary(b) => Ok((b.clone(), mod_atom)),
+        _ => Err(()),
     }
 }
 
@@ -3784,7 +3958,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         let args: Vec<Term> = (0..dest.arity as usize)
                             .map(|i| process.x_regs[i].clone())
                             .collect();
-                        dispatch_erlang_runtime_bif(func_name, dest.arity, &args, ctx)
+                        dispatch_erlang_runtime_bif(func_name, dest.arity, &args, ctx, bif_table)
                     })
                 {
                     // erlang:* runtime interception (v0.5 Phase 2 batch 2).
@@ -4642,7 +4816,7 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         let args: Vec<Term> = (0..dest.arity as usize)
                             .map(|i| process.x_regs[i].clone())
                             .collect();
-                        dispatch_erlang_runtime_bif(func_name, dest.arity, &args, ctx)
+                        dispatch_erlang_runtime_bif(func_name, dest.arity, &args, ctx, bif_table)
                     })
                 {
                     // erlang:* runtime interception, tail-call path

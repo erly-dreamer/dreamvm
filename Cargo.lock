@@ -792,6 +792,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
+ "dreamvm-loader",
  "dreamvm-process",
  "dreamvm-term",
  "dreamvm-test-harness",
