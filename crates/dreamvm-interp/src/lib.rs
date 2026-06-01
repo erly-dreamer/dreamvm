@@ -914,6 +914,18 @@ const APPLY_FUN_MAX_DEPTH: u32 = 256;
 /// OTP raises `SYSTEM_LIMIT` (reason atom `am_system_limit`,
 /// `erts/emulator/beam/beam_common.c`) on stack/heap exhaustion; DREAM mirrors
 /// the reason atom so caught exceptions match C BEAM's shape.
+/// Materialise a `Vec<Term>` as an Erlang proper list, head-first
+/// (OTP `arg_reg` order: `[arg0, arg1, ...]`). Used by hibernate's undef
+/// raise to surface the missing-MFA's args as the synthesised top frame's
+/// third element.
+fn vec_to_list_term(args: Vec<Term>) -> Term {
+    let mut list = Term(Repr::Nil);
+    for arg in args.into_iter().rev() {
+        list = Term(Repr::Cons(Box::new((arg, list))));
+    }
+    list
+}
+
 fn system_limit_exception() -> Exception {
     use std::sync::OnceLock;
     static SYSTEM_LIMIT: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -958,7 +970,16 @@ enum HibernateSetup {
     /// the post-wake `apply/3`, which raises `undef` for a missing export;
     /// DREAM resolves eagerly and raises the same reason now rather than
     /// parking into a context that can only crash on the next message.
-    Undef,
+    ///
+    /// Carries the missing MFA so the raise can synthesise the top stack
+    /// frame (BEAM-compat: OTP's apply/3 would surface
+    /// `{Module, Function, Args, []}` as the top frame of the undef stack
+    /// via `error_handler:undefined_function/3`).
+    Undef {
+        module: AtomIndex,
+        function: AtomIndex,
+        args: Vec<Term>,
+    },
 }
 
 /// Validate and resolve an `erlang:hibernate(Module, Function, Args)` call.
@@ -1006,14 +1027,21 @@ fn resolve_hibernate3(
     let arity = args.len() as u32;
 
     // Resolve M:F/arity through the module table (the apply/3 path).
+    // Helper closure: `undef_with` builds the Undef variant carrying the
+    // missing MFA so the raise site can synthesise the top stack frame.
+    let undef_with = |args: &[Term]| HibernateSetup::Undef {
+        module: m_idx.clone(),
+        function: f_idx.clone(),
+        args: args.to_vec(),
+    };
     let Some(ctx) = proc_ctx.as_ref() else {
-        return HibernateSetup::Undef;
+        return undef_with(&args);
     };
     let Some(mt) = ctx.module_table.as_ref() else {
-        return HibernateSetup::Undef;
+        return undef_with(&args);
     };
     let Some(target_mod) = mt.get(&m_idx) else {
-        return HibernateSetup::Undef;
+        return undef_with(&args);
     };
     let entry_lbl = target_mod
         .functions
@@ -1021,10 +1049,10 @@ fn resolve_hibernate3(
         .find(|fun| fun.name == f_idx && fun.arity == arity)
         .map(|fun| fun.entry);
     let Some(lbl) = entry_lbl else {
-        return HibernateSetup::Undef;
+        return undef_with(&args);
     };
     let Some(&entry_ip) = target_mod.label_offsets.get(&lbl) else {
-        return HibernateSetup::Undef;
+        return undef_with(&args);
     };
 
     HibernateSetup::Ready {
@@ -3932,8 +3960,17 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         HibernateSetup::SystemLimit => {
                             raise_exc!(system_limit_exception());
                         }
-                        HibernateSetup::Undef => {
-                            raise_exc!(Exception::undef_no_interner());
+                        HibernateSetup::Undef {
+                            module: m,
+                            function: f,
+                            args,
+                        } => {
+                            let args_list = vec_to_list_term(args);
+                            raise_exc!(Exception::undef_with_mfa_no_interner(
+                                Term(Repr::Atom(m)),
+                                Term(Repr::Atom(f)),
+                                args_list,
+                            ));
                         }
                     }
                 }
@@ -4067,6 +4104,8 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // Dispatch the closure body (mirrors the `call_fun` opcode).
                     if closure.fun_label == u32::MAX {
                         // External fun: closure.module:closure.function/arity.
+                        let closure_mod_name = closure.module.atom().as_str().to_owned();
+                        let closure_fun_name = closure.function.atom().as_str().to_owned();
                         let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
                             if let Some(ref mt) = ctx.module_table {
                                 if let Some(target_mod) = mt.get(&closure.module) {
@@ -4080,6 +4119,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             target_mod.label_offsets.get(&f.entry).copied()
                                         });
                                     if let Some(ip) = entry {
+                                        trace_dispatch(
+                                            "ApplyFun",
+                                            &closure_mod_name,
+                                            &closure_fun_name,
+                                            eff_arity,
+                                            DispatchOutcome::UserModule,
+                                        );
                                         process.call_stack.push(ReturnFrame {
                                             return_ip: process.ip + 1,
                                             return_module: Some(Arc::clone(&cur_module)),
@@ -4235,6 +4281,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // wins over the auto-loaded `.beam` body for
                     // `apply(M, F, Args)` just as it does on a direct call.
                     if let Some(bif_ref) = static_bif_ref {
+                        trace_dispatch(
+                            "CallExtApply3",
+                            &target_mod_name,
+                            &target_fun_name,
+                            eff_arity,
+                            DispatchOutcome::Bif,
+                        );
                         match bif_table.dispatch(bif_ref, &expanded_args) {
                             Ok(result) => {
                                 process.x_regs[0] = result;
@@ -4248,6 +4301,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             Err(exc) => raise_exc!(exc),
                         }
                     } else if let Some(idx) = process_bif_ref {
+                        trace_dispatch(
+                            "CallExtApply3",
+                            &target_mod_name,
+                            &target_fun_name,
+                            eff_arity,
+                            DispatchOutcome::ProcessBif,
+                        );
                         let ctx = proc_ctx.as_mut().expect("checked above");
                         match ctx.process_bif_table.dispatch(
                             idx,
@@ -4963,8 +5023,17 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         HibernateSetup::SystemLimit => {
                             raise_exc!(system_limit_exception());
                         }
-                        HibernateSetup::Undef => {
-                            raise_exc!(Exception::undef_no_interner());
+                        HibernateSetup::Undef {
+                            module: m,
+                            function: f,
+                            args,
+                        } => {
+                            let args_list = vec_to_list_term(args);
+                            raise_exc!(Exception::undef_with_mfa_no_interner(
+                                Term(Repr::Atom(m)),
+                                Term(Repr::Atom(f)),
+                                args_list,
+                            ));
                         }
                     }
                 }
@@ -5076,6 +5145,8 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     }
                     if closure.fun_label == u32::MAX {
                         // External fun: tail-call dispatch (swap cur_module, no frame).
+                        let closure_mod_name = closure.module.atom().as_str().to_owned();
+                        let closure_fun_name = closure.function.atom().as_str().to_owned();
                         let dispatched = if let Some(ctx) = proc_ctx.as_mut() {
                             if let Some(ref mt) = ctx.module_table {
                                 if let Some(target_mod) = mt.get(&closure.module) {
@@ -5089,6 +5160,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             target_mod.label_offsets.get(&f.entry).copied()
                                         });
                                     if let Some(ip) = entry {
+                                        trace_dispatch(
+                                            "ApplyFunLast",
+                                            &closure_mod_name,
+                                            &closure_fun_name,
+                                            eff_arity,
+                                            DispatchOutcome::UserModule,
+                                        );
                                         cur_module = Arc::clone(target_mod);
                                         process.ip = ip;
                                         true
@@ -5218,6 +5296,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     // function, so we tail_return! after the BIF). Mirrors the
                     // existing CallExtOnly BIF arm at line ~4157.
                     if let Some(bif_ref) = static_bif_ref {
+                        trace_dispatch(
+                            "CallExtOnlyApply3",
+                            &target_mod_name,
+                            &target_fun_name,
+                            eff_arity,
+                            DispatchOutcome::Bif,
+                        );
                         match bif_table.dispatch(bif_ref, &expanded_args) {
                             Ok(result) => {
                                 process.x_regs[0] = result;
@@ -5255,6 +5340,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             Err(exc) => raise_exc!(exc),
                         }
                     } else if let Some(idx) = process_bif_ref {
+                        trace_dispatch(
+                            "CallExtOnlyApply3",
+                            &target_mod_name,
+                            &target_fun_name,
+                            eff_arity,
+                            DispatchOutcome::ProcessBif,
+                        );
                         let ctx = proc_ctx.as_mut().expect("checked above");
                         match ctx.process_bif_table.dispatch(
                             idx,
@@ -7177,6 +7269,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                     let mod_name = closure.module.atom().as_str().to_owned();
                     let fun_name = closure.function.atom().as_str().to_owned();
                     if let Some(bif_ref) = bif_table.lookup(&mod_name, &fun_name, *arity) {
+                        trace_dispatch(
+                            "CallFun",
+                            &mod_name,
+                            &fun_name,
+                            *arity,
+                            DispatchOutcome::Bif,
+                        );
                         let args: Vec<Term> = (0..arity_usize)
                             .map(|i| process.x_regs[i].clone())
                             .collect();
@@ -7196,6 +7295,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                         .as_ref()
                         .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, *arity))
                     {
+                        trace_dispatch(
+                            "CallFun",
+                            &mod_name,
+                            &fun_name,
+                            *arity,
+                            DispatchOutcome::ProcessBif,
+                        );
                         let args: Vec<Term> = (0..arity_usize)
                             .map(|i| process.x_regs[i].clone())
                             .collect();
@@ -7224,6 +7330,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             target_mod.label_offsets.get(&f.entry).copied()
                                         });
                                     if let Some(ip) = entry {
+                                        trace_dispatch(
+                                            "CallFun",
+                                            &mod_name,
+                                            &fun_name,
+                                            *arity,
+                                            DispatchOutcome::UserModule,
+                                        );
                                         process.call_stack.push(ReturnFrame {
                                             return_ip: process.ip + 1,
                                             return_module: Some(Arc::clone(&cur_module)),
