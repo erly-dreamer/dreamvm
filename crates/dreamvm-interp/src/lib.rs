@@ -4286,6 +4286,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             if let Some(lbl) = entry_lbl
                                 && let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
                             {
+                                trace_dispatch(
+                                    "CallExtApply3",
+                                    &target_mod_name,
+                                    &target_fun_name,
+                                    eff_arity,
+                                    DispatchOutcome::UserModule,
+                                );
                                 process.call_stack.push(ReturnFrame {
                                     return_ip: process.ip + 1,
                                     return_module: Some(Arc::clone(&cur_module)),
@@ -4723,6 +4730,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             if let Some(lbl) = entry_label {
                                                 match target_mod.label_offsets.get(&lbl) {
                                                     Some(&entry_ip) => {
+                                                        trace_dispatch(
+                                                            "CallExt",
+                                                            module_name,
+                                                            func_name,
+                                                            dest_arity,
+                                                            DispatchOutcome::UserModule,
+                                                        );
                                                         // Push cross-module return frame.
                                                         process.call_stack.push(ReturnFrame {
                                                             return_ip: process.ip + 1,
@@ -4809,6 +4823,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             if let Some(&entry_ip) =
                                                 target_mod.label_offsets.get(&lbl)
                                             {
+                                                trace_dispatch(
+                                                    "CallExt",
+                                                    module_name,
+                                                    func_name,
+                                                    dest_arity,
+                                                    DispatchOutcome::UserModule,
+                                                );
                                                 process.call_stack.push(ReturnFrame {
                                                     return_ip: process.ip + 1,
                                                     return_module: Some(Arc::clone(&cur_module)),
@@ -5242,6 +5263,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             if let Some(lbl) = entry_lbl
                                 && let Some(&entry_ip) = target_mod.label_offsets.get(&lbl)
                             {
+                                trace_dispatch(
+                                    "CallExtOnlyApply3",
+                                    &target_mod_name,
+                                    &target_fun_name,
+                                    eff_arity,
+                                    DispatchOutcome::UserModule,
+                                );
                                 cur_module = target_mod;
                                 process.ip = entry_ip;
                                 true
@@ -5676,6 +5704,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             if let Some(lbl) = entry_label {
                                                 match target_mod.label_offsets.get(&lbl) {
                                                     Some(&entry_ip) => {
+                                                        trace_dispatch(
+                                                            "CallExtOnly",
+                                                            module_name,
+                                                            func_name,
+                                                            dest_arity,
+                                                            DispatchOutcome::UserModule,
+                                                        );
                                                         // Tail call: swap cur_module without
                                                         // touching the call stack (the existing
                                                         // return frame already points back to the
@@ -5745,6 +5780,13 @@ fn dispatch_loop<P: SchedulingPolicy>(
                                             if let Some(&entry_ip) =
                                                 target_mod.label_offsets.get(&lbl)
                                             {
+                                                trace_dispatch(
+                                                    "CallExtOnly",
+                                                    module_name,
+                                                    func_name,
+                                                    dest_arity,
+                                                    DispatchOutcome::UserModule,
+                                                );
                                                 // Tail call: NO return frame push.
                                                 cur_module = target_mod;
                                                 process.ip = entry_ip;
