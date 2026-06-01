@@ -14,10 +14,11 @@ use dreamvm_term::Term;
 pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
 
 use crate::ops::{
-    ERL_PRIM_LOADER_READ_FILE_COST, PRIM_FILE_GET_CWD_COST, PRIM_FILE_LIST_DIR_COST,
-    PRIM_FILE_READ_FILE_COST, PRIM_FILE_READ_FILE_INFO_COST, PRIM_FILE_SET_CWD_COST,
-    bif_erl_prim_loader_read_file_1, bif_prim_file_get_cwd_0, bif_prim_file_list_dir_1,
-    bif_prim_file_read_file_1, bif_prim_file_read_file_info_1, bif_prim_file_set_cwd_1,
+    ERL_PRIM_LOADER_READ_FILE_COST, FILE_NATIVE_NAME_ENCODING_COST, PRIM_FILE_GET_CWD_COST,
+    PRIM_FILE_LIST_DIR_COST, PRIM_FILE_READ_FILE_COST, PRIM_FILE_READ_FILE_INFO_COST,
+    PRIM_FILE_SET_CWD_COST, bif_erl_prim_loader_read_file_1, bif_file_native_name_encoding_0,
+    bif_prim_file_get_cwd_0, bif_prim_file_list_dir_1, bif_prim_file_read_file_1,
+    bif_prim_file_read_file_info_1, bif_prim_file_set_cwd_1,
 };
 
 // ---------------------------------------------------------------------------
@@ -52,6 +53,11 @@ fn shim_prim_file_set_cwd_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_erl_prim_loader_read_file_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_erl_prim_loader_read_file_1(args[0].clone())
+}
+
+fn shim_file_native_name_encoding_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    bif_file_native_name_encoding_0()
 }
 
 // ---------------------------------------------------------------------------
@@ -121,5 +127,12 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: ERL_PRIM_LOADER_READ_FILE_COST,
         func: shim_erl_prim_loader_read_file_1,
+    },
+    BifEntry {
+        module: "file",
+        function: "native_name_encoding",
+        arity: 0,
+        cost: FILE_NATIVE_NAME_ENCODING_COST,
+        func: shim_file_native_name_encoding_0,
     },
 ];

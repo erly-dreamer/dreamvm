@@ -55,6 +55,31 @@ pub const PRIM_FILE_GET_CWD_COST: u32 = 1;
 pub const PRIM_FILE_SET_CWD_COST: u32 = 1;
 /// Reduction cost for `erl_prim_loader:read_file/1`.
 pub const ERL_PRIM_LOADER_READ_FILE_COST: u32 = 10;
+/// Reduction cost for `file:native_name_encoding/0`. Constant return; cheapest BIF.
+pub const FILE_NATIVE_NAME_ENCODING_COST: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// file:native_name_encoding/0
+// ---------------------------------------------------------------------------
+
+/// `file:native_name_encoding() -> latin1 | utf8`.
+///
+/// OTP's `file:native_name_encoding/0` reports the encoding the runtime
+/// uses for filenames at the BEAM/OS boundary. The body in `file.erl` is
+/// `erlang:nif_error(undef)` -- the real value is supplied by the BEAM
+/// emulator after parsing the `+fnu`/`+fnl` boot flag (modern Linux,
+/// macOS, and Windows default to `utf8` since OTP 17).
+///
+/// DREAM hardcodes `utf8`: the v0.5 acceptance target is a Linux host
+/// with a UTF-8 locale, and erly-file-host's filename handling is
+/// UTF-8 on every supported platform. When DREAM grows a CLI flag for
+/// filename encoding (post-v0.5 if a user asks), thread the value
+/// through here instead of returning a literal.
+pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"utf8").expect("ascii atom"),
+    ))
+}
 
 // ---------------------------------------------------------------------------
 // prim_file:read_file/1
