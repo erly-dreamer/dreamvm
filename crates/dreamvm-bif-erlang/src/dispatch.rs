@@ -58,7 +58,12 @@ use crate::term_to_binary::{
     TERM_TO_BINARY_COST, bif_binary_to_term_1_inner, bif_binary_to_term_2_inner,
     bif_term_to_binary_1_inner, bif_term_to_binary_2_inner,
 };
-use crate::type_tests::{TYPE_TEST_COST, bif_is_atom_inner, bif_is_integer_inner};
+use crate::type_tests::{
+    TYPE_TEST_COST, bif_is_atom_inner, bif_is_binary_inner, bif_is_bitstring_inner,
+    bif_is_boolean_inner, bif_is_float_inner, bif_is_function_2_inner, bif_is_function_inner,
+    bif_is_integer_inner, bif_is_list_inner, bif_is_map_inner, bif_is_number_inner,
+    bif_is_pid_inner, bif_is_port_inner, bif_is_reference_inner, bif_is_tuple_inner,
+};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -156,6 +161,71 @@ fn shim_is_integer(args: &[Term]) -> Result<Term, Exception> {
 fn shim_is_atom(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_is_atom_inner(args[0].clone())
+}
+
+fn shim_is_list(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_list_inner(args[0].clone())
+}
+
+fn shim_is_tuple(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_tuple_inner(args[0].clone())
+}
+
+fn shim_is_binary(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_binary_inner(args[0].clone())
+}
+
+fn shim_is_bitstring(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_bitstring_inner(args[0].clone())
+}
+
+fn shim_is_pid(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_pid_inner(args[0].clone())
+}
+
+fn shim_is_reference(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_reference_inner(args[0].clone())
+}
+
+fn shim_is_port(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_port_inner(args[0].clone())
+}
+
+fn shim_is_function(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_function_inner(args[0].clone())
+}
+
+fn shim_is_function_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_is_function_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_is_map(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_map_inner(args[0].clone())
+}
+
+fn shim_is_number(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_number_inner(args[0].clone())
+}
+
+fn shim_is_float(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_float_inner(args[0].clone())
+}
+
+fn shim_is_boolean(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_boolean_inner(args[0].clone())
 }
 
 fn shim_error(args: &[Term]) -> Result<Term, Exception> {
@@ -698,6 +768,97 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: TYPE_TEST_COST,
         func: shim_is_atom,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_list",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_list,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_tuple",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_tuple,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_binary",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_binary,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_bitstring",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_bitstring,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_pid",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_pid,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_reference",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_reference,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_port",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_port,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_function",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_function,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_function",
+        arity: 2,
+        cost: TYPE_TEST_COST,
+        func: shim_is_function_2,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_map",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_map,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_number",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_number,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_float",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_float,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "is_boolean",
+        arity: 1,
+        cost: TYPE_TEST_COST,
+        func: shim_is_boolean,
     },
     // --- Exception-raising (cost = 1) ---
     BifEntry {
