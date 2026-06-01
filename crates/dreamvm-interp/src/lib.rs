@@ -1407,6 +1407,8 @@ fn dispatch_init<P: SchedulingPolicy>(
     match (func_name, arity) {
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
         ("get_argument", 1) => init_get_argument_answer(&args[0]),
+        // init:get_arguments() -> [{Flag, [Value, ...]}]
+        ("get_arguments", 0) => Some(init_get_arguments_answer()),
         _ => None,
     }
 }
@@ -1440,6 +1442,23 @@ fn init_get_argument_answer(flag: &Term) -> Option<Term> {
         return None;
     }
     Some(atom("error"))
+}
+
+/// Compute `init:get_arguments/0`'s answer -- the full list of
+/// command-line flag/value tuples, shape `[{atom(), [string()]}]`.
+///
+/// DREAM's Scheduler has no command-line-args state at v0.5, so this
+/// returns the empty list (the same "no args" default the singular
+/// `init:get_argument/1` intercept implies by always answering `error`).
+/// Surfaced during kernel boot by parameter-validation paths that consult
+/// the full args list (`code_server`'s init reads it to seed the boot
+/// code path).
+///
+/// Future plumb-in: same trajectory as the singular helper -- when the
+/// Scheduler gains an `InitArgs` struct surfaced through `ProcessBifCtx`,
+/// both intercepts grow a second argument and consult it.
+fn init_get_arguments_answer() -> Term {
+    Term(Repr::Nil)
 }
 
 /// `application_controller:load_application/1` (B1).
@@ -9216,6 +9235,14 @@ mod tests {
                 "non-atom Flag must fall through to module dispatch (got Some): {flag:?}"
             );
         }
+    }
+
+    #[test]
+    fn init_get_arguments_returns_empty_list_until_args_state_lands() {
+        // DREAM has no command-line-args state at v0.5; the helper returns
+        // the empty proper list. When the Scheduler grows an InitArgs
+        // struct, this test should be expanded to cover non-empty cases.
+        assert_eq!(init_get_arguments_answer(), Term(Repr::Nil));
     }
 
     // -----------------------------------------------------------------------

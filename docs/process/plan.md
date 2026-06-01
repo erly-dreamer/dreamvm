@@ -108,40 +108,43 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 3 iteration 28 -- `init:get_arguments/0` (plural) is the
-next blocker.** iter 27 landed `os:getenv/{1,2}` BIFs; with those
-green the probe walks past `persistent_term:put/2` (kernel
-configuration plumbing) and surfaces `init:get_arguments/0 ->
-user_module` immediately followed by `erlang:exit/1` -- the BEAM
-body in `init.erl` is the request-to-the-init-process protocol
-that DREAM has not implemented (a `gen_server`-style call to the
-`init` named process). DREAM already has `init:get_argument/1`
-(singular) as an intercept; the plural form returns the full
-boot-args list and is called by kernel's parameter validation.
+**Phase 3 iteration 29 -- silent kernel-boot failure deep inside
+the logger init path.** iter 28 landed `init:get_arguments/0` and
+the probe sailed through *much* further: code_server init now
+runs, logger_simple_h gains its handler, `logger:internal_init_logger/0`
+runs, multiple `set_primary_config/2` calls succeed, and several
+`persistent_term:put/2` sequences land before a final
+`persistent_term:get/1` triggers the logger-error-then-exit
+cascade. The exit reason is not directly visible from the dispatch
+trace -- nothing is undef, nothing autoloads-then-fails. The next
+iteration needs to capture the actual exception (boot_executor
+already grabs it; the panic message swallows the reason). Adding
+a one-line reason print in the assertion path will name the
+culprit.
 
-**Definition of done:** add an intercept for `init:get_arguments/0`
-that returns the same boot-args list the singular intercept reads
-from. Surface today is from `code:start_link/0` (the second autoload
-in the trace tail). Add a regression test against the intercept;
-re-run the probe; name iter 29.
+**Definition of done:** instrument the probe so the
+`is_running("kernel") == false` panic prints the most recent
+exception reason from the controller / boot driver path. Then
+re-run, identify the failing operation (likely a missing
+`persistent_term` key or a logger config invariant DREAM does not
+satisfy), implement, and commit. May span more than one commit if
+the underlying gap is large.
 
 ## Last completed
 
-**iter 27 -- `os:getenv/{1,2}` BIFs.** The phase3 trace tail after
-the UTF family closed showed `os:getenv/1 -> user_module` falling
-through to `erlang:nif_error/1` and the kernel exit cascade --
-OTP's `os.erl:137` is a `nif_stub_error` body backed by the NIF
-DREAM hadn't registered. Wired native BIFs reading `std::env::var`:
-`getenv/1` returns the value as a charlist or the atom `false`;
-`getenv/2` returns the value or the default. `VarName` accepts a
-charlist or a binary; empty names + non-string/binary args raise
-`badarg` per OTP's `nonempty_string()` type. 7 behaviour tests
-against the host `PATH` (always-set env hit) and a deliberately-
-unset DREAMVM_TEST name (miss). Cannot use `std::env::set_var` in
-tests (ADR 0009 unsafe-code gate), so the suite uses existing host
-env state. The probe now walks past `os:getenv` + kernel
-`persistent_term:put` plumbing and surfaces `init:get_arguments/0`
-(plural) as iter 28 in *Now*.
+**iter 28 -- `init:get_arguments/0` intercept.** Singular sibling
+`init:get_argument/1` already had a "no command-line state" intercept
+returning `error` on any atom flag. The plural form needed by
+kernel boot now returns the empty proper list `[]` (the
+zero-flags shape), matching what an unconfigured node would yield.
+One unit test pinning the helper output. The probe now walks
+*much* further: code_server starts, logger_simple_h is added,
+logger:internal_init_logger runs, multiple set_primary_config
+calls succeed, and several persistent_term sequences run before
+a final persistent_term:get/1 (or its caller) triggers the
+logger-then-exit cascade. The exit reason is not directly visible
+in the trace -- iter 29 in *Now* instruments the probe to print
+it.
 
 ## Up next
 
