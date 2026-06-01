@@ -18,7 +18,7 @@ use crate::ops::{
     PRIM_FILE_LIST_DIR_COST, PRIM_FILE_READ_FILE_COST, PRIM_FILE_READ_FILE_INFO_COST,
     PRIM_FILE_SET_CWD_COST, bif_erl_prim_loader_read_file_1, bif_file_native_name_encoding_0,
     bif_prim_file_get_cwd_0, bif_prim_file_list_dir_1, bif_prim_file_read_file_1,
-    bif_prim_file_read_file_info_1, bif_prim_file_set_cwd_1,
+    bif_prim_file_read_file_info_1, bif_prim_file_read_file_info_2, bif_prim_file_set_cwd_1,
 };
 
 // ---------------------------------------------------------------------------
@@ -33,6 +33,11 @@ fn shim_prim_file_read_file_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_prim_file_read_file_info_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_prim_file_read_file_info_1(args[0].clone())
+}
+
+fn shim_prim_file_read_file_info_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_prim_file_read_file_info_2(args[0].clone(), args[1].clone())
 }
 
 fn shim_prim_file_list_dir_1(args: &[Term]) -> Result<Term, Exception> {
@@ -99,6 +104,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: PRIM_FILE_READ_FILE_INFO_COST,
         func: shim_prim_file_read_file_info_1,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "read_file_info",
+        arity: 2,
+        cost: PRIM_FILE_READ_FILE_INFO_COST,
+        func: shim_prim_file_read_file_info_2,
     },
     BifEntry {
         module: "prim_file",

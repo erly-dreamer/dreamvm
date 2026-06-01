@@ -111,6 +111,27 @@ pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception>
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:read_file_info/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:read_file_info(Filename, Opts) -> {ok, #file_info{}} | {error, Posix}`.
+///
+/// `Opts` carries `{time, posix | local | universal}` (default `local` per
+/// OTP `prim_file.erl:650`). DREAM ignores the `time` value and returns
+/// posix-integer seconds in every variant -- the existing `/1` convention
+/// (raw NIF-boundary shape), since the v0.5 boot-path callers that reach
+/// this BIF (`os:internal_init_cmd_shell`, `code:where_is_file` autoload
+/// path, etc.) inspect `{ok, _}` shape only, not time fields. A future
+/// follow-up will close the OTP gap by converting to calendar tuples when
+/// `local` / `universal` is requested (and back-fitting `/1`'s contract);
+/// tracked in `backlog.md`. The `Opts` proplist is accepted but otherwise
+/// inert here -- the function call must succeed for `[raw]`-style options
+/// the BEAM-side `file:read_file_info/2` builds.
+pub fn bif_prim_file_read_file_info_2(filename: Term, _opts: Term) -> Result<Term, Exception> {
+    bif_prim_file_read_file_info_1(filename)
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:list_dir/1
 // ---------------------------------------------------------------------------
 
