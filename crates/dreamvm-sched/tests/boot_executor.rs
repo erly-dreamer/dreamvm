@@ -128,9 +128,14 @@ fn phase2_executor_surfaces_primload_nofile_loudly() {
     match err {
         BootExecError::PrimLoad { module, reason } => {
             assert_eq!(module, "module_that_does_not_exist_anywhere");
+            // The boot driver's `code:ensure_loaded(M)` intercept returns
+            // `{error, nofile}` on a missing file (matching OTP
+            // `code.erl::ensure_loaded/1` which returns the same shape from
+            // `code_server::handle_call`); the executor surfaces the reason
+            // verbatim from the driver's exit envelope.
             assert!(
-                reason.contains("NoFile") || reason.contains("not on code path"),
-                "prim_load NoFile must surface a NoFile/not-on-path reason, got: {reason}"
+                reason.contains("nofile"),
+                "prim_load NoFile must surface a nofile reason, got: {reason}"
             );
         }
         other => panic!("expected BootExecError::PrimLoad, got {other:?}"),

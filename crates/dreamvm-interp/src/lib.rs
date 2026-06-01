@@ -1613,7 +1613,20 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
             };
             match server.ensure_loaded(&m, path, lower) {
-                Ok(_) => Some(Ok(tuple(vec![atom("module"), args[0].clone()]))),
+                Ok(_) => {
+                    // Mirror the freshly-loaded module into the dispatch
+                    // table snapshot held by this slot so a later CallExt or
+                    // `apply/3` in the *same* slot can resolve the target
+                    // without waiting for the auto-load hook (which fires
+                    // only when a dispatch arm misses the module_table; the
+                    // explicit ensure_loaded should observe the load here
+                    // and now). Without this, a same-slot `apply(M, F, A)`
+                    // raises badarg because the snapshot is stale.
+                    if let Some(dm) = ctx.code_server.as_deref().unwrap().lookup_current(&m) {
+                        splice_module_table(&mut ctx.module_table, dm);
+                    }
+                    Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
+                }
                 Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
                     Some(Ok(tuple(vec![atom("error"), atom("nofile")])))
                 }
@@ -4128,8 +4141,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             false
                         };
                         if !dispatched {
-                            let exc = Exception::badarg_no_interner();
-                            raise_exc!(exc);
+                            // OTP `erlang:apply/3` with a non-existent
+                            // `M:F/A` raises `error:undef`, not `badarg`
+                            // (`beam_emu.c::apply_3` ->
+                            // `apply_setup_error_handler` sets
+                            // `freason = EXC_UNDEF`). The previous `badarg`
+                            // here was a v0.1 placeholder that masked the
+                            // OTP-faithful undef outcome.
+                            raise_exc!(Exception::undef_no_interner());
                         }
                     }
                 } else if module_name == "application_controller"
@@ -5020,8 +5039,14 @@ fn dispatch_loop<P: SchedulingPolicy>(
                             false
                         };
                         if !dispatched {
-                            let exc = Exception::badarg_no_interner();
-                            raise_exc!(exc);
+                            // OTP `erlang:apply/3` with a non-existent
+                            // `M:F/A` raises `error:undef`, not `badarg`
+                            // (`beam_emu.c::apply_3` ->
+                            // `apply_setup_error_handler` sets
+                            // `freason = EXC_UNDEF`). The previous `badarg`
+                            // here was a v0.1 placeholder that masked the
+                            // OTP-faithful undef outcome.
+                            raise_exc!(Exception::undef_no_interner());
                         }
                     }
                 } else if module_name == "application_controller"

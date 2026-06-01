@@ -1,0 +1,112 @@
+%% DREAM-shipped boot-script driver, in BEAM.
+%%
+%% Mirrors the role OTP `init.erl::do_boot/2` plays: walk a parsed
+%% boot-script as Erlang code, applying `primLoad`/`kernelProcess`/`apply`
+%% directives in order, with `trap_exit = true` so a linked-process exit
+%% during boot becomes an EXIT message rather than killing the driver.
+%%
+%% The DREAM `BootExecutor` (in `dreamvm-sched`) used to walk the script
+%% in Rust and spawn a fresh process per `apply` directive. That
+%% diverged from OTP's "apply inline on do_boot" semantics in two
+%% observable ways: `self()` was different per apply, and `trap_exit`
+%% was `false` in the apply'd MFA. The empirical Phase 3 loop was on
+%% track to surface both as real failures (the moment an apply linked
+%% to anything during boot). The driver here closes both: every
+%% directive runs in *this* process, `self()` is stable across the
+%% whole script, and `trap_exit = true` is set up front.
+%%
+%% Protocol:
+%%   run(Script) where
+%%     Script = [Instr]
+%%     Instr  = {prim_load, [Module :: atom()]}
+%%            | {kernel_process, Server :: atom(), {Mod, Fun, Args}}
+%%            | {apply, {Mod, Fun, Args}}
+%%
+%% Successful boot: the driver returns `ok` (its caller observes a
+%% normal exit). Failure: the driver `exit({boot_failed, Reason})` so
+%% the Rust executor can extract a typed [`BootExecError`].
+%%
+%% `Reason` shape mirrors `BootExecError` in
+%% `dreamvm-sched/src/boot_executor.rs`:
+%%   {prim_load, Module, Reason}
+%%      -- code:ensure_loaded(Module) returned {error, Reason}.
+%%   {kernel_process, Server, Mod, Fun, Arity, FailReason}
+%%      -- the start MFA returned a non-pid/{ok,Pid} value, register
+%%         failed, or the start MFA raised; FailReason is
+%%         {bad_return, Term} | {register_failed, Term} | {Class, Reason}.
+%%   {apply, Mod, Fun, Arity, {Class, Reason}}
+%%      -- the apply MFA raised; class is error|exit|throw, reason is
+%%         the raised term.
+%%
+%% Note: `process_flag(trap_exit, true)` is intentional. A linked
+%% process exiting *normally* is ignored by BEAM regardless of
+%% trap_exit; it matters for abnormal exits propagating during boot
+%% (the OTP do_boot equivalent). With trap_exit on, those become
+%% messages and the driver keeps walking the script -- matching OTP's
+%% behaviour.
+-module(dreamvm_boot_driver).
+
+-export([run/1]).
+
+run(Script) ->
+    process_flag(trap_exit, true),
+    eval_script(Script).
+
+eval_script([]) ->
+    ok;
+eval_script([{prim_load, Modules} | Rest]) ->
+    load_modules(Modules),
+    eval_script(Rest);
+eval_script([{kernel_process, Server, {Mod, Fun, Args}} | Rest]) ->
+    handle_kernel_process(Server, Mod, Fun, Args),
+    eval_script(Rest);
+eval_script([{apply, {Mod, Fun, Args}} | Rest]) ->
+    handle_apply(Mod, Fun, Args),
+    eval_script(Rest).
+
+load_modules([]) ->
+    ok;
+load_modules([M | Rest]) ->
+    case code:ensure_loaded(M) of
+        {module, M} ->
+            load_modules(Rest);
+        {error, Reason} ->
+            exit({boot_failed, {prim_load, M, Reason}})
+    end.
+
+handle_kernel_process(Server, Mod, Fun, Args) ->
+    Arity = length(Args),
+    Res =
+        try
+            apply(Mod, Fun, Args)
+        catch
+            Class:Reason ->
+                exit({boot_failed,
+                      {kernel_process, Server, Mod, Fun, Arity, {Class, Reason}}})
+        end,
+    Pid =
+        case Res of
+            {ok, P} when is_pid(P) -> P;
+            {ok, P, _Info} when is_pid(P) -> P;
+            P when is_pid(P) -> P;
+            Other ->
+                exit({boot_failed,
+                      {kernel_process, Server, Mod, Fun, Arity, {bad_return, Other}}})
+        end,
+    try
+        register(Server, Pid)
+    catch
+        error:Reason2 ->
+            exit({boot_failed,
+                  {kernel_process, Server, Mod, Fun, Arity, {register_failed, Reason2}}})
+    end.
+
+handle_apply(Mod, Fun, Args) ->
+    Arity = length(Args),
+    try
+        _ = apply(Mod, Fun, Args),
+        ok
+    catch
+        Class:Reason ->
+            exit({boot_failed, {apply, Mod, Fun, Arity, {Class, Reason}}})
+    end.

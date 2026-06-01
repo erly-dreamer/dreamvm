@@ -85,6 +85,15 @@ pub use controller::{
     StartType, StartedApp,
 };
 
+/// DREAM-shipped boot-script driver (`dreamvm_boot_driver.beam`), embedded at
+/// compile time so the runtime can drive a parsed `.boot` script as Erlang
+/// code on a stable long-lived process -- mirrors the role OTP
+/// `init.erl::do_boot/2` plays. Pre-registered by `Scheduler::new` alongside
+/// the application-master fixture; see
+/// `crates/dreamvm-application/sources/dreamvm_boot_driver.erl` for the
+/// `run/1` protocol the Rust executor speaks.
+pub const BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot_driver.beam");
+
 /// DREAM-shipped application-master boot protocol (`dreamvm_app_master.beam`),
 /// embedded at compile time so any caller that initialises an application
 /// controller can pre-register the module without disk / fixture-crate

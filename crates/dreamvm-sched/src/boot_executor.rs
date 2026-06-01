@@ -1,49 +1,51 @@
-//! OTP-path boot-script executor (ADR 0011, v0.5 Phase 2).
+//! OTP-path boot-script executor (ADR 0011, v0.5 Phase 2 + Phase 3
+//! architectural follow-up).
 //!
-//! Implements [`BootContext`] against a live [`Scheduler`]. This is the
-//! `dreamvm-code-server::boot.rs` *executor* the design archive specifies
-//! and ADR 0011 names as the v0.5 headline boot driver. Walks the parsed
-//! `.boot` instruction stream and drives the same load/spawn/apply that
-//! `erl_init.c::erts_init_load_table` does in C BEAM:
+//! Drives a parsed `.boot` instruction stream through the DREAM-shipped
+//! `dreamvm_boot_driver` BEAM process -- the analogue of OTP
+//! `init.erl::do_boot/2`. Each directive runs *inline* on the long-lived
+//! driver process with `trap_exit = true`, matching OTP semantics:
 //!
-//! - `primLoad(mods)` -> [`Scheduler::ensure_module_loaded`] for each module,
-//!   reading + parsing + lowering the `.beam` off the runtime code path
-//!   (ADR 0010) and registering it in both the code server and the dispatch
-//!   table.
-//! - `kernelProcess(name, mfa)` -> spawn the MFA as a DREAM process and
-//!   register the pid under `name`. OTP's `init.erl::start_in_kernel/5`.
-//! - `apply(mfa)` -> spawn the MFA, drive [`Scheduler::run_one`] until that
-//!   pid reaches a terminal state, surface a crash as [`BootExecError`].
-//!   Synchronous per OTP semantics (`init.erl::eval_script` calls `apply/3`
-//!   inline, line 1353).
+//! - **`self()`** is stable across the whole script (every apply observes
+//!   the same driver pid where OTP would observe `init`'s pid).
+//! - **`trap_exit`** is on for the duration of boot, so a linked-process
+//!   abnormal exit during a directive becomes a `{'EXIT', ...}` message the
+//!   driver can absorb rather than a death cascade through the executor.
+//!
+//! The driver implements the directive vocabulary:
+//!
+//! - `primLoad(mods)` -> `code:ensure_loaded/1` per module (intercepts into
+//!   [`Scheduler::ensure_module_loaded`], reading + parsing + lowering the
+//!   `.beam` off the runtime code path per ADR 0010).
+//! - `kernelProcess(name, mfa)` -> `apply` the start MFA inline, extract the
+//!   returned `{ok, Pid}` / `{ok, Pid, _}` / bare pid (OTP
+//!   `init.erl::start_in_kernel/5`), then `register(name, Pid)`.
+//! - `apply(mfa)` -> `apply` inline; the return value is discarded per OTP's
+//!   `init.erl::eval_script` semantics.
 //!
 //! Once the `apply` directives have started `init`, the real OTP
 //! `application_controller`, and the kernel/stdlib supervision tree, every
 //! subsequent `application:start/1` is an ordinary interpreted call. DREAM
 //! hosts the BEAM; it does not reimplement the controller (ADR 0011).
 //!
-//! ## OTP semantic divergence (Phase 3 blocker)
+//! ## Why a BEAM driver rather than a Rust walker
 //!
-//! **`apply` directives run in a fresh process, not in `init`'s `do_boot`
-//! process.** OTP's `init.erl::eval_script/2` (line 1353) calls
-//! `apply(Mod,Fun,Args)` *inline* on the `do_boot` process -- which runs
-//! `process_flag(trap_exit, true)` first (`init.erl:1197`). DREAM's executor
-//! [`spawn`](Scheduler::spawn)s a fresh process per directive instead, so:
+//! The previous executor walked the script in Rust and spawned a fresh
+//! process per `apply`/`kernelProcess` directive. That model diverged from
+//! OTP in two observable ways: `self()` was different per directive, and
+//! `trap_exit` was `false` in the apply'd MFA. The empirical Phase 3 loop
+//! was on track to surface both as real failures (the moment an apply
+//! linked to anything during boot). The driver here closes both at the
+//! substrate level rather than per-iteration -- the directive vocabulary
+//! is encoded as `dreamvm_boot_driver.erl` and `BootExecutor::run` simply
+//! constructs a script Term, spawns the driver, and drives it to terminal
+//! state.
 //!
-//! - **`self()`** inside the applied MFA yields the spawned-process pid, not
-//!   the executor's pid. OTP boot code that takes `init`'s pid via `self()`
-//!   (e.g. `start_in_kernel/5`'s `Init` parameter) would observe DREAM's
-//!   spawn pid, not a stable `init` identity.
-//! - **`trap_exit`** is `false` in the spawned MFA by default; OTP's `init`
-//!   has it `true`. A linked-process exit during an apply that OTP would
-//!   convert to a `{'EXIT', ...}` message becomes an uncaught exit in DREAM.
-//!
-//! This is fine for Phase 2 synthetic tests but will likely surface on a
-//! real `start.boot` whose final apply is `init:boot/1`. The Phase 3
-//! empirical loop will surface the first concrete symptom; the resolution
-//! is to drive `apply` directives through an `init`-like long-lived
-//! executor process (or load + use the real `init.beam`) rather than
-//! spawning per directive. Tracked as a known Phase 3 task.
+//! Typed [`BootExecError`] variants are extracted from the driver's exit
+//! reason: the driver `exit({boot_failed, Reason})` with a well-defined
+//! `Reason` shape; anything else (a panic during boot the driver did not
+//! catch) collapses to [`BootExecError::ApplyFailed`] with the formatted
+//! reason.
 //!
 //! ## Cargo feature gate
 //!
@@ -56,16 +58,13 @@
 
 use std::sync::Arc;
 
-use dreamvm_code_server::{
-    ApplyEntry, BootContext, BootScript, BootScriptError, KernelProcessEntry, interpret_boot_script,
-};
+use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
 use dreamvm_etf::etf_to_dream;
-use dreamvm_ir::DreamModule;
-use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_process::{ExitReason, SpawnOpts};
+use dreamvm_term::{Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
-use crate::{EntryPoint, RunResult, Scheduler};
+use crate::{EntryPoint, InterpError, RunResult, Scheduler};
 
 // ---------------------------------------------------------------------------
 // BootExecError
@@ -157,17 +156,17 @@ pub enum BootExecError {
 /// for regressions, not an expected-traffic bound.
 pub const DEFAULT_APPLY_SLOT_BUDGET: usize = 1_000_000;
 
+const BOOT_DRIVER_MODULE: &str = "dreamvm_boot_driver";
+const BOOT_DRIVER_FUNCTION: &str = "run";
+
 /// Live `.boot`-script executor. Holds a mutable borrow of a [`Scheduler`]
 /// for the duration of a single [`BootExecutor::run`] call; not stored
 /// long-term. Single-threaded by construction (the scheduler is).
 pub struct BootExecutor<'a> {
     scheduler: &'a mut Scheduler,
-    /// First fatal error encountered during interpretation. Surfaced after
-    /// `interpret_boot_script` returns; the trait surface forces a
-    /// `Result<(), String>` shape, so the typed error is captured here and
-    /// re-routed through `run`'s typed return.
-    fatal: Option<BootExecError>,
-    /// Per-apply slot budget (wedge-detection cap).
+    /// Total slot budget the driver process is allowed to consume across the
+    /// whole script. Real boot drivers finish well under this; the cap is a
+    /// wedge-detector for regressions, not an expected-traffic bound.
     apply_slot_budget: usize,
 }
 
@@ -177,206 +176,194 @@ impl<'a> BootExecutor<'a> {
     pub fn new(scheduler: &'a mut Scheduler) -> Self {
         Self {
             scheduler,
-            fatal: None,
             apply_slot_budget: DEFAULT_APPLY_SLOT_BUDGET,
         }
     }
 
-    /// Override the default per-apply slot budget. Mainly useful for tests
-    /// that want a tighter wedge detection than the production default.
+    /// Override the default slot budget. Mainly useful for tests that want a
+    /// tighter wedge detection than the production default.
     pub fn with_apply_slot_budget(mut self, budget: usize) -> Self {
         self.apply_slot_budget = budget;
         self
     }
 
-    /// Run `script` end-to-end. Drives every instruction in script order,
-    /// blocking on `apply` directives until their MFAs reach a terminal
-    /// state (or the slot budget is exceeded).
-    pub fn run(mut self, script: &BootScript) -> Result<(), BootExecError> {
-        let parse_outcome = interpret_boot_script(script, &mut self);
-        if let Some(e) = self.fatal {
-            // A typed fatal from inside an instruction handler always wins;
-            // the string the trait surface forced is just its rendering.
-            return Err(e);
-        }
-        // No typed fatal: surface any script-shape error from `interpret_boot_script`
-        // unchanged (PrimLoadFailed / ApplyFailed wrappings carry the same
-        // string content the handler returned, but here it means we never
-        // populated `self.fatal` -- defensive).
-        parse_outcome.map_err(BootExecError::Script)
-    }
+    /// Run `script` end-to-end on the embedded `dreamvm_boot_driver` BEAM
+    /// process. Each directive (`primLoad` / `kernelProcess` / `apply`) is
+    /// executed inline on the driver -- the OTP-faithful equivalent of
+    /// `init.erl::do_boot/2` walking the script with `trap_exit = true`.
+    ///
+    /// Returns:
+    /// - `Ok(())` -- the driver reached the end of the script and exited
+    ///   normally.
+    /// - `Err(BootExecError::*)` -- the driver exited with
+    ///   `{boot_failed, Reason}` (typed back to the matching variant) or the
+    ///   slot budget was exceeded.
+    pub fn run(self, script: &BootScript) -> Result<(), BootExecError> {
+        let Self {
+            scheduler,
+            apply_slot_budget,
+        } = self;
 
-    /// Intern an `Atom` into the scheduler's atom table, yielding the in-VM
-    /// [`AtomIndex`].
-    fn intern(&self, atom: &Atom) -> AtomIndex {
-        self.scheduler
+        let script_term =
+            build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
+
+        // Look up the embedded driver module. It is registered by
+        // Scheduler::new from `dreamvm_application::BOOT_DRIVER_BEAM`; an
+        // absent entry would be a wiring fault and is surfaced as a typed
+        // error rather than a panic so the caller can render it cleanly.
+        let driver_module = {
+            let driver_idx = scheduler
+                .atom_table()
+                .intern(BOOT_DRIVER_MODULE)
+                .expect("atom table cap exceeded interning boot driver name");
+            match scheduler.module_table().get(&driver_idx) {
+                Some(m) => Arc::clone(m),
+                None => {
+                    return Err(BootExecError::PrimLoad {
+                        module: BOOT_DRIVER_MODULE.to_string(),
+                        reason: "embedded boot driver not registered (Scheduler::new wiring bug)"
+                            .to_string(),
+                    });
+                }
+            }
+        };
+
+        let run_atom = Atom::from_utf8(BOOT_DRIVER_FUNCTION.as_bytes())
+            .expect("dreamvm_boot_driver function is ascii");
+        let function_idx = scheduler
             .atom_table()
-            .intern(atom.as_str())
-            .expect("atom table cap exceeded interning boot-script atom")
-    }
-
-    /// Spawn `Module:Function(Args)` and return the new pid. Ensures the
-    /// module is loaded; returns the precise error otherwise.
-    fn spawn_mfa(
-        &mut self,
-        module: &Atom,
-        function: &Atom,
-        args: &[erly_etf::Term],
-    ) -> Result<(ErlPid, Arc<DreamModule>), SpawnFail> {
-        let module_idx = self.intern(module);
-        match self.scheduler.ensure_module_loaded(&module_idx) {
-            Ok(true) => {}
-            Ok(false) => return Err(SpawnFail::ModuleNotFound),
-            Err(reason) => return Err(SpawnFail::ModuleLoadError(reason)),
-        }
-        let module_repr = self
-            .scheduler
-            .code_server()
-            .lookup_current(module)
-            .ok_or(SpawnFail::ModuleNotFound)?;
-        let function_idx = self.intern(function);
-
-        let atom_table = self.scheduler.arc_atom_table();
-        let arg_terms: Vec<Term> = args
-            .iter()
-            .map(|a| etf_to_dream(a, &atom_table))
-            .collect::<Result<_, _>>()
-            .map_err(|e| SpawnFail::ArgConversion(e.to_string()))?;
-
-        let pid = self.scheduler.spawn(
-            (*module_repr).clone(),
+            .intern(run_atom.as_str())
+            .expect("atom table cap exceeded interning boot driver function");
+        let driver_pid = scheduler.spawn(
+            (*driver_module).clone(),
             EntryPoint {
                 function: function_idx,
-                args: arg_terms,
+                args: vec![script_term],
             },
             SpawnOpts::default(),
         );
-        // `Scheduler::spawn` can synchronously exit the freshly-registered
-        // process when the entry MFA does not resolve (the `undef` path: the
-        // function isn't exported, or the arity does not match). That process
-        // is never enqueued, so a later `run_one` cannot surface an
-        // `Exited(pid, ...)` event for it -- detect the dead-on-arrival case
-        // here so the caller surfaces a precise diagnosis rather than a
-        // misleading "run queue drained while target still alive" wedge.
-        if let Some(reason) = exited_with_reason(self.scheduler, &pid) {
-            return Err(SpawnFail::DeadOnArrival(reason));
-        }
-        Ok((pid, module_repr))
-    }
 
-    /// Drive the scheduler until `target` reaches a terminal state. Other
-    /// runnable processes interleave; `target` may park on a `receive` and
-    /// only progress when another process sends it a message (a normal kernel
-    /// boot pattern). The slot budget bounds the wait so a regression that
-    /// wedges fails loudly rather than hanging.
-    ///
-    /// Note: a `Waiting(target)` slot still consumes from `apply_slot_budget`;
-    /// a real apply that stalls on `init_ack` for a long time will surface
-    /// `BudgetExceeded` (i.e. `ApplyWedged`) rather than `Drained` (i.e.
-    /// `Wedged`). The two map to different error variants but both mean
-    /// "stuck"; tune `apply_slot_budget` if a legitimately long wait surfaces.
-    fn drive_until_exit(&mut self, target: &ErlPid) -> DriveOutcome {
-        for _ in 0..self.apply_slot_budget {
-            match self.scheduler.run_one() {
-                RunResult::Exited(pid, ExitReason::Normal, value) if pid == *target => {
-                    return DriveOutcome::Returned(value);
-                }
-                RunResult::Exited(pid, ExitReason::Abnormal(reason), _) if pid == *target => {
-                    return DriveOutcome::Crashed(format!("{reason:?}"));
-                }
-                RunResult::Exited(pid, ExitReason::Kill, _) if pid == *target => {
-                    return DriveOutcome::Crashed("killed".to_string());
-                }
-                RunResult::Exception(pid, err) if pid == *target => {
-                    return DriveOutcome::Crashed(format!("{err:?}"));
-                }
-                RunResult::NodeTerminated(reason) => {
-                    return DriveOutcome::Crashed(format!("node terminated: {reason:?}"));
-                }
-                RunResult::Drained => {
-                    // No runnable processes; if the target hasn't exited yet
-                    // and nobody else can run, the boot is wedged.
-                    return DriveOutcome::Wedged;
-                }
-                // Yielded / Waiting / other process's Exited|Exception -- keep
-                // driving; the target may still be making progress (waiting on
-                // a message, yielded on reductions, etc.).
-                _ => continue,
+        match drive_until_exit(scheduler, &driver_pid, apply_slot_budget) {
+            DriveOutcome::Returned(_value) => Ok(()),
+            DriveOutcome::Abnormal(reason_term) => Err(boot_failed_to_error(&reason_term)),
+            DriveOutcome::Crashed(reason) => Err(BootExecError::ApplyFailed {
+                module: BOOT_DRIVER_MODULE.to_string(),
+                function: BOOT_DRIVER_FUNCTION.to_string(),
+                arity: 1,
+                reason,
+            }),
+            DriveOutcome::Wedged => Err(BootExecError::ApplyFailed {
+                module: BOOT_DRIVER_MODULE.to_string(),
+                function: BOOT_DRIVER_FUNCTION.to_string(),
+                arity: 1,
+                reason: "run queue drained while boot driver still alive".to_string(),
+            }),
+            DriveOutcome::BudgetExceeded => Err(BootExecError::ApplyWedged {
+                module: BOOT_DRIVER_MODULE.to_string(),
+                function: BOOT_DRIVER_FUNCTION.to_string(),
+                arity: 1,
+                budget: apply_slot_budget,
+            }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Script-term construction
+// ---------------------------------------------------------------------------
+
+/// Build the script Term the boot driver consumes. See [`BootExecutor::run`].
+fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term, String> {
+    let atom_table = scheduler.arc_atom_table();
+    let intern = |s: &str| {
+        Term(Repr::Atom(scheduler.atom_table().intern(s).expect(
+            "atom table cap exceeded interning boot-script atom",
+        )))
+    };
+    let intern_owned = |a: &Atom| intern(a.as_str());
+    let mut items: Vec<Term> = Vec::with_capacity(script.instructions.len());
+    for instr in &script.instructions {
+        match instr {
+            BootInstruction::PrimLoad(modules) => {
+                let list = proper_list(modules.iter().map(&intern_owned).collect());
+                items.push(tuple(vec![intern("prim_load"), list]));
+            }
+            BootInstruction::KernelProcess(entry) => {
+                let mfa = build_mfa_term(&atom_table, &entry.module, &entry.function, &entry.args)?;
+                items.push(tuple(vec![
+                    intern("kernel_process"),
+                    intern_owned(&entry.name),
+                    mfa,
+                ]));
+            }
+            BootInstruction::Apply(entry) => {
+                let mfa = build_mfa_term(&atom_table, &entry.module, &entry.function, &entry.args)?;
+                items.push(tuple(vec![intern("apply"), mfa]));
+            }
+            BootInstruction::PreLoaded(_)
+            | BootInstruction::Progress(_)
+            | BootInstruction::Path(_)
+            | BootInstruction::KernelLoadCompleted => {
+                // informational; nothing for the driver to do
             }
         }
-        DriveOutcome::BudgetExceeded
     }
+    Ok(proper_list(items))
 }
 
-/// Reason a `spawn_mfa` could not produce a running pid.
-enum SpawnFail {
-    /// `<module>.beam` was not on the code path (or the trampoline `primLoad`
-    /// did not preload it).
-    ModuleNotFound,
-    /// The `.beam` resolved but failed to read/parse/lower.
-    ModuleLoadError(String),
-    /// An ETF arg failed to convert into a DREAM `Term`.
-    ArgConversion(String),
-    /// `Scheduler::spawn` returned a pid that was already exited (the
-    /// `undef` path: function not exported, or arity mismatch). The process
-    /// is in the table but never enqueued, so `run_one` can't surface its
-    /// exit -- detected at spawn time.
-    DeadOnArrival(String),
+/// Build a `{Mod, Fun, Args}` tuple term from a directive's ETF args.
+fn build_mfa_term(
+    atom_table: &Arc<dreamvm_atom_table::AtomTable>,
+    module: &Atom,
+    function: &Atom,
+    args: &[erly_etf::Term],
+) -> Result<Term, String> {
+    let module_term =
+        Term(Repr::Atom(atom_table.intern(module.as_str()).expect(
+            "atom table cap exceeded interning boot-script module",
+        )));
+    let function_term =
+        Term(Repr::Atom(atom_table.intern(function.as_str()).expect(
+            "atom table cap exceeded interning boot-script function",
+        )));
+    let arg_terms: Vec<Term> = args
+        .iter()
+        .map(|a| etf_to_dream(a, atom_table).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let arg_list = proper_list(arg_terms);
+    Ok(tuple(vec![module_term, function_term, arg_list]))
 }
 
-/// Return a diagnostic if `pid` is already in a terminal state right after
-/// `Scheduler::spawn` returns; `None` if it is still alive.
-///
-/// `ProcessTable::exit_process` *removes* a process from the table once its
-/// link/monitor propagation runs (`table.rs:610`), so an `undef`-on-spawn
-/// process is *absent* from the table by the time we look it up, not present
-/// with an `Exited` status. Treat absent-immediately-after-spawn as
-/// dead-on-arrival -- the only path that reaches here with `pid` absent is
-/// `Scheduler::spawn`'s `entry_ip = None` arm.
-fn exited_with_reason(scheduler: &Scheduler, pid: &ErlPid) -> Option<String> {
-    match scheduler.process_table().get(pid) {
-        Some(proc) => match &proc.status {
-            ProcessStatus::Exiting(reason) => Some(format!("{reason:?}")),
-            ProcessStatus::Exited => Some("already exited".to_string()),
-            _ => None,
-        },
-        None => Some("undef (entry MFA does not resolve in the loaded module)".to_string()),
+/// Construct a tuple term.
+fn tuple(elems: Vec<Term>) -> Term {
+    Term(Repr::Tuple(elems))
+}
+
+/// Construct a proper Erlang list term (cons cells terminated by nil) from a
+/// Rust `Vec<Term>`.
+fn proper_list(items: Vec<Term>) -> Term {
+    let mut acc = Term(Repr::Nil);
+    for item in items.into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((item, acc))));
     }
+    acc
 }
 
-/// Extract the registerable pid from an OTP `start_in_kernel`-shaped return
-/// value. OTP `init.erl::start_in_kernel/5` (line 1437) accepts `{ok, Pid}`,
-/// `{ok, Pid, _Info}`, and a bare `Pid`; this mirrors that envelope.
-fn extract_kernel_process_pid(value: &Term) -> Option<ErlPid> {
-    match &value.0 {
-        Repr::Pid(p) => Some(p.inner().clone()),
-        Repr::Tuple(elems) => {
-            let head = elems.first()?;
-            let is_ok = matches!(&head.0, Repr::Atom(a) if a.atom().as_str() == "ok");
-            if !is_ok {
-                return None;
-            }
-            match (elems.len(), elems.get(1)?) {
-                (2, t) | (3, t) => match &t.0 {
-                    Repr::Pid(p) => Some(p.inner().clone()),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
+// ---------------------------------------------------------------------------
+// Drive loop
+// ---------------------------------------------------------------------------
 
-/// Outcome of [`BootExecutor::drive_until_exit`].
+/// Outcome of [`drive_until_exit`].
 enum DriveOutcome {
-    /// Target process exited normally. Carries the apply return value -- the
-    /// `apply` directive discards it (OTP's `eval_script` is fire-and-forget
-    /// for `apply`), but `kernelProcess` consumes it to extract the
-    /// gen_server `Pid` to register under the directive's `name` per OTP's
-    /// `init.erl::start_in_kernel/5` clause.
+    /// Target process exited normally. Carries the X[0] return value.
     Returned(Term),
-    /// Target process crashed (abnormal exit, kill, or uncaught exception).
+    /// Target process exited with `exit({...})` -- a structured abnormal exit
+    /// where the reason term can be inspected for `{boot_failed, _}`
+    /// envelopes.
+    Abnormal(Term),
+    /// Target process crashed in a way that produced a non-structured reason
+    /// (uncaught exception in interpreter machinery, kill, NodeTerminated).
+    /// The string is a diagnostic only.
     Crashed(String),
     /// Scheduler drained with the target still alive (nothing else can wake it).
     Wedged,
@@ -384,253 +371,161 @@ enum DriveOutcome {
     BudgetExceeded,
 }
 
-// ---------------------------------------------------------------------------
-// BootContext impl
-// ---------------------------------------------------------------------------
-
-impl BootContext for BootExecutor<'_> {
-    fn prim_load(&mut self, modules: &[Atom]) -> Result<(), String> {
-        // Early-out if a prior handler set a fatal: the trait surface forces
-        // `interpret_boot_script` to keep iterating instructions even after a
-        // failure that did not return `Err` (kernelProcess returns `()`), so
-        // every handler guards its own entry. The first fatal wins; later
-        // instructions are no-ops.
-        if self.fatal.is_some() {
-            return Ok(());
-        }
-        for module in modules {
-            let module_idx = self.intern(module);
-            match self.scheduler.ensure_module_loaded(&module_idx) {
-                Ok(true) => continue,
-                Ok(false) => {
-                    let err = BootExecError::PrimLoad {
-                        module: module.as_str().to_string(),
-                        reason: "not on code path (NoFile)".to_string(),
-                    };
-                    let msg = err.to_string();
-                    self.fatal = Some(err);
-                    return Err(msg);
-                }
-                Err(reason) => {
-                    let err = BootExecError::PrimLoad {
-                        module: module.as_str().to_string(),
-                        reason,
-                    };
-                    let msg = err.to_string();
-                    self.fatal = Some(err);
-                    return Err(msg);
-                }
+/// Drive the scheduler until `target` reaches a terminal state. Other
+/// runnable processes interleave; `target` may park on a `receive` and only
+/// progress when another process sends it a message (a normal kernel boot
+/// pattern). The slot budget bounds the wait so a regression that wedges
+/// fails loudly rather than hanging.
+fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -> DriveOutcome {
+    for _ in 0..budget {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, ExitReason::Normal, value) if pid == *target => {
+                return DriveOutcome::Returned(value);
             }
-        }
-        Ok(())
-    }
-
-    fn kernel_process(&mut self, entry: &KernelProcessEntry) {
-        // Early-out on a prior fatal (see prim_load): the trait can't signal
-        // `Err` from this method, so we'd otherwise keep walking the script.
-        if self.fatal.is_some() {
-            return;
-        }
-        // OTP's `init.erl::start_in_kernel/5` (line 1437) does
-        // `Res = apply(Mod, Fun, Args)` synchronously and then
-        // `Pid = case Res of {ok, P} -> P; {ok, P, _} -> P; P when is_pid(P) -> P end`
-        // -- the pid registered under `Server` is the one the MFA *returned*,
-        // not the caller's pid. For a `gen_server:start_link`-shaped MFA
-        // (e.g. `logger_server:start_link/0`), the caller spawns a child via
-        // `proc_lib:start_link` and returns `{ok, ChildPid}`; if we register
-        // the caller pid instead, later `whereis(Server)` resolves to a dead
-        // pid (the caller exits Normal after returning) and every
-        // `gen_server:call(Server, ...)` raises `noproc`.
-        //
-        // The Normal exit of the caller after returning `{ok, ChildPid}` does
-        // NOT kill the child: BEAM ignores `Normal` link-exit signals at the
-        // receiver (`erl_process.c` "trap_exit irrelevant for normal"), so
-        // the gen_server stays alive without the caller having to remain.
-        let arity = entry.args.len();
-        let pid = match self.spawn_mfa(&entry.module, &entry.function, &entry.args) {
-            Ok((pid, _)) => pid,
-            Err(SpawnFail::ModuleNotFound) => {
-                self.fatal.get_or_insert(BootExecError::KernelProcess {
-                    server: entry.name.as_str().to_string(),
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason: "module not on code path".to_string(),
-                });
-                return;
+            RunResult::Exited(pid, ExitReason::Abnormal(reason), _) if pid == *target => {
+                return DriveOutcome::Abnormal(reason);
             }
-            Err(SpawnFail::ModuleLoadError(reason)) => {
-                self.fatal.get_or_insert(BootExecError::KernelProcess {
-                    server: entry.name.as_str().to_string(),
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason,
-                });
-                return;
+            RunResult::Exited(pid, ExitReason::Kill, _) if pid == *target => {
+                return DriveOutcome::Crashed("killed".to_string());
             }
-            Err(SpawnFail::ArgConversion(reason)) => {
-                self.fatal
-                    .get_or_insert(BootExecError::ArgConversion(reason));
-                return;
+            RunResult::Exception(pid, InterpError::Exception(exc)) if pid == *target => {
+                // The scheduler reports an uncaught exception via
+                // `RunResult::Exception` even when it has already marked the
+                // process Exited(Abnormal). The exit reason at the BEAM
+                // level is the exception's *value* term -- that is OTP's
+                // observable exit reason (the second argument to
+                // `exit/1` / the raised error term). Surface it as
+                // `Abnormal(value)` so `boot_failed_to_error` can pattern-
+                // match on the `{boot_failed, _}` envelope the driver
+                // emits, rather than collapsing to a stringified Crashed.
+                return DriveOutcome::Abnormal(exc.value);
             }
-            Err(SpawnFail::DeadOnArrival(reason)) => {
-                self.fatal.get_or_insert(BootExecError::KernelProcess {
-                    server: entry.name.as_str().to_string(),
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason: format!("MFA does not resolve (undef): {reason}"),
-                });
-                return;
+            RunResult::Exception(pid, err) if pid == *target => {
+                return DriveOutcome::Crashed(format!("{err:?}"));
             }
-        };
-        // Drive the caller to completion and extract its return value.
-        let returned = match self.drive_until_exit(&pid) {
-            DriveOutcome::Returned(value) => value,
-            DriveOutcome::Crashed(reason) => {
-                self.fatal.get_or_insert(BootExecError::KernelProcess {
-                    server: entry.name.as_str().to_string(),
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason: format!("start MFA crashed: {reason}"),
-                });
-                return;
+            RunResult::NodeTerminated(reason) => {
+                return DriveOutcome::Crashed(format!("node terminated: {reason:?}"));
             }
-            DriveOutcome::Wedged => {
-                self.fatal.get_or_insert(BootExecError::KernelProcess {
-                    server: entry.name.as_str().to_string(),
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason: "run queue drained while start MFA still alive".to_string(),
-                });
-                return;
-            }
-            DriveOutcome::BudgetExceeded => {
-                self.fatal.get_or_insert(BootExecError::ApplyWedged {
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    budget: self.apply_slot_budget,
-                });
-                return;
-            }
-        };
-        let registerable = match extract_kernel_process_pid(&returned) {
-            Some(p) => p,
-            None => {
-                self.fatal.get_or_insert(BootExecError::KernelProcess {
-                    server: entry.name.as_str().to_string(),
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason: format!("start MFA returned a non-pid/{{ok,Pid}} value: {returned:?}"),
-                });
-                return;
-            }
-        };
-        let server_idx = self.intern(&entry.name);
-        if let Err(reg_err) = self
-            .scheduler
-            .process_table_mut()
-            .register_name(server_idx, registerable)
-        {
-            self.fatal.get_or_insert(BootExecError::KernelProcess {
-                server: entry.name.as_str().to_string(),
-                module: entry.module.as_str().to_string(),
-                function: entry.function.as_str().to_string(),
-                arity,
-                reason: format!("register_name failed: {reg_err:?}"),
-            });
+            RunResult::Drained => return DriveOutcome::Wedged,
+            // Yielded / Waiting / other process's Exited|Exception -- keep
+            // driving.
+            _ => continue,
         }
     }
+    DriveOutcome::BudgetExceeded
+}
 
-    fn apply(&mut self, entry: &ApplyEntry) -> Result<(), String> {
-        if self.fatal.is_some() {
-            return Ok(());
-        }
-        let arity = entry.args.len();
-        let (pid, _module) = match self.spawn_mfa(&entry.module, &entry.function, &entry.args) {
-            Ok(spawned) => spawned,
-            Err(SpawnFail::ModuleNotFound) => {
-                let err = BootExecError::ApplyFailed {
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason: "module not on code path".to_string(),
-                };
-                let msg = err.to_string();
-                self.fatal = Some(err);
-                return Err(msg);
-            }
-            Err(SpawnFail::ModuleLoadError(reason)) => {
-                let err = BootExecError::ApplyFailed {
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason,
-                };
-                let msg = err.to_string();
-                self.fatal = Some(err);
-                return Err(msg);
-            }
-            Err(SpawnFail::ArgConversion(reason)) => {
-                let err = BootExecError::ArgConversion(reason);
-                let msg = err.to_string();
-                self.fatal = Some(err);
-                return Err(msg);
-            }
-            Err(SpawnFail::DeadOnArrival(reason)) => {
-                let err = BootExecError::ApplyFailed {
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason: format!("MFA does not resolve (undef): {reason}"),
-                };
-                let msg = err.to_string();
-                self.fatal = Some(err);
-                return Err(msg);
-            }
-        };
+// ---------------------------------------------------------------------------
+// Reason -> BootExecError extraction
+// ---------------------------------------------------------------------------
 
-        let budget = self.apply_slot_budget;
-        match self.drive_until_exit(&pid) {
-            DriveOutcome::Returned(_) => Ok(()),
-            DriveOutcome::Crashed(reason) => {
-                let err = BootExecError::ApplyFailed {
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason,
-                };
-                let msg = err.to_string();
-                self.fatal = Some(err);
-                Err(msg)
-            }
-            DriveOutcome::Wedged => {
-                let err = BootExecError::ApplyFailed {
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    reason: "run queue drained while target still alive".to_string(),
-                };
-                let msg = err.to_string();
-                self.fatal = Some(err);
-                Err(msg)
-            }
-            DriveOutcome::BudgetExceeded => {
-                let err = BootExecError::ApplyWedged {
-                    module: entry.module.as_str().to_string(),
-                    function: entry.function.as_str().to_string(),
-                    arity,
-                    budget,
-                };
-                let msg = err.to_string();
-                self.fatal = Some(err);
-                Err(msg)
-            }
+/// Translate the driver's `exit({boot_failed, Reason})` envelope into a typed
+/// [`BootExecError`]. Anything that doesn't match the envelope (the driver
+/// crashed in an unanticipated way) collapses to
+/// [`BootExecError::ApplyFailed`] tagged against the driver itself, with the
+/// raw reason rendered for diagnostics.
+fn boot_failed_to_error(reason: &Term) -> BootExecError {
+    if let Some(inner) = unpack_boot_failed(reason) {
+        if let Some(err) = decode_prim_load(inner) {
+            return err;
         }
+        if let Some(err) = decode_kernel_process(inner) {
+            return err;
+        }
+        if let Some(err) = decode_apply(inner) {
+            return err;
+        }
+    }
+    BootExecError::ApplyFailed {
+        module: BOOT_DRIVER_MODULE.to_string(),
+        function: BOOT_DRIVER_FUNCTION.to_string(),
+        arity: 1,
+        reason: format!("{reason:?}"),
+    }
+}
+
+/// Match `{boot_failed, Inner}` and return `Inner`.
+fn unpack_boot_failed(reason: &Term) -> Option<&Term> {
+    let Repr::Tuple(elems) = &reason.0 else {
+        return None;
+    };
+    if elems.len() != 2 {
+        return None;
+    }
+    let tag = atom_str(&elems[0])?;
+    if tag != "boot_failed" {
+        return None;
+    }
+    Some(&elems[1])
+}
+
+/// Match `{prim_load, Module, Reason}` from the driver.
+fn decode_prim_load(inner: &Term) -> Option<BootExecError> {
+    let Repr::Tuple(elems) = &inner.0 else {
+        return None;
+    };
+    if elems.len() != 3 || atom_str(&elems[0])? != "prim_load" {
+        return None;
+    }
+    let module = atom_str(&elems[1])?.to_string();
+    let reason = format!("{:?}", elems[2]);
+    Some(BootExecError::PrimLoad { module, reason })
+}
+
+/// Match `{kernel_process, Server, Mod, Fun, Arity, FailReason}`.
+fn decode_kernel_process(inner: &Term) -> Option<BootExecError> {
+    let Repr::Tuple(elems) = &inner.0 else {
+        return None;
+    };
+    if elems.len() != 6 || atom_str(&elems[0])? != "kernel_process" {
+        return None;
+    }
+    let server = atom_str(&elems[1])?.to_string();
+    let module = atom_str(&elems[2])?.to_string();
+    let function = atom_str(&elems[3])?.to_string();
+    let arity = small_int(&elems[4])? as usize;
+    let reason = format!("{:?}", elems[5]);
+    Some(BootExecError::KernelProcess {
+        server,
+        module,
+        function,
+        arity,
+        reason,
+    })
+}
+
+/// Match `{apply, Mod, Fun, Arity, FailReason}`.
+fn decode_apply(inner: &Term) -> Option<BootExecError> {
+    let Repr::Tuple(elems) = &inner.0 else {
+        return None;
+    };
+    if elems.len() != 5 || atom_str(&elems[0])? != "apply" {
+        return None;
+    }
+    let module = atom_str(&elems[1])?.to_string();
+    let function = atom_str(&elems[2])?.to_string();
+    let arity = small_int(&elems[3])? as usize;
+    let reason = format!("{:?}", elems[4]);
+    Some(BootExecError::ApplyFailed {
+        module,
+        function,
+        arity,
+        reason,
+    })
+}
+
+/// Read an atom term as `&str` for shape matching.
+fn atom_str(t: &Term) -> Option<&str> {
+    match &t.0 {
+        Repr::Atom(a) => Some(a.atom().as_str()),
+        _ => None,
+    }
+}
+
+/// Read a small integer term as i64.
+fn small_int(t: &Term) -> Option<i64> {
+    match &t.0 {
+        Repr::Int(n) => Some(*n),
+        _ => None,
     }
 }

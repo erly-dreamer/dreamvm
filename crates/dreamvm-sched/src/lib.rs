@@ -94,29 +94,30 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
     }
 }
 
-/// Lower + register the embedded `dreamvm_app_master.beam` bytes into a fresh
-/// module table.
+/// Lower + register every DREAM-shipped boot fixture into a fresh module table.
 ///
 /// Called once by [`Scheduler::new`]; an error is an unrecoverable wiring fault
-/// (the workspace shipped a broken `.beam` -- the `.beam` is embedded via
-/// `include_bytes!` against a committed file, so a parse/lower failure means
-/// the committed fixture is corrupt). Fail-fast keeps the master invariant
-/// loud: every `Scheduler` either has the master ready for the
-/// `start_application` redirect, or it never constructed at all.
-fn preload_app_master(
-    bytes: &[u8],
+/// (the workspace shipped a broken `.beam` -- bytes are embedded via
+/// `include_bytes!` against committed files, so a parse/lower failure means
+/// the committed fixture is corrupt). Fail-fast keeps the invariant loud:
+/// every `Scheduler` either has every embedded module ready, or it never
+/// constructed at all.
+fn preload_embedded_modules(
+    modules: &[(&'static str, &[u8])],
     atom_table: &AtomTable,
     bif_table: &BifTable,
 ) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-    let repr = dreamvm_loader::parse_beam(bytes)
-        .expect("dreamvm_app_master.beam: committed fixture failed to parse");
-    let module = dreamvm_ir::lower(&repr, &SchedAtomLowerer(atom_table), bif_table)
-        .expect("dreamvm_app_master.beam: committed fixture failed to lower");
-    let name_idx = atom_table
-        .intern(repr.name.as_str())
-        .expect("atom table cap exceeded interning dreamvm_app_master");
     let mut map: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
-    map.insert(name_idx, Arc::new(module));
+    for (label, bytes) in modules {
+        let repr = dreamvm_loader::parse_beam(bytes)
+            .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to parse: {e:?}"));
+        let module = dreamvm_ir::lower(&repr, &SchedAtomLowerer(atom_table), bif_table)
+            .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to lower: {e:?}"));
+        let name_idx = atom_table
+            .intern(repr.name.as_str())
+            .unwrap_or_else(|_| panic!("atom table cap exceeded interning {label}"));
+        map.insert(name_idx, Arc::new(module));
+    }
     Arc::new(map)
 }
 
@@ -313,18 +314,27 @@ impl Scheduler {
             .register_name(ac_name, controller_pid.clone())
             .expect("application_controller name must be free at scheduler init");
 
-        // Pre-register `dreamvm_app_master.beam` -- the DREAM-shipped
-        // application-master boot protocol that the start_application
-        // intercept redirects callback applications into. The bytes ship
-        // embedded in `dreamvm-application` so this load is offline /
-        // path-independent: every Scheduler has the master available
+        // Pre-register the two DREAM-shipped boot fixtures:
+        //
+        // - `dreamvm_app_master.beam`: the application-master boot protocol
+        //   the start_application intercept redirects callback applications
+        //   into.
+        // - `dreamvm_boot_driver.beam`: the boot-script driver
+        //   (`BootExecutor::run` spawns this on a stable long-lived process
+        //   with `trap_exit = true`, mirroring OTP `init.erl::do_boot/2`).
+        //
+        // Both ship embedded in `dreamvm-application` so the loads are
+        // offline / path-independent: every Scheduler has them available
         // regardless of which code path the operator configured. A failure
         // here is an unrecoverable wiring fault (the workspace shipped a
         // broken .beam fixture); fail-fast at construction so the daemon /
         // tests crash loud rather than silently degrading at the first
         // application:start.
-        let module_table = preload_app_master(
-            dreamvm_application::APP_MASTER_BEAM,
+        let module_table = preload_embedded_modules(
+            &[
+                ("dreamvm_app_master", dreamvm_application::APP_MASTER_BEAM),
+                ("dreamvm_boot_driver", dreamvm_application::BOOT_DRIVER_BEAM),
+            ],
             &atom_table,
             &bif_table,
         );
@@ -389,6 +399,17 @@ impl Scheduler {
         let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.module_table).clone();
         map.insert(module.name.clone(), module);
         self.module_table = Arc::new(map);
+    }
+
+    /// Read-only access to the current cross-module dispatch table.
+    ///
+    /// The Arc snapshot is cheap to clone; consumers that need to keep a
+    /// reference past a borrow checkpoint should clone it. The
+    /// [`BootExecutor`] uses this to look up its embedded `dreamvm_boot_driver`
+    /// fixture, which `Scheduler::new` registers directly into the dispatch
+    /// table (bypassing the code server) so it is reachable without disk I/O.
+    pub fn module_table(&self) -> &Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
+        &self.module_table
     }
 
     /// On-demand code loading (D1b): resolve `module` on the code path, read +
@@ -1433,12 +1454,30 @@ impl Scheduler {
                 None => continue,
             };
 
-            // Resolve the target module from the module_table using the
-            // intent's module atom. Fall back to pool.any_module() for
-            // single-module cases where the module table is empty.
+            // Resolve the target module. Three fallbacks in order:
+            // 1. `self.module_table` -- the authoritative cross-module
+            //    dispatch table.
+            // 2. `self.code_server.lookup_current` -- catches modules loaded
+            //    *this slot* via the `code:ensure_loaded` intercept, which
+            //    writes to the code server but not to `self.module_table`
+            //    (the autoload hook does that asynchronously after the
+            //    slot). Without this fallback, a same-slot
+            //    `code:ensure_loaded(M)` followed by `spawn(M, F, A)` would
+            //    leave the spawn intent stranded -- the drain would not find
+            //    M in `module_table` and exit the child with `noproc`. We
+            //    mirror the loaded module into `self.module_table` here so
+            //    subsequent dispatch sees it too.
+            // 3. `pool.any_module()` -- single-module-test fallback (v0.2
+            //    legacy).
             let arity = intent.args.len() as u32;
             let module: Arc<DreamModule> = if let Some(m) = self.module_table.get(&intent.module) {
                 Arc::clone(m)
+            } else if let Some(m) = self
+                .code_server
+                .lookup_current(&intent.module.atom().clone())
+            {
+                self.register_module(Arc::clone(&m));
+                m
             } else {
                 match self.pool.any_module() {
                     Some(m) => Arc::new(m.clone()),
