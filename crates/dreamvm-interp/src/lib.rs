@@ -4127,7 +4127,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             }
 
-            let module: &DreamModule = &*module_arc;
+            let module: &DreamModule = &module_arc;
             match self.dispatch_instr(instr, module) {
                 Ok(DispatchStep::Continue) => continue,
                 Ok(step) => return self.finalize_step(step),
@@ -4528,9 +4528,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // recursive tail-call pattern it is not.
                 process.call_stack.push(ReturnFrame {
                     return_ip: process.ip + 1,
-                    return_module: Some(Arc::clone(&cur_module)),
+                    return_module: Some(Arc::clone(cur_module)),
                 });
-                process.ip = resolve_label(&cur_module, *label)?;
+                process.ip = resolve_label(cur_module, *label)?;
                 let _ = arity;
             }
 
@@ -4538,7 +4538,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // call_only {arity, label} -- tail call; no return frame pushed.
             // ------------------------------------------------------------------
             Instruction::CallOnly { arity, label } => {
-                process.ip = resolve_label(&cur_module, *label)?;
+                process.ip = resolve_label(cur_module, *label)?;
                 let _ = arity;
             }
 
@@ -4594,7 +4594,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // hibernate paths route through. OTP: `bif.c` `hibernate_3` ->
                 // `erts_hibernate` (`beam_common.c`).
                 if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
-                    match resolve_hibernate3(&process.x_regs, &proc_ctx) {
+                    match resolve_hibernate3(&process.x_regs, proc_ctx) {
                         HibernateSetup::Ready {
                             entry_ip,
                             module: target_mod,
@@ -4677,7 +4677,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && process_info_targets_self(&process.x_regs[0], &process.pid)
                     && let Some(reply) = process_info_self_exec_state(
                         &process.x_regs[1],
-                        &cur_module,
+                        cur_module,
                         process.ip,
                         &process.call_stack,
                     )
@@ -4698,7 +4698,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // here we just push the return frame and swap into the
                     // closure body. See that helper for the OTP citation and
                     // failure-shape contract.
-                    match prepare_apply2_dispatch(process, proc_ctx.as_deref(), &cur_module) {
+                    match prepare_apply2_dispatch(process, proc_ctx.as_deref(), cur_module) {
                         Ok(setup) => {
                             trace_dispatch(
                                 "ApplyFun",
@@ -4709,7 +4709,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             );
                             process.call_stack.push(ReturnFrame {
                                 return_ip: process.ip + 1,
-                                return_module: Some(Arc::clone(&cur_module)),
+                                return_module: Some(Arc::clone(cur_module)),
                             });
                             *cur_module = setup.target_module;
                             process.ip = setup.entry_ip;
@@ -4921,7 +4921,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 );
                                 process.call_stack.push(ReturnFrame {
                                     return_ip: process.ip + 1,
-                                    return_module: Some(Arc::clone(&cur_module)),
+                                    return_module: Some(Arc::clone(cur_module)),
                                 });
                                 *cur_module = target_mod;
                                 process.ip = entry_ip;
@@ -4980,7 +4980,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // as start_application/2's result) and jump.
                             process.call_stack.push(ReturnFrame {
                                 return_ip: process.ip + 1,
-                                return_module: Some(Arc::clone(&cur_module)),
+                                return_module: Some(Arc::clone(cur_module)),
                             });
                             load_redirect_args(process, &args);
                             *cur_module = redir_mod;
@@ -5424,7 +5424,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         process.call_stack.push(ReturnFrame {
                                                             return_ip: process.ip + 1,
                                                             return_module: Some(Arc::clone(
-                                                                &cur_module,
+                                                                cur_module,
                                                             )),
                                                         });
                                                         *cur_module = Arc::clone(target_mod);
@@ -5521,7 +5521,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 );
                                                 process.call_stack.push(ReturnFrame {
                                                     return_ip: process.ip + 1,
-                                                    return_module: Some(Arc::clone(&cur_module)),
+                                                    return_module: Some(Arc::clone(cur_module)),
                                                 });
                                                 *cur_module = target_mod;
                                                 process.ip = entry_ip;
@@ -5607,7 +5607,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // erlang:hibernate/3 intercept (tail-call form). The stack
                 // discard makes tail vs non-tail identical: see the CallExt arm.
                 if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
-                    match resolve_hibernate3(&process.x_regs, &proc_ctx) {
+                    match resolve_hibernate3(&process.x_regs, proc_ctx) {
                         HibernateSetup::Ready {
                             entry_ip,
                             module: target_mod,
@@ -5684,7 +5684,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && process_info_targets_self(&process.x_regs[0], &process.pid)
                     && let Some(reply) = process_info_self_exec_state(
                         &process.x_regs[1],
-                        &cur_module,
+                        cur_module,
                         process.ip,
                         &process.call_stack,
                     )
@@ -5701,7 +5701,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // The closure body returns through the existing frame --
                     // back to the caller of the function that did
                     // `erlang:apply(F, [])` in tail position.
-                    match prepare_apply2_dispatch(process, proc_ctx.as_deref(), &cur_module) {
+                    match prepare_apply2_dispatch(process, proc_ctx.as_deref(), cur_module) {
                         Ok(setup) => {
                             trace_dispatch(
                                 "ApplyFunLast",
@@ -5839,7 +5839,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                     name: "trap_from_top_level_tail_call",
                                                 });
                                             }
-                                            return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
+                                            return Ok(DispatchStep::Halt(
+                                                process.x_regs[0].clone(),
+                                            ));
                                         }
                                         process.ip = frame.return_ip;
                                         if let Some(cm) = frame.return_module {
@@ -6132,7 +6134,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         },
                                                     );
                                                 }
-                                                return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
+                                                return Ok(DispatchStep::Halt(
+                                                    process.x_regs[0].clone(),
+                                                ));
                                             }
                                             if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
                                                 eprintln!(
@@ -6177,7 +6181,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                     name: "trap_from_top_level_tail_call",
                                                 });
                                             }
-                                            return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
+                                            return Ok(DispatchStep::Halt(
+                                                process.x_regs[0].clone(),
+                                            ));
                                         }
                                     }
                                 }
@@ -6219,7 +6225,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 {
                                                     ctx.signal_wakeups
                                                         .extend(ctx.table.take_pending_wakeups());
-                                                    return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
+                                                    return Ok(DispatchStep::Halt(
+                                                        process.x_regs[0].clone(),
+                                                    ));
                                                 }
                                                 Some(frame) => {
                                                     process.ip = frame.return_ip;
@@ -6231,7 +6239,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                     // Drain before returning.
                                                     ctx.signal_wakeups
                                                         .extend(ctx.table.take_pending_wakeups());
-                                                    return Ok(DispatchStep::Halt(process.x_regs[0].clone()));
+                                                    return Ok(DispatchStep::Halt(
+                                                        process.x_regs[0].clone(),
+                                                    ));
                                                 }
                                             }
                                         }
@@ -6577,35 +6587,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // is_eq_exact {fail, a, b}
             // ------------------------------------------------------------------
             Instruction::IsEqExact { fail, a, b } => {
-                dispatch::guards::is_eq_exact(process, &cur_module, *fail, a, b)?;
+                dispatch::guards::is_eq_exact(process, cur_module, *fail, a, b)?;
             }
 
             // ------------------------------------------------------------------
             // is_ge {fail, a, b}
             // ------------------------------------------------------------------
             Instruction::IsGe { fail, a, b } => {
-                dispatch::guards::is_ge(process, &cur_module, *fail, a, b)?;
+                dispatch::guards::is_ge(process, cur_module, *fail, a, b)?;
             }
 
             // ------------------------------------------------------------------
             // is_lt {fail, a, b} -- branch to fail if a >= b.
             // ------------------------------------------------------------------
             Instruction::IsLt { fail, a, b } => {
-                dispatch::guards::is_lt(process, &cur_module, *fail, a, b)?;
+                dispatch::guards::is_lt(process, cur_module, *fail, a, b)?;
             }
 
             // ------------------------------------------------------------------
             // is_integer {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsInteger { fail, src } => {
-                dispatch::guards::is_integer(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_integer(process, cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
             // is_atom {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsAtom { fail, src } => {
-                dispatch::guards::is_atom(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_atom(process, cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -6627,7 +6637,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         process.ip += 1;
                     }
                     Err(_) if *fail != Label::NO_FAIL => {
-                        process.ip = resolve_label(&cur_module, *fail)?;
+                        process.ip = resolve_label(cur_module, *fail)?;
                     }
                     Err(exc) => {
                         raise_exc!(exc);
@@ -6648,7 +6658,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         process.ip += 1;
                     }
                     Err(_) if *fail != Label::NO_FAIL => {
-                        process.ip = resolve_label(&cur_module, *fail)?;
+                        process.ip = resolve_label(cur_module, *fail)?;
                     }
                     Err(exc) => {
                         raise_exc!(exc);
@@ -6674,7 +6684,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         process.ip += 1;
                     }
                     Err(_) if *fail != Label::NO_FAIL => {
-                        process.ip = resolve_label(&cur_module, *fail)?;
+                        process.ip = resolve_label(cur_module, *fail)?;
                     }
                     Err(exc) => {
                         raise_exc!(exc);
@@ -6693,7 +6703,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         process.ip += 1;
                     }
                     Err(_) if *fail != Label::NO_FAIL => {
-                        process.ip = resolve_label(&cur_module, *fail)?;
+                        process.ip = resolve_label(cur_module, *fail)?;
                     }
                     Err(exc) => {
                         raise_exc!(exc);
@@ -6839,7 +6849,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .find(|(case_val, _)| *case_val == v)
                     .map(|(_, label)| *label)
                     .unwrap_or(*fail);
-                process.ip = resolve_label(&cur_module, target)?;
+                process.ip = resolve_label(cur_module, target)?;
             }
 
             // ------------------------------------------------------------------
@@ -6872,28 +6882,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arity,
                 tag,
             } => {
-                dispatch::guards::is_tagged_tuple(process, &cur_module, *fail, src, *arity, tag)?;
+                dispatch::guards::is_tagged_tuple(process, cur_module, *fail, src, *arity, tag)?;
             }
 
             // ------------------------------------------------------------------
             // is_pid {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsPid { fail, src } => {
-                dispatch::guards::is_pid(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_pid(process, cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
             // is_list {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsList { fail, src } => {
-                dispatch::guards::is_list(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_list(process, cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
             // is_nil {fail, src}
             // ------------------------------------------------------------------
             Instruction::IsNil { fail, src } => {
-                dispatch::guards::is_nil(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_nil(process, cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -7072,7 +7082,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
+                    process.ip = resolve_label(cur_module, *fail)?;
                 }
             }
 
@@ -7086,7 +7096,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         proc.mailbox.advance_save();
                     }
                 }
-                process.ip = resolve_label(&cur_module, *start)?;
+                process.ip = resolve_label(cur_module, *start)?;
             }
 
             // ------------------------------------------------------------------
@@ -7114,10 +7124,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // The `start` label is the LoopRec instruction to resume at.
             // ------------------------------------------------------------------
             Instruction::Wait { start } => {
-                let resume_ip = resolve_label(&cur_module, *start)?;
+                let resume_ip = resolve_label(cur_module, *start)?;
                 // Save cur_module so the process resumes in the correct module
                 // if it was parked inside a cross-module callee.
-                process.dispatch_module = Some(Arc::clone(&cur_module));
+                process.dispatch_module = Some(Arc::clone(cur_module));
                 return Ok(DispatchStep::Wait { resume_ip });
             }
 
@@ -7132,7 +7142,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Semantics: goto $Fail (i.e. branch to label unconditionally).
             // ------------------------------------------------------------------
             Instruction::Jump { label } => {
-                process.ip = resolve_label(&cur_module, *label)?;
+                process.ip = resolve_label(cur_module, *label)?;
             }
 
             // ------------------------------------------------------------------
@@ -7191,11 +7201,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // emit_i_get_map_elements (line 422): binary-search key lookup.
             // ------------------------------------------------------------------
             Instruction::GetMapElements { fail, src, pairs } => {
-                dispatch::maps::get_map_elements(process, &cur_module, *fail, src, pairs)?;
+                dispatch::maps::get_map_elements(process, cur_module, *fail, src, pairs)?;
             }
 
             Instruction::HasMapFields { fail, src, keys } => {
-                dispatch::maps::has_map_fields(process, &cur_module, *fail, src, keys)?;
+                dispatch::maps::has_map_fields(process, cur_module, *fail, src, keys)?;
             }
 
             // ------------------------------------------------------------------
@@ -7213,7 +7223,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dst,
                 pairs,
             } => {
-                dispatch::maps::put_map_assoc(process, &cur_module, *fail, src, *dst, pairs)?;
+                dispatch::maps::put_map_assoc(process, cur_module, *fail, src, *dst, pairs)?;
             }
 
             // ------------------------------------------------------------------
@@ -7231,7 +7241,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dst,
                 pairs,
             } => {
-                dispatch::maps::put_map_exact(process, &cur_module, *fail, src, *dst, pairs)?;
+                dispatch::maps::put_map_exact(process, cur_module, *fail, src, *dst, pairs)?;
             }
 
             // ------------------------------------------------------------------
@@ -7240,7 +7250,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // OTP source: erts/emulator/beam/emu/instrs.tab is_map/2.
             // ------------------------------------------------------------------
             Instruction::IsMap { fail, src } => {
-                dispatch::guards::is_map(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_map(process, cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -7249,7 +7259,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // OTP source: erts/emulator/beam/emu/instrs.tab is_tuple/2.
             // ------------------------------------------------------------------
             Instruction::IsTuple { fail, src } => {
-                dispatch::guards::is_tuple(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_tuple(process, cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -7268,7 +7278,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     _ => {
                         // Not a tuple: branch to fail (compiler always guards with
                         // is_tuple first; reaching here indicates a logic bug).
-                        process.ip = resolve_label(&cur_module, *fail)?;
+                        process.ip = resolve_label(cur_module, *fail)?;
                         return Ok(DispatchStep::Continue);
                     }
                 };
@@ -7277,7 +7287,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .find(|(a, _)| *a == arity)
                     .map(|(_, lbl)| *lbl)
                     .unwrap_or(*fail);
-                process.ip = resolve_label(&cur_module, target)?;
+                process.ip = resolve_label(cur_module, target)?;
             }
 
             // ------------------------------------------------------------------
@@ -7398,7 +7408,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                 if has_msg {
                     // A message is waiting: retry the receive match at LoopRec.
-                    process.ip = resolve_label(&cur_module, *start)?;
+                    process.ip = resolve_label(cur_module, *start)?;
                 } else {
                     // Classify the timeout operand.
                     let timeout_val = eval_operand(timeout, process)?;
@@ -7420,10 +7430,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
 
-                    let resume_ip = resolve_label(&cur_module, *start)?;
+                    let resume_ip = resolve_label(cur_module, *start)?;
                     // Save cur_module for cross-module resume correctness on both
                     // the message-arrival and timer-fire wakeup paths.
-                    process.dispatch_module = Some(Arc::clone(&cur_module));
+                    process.dispatch_module = Some(Arc::clone(cur_module));
 
                     match timeout_ms {
                         // infinity: park forever, no timer (identical to `wait`).
@@ -7497,7 +7507,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // (`is_not_list` tests the list tag, rejecting nil.)
             // ------------------------------------------------------------------
             Instruction::IsNonemptyList { fail, src } => {
-                dispatch::guards::is_nonempty_list(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_nonempty_list(process, cur_module, *fail, src)?;
             }
 
             // ------------------------------------------------------------------
@@ -7538,7 +7548,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
                 // Record the current module so cross-module unwinding resolves
                 // the handler label in the correct module (G1b).
-                process.module_catch_stack.push(Arc::clone(&cur_module));
+                process.module_catch_stack.push(Arc::clone(cur_module));
                 // Store the label number in Y[y] as a sentinel (matches OTP's
                 // "Y = Fail" which stores the handler address in the stack slot).
                 let stack_len = process.y_stack.len();
@@ -7642,7 +7652,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     heap_top: 0,
                 });
                 // Record the current module for cross-module unwind (G1b).
-                process.module_catch_stack.push(Arc::clone(&cur_module));
+                process.module_catch_stack.push(Arc::clone(cur_module));
                 let stack_len = process.y_stack.len();
                 if y_idx < stack_len {
                     process.y_stack[stack_len - 1 - y_idx] =
@@ -7915,7 +7925,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         );
                                         process.call_stack.push(ReturnFrame {
                                             return_ip: process.ip + 1,
-                                            return_module: Some(Arc::clone(&cur_module)),
+                                            return_module: Some(Arc::clone(cur_module)),
                                         });
                                         *cur_module = Arc::clone(target_mod);
                                         process.ip = ip;
@@ -7943,9 +7953,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // closure do not corrupt the caller's module context on return.
                     process.call_stack.push(ReturnFrame {
                         return_ip: process.ip + 1,
-                        return_module: Some(Arc::clone(&cur_module)),
+                        return_module: Some(Arc::clone(cur_module)),
                     });
-                    let entry_ip = resolve_label(&cur_module, Label(closure.fun_label))?;
+                    let entry_ip = resolve_label(cur_module, Label(closure.fun_label))?;
                     process.ip = entry_ip;
                 }
             }
@@ -8033,7 +8043,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     if let Some(ip) = entry {
                                         process.call_stack.push(ReturnFrame {
                                             return_ip: process.ip + 1,
-                                            return_module: Some(Arc::clone(&cur_module)),
+                                            return_module: Some(Arc::clone(cur_module)),
                                         });
                                         *cur_module = Arc::clone(target_mod);
                                         process.ip = ip;
@@ -8059,9 +8069,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // Regular closure: intra-module dispatch.
                     process.call_stack.push(ReturnFrame {
                         return_ip: process.ip + 1,
-                        return_module: Some(Arc::clone(&cur_module)),
+                        return_module: Some(Arc::clone(cur_module)),
                     });
-                    let entry_ip = resolve_label(&cur_module, Label(closure.fun_label))?;
+                    let entry_ip = resolve_label(cur_module, Label(closure.fun_label))?;
                     process.ip = entry_ip;
                 }
             }
@@ -8171,7 +8181,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     };
                     if in_module_table {
                         let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
-                            Arc::clone(&cur_module)
+                            Arc::clone(cur_module)
                         } else {
                             let ctx = proc_ctx.as_ref().unwrap();
                             Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
@@ -8194,7 +8204,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 process.call_stack.push(ReturnFrame {
                                     return_ip: process.ip + 1,
                                     return_module: if cross_module {
-                                        Some(Arc::clone(&cur_module))
+                                        Some(Arc::clone(cur_module))
                                     } else {
                                         None
                                     },
@@ -8377,7 +8387,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                 } else if in_module_table {
                     let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
-                        Arc::clone(&cur_module)
+                        Arc::clone(cur_module)
                     } else {
                         let ctx = proc_ctx.as_ref().unwrap();
                         Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
@@ -8449,7 +8459,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Semantics: if (*tuple_val($Src) != MakeArityVal($Arity)) FAIL.
             // ------------------------------------------------------------------
             Instruction::TestArity { fail, src, arity } => {
-                dispatch::guards::test_arity(process, &cur_module, *fail, src, *arity)?;
+                dispatch::guards::test_arity(process, cur_module, *fail, src, *arity)?;
             }
 
             // ------------------------------------------------------------------
@@ -8515,10 +8525,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // context). Branches to `fail` if `src` is not a bitstring.
             // ------------------------------------------------------------------
             Instruction::BsStartMatch3 { fail, src, dst, .. } => {
-                dispatch::binary::start_match(process, &cur_module, *fail, src, *dst)?;
+                dispatch::binary::start_match(process, cur_module, *fail, src, *dst)?;
             }
             Instruction::BsStartMatch4 { fail, src, dst, .. } => {
-                dispatch::binary::start_match(process, &cur_module, *fail, src, *dst)?;
+                dispatch::binary::start_match(process, cur_module, *fail, src, *dst)?;
             }
 
             // ------------------------------------------------------------------
@@ -8541,7 +8551,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ctx,
                 commands,
             } => {
-                dispatch::binary::bs_match(process, &cur_module, *fail, ctx, commands)?;
+                dispatch::binary::bs_match(process, cur_module, *fail, ctx, commands)?;
             }
 
             // ------------------------------------------------------------------
@@ -8568,7 +8578,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 segments,
                 ..
             } => {
-                dispatch::binary::create_bin(process, &cur_module, *fail, *dst, segments)?;
+                dispatch::binary::create_bin(process, cur_module, *fail, *dst, segments)?;
             }
 
             // ------------------------------------------------------------------
@@ -8584,7 +8594,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 size,
                 unit,
             } => {
-                dispatch::binary::skip_bits2(process, &cur_module, *fail, ms, size, *unit)?;
+                dispatch::binary::skip_bits2(process, cur_module, *fail, ms, size, *unit)?;
             }
 
             // ------------------------------------------------------------------
@@ -8603,14 +8613,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ..
             } => {
                 dispatch::binary::get_binary2(
-                    process,
-                    &cur_module,
-                    *fail,
-                    ms,
-                    size,
-                    *size_all,
-                    *unit,
-                    *dst,
+                    process, cur_module, *fail, ms, size, *size_all, *unit, *dst,
                 )?;
             }
 
@@ -8621,7 +8624,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the OTP `Live` and `Flags` operands per `ops.tab:1286`.
             // ------------------------------------------------------------------
             Instruction::BsGetUtf8 { fail, ms, dst } => {
-                dispatch::binary::get_utf8(process, &cur_module, *fail, ms, *dst)?;
+                dispatch::binary::get_utf8(process, cur_module, *fail, ms, *dst)?;
             }
 
             // ------------------------------------------------------------------
@@ -8635,7 +8638,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 flags,
                 dst,
             } => {
-                dispatch::binary::get_utf16(process, &cur_module, *fail, ms, *flags, *dst)?;
+                dispatch::binary::get_utf16(process, cur_module, *fail, ms, *flags, *dst)?;
             }
 
             // ------------------------------------------------------------------
@@ -8650,7 +8653,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 flags,
                 dst,
             } => {
-                dispatch::binary::get_utf32(process, &cur_module, *fail, ms, *flags, *dst)?;
+                dispatch::binary::get_utf32(process, cur_module, *fail, ms, *flags, *dst)?;
             }
 
             // ------------------------------------------------------------------
@@ -8669,55 +8672,55 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // is_ne_exact {fail, a, b} -- branch to fail if a =:= b.
             // OTP opcode 44. Inverse of is_eq_exact.
             Instruction::IsNeExact { fail, a, b } => {
-                dispatch::guards::is_ne_exact(process, &cur_module, *fail, a, b)?;
+                dispatch::guards::is_ne_exact(process, cur_module, *fail, a, b)?;
             }
 
             // is_eq {fail, a, b} -- branch to fail if a /= b (structural ==).
             // OTP opcode 41. Uses Term::cmp_equiv_eq (numeric coercion).
             Instruction::IsEq { fail, a, b } => {
-                dispatch::guards::is_eq(process, &cur_module, *fail, a, b)?;
+                dispatch::guards::is_eq(process, cur_module, *fail, a, b)?;
             }
 
             // is_ne {fail, a, b} -- branch to fail if a == b (structural /=).
             // OTP opcode 42.
             Instruction::IsNe { fail, a, b } => {
-                dispatch::guards::is_ne(process, &cur_module, *fail, a, b)?;
+                dispatch::guards::is_ne(process, cur_module, *fail, a, b)?;
             }
 
             // is_float {fail, src} -- branch to fail if src is not a float.
             // OTP opcode 46.
             Instruction::IsFloat { fail, src } => {
-                dispatch::guards::is_float(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_float(process, cur_module, *fail, src)?;
             }
 
             // is_number {fail, src} -- branch to fail if src is neither int nor float.
             // OTP opcode 47.
             Instruction::IsNumber { fail, src } => {
-                dispatch::guards::is_number(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_number(process, cur_module, *fail, src)?;
             }
 
             // is_reference {fail, src} -- branch to fail if src is not a reference.
             // OTP opcode 50.
             Instruction::IsReference { fail, src } => {
-                dispatch::guards::is_reference(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_reference(process, cur_module, *fail, src)?;
             }
 
             // is_port {fail, src} -- branch to fail if src is not a port.
             // OTP opcode 51.
             Instruction::IsPort { fail, src } => {
-                dispatch::guards::is_port(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_port(process, cur_module, *fail, src)?;
             }
 
             // is_binary {fail, src} -- branch to fail if src is not a binary.
             // OTP opcode 53.
             Instruction::IsBinary { fail, src } => {
-                dispatch::guards::is_binary(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_binary(process, cur_module, *fail, src)?;
             }
 
             // is_function {fail, src} -- branch to fail if src is not a fun.
             // OTP opcode 77.
             Instruction::IsFunction { fail, src } => {
-                dispatch::guards::is_function(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_function(process, cur_module, *fail, src)?;
             }
 
             // is_function2 {fail, src, arity} -- fun test with arity check.
@@ -8739,20 +8742,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 } else if *fail == Label::NO_FAIL {
                     return Err(InterpError::GuardFailedNoBranch);
                 } else {
-                    process.ip = resolve_label(&cur_module, *fail)?;
+                    process.ip = resolve_label(cur_module, *fail)?;
                 }
             }
 
             // is_boolean {fail, src} -- branch to fail if src is not true or false.
             // OTP opcode 114.
             Instruction::IsBoolean { fail, src } => {
-                dispatch::guards::is_boolean(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_boolean(process, cur_module, *fail, src)?;
             }
 
             // is_bitstring {fail, src} -- bitstring test (treated as is_binary at v0.4).
             // OTP opcode 122.
             Instruction::IsBitstring { fail, src } => {
-                dispatch::guards::is_bitstring(process, &cur_module, *fail, src)?;
+                dispatch::guards::is_bitstring(process, cur_module, *fail, src)?;
             }
 
             // badmatch {src} -- raise error:{badmatch, Src}.
@@ -8828,7 +8831,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // run -- public convenience entry using LatencyPolicy
