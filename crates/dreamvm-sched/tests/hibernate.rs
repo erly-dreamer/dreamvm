@@ -94,6 +94,7 @@ fn hibernator_module(
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
     (module, start_idx)
 }
@@ -120,6 +121,7 @@ fn resume_module(atoms: &AtomTable) -> Arc<DreamModule> {
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     })
 }
 
@@ -288,6 +290,7 @@ fn hibernate3_non_atom_module_raises_badarg() {
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
     let pid = sched.spawn(
         hib_mod,
@@ -346,6 +349,7 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
     let pid = sched.spawn(
         h0_mod,

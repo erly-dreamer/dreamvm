@@ -706,6 +706,7 @@ mod tests {
             }],
             instructions: vec![],
             label_offsets: HashMap::new(),
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         });
         // Build a minimal ModuleRepr. We only need `name`; other fields are
         // unused by the registry at v0.3.
@@ -719,6 +720,7 @@ mod tests {
             literals: vec![],
             line_table: None,
             attributes: None,
+            compile_info: None,
             md5: [0u8; 16],
         });
         (dm, repr)

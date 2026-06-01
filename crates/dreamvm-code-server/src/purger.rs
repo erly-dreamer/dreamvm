@@ -279,6 +279,7 @@ mod tests {
             }],
             instructions: vec![],
             label_offsets: HashMap::new(),
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         });
         let repr = Arc::new(ModuleRepr {
             name: make_atom(name),
@@ -290,6 +291,7 @@ mod tests {
             literals: vec![],
             line_table: None,
             attributes: None,
+            compile_info: None,
             md5: [0u8; 16],
         });
         (dm, repr)

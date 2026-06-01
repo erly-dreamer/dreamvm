@@ -2129,90 +2129,31 @@ fn dispatch_erlang_runtime_bif(
                 Repr::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            // The module must be loaded (in module_table or code_server).
-            let module_arc = ctx.module_table.as_ref().and_then(|mt| {
-                ctx.atom_table
-                    .intern(m_atom.as_str())
-                    .ok()
-                    .and_then(|idx| mt.get(&idx).cloned())
-            });
+            // Module lookup mirrors `module_loaded/1`: check the dispatch
+            // module_table first (the live cross-module dispatch surface),
+            // then fall back to the code_server's current generation. A
+            // module visible to `module_loaded` MUST be visible here too;
+            // pre-iter-21-followup the two answers could disagree.
+            let module_arc = ctx
+                .module_table
+                .as_ref()
+                .and_then(|mt| {
+                    ctx.atom_table
+                        .intern(m_atom.as_str())
+                        .ok()
+                        .and_then(|idx| mt.get(&idx).cloned())
+                })
+                .or_else(|| {
+                    ctx.code_server
+                        .as_deref()
+                        .and_then(|cs| cs.lookup_current(&m_atom))
+                });
             let Some(module_arc) = module_arc else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
 
-            // Build the exports list: each function's {Name, Arity} as a
-            // 2-tuple. Sort is intentional: OTP's get_module_info returns
-            // exports in declaration order, but DREAM's FunctionIr vec is
-            // already in that order so no extra sort needed.
-            let exports = || -> Term {
-                let mut acc = Term(Repr::Nil);
-                for f in module_arc.functions.iter().rev() {
-                    let name = Term::atom(f.name.atom().clone());
-                    let arity = Term::from(i64::from(f.arity));
-                    let pair = Term(Repr::Tuple(vec![name, arity]));
-                    acc = Term(Repr::Cons(Box::new((pair, acc))));
-                }
-                acc
-            };
-
-            // The full per-key answers. Placeholders for metadata DREAM
-            // does not yet preserve in DreamModule.
-            let answer_for = |key: &str| -> Option<Term> {
-                match key {
-                    "module" => Some(Term::atom(m_atom.clone())),
-                    "exports" => Some(exports()),
-                    // md5: 16 zero bytes. Once the loader plumbs the .beam
-                    // MD5 into DreamModule, swap to the real value.
-                    "md5" => Some(Term::binary(vec![0u8; 16])),
-                    // Empty placeholders; backlog item for the real plumb.
-                    "attributes" | "compile" | "nifs" | "deprecated" => Some(Term(Repr::Nil)),
-                    "native" => Some(atom("false")),
-                    // Used by `code:module_md5/1` indirectly; we surface
-                    // a 0-length binary for symmetry with md5's
-                    // placeholder. A real value here is unusual outside
-                    // distributed-load scenarios.
-                    "functions" => {
-                        // `functions` (without /1 vs /2 distinction) is
-                        // sometimes interpreted as a synonym for
-                        // `exports` (the compiler-generated /0 body
-                        // includes only exports). Mirror OTP: same
-                        // shape as `exports`.
-                        Some(exports())
-                    }
-                    _ => None,
-                }
-            };
-
-            if arity == 1 {
-                // /1 returns the full proplist of {Key, Value} pairs.
-                // OTP's canonical order is module, exports, attributes,
-                // compile, native, md5 -- we mirror it so any caller
-                // matching by position works.
-                let pairs: Vec<(&str, Term)> = vec![
-                    ("module", answer_for("module").unwrap()),
-                    ("exports", answer_for("exports").unwrap()),
-                    ("attributes", answer_for("attributes").unwrap()),
-                    ("compile", answer_for("compile").unwrap()),
-                    ("native", answer_for("native").unwrap()),
-                    ("md5", answer_for("md5").unwrap()),
-                ];
-                let mut list = Term(Repr::Nil);
-                for (k, v) in pairs.into_iter().rev() {
-                    let pair = Term(Repr::Tuple(vec![atom(k), v]));
-                    list = Term(Repr::Cons(Box::new((pair, list))));
-                }
-                Some(Ok(list))
-            } else {
-                // /2 -- single-key answer.
-                let key = match &args[1].0 {
-                    Repr::Atom(a) => a.atom().as_str().to_string(),
-                    _ => return Some(Err(Exception::badarg_no_interner())),
-                };
-                match answer_for(&key) {
-                    Some(v) => Some(Ok(v)),
-                    None => Some(Err(Exception::badarg_no_interner())),
-                }
-            }
+            let answer = module_info_answer(&m_atom, &module_arc, arity, args.get(1));
+            Some(answer)
         }
         // erlang:system_info(Key) -> Value
         //
@@ -2393,6 +2334,135 @@ fn dispatch_erlang_runtime_bif(
         }
 
         _ => None,
+    }
+}
+
+/// Compute the answer for `erlang:get_module_info/{1,2}` against a loaded
+/// module.
+///
+/// Pure function: takes the requested module atom, the resolved module, the
+/// arity (1 = full proplist, 2 = single-key value), and the optional Key
+/// argument for /2. Returns the BEAM-faithful answer or a `badarg` exception
+/// on invalid Key shape or unknown Key (for /2).
+///
+/// Data sources:
+/// - `module`: the resolved atom (arg 0).
+/// - `exports`: `module.metadata.exports` -- the ExpT chunk subset, in
+///   chunk order (`{Name, Arity}` tuples).
+/// - `functions`: ALL functions from `module.functions` -- distinct from
+///   `exports` per OTP `module_info(functions)` semantics; the previous
+///   implementation aliased them which silently lost the public/private
+///   distinction.
+/// - `attributes`: `module.metadata.attributes` -- the lowered Attr-chunk
+///   term. `None` (chunk absent / stripped) maps to `[]`, which is the
+///   OTP-faithful answer for a stripped module.
+/// - `compile`: `module.metadata.compile` -- same shape as `attributes`,
+///   from the CInf chunk. Lifted from `ParsedBeam::compile_info()`
+///   during Phase 3 once `get_module_info` surfaced as a real consumer.
+/// - `md5`: `module.metadata.md5` -- the `beam_lib:md5/1` digest from
+///   the loader. 16-zero-byte `[u8; 16]` if the module was hand-
+///   synthesised without a loader pass (rare; only test modules).
+/// - `native`: always `false` -- DREAM has no native (HiPE / JIT-ahead)
+///   modules at v0.5.
+/// - `nifs` / `deprecated`: empty list -- no NIFs at v0.5; deprecated
+///   attribute decode is a separate concern that runs off `attributes`.
+///
+/// Unknown Key on /2 raises `badarg` (BEAM-compat: OTP's
+/// `module_info(unknown_key)` raises BADARG).
+fn module_info_answer(
+    module_atom: &erly_symbols::Atom,
+    module: &DreamModule,
+    arity: u32,
+    key_arg: Option<&Term>,
+) -> Result<Term, Exception> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+    // Build the {Name, Arity}-pair list from an iterator of (AtomIndex-or-
+    // Atom, Arity). Iterates in reverse so the cons-built list ends in
+    // source order.
+    let pair_list = |pairs: Vec<(Term, u32)>| -> Term {
+        let mut acc = Term(Repr::Nil);
+        for (name, arity) in pairs.into_iter().rev() {
+            let pair = Term(Repr::Tuple(vec![name, Term::from(i64::from(arity))]));
+            acc = Term(Repr::Cons(Box::new((pair, acc))));
+        }
+        acc
+    };
+
+    let exports_list = || -> Term {
+        pair_list(
+            module
+                .metadata
+                .exports
+                .iter()
+                .map(|(name, arity)| (Term::atom(name.atom().clone()), *arity))
+                .collect(),
+        )
+    };
+
+    let functions_list = || -> Term {
+        pair_list(
+            module
+                .functions
+                .iter()
+                .map(|f| (Term::atom(f.name.atom().clone()), f.arity))
+                .collect(),
+        )
+    };
+
+    let answer_for = |key: &str| -> Option<Term> {
+        match key {
+            "module" => Some(Term::atom(module_atom.clone())),
+            "exports" => Some(exports_list()),
+            "functions" => Some(functions_list()),
+            "attributes" => Some(
+                module
+                    .metadata
+                    .attributes
+                    .clone()
+                    .unwrap_or_else(|| Term(Repr::Nil)),
+            ),
+            "compile" => Some(
+                module
+                    .metadata
+                    .compile
+                    .clone()
+                    .unwrap_or_else(|| Term(Repr::Nil)),
+            ),
+            "md5" => Some(Term::binary(module.metadata.md5.to_vec())),
+            "native" => Some(atom("false")),
+            "nifs" | "deprecated" => Some(Term(Repr::Nil)),
+            _ => None,
+        }
+    };
+
+    if arity == 1 {
+        // /1 returns the canonical proplist in OTP's order:
+        // module, exports, attributes, compile, native, md5.
+        let pairs: Vec<(&str, Term)> = vec![
+            ("module", answer_for("module").unwrap()),
+            ("exports", answer_for("exports").unwrap()),
+            ("attributes", answer_for("attributes").unwrap()),
+            ("compile", answer_for("compile").unwrap()),
+            ("native", answer_for("native").unwrap()),
+            ("md5", answer_for("md5").unwrap()),
+        ];
+        let mut list = Term(Repr::Nil);
+        for (k, v) in pairs.into_iter().rev() {
+            let pair = Term(Repr::Tuple(vec![atom(k), v]));
+            list = Term(Repr::Cons(Box::new((pair, list))));
+        }
+        Ok(list)
+    } else {
+        // /2 -- single-key answer.
+        let key = match key_arg.map(|t| &t.0) {
+            Some(Repr::Atom(a)) => a.atom().as_str().to_string(),
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        match answer_for(&key) {
+            Some(v) => Ok(v),
+            None => Err(Exception::badarg_no_interner()),
+        }
     }
 }
 
@@ -9143,6 +9213,7 @@ mod tests {
             functions: Vec::new(),
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 
@@ -10310,6 +10381,7 @@ mod tests {
             }],
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
 
         // Wire up process table and spawn a caller Pid into it so ProcessBifCtx
@@ -10396,6 +10468,7 @@ mod tests {
             }],
             instructions: vec![Instruction::Label { n: 1 }, Instruction::Return],
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
 
         // A call stack far deeper than the cap. Each frame resolves to f/0.
@@ -10463,6 +10536,7 @@ mod tests {
             }],
             instructions: vec![Instruction::Label { n: 1 }, Instruction::Return],
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
 
         // One caller frame so we have a deeper frame to compare against.
@@ -10566,6 +10640,7 @@ mod tests {
             }],
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 
@@ -10838,6 +10913,7 @@ mod tests {
             }],
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
         (module, mod_name, fn_name)
     }
@@ -10964,6 +11040,7 @@ mod tests {
             functions: Vec::new(),
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         });
         let bif_table = Arc::new(BifTable::new());
 
@@ -11018,6 +11095,7 @@ mod tests {
             functions: Vec::new(),
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         });
         let bif_table = Arc::new(BifTable::new());
 
@@ -12566,6 +12644,7 @@ mod tests {
             }],
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
         (module, mod_name, closure_fn)
     }
@@ -12756,6 +12835,7 @@ mod tests {
                 Instruction::Return,
             ],
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 
@@ -12932,6 +13012,7 @@ mod tests {
                 Instruction::Wait { start: Label(1) }, // ip 5
             ],
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 
@@ -13284,6 +13365,7 @@ mod tests {
                 Instruction::Wait { start: Label(3) }, // ip 10
             ],
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
@@ -13413,6 +13495,7 @@ mod tests {
                 Instruction::Wait { start: Label(1) },
             ],
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
 
         // Helper: spawn a trap_exit process with `sender` already in its link
@@ -13921,6 +14004,7 @@ mod tests {
                 Instruction::Return,
             ],
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 
@@ -14194,6 +14278,7 @@ mod tests {
             }],
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
 
         let mut process = Process::new(test_pid());
@@ -14311,6 +14396,7 @@ mod tests {
             functions: Vec::new(),
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 
@@ -14375,6 +14461,7 @@ mod tests {
             functions: Vec::new(),
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 
@@ -14481,6 +14568,7 @@ mod tests {
             functions: Vec::new(),
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 
@@ -14584,6 +14672,7 @@ mod tests {
             functions: Vec::new(),
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 

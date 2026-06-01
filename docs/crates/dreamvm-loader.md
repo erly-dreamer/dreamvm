@@ -122,16 +122,15 @@ once the bytes are read the rest is pure transformation.
   and no consumer of abstract code forms; carrying the (potentially
   large) `DebugInfo` payload in every `ModuleRepr` would waste memory
   on a field that nothing reads.
-- **`CInf` (compile info) chunk.** `ParsedBeam::compile_info()` is
-  available; `ModuleRepr` does not surface it at v0.1. *Engineering
-  reason:* the hot-reload version check that uses compile info is
-  the load-time predicate "is this `.beam` the same compile
-  artifact as what is already loaded?", and the answer at v0.1 is
-  the MD5 digest (already surfaced in `ModuleRepr::md5`). Lifting
-  `CInf` to a structured field requires deciding the version-
-  predicate shape, which is `dreamvm-code-server`'s scope at v0.3.
-  Adding the field with no consumer means the field's structure is
-  unconstrained and will likely be reshaped on its first real use.
+- **`CInf` (compile info) chunk.** Lifted to `ModuleRepr::compile_info`
+  during v0.5 Phase 3 once `erlang:get_module_info(M, compile)`
+  surfaced as a real consumer. Carries the raw ETF `Term` from
+  the chunk; `dreamvm-ir` lowering converts to `dreamvm_term::Term`
+  at load time. The version-predicate concern from the original
+  deferral was resolved by leaving the wire shape unmodelled --
+  the field just carries the OTP proplist verbatim, and the
+  compile-version predicate (if it ever lands) reads structured
+  values out of the same Term.
 - **`FunT` (lambda / fun table) chunk.** Higher-order functions and
   `fun` literals require the lambda table for closure construction.
   The v0.1 acceptance test (`factorial(20)`) has no `fun` literals.

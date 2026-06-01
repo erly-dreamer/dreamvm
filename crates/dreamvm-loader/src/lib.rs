@@ -76,6 +76,23 @@ pub struct ModuleRepr {
     pub line_table: Option<LineTable>,
     /// Module attributes from the `Attr` chunk; `None` when stripped.
     pub attributes: Option<Term>,
+    /// Compile info from the `CInf` chunk; `None` when stripped.
+    ///
+    /// Carries the OTP compile-time proplist (source, options, version,
+    /// time) that the compiler emits for every module. Consumed by
+    /// `erlang:get_module_info(M, compile)` -- the auto-generated
+    /// `module_info/{0,1}` bodies route there. The shape is the raw
+    /// `erly_etf::Term` from the chunk; `dreamvm-ir` lowering converts
+    /// it to `dreamvm_term::Term` at load time so the runtime can
+    /// return it verbatim without re-walking ETF on each call.
+    ///
+    /// Lifted from `ParsedBeam::compile_info()` (formerly deferred per
+    /// the loader scope doc) once a runtime consumer landed: BEAM-
+    /// compat for the compile key in `get_module_info` requires the
+    /// real chunk value, since an empty list is a possible-but-rare
+    /// real OTP answer and our empty-list placeholder was a silent
+    /// divergence on every other module.
+    pub compile_info: Option<Term>,
     /// Module identity digest per `beam_lib:md5/1`.
     ///
     /// Covers the standard set of significant chunks in the order that
@@ -184,6 +201,10 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
         Some(result) => Some(result?),
         None => None,
     };
+    let compile_info = match beam.compile_info() {
+        Some(result) => Some(result?),
+        None => None,
+    };
 
     // MD5 identity digest.
     let md5 = beam.module_md5();
@@ -203,6 +224,7 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
         literals,
         line_table,
         attributes,
+        compile_info,
         md5,
     })
 }

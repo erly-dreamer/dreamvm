@@ -1897,11 +1897,53 @@ pub enum BsConstructSegment {
 // DreamModule
 // ---------------------------------------------------------------------------
 
+/// Per-module reflection metadata not used by dispatch.
+///
+/// Carries the data that `erlang:get_module_info(M, Key)` returns and that
+/// nothing on the hot dispatch path touches. Lives alongside the IR in
+/// [`DreamModule`] so it travels with the module wherever the loader
+/// places it (the dispatch `module_table`, the code-server's `ModuleEntry`,
+/// embedded preload fixtures) -- a single source of truth for reflection.
+///
+/// Default values mean "not preserved": the module was constructed
+/// without a loader pass (e.g. in unit tests synthesising a `DreamModule`
+/// by hand), so reflection callers get empty/zero answers. Real loads
+/// from `.beam` files populate every field via [`lower`].
+///
+/// Why a sub-struct and not flat fields on `DreamModule`: 60+ test sites
+/// construct `DreamModule` by struct literal; collecting reflection into
+/// one [`Default`]-able sub-struct lets each call site add a single
+/// `metadata: ModuleMetadata::default()` line instead of touching every
+/// reflection field.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleMetadata {
+    /// Exported functions (the subset of [`DreamModule::functions`] that
+    /// the `.beam` `ExpT` chunk lists). Preserves chunk order, which is
+    /// what OTP's `module_info(exports)` returns.
+    pub exports: Vec<(AtomIndex, u32)>,
+    /// Module attributes from the `Attr` chunk -- a list of `{Key,Value}`
+    /// tuples in chunk order. Lowered from `ModuleRepr::attributes`'s
+    /// `erly_etf::Term` to a `dreamvm_term::Term` at load time so the
+    /// runtime can return it verbatim from `module_info(attributes)`.
+    /// `None` when the source `.beam` had no `Attr` chunk.
+    pub attributes: Option<Term>,
+    /// Compile info from the `CInf` chunk -- the OTP compile-time
+    /// proplist returned by `module_info(compile)`. Same lowering shape
+    /// as `attributes`. `None` when the source `.beam` had no `CInf`
+    /// chunk (rare; OTP-compiled modules always carry one).
+    pub compile: Option<Term>,
+    /// Module identity digest per `beam_lib:md5/1`. Zero array means
+    /// "not preserved" -- distinct from the all-zero hash a 0-byte
+    /// chunk would emit (which never happens for a real `.beam`).
+    pub md5: [u8; 16],
+}
+
 /// The post-lowering in-memory module.
 ///
 /// Produced by [`lower`]. Contains all instructions in code order plus
 /// the metadata the interpreter needs for label resolution and function
-/// dispatch.
+/// dispatch, and the reflection metadata that `erlang:get_module_info`
+/// surfaces.
 #[derive(Debug, Clone)]
 pub struct DreamModule {
     /// Module name (interned at lowering time).
@@ -1916,6 +1958,10 @@ pub struct DreamModule {
     /// Built during lowering. The interpreter uses this table for `jump`,
     /// guard failure branches, and `call`/`call_only` dispatch.
     pub label_offsets: HashMap<Label, usize>,
+    /// Reflection metadata returned by `erlang:get_module_info`. Travels
+    /// with the module through every store. Default values for hand-
+    /// synthesised modules (tests); real values for `.beam`-loaded ones.
+    pub metadata: ModuleMetadata,
 }
 
 impl DreamModule {

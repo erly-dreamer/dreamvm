@@ -63,6 +63,7 @@ fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
     (module, func_idx)
 }
@@ -87,6 +88,7 @@ fn spinner_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
     (module, func_idx)
 }

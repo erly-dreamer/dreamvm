@@ -15,12 +15,12 @@ instructions (32):
     8: is_integer fail=L1 X(0)
     9: is_ge fail=L1 X(0) lit(1)
    10: line 2
-   11: gc_bif2 fail=L0 live=1 bif=1 X(0) lit(1) -> X(1)
+   11: gc_bif2 fail=L0 live=1 bif=erlang:-/2 X(0) lit(1) -> X(1)
    12: allocate stack_need=1 live=2
    13: move X(0) -> Y(0)
    14: move X(1) -> X(0)
    15: call arity=1 L2
-   16: gc_bif2 fail=L0 live=1 bif=2 Y(0) X(0) -> X(0)
+   16: gc_bif2 fail=L0 live=1 bif=erlang:*/2 Y(0) X(0) -> X(0)
    17: deallocate 1
    18: return
    19: label L4

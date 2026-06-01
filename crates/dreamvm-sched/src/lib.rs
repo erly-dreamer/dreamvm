@@ -1990,6 +1990,7 @@ mod tests {
             functions,
             instructions,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
 
         (module, func_idx)
@@ -2964,6 +2965,7 @@ mod tests {
                 functions: vec![],
                 instructions: vec![Instruction::Return],
                 label_offsets: HashMap::from([(Label(1), 0)]),
+                metadata: ::dreamvm_ir::ModuleMetadata::default(),
             }
         };
         let task = Task::new(term_pid, interp, module, entry_fn, Priority::Normal);

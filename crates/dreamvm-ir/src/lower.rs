@@ -13,7 +13,7 @@ use erly_symbols::Atom;
 
 use crate::{
     AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FunctionIr, Instruction, IrError, Label, Operand, Register, term_nil,
+    FunctionIr, Instruction, IrError, Label, ModuleMetadata, Operand, Register, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -86,11 +86,64 @@ pub fn lower(
     // Post-pass: verify every label reference resolves.
     check_label_refs(&instructions, &label_offsets)?;
 
+    // Reflection metadata for `erlang:get_module_info`.
+    //
+    // Exports: walk ExpT in chunk order and intern each name. ExpT order
+    // is what OTP's module_info(exports) returns; preserve it rather than
+    // sorting.
+    let exports: Vec<(AtomIndex, u32)> = module
+        .exports
+        .iter()
+        .map(|e| (atom_table.lower_atom(&e.name), e.arity))
+        .collect();
+
+    // Attributes / compile info: lower the ETF blob to a dreamvm_term::Term
+    // once at load time so the runtime returns it verbatim. The opcode
+    // passed here is synthetic; it never appears in `instr.op`, but
+    // `erly_etf_term_to_dream_term`'s error path uses it for diagnostics
+    // -- a load-time failure on attributes lowering is rare (only the
+    // unsupported-ETF-variant path produces one) and the synthetic name
+    // makes the error message attributable to the chunk.
+    let synth_op = |opname: &'static str| -> Opcode {
+        Opcode {
+            num: 0,
+            name: opname,
+            arity: 0,
+            deprecated: false,
+        }
+    };
+    let attributes = match &module.attributes {
+        Some(t) => Some(erly_etf_term_to_dream_term(
+            synth_op("attributes"),
+            t,
+            "attributes",
+            atom_table,
+        )?),
+        None => None,
+    };
+    let compile = match &module.compile_info {
+        Some(t) => Some(erly_etf_term_to_dream_term(
+            synth_op("compile_info"),
+            t,
+            "compile_info",
+            atom_table,
+        )?),
+        None => None,
+    };
+
+    let metadata = ModuleMetadata {
+        exports,
+        attributes,
+        compile,
+        md5: module.md5,
+    };
+
     Ok(DreamModule {
         name,
         functions,
         instructions,
         label_offsets,
+        metadata,
     })
 }
 

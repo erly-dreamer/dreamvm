@@ -196,6 +196,7 @@ mod tests {
             functions: vec![],
             instructions: vec![Instruction::Return],
             label_offsets: HashMap::from([(Label(1), 0)]),
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         }
     }
 

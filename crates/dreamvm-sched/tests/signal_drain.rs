@@ -103,6 +103,7 @@ fn receive_any_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     (module, func_name)
@@ -145,6 +146,7 @@ fn spin_forever_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     (module, func_name)

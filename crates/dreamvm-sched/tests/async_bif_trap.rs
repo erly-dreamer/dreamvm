@@ -88,6 +88,7 @@ fn call_bif_module(
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
     (module, fun_idx)
 }
@@ -117,6 +118,7 @@ fn worker_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex)
         }],
         instructions,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
     (module, fun_idx)
 }

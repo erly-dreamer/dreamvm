@@ -78,6 +78,7 @@ fn one_function_module(
         literals: vec![],
         line_table: None,
         attributes: None,
+        compile_info: None,
         md5: [0u8; 16],
     }
 }
@@ -1178,7 +1179,12 @@ fn factorial_instruction_count_is_known_value() {
 /// Renders atoms as `atom("name")` instead of their full `AtomIndex::Debug`
 /// output, which contains hash-derived shard IDs that vary between process
 /// runs because `DefaultHasher` randomises the seed.
-fn stable_snapshot(dm: &DreamModule, table: &AtomTable) -> String {
+///
+/// `BifRef` operands are rendered as `M:F/A` rather than the raw registry
+/// index. The index shifts every time a new entry is inserted in the middle
+/// of `BIF_REGISTRY`; pinning by index would invalidate the snapshot on
+/// every BIF addition. The name is stable across registry layout changes.
+fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> String {
     use dreamvm_ir::{Instruction, Label, Operand, Register};
     use dreamvm_term::{Repr, Term};
     use std::fmt::Write as _;
@@ -1188,6 +1194,12 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable) -> String {
             .by_index(idx.clone())
             .map(|s| format!("atom({:?})", s.as_ref()))
             .unwrap_or_else(|| "atom(<stale>)".to_string())
+    }
+
+    fn bif_name(bif: dreamvm_term::BifRef, bifs: &BifTable) -> String {
+        bifs.entry_view(bif)
+            .map(|e| format!("{}:{}/{}", e.module, e.function, e.arity))
+            .unwrap_or_else(|| format!("bif#{}", bif.index()))
     }
 
     fn operand_str(op: &Operand, table: &AtomTable) -> String {
@@ -1327,7 +1339,7 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable) -> String {
                     "gc_bif2 fail={} live={} bif={} {} {} -> {}",
                     label_str(fail),
                     live,
-                    bif.index(),
+                    bif_name(*bif, bifs),
                     operand_str(a, table),
                     operand_str(b, table),
                     reg_str(dst)
@@ -1344,7 +1356,7 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable) -> String {
                     "gc_bif1 fail={} live={} bif={} {} -> {}",
                     label_str(fail),
                     live,
-                    bif.index(),
+                    bif_name(*bif, bifs),
                     operand_str(a, table),
                     reg_str(dst)
                 )
@@ -1359,7 +1371,7 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable) -> String {
                 format!(
                     "bif2 fail={} bif={} {} {} -> {}",
                     label_str(fail),
-                    bif.index(),
+                    bif_name(*bif, bifs),
                     operand_str(a, table),
                     operand_str(b, table),
                     reg_str(dst)
@@ -1369,7 +1381,7 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable) -> String {
                 format!(
                     "bif1 fail={} bif={} {} -> {}",
                     label_str(fail),
-                    bif.index(),
+                    bif_name(*bif, bifs),
                     operand_str(a, table),
                     reg_str(dst)
                 )
@@ -1413,11 +1425,12 @@ fn factorial_ir_matches_golden_snapshot() {
 
     let table = AtomTable::default();
     let lowerer = TableLowerer(&table);
+    let bif_table = make_bif_table();
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+    let dm = lower(&module, &lowerer, &bif_table).unwrap();
 
-    let snapshot = stable_snapshot(&dm, &table);
+    let snapshot = stable_snapshot(&dm, &table, &bif_table);
 
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")

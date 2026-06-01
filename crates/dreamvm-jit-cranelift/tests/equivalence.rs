@@ -152,6 +152,7 @@ fn branch_module(
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
     (module, func_atom)
 }
@@ -395,6 +396,7 @@ fn swap_equivalence() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     // X0=11, X1=22 -> after swap X0=22 -> return 22.
@@ -474,6 +476,7 @@ fn chained_is_integer_then_is_ge_equivalence() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     // 15 is an integer >= 10 -> 1.

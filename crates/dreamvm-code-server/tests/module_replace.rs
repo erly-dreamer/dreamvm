@@ -60,6 +60,7 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<Mod
         }],
         instructions: vec![],
         label_offsets: HashMap::new(),
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     });
     let repr = Arc::new(ModuleRepr {
         name: atom,
@@ -71,6 +72,7 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<Mod
         literals: vec![],
         line_table: None,
         attributes: None,
+        compile_info: None,
         md5: [0u8; 16],
     });
     (dm, repr)

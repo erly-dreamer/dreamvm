@@ -307,6 +307,7 @@ fn is_eq_exact_with_y_reg_operand_deopts() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -359,6 +360,7 @@ fn is_integer_with_y_reg_src_deopts() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -412,6 +414,7 @@ fn swap_with_y_reg_operand_deopts() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -464,6 +467,7 @@ fn is_atom_with_y_reg_src_deopts() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -517,6 +521,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             }],
             instructions: instrs,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
         match compiler.compile_function(&module, func_atom, 1) {
@@ -558,6 +563,7 @@ fn is_ge_and_is_lt_with_y_reg_operand_deopt() {
             }],
             instructions: instrs,
             label_offsets,
+            metadata: ::dreamvm_ir::ModuleMetadata::default(),
         };
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
         match compiler.compile_function(&module, func_atom, 1) {
@@ -615,6 +621,7 @@ fn y_reg_deopt_routes_to_interpreter_only() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     let mut cache = JitCache::new();
@@ -785,6 +792,7 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     let args = [
@@ -911,6 +919,7 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
         }],
         instructions: instrs,
         label_offsets,
+        metadata: ::dreamvm_ir::ModuleMetadata::default(),
     };
 
     let args = [Term(Repr::Int(1))];
