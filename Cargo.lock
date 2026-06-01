@@ -696,6 +696,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

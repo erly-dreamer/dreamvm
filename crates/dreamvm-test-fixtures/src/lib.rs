@@ -62,6 +62,9 @@ static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
+// v0.5 Phase 1 (task #70) driver: exercises the prim_file:* +
+// erl_prim_loader:read_file/1 BIFs from interpreted Erlang.
+static FILE_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/file_bif_test.beam");
 static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
@@ -276,6 +279,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "compare" => COMPARE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "factorial" => FACTORIAL_BEAM,
+        "file_bif_test" => FILE_BIF_TEST_BEAM,
         "gc_stress" => GC_STRESS_BEAM,
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,
@@ -408,6 +412,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_basic_test",
         "exceptions",
         "factorial",
+        "file_bif_test",
         "float_arith",
         "fun_call_test",
         "function_clause_test",

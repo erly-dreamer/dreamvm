@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "28.3"
-generated_at = "2026-05-29T21:57:56Z"
-git_commit   = "7fd576fc3e50c441a379da8b1d5673c719df5f07"
+generated_at = "2026-06-01T04:27:08Z"
+git_commit   = "652876027f34ac7ea1467e66de2a87d2d5ac7191"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -29,6 +29,7 @@ dreamvm_app_master = "787b691ceb5263d9710d5df163d564861a067746f7c5d4c8fe94d98f71
 ets_basic_test = "a7e6b619ccad8dcfca5e10ce3403c85daec8ffb00f8e40787377966f2dfb0bc4"
 exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
+file_bif_test = "aa5a25def7b6db46992308a169233e441fc0ea6479657a6802f0980dae838859"
 float_arith = "4cb9239cbd888dc4af013fde84e7ca3abbfed4149f134bb6762b6d4932f24202"
 fun_call_test = "e8e8ec9bb56d3960c1ce61096f1c599efd3f551f129e6f7d545941fc616af85c"
 function_clause_test = "220d6a77d9152fa669794801c64667166b3ddb796c78bd556111bc894c4bb5c5"

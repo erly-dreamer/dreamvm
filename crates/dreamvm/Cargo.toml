@@ -32,6 +32,7 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

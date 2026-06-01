@@ -1448,6 +1448,139 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Phase 1 DoD: prim_file:* + erl_prim_loader:read_file/1 reachable from
+    // interpreted Erlang, returning OTP-shape reply terms against real
+    // on-disk fixtures.
+    //
+    // The driver fixture `file_bif_test` calls each BIF directly and returns
+    // the reply term verbatim, so the Rust side asserts on the actual
+    // BEAM-level shape application_controller:prim_consult would see when it
+    // does the `case erl_prim_loader:read_file(F) of {ok, B} -> ...` step.
+    //
+    // OTP citations:
+    //   prim_file:read_file/1      -- erts/preloaded/src/prim_file.erl:564
+    //   erl_prim_loader:read_file  -- erts/preloaded/src/erl_prim_loader.erl:298
+    //   application_controller     -- lib/kernel/src/application_controller.erl:1533
+    // -----------------------------------------------------------------------
+
+    /// Stage a `.app` file under a fresh tempdir and return its path.
+    fn write_demo_app_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("demo.app");
+        std::fs::write(
+            &path,
+            b"{application, demo, [\
+                {description, \"phase 1 file_bif_test fixture\"}, \
+                {vsn, \"0.1.0\"}, \
+                {modules, []}, \
+                {applications, [kernel, stdlib]} \
+              ]}.\n",
+        )
+        .expect("staging the demo .app file");
+        path
+    }
+
+    /// Build a binary Term carrying a filesystem path.
+    fn path_arg(p: &std::path::Path) -> Term {
+        Term(dreamvm_term::Repr::Binary(
+            p.as_os_str().as_encoded_bytes().to_vec(),
+        ))
+    }
+
+    fn build_file_bif_vm() -> Vm {
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("file_bif_test"))
+            .expect("file_bif_test.beam must load");
+        vm
+    }
+
+    #[test]
+    fn phase1_prim_file_read_file_returns_ok_binary_for_real_dot_app() {
+        // The Phase 1 boot-path read: `prim_file:read_file/1` against a real
+        // `.app` file on disk. Drives the equivalent of
+        // `prim_consult/1`'s first step from interpreted Erlang and verifies
+        // the reply term is `{ok, <binary containing 'application'>}`.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let app_path = write_demo_app_file(&dir);
+
+        let vm = build_file_bif_vm();
+        let result = vm
+            .run_scheduled("file_bif_test", "read", &[path_arg(&app_path)])
+            .expect("file_bif_test:read/1 must complete without error");
+
+        // Expect `{ok, Bin}` where Bin includes "application" so we know the
+        // BIF returned the actual file bytes (not a placeholder / empty
+        // binary).
+        let dreamvm_term::Repr::Tuple(elems) = &result.0 else {
+            panic!("expected {{ok, Bin}} tuple, got {result:?}");
+        };
+        assert_eq!(elems.len(), 2);
+        let dreamvm_term::Repr::Atom(tag) = &elems[0].0 else {
+            panic!("expected `ok` atom tag, got {:?}", elems[0]);
+        };
+        assert_eq!(tag.atom().as_str(), "ok");
+        let dreamvm_term::Repr::Binary(bytes) = &elems[1].0 else {
+            panic!("expected binary payload, got {:?}", elems[1]);
+        };
+        assert!(
+            std::str::from_utf8(bytes)
+                .map(|s| s.contains("application") && s.contains("demo"))
+                .unwrap_or(false),
+            "binary should be the .app file contents, got {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+
+    #[test]
+    fn phase1_erl_prim_loader_read_file_collapses_failure_to_bare_error() {
+        // Phase 1 DoD half 2: erl_prim_loader:read_file/1 is the actual
+        // entry point application_controller:prim_consult calls. Its
+        // gen_server contract is `{ok, Bin} | error` (no posix-tuple
+        // shape); verify the bare-atom collapse holds end-to-end from
+        // interpreted bytecode.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let missing = dir.path().join("no_such.app");
+
+        let vm = build_file_bif_vm();
+        let result = vm
+            .run_scheduled("file_bif_test", "loader_read", &[path_arg(&missing)])
+            .expect("file_bif_test:loader_read/1 must complete without error");
+
+        let dreamvm_term::Repr::Atom(tag) = &result.0 else {
+            panic!("expected bare `error` atom, got {result:?}");
+        };
+        assert_eq!(
+            tag.atom().as_str(),
+            "error",
+            "erl_prim_loader:read_file/1 must collapse posix failure to bare `error`"
+        );
+    }
+
+    #[test]
+    fn phase1_erl_prim_loader_read_file_ok_path_returns_ok_binary() {
+        // Counterpart to the bare-`error` test: the happy path must reach
+        // `{ok, Bin}` so the tuple-matching arm in
+        // application_controller:prim_consult/1 fires (which is what
+        // makes application:load proceed beyond the read).
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let app_path = write_demo_app_file(&dir);
+
+        let vm = build_file_bif_vm();
+        let result = vm
+            .run_scheduled("file_bif_test", "loader_read", &[path_arg(&app_path)])
+            .expect("file_bif_test:loader_read/1 must complete without error");
+
+        let dreamvm_term::Repr::Tuple(elems) = &result.0 else {
+            panic!("expected {{ok, Bin}} tuple, got {result:?}");
+        };
+        assert_eq!(elems.len(), 2);
+        let dreamvm_term::Repr::Atom(tag) = &elems[0].0 else {
+            panic!("expected `ok` atom tag, got {:?}", elems[0]);
+        };
+        assert_eq!(tag.atom().as_str(), "ok");
+        assert!(matches!(elems[1].0, dreamvm_term::Repr::Binary(_)));
+    }
+
+    // -----------------------------------------------------------------------
     // A5 fix-pass: EtsBifTable wired at Vm level
     //
     // Run ets_basic_test:run/0 via Vm::run_scheduled.  The fixture calls
