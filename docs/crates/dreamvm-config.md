@@ -111,6 +111,18 @@ remain supported for OTP-release compatibility and are parsed here too.
   static-seed pattern; the BEAM analogue of `-kernel sync_nodes_optional`. B2
   carries the list forward; the daemon does the dialing via
   `DreamNode::dial_seeds`.
+- `[boot] controller` (v0.5 Phase 2, ADR 0011): which application-controller
+  path drives node boot, parsed into `VmConfig::boot.controller` as a
+  `BootController` (`Otp` -- the BEAM-faithful default, runs OTP's real
+  `application_controller`/`init` via the `.boot`-script executor in
+  `dreamvm-code-server::boot.rs`; `Rust` -- runs `dreamvm-application`'s native
+  controller, the pure-Rust single-binary substrate). File-only (a
+  deployment-time decision, no CLI/env rung). The string is validated at
+  `DreamToml::parse` (an unrecognised value is `BadBootController`, never a
+  silent fall-back). Default `"otp"`. The daemon threads the resolved value
+  through into the boot path; the OTP-interp wiring itself is gated by the
+  `otp-interp-boot` Cargo feature on `dreamvm-sched`, so the pure-Rust
+  single-binary build can compile it out.
 - The env BIF surface and its differential oracle coverage live with B1 (see
   the reconciliation note above) -- B2 owns ingestion, not the get/set BIFs.
 
@@ -204,6 +216,10 @@ code-server resolver and `dreamvm_logging::configure`.
       harness test, which exercises B1's real read path.
 - [x] `dream.toml` vs `sys.config` distinction documented for users (the
       "What this crate is" footgun note + crate-level rustdoc).
+- [x] `[boot] controller = "otp" | "rust"` (v0.5 Phase 2, ADR 0011) parsed into
+      `VmConfig::boot.controller` (`BootController`, defaults to `Otp`).
+      Validated eagerly at `DreamToml::parse` (`BadBootController` on an
+      unknown value); resolve is file-only (no CLI/env rung). Unit-tested.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers,
       verify-fixtures).
 - [x] Scope doc flipped to `Status: ready`; ADR-0005 release-readiness walk
