@@ -277,22 +277,19 @@ Carried from plan.md; off the v0.5 boot critical path.
   macro emit the registry entry inline. Tooling refactor that gets
   more attractive as the BIF count grows; not urgent at v0.5.
 
-- **`erlang.beam` from OTP 28 cannot be IR-lowered** (uses
-  `bs_get_binary2`, an older binary-match opcode the DREAM lowerer
-  doesn't handle; modern OTP modules emit `bs_match` instead, which
-  IS supported). For v0.5 this is fine: every `erlang:*` BIF DREAM
-  needs is a native BIF that short-circuits before the autoload
-  would have run, and the few `erlang.erl` Erlang-body wrappers
-  (spawn_opt/2, etc.) we have native equivalents for. Trigger to
-  fix: Phase 4 / Elixir boot hits an `erlang.erl` wrapper we
-  haven't implemented natively, OR the `bs_get_binary2` opcode set
-  surfaces in another module on the boot critical path. Pinned by
-  the smoke test at `crates/dreamvm/tests/phase3_otp_module_loadability.
-  rs` (the smoke test fails loudly if erlang.beam suddenly starts
-  loading or fails with a different reason). The full fix is the
-  pre-OTP-26 binary-match opcode family
-  (`bs_get_binary2`/`bs_get_integer2`/`bs_skip_bits2`); the new
-  `bs_match` family already lands them in combined form.
+- **`prim_file.beam` from OTP 28 cannot be IR-lowered** because of the
+  `nif_start` opcode (a no-op marker for NIF stubs). DREAM does not
+  load NIFs and `prim_file:*` is implemented as native BIFs, so the
+  module body never runs anyway -- this is a regression net rather
+  than a boot blocker. `peer.beam` and `erlang.beam` are no longer
+  affected: `bs_get_binary2` + `bs_init_writable` landed in iter 17b
+  and `bs_skip_bits2` landed in iter 20. **Trigger to fix:** any
+  module on the boot critical path that emits `nif_start` and whose
+  body DREAM needs to execute. The lowering arm is trivial (a no-op
+  opcode); the work is mostly the IR variant + dispatch arm
+  scaffolding. Pinned by the smoke test at
+  `crates/dreamvm/tests/phase3_otp_module_loadability.rs` (the
+  `KnownGap("nif_start")` entry).
 
 ## Per-crate deferrals (survey pointers; detail in each scope doc)
 
