@@ -136,6 +136,7 @@ static FUN_CALL_TEST_BEAM: &[u8] = include_bytes!("../fixtures/fun_call_test.bea
 static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/foldl_closure_env_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
+static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold_throw_probe.beam");
 static SELECT_ARITY_TEST_BEAM: &[u8] = include_bytes!("../fixtures/select_arity_test.beam");
 static TRIM_TEST_BEAM: &[u8] = include_bytes!("../fixtures/trim_test.beam");
 static TRY_CATCH_TEST_BEAM: &[u8] = include_bytes!("../fixtures/try_catch_test.beam");
@@ -331,6 +332,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.4 A1d receive-marker opcode-coverage fixture.
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
+        "maps_fold_throw_probe" => MAPS_FOLD_THROW_PROBE_BEAM,
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // BigInt ETF-literal loader coverage.
@@ -457,6 +459,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "jump_test",
         "logger_calls",
         "map_ops_test",
+        "maps_fold_throw_probe",
         "otp/application",
         "otp/code",
         "otp/error_logger",
@@ -672,6 +675,7 @@ mod tests {
             "guards",
             "jump_test",
             "map_ops_test",
+            "maps_fold_throw_probe",
             "recv_marker_test",
             "ring",
             "select_arity_test",

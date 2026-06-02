@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "28.3"
-generated_at = "2026-06-02T14:03:06Z"
-git_commit   = "d843ec96ce72caa59159c6feff77914107530652"
+generated_at = "2026-06-02T15:24:11Z"
+git_commit   = "f66eb429010d546e9dffe90a77d33bccb8bb45b5"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -56,6 +56,7 @@ guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 logger_calls = "c73d6a0eae8fe41d861abca97b93ba54377961e15947ee7e80cf88ef98531c22"
 map_ops_test = "fc98a2306dc580545ff68168bd6f813b848863dc9997839e42794a340f8b58bb"
+maps_fold_throw_probe = "810b306608ed4157765dcd6c808f70e8947d2d12285a26ec78afb7567e33a7de"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 select_arity_test = "761991ac806c14805fef8a977ff4faa722d0f34e257afd6746b81233a78cc6c9"

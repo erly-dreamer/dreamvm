@@ -123,28 +123,32 @@ scope-doc updates.
   installed at daemon/test startup. Phase 4 follow-up test
   `phase4_user_handler_fires_on_log_call` green.
 
-- **`maps:fold/3` HO intercept is `apply_fun`-bound -- removal
-  blocked on the substrate fix.** `erts_internal:map_next/3` is
-  native (in `dreamvm-bif-maps::erts_internal`); `maps.beam`'s
-  user-module body of `fold/3` can iterate through it with
-  `Fun(K, V, Acc)` going via the regular `CallFun` path (no
-  `apply_fun` barrier). Dropping the intercept regressed
-  `c4_supervisor_max_restarts_exceeded` /
-  `g1d_supervisor_restart_end_to_end` (`restart_timeout`).
-  **Profile finding:** the regression is NOT a simple
-  reduction-budget gap -- bumping the driver poll count from 50
-  to 5000 (100x) still times out. The supervisor's restart loop
-  genuinely fails to converge on the maps.beam fold path. The
-  most likely culprit is the throw-out-of-fold pattern in
-  `supervisor:find_child_by_pid/2` (which calls
-  `maps:fold(Fun, error, Db) catch throw:Child -> ...`); the
-  fold body throws to unwind out of the iteration on a match,
-  and the interaction of that throw with the multi-frame
-  unwinding through `maps.beam` (fold_1 -> fold -> caller) is
-  the suspected wedge. **Decision:** keep the intercept until
-  the `apply_fun trap+resume` substrate (entry above) lands --
-  that work eliminates the apply_fun limitation and lets the
-  intercept be dropped without regressing the supervisor path.
+- **`maps:fold/3` HO intercept removal exposes a different
+  failure mode -- NOT the throw-out-of-fold hypothesis.** The
+  prior session's hypothesis (throw-out-of-fold through
+  `supervisor:find_child_by_pid/2` was the wedge) was tested with
+  the standalone fixture at
+  `crates/dreamvm-test-fixtures/sources/maps_fold_throw_probe.erl`
+  + integration test at `crates/dreamvm/tests/maps_fold_throw_probe.rs`.
+  With maps.beam preloaded and the intercept DROPPED, the probe
+  returns `{found, b, 2}` correctly. **Throw-out-of-fold works.**
+  The supervisor regression with the intercept dropped now
+  presents as:
+  `Exit { value: { {undef, [{gen_server, terminate, 9, []},
+   {proc_lib, init_p_do_apply, 3, []}]},
+   {gen_server, call, [Pid, which_children, infinity]} }}`
+  -- a `gen_server:terminate/9` undef on the termination path. The
+  `terminate/9` clause exists in `lib/stdlib/src/gen_server.erl`
+  but is NOT exported. Some path is calling it externally
+  (`Module:Fun`) rather than internally. The intercept was masking
+  this. The wedge is in the gen_server termination / proc_lib
+  trampoline interaction with the maps.beam fold path, not the
+  throw mechanism. **Next step:** trace how `gen_server:terminate`
+  is reached (a hot reload? an autoload after the fold? a different
+  gen_server.beam between intercept-on and intercept-off?). Could
+  be a real bug or a fixture mismatch. **Keep the intercept until
+  this is diagnosed** -- the new failure mode is more specific and
+  may yield a real fix.
 
 ## Performance gaps (wait for profile / Z4 budget miss)
 
