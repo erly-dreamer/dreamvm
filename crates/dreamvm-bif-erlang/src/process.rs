@@ -2100,9 +2100,7 @@ fn bif_function_exported(
     // after a module has been autoloaded (e.g. `logger_server` checking
     // `erlang:function_exported(logger_std_h, log, 2)` after the module's
     // `adding_handler/1` ran successfully).
-    let mod_str = module_name.atom().as_str();
-    let fun_str = function_name.atom().as_str();
-    if crate::export_registry::is_exported(mod_str, fun_str, arity) {
+    if crate::export_registry::is_exported(module_name.atom(), function_name.atom(), arity) {
         return Ok(cached_atom!("true"));
     }
 

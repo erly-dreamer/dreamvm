@@ -43,22 +43,6 @@ Each is a "OTP returns X, DREAM returns Y" gap. A reasonable
 `.beam` file from real OTP code would observe the divergence.
 Bounded = single chunk of work, no substrate prerequisites.
 
-- **`error_logger:*` shims bypass the OTP handler chain.** Logger
-  option (a) routed `logger:*` through the real handler chain via
-  `dream_log_handler`, but the `error_logger:*_report/{1,2}`,
-  `*_msg/{1,2}`, and `format/2` shims in `dreamvm-logging::bifs`
-  still emit directly to `backend::emit`. The comment marks this
-  as "legacy SASL shims for completeness / backwards compat in
-  non-OTP-path test environments," but OTP maps `error_logger`
-  calls to `logger` internally, so user handlers (e.g. Phoenix's
-  `LoggerJSON`) DO see `error_logger`-routed crash reports on real
-  OTP -- DREAM's behaviour diverges. `gen_server` / `supervisor`
-  crash and progress reports take this path. **Fix:** drop the
-  shims; let `error_logger.beam`'s user-module body run (it's a
-  thin wrapper that calls `logger:log/3`). Same shape as logger
-  option (a). Bounded once that pattern is established.
-
-
 ## BEAM-compat bugs (substantial substrate)
 
 Each is a real architecture chunk -- not blocked, just substantial.
