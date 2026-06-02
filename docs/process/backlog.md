@@ -72,20 +72,6 @@ scope-doc updates.
   preemption safe inside HO BIFs because the BIF's iteration
   state is the saved continuation.
 
-- **`raise_exception` y_stack restore is data-lossy across an
-  inner-catch shrink.** OTP's E-pointer model preserves Y-slot
-  contents above the live E (reclaim is not deletion). DREAM's
-  `Vec<Term>` y_stack truncates on `deallocate`, so when an inner
-  catch's handler shrinks below an outer catch's recorded depth
-  and re-raises, the outer catch's pre-shrink slot contents are
-  physically gone. Iter 5's defensive fix EXPANDS y_stack back
-  to the outer catch's depth padded with NIL -- handlers reading
-  pre-catch Y values on the cross-shrink path see NIL. **Fix:**
-  refactor y_stack to a `Vec`-backed buffer with a separate
-  `y_top` watermark; `deallocate` moves the watermark and
-  preserves data above; `op_catch` records the watermark, not
-  the Vec len; `raise_exception` restores the watermark.
-
 - **`bs_get_integer2` Unaligned deferral.** Non-byte-aligned
   binary inputs raise `UnsupportedInstruction` rather than
   failing the match. Real Erlang code using bit-syntax on

@@ -21,18 +21,18 @@ pub struct CatchFrame {
     /// stack when an exception is raised inside a callee that was entered
     /// after the `try`/`catch` frame was pushed.
     pub stack_depth: u32,
-    /// Process Y-stack depth at the `try` entry.
+    /// Y-stack watermark (`y_top`) at the `try` / `catch` entry.
     ///
-    /// When an exception is raised from inside a callee that grew the Y-stack
-    /// (via `Allocate`) after the `try` frame was pushed, the unwind must also
-    /// truncate `y_stack` back to this depth. Without this snapshot, the callee's
-    /// Y-frame slots are left alive on the stack after the unwind, corrupting
-    /// subsequent Y-register accesses in the handler body.
+    /// `raise_exception` restores `ProcessImpl::y_top` to this value when
+    /// unwinding to this frame.  The physical `y_stack` buffer is NOT
+    /// truncated: slots above the restored watermark are *latent*, preserving
+    /// data from the pre-catch frame so that a subsequent (outer) catch can
+    /// see the original values.
     ///
-    /// OTP mirrors this via its stack pointer (E) unwinding in
+    /// OTP mirrors this via E-pointer semantics in
     /// `erts/emulator/beam/beam_common.c:468-558` (`handle_error`): the C BEAM
-    /// restores E to the continuation pointer's frame base, discarding all
-    /// Y-register slots pushed inside the catch body.
+    /// moves E back to the frame base without zeroing memory above it, so data
+    /// above E is latent and accessible again once E moves back up.
     pub y_stack_depth: u32,
     /// Process heap top at the `try` entry, used to recover heap
     /// allocations made for binary terms inside the `try` body.

@@ -828,7 +828,25 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// `docs/crates/dreamvm-interp.md`.
     pub x_regs: Vec<Term>,
     /// Y-register stack (stack-frame locals; Allocate pushes, Deallocate pops).
+    ///
+    /// `y_stack.len() >= y_top` always. Slots in `y_stack[y_top..]` are
+    /// *latent*: they hold data preserved across an inner-catch shrink.
+    /// Only `y_stack[..y_top]` is logically live; only that range is
+    /// indexed by the Y(idx) read/write paths.
     pub y_stack: Vec<Term>,
+    /// Logical Y-stack depth (the watermark).
+    ///
+    /// Invariant: `y_stack.len() >= y_top` at all times.
+    ///
+    /// `Allocate` increments `y_top` (and grows `y_stack` if needed).
+    /// `Deallocate` / `Trim` / `raise_exception` decrement `y_top` but
+    /// never truncate `y_stack`, so data above the watermark is preserved
+    /// for outer-catch restoration.  Y(idx) reads/writes are bounds-checked
+    /// against `y_top`, not `y_stack.len()`.
+    ///
+    /// OTP analogue: BEAM's E-pointer advances on Deallocate without
+    /// freeing the memory above it; DREAM's `y_top` watermark mirrors that.
+    pub y_top: usize,
     /// Call-return stack. Pushed on `Call`; popped on `Return`.
     pub call_stack: Vec<ReturnFrame>,
     /// Reduction counter.
@@ -1249,6 +1267,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
     // `c_p->stop = c_p->hend - CP_SIZE; c_p->catches = 0` stack discard).
     process.call_stack.clear();
     process.y_stack.clear();
+    process.y_top = 0;
     process.catch_stack.clear();
     process.module_catch_stack.clear();
 
@@ -3387,6 +3406,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Self {
             x_regs: (0..X_REG_COUNT).map(|_| Term(Repr::Nil)).collect(),
             y_stack: Vec::new(),
+            y_top: 0,
             call_stack: Vec::new(),
             catch_stack: Vec::new(),
             module_catch_stack: Vec::new(),
@@ -3816,7 +3836,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // pattern below; kept local so the regular path stays untouched).
             let saved_ip = self.ip;
             let saved_call_stack_len = self.call_stack.len();
-            let saved_y_stack_len = self.y_stack.len();
+            let saved_y_top = self.y_top;
             self.ip = entry_ip;
             self.call_stack.push(ReturnFrame {
                 return_ip: APPLY_FUN_RETURN_SENTINEL,
@@ -3868,7 +3888,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             self.ip = saved_ip;
             self.call_stack.truncate(saved_call_stack_len);
-            self.y_stack.truncate(saved_y_stack_len);
+            self.y_top = saved_y_top;
             return result.map_err(|err| match err {
                 InterpError::Exception(exc) => exc,
                 other => {
@@ -3978,7 +3998,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // Save and reset interpreter state for the recursive call.
         let saved_ip = self.ip;
         let saved_call_stack_len = self.call_stack.len();
-        let saved_y_stack_len = self.y_stack.len();
+        let saved_y_top = self.y_top;
         self.ip = entry_ip;
 
         // Push the apply_fun return-stack barrier so that the inner
@@ -4101,9 +4121,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
 
         // Restore interpreter state after the recursive call.
+        // Restore y_top (the watermark) without truncating y_stack, so any
+        // data preserved by inner-catch frames stays latent in the buffer.
         self.ip = saved_ip;
         self.call_stack.truncate(saved_call_stack_len);
-        self.y_stack.truncate(saved_y_stack_len);
+        self.y_top = saved_y_top;
 
         result.map_err(|interp_err| match interp_err {
             InterpError::Exception(exc) => exc,
@@ -7459,9 +7481,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // root-set pruning: only X[0..live] need to be traced after
         // the allocation point. The field is carried in the IR so the
         // v0.2 GC integration can read it without an IR change.
-        for _ in 0..*stack_need {
-            self.process.y_stack.push(Term(Repr::Nil));
+        let need = *stack_need as usize;
+        let new_top = self.process.y_top + need;
+        // Slots in [y_top..new_top] become live; OTP's Allocate gives
+        // fresh (undefined) stack slots -- DREAM initialises them to Nil.
+        // Any existing latent data in the buffer above the old watermark
+        // is overwritten: Allocate always starts a new logical frame.
+        if self.process.y_stack.len() < new_top {
+            self.process.y_stack.resize(new_top, Term(Repr::Nil));
+        } else {
+            // Buffer is large enough (latent slots); reset the newly-live
+            // range to Nil to match OTP's "clean frame" guarantee.
+            for slot in &mut self.process.y_stack[self.process.y_top..new_top] {
+                *slot = Term(Repr::Nil);
+            }
         }
+        self.process.y_top = new_top;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -7474,8 +7509,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let new_len = self.process.y_stack.len().saturating_sub(*n as usize);
-        self.process.y_stack.truncate(new_len);
+        // Move the watermark down; do NOT truncate y_stack so latent data
+        // above y_top is preserved for outer-catch restoration.
+        self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -8171,11 +8207,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let stack_len = self.process.y_stack.len();
+        let y_top = self.process.y_top;
         for &idx in regs {
             let idx = idx as usize;
-            if idx < stack_len {
-                self.process.y_stack[stack_len - 1 - idx] = dreamvm_term::Term(Repr::Nil);
+            if idx < y_top {
+                self.process.y_stack[y_top - 1 - idx] = dreamvm_term::Term(Repr::Nil);
             }
             // Out-of-range: ignore; the slot was never allocated.
         }
@@ -8644,20 +8680,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_trim(&mut self, words: &u16, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let words = *words as usize;
-        let len = self.process.y_stack.len();
-        if words <= len {
-            // BEAM `trim N M`: advances E by N, removing Y(0)..Y(N-1) and
-            // renumbering old Y(N)..Y(N+M-1) as the new Y(0)..Y(M-1).
-            //
-            // In DREAM's Vec layout Y(idx) = y_stack[len-1-idx]:
-            //   Y(0) = y_stack[len-1]   (last element = top of stack)
-            //   Y(N-1) = y_stack[len-N]
-            //
-            // So Y(0)..Y(N-1) are the last `N` elements. Truncating
-            // the Vec to `len - N` removes them, leaving old Y(N..)
-            // re-indexed as the new Y(0..) as BEAM requires.
-            self.process.y_stack.truncate(len - words);
-        }
+        // BEAM `trim N M`: advances E by N, removing Y(0)..Y(N-1) and
+        // renumbering old Y(N)..Y(N+M-1) as the new Y(0)..Y(M-1).
+        //
+        // In DREAM's Vec layout Y(idx) = y_stack[y_top-1-idx]:
+        //   Y(0) = y_stack[y_top-1]   (top-of-stack)
+        //   Y(N-1) = y_stack[y_top-N]
+        //
+        // Decrementing y_top by N makes Y(0)..Y(N-1) inaccessible,
+        // leaving old Y(N..) re-indexed as new Y(0..) as BEAM requires.
+        // Do NOT truncate y_stack: latent data above y_top is preserved
+        // so outer-catch frames can still see it.
+        self.process.y_top = self.process.y_top.saturating_sub(words);
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -8908,7 +8942,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let y_idx = *y as usize;
         let stack_depth = self.process.call_stack.len() as u32;
-        let y_stack_depth = self.process.y_stack.len() as u32;
+        // Record y_top (the watermark), not y_stack.len(), so raise_exception
+        // restores the logical depth rather than the physical buffer length.
+        let y_stack_depth = self.process.y_top as u32;
         self.process.catch_stack.push(dreamvm_error::CatchFrame {
             label: fail.0,
             stack_depth,
@@ -8922,9 +8958,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .push(Arc::clone(&self.cur_module));
         // Store the label number in Y[y] as a sentinel (matches OTP's
         // "Y = Fail" which stores the handler address in the stack slot).
-        let stack_len = self.process.y_stack.len();
-        if y_idx < stack_len {
-            self.process.y_stack[stack_len - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
+        let y_top = self.process.y_top;
+        if y_idx < y_top {
+            self.process.y_stack[y_top - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -8954,9 +8990,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.catch_stack.pop();
         self.process.module_catch_stack.pop();
         let y_idx = *y as usize;
-        let stack_len = self.process.y_stack.len();
-        if y_idx < stack_len {
-            self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+        let y_top = self.process.y_top;
+        if y_idx < y_top {
+            self.process.y_stack[y_top - 1 - y_idx] = Term(Repr::Nil);
         }
         // Check if we are on the exception path (X[0] == NON_VALUE).
         if self.process.x_regs[0].is_non_value() {
@@ -9021,7 +9057,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let y_idx = *y as usize;
         let stack_depth = self.process.call_stack.len() as u32;
-        let y_stack_depth = self.process.y_stack.len() as u32;
+        // Record y_top (the watermark), not y_stack.len().
+        let y_stack_depth = self.process.y_top as u32;
         self.process.catch_stack.push(dreamvm_error::CatchFrame {
             label: fail.0,
             stack_depth,
@@ -9032,9 +9069,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process
             .module_catch_stack
             .push(Arc::clone(&self.cur_module));
-        let stack_len = self.process.y_stack.len();
-        if y_idx < stack_len {
-            self.process.y_stack[stack_len - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
+        let y_top = self.process.y_top;
+        if y_idx < y_top {
+            self.process.y_stack[y_top - 1 - y_idx] = dreamvm_term::Term::from(fail.0 as i64);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -9055,9 +9092,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.catch_stack.pop();
         self.process.module_catch_stack.pop();
         let y_idx = *y as usize;
-        let stack_len = self.process.y_stack.len();
-        if y_idx < stack_len {
-            self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+        let y_top = self.process.y_top;
+        if y_idx < y_top {
+            self.process.y_stack[y_top - 1 - y_idx] = Term(Repr::Nil);
         }
         // Move class atom from X[3] to X[0].
         // OTP try_case: x(0) = x(3);
@@ -9079,9 +9116,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.catch_stack.pop();
         self.process.module_catch_stack.pop();
         let y_idx = *y as usize;
-        let stack_len = self.process.y_stack.len();
-        if y_idx < stack_len {
-            self.process.y_stack[stack_len - 1 - y_idx] = Term(Repr::Nil);
+        let y_top = self.process.y_top;
+        if y_idx < y_top {
+            self.process.y_stack[y_top - 1 - y_idx] = Term(Repr::Nil);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -9190,10 +9227,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.x_regs[*idx as usize] = fun_term;
             }
             Register::Y(idx) => {
-                let stack_len = self.process.y_stack.len();
+                let y_top = self.process.y_top;
                 let pos = *idx as usize;
-                if pos < stack_len {
-                    self.process.y_stack[stack_len - 1 - pos] = fun_term;
+                if pos < y_top {
+                    self.process.y_stack[y_top - 1 - pos] = fun_term;
                 }
             }
         }
@@ -9729,12 +9766,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Deallocate Y-slots before the tail call. Native BIFs return
         // inline (no callee frame uses the deallocated slots) and the
         // user-module branch tail-jumps into the callee, which expects
-        // the caller's frame already popped.
+        // the caller's frame already popped.  Move the watermark down;
+        // do NOT truncate y_stack so latent data is preserved.
         let dealloc_n = *dealloc as usize;
-        let stack_len = self.process.y_stack.len();
-        if dealloc_n <= stack_len {
-            self.process.y_stack.truncate(stack_len - dealloc_n);
-        }
+        self.process.y_top = self.process.y_top.saturating_sub(dealloc_n);
         // BEAM-faithful precedence (Phase 0, task #71): native BIF wins
         // over an auto-loaded `.beam` body (whose body is an
         // `erlang:nif_error(undef)` stub for C-BIF declarations). Check
@@ -10851,10 +10886,10 @@ fn eval_operand<P: SchedulingPolicy>(
             }
         }
         Operand::Register(reg @ Register::Y(idx)) => {
-            let stack_len = process.y_stack.len();
+            let y_top = process.y_top;
             let idx = *idx as usize;
-            if idx < stack_len {
-                Ok(process.y_stack[stack_len - 1 - idx].clone())
+            if idx < y_top {
+                Ok(process.y_stack[y_top - 1 - idx].clone())
             } else {
                 Err(InterpError::RegisterOutOfBounds { reg: *reg })
             }
@@ -10889,13 +10924,13 @@ fn store_register<P: SchedulingPolicy>(
         }
         Register::Y(idx) => {
             let idx = idx as usize;
-            let stack_len = process.y_stack.len();
-            if idx >= stack_len {
+            let y_top = process.y_top;
+            if idx >= y_top {
                 return Err(InterpError::RegisterOutOfBounds {
                     reg: Register::Y(idx as u16),
                 });
             }
-            process.y_stack[stack_len - 1 - idx] = v;
+            process.y_stack[y_top - 1 - idx] = v;
             Ok(())
         }
     }
@@ -11292,38 +11327,24 @@ fn raise_exception<P: SchedulingPolicy>(
         if process.call_stack.len() > target_depth {
             process.call_stack.truncate(target_depth);
         }
-        // Unwind the Y-register stack to the depth at the catch/try entry.
+        // Restore the Y-register watermark to the depth recorded at the
+        // catch/try entry.
         //
-        // When an exception is raised from inside a callee that allocated a
-        // Y-frame (via Allocate) after the catch/try frame was pushed, the
-        // callee's Y slots remain live on the stack. Without truncating here,
-        // subsequent Y-register accesses in the handler body see the wrong
-        // frame. Mirrors OTP beam_common.c:468-558 `handle_error` E-pointer
-        // restoration that discards inner Y slots on unwind.
+        // OTP beam_common.c:468-558 (`handle_error`) restores the E pointer
+        // to the frame base of the catch entry, discarding inner Allocate
+        // frames without clearing their memory -- data above E is latent and
+        // accessible again if E moves back up (e.g. a second raise that
+        // reaches an outer catch frame).
         //
-        // The Y stack is RESIZED to the catch's recorded depth, not just
-        // truncated downward. When an INNER catch fires first and its handler
-        // calls `exit/1` (or deallocates) before the OUTER catch unwinds,
-        // y_stack can shrink BELOW the outer catch's recorded depth. OTP's E
-        // pointer keeps the buffer; DREAM's Vec model loses the data, but the
-        // handler's Y indices still need to be in range, so padding with NIL
-        // keeps the catch_end / move ops from tripping `RegisterOutOfBounds`.
-        // The contents of the padded slots are not the original values --
-        // those are gone from this representation -- so handlers that read
-        // pre-catch Y slots may see NIL. For typical "Other -> exit(...)"
-        // catch-all clauses (the case that surfaced this on the Phase 5
-        // Phoenix boot, `dreamvm_app_master:master_init/5`), this is enough
-        // to let the handler form a meaningful error reply instead of
-        // crashing the VM. A faithful preservation of pre-catch Y values
-        // across intermediate-catch shrinkage requires the logical-size
-        // refactor noted in `docs/process/backlog.md` *Known bugs (latent)*.
+        // DREAM mirrors this by restoring y_top (the watermark) rather than
+        // truncating y_stack.  If y_stack is physically shorter than
+        // y_target (should not happen in well-formed bytecode, but defensive),
+        // grow it with Nil pads to keep the invariant y_stack.len() >= y_top.
         let y_target = frame.y_stack_depth as usize;
-        if process.y_stack.len() > y_target {
-            process.y_stack.truncate(y_target);
-        } else {
-            while process.y_stack.len() < y_target {
-                process.y_stack.push(Term(Repr::Nil));
-            }
+        process.y_top = y_target;
+        if process.y_stack.len() < y_target {
+            // Defensive: should not occur in correct bytecode.
+            process.y_stack.resize(y_target, Term(Repr::Nil));
         }
 
         // Set up exception registers per OTP beam_common.c:524-545.
@@ -12117,20 +12138,11 @@ mod tests {
         process.ip = 0;
         // Let it run; just check Y[0] was written.
         let _ = run(&mut process, &module, &bif_table, None);
-        // After Allocate pushes 1 slot and Move writes Y(0), the top of stack
-        // holds 7.
-        assert!(
-            process
-                .y_stack
-                .last()
-                .map(|t| t == &Term::from(7i64))
-                .unwrap_or(false)
-                || process
-                    .y_stack
-                    .first()
-                    .map(|t| t == &Term::from(7i64))
-                    .unwrap_or(false)
-        );
+        // After Allocate grows y_top by 1 and Move writes Y(0),
+        // the live slot at y_stack[y_top - 1] holds 7.
+        let y_top = process.y_top;
+        assert!(y_top >= 1, "y_top must be at least 1 after Allocate");
+        assert_eq!(process.y_stack[y_top - 1], Term::from(7i64));
     }
 
     // Allocate + Deallocate: stack grows and shrinks correctly
@@ -12150,7 +12162,130 @@ mod tests {
         process.x_regs[0] = Term::from(1i64);
         process.ip = 0;
         run(&mut process, &module, &bif_table, None).unwrap();
-        assert!(process.y_stack.is_empty());
+        // y_top must be zero (no logically live slots) after a balanced
+        // Allocate/Deallocate.  y_stack.len() may be non-zero (latent data).
+        assert_eq!(process.y_top, 0);
+    }
+
+    // Regression: y_stack watermark preserves Y-slots across inner-catch shrink.
+    //
+    // Scenario:
+    //   Outer catch at y_top=3.  Y(2) holds 42 (data, NOT the sentinel).
+    //   Inner catch also at y_top=3.
+    //   First raise fires the INNER handler; handler deallocates 2 slots
+    //   (y_top=1 -- below the outer catch's recorded depth of 3).
+    //   Second raise fires the OUTER handler; raise_exception restores y_top=3.
+    //   The outer handler reads Y(2) which should be 42, not NIL.
+    //
+    // Without the y_top watermark fix, Deallocate would truncate y_stack to
+    // length 1, discarding the data at y_stack[0] (Y(2) at depth 3).  The
+    // outer catch's defensive resize would then pad with NIL, and Y(2) = NIL.
+    #[test]
+    fn y_stack_watermark_preserves_slots_across_inner_catch_shrink() {
+        let _atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let error_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("error atom"));
+        let reason1 =
+            Term::atom(erly_symbols::Atom::from_utf8(b"inner_err").expect("inner_err atom"));
+        let reason2 =
+            Term::atom(erly_symbols::Atom::from_utf8(b"outer_err").expect("outer_err atom"));
+
+        // Instruction layout:
+        //  ip 0:  Allocate{3, 0}                    -- y_top = 3
+        //  ip 1:  Move{Literal(42), Y(2)}           -- y_stack[0] = 42 (data slot)
+        //  ip 2:  Catch{y:0, fail:Label(20)}        -- outer catch; Y(0) = sentinel
+        //  ip 3:  Catch{y:1, fail:Label(10)}        -- inner catch; Y(1) = sentinel
+        //  ip 4:  Move{Literal(error_atom), X(0)}
+        //  ip 5:  Move{Literal(reason1), X(1)}
+        //  ip 6:  Move{Literal(Nil), X(2)}
+        //  ip 7:  RawRaise                          -- inner catch fires
+        //  ip 8:  Return                            -- unreachable (keeps ip-sequence valid)
+        //  ip 9:  Label{10}                         -- inner handler entry
+        //  ip 10: TryCase{y:1}                      -- pops inner frame; X[0]=class
+        //  ip 11: Deallocate{2}                     -- y_top: 3->1; y_stack[0]=42 is latent above watermark
+        //  ip 12: Move{Literal(error_atom), X(0)}
+        //  ip 13: Move{Literal(reason2), X(1)}
+        //  ip 14: Move{Literal(Nil), X(2)}
+        //  ip 15: RawRaise                          -- outer catch fires; raise_exception restores y_top=3
+        //  ip 16: Return                            -- unreachable
+        //  ip 17: Label{20}                         -- outer handler entry
+        //  ip 18: TryCase{y:0}                      -- pops outer frame; X[0]=class
+        //  ip 19: Move{Register(Y(2)), X(0)}        -- load preserved 42 as return value
+        //  ip 20: Return
+        let module = minimal_module(vec![
+            // ip 0
+            Instruction::Allocate {
+                stack_need: 3,
+                live: 0,
+            },
+            // ip 1
+            Instruction::Move {
+                src: Operand::Literal(Term::from(42i64)),
+                dst: Register::Y(2),
+            },
+            // ip 2 -- outer catch (handler = label 20)
+            Instruction::Catch {
+                y: 0,
+                fail: Label(20),
+            },
+            // ip 3 -- inner catch (handler = label 10)
+            Instruction::Catch {
+                y: 1,
+                fail: Label(10),
+            },
+            // ip 4..7 -- raise inner exception
+            Instruction::Move {
+                src: Operand::Literal(error_atom.clone()),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(reason1.clone()),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term(Repr::Nil)),
+                dst: Register::X(2),
+            },
+            Instruction::RawRaise, // ip 7
+            Instruction::Return,   // ip 8: unreachable; present to keep sequence well-formed
+            // ip 9: inner handler
+            Instruction::Label { n: 10 },
+            Instruction::TryCase { y: 1 },    // ip 10
+            Instruction::Deallocate { n: 2 }, // ip 11: y_top = 1
+            // ip 12..15 -- raise outer exception
+            Instruction::Move {
+                src: Operand::Literal(error_atom.clone()),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(reason2.clone()),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term(Repr::Nil)),
+                dst: Register::X(2),
+            },
+            Instruction::RawRaise, // ip 15
+            Instruction::Return,   // ip 16: unreachable
+            // ip 17: outer handler
+            Instruction::Label { n: 20 },
+            Instruction::TryCase { y: 0 }, // ip 18
+            Instruction::Move {
+                src: Operand::Register(Register::Y(2)),
+                dst: Register::X(0),
+            }, // ip 19: load preserved 42
+            Instruction::Return,           // ip 20
+        ]);
+        let mut process = make_process();
+        process.x_regs[0] = Term(Repr::Nil);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            result,
+            Term::from(42i64),
+            "outer catch must see Y(2)=42, not NIL: \
+             y_stack watermark must preserve slots across inner-catch shrink"
+        );
     }
 
     // IsEqExact: equal values advance IP

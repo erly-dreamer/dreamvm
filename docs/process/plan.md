@@ -230,7 +230,6 @@ Surface when a phase reaches them. Full detail in `backlog.md`
 
 - `apply_fun` cannot park on closure-side receive (HO BIFs trap
   on `WaitingForTimeout` / `WaitingForMessage`).
-- `raise_exception` y_stack data-lossy across cross-catch shrink.
 - `bs_get_integer2` Unaligned deferral on sub-byte boundaries.
 - `Term::Repr::Cons` recursive auto-derived `Drop` -- ~50k-element
   list crashes the VM on cleanup.

@@ -116,7 +116,17 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
   - `x_regs: Vec<Term>` -- X-register file; fixed 1024-slot allocation matching
     BEAM's register count. `Vec<Term>` rather than `[Term; 1024]` because `Term`
     is not `Copy`. Out-of-bounds writes return `InterpError::RegisterOutOfBounds`.
-  - `y_stack: Vec<Term>` -- Y-register stack (`Allocate` pushes, `Deallocate` pops).
+  - `y_stack: Vec<Term>` -- Y-register stack backing buffer. `y_stack.len() >= y_top`
+    always; slots in `y_stack[y_top..]` are *latent* (preserved across inner-catch
+    shrink, used by outer-catch restoration). Only `y_stack[..y_top]` is logically
+    live.
+  - `y_top: usize` -- logical Y-stack depth (the watermark). `Allocate` increments
+    `y_top` (and grows `y_stack` if needed). `Deallocate`, `Trim`, and
+    `raise_exception` decrement `y_top` but never truncate `y_stack`, so data above
+    the watermark is preserved for outer-catch frames. Y(idx) reads and writes are
+    bounds-checked against `y_top`, not `y_stack.len()`. OTP analogue: BEAM's
+    E-pointer advances on Deallocate without freeing memory above it; `y_top` mirrors
+    that.
   - `call_stack: Vec<ReturnFrame>` -- call-return stack. Pushed on `Call`, popped
     on `Return`. `ReturnFrame` holds the return IP; Y-register frames live on
     `y_stack`.
@@ -322,15 +332,11 @@ no catch point and the exception propagates. At v0.1 there is no
   the factorial and test-fixture path. Remaining BEAM core opcodes land
   incrementally with `dreamvm-ir` lowering. *Engineering reason:* each opcode
   needs an IR variant, a fixture, and a differential oracle.
-- **Y-stack snapshot in `CatchFrame`** (v0.4 A1c or G2) -- A1b landed the
-  try/catch unwind machinery with `CatchFrame { label, stack_depth, heap_top }`
-  snapshotting only `call_stack` depth. If an exception is raised from inside a
-  callee that grew the Y-stack between the `try` and the raise, the unwind to
-  `frame.stack_depth` truncates `call_stack` but leaves the callee's Y frames
-  intact. None of the A1b fixtures exercise cross-call raise; fix is a small
-  `y_stack_depth: u32` field added to `CatchFrame` plus a `y_stack.truncate`
-  call in `raise_exception`. *Engineering reason:* latent until cross-call
-  fixtures exist.
+- **Y-stack snapshot in `CatchFrame`** -- shipped: `CatchFrame { y_stack_depth }`
+  records the `y_top` watermark at catch-push time. `raise_exception` restores
+  `y_top` to that value rather than truncating `y_stack`, so data above the
+  watermark is preserved for outer-catch handlers. See the `y_top` / `y_stack`
+  field docs above.
 - **`ThroughputPolicy` and additional concrete policies** (v0.2+) -- the generic
   substrate is in place. `ThroughputPolicy`, `CooperativePolicy`, and
   `OsThreadPolicy` land when there is a real pool consumer to validate them.

@@ -944,10 +944,24 @@ impl Scheduler {
                 .pool
                 .get_task_mut(&erl_pid)
                 .map(|task| {
+                    // Scan up to the maximum of y_top and the deepest
+                    // catch frame's y_stack_depth: slots above y_top may
+                    // be latent (preserved across an inner-catch shrink)
+                    // and a future raise_exception can lift y_top back
+                    // over them, so they must remain GC roots.
+                    let catch_depth = task
+                        .interp
+                        .catch_stack
+                        .iter()
+                        .map(|f| f.y_stack_depth as usize)
+                        .max()
+                        .unwrap_or(0);
+                    let extent = task.interp.y_top.max(catch_depth);
+                    let y_extent = extent.min(task.interp.y_stack.len());
                     task.interp
                         .x_regs
                         .iter()
-                        .chain(task.interp.y_stack.iter())
+                        .chain(task.interp.y_stack[..y_extent].iter())
                         .cloned()
                         .collect()
                 })
@@ -1277,7 +1291,7 @@ impl Scheduler {
                             task.interp.ip,
                             dm,
                             em,
-                            task.interp.y_stack.len(),
+                            task.interp.y_top,
                             instr,
                             task.interp.call_stack.len(),
                         )
