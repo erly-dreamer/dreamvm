@@ -346,19 +346,22 @@ fn g1a_endpoint_listens_on_each_node() {
 /// Phase 6.3 iters 1-7 closed the GET / leg end to end **in process** at
 /// `crates/dreamvm/tests/phase6_3_liveview_mount.rs` (returns 200 OK with
 /// the rendered `<div id="counter">0</div>` markup). The 3-daemon cluster
-/// path here still returns 0 bytes for reasons not yet identified --
-/// either (a) the daemon's `run_until_signal` loop budget starves the
-/// request handler that the in-process probe scheduler does not, (b) a
-/// `secret_key_base` / `sys.config` parse difference between the probe's
-/// in-process `set_env` path and the daemon's `seed_sys_config` path,
-/// or (c) a TLS handshake completes but the connection-handler crashes
-/// before reading the request. Next iter: enable
-/// DREAMVM_TRACE_DISPATCH on a single daemon child and compare with the
-/// known-good probe trace.
+/// path here still returns 0 bytes because the LiveView mount calls
+/// `Phoenix.Presence.list/1`, which routes through
+/// `Phoenix.Tracker.Shard:list/2` -> `GenServer.call(name, ...)`. In the
+/// daemon path, `Process.whereis(name)` returns `nil` -- the
+/// Tracker.Shard child has not registered its name on the node by the
+/// time the first request arrives, so the `GenServer.call` exits with
+/// `:noproc` and Bandit's connection handler returns no response. The
+/// in-process probe sidesteps this by mounting after `ensure_all_started`
+/// has settled; the daemon path needs either a `register_name` wait or a
+/// retry seam in the harness. Tracked at backlog.md *Phase 6.3 substrate*.
 #[test]
-#[ignore = "Phase 6.3 in-flight: in-process probe (phase6_3_liveview_mount.rs) \
-            returns 200 OK with the LiveView mount markup, but the 3-daemon \
-            cluster path returns 0 bytes. Next: trace a single daemon child."]
+#[ignore = "Phase 6.3 in-flight: in-process probe returns 200 OK with the \
+            LiveView mount; the 3-daemon cluster path hits a \
+            Phoenix.Tracker.Shard name-registration race during \
+            Presence.list/1 from the LiveView mount. Next: harness retry \
+            seam or a startup-settle wait before the first GET."]
 fn g1b_liveview_mounts_over_https() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
         return;
@@ -385,6 +388,13 @@ fn g1b_liveview_mounts_over_https() {
             "G1b: node {}'s endpoint port {port} must be TCP-connectable",
             daemon.node,
         );
+
+        // Settle: Phoenix.Tracker.Shard registers its name asynchronously
+        // after Presence supervisor:start_link returns. The first request
+        // can race that registration and exit with :noproc inside
+        // Presence.list/1. A few-second settle window before the first GET
+        // covers the registration delay; subsequent requests are fast.
+        std::thread::sleep(Duration::from_secs(3));
 
         // 1. HTTP GET /: a 200 carrying the LiveView mount markup.
         let resp = rt
