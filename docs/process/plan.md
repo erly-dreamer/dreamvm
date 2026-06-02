@@ -108,32 +108,83 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 4 first-iter -- `application:ensure_all_started(elixir)`
-empirical loop.** Phase 3 closed with kernel `running` at iter 46.
-Phase 4 pivots the probe to drive `application:ensure_all_started(elixir)`
-to the Elixir + `:logger` boot completion gate. The first step is to
-extend the phase3_otp_boot probe (or create a successor) to call
-`ensure_all_started(elixir)` and run the same trace-observe-fix loop.
+**Phase 4 mid-iter -- diagnose `Elixir.Enum:drop/2` function_clause
+inside Logger.Formatter:compile/1 list comprehension.** The probe at
+`crates/dreamvm/tests/phase4_elixir_boot.rs` reaches
+`application:ensure_all_started(elixir) == {ok, _}` (iter 50 close-out)
+and starts the Elixir `:logger` application's boot. `Logger.App:start/2`
+runs through `Keyword.put_new_lazy(:formatter, &Logger.default_formatter/0)`,
+the closure resolves to Logger.default_formatter/0, which calls
+Logger.Formatter.new/1 -> compile/1 -> `for part <- Regex.split(...) do
+case part of ... end end`.
 
-Known landmine at the gate: `logger:macro_log` short-circuits the OTP
-handler chain (see *Known landmines* below and `backlog.md` *Phase 4
-readiness items*).
+Inside the list comprehension Elixir's `Enum.map/2` dispatches into
+`Enum.drop/2` with args `[Binary("\n"), Fun(-compile/1-fun-0-/1)]`,
+which has no matching clause (Enum.drop expects `(enumerable, integer)`).
+The closure is the comprehension body itself. The wrong-args call
+strongly suggests Regex.split returned a non-list shape that pushes
+Enum.map into its non-list fallback clause whose internal reducer
+mis-dispatches into Enum.drop. Real Elixir at the same input returns
+the expected list; the divergence is DREAM-side -- likely in
+`re:run/3`'s output shape for `[:global, capture: [head, tail]]` or in
+how Elixir's `%Regex{}` struct literal decodes from the .beam file.
 
 **Definition of done:** `application:ensure_all_started(elixir)` returns
-`{ok, _}` and `:logger`'s handler chain accepts a `log/2` call; no
-`#[ignore]` flag on the Phase 4 probe.
+`{ok, _}` AND the Elixir `:logger` application boots AND a
+`logger:log/2` call routes through the configured handler chain;
+`#[ignore]` flag dropped on the Phase 4 probe.
 
 ## Up next
 
-**Phase 4 boot loop.** Same pattern as Phase 3: add the
-`application:ensure_all_started(elixir)` probe to phase3_otp_boot.rs (or
-a successor test), mark it `#[ignore]`, run with `--ignored --nocapture`
-to see the first blocker, implement the minimum-honest fix, iterate.
-The Elixir stdlib and `:logger` source live under
-`~/github/elixir-lang/elixir/lib/elixir/` and
-`~/github/elixir-lang/elixir/lib/logger/`.
+**Diagnose Regex.split divergence then continue.** The next iter
+runs a small `:re.run(Pattern, Subject, [:global, capture: [head, tail]])`
+through DREAM in isolation and compares the result Term against real
+OTP. Likely fixes once the divergence is named:
+- re:run/3 output shape (named-capture global path is most suspect)
+- The `%Regex{}` struct literal decoding
+- One of Elixir.Regex's other helper functions
+After Logger.Formatter:compile/1 is green, the next surface is
+`logger:add_handler` integration and the `:logger.log/2` handler-chain
+test at the end of the probe.
 
 ## Last completed
+
+**iters 47-52 -- Phase 4 buildout: substrate for the Elixir boot.**
+Six iters added the BIF surface and IR features that took the probe from
+"unable to start elixir" through to "elixir application running and
+:logger Elixir app booting":
+
+- **iter 47** (`297ada6`): `bs_skip_utf8` opcode 139 IR lowering +
+  `erlang:error/3` BIF. Required to unblock `string:to_integer/1` and
+  the unicode wrapper's `error_with_info` cascade.
+- **iter 48** (`b723be7`): `unicode:characters_to_list/{1,2}` native
+  BIFs (UTF-8 / Latin-1 flattening of chardata),
+  `erts_internal:list_to_integer/2` (helper behind
+  `string:list_to_integer/1`).
+- **iter 49** (`b723be7`): `io:setopts/{1,2}` BIF intercepts (no real
+  io_server at v0.5; placeholder group leader never replies), and the
+  critical `process_flag(monitor_nodes, Bool) -> integer` fix (atom-
+  return was triggering a `rpc:start_nodes_observer` spawn-restart loop
+  that consumed 25+ GiB before failing -- documented in
+  `backlog.md` *Known bugs (latent)*).
+- **iter 50** (`d80afae`): `erlang:system_info(endian)` (Elixir's
+  System.endianness/0) + `prim_tty:isatty/1` native BIF (prim_tty.beam
+  can't IR-lower due to opcode 179 nif_start).
+- **iter 51** (`305ad4a`): autoload on external-fun dispatch
+  (CallFun / CallFun2 / apply_fun_inner). External funs like
+  `&Logger.default_formatter/0` were declaring `badfun` if the target
+  module wasn't already in module_table. Plus `gc_bif3` opcode 152
+  + `erlang:binary_part/{2,3}` (the BIF gc_bif3 was demanding).
+- **iter 52** (`cdec086`): `re:compile/{1,2}`, `re:run/{2,3}`,
+  `re:inspect/2` native BIFs backed by Rust's `regex` crate. OTP's `re`
+  is a PCRE2 wrapper that DREAM cannot lower (re.beam uses
+  bs_get_float2). Plus the `is_bitstr` opcode-129 spelling alias
+  (Elixir.Regex.beam emits the older genop name).
+
+After iter 52 the probe reaches `Logger.Formatter:compile/1` inside the
+`:logger` application's start callback, where the comprehension over
+`Regex.split(...)` triggers the `Enum.drop` function_clause described
+above.
 
 **iter 46 -- Phase 3 close-out: kernel `running`, #[ignore] dropped.**
 Seven fixes across four crates closed the gap from `global_name_server`
