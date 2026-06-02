@@ -235,40 +235,40 @@ fn plaintext_prober_against_tls_daemon_is_pang() {
 // G1b: pending Phoenix-boot assertions.
 // ---------------------------------------------------------------------------
 //
-// These are `#[ignore]`d with a reason, NOT faked. The earlier G1b blockers
-// (B1b app-master boot; the interpreter lazy-load / daemon code path via D1b;
-// the TLS-mesh convergence regression) are all FIXED and merged. The remaining
-// blocker, surfaced empirically by booting the REAL provisioned Phoenix tree on
-// the substrate (see the detailed bottom-of-file note), is much larger and is a
-// separate chunk, not a fixture flip: DREAM cannot run the OTP/Elixir
-// application BOOT because a swath of the OS-interface runtime is unimplemented.
-// Concretely (all reproduced against the real ebins on the code path):
-//   - `file:*` / `prim_file:*` file I/O is entirely absent (`file:read_file` ->
-//     undef at `file:call/2`; `prim_file:read_file` -> undef), so OTP's own
-//     `application:load/1` cannot `file:consult` an app's `.app` resource, which
-//     blocks `application:ensure_all_started/1` at step one.
-//   - Many OTP functions ship as `erlang:nif_error(undef)` BIF STUBS in their
-//     `.beam` (C BIFs in OTP); DREAM auto-loads the bytecode but has no native
-//     impl, so they undef. Proven: `lists:member/2` -> undef while `lists:seq/2`
-//     works (same module). The Phoenix/Elixir boot hits a large set of these.
-//   - The Elixir runtime (`:elixir` app start), `:logger` (logger_server), and
-//     the Phoenix/bandit HTTP+TLS listener stack are not bootable on top of the
-//     above.
-// Un-ignoring any of these today makes them FAIL, not pass. They stay ignored
-// until the OTP/Elixir application-runtime substrate lands (a substantial,
-// multi-chunk effort -- escalated, not stubbed). The harness HTTPS seam
-// (`tls_client::https_connect`) remains correct and ready for when the daemon
-// actually serves. NOTE: G1a (cluster formation + crash + TLS handshake into the
-// daemon + the dist-link mesh) IS green -- the cluster substrate works; it is the
-// pure-BEAM application boot on top that is blocked.
+// These are `#[ignore]`d with a reason, NOT faked. Phases 1-5 closed since the
+// original block-note was written:
+//   - Phase 1: file:* / prim_file:* via the erly-file-host seam.
+//   - Phases 2-4: OTP C-BIF gap-fill (lists/maps/binary/erlang/ets/unicode/...).
+//   - Phase 5: `phase5_phoenix_boot.rs` boots
+//     `application:ensure_all_started(dream_acceptance)` to `{ok, [...]}` in
+//     the regular preflight gate -- the whole OTP + Elixir + Phoenix supervision
+//     tree comes up end-to-end against the provisioned ebins.
+//
+// What G1b needs NEXT is the OUT-OF-PROCESS daemon boot of the same app: each
+// `dreamvm-cli daemon` process must boot the Phoenix app at startup (today the
+// daemon only stands up the cluster substrate -- EPMD + node + TLS mesh -- and
+// does not run application:ensure_all_started). Concretely, each G1b test below
+// needs:
+//   - the daemon's startup to read dream.toml / the acceptance app's .app
+//     resource and run the in-process Phase-5 boot at daemon launch (not just
+//     in the test-harness Scheduler);
+//   - the bandit HTTPS endpoint to actually listen on the per-node port
+//     declared in dream_acceptance's endpoint config;
+//   - the test to connect to that real port over TLS and exercise the live
+//     surface (LiveView mount, PubSub broadcast, Presence diff, code reload).
+// Un-ignoring any of these today makes them FAIL because the daemon does not
+// boot the app. They stay ignored until the daemon wires the Phase-5 boot at
+// startup. The harness HTTPS seam (`tls_client::https_connect`) and the
+// provisioning recipe (`just acceptance-fixtures`) remain ready.
 
-/// G1b: LiveView mounts over HTTPS. BLOCKED: the daemon cannot boot the Phoenix
-/// OTP application (file I/O + missing BIFs + Elixir/Phoenix runtime), so no
-/// HTTPS endpoint listens. See the bottom-of-file note for the evidence.
+/// G1b: LiveView mounts over HTTPS. Blocked on the daemon booting the Phoenix
+/// app at startup; the in-process Phase-5 boot is green
+/// (`phase5_phoenix_boot.rs`) but each `dreamvm-cli daemon` does not yet
+/// `application:ensure_all_started(dream_acceptance)` at launch.
 #[test]
-#[ignore = "G1b blocked: Phoenix app cannot boot -- file:*/prim_file:* I/O absent, \
-            OTP C-BIF stubs (e.g. lists:member/2) undef, Elixir/logger/bandit \
-            runtime not bootable. See bottom-of-file note."]
+#[ignore = "G1b blocked: dreamvm-cli daemon does not yet boot the Phoenix app at \
+            startup. Phase 5 closed the in-process boot; Phase 6 wires the \
+            same boot into the daemon. See bottom-of-file note."]
 fn g1b_liveview_mounts_over_https() {
     let Some(cluster) = start_cluster() else {
         return;
@@ -308,8 +308,9 @@ fn g1b_liveview_mounts_over_https() {
 /// Phoenix app booting (PubSub server + a mounted LiveView). The cross-node mesh
 /// it would ride IS green (G1a / tls_mesh); the blocker is the app boot itself.
 #[test]
-#[ignore = "G1b blocked: Phoenix app cannot boot (file I/O + OTP C-BIF stubs + \
-            Elixir/Phoenix runtime). See bottom-of-file note."]
+#[ignore = "G1b blocked: dreamvm-cli daemon does not yet boot the Phoenix app \
+            at startup (Phase 5 closed the in-process boot; Phase 6 wires the \
+            daemon path). See bottom-of-file note."]
 fn g1b_pubsub_broadcast_crosses_nodes() {
     // Pre-wired: spawn the cluster, mount a LiveView on n1 over its HTTPS port,
     // broadcast on n2, assert n1's socket receives the message. Blocked on the
@@ -320,8 +321,9 @@ fn g1b_pubsub_broadcast_crosses_nodes() {
 /// BLOCKED on the Phoenix app booting (Presence + the LiveViews that track). The
 /// cross-node mesh the CRDT rides IS green; the blocker is the app boot itself.
 #[test]
-#[ignore = "G1b blocked: Phoenix app cannot boot (file I/O + OTP C-BIF stubs + \
-            Elixir/Phoenix runtime). See bottom-of-file note."]
+#[ignore = "G1b blocked: dreamvm-cli daemon does not yet boot the Phoenix app \
+            at startup (Phase 5 closed the in-process boot; Phase 6 wires the \
+            daemon path). See bottom-of-file note."]
 fn g1b_presence_diff_crosses_nodes() {
     // Pre-wired: mount LiveViews on n1 and n3, assert a join on n1 surfaces in
     // n3's presence_diff (the cross-node Presence CRDT, carried over the pg/
@@ -352,59 +354,43 @@ fn g1b_rolling_reload_keeps_sessions() {
 // ---------------------------------------------------------------------------
 //
 // History: the earlier G1b blockers are FIXED and merged --
-//   - B1b: the application-master boot protocol (a real app's start/2 parks
-//     + resumes via dreamvm_app_master:boot/4).
-//   - D1b (#67): on-demand code loading end to end -- the auto-load hook
-//     (error_handler:undefined_function/3 -> code:ensure_loaded) on
-//     cross-module/apply/apply_fun misses, the code:* BIFs, and the daemon
-//     CodePath (-pa > -pz > ERL_LIBS > dream.toml). A multi-module app now
-//     loads its modules lazily from disk.
-//   - #68: the TLS-mesh pathological slowness (a quiet TLS link pinned poll_all
-//     for a full net-tick). The 3-node mesh now forms in ~0.4s,
-//     tls_dist_handshake_into_daemon passes, simultaneous-connect converges.
-// G1a is consequently GREEN end to end (formation + crash + TLS handshake into
-// the daemon + the in-process dist-link mesh). The cluster substrate works.
+//   - B1b: the application-master boot protocol (real app start/2 parks +
+//     resumes via dreamvm_app_master:boot/4).
+//   - D1b (#67): on-demand code loading; the daemon CodePath
+//     (-pa > -pz > ERL_LIBS > dream.toml); auto-load on
+//     cross-module/apply/apply_fun misses.
+//   - #68: the TLS-mesh pathological slowness; the 3-node mesh forms in ~0.4s.
+//   - Phases 1-5 (the prereqs-first boot-substrate program): file I/O via
+//     the erly-file-host seam (Phase 1); the OTP C-BIF gap-fill across
+//     lists/maps/binary/erlang/ets/unicode/etc. (Phases 2-4); the
+//     :elixir + :logger + Phoenix + bandit OTP boot (Phases 3-5). The
+//     in-process probe `phase5_phoenix_boot.rs` boots
+//     `application:ensure_all_started(dream_acceptance)` to `{ok, [...]}` on
+//     the regular preflight gate. G1a (cluster formation + crash + TLS
+//     handshake into the daemon + the in-process dist-link mesh) is GREEN.
 //
-// The REMAINING blocker is the OTP/Elixir APPLICATION-RUNTIME substrate -- a
-// much larger, separate effort, not a fixture flip. It was surfaced empirically
-// by standing up a real Scheduler with the provisioned ebins on the code path
-// (OTP 28.3 + Elixir 1.19.4 + Phoenix 1.8.7) and driving
-// `application:ensure_all_started(dream_acceptance)`. The boot dies at the very
-// first step. The concrete, reproduced gaps, in dependency order:
+// The REMAINING blocker is the OUT-OF-PROCESS daemon side: each `dreamvm-cli
+// daemon` boot must run the same Phoenix application boot the in-process probe
+// already runs, and the bandit HTTPS endpoint must listen on the per-node port.
+// Today the daemon stands up only the cluster substrate (EPMD + node + TLS
+// mesh) and does not `application:ensure_all_started/1` the acceptance app.
+// Closing Phase 6 means:
 //
-//   1. FILE I/O is entirely unimplemented. `file:read_file/1` -> undef inside
-//      `file:call/2` (the file_server gen_server path, which DREAM does not
-//      run); `prim_file:read_file/1` -> undef (the prim_file NIFs are absent).
-//      OTP's `application:load/1` reads an app's `.app` resource with
-//      `file:consult/1` (-> `file:open/2` -> ... -> undef), so it returns
-//      `{error, {no_app_resource, App}}` and ensure_all_started cannot even
-//      determine the dependency start order. This is the file/prim_file/
-//      file_server subsystem -- a large chunk on its own.
-//      (Mitigation already landed in this pass: code:where_is_file/1 +
-//      CodePath::where_is_file now resolve the .app PATH correctly; the gap is
-//      reading it. A daemon boot could side-step file:consult by pre-loading
-//      each .app's keys in Rust via erly-app-resource + ApplicationController,
-//      but that only moves the wall to step 2/3.)
+//   1. DAEMON BOOT: `dreamvm-cli daemon`'s startup runs the same Phase-5 boot
+//      script the in-process probe runs (or the equivalent `start.boot`
+//      walk), so that the spawned process exposes the Phoenix endpoint, the
+//      PubSub server, and the Presence tracker on its node.
+//   2. ENDPOINT: bandit's transport setup must actually call `listen/accept`
+//      against the per-node port declared in
+//      `acceptance/phoenix_app/config/runtime.exs`. Phase 5 closed the OTP
+//      supervision-tree boot but the listener was not exercised; the band-
+//      aids landed during Phase 5 (telemetry no-op, Elixir.Float intercepts,
+//      re:import never-match) may surface as real correctness issues here
+//      when a TLS client actually connects.
+//   3. THE FOUR ASSERTIONS: once the endpoint is live, each G1b test below
+//      drops its `#[ignore]` one by one as its surface comes online --
+//      LiveView mount, PubSub cross-node, Presence diff CRDT, code-reload
+//      session continuity.
 //
-//   2. OTP C-BIF STUBS undef. Many OTP/Elixir functions are implemented in C in
-//      OTP and ship as `erlang:nif_error(undef)` bodies in their .beam. DREAM
-//      auto-loads the bytecode but has no native impl, so they undef on call.
-//      PROVEN: `lists:member/2` -> undef while `lists:seq/2` (pure bytecode in
-//      the same module) works. The Phoenix/Elixir boot touches a large set of
-//      these across lists/maps/binary/erlang/ets/unicode/etc. Each needs a
-//      native #[bif] impl matching OTP semantics. (Auditing the exact set is
-//      part of sizing the chunk; it is not small.)
-//
-//   3. The Elixir + Phoenix runtime on top. Even past 1+2, booting needs the
-//      `:elixir` application start (the Elixir bootstrap: code server, protocol
-//      consolidation, ...), `:logger` (logger_server + handlers; the B3b
-//      logger:add_handlers/1 watch lives here), and the Phoenix / bandit
-//      HTTP+TLS listener stack driven by Erlang code -- none bootable today.
-//
-// Net: closing G1b requires implementing the OS-interface + application-runtime
-// substrate (file I/O; the OTP C-BIF set the boot path needs; the Elixir/logger/
-// Phoenix boot). That is "the rest of being a real BEAM node," a multi-chunk
-// program, NOT a G1b boot-driver wiring -- so per the stop-and-report discipline
-// it is escalated rather than stubbed. The harness HTTPS seam
-// (`tls_client::https_connect`) and the provisioning recipe
-// (`just acceptance-fixtures`, builds cleanly) remain correct and ready.
+// The harness HTTPS seam (`tls_client::https_connect`) and the provisioning
+// recipe (`just acceptance-fixtures`, builds cleanly) remain ready.

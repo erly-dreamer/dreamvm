@@ -253,6 +253,38 @@ without per-function BIF intercepts. Forcing function: the next
 Phase 4 / 5 iter that surfaces an `io.erl` function with a
 behaviour the BIF cannot fake.
 
+### math:* BIF surface (v0.5 Phase 5 substrate gap)
+
+OTP's `math.erl` ships as a NIF module (every entry is
+`erlang:nif_error(undef)` in the .beam); DREAM owns the BIF surface.
+Today NONE of `math:*` is implemented natively. The current
+`Elixir.Float:{ceil,floor,round}/{1,2}` BIF intercepts hide this
+because they short-circuit before reaching `Elixir.Float.beam`'s body
+(which calls `math:ceil/1` and friends for the precision-0 fast path).
+Removing the Elixir.Float intercepts during this session broke
+Phase 5 boot for exactly this reason -- `Elixir.Phoenix.PubSub.
+Supervisor:init/1` calls `Float.ceil/1`, which delegates to
+`math:ceil/1`, which undefs.
+
+The full math.erl export set (28.3 stdlib): acos, acosh, asin, asinh,
+atan, atan2, atanh, ceil, cos, cosh, exp, floor, fmod, log, log10,
+log2, pi, pow, sin, sinh, sqrt, tan, tanh -- 23 BIFs, all
+straightforward Rust `f64` operations on integer/float inputs
+returning float, with `badarith` on NaN inputs per OTP semantics.
+
+**Best design:** land all 23 as native BIFs in a new module
+`dreamvm-bif-erlang::math` and remove the iter-6
+`Elixir.Float:{ceil,floor,round}/{1,2}` intercepts. The real
+Elixir.Float.beam body then runs through and round/2's bit-level
+decomposition algorithm wins -- closes [[task-6]] (`Elixir.Float.
+round/2` precision divergence) without re-implementing the
+bit-decompose in Rust. Closes the "intercepts shadow correct Elixir
+code" design concern.
+
+**Forcing function:** opens before Phase 6's first G1b assertion
+fires, OR when a Phase 5 surface (the band-aided telemetry intercept,
+the never-match re:import) is surfaced by a live HTTPS client.
+
 ### Post iters 47-52 issues queue (Phase 4 buildout)
 
 Items surfaced during the iter 47-52 buildout. Phase 4 closed at iter
@@ -654,6 +686,57 @@ parentheses match `Task-list reconciliation` in `plan.md`.
 - Match-spec `==` loose-equality verify / fix (#64).
 - Pdict-through-HO-BIF visibility (#69).
 - Async-IO delivery hardening (#35).
+
+### Cross-session observations (design + process)
+
+Surfaced during the post-Phase-5 backlog sweep. Not a single chunk;
+each names a structural concern that compounds if ignored.
+
+- **Intercept-shadows-real-code pattern.** DREAM has a growing set of
+  BIF intercepts that win Phase-0 precedence over the loaded user-
+  module body (Elixir.Float ceil/floor/round/2, telemetry no-ops,
+  re:import never-match, logger:macro_log short-circuit, rand:seed/2
+  ok-stub). Each was a pragmatic boot-unblock at the time, but the
+  pattern is design debt: the intercept replaces the real Elixir/OTP
+  algorithm with a less-correct DREAM impl, and removing the
+  intercept requires the substrate the real code uses (e.g. math:*
+  for Elixir.Float). Net effect today: Phase 5 boot is green ON THE
+  BIF intercepts; phase5_phoenix_boot.rs does not exercise the real
+  Elixir bodies. **Cleanup discipline going forward:** each new
+  intercept should declare its trigger-to-remove in the comment
+  (e.g. "remove when math:* lands"); each intercept-removal should
+  measure that the boot stays green AFTER removal, not just before.
+  See [[math-bif-surface]] for the canonical instance.
+
+- **Backlog grooming cadence is too slow.** The session triage found
+  ~12 entries that were already done in prior iters but never closed
+  in the doc. Some lived through 8+ iters of intervening work. The
+  current rule ("Grooming rides milestone boundaries") under-
+  schedules grooming when milestones span many iters. **Suggested
+  change:** add a per-chunk grooming step to the loop -- the
+  end-of-chunk reflection in loop.md Q1 already asks "what did you
+  find broken", but doesn't ask "what backlog entries can you close
+  now". One question added in the right place would shrink rot
+  meaningfully.
+
+- **Outdated technical diagnoses in backlog.** Two entries this
+  session had wrong technical claims (e.g. "Elixir.Float.beam
+  blocked by bs_get_float2" -- actual blocker was erlang:float/1; no
+  OTP-28 / Elixir-1.19 module emits bs_get_float2 at all). Past
+  diagnoses were based on memory rather than measurement. **Best
+  practice:** every backlog claim that names a specific opcode /
+  BIF / module should be reproducible via a one-liner the entry
+  itself cites (the grep / disasm command). Asserts the claim
+  against the current pinned OTP, not against past assumption.
+
+- **Phase 6 daemon-boot wiring is not yet a tracked chunk.** Phase 5
+  closed the in-process boot probe but did not extend the daemon to
+  run the same boot at startup. The G1b ignore reasons were updated
+  this session to name this -- but plan.md / backlog.md don't yet
+  carry a per-chunk plan for it. **Suggested next step (next
+  session):** name the daemon-boot work as the Phase 6.0 chunk
+  before the G1b assertions can drop their `#[ignore]` -- it is the
+  prereq, not the four endpoint assertions themselves.
 
 ### v0.6 deferrals (engineering reasons in scope docs)
 

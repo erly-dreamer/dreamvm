@@ -125,15 +125,30 @@ dropped one by one as the live-endpoint surface comes online.
 
 ## Up next
 
-**Wire up the G1b probes one at a time, same empirical-loop shape as
-Phase 5.** Each test exercises a different live-endpoint surface
-(HTTPS mount via bandit, PubSub.broadcast cross-node, Presence
-diff CRDT, code-reload session continuity). Expect substrate gaps
-in: bandit transport setup + acceptor pool, websock_adapter
-upgrade path, Phoenix.PubSub.PG2 broadcast over `:pg`, and the
-cross-node session-token handoff. The Phase 5 band-aids (telemetry
-+ Elixir.Float intercepts, re:import never-match) may surface as
-real correctness issues once a live client connects.
+**Phase 6.0 -- daemon-boot of the Phoenix app.** Before the four G1b
+endpoint assertions can drop their `#[ignore]`, each `dreamvm-cli
+daemon` must boot the acceptance app at startup (today the daemon
+only stands up the cluster substrate -- EPMD + node + TLS mesh -- and
+does NOT run `application:ensure_all_started(dream_acceptance)`).
+Phase 5's `phase5_phoenix_boot.rs` proves the in-process boot path
+works; Phase 6.0 wires the same path into the daemon. Concretely:
+the CLI grows a way to declare an "auto-start app" (probably a
+`dream.toml` key or a `--start` flag), and the daemon runs the Phase
+5-style boot script at startup before entering the cluster run loop.
+Cross-checked by adding an "expect endpoint listens" assertion to
+G1a (no #[ignore]) that connects to the per-node HTTPS port.
+
+After that lands, the four G1b probes follow the same empirical-loop
+shape as Phase 5 -- one assertion at a time, dropping `#[ignore]` as
+the surface comes online. Expect substrate gaps in: bandit transport
+setup + acceptor pool, websock_adapter upgrade path,
+Phoenix.PubSub.PG2 broadcast over `:pg`, the cross-node session-
+token handoff, and the math:* BIFs (the iter-6 Elixir.Float
+intercepts hide a math:ceil/1 undef that surfaces the moment a real
+HTTPS path computes float-rounding; see backlog *math:* BIF
+surface*). The Phase 5 band-aids (telemetry + Elixir.Float
+intercepts, re:import never-match) may surface as real correctness
+issues once a live client connects.
 
 ## Last completed
 
