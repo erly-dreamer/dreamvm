@@ -3823,13 +3823,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 }
             };
-            let entry_label = target_module
-                .functions
-                .iter()
-                .find(|f| f.name == closure.function && f.arity == closure.arity)
-                .map(|f| f.entry);
-            let entry_ip =
-                entry_label.and_then(|lbl| target_module.label_offsets.get(&lbl).copied());
+            let entry_ip = find_function_entry_ip(&target_module, &closure.function, closure.arity);
             let Some(entry_ip) = entry_ip else {
                 // OTP semantics: external fun `fun M:F/A` whose target M.F/A
                 // doesn't exist after autoload raises `undef`, not `badfun`.
@@ -4421,12 +4415,8 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 eff_arity,
             });
         };
-        let entry = target
-            .functions
-            .iter()
-            .find(|f| f.name == closure.function && f.arity == eff_arity)
-            .and_then(|f| target.label_offsets.get(&f.entry).copied())
-            .ok_or_else(|| {
+        let entry =
+            find_function_entry_ip(&target, &closure.function, eff_arity).ok_or_else(|| {
                 // OTP semantics: `fun M:F/A` invoked when M.F/A doesn't exist
                 // raises `undef`, not `badfun`. The autoload check above
                 // already gave the loader a chance to fetch M; reaching here
@@ -9386,11 +9376,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
                     if let Some(ref mt) = ctx.module_table {
                         if let Some(target_mod) = mt.get(&closure.module) {
-                            let entry = target_mod
-                                .functions
-                                .iter()
-                                .find(|f| f.name == closure.function && f.arity == arity)
-                                .and_then(|f| target_mod.label_offsets.get(&f.entry).copied());
+                            let entry =
+                                find_function_entry_ip(target_mod, &closure.function, arity);
                             if let Some(ip) = entry {
                                 if trace {
                                     trace_dispatch(
@@ -11042,6 +11029,23 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
         .get(&label)
         .copied()
         .ok_or(InterpError::InvalidLabel(label))
+}
+
+/// Resolve `function/arity` to its entry-IP inside `module`, or `None` if no
+/// such exported function exists (or the entry label has no offset). Shared
+/// by every external-fun dispatch path (`apply_fun_inner`,
+/// `prepare_apply2_dispatch`, `dispatch_call_fun_term`'s external-fun arm)
+/// so the by-name lookup lives in exactly one place.
+fn find_function_entry_ip(
+    module: &DreamModule,
+    function: &dreamvm_term::AtomIndex,
+    arity: u32,
+) -> Option<usize> {
+    module
+        .functions
+        .iter()
+        .find(|f| f.name == *function && f.arity == arity)
+        .and_then(|f| module.label_offsets.get(&f.entry).copied())
 }
 
 // ---------------------------------------------------------------------------

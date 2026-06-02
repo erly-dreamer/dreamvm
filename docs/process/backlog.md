@@ -166,10 +166,17 @@ In-DREAM cleanup blocked on concrete dependencies.
   threading `&mut self` rather than passing
   `process / proc_ctx / bif_table` as separate args.
 
-- **External-fun closure-resolution duplicate logic** lives in
-  three places now (regular CallExt, `prepare_apply2_dispatch`,
-  `apply_fun_inner`). Consolidating into a shared resolver is a
-  worthwhile cleanup but no longer a latent BEAM-compat bug.
+- **External-fun closure-resolution: BIF priority + autoload paths
+  still duplicated.** The entry-IP-by-(function, arity) lookup is
+  now shared via `find_function_entry_ip` (one place). The remaining
+  duplication: the BIF-priority dispatch (apply_fun_inner +
+  prepare_apply2_dispatch only check `bif_table`; dispatch_call_fun_term
+  also checks `process_bif_table` -- a latent gap for
+  `apply(fun erlang:spawn/3, [M,F,A])`-shaped calls). Consolidating
+  is structurally awkward because the three sites return different
+  shapes (`Result<Term, Exception>` vs `Apply2Setup` vs internal
+  state-mutation + `DispatchStep`). Worth a real chunk; defer until
+  the ProcessBif divergence forces it.
 
 - **`export_registry` per-Scheduler isolation -- still pending.**
   Allocation cost fixed (Atom-keyed lookup, no String allocs).
