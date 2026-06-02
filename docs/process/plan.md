@@ -111,8 +111,13 @@ the acceptance app. The pattern stays; the entry point shifts.
 ## Now
 
 **Phase 6.3 -- G1b LiveView mount over HTTPS (request-handling
-substrate program).** Six iters landed this session, each unblocking
-the next stop on Bandit's HTTP/1.1 request-handler path:
+substrate program).** Seven iters landed this session. The in-process
+probe at `crates/dreamvm/tests/phase6_3_liveview_mount.rs` returns a
+real 200 OK with the rendered Phoenix LiveView HTML
+(`<div id="counter">0</div>` + increment button + present-list) after
+all seven. The 3-daemon cluster path still has one open blocker
+(below). Each iter unblocked the next stop on Bandit's HTTP/1.1
+request-handler path:
 
 - iter 1: `ssl:peername/1` + `ssl:negotiated_protocol/1` native
   shims. Bandit's `DelegatingHandler:init/1` calls peername
@@ -136,37 +141,51 @@ the next stop on Bandit's HTTP/1.1 request-handler path:
 - iter 6: wire `Plug.Session` + `:fetch_session` into the acceptance
   app's `:browser` pipeline so the LiveView static-render path's
   `get_session/1` does not raise `ArgumentError`.
+- iter 7: `crypto:pbkdf2_hmac/5` natively (RFC 8018 §5.2 over the
+  same 14 HMAC digests as `crypto:mac/4`). Plug.Crypto.KeyGenerator
+  derives the LiveView mount-token signing key via this BIF;
+  without it Phoenix.LiveView.Static crashes when signing the mount
+  payload.
 
-After iter 6 the in-process probe's GET / progresses through
-Bandit -> Plug -> Phoenix.Router -> Phoenix.LiveView.Plug ->
-Phoenix.LiveView.Controller.live_render before it parks at the
-autoload entry for `Phoenix.LiveView.Static:render/3`. The autoload
-either runs for >30s (substantial module + transitive deps) or trips
-a silent chain (no autoload-error print, no further pid=424 events
-before the test timeout). The G1b tests stay `#[ignore]`d; the
-substrate has progressed far enough that the next blocker is
-documented as a concrete next-iter for the in-process probe (not
-discovery-shape).
+The probe is also instrumented with autoload entry/exit + per-load
+parse+lower timings (`dreamvm-autoload-entry`,
+`dreamvm-autoload-exit`, `dreamvm-load`) so the next iter has a
+durable diagnostic surface for any autoload-park or slow-lowering
+question.
+
+**Cluster path still ignored.** The 3-daemon cluster G1b test reaches
+the same LiveView mount but fails inside `Phoenix.Presence.list/1` ->
+`Phoenix.Tracker.Shard:list/2` -> `GenServer.call(name, ...)`:
+`Process.whereis(name)` returns nil because the Tracker.Shard child
+has not registered its name on the daemon by the time the first
+request arrives. The in-process probe sidesteps this by reaching the
+mount after `ensure_all_started` has settled; the cluster harness
+hits the registration race. A 3s settle window before the first GET
+helps but does not eliminate the failure (60s timeout still hits).
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
-`#[ignore]` to passing under `just acceptance`. The first
-(`g1b_liveview_mounts_over_https`) is the gate; the other three
-ride its substrate.
+`#[ignore]` to passing under `just acceptance`. The in-process probe
+proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-The next iter against the in-process probe: characterise why the
-`Phoenix.LiveView.Static:render/3` autoload parks the calling
-process. Candidates: (a) a transitive autoload triggers a long
-chain (each module-load is synchronous + chained, so a wide
-ensure_loaded fan-out behind the entry point looks the same as
-a hang from the outside); (b) a silent unsupported-opcode in the
-dependency closure (the autoload-error print is missing; either
-that path is not instrumented or the error is being swallowed by
-an inner `try`); (c) a slow lowering path (verify by timing the
-autoload work). When the probe goes green, lift the substrate
-gains into the daemon path and drop
-`g1b_liveview_mounts_over_https`'s `#[ignore]`.
+Close the cluster-path Presence-tracker registration race. Two
+candidate approaches:
+
+1. Harness helper that polls `code:is_loaded(...)` / `whereis(...)`
+   over the wire (or via a small Erlang RPC seam) for
+   `Phoenix.Tracker.Shard` and waits for it before the first GET.
+   Less invasive but slower for routine runs.
+2. Daemon-side change that drives `ensure_all_started` to a settled
+   state before exposing the endpoint as TCP-connectable, so the
+   harness's `tcp_connectable` already implies "Tracker is up." More
+   architecturally clean but needs care around startup ordering.
+
+Once the cluster GET returns 200, drop the
+`g1b_liveview_mounts_over_https` `#[ignore]` and continue with the
+WebSocket leg (the test body is already wired). Then move on to
+`g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`,
+and `g1b_rolling_reload_keeps_sessions`.
 
 ## Last completed
 
