@@ -71,10 +71,23 @@ pub struct Harness {
 impl Harness {
     /// Construct a new harness with a fresh [`Vm`].
     ///
-    /// Delegates directly to [`Vm::new`]; no I/O, no background threads.
-    /// Performance: under 1ms cold (dominated by `Vm::new` atom-table init).
+    /// Delegates to [`Vm::new`] then preloads `otp/lists` and `otp/maps`.
+    /// No I/O, no background threads; under 1ms cold.
+    ///
+    /// The preloads are a baseline for fixtures that call any of the
+    /// iterator-shaped HO BIFs (`lists:*` map/fold/foreach/etc.; `maps:*`
+    /// map/fold/foreach/etc.). All those intercepts were dropped at v0.5
+    /// in favour of the `.beam` user-module body, which requires the
+    /// module to be loaded. Without these preloads, `lists:foldl/3` and
+    /// friends autoload-fail in a code-path-free harness and undef the
+    /// test in surprising ways.
     pub fn new() -> Self {
-        Self { vm: Vm::new() }
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
+            .expect("otp/lists.beam must load (test-harness baseline preload)");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/maps"))
+            .expect("otp/maps.beam must load (test-harness baseline preload)");
+        Self { vm }
     }
 
     /// Load a fixture by name into the owned [`Vm`].

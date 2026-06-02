@@ -130,6 +130,19 @@ fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, erly_symbols::P
     let mut sched = Scheduler::new(AtomTable::default(), build_bif_table_with_stub());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
+    // Preload otp/lists -- the apply_fun-external precedence test below
+    // uses lists:map/2, which is no longer a native intercept (the
+    // user-module body in lists.beam dispatches the fun via CallFun).
+    let lists_bytes = dreamvm_test_fixtures::fixture_bytes("otp/lists");
+    let lists_repr = dreamvm_loader::parse_beam(lists_bytes).expect("parse otp/lists");
+    let lists_module: DreamModule = lower(
+        &lists_repr,
+        &TableLowerer(sched.atom_table()),
+        &build_bif_table_with_stub(),
+    )
+    .expect("lower otp/lists");
+    sched.register_module(std::sync::Arc::new(lists_module));
+
     let caller_bytes = std::fs::read(dir.join(format!("{caller_name}.beam"))).unwrap();
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
     let caller_module: DreamModule = lower(

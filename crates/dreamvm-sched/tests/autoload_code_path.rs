@@ -91,6 +91,19 @@ fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, erly_symbols::P
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
+    // Preload `otp/lists` (this test exercises auto-load through
+    // `lists:map/2`, which is no longer a native intercept -- the
+    // user-module body in `lists.beam` lives in this preloaded copy).
+    let lists_bytes = dreamvm_test_fixtures::fixture_bytes("otp/lists");
+    let lists_repr = dreamvm_loader::parse_beam(lists_bytes).expect("parse otp/lists");
+    let lists_module: DreamModule = lower(
+        &lists_repr,
+        &TableLowerer(sched.atom_table()),
+        &BifTable::new(),
+    )
+    .expect("lower otp/lists");
+    sched.register_module(std::sync::Arc::new(lists_module));
+
     let caller_bytes = std::fs::read(dir.join(format!("{caller_name}.beam"))).unwrap();
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
     let caller_module: DreamModule = lower(

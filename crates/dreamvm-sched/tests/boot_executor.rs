@@ -25,6 +25,24 @@ use dreamvm_code_server::{
 use dreamvm_sched::{BootExecError, BootExecutor, Scheduler};
 use erly_symbols::Atom;
 
+/// Preload `otp/lists` into the scheduler's module table. Required by tests
+/// that exercise `lists:foldl/3` etc. now that the native HO intercepts are
+/// gone -- the call dispatches against the user-module body in lists.beam.
+fn preload_otp_lists(sched: &mut Scheduler) {
+    use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+    struct L<'a>(&'a dreamvm_atom_table::AtomTable);
+    impl AtomLowerer for L<'_> {
+        fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+            self.0.intern(atom.as_str()).expect("atom table cap")
+        }
+    }
+    let bytes = dreamvm_test_fixtures::fixture_bytes("otp/lists");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse otp/lists");
+    let module: DreamModule =
+        lower(&repr, &L(sched.atom_table()), &BifTable::new()).expect("lower otp/lists");
+    sched.register_module(std::sync::Arc::new(module));
+}
+
 /// Locate the `mise`-pinned OTP `erlc` (mise.toml: erlang 28.3). Returns
 /// `None` when not installed -- the calling test skips cleanly.
 fn erlc_path() -> Option<PathBuf> {
@@ -262,6 +280,11 @@ fn phase2_executor_cross_module_closure_after_autoload() {
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.clone());
+    // iter30_driver uses lists:foldl/3. The native HO intercept was
+    // dropped at v0.5; preload otp/lists so the call resolves against
+    // the user-module body rather than autoload-failing in this test's
+    // tmpdir code path (which only has the iter30 fixtures).
+    preload_otp_lists(&mut sched);
 
     // PrimLoad only iter30_driver -- iter30_holder must autoload on first
     // cross-module call inside go/0. That's the staleness trigger.

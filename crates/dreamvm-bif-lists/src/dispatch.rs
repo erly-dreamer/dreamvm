@@ -45,10 +45,6 @@ use crate::sort::{
 };
 
 // higher-order BIF functions (v0.4 A4)
-use crate::higher_order::{
-    lists_all, lists_any, lists_dropwhile, lists_filter, lists_flatmap, lists_foldl, lists_foldr,
-    lists_foreach, lists_map, lists_partition, lists_takewhile,
-};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -631,78 +627,18 @@ pub struct HoBifEntry {
 // HO_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Higher-order `lists:*` BIF registry (v0.4 A4).
+/// Higher-order `lists:*` BIF registry (v0.4 A4, emptied at v0.5).
 ///
-/// 11 BIFs: `map/2`, `filter/2`, `foldl/3`, `foldr/3`, `foreach/2`,
-/// `any/2`, `all/2`, `takewhile/2`, `dropwhile/2`, `partition/2`, `flatmap/2`.
-pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
-    HoBifEntry {
-        module: "lists",
-        function: "map",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "filter",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "foldl",
-        arity: 3,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "foldr",
-        arity: 3,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "foreach",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "any",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "all",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "takewhile",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "dropwhile",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "partition",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-    HoBifEntry {
-        module: "lists",
-        function: "flatmap",
-        arity: 2,
-        cost: LISTS_LINEAR_COST,
-    },
-];
+/// Every list-iteration HO BIF (`map/2`, `filter/2`, `foldl/3`,
+/// `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`,
+/// `dropwhile/2`, `partition/2`, `flatmap/2`) was dropped: each one's
+/// user-module body in `lists.beam` is the obvious cons-cell recursion
+/// (`fn(F, [H|T]) -> F(H), fn(F, T)`) that calls `F(H[, Acc])` via the
+/// regular `CallFun` dispatch path (not BIF-internal `apply_fun`).
+/// Funs that park on a receive inside the iteration unwind cleanly.
+/// `lists.beam` is preloaded by the gen_server test fixtures and
+/// autoloaded in production from the code path.
+pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[];
 
 // ---------------------------------------------------------------------------
 // HoBifTable
@@ -761,31 +697,19 @@ impl HoBifTable {
     pub fn dispatch<P: BifProcess + ?Sized>(
         &self,
         idx: usize,
-        process: &mut P,
-        ctx: Option<&mut P::Ctx<'_>>,
-        args: &[Term],
+        _process: &mut P,
+        _ctx: Option<&mut P::Ctx<'_>>,
+        _args: &[Term],
     ) -> Result<Term, Exception> {
-        let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
-            panic!(
-                "HoBifTable index {} out of range (HO_BIF_REGISTRY len {})",
-                idx,
-                HO_BIF_REGISTRY.len()
-            )
-        });
-        match (entry.function, entry.arity) {
-            ("map", 2) => lists_map(process, ctx, args),
-            ("filter", 2) => lists_filter(process, ctx, args),
-            ("foldl", 3) => lists_foldl(process, ctx, args),
-            ("foldr", 3) => lists_foldr(process, ctx, args),
-            ("foreach", 2) => lists_foreach(process, ctx, args),
-            ("any", 2) => lists_any(process, ctx, args),
-            ("all", 2) => lists_all(process, ctx, args),
-            ("takewhile", 2) => lists_takewhile(process, ctx, args),
-            ("dropwhile", 2) => lists_dropwhile(process, ctx, args),
-            ("partition", 2) => lists_partition(process, ctx, args),
-            ("flatmap", 2) => lists_flatmap(process, ctx, args),
-            (f, a) => panic!("unregistered lists HO BIF dispatch: {f}/{a}"),
-        }
+        // HO_BIF_REGISTRY is empty at v0.5 (all 11 entries dropped); see
+        // the registry doc + the lib.rs "Higher-order functions" section.
+        // The seam is preserved so a future HO BIF that genuinely needs the
+        // apply_fun-from-BIF path can register here; today an idx lookup
+        // is an out-of-range bug.
+        panic!(
+            "HoBifTable index {idx} out of range (HO_BIF_REGISTRY is empty; \
+             a stale registration somewhere?)"
+        );
     }
 }
 

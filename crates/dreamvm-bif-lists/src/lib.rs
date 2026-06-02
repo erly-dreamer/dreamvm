@@ -12,19 +12,19 @@
 //! `dropwhile/2`, `partition/2`, `flatmap/2`) that call user-supplied
 //! `Fun` terms via `BifProcess::apply_fun`.
 //!
-//! ## Higher-order functions
+//! ## Higher-order functions -- all dropped at v0.5
 //!
-//! The 11 HO BIFs live in `higher_order.rs` and are exported via
-//! `HO_BIF_REGISTRY` / `HoBifTable`. Each is generic over `P: BifProcess`
-//! so the body can call `process.apply_fun()` with the `P::Ctx<'_>` context;
-//! `HoBifTable::dispatch::<P>` maps the registry index to the matching
-//! generic function. The interpreter's `dispatch_loop` checks `HoBifTable`
-//! as a third fallback after `BifTable` (erlang BIFs) and `ProcessBifTable`.
-//!
-//! Note: `sort/2`, `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`,
-//! `zipwith/3`, `zipwith3/4` remain deferred to a later chunk (require
-//! a richer process model or are low-priority for the gen_server
-//! load-bearing set).
+//! The 11 lists:* HO intercepts (`map/2`, `filter/2`, `foldl/3`,
+//! `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`,
+//! `dropwhile/2`, `partition/2`, `flatmap/2`) were apply_fun-bound and
+//! have been removed in favour of `lists.beam`'s user-module body for
+//! each. The body of each is the obvious cons-cell recursion
+//! (`fn(F, [H|T]) -> F(H), fn(F, T)`) that invokes `F(H[, Acc])` via
+//! the regular CallFun dispatch path -- not BIF-internal `apply_fun` --
+//! so funs that park on a receive inside the iteration unwind cleanly.
+//! `HO_BIF_REGISTRY` and `HoBifTable` are still present in `dispatch`
+//! as empty seams (a future HO BIF that genuinely needs the
+//! apply_fun-from-BIF path can register there).
 //!
 //! ## Layer
 //!
@@ -42,7 +42,6 @@
 
 mod construction;
 mod dispatch;
-mod higher_order;
 mod key;
 mod search;
 mod sequence;
