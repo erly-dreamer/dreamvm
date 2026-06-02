@@ -21,3 +21,4 @@ acceptance/phoenix_app/.elixir_ls/
 # Override global gitignore: this project intentionally tracks CLAUDE.md
 # as project documentation for agents working in the repo.
 !CLAUDE.md
+*.beam
