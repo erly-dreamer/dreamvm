@@ -175,6 +175,22 @@ pub enum Instruction {
     /// rewrite of the stub. OTP opcode 179.
     NifStart,
 
+    /// `on_load/0` -- marker emitted by the OTP compiler at the head of a
+    /// function declared `-on_load(F/0).`. In C BEAM the loader records
+    /// the address and `code_server:finish_loading/1` runs the function
+    /// after the module is loaded so it can do one-time setup
+    /// (`crypto:on_load/0` loads the NIF stub; `re:on_load/0`,
+    /// `prim_file:on_load/0`, etc.). DREAM does not run on_load callbacks
+    /// yet (`finish_after_on_load/2` is a stub returning `ok`), and the
+    /// affected modules' user-visible BIFs are intercepted natively at
+    /// the dispatch layer, so the on_load body's side effects are
+    /// supplied elsewhere. Treating the marker as a no-op lets the
+    /// loader accept these modules without lowering an unsupported
+    /// opcode. OTP opcode 149. Cross-ref: `dreamvm-interp` intercepts
+    /// `erlang:prepare_loading/{1,2}` (`prepare_on_load`),
+    /// `erlang:finish_after_on_load/2`.
+    OnLoad,
+
     /// `move {src, dst}` -- copy `src` into destination register `dst`.
     Move {
         /// Source operand.

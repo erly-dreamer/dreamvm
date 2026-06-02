@@ -2163,6 +2163,19 @@ fn lower_instruction_into(
             out.push(Instruction::NifStart);
         }
 
+        // on_load/0 -- compile-time marker for the `-on_load(F/0).` callback.
+        // C BEAM records the function so `code_server` can call it after the
+        // module loads (one-time setup like loading a NIF stub or seeding a
+        // persistent_term). DREAM's `finish_after_on_load/2` is a stub
+        // returning `ok`, and the affected modules' user-visible surface is
+        // intercepted natively at the BIF layer (`crypto:supports/0` etc.),
+        // so the on_load body's side effects are supplied elsewhere. The
+        // marker is a no-op at runtime. OTP opcode 149.
+        "on_load" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::OnLoad);
+        }
+
         // try_case_end/1 -- raise error:{try_clause, Src} when no try-of clause matches.
         // OTP source: opcode 107.
         "try_case_end" => {

@@ -4784,9 +4784,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // with no further textual churn.
 
         match instr {
-            Instruction::Label { .. } | Instruction::Line { .. } | Instruction::NifStart => {
-                self.op_marker(module)
-            }
+            Instruction::Label { .. }
+            | Instruction::Line { .. }
+            | Instruction::NifStart
+            | Instruction::OnLoad => self.op_marker(module),
 
             Instruction::FuncInfo {
                 module: fi_module,
