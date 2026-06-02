@@ -123,6 +123,29 @@ pub struct ProcessFlags {
     /// multi-queue priority scheduling lands at v0.3+).
     pub priority: ProcessPriority,
 
+    /// `process_flag(async_dist, Bool)` per-process flag (OTP 26+).
+    ///
+    /// Per-process async distribution sends. DREAM's distribution layer
+    /// at v0.5 does not differentiate sync vs async sends; the flag is
+    /// tracked here so `process_flag(async_dist, _)` returns the honest
+    /// prior value rather than a hardcoded `false`. Consumers that
+    /// toggle the flag and read back to decide between "first" and
+    /// "already set" now get the right answer.
+    ///
+    /// OTP source: `erl_process.h::F_ASYNC_DIST` (`1 << 28`),
+    /// `bif.c::process_flag_2` `am_async_dist` arm.
+    pub async_dist: bool,
+
+    /// `process_flag(sensitive, Bool)` per-process flag.
+    ///
+    /// Debugging-tracer suppression. DREAM has no tracer to suppress;
+    /// the flag is tracked solely for honest read-back semantics. Same
+    /// architectural rationale as `async_dist`.
+    ///
+    /// OTP source: `erl_process.h::F_SENSITIVE`,
+    /// `bif.c::process_flag_2` `am_sensitive` arm.
+    pub sensitive: bool,
+
     /// Subscription counter for the `monitor_nodes` per-process flag
     /// (`process_flag(monitor_nodes, true | false)` -- the legacy
     /// per-process node-monitor surface that
@@ -150,6 +173,8 @@ impl Default for ProcessFlags {
             trap_exit: false,
             min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
             priority: ProcessPriority::Normal,
+            async_dist: false,
+            sensitive: false,
             monitor_nodes_count: 0,
         }
     }

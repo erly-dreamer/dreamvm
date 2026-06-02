@@ -656,24 +656,29 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 /// - `system_logger` -- set the process that receives system-level log
 ///   messages. `logger_proxy:init/1` sets this to `self()` and the
 ///   terminate callbacks set it back to `undefined` or `whereis(logger)`.
-///   DREAM has no kernel-level system-message routing at v0.5; accepting
-///   the flag silently lets logger_proxy start without error. Return
-///   `undefined` (the C BEAM initial value before any logger is running).
+///   DREAM has no kernel-level system-message routing at v0.5; the flag
+///   has no functional effect, but iter 57 tracks it in a process-static
+///   `Mutex<Term>` so the round-trip is honest -- a consumer that sets
+///   the flag and reads it back sees the value just stored, not a
+///   hardcoded `undefined`.
 ///
 /// All other flags raise `badarg`, matching OTP's runtime behaviour for
 /// unknown flags.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `system_flag_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_flag", arity = 2, cost = 2)]
-pub fn bif_system_flag_2(flag: Term, _value: Term) -> Result<Term, Exception> {
+pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
+    use std::sync::{Mutex, OnceLock};
+    static SYSTEM_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
     match &flag.0 {
         Repr::Atom(a) => {
             let name = a.atom().as_str();
             match name {
                 "system_logger" => {
-                    // Accepted silently; return `undefined` (the previous
-                    // value before any logger was installed).
-                    Ok(atom_undefined())
+                    let cell = SYSTEM_LOGGER.get_or_init(|| Mutex::new(atom_undefined()));
+                    let mut guard = cell.lock().expect("system_logger lock poisoned");
+                    let prev = std::mem::replace(&mut *guard, value);
+                    Ok(prev)
                 }
                 _ => Err(Exception::badarg_no_interner()),
             }
