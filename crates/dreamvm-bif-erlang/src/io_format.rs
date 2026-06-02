@@ -600,3 +600,48 @@ mod tests {
         assert!(fmt("~i", vec![]).is_err());
     }
 }
+
+#[cfg(test)]
+mod phase4_iter_tests {
+    use super::*;
+    use dreamvm_term::Term;
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn io_setopts_2_accepts_any_opts_returns_ok() {
+        let r = bif_io_setopts_2_inner(atom("standard_io"), Term::nil()).unwrap();
+        assert_eq!(r, atom("ok"));
+    }
+
+    #[test]
+    fn io_setopts_1_accepts_any_opts_returns_ok() {
+        let r = bif_io_setopts_1_inner(Term::nil()).unwrap();
+        assert_eq!(r, atom("ok"));
+    }
+
+    #[test]
+    fn prim_tty_isatty_stdout_returns_boolean_or_ebadf() {
+        let r = bif_prim_tty_isatty_inner(atom("stdout")).unwrap();
+        let s = match &r.0 {
+            Repr::Atom(a) => a.atom().as_str().to_owned(),
+            _ => panic!("expected atom, got {:?}", r),
+        };
+        // Test runners typically have non-tty stdout; either bool is valid.
+        assert!(s == "true" || s == "false" || s == "ebadf");
+    }
+
+    #[test]
+    fn prim_tty_isatty_unknown_returns_ebadf() {
+        let r = bif_prim_tty_isatty_inner(atom("not_a_fd")).unwrap();
+        assert_eq!(r, atom("ebadf"));
+    }
+
+    #[test]
+    fn prim_tty_isatty_non_atom_returns_ebadf() {
+        let r = bif_prim_tty_isatty_inner(Term::int(0)).unwrap();
+        assert_eq!(r, atom("ebadf"));
+    }
+}

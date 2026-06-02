@@ -121,6 +121,14 @@ fn codepoints_to_list(codepoints: Vec<i64>) -> Term {
 /// `error:badarg`. On valid input, returns the flat codepoint list.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_list", arity = 1, cost = 1)]
 pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
+    // The TOP-LEVEL chardata must be a list (or empty `[]`) or a unicode
+    // binary. OTP rejects a bare integer / atom / tuple at the entry point
+    // even though those types are allowed inside a charlist's structure
+    // (an Int at top level is just a codepoint, not chardata).
+    match &data.0 {
+        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
     let mut out = Vec::new();
     flatten_chardata_utf8(&data, &mut out)?;
     Ok(codepoints_to_list(out))
@@ -145,6 +153,10 @@ pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
 /// implementation when the probe names a real consumer.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_list", arity = 2, cost = 1)]
 pub fn bif_characters_to_list_2(data: Term, encoding: Term) -> Result<Term, Exception> {
+    match &data.0 {
+        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
     let mut out = Vec::new();
     match &encoding.0 {
         Repr::Atom(a) => match a.atom().as_str() {
@@ -179,5 +191,86 @@ fn flatten_chardata_latin1(data: &Term, out: &mut Vec<i64>) -> Result<(), Except
             Ok(())
         }
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(cps: &[i64]) -> Term {
+        cps.iter().rev().fold(Term::nil(), |acc, &cp| {
+            Term(Repr::Cons(Box::new((Term::int(cp), acc))))
+        })
+    }
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn characters_to_list_1_flat_ascii_list_is_identity() {
+        let input = list(&[65, 66, 67]); // "ABC"
+        let r = bif_characters_to_list_1_inner(input).unwrap();
+        assert_eq!(r, list(&[65, 66, 67]));
+    }
+
+    #[test]
+    fn characters_to_list_1_binary_utf8_decodes_to_codepoints() {
+        let r = bif_characters_to_list_1_inner(Term::binary("héllo".as_bytes().to_vec())).unwrap();
+        // 'h' 'é' (0xE9) 'l' 'l' 'o'
+        assert_eq!(r, list(&[0x68, 0xE9, 0x6C, 0x6C, 0x6F]));
+    }
+
+    #[test]
+    fn characters_to_list_1_invalid_utf8_binary_raises_badarg() {
+        let r = bif_characters_to_list_1_inner(Term::binary(vec![0xFF, 0xFE]));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn characters_to_list_1_nested_iolist_flattens() {
+        // ["A", [<<"B">>, [67]], <<"D">>] -> "ABCD"
+        let inner_inner = list(&[67]);
+        let inner = Term(Repr::Cons(Box::new((
+            Term::binary(b"B".to_vec()),
+            Term(Repr::Cons(Box::new((inner_inner, Term::nil())))),
+        ))));
+        let outer = Term(Repr::Cons(Box::new((
+            list(&[65]),
+            Term(Repr::Cons(Box::new((
+                inner,
+                Term(Repr::Cons(Box::new((
+                    Term::binary(b"D".to_vec()),
+                    Term::nil(),
+                )))),
+            )))),
+        ))));
+        let r = bif_characters_to_list_1_inner(outer).unwrap();
+        assert_eq!(r, list(&[65, 66, 67, 68]));
+    }
+
+    #[test]
+    fn characters_to_list_2_latin1_decodes_each_byte_as_codepoint() {
+        let bytes = vec![0xC0u8, 0xC1, 0xC2]; // Latin-1: À Á Â (codepoints 0xC0..0xC2)
+        let r = bif_characters_to_list_2_inner(Term::binary(bytes), atom("latin1")).unwrap();
+        assert_eq!(r, list(&[0xC0, 0xC1, 0xC2]));
+    }
+
+    #[test]
+    fn characters_to_list_2_invalid_encoding_raises_badarg() {
+        let r = bif_characters_to_list_2_inner(Term::binary(b"hi".to_vec()), atom("utf32"));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn characters_to_list_1_non_chardata_raises_badarg() {
+        let r = bif_characters_to_list_1_inner(Term::int(42));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn characters_to_list_1_surrogate_codepoint_raises_badarg() {
+        let r = bif_characters_to_list_1_inner(list(&[0xD800]));
+        assert!(r.is_err());
     }
 }

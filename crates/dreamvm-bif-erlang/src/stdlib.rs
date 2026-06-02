@@ -2369,3 +2369,163 @@ fn digit_value(cp: i64, base: u32) -> Option<u32> {
 fn atom_named(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
+
+#[cfg(test)]
+mod phase4_iter_tests {
+    use super::*;
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+    fn bin(s: &str) -> Term {
+        Term::binary(s.as_bytes().to_vec())
+    }
+    fn list_of_ints(items: &[i64]) -> Term {
+        items.iter().rev().fold(Term::nil(), |acc, &n| {
+            Term(Repr::Cons(Box::new((Term::int(n), acc))))
+        })
+    }
+
+    // ---- binary_part/{2,3} ----
+
+    #[test]
+    fn binary_part_3_extracts_positive_length() {
+        let r = bif_binary_part_3_inner(bin("hello world"), Term::int(6), Term::int(5)).unwrap();
+        assert_eq!(r, bin("world"));
+    }
+
+    #[test]
+    fn binary_part_3_extracts_negative_length() {
+        // Start=11, Length=-5 -> bytes [6..11] = "world"
+        let r = bif_binary_part_3_inner(bin("hello world"), Term::int(11), Term::int(-5)).unwrap();
+        assert_eq!(r, bin("world"));
+    }
+
+    #[test]
+    fn binary_part_3_out_of_range_raises_badarg() {
+        let r = bif_binary_part_3_inner(bin("hi"), Term::int(0), Term::int(10));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn binary_part_2_tuple_form() {
+        let pos_len = Term(Repr::Tuple(vec![Term::int(0), Term::int(3)]));
+        let r = bif_binary_part_2_inner(bin("abcdef"), pos_len).unwrap();
+        assert_eq!(r, bin("abc"));
+    }
+
+    // ---- binary_to_atom / atom_to_binary ----
+
+    #[test]
+    fn binary_to_atom_2_utf8_roundtrips() {
+        let r = bif_binary_to_atom_2_inner(bin("hello"), atom("utf8")).unwrap();
+        assert_eq!(r, atom("hello"));
+    }
+
+    #[test]
+    fn binary_to_atom_2_invalid_utf8_raises_badarg() {
+        let r = bif_binary_to_atom_2_inner(Term::binary(vec![0xFFu8]), atom("utf8"));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn atom_to_binary_2_utf8_roundtrips() {
+        let r = bif_atom_to_binary_2_inner(atom("hello"), atom("utf8")).unwrap();
+        assert_eq!(r, bin("hello"));
+    }
+
+    #[test]
+    fn atom_to_binary_2_latin1_outside_range_raises_badarg() {
+        // Codepoint 0x100 doesn't fit in latin1.
+        let big_atom = atom("\u{0100}");
+        let r = bif_atom_to_binary_2_inner(big_atom, atom("latin1"));
+        assert!(r.is_err());
+    }
+
+    // ---- erts_internal:list_to_integer/2 ----
+
+    #[test]
+    fn list_to_integer_2_parses_decimal() {
+        let r = bif_erts_internal_list_to_integer_inner(
+            list_of_ints(&[b'1' as i64, b'2' as i64, b'3' as i64]),
+            Term::int(10),
+        )
+        .unwrap();
+        // {123, []}
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Int(123)));
+                assert!(matches!(&elems[1].0, Repr::Nil));
+            }
+            _ => panic!("expected {{123, []}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn list_to_integer_2_negative_sign() {
+        let r = bif_erts_internal_list_to_integer_inner(
+            list_of_ints(&[b'-' as i64, b'4' as i64, b'2' as i64]),
+            Term::int(10),
+        )
+        .unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Int(-42)));
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn list_to_integer_2_with_trailing_garbage() {
+        let r = bif_erts_internal_list_to_integer_inner(
+            list_of_ints(&[b'1' as i64, b'2' as i64, b'a' as i64, b'b' as i64]),
+            Term::int(10),
+        )
+        .unwrap();
+        // Result is {12, "ab"} where Rest is the remaining list.
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Int(12)));
+                // Tail is non-empty list starting with 'a'
+                assert!(matches!(&elems[1].0, Repr::Cons(_)));
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn list_to_integer_2_empty_returns_no_integer() {
+        let r = bif_erts_internal_list_to_integer_inner(Term::nil(), Term::int(10)).unwrap();
+        assert_eq!(r, atom("no_integer"));
+    }
+
+    #[test]
+    fn list_to_integer_2_non_list_returns_not_a_list() {
+        let r = bif_erts_internal_list_to_integer_inner(Term::int(42), Term::int(10)).unwrap();
+        assert_eq!(r, atom("not_a_list"));
+    }
+
+    #[test]
+    fn list_to_integer_2_bad_base_returns_badarg() {
+        let r =
+            bif_erts_internal_list_to_integer_inner(list_of_ints(&[b'1' as i64]), Term::int(99))
+                .unwrap();
+        assert_eq!(r, atom("badarg"));
+    }
+
+    #[test]
+    fn list_to_integer_2_hex_base_16() {
+        let r = bif_erts_internal_list_to_integer_inner(
+            list_of_ints(&[b'F' as i64, b'F' as i64]),
+            Term::int(16),
+        )
+        .unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) => {
+                assert!(matches!(&elems[0].0, Repr::Int(255)));
+            }
+            _ => panic!(),
+        }
+    }
+}

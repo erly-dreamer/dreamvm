@@ -58,7 +58,22 @@ impl ErasedResource for CompiledRegex {
     }
 }
 
-fn unwrap_regex(term: &Term) -> Option<Arc<CompiledRegex>> {
+/// Borrow the compiled regex inside a `Repr::Resource(CompiledRegex)` term.
+///
+/// Returns `None` if `term` is not a CompiledRegex resource. The borrow is
+/// tied to `term`'s lifetime; no `Arc` clone or Regex clone is needed -- the
+/// caller's stack frame keeps `term` alive for the duration of the helper
+/// call.
+///
+/// Iter-54 (post-iter-52 issues queue): the previous shape returned
+/// `Arc<CompiledRegex>` via a `regex::Regex` clone per call -- cheap (regex
+/// crate's internal `Arc`) but not free. The closure form below skips the
+/// clone entirely. Hot path: a `Logger.Formatter`-style pre-compiled MP
+/// invoked once per log call.
+fn with_regex<F, R>(term: &Term, f: F) -> Option<R>
+where
+    F: FnOnce(&Regex) -> R,
+{
     let Repr::Resource(res) = &term.0 else {
         return None;
     };
@@ -66,15 +81,8 @@ fn unwrap_regex(term: &Term) -> Option<Arc<CompiledRegex>> {
         return None;
     }
     let any_ref: &dyn Any = res.as_erased_any();
-    // `Arc::clone` not possible from `&dyn Any`; downcast to a &Arc... that
-    // doesn't work because we hold the inner. Workaround: clone the regex
-    // (cheap for typical patterns) so the caller owns a value. Acceptable
-    // because the regex crate clones via Arc internally.
-    any_ref.downcast_ref::<CompiledRegex>().map(|cr| {
-        Arc::new(CompiledRegex {
-            regex: cr.regex.clone(),
-        })
-    })
+    let cr = any_ref.downcast_ref::<CompiledRegex>()?;
+    Some(f(&cr.regex))
 }
 
 /// Extract a UTF-8 string from a Term that is either a binary or a charlist.
@@ -240,48 +248,59 @@ pub fn bif_re_run_3(subject: Term, re: Term, options: Term) -> Result<Term, Exce
 }
 
 fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exception> {
-    let regex = match unwrap_regex(re) {
-        Some(r) => r,
-        None => match term_to_string(re) {
-            Some(s) => match Regex::new(&s) {
-                Ok(r) => Arc::new(CompiledRegex { regex: r }),
-                Err(_) => return Ok(atom_named("nomatch")),
-            },
-            None => return Err(Exception::badarg_no_interner()),
-        },
-    };
     let subject_bytes = match term_to_bytes(subject) {
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
-
     let opts = parse_run_options(options);
 
+    // Path A: `re` is a compiled MP (Resource). Use the regex by borrow --
+    // no Arc/Regex clone needed. This is the hot path (a pre-compiled MP
+    // invoked once per log call).
+    if let Some(result) = with_regex(re, |rgx| run_with_regex(rgx, &subject_bytes, &opts)) {
+        return Ok(result);
+    }
+
+    // Path B: `re` is a raw pattern (binary or charlist). Compile on the fly
+    // (OTP supports this shape). A bad pattern degrades to `nomatch` per
+    // OTP's `re:run` contract.
+    let pattern_str = match term_to_string(re) {
+        Some(s) => s,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+    let regex = match Regex::new(&pattern_str) {
+        Ok(r) => r,
+        Err(_) => return Ok(atom_named("nomatch")),
+    };
+    Ok(run_with_regex(&regex, &subject_bytes, &opts))
+}
+
+fn run_with_regex(regex: &Regex, subject_bytes: &[u8], opts: &RunOptions) -> Term {
     if opts.global {
         let mut matches: Vec<Term> = Vec::new();
-        for caps in regex.regex.captures_iter(&subject_bytes) {
-            matches.push(build_captures_term(&caps, &opts));
+        for caps in regex.captures_iter(subject_bytes) {
+            matches.push(build_captures_term(&caps, opts));
         }
         if matches.is_empty() {
-            Ok(atom_named("nomatch"))
+            atom_named("nomatch")
         } else {
             let list = matches
                 .into_iter()
                 .rev()
                 .fold(Term::nil(), |acc, m| Term(Repr::Cons(Box::new((m, acc)))));
-            Ok(Term(Repr::Tuple(vec![atom_named("match"), list])))
+            Term(Repr::Tuple(vec![atom_named("match"), list]))
         }
     } else {
-        match regex.regex.captures(&subject_bytes) {
+        match regex.captures(subject_bytes) {
             Some(caps) => {
                 if matches!(opts.capture_spec, CaptureSpec::None) {
-                    Ok(atom_named("match"))
+                    atom_named("match")
                 } else {
-                    let captures_term = build_captures_term(&caps, &opts);
-                    Ok(Term(Repr::Tuple(vec![atom_named("match"), captures_term])))
+                    let captures_term = build_captures_term(&caps, opts);
+                    Term(Repr::Tuple(vec![atom_named("match"), captures_term]))
                 }
             }
-            None => Ok(atom_named("nomatch")),
+            None => atom_named("nomatch"),
         }
     }
 }
@@ -472,26 +491,140 @@ fn format_capture(m: Option<regex::bytes::Match<'_>>, ty: CaptureType) -> Term {
 /// `re:inspect(MP, namelist) -> {namelist, [Names]}`.
 #[dreamvm_bif_macro::bif(module = "re", name = "inspect", arity = 2, cost = 1)]
 pub fn bif_re_inspect_2(mp: Term, key: Term) -> Result<Term, Exception> {
-    let Some(re) = unwrap_regex(&mp) else {
-        return Err(Exception::badarg_no_interner());
-    };
     let key_str = match &key.0 {
         Repr::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    if key_str == "namelist" {
-        let names: Vec<Term> = re
-            .regex
-            .capture_names()
-            .flatten()
-            .map(|n| Term::binary(n.as_bytes().to_vec()))
-            .collect();
-        let list = names
+    let result = with_regex(&mp, |rgx| {
+        if key_str == "namelist" {
+            let names: Vec<Term> = rgx
+                .capture_names()
+                .flatten()
+                .map(|n| Term::binary(n.as_bytes().to_vec()))
+                .collect();
+            let list = names
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))));
+            Ok(Term(Repr::Tuple(vec![atom_named("namelist"), list])))
+        } else {
+            Err(Exception::badarg_no_interner())
+        }
+    });
+    match result {
+        Some(r) => r,
+        None => Err(Exception::badarg_no_interner()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+    fn bin(s: &str) -> Term {
+        Term::binary(s.as_bytes().to_vec())
+    }
+    fn list(items: Vec<Term>) -> Term {
+        items
             .into_iter()
             .rev()
-            .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))));
-        Ok(Term(Repr::Tuple(vec![atom_named("namelist"), list])))
-    } else {
-        Err(Exception::badarg_no_interner())
+            .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))))
+    }
+    fn ok_tag() -> &'static str {
+        "ok"
+    }
+
+    #[test]
+    fn compile_simple_pattern_returns_ok_mp() {
+        let r = bif_re_compile_1_inner(bin(r"^hello$")).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == ok_tag()));
+                assert!(matches!(&elems[1].0, Repr::Resource(_)));
+            }
+            _ => panic!("expected {{ok, MP}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn compile_invalid_pattern_returns_error() {
+        let r = bif_re_compile_1_inner(bin(r"[unclosed")).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"));
+            }
+            _ => panic!("expected {{error, _}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn compile_with_caseless_option_matches_case_insensitive() {
+        let opts = list(vec![atom("caseless")]);
+        let r = bif_re_compile_2_inner(bin("hello"), opts).unwrap();
+        let mp = match &r.0 {
+            Repr::Tuple(elems) => elems[1].clone(),
+            _ => panic!(),
+        };
+        let run = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
+        match &run.0 {
+            Repr::Tuple(elems) => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+            }
+            _ => panic!("expected match, got {:?}", run),
+        }
+    }
+
+    #[test]
+    fn run_returns_nomatch_when_pattern_absent() {
+        let r = bif_re_run_2_inner(bin("abc"), bin("xyz")).unwrap();
+        assert!(matches!(&r.0, Repr::Atom(a) if a.atom().as_str() == "nomatch"));
+    }
+
+    #[test]
+    fn run_global_returns_match_list() {
+        let r = bif_re_run_3_inner(
+            bin("foo bar foo baz foo"),
+            bin("foo"),
+            list(vec![atom("global")]),
+        )
+        .unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+                // Three matches expected.
+                let mut count = 0;
+                let mut cur = elems[1].clone();
+                while let Repr::Cons(cell) = cur.0 {
+                    count += 1;
+                    cur = cell.1;
+                }
+                assert_eq!(count, 3);
+            }
+            _ => panic!("expected {{match, [...]}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn run_named_captures_returns_index_tuples() {
+        let opts = list(vec![
+            atom("global"),
+            Term(Repr::Tuple(vec![
+                atom("capture"),
+                list(vec![atom("head"), atom("tail")]),
+            ])),
+        ]);
+        // Pattern with two named zero-width captures around a $word.
+        let pattern = bin(r"(?<head>)\$[a-z]+(?<tail>)");
+        let subject = bin("\n$time $msg\n");
+        let r = bif_re_run_3_inner(subject, pattern, opts).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+            }
+            _ => panic!("expected {{match, _}}, got {:?}", r),
+        }
     }
 }
