@@ -23,9 +23,9 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::arith::{
-    ARITH_COST, bif_abs_inner, bif_add_inner, bif_ceil_inner, bif_div_inner, bif_floor_inner,
-    bif_mul_inner, bif_neg_inner, bif_rem_inner, bif_round_inner, bif_sub_inner, bif_trunc_inner,
-    bif_unary_plus_inner,
+    ARITH_COST, bif_abs_inner, bif_add_inner, bif_ceil_inner, bif_div_inner, bif_float_inner,
+    bif_floor_inner, bif_mul_inner, bif_neg_inner, bif_rem_inner, bif_round_inner, bif_sub_inner,
+    bif_trunc_inner, bif_unary_plus_inner,
 };
 use crate::binary_mod::{
     BINARY_COST, bif_binary_at_2_inner, bif_binary_bin_to_list_1_inner,
@@ -213,6 +213,11 @@ fn shim_ceil(args: &[Term]) -> Result<Term, Exception> {
 fn shim_floor(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_floor_inner(args[0].clone())
+}
+
+fn shim_float(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_float_inner(args[0].clone())
 }
 
 fn shim_bsl(args: &[Term]) -> Result<Term, Exception> {
@@ -1308,6 +1313,16 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: ARITH_COST,
         func: shim_floor,
+    },
+    // erlang:float/1 -- coerce a number to float. Surface from
+    // `Elixir.Float.beam`'s `Elixir.Float:parse/1` autoload, and OTP-
+    // internal numeric coercion sites.
+    BifEntry {
+        module: "erlang",
+        function: "float",
+        arity: 1,
+        cost: ARITH_COST,
+        func: shim_float,
     },
     // --- Comparison (cost = 1) ---
     BifEntry {

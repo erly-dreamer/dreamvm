@@ -1841,6 +1841,33 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_get_float2/7 -- legacy fixed-size float extract from a match
+        // context. Sibling of bs_get_integer2; the bs_match command list
+        // does not fold floats.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1180`.
+        // ------------------------------------------------------------------
+        "bs_get_float2" => {
+            expect_arg_count(op, args, 7)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            let live = require_u(op, args, 2, "live")?;
+            let size = lower_operand(op, args, 3, "size", atom_table)?;
+            let unit = require_u(op, args, 4, "unit")?;
+            let flags = bs_flags(op, args, 5, "flags")?;
+            let dst = require_dst_reg(op, args, 6, "dst")?;
+            out.push(Instruction::BsGetFloat2 {
+                fail,
+                ms,
+                live,
+                size,
+                unit,
+                flags,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // bs_get_binary2/7 -- legacy fixed-size binary extract from a match
         // context.
         //

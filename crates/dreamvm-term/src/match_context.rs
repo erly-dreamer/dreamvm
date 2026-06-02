@@ -118,6 +118,11 @@ pub enum BitExtractError {
     /// branches to its `fail` label), mirroring OTP's `THE_NON_VALUE` return
     /// from `erts_bs_get_utf8` (`erts/emulator/beam/erl_bits.c:2115`).
     InvalidUtf8,
+    /// `bs_get_float2` was asked for a field size that isn't a valid IEEE
+    /// width (16, 32, or 64 bits, or 0). OTP returns `THE_NON_VALUE` from
+    /// `erts_bs_get_float_2` (`erl_bits.c:578`), which is observed as a
+    /// match failure at the call site.
+    InvalidFloatSize,
 }
 
 impl BinaryMatchContext {
@@ -221,6 +226,59 @@ impl BinaryMatchContext {
         };
 
         Ok(Term::bigint_or_int(value))
+    }
+
+    /// Extract `num_bits` as an IEEE-754 float term and advance the position.
+    ///
+    /// Mirrors `erts_bs_get_float_2` (`erts/emulator/beam/erl_bits.c:578`):
+    /// only `num_bits == 0`, `16`, `32`, or `64` is valid; other sizes return
+    /// `Err(InvalidFloatSize)` and the caller branches to `fail`. Endianness
+    /// is read from `flags`; the `signed` bit is ignored (floats carry their
+    /// own sign).
+    ///
+    /// `num_bits == 0` yields `0.0` (the OTP fast path). Half-precision
+    /// (binary16) is converted to `f64` by hand-decoding the IEEE-754
+    /// sign/exponent/mantissa fields; the OTP source uses the same approach
+    /// (`bin_to_double_16`).
+    pub fn get_float(
+        &mut self,
+        num_bits: usize,
+        flags: FieldFlags,
+    ) -> Result<Term, BitExtractError> {
+        if self.bits_remaining() < num_bits {
+            return Err(BitExtractError::NotEnoughBits);
+        }
+        if num_bits == 0 {
+            self.bit_pos = self.bit_pos.saturating_add(0);
+            return Ok(Term::from(0.0));
+        }
+        if num_bits != 16 && num_bits != 32 && num_bits != 64 {
+            return Err(BitExtractError::InvalidFloatSize);
+        }
+
+        let little = flags.resolved_little();
+
+        // Read the raw bits as a big-endian unsigned integer first, then
+        // re-byte-swap for little-endian storage. `read_*_endian` give
+        // arbitrary-precision results; converting to a u64 is safe because
+        // the bit count is bounded at 64.
+        let raw = if little {
+            self.read_little_endian(num_bits)
+        } else {
+            self.read_big_endian(num_bits)
+        };
+        let bits: u64 = (&raw).try_into().expect("float field <= 64 bits");
+
+        self.bit_pos += num_bits;
+
+        let value = match num_bits {
+            16 => half_to_f64(bits as u16),
+            32 => f32::from_bits(bits as u32) as f64,
+            64 => f64::from_bits(bits),
+            _ => unreachable!(),
+        };
+
+        Ok(Term::from(value))
     }
 
     /// Read `num_bits` MSB-first as an unsigned big-endian magnitude.
@@ -545,6 +603,37 @@ impl BinaryMatchContext {
         let num_bytes = num_bits / 8;
         Ok(self.base[start_byte..start_byte + num_bytes].to_vec())
     }
+}
+
+/// Convert an IEEE-754 binary16 (half-precision) bit pattern to `f64`.
+///
+/// binary16 layout (most significant bit first): 1 sign bit, 5 exponent bits
+/// (bias 15), 10 mantissa bits. Subnormals, infinities, and NaN handled the
+/// same way OTP does in `bin_to_double_16` (`erts/emulator/beam/erl_bits.c`).
+fn half_to_f64(bits: u16) -> f64 {
+    let sign = (bits >> 15) & 0x1;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = (bits & 0x3FF) as u64;
+
+    let sign_f = if sign == 1 { -1.0_f64 } else { 1.0_f64 };
+
+    if exp == 0 {
+        // Zero or subnormal: value = (-1)^sign * 2^-14 * (mant / 2^10).
+        if mant == 0 {
+            return sign_f * 0.0;
+        }
+        return sign_f * (mant as f64) * 2.0_f64.powi(-24);
+    }
+    if exp == 0x1F {
+        // Infinity or NaN.
+        if mant == 0 {
+            return sign_f * f64::INFINITY;
+        }
+        return f64::NAN;
+    }
+    // Normal: value = (-1)^sign * 2^(exp - 15) * (1 + mant / 2^10).
+    let mantissa = 1.0_f64 + (mant as f64) / 1024.0;
+    sign_f * mantissa * 2.0_f64.powi(exp as i32 - 15)
 }
 
 /// Compose a 16-bit value from two source bytes by endianness.
@@ -981,6 +1070,100 @@ mod tests {
         let mut c = ctx(&[0x00, 0x00, 0x00]);
         assert_eq!(
             c.get_utf32(FieldFlags::default()),
+            Err(BitExtractError::NotEnoughBits)
+        );
+    }
+
+    /// `bs_get_float2` recovers a big-endian IEEE-754 double exactly.
+    #[test]
+    fn get_float_64_big_endian_roundtrip() {
+        let v: f64 = std::f64::consts::PI;
+        let bytes = v.to_be_bytes();
+        let mut c = ctx(&bytes);
+        let term = c.get_float(64, FieldFlags::default()).expect("ok");
+        // Round-trip via Term -> f64 by extracting bit pattern from the
+        // formatted display would be brittle; the public surface gives us
+        // the Term back, so compare via to_bits round-trip.
+        let recovered: f64 = term.try_into().expect("float");
+        assert_eq!(recovered.to_bits(), v.to_bits());
+    }
+
+    /// Little-endian byte order is honoured.
+    #[test]
+    fn get_float_64_little_endian_roundtrip() {
+        let v: f64 = -123.456;
+        let bytes = v.to_le_bytes();
+        let mut c = ctx(&bytes);
+        let flags = FieldFlags {
+            little: true,
+            ..FieldFlags::default()
+        };
+        let term = c.get_float(64, flags).expect("ok");
+        let recovered: f64 = term.try_into().expect("float");
+        assert_eq!(recovered.to_bits(), v.to_bits());
+    }
+
+    /// Single-precision -- promoted to f64 losslessly.
+    #[test]
+    fn get_float_32_big_endian() {
+        let v: f32 = 1.5_f32;
+        let bytes = v.to_be_bytes();
+        let mut c = ctx(&bytes);
+        let term = c.get_float(32, FieldFlags::default()).expect("ok");
+        let recovered: f64 = term.try_into().expect("float");
+        assert_eq!(recovered, v as f64);
+    }
+
+    /// Half-precision -- bit-decomposed to f64. Spot-check 1.0 and -2.0
+    /// (canonical IEEE-754 binary16 patterns) and zero.
+    #[test]
+    fn get_float_16_normal_values() {
+        // binary16 1.0: sign=0, exp=01111 (15, the bias), mant=0 -> 0x3C00.
+        let mut c = ctx(&[0x3C, 0x00]);
+        let term = c.get_float(16, FieldFlags::default()).expect("ok");
+        let recovered: f64 = term.try_into().expect("float");
+        assert_eq!(recovered, 1.0);
+
+        // binary16 -2.0: sign=1, exp=10000 (16), mant=0 -> 0xC000.
+        let mut c = ctx(&[0xC0, 0x00]);
+        let term = c.get_float(16, FieldFlags::default()).expect("ok");
+        let recovered: f64 = term.try_into().expect("float");
+        assert_eq!(recovered, -2.0);
+
+        // binary16 +0.0: all zeros.
+        let mut c = ctx(&[0x00, 0x00]);
+        let term = c.get_float(16, FieldFlags::default()).expect("ok");
+        let recovered: f64 = term.try_into().expect("float");
+        assert_eq!(recovered, 0.0);
+    }
+
+    /// `num_bits == 0` yields `0.0` (OTP fast path).
+    #[test]
+    fn get_float_zero_size_yields_zero() {
+        let mut c = ctx(&[0x42, 0x43]);
+        let term = c.get_float(0, FieldFlags::default()).expect("ok");
+        let recovered: f64 = term.try_into().expect("float");
+        assert_eq!(recovered, 0.0);
+        // Position must not have advanced.
+        assert_eq!(c.bits_remaining(), 16);
+    }
+
+    /// Invalid bit count rejects with `InvalidFloatSize`.
+    #[test]
+    fn get_float_invalid_size_rejects() {
+        let mut c = ctx(&[0; 16]);
+        assert_eq!(
+            c.get_float(24, FieldFlags::default()),
+            Err(BitExtractError::InvalidFloatSize)
+        );
+    }
+
+    /// Truncated input branches via `NotEnoughBits`.
+    #[test]
+    fn get_float_truncated_returns_not_enough_bits() {
+        let mut c = ctx(&[0x40, 0x09]); // 16 bits, request 64.
+        assert_eq!(
+            c.get_float(64, FieldFlags::default()),
             Err(BitExtractError::NotEnoughBits)
         );
     }

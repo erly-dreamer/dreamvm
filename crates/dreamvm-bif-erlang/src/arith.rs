@@ -436,6 +436,31 @@ pub fn bif_floor(a: Term) -> Result<Term, Exception> {
     }
 }
 
+/// `erlang:float/1` -- numeric coercion to float.
+///
+/// Integers (small and big) promote to `f64`; floats pass through; anything
+/// else raises `badarg`. A bignum that exceeds the `f64` range loses
+/// precision the same way OTP's `BigInt -> float` conversion does -- the
+/// value rounds to the nearest representable double, with `+inf` / `-inf`
+/// at the saturation boundary.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c::erlang_float_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "float", arity = 1, cost = 1)]
+pub fn bif_float(a: Term) -> Result<Term, Exception> {
+    use num_traits::ToPrimitive;
+    match &a.0 {
+        Repr::Float(_) => Ok(a),
+        Repr::Int(n) => Ok(Term::from(*n as f64)),
+        Repr::BigInt(b) => {
+            // ToPrimitive::to_f64 returns the nearest representable double;
+            // saturates to +/- inf for values outside the f64 range.
+            let f = b.to_f64().ok_or_else(Exception::badarg_no_interner)?;
+            Ok(Term::from(f))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "trunc", arity = 1, cost = 2)]
 pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
     match &a.0 {

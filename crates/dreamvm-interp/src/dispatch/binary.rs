@@ -229,6 +229,9 @@ fn run_command(
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_integer never returns InvalidUtf8")
                 }
+                Err(BitExtractError::InvalidFloatSize) => {
+                    unreachable!("get_integer never returns InvalidFloatSize")
+                }
             }
         }
         // binary: extract size*unit bits (or all remaining) as a sub-binary.
@@ -253,6 +256,9 @@ fn run_command(
                 }),
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_binary never returns InvalidUtf8")
+                }
+                Err(BitExtractError::InvalidFloatSize) => {
+                    unreachable!("get_binary never returns InvalidFloatSize")
                 }
             }
         }
@@ -286,6 +292,9 @@ fn run_command(
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_tail never returns InvalidUtf8")
                 }
+                Err(BitExtractError::InvalidFloatSize) => {
+                    unreachable!("get_tail never returns InvalidFloatSize")
+                }
             }
         }
     }
@@ -314,6 +323,9 @@ pub(crate) fn get_tail<P: SchedulingPolicy>(
             }
             Err(BitExtractError::NotEnoughBits) => unreachable!("get_tail consumes all remaining"),
             Err(BitExtractError::InvalidUtf8) => unreachable!("get_tail never returns InvalidUtf8"),
+            Err(BitExtractError::InvalidFloatSize) => {
+                unreachable!("get_tail never returns InvalidFloatSize")
+            }
         }
     };
     // Write the advanced context back, then the tail.
@@ -508,6 +520,9 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
         Err(BitExtractError::InvalidUtf8) => {
             unreachable!("get_binary/get_tail never return InvalidUtf8")
         }
+        Err(BitExtractError::InvalidFloatSize) => {
+            unreachable!("get_binary/get_tail never return InvalidFloatSize")
+        }
     }
 }
 
@@ -557,6 +572,57 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) => branch_fail(process, module, fail),
         Err(BitExtractError::Unaligned) => unreachable!("integers are never byte-sliced"),
         Err(BitExtractError::InvalidUtf8) => unreachable!("get_integer never returns InvalidUtf8"),
+        Err(BitExtractError::InvalidFloatSize) => {
+            unreachable!("get_integer never returns InvalidFloatSize")
+        }
+    }
+}
+
+/// `bs_get_float2 {fail, ms, size, unit, flags, dst}` -- extract `size * unit`
+/// bits as an IEEE-754 float from the match context in `ms`. The bit count
+/// must be 0, 16, 32, or 64; other sizes branch to `fail`. Mirrors
+/// `get_binary2`/`get_integer2`'s commit-on-success discipline.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_float2<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    size: &Operand,
+    unit: u32,
+    flags: BsFieldFlags,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+
+    let size_value = eval_operand(size, process)?;
+    let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
+        name: "bs_get_float2: size operand was not an integer",
+    })?;
+    if n < 0 {
+        return branch_fail(process, module, fail);
+    }
+    let num_bits = (n as usize) * (unit as usize);
+
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_get_float2: source register did not hold a match context",
+        })?;
+
+    match ctx.get_float(num_bits, term_flags(flags)) {
+        Ok(term) => {
+            store_register(ms_reg, ctx_term, process)?;
+            store_register(dst, term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidFloatSize) => {
+            branch_fail(process, module, fail)
+        }
+        Err(BitExtractError::Unaligned) => unreachable!("floats are not byte-sliced"),
+        Err(BitExtractError::InvalidUtf8) => unreachable!("get_float never returns InvalidUtf8"),
     }
 }
 
@@ -645,6 +711,9 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
             name: "bs_get_utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
         }),
+        Err(BitExtractError::InvalidFloatSize) => {
+            unreachable!("get_utf8 never returns InvalidFloatSize")
+        }
     }
 }
 
@@ -684,6 +753,9 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
             name: "bs_skip_utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
         }),
+        Err(BitExtractError::InvalidFloatSize) => {
+            unreachable!("skip_utf8 never returns InvalidFloatSize")
+        }
     }
 }
 
@@ -724,6 +796,9 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
             name: "bs_get_utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
         }),
+        Err(BitExtractError::InvalidFloatSize) => {
+            unreachable!("get_utf16 never returns InvalidFloatSize")
+        }
     }
 }
 
@@ -764,6 +839,9 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
             name: "bs_get_utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
         }),
+        Err(BitExtractError::InvalidFloatSize) => {
+            unreachable!("get_utf32 never returns InvalidFloatSize")
+        }
     }
 }
 

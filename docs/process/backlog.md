@@ -533,6 +533,24 @@ cross-referenced against the band-aid that papered over it.
   fix:** the bit-level binary representation pending elsewhere
   (`docs/crates/dreamvm-term.md` *Deferred*).
 
+- **DONE -- `bs_get_float2` opcode lowering + `erlang:float/1`
+  BIF.** Sibling of `bs_get_integer2`: new IR variant
+  `Instruction::BsGetFloat2`, lowerer arm, dispatch shim, and
+  `BinaryMatchContext::get_float` primitive that handles
+  binary16/32/64 with endianness. `BitExtractError::InvalidFloatSize`
+  was added for the OTP-mirroring "invalid bit count -> branch
+  fail" path. `erlang:float/1` numeric coercion BIF registered
+  (was the actual surface blocking Elixir.Float.beam autoload --
+  the backlog's prior "bs_get_float2 is the blocker" diagnosis was
+  wrong; the bit-syntax claim was outdated and no module in the
+  pinned OTP 28.3 / Elixir 1.19.4 actually emits the opcode).
+  Net effect: `Elixir.Float.beam`, `Elixir.Regex.beam`, and
+  `rand.beam` all lower cleanly now. `rand.beam` pinned green in
+  `phase3_otp_module_loadability.rs`. **Follow-up:** drop the iter
+  6 `Elixir.Float:{ceil,floor,round}/{1,2}` native intercepts so
+  the (correct) loaded Elixir body wins -- the round/2 intercept
+  was the double-wrong workaround that surfaced this entry.
+
 - **HO BIF kernel-boot dependency: `maps:fold/3` is the *only*
   load-bearing one.** Bisection (Phase 5 post-Z6 cleanup): emptying
   the `dreamvm-bif-lists` `HO_BIF_REGISTRY` (all 11 lists HO BIFs)

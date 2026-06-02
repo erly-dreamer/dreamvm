@@ -92,6 +92,13 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // lowers cleanly through the kernel autoload sweep. Pinned green here so
     // a future opcode regression on any of the three surfaces fires loudly.
     ("unicode", Expect::Ok),
+    // `rand.beam` now lowers cleanly: `erlang:float/1` is a registered BIF
+    // and the IR covers all opcodes rand emits. Pinned so a future regression
+    // on the numeric BIF surface fires loudly. The current `rand:seed/2` /
+    // `rand:uniform/1` BIF intercepts (iter 46 "stubs that lie") still win
+    // precedence over the loaded body until they are removed in favour of
+    // the real `rand` implementation.
+    ("rand", Expect::Ok),
 ];
 
 #[derive(Debug, Clone, Copy)]

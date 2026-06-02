@@ -4849,6 +4849,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ..
             } => self.op_bs_get_integer2(fail, ms, size, unit, flags, dst, module),
 
+            Instruction::BsGetFloat2 {
+                fail,
+                ms,
+                size,
+                unit,
+                flags,
+                dst,
+                ..
+            } => self.op_bs_get_float2(fail, ms, size, unit, flags, dst, module),
+
             Instruction::BsGetUtf8 { fail, ms, dst } => self.op_bs_get_utf8(fail, ms, dst, module),
 
             Instruction::BsSkipUtf8 { fail, ms } => self.op_bs_skip_utf8(fail, ms, module),
@@ -10054,6 +10064,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         dispatch::binary::get_integer2(
+            self.process,
+            &self.cur_module,
+            *fail,
+            ms,
+            size,
+            *unit,
+            *flags,
+            *dst,
+        )?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Opcode helper for [`Instruction::BsGetFloat2`].
+    ///
+    /// Sibling of `op_bs_get_integer2`. Reads `size * unit` bits from the
+    /// match context as an IEEE-754 float; bit-count must be 0, 16, 32,
+    /// or 64. Invalid sizes and length shortfalls branch to `fail`.
+    #[allow(clippy::too_many_arguments)]
+    fn op_bs_get_float2(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        size: &Operand,
+        unit: &u32,
+        flags: &BsFieldFlags,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::get_float2(
             self.process,
             &self.cur_module,
             *fail,

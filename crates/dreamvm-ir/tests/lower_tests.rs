@@ -2270,6 +2270,60 @@ fn bs_get_binary2_fixed_size_lowers_with_size_all_false() {
 }
 
 #[test]
+fn bs_get_float2_lowers_with_fail_ms_size_unit_flags_dst() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_get_float2", 118, 7),
+                vec![
+                    DisasmOperand::Label(1),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::U(2),    // Live
+                    DisasmOperand::U(8),    // Sz = 8
+                    DisasmOperand::U(8),    // Unit = 8 (-> 64 bits)
+                    DisasmOperand::U(0x02), // Flags: little
+                    DisasmOperand::XReg(1), // Dst
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let got = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsGetFloat2 {
+                unit, flags, dst, ..
+            } => Some((*unit, *flags, *dst)),
+            _ => None,
+        })
+        .expect("BsGetFloat2 emitted");
+    assert_eq!(got.0, 8, "unit carried unchanged");
+    assert!(got.1.little, "little-endian flag carried");
+    assert_eq!(got.2, Register::X(1), "dst carried unchanged");
+}
+
+#[test]
 fn bs_get_binary2_size_all_atom_lowers_with_size_all_true() {
     use std::str::FromStr;
     let table = make_table();

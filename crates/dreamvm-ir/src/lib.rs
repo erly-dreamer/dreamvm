@@ -1257,6 +1257,36 @@ pub enum Instruction {
         dst: Register,
     },
 
+    /// `bs_get_float2 {fail, ms, live, size, unit, flags, dst}` -- extract
+    /// `size * unit` bits from a match context as an IEEE-754 float.
+    ///
+    /// Sibling of [`Instruction::BsGetInteger2`]; the `bs_match` command list
+    /// folds integer / binary extracts but not floats, so OTP 28 still emits
+    /// the standalone opcode for any float pattern. `size * unit` must be 0,
+    /// 16, 32, or 64 (the IEEE half/single/double widths); other sizes
+    /// branch to `fail`. `live` is the GC-live-register hint (unused);
+    /// `flags` carries endianness (and `signed` which is ignored here --
+    /// floats carry their own sign).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1180` (`bs_get_float2`);
+    /// body at `erts/emulator/beam/erl_bits.c:578` (`erts_bs_get_float_2`).
+    BsGetFloat2 {
+        /// Failure label (or `Label::NO_FAIL`).
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Field size in units (register or literal).
+        size: Operand,
+        /// Bits-per-unit multiplier.
+        unit: u32,
+        /// Endianness flags.
+        flags: BsFieldFlags,
+        /// Destination register for the extracted float.
+        dst: Register,
+    },
+
     /// `bs_get_binary2 {fail, ms, live, size, unit, flags, dst}` -- extract
     /// `size * unit` bits from a match context as a sub-binary.
     ///
