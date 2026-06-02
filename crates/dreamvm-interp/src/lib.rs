@@ -9221,6 +9221,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let arity_usize = *arity as usize;
         let fun_term = self.process.x_regs[arity_usize].clone();
+        self.dispatch_call_fun_term(fun_term, *arity, "CallFun", true)
+    }
+
+    /// Shared dispatch body for `CallFun` and `CallFun2`. Both opcodes
+    /// resolve to "invoke this closure with N args from X[0..N]"; they
+    /// differ only in how the closure-Term is obtained (X register slot
+    /// vs annotated register operand), in whether dispatch traces fire,
+    /// and in the autoload label string. Factor the body here so the
+    /// closure-resolution rules (badfun, badarity, env binding, external
+    /// fun BIF/process-bif/module-table precedence, regular-closure
+    /// cross-module dispatch, autoload-on-miss) live in exactly one
+    /// place.
+    fn dispatch_call_fun_term(
+        &mut self,
+        fun_term: Term,
+        arity: u32,
+        label: &'static str,
+        trace: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        let arity_usize = arity as usize;
         let closure = match &fun_term.0 {
             Repr::Fun(f) => f.as_ref().clone(),
             _ => {
@@ -9247,14 +9267,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if closure.fun_label == u32::MAX {
             let mod_name = closure.module.atom().as_str().to_owned();
             let fun_name = closure.function.atom().as_str().to_owned();
-            if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, *arity) {
-                trace_dispatch(
-                    "CallFun",
-                    &mod_name,
-                    &fun_name,
-                    *arity,
-                    DispatchOutcome::Bif,
-                );
+            if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, arity) {
+                if trace {
+                    trace_dispatch(label, &mod_name, &fun_name, arity, DispatchOutcome::Bif);
+                }
                 let args: Vec<Term> = (0..arity_usize)
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
@@ -9273,15 +9289,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else if let Some(idx) = self
                 .proc_ctx
                 .as_ref()
-                .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, *arity))
+                .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, arity))
             {
-                trace_dispatch(
-                    "CallFun",
-                    &mod_name,
-                    &fun_name,
-                    *arity,
-                    DispatchOutcome::ProcessBif,
-                );
+                if trace {
+                    trace_dispatch(
+                        label,
+                        &mod_name,
+                        &fun_name,
+                        arity,
+                        DispatchOutcome::ProcessBif,
+                    );
+                }
                 let args: Vec<Term> = (0..arity_usize)
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
@@ -9305,16 +9323,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let entry = target_mod
                                 .functions
                                 .iter()
-                                .find(|f| f.name == closure.function && f.arity == *arity)
+                                .find(|f| f.name == closure.function && f.arity == arity)
                                 .and_then(|f| target_mod.label_offsets.get(&f.entry).copied());
                             if let Some(ip) = entry {
-                                trace_dispatch(
-                                    "CallFun",
-                                    &mod_name,
-                                    &fun_name,
-                                    *arity,
-                                    DispatchOutcome::UserModule,
-                                );
+                                if trace {
+                                    trace_dispatch(
+                                        label,
+                                        &mod_name,
+                                        &fun_name,
+                                        arity,
+                                        DispatchOutcome::UserModule,
+                                    );
+                                }
                                 self.process.call_stack.push(ReturnFrame {
                                     return_ip: self.process.ip + 1,
                                     return_module: Some(Arc::clone(&self.cur_module)),
@@ -9347,10 +9367,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
                         });
                         return self.signal_autoload(
-                            "CallFun",
+                            label,
                             closure.module.clone(),
                             closure.function.clone(),
-                            *arity,
+                            arity,
                             args_list,
                             true,
                         );
@@ -9404,10 +9424,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
                     });
                     return self.signal_autoload(
-                        "CallFun",
+                        label,
                         closure.module.clone(),
                         closure.function.clone(),
-                        *arity,
+                        arity,
                         args_list,
                         true,
                     );
@@ -9440,160 +9460,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let arity_usize = *arity as usize;
         let fun_term = eval_register(*fun_reg, self.process)?;
-        let closure = match &fun_term.0 {
-            Repr::Fun(f) => f.as_ref().clone(),
-            _ => {
-                let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                return Err(InterpError::Exception(exc));
-            }
-        };
-        if closure.arity as usize != arity_usize {
-            let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
-                Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
-            });
-            let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
-            return Err(InterpError::Exception(exc));
-        }
-        // Bind captured env into X[arity..arity+num_free].
-        for (i, env_t) in closure.env.iter().enumerate() {
-            self.process.x_regs[arity_usize + i] = env_t.clone();
-        }
-        // External fun (fun_label == u32::MAX): same precedence as CallFun
-        // -- native BIF wins over an auto-loaded stub body (Phase 0).
-        if closure.fun_label == u32::MAX {
-            let mod_name = closure.module.atom().as_str().to_owned();
-            let fun_name = closure.function.atom().as_str().to_owned();
-            if let Some(bif_ref) = self.bif_table.lookup(&mod_name, &fun_name, *arity) {
-                let args: Vec<Term> = (0..arity_usize)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                match self.bif_table.dispatch(bif_ref, &args) {
-                    Ok(result) => {
-                        self.process.x_regs[0] = result;
-                        self.process.ip += 1;
-                        if dreamvm_resources::async_bif::take_pending_trap() {
-                            return Ok(DispatchStep::Trap {
-                                resume_ip: self.process.ip,
-                            });
-                        }
-                    }
-                    Err(exc) => return Err(InterpError::Exception(exc)),
-                }
-            } else if let Some(idx) = self
-                .proc_ctx
-                .as_ref()
-                .and_then(|ctx| ctx.process_bif_table.lookup(&mod_name, &fun_name, *arity))
-            {
-                let args: Vec<Term> = (0..arity_usize)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                let ctx = self.proc_ctx.as_mut().expect("checked above");
-                match ctx
-                    .process_bif_table
-                    .dispatch(idx, &self.process.pid, &args, ctx.table)
-                {
-                    Ok(result) => {
-                        self.process.x_regs[0] = result;
-                        self.process.ip += 1;
-                    }
-                    Err(exc) => return Err(InterpError::Exception(exc)),
-                }
-                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
-            } else {
-                let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
-                    if let Some(ref mt) = ctx.module_table {
-                        if let Some(target_mod) = mt.get(&closure.module) {
-                            let entry = target_mod
-                                .functions
-                                .iter()
-                                .find(|f| f.name == closure.function && f.arity == *arity)
-                                .and_then(|f| target_mod.label_offsets.get(&f.entry).copied());
-                            if let Some(ip) = entry {
-                                self.process.call_stack.push(ReturnFrame {
-                                    return_ip: self.process.ip + 1,
-                                    return_module: Some(Arc::clone(&self.cur_module)),
-                                });
-                                self.cur_module = Arc::clone(target_mod);
-                                self.process.ip = ip;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !dispatched {
-                    // Phase 4 iter 51: same autoload-on-miss as op_call_fun.
-                    let autoload_possible = self.proc_ctx.is_some()
-                        && !self.process.autoload_already_failed(&closure.module);
-                    if autoload_possible {
-                        let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
-                            Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
-                        });
-                        return self.signal_autoload(
-                            "CallFun2",
-                            closure.module.clone(),
-                            closure.function.clone(),
-                            *arity,
-                            args_list,
-                            true,
-                        );
-                    }
-                    let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                    return Err(InterpError::Exception(exc));
-                }
-            }
-        } else {
-            // Regular closure: cross-module-safe dispatch. See op_call_fun's
-            // matching arm for the rationale -- a closure defined in module
-            // A and called from module B (e.g. via `:lists.map`) must
-            // resolve its label against A's instruction stream, not B's.
-            let target_module_opt: Option<Arc<DreamModule>> =
-                if self.cur_module.name == closure.module {
-                    Some(Arc::clone(&self.cur_module))
-                } else {
-                    self.process
-                        .module_table
-                        .as_ref()
-                        .and_then(|mt| mt.get(&closure.module))
-                        .map(Arc::clone)
-                };
-            let Some(target_module) = target_module_opt else {
-                let autoload_possible = self.proc_ctx.is_some()
-                    && !self.process.autoload_already_failed(&closure.module);
-                if autoload_possible {
-                    let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
-                        Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
-                    });
-                    return self.signal_autoload(
-                        "CallFun2",
-                        closure.module.clone(),
-                        closure.function.clone(),
-                        *arity,
-                        args_list,
-                        true,
-                    );
-                }
-                let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                return Err(InterpError::Exception(exc));
-            };
-            self.process.call_stack.push(ReturnFrame {
-                return_ip: self.process.ip + 1,
-                return_module: Some(Arc::clone(&self.cur_module)),
-            });
-            let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
-            self.process.ip = entry_ip;
-            self.cur_module = target_module;
-        }
-        Ok(DispatchStep::Continue)
+        self.dispatch_call_fun_term(fun_term, *arity, "CallFun2", false)
     }
 
     /// apply {arity} -- call M:F(args) where M=X[arity], F=X[arity+1].

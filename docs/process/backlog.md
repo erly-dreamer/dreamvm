@@ -229,12 +229,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   threading `&mut self` rather than passing
   `process / proc_ctx / bif_table` as separate args.
 
-- **`op_call_fun` / `op_call_fun2` near-duplicate dispatch arms**
-  (~100 lines each, three-step dance: bif_table, process_bif_table,
-  module_table, fall-through). A `dispatch_external_fun` helper
-  returning `Result<DispatchStep, InterpError>` collapses the
-  duplication.
-
 - **External-fun closure-resolution duplicate logic** lives in
   three places now (regular CallExt, `prepare_apply2_dispatch`,
   `apply_fun_inner`). Consolidating into a shared resolver is a
