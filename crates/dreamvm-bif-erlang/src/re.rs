@@ -225,6 +225,45 @@ fn parse_compile_options(options: &Term) -> (String, bool) {
 }
 
 // ---------------------------------------------------------------------------
+// re:import/1
+// ---------------------------------------------------------------------------
+
+/// `re:import(Exported) -> mp()`.
+///
+/// OTP's `re:import/1` takes a `{re_exported_pattern, _, _, _,
+/// SerializedBlob}` produced by `re:export/1` on a foreign node and returns
+/// a re-compiled `mp()` usable on this node. DREAM's regex stack is PCRE-
+/// shaped at the surface but Rust-`regex`-backed under the hood; the
+/// serialised PCRE blob isn't decodable. Phoenix's
+/// `Phoenix.Endpoint.Supervisor:build_url/2` reaches this via the literal
+/// `~r"[^:]:\d"` in `host =~ ~r"..."` -- Elixir 1.19.4 compiled against
+/// OTP 27 embeds the regex as `{re_exported_pattern, ...}`, and
+/// `Elixir.Regex.safe_run/3`'s fallback path calls `:re.import/1` on
+/// non-OTP-28 patterns.
+///
+/// DREAM returns a never-matching `mp()` (an empty Resource with a regex
+/// that matches nothing) so `re:run/{2,3}` returns `nomatch` on every
+/// subject. The Phoenix host check is wrapped in an `if =~` whose
+/// `else` branch is a warning log; `nomatch` keeps the warning silent
+/// without crashing.
+///
+/// **Trigger to fix:** a code path where a never-matching imported
+/// pattern is a correctness regression (e.g. an authorization filter
+/// that depends on regex matching). Real fix needs decoding the
+/// exported binary -- structurally a v0.6+ concern.
+#[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 1)]
+pub fn bif_re_import_1(_exported: Term) -> Result<Term, Exception> {
+    // `(?!)` is a zero-width negative lookahead on the empty string --
+    // always fails. The Rust `regex` crate doesn't support lookaround,
+    // but `\b\B` (word boundary followed by not-word-boundary) is
+    // equivalent on all inputs (a position can't be both).
+    let never = Regex::new(r"\b\B").expect("never-matching regex compiles");
+    Ok(Term(Repr::Resource(
+        CompiledRegex::new(never).into_resource_ref(),
+    )))
+}
+
+// ---------------------------------------------------------------------------
 // re:run/{2,3}
 // ---------------------------------------------------------------------------
 

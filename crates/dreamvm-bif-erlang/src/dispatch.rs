@@ -63,8 +63,8 @@ use crate::io_format::{
 };
 use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
 use crate::re::{
-    RE_COST, bif_re_compile_1_inner, bif_re_compile_2_inner, bif_re_inspect_2_inner,
-    bif_re_run_2_inner, bif_re_run_3_inner,
+    RE_COST, bif_re_compile_1_inner, bif_re_compile_2_inner, bif_re_import_1_inner,
+    bif_re_inspect_2_inner, bif_re_run_2_inner, bif_re_run_3_inner,
 };
 use crate::stdlib::{
     STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_atom_to_binary_1_inner,
@@ -76,7 +76,8 @@ use crate::stdlib::{
     bif_dt_prepend_vm_tag_data_1_inner, bif_dt_put_tag_1_inner, bif_dt_restore_tag_1_inner,
     bif_dt_spread_tag_1_inner, bif_element_inner, bif_erlang_pre_loaded_0_inner,
     bif_erts_internal_list_to_integer_inner, bif_fun_info_2_inner, bif_fun_info_mfa_1_inner,
-    bif_get_1_inner, bif_has_prepared_code_on_load_inner, bif_hd_inner, bif_integer_to_list_inner,
+    bif_get_1_inner, bif_has_prepared_code_on_load_inner, bif_hd_inner,
+    bif_integer_to_binary_1_inner, bif_integer_to_binary_2_inner, bif_integer_to_list_inner,
     bif_iolist_to_binary_inner, bif_is_map_key_inner, bif_length_inner, bif_list_to_atom_inner,
     bif_list_to_tuple_inner, bif_make_fun_3_inner, bif_make_ref_0_inner, bif_map_get_inner,
     bif_map_size_inner, bif_max_inner, bif_min_inner, bif_monotonic_time_0_inner,
@@ -751,6 +752,16 @@ fn shim_integer_to_list(args: &[Term]) -> Result<Term, Exception> {
     bif_integer_to_list_inner(args[0].clone())
 }
 
+fn shim_integer_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_integer_to_binary_1_inner(args[0].clone())
+}
+
+fn shim_integer_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_integer_to_binary_2_inner(args[0].clone(), args[1].clone())
+}
+
 fn shim_iolist_to_binary(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_iolist_to_binary_inner(args[0].clone())
@@ -1083,6 +1094,11 @@ fn shim_re_run_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_re_run_3(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     bif_re_run_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_re_import_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_re_import_1_inner(args[0].clone())
 }
 
 fn shim_re_inspect_2(args: &[Term]) -> Result<Term, Exception> {
@@ -2077,6 +2093,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     BifEntry {
         module: "erlang",
+        function: "integer_to_binary",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_integer_to_binary_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "integer_to_binary",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_integer_to_binary_2,
+    },
+    BifEntry {
+        module: "erlang",
         function: "iolist_to_binary",
         arity: 1,
         cost: STDLIB_COST,
@@ -2388,6 +2418,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: RE_COST,
         func: shim_re_inspect_2,
+    },
+    BifEntry {
+        module: "re",
+        function: "import",
+        arity: 1,
+        cost: RE_COST,
+        func: shim_re_import_1,
     },
     // --- unicode:characters_to_list (v0.5 Phase 4 iter 48) ---
     // Native chardata->codepoint flattening. Short-circuits the

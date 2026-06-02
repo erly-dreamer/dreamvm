@@ -1702,6 +1702,75 @@ pub fn bif_integer_to_list(integer: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:integer_to_binary/{1,2}
+// ---------------------------------------------------------------------------
+
+/// `erlang:integer_to_binary/1` -- convert an integer to its decimal
+/// representation as a binary.
+///
+/// Negative integers include a leading `-` byte. Equivalent to
+/// `list_to_binary(integer_to_list(N))` but without the intermediate list.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 1, cost = 1)]
+pub fn bif_integer_to_binary_1(integer: Term) -> Result<Term, Exception> {
+    let s = match &integer.0 {
+        Repr::Int(n) => n.to_string(),
+        Repr::BigInt(n) => n.to_string(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    Ok(Term::binary(s.into_bytes()))
+}
+
+/// `erlang:integer_to_binary/2` -- convert an integer to a binary in the given
+/// base (2..=36). Digits >9 use uppercase A..Z, matching OTP's
+/// `Sint_to_buf` / `erts_big_to_string` for the radix variant.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 2, cost = 1)]
+pub fn bif_integer_to_binary_2(integer: Term, base: Term) -> Result<Term, Exception> {
+    let b = match &base.0 {
+        Repr::Int(n) if *n >= 2 && *n <= 36 => *n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let s = match &integer.0 {
+        Repr::Int(n) => {
+            if b == 10 {
+                n.to_string()
+            } else {
+                let (sign, abs) = if *n < 0 {
+                    ("-", n.unsigned_abs())
+                } else {
+                    ("", *n as u64)
+                };
+                let mut body = String::new();
+                let mut v = abs;
+                if v == 0 {
+                    body.push('0');
+                } else {
+                    while v > 0 {
+                        let d = (v % b as u64) as u32;
+                        let ch = if d < 10 {
+                            (b'0' + d as u8) as char
+                        } else {
+                            (b'A' + (d - 10) as u8) as char
+                        };
+                        body.insert(0, ch);
+                        v /= b as u64;
+                    }
+                }
+                format!("{sign}{body}")
+            }
+        }
+        Repr::BigInt(n) => {
+            if b == 10 {
+                n.to_string()
+            } else {
+                n.to_str_radix(b).to_uppercase()
+            }
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    Ok(Term::binary(s.into_bytes()))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:iolist_to_binary/1
 // ---------------------------------------------------------------------------
 
