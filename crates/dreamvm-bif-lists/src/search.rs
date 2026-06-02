@@ -35,7 +35,7 @@ use crate::construction::{false_term, term_to_vec, true_term, value_atom_term};
 pub fn bif_member_2(elem: Term, list: Term) -> Result<Term, Exception> {
     let mut cur = list;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return Ok(false_term()),
             Repr::Cons(cell) => {
                 // BEAM `=:=` (exact): Rust `PartialEq` on `Term` is `=:=`.

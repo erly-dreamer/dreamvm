@@ -354,13 +354,13 @@ mod tests {
             .unwrap();
         seed_sys_config(&mut ctrl, &mut ets, &atoms, &cfg).unwrap();
 
-        match get_env(&ctrl, &ets, &atoms, "phoenix", "secret") {
-            Some(Term(Repr::Binary(bytes))) => assert_eq!(bytes.as_slice(), b"abc"),
+        match get_env(&ctrl, &ets, &atoms, "phoenix", "secret").map(|t| t.into_repr()) {
+            Some(Repr::Binary(bytes)) => assert_eq!(bytes.as_slice(), b"abc"),
             other => panic!("expected binary secret, got {other:?}"),
         }
         // hosts -> [localhost] (a cons cell).
-        match get_env(&ctrl, &ets, &atoms, "phoenix", "hosts") {
-            Some(Term(Repr::Cons(_))) => {}
+        match get_env(&ctrl, &ets, &atoms, "phoenix", "hosts").map(|t| t.into_repr()) {
+            Some(Repr::Cons(_)) => {}
             other => panic!("expected a list for hosts, got {other:?}"),
         }
     }

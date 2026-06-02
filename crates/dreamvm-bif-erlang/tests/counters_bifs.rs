@@ -60,7 +60,10 @@ fn new_counter(table: &BifTable, size: i64, opts: Term) -> Term {
 }
 
 fn get(table: &BifTable, r: &Term, ix: i64) -> i64 {
-    match call(table, "get", &[r.clone(), int(ix)]).expect("get").0 {
+    match call(table, "get", &[r.clone(), int(ix)])
+        .expect("get")
+        .into_repr()
+    {
         Repr::Int(n) => n,
         other => panic!("get returned non-int: {other:?}"),
     }

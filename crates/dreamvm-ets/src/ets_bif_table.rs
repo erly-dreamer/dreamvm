@@ -995,7 +995,7 @@ mod tests {
     fn whereis_returns_undefined_for_unknown_name() {
         let mut ets = EtsRegistry::new();
         let res = shim_whereis_1(&caller_pid(), &[atom_arg("no_such_table")], &mut ets).unwrap();
-        match res.0 {
+        match res.into_repr() {
             Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "undefined"),
             other => panic!("expected `undefined` atom, got {other:?}"),
         }

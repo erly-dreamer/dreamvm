@@ -1008,7 +1008,7 @@ mod tests {
         // The EXIT message must carry reason `kill`, not `killed`.
         let kill_idx = at.intern("kill").expect("intern kill");
         let msg = b.mailbox.drain().next().expect("one message");
-        let Repr::Tuple(elems) = msg.0 else {
+        let Repr::Tuple(elems) = msg.into_repr() else {
             panic!("EXIT message must be a tuple");
         };
         assert!(

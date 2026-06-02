@@ -94,7 +94,7 @@ fn term_to_string(term: &Term) -> Option<String> {
             let mut s = String::new();
             let mut cur = term.clone();
             loop {
-                match cur.0 {
+                match cur.into_repr() {
                     Repr::Nil => break,
                     Repr::Cons(cell) => {
                         let (head, tail) = *cell;
@@ -191,7 +191,7 @@ fn parse_compile_options(options: &Term) -> (String, bool) {
     let mut flags = String::new();
     let mut cur = options.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return (flags, true),
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -379,7 +379,7 @@ fn parse_run_options(options: &Term) -> RunOptions {
     let mut out = RunOptions::default();
     let mut cur = options.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return out,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -429,7 +429,7 @@ fn parse_capture_spec(term: &Term) -> CaptureSpec {
         Repr::Nil | Repr::Cons(_) => {
             let mut keys = Vec::new();
             let mut cur = term.clone();
-            while let Repr::Cons(cell) = cur.0 {
+            while let Repr::Cons(cell) = cur.into_repr() {
                 let (head, tail) = *cell;
                 match &head.0 {
                     Repr::Atom(a) => keys.push(CaptureKey::Name(a.atom().as_str().to_owned())),
@@ -636,7 +636,7 @@ mod tests {
                 // Three matches expected.
                 let mut count = 0;
                 let mut cur = elems[1].clone();
-                while let Repr::Cons(cell) = cur.0 {
+                while let Repr::Cons(cell) = cur.into_repr() {
                     count += 1;
                     cur = cell.1;
                 }

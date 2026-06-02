@@ -640,7 +640,7 @@ impl ApplicationController {
             .lookup(&tid.to_term(), &self.controller_pid, env_key)
             .ok()?;
         let first = iter_list(&objects).into_iter().next()?;
-        match first.0 {
+        match first.into_repr() {
             Repr::Tuple(elems) if elems.len() >= 2 => Some(elems[1].clone()),
             _ => None,
         }

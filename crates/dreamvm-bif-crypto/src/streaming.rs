@@ -316,7 +316,7 @@ pub(crate) fn bif_hash_update_2_inner(state: Term, data: Term) -> Result<Term, E
 ///
 /// Raises `error:badarg` if State is not a hash resource.
 pub(crate) fn bif_hash_final_1_inner(state: Term) -> Result<Term, Exception> {
-    let resource_ref = match state.0 {
+    let resource_ref = match state.into_repr() {
         Repr::Resource(r) => r,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };

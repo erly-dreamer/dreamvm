@@ -387,7 +387,7 @@ fn fun_info(fun: &Term, key: &str) -> Term {
     let res = (find_bif("fun_info", 2).func)(&[fun.clone(), atom_term(key)])
         .expect("fun_info/2 must succeed for a fun + known key");
     // Result is `{Key, Val}`; return Val.
-    match res.0 {
+    match res.into_repr() {
         Repr::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(elems[0], atom_term(key), "fun_info tuple tag must echo key");
             elems[1].clone()

@@ -439,6 +439,20 @@ impl std::fmt::Debug for Repr {
 pub struct Term(pub Repr);
 
 impl Term {
+    /// Extract the inner [`Repr`] by value, leaving `Repr::Nil` in place.
+    ///
+    /// Needed because [`Term`] has a manual `Drop` impl (see the
+    /// `Drop` impl's doc-comment for the recursive-cons-drop
+    /// rationale). The Drop impl forbids the partial-move that a
+    /// direct `match t.0 { ... }` would otherwise allow; this helper
+    /// is the idiomatic replacement, and it is cheap (a discriminant
+    /// swap + the original Repr by value). The empty `Term(Repr::Nil)`
+    /// shell then drops as a no-op via the Drop fast path.
+    #[inline]
+    pub fn into_repr(mut self) -> Repr {
+        std::mem::replace(&mut self.0, Repr::Nil)
+    }
+
     /// Internal sentinel used by `#[bif]`-generated wrappers to signal that
     /// the BIF raised an exception.
     ///
@@ -834,6 +848,52 @@ impl Term {
             (Repr::BigInt(a), Repr::Int(b)) => *a == NumBigInt::from(*b),
             // All other cases: strict equality (`=:=`), same as Rust `==`.
             _ => self == other,
+        }
+    }
+}
+
+/// Manual `Drop` for [`Term`] that walks long `Repr::Cons` spines
+/// iteratively rather than recursively.
+///
+/// The auto-derived `Drop` on `Repr::Cons(Box<(Term, Term)>)` recurses
+/// on the boxed tail: a list of N elements would unwind N nested Drop
+/// frames on the Rust thread stack, and ~50k elements overflows the
+/// default 8MB stack on cleanup. The same valid-input crash class is
+/// what `resilience.md` rules out ("no VM crashes on valid input").
+///
+/// This impl branches on the cons case and walks the spine in a loop,
+/// dropping each head normally (head depth is typically shallow in
+/// real iolists / charlists) and threading the tail through a single
+/// stack frame. Every other shape falls through to the compiler-
+/// generated field drops with no overhead beyond the discriminant
+/// check.
+///
+/// Note: `Repr::Tuple` and `Repr::Map` are `Vec`-bounded so their
+/// drops are already iterative inside `Vec::drop`. The risk there is
+/// pathological *nesting depth*, not length. If a real program
+/// surfaces it, mirror this pattern; today, `Cons` is the only
+/// observed cliff.
+impl Drop for Term {
+    fn drop(&mut self) {
+        // Fast path: anything but a cons drops via the compiler-
+        // generated field drops with the usual depth bound.
+        if !matches!(self.0, Repr::Cons(_)) {
+            return;
+        }
+        // Walk the cons spine iteratively. `take` swaps in `Nil` so the
+        // implicit field drop at end of this method is a no-op; we own
+        // the original payload locally and dispose of it in the loop.
+        let mut cur = std::mem::replace(&mut self.0, Repr::Nil);
+        while let Repr::Cons(boxed) = cur {
+            let (head, mut tail) = *boxed;
+            // Head drops here recursively. Head depth is the structural
+            // nesting of the *element*, not the list length; for real
+            // iolists / charlists this is shallow.
+            drop(head);
+            // Move tail's payload out before the tail Term itself
+            // goes out of scope. The tail Term then drops with `Nil`,
+            // which short-circuits via the fast-path check above.
+            cur = std::mem::replace(&mut tail.0, Repr::Nil);
         }
     }
 }
@@ -2846,11 +2906,17 @@ impl TryFrom<Term> for f64 {
     }
 }
 
+// The TryFrom<Term> conversions below use `std::mem::replace` to
+// extract the inner Repr because `Term` has a manual Drop impl
+// (forbids the implicit partial-move that `match t.0` would otherwise
+// allow). `Nil` is the sentinel here -- the original Term then drops
+// as a no-op via the Drop's fast path.
+
 impl TryFrom<Term> for AtomIndex {
     type Error = TermExtractError;
 
-    fn try_from(t: Term) -> Result<Self, Self::Error> {
-        match t.0 {
+    fn try_from(mut t: Term) -> Result<Self, Self::Error> {
+        match std::mem::replace(&mut t.0, Repr::Nil) {
             Repr::Atom(a) => Ok(a),
             _ => Err(TermExtractError::WrongType { expected: "Atom" }),
         }
@@ -2860,8 +2926,8 @@ impl TryFrom<Term> for AtomIndex {
 impl TryFrom<Term> for Pid {
     type Error = TermExtractError;
 
-    fn try_from(t: Term) -> Result<Self, Self::Error> {
-        match t.0 {
+    fn try_from(mut t: Term) -> Result<Self, Self::Error> {
+        match std::mem::replace(&mut t.0, Repr::Nil) {
             Repr::Pid(p) => Ok(p),
             _ => Err(TermExtractError::WrongType { expected: "Pid" }),
         }
@@ -2871,8 +2937,8 @@ impl TryFrom<Term> for Pid {
 impl TryFrom<Term> for Ref {
     type Error = TermExtractError;
 
-    fn try_from(t: Term) -> Result<Self, Self::Error> {
-        match t.0 {
+    fn try_from(mut t: Term) -> Result<Self, Self::Error> {
+        match std::mem::replace(&mut t.0, Repr::Nil) {
             Repr::Ref(r) => Ok(r),
             _ => Err(TermExtractError::WrongType { expected: "Ref" }),
         }
@@ -2882,8 +2948,8 @@ impl TryFrom<Term> for Ref {
 impl TryFrom<Term> for Port {
     type Error = TermExtractError;
 
-    fn try_from(t: Term) -> Result<Self, Self::Error> {
-        match t.0 {
+    fn try_from(mut t: Term) -> Result<Self, Self::Error> {
+        match std::mem::replace(&mut t.0, Repr::Nil) {
             Repr::Port(p) => Ok(p),
             _ => Err(TermExtractError::WrongType { expected: "Port" }),
         }

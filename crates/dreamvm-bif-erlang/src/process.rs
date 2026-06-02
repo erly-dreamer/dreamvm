@@ -4508,7 +4508,7 @@ mod tests {
             let mut out = Vec::new();
             let mut cur = result.clone();
             loop {
-                match cur.0 {
+                match cur.into_repr() {
                     Repr::Nil => break,
                     Repr::Cons(cell) => {
                         let (head, tail) = *cell;
@@ -5494,8 +5494,8 @@ mod tests {
         let mut wheel = dreamvm_timer::TimerWheel::new();
         let mut seen: HashSet<erly_symbols::Ref> = HashSet::new();
 
-        let mint_make_ref = || match crate::stdlib::bif_make_ref_0_inner() {
-            Ok(Term(Repr::Ref(r))) => r.into_inner(),
+        let mint_make_ref = || match crate::stdlib::bif_make_ref_0_inner().map(Term::into_repr) {
+            Ok(Repr::Ref(r)) => r.into_inner(),
             other => panic!("make_ref/0 must return a Ref, got {other:?}"),
         };
         let mint_monitor = fresh_ref;

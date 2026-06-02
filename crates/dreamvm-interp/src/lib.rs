@@ -2589,7 +2589,7 @@ fn dispatch_erlang_runtime_bif(
             let mut prepared: Vec<(Vec<u8>, erly_symbols::Atom)> = Vec::new();
             let mut cur = args[0].clone();
             loop {
-                match cur.0 {
+                match cur.into_repr() {
                     Repr::Nil => break,
                     Repr::Cons(cell) => {
                         let (head, tail) = *cell;
@@ -11452,7 +11452,7 @@ mod tests {
         let answer = init_get_argument_answer(&flag, Some("/opt/otp")).expect("Some(...)");
 
         // Walk the shape: {ok, [[$/, $o, $p, $t, $/, $o, $t, $p]]}.
-        let tuple = match answer.0 {
+        let tuple = match answer.into_repr() {
             Repr::Tuple(elems) => elems,
             other => panic!("expected Tuple, got {other:?}"),
         };
@@ -11477,11 +11477,11 @@ mod tests {
         let mut chars: Vec<char> = Vec::new();
         let mut cur = inner_cons.0;
         loop {
-            match cur.0 {
+            match cur.into_repr() {
                 Repr::Nil => break,
                 Repr::Cons(cell) => {
                     let (h, t) = *cell;
-                    let cp = match h.0 {
+                    let cp = match h.into_repr() {
                         Repr::Int(n) => n,
                         other => panic!("expected Int codepoint, got {other:?}"),
                     };
@@ -11542,7 +11542,7 @@ mod tests {
     fn get_arguments_contains_key(answer: Term, key: &str) -> bool {
         let mut cur = answer;
         loop {
-            match cur.0 {
+            match cur.into_repr() {
                 Repr::Nil => return false,
                 Repr::Cons(cell) => {
                     let (head, tail) = *cell;

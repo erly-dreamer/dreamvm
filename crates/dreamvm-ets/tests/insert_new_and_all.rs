@@ -36,7 +36,7 @@ fn list_to_vec(t: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = t.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Cons(b) => {
                 let (head, tail) = *b;
                 out.push(head);

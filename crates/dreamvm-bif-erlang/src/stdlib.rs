@@ -131,7 +131,7 @@ pub fn bif_length(list: Term) -> Result<Term, Exception> {
     let mut count: i64 = 0;
     let mut cur = list;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return Ok(Term::from(count)),
             Repr::Cons(cell) => {
                 count += 1;
@@ -404,7 +404,7 @@ fn stacktrace_is_valid(stacktrace: &Term) -> bool {
 
     let mut cur = stacktrace.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return true,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -628,7 +628,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
     let mut cur = nodes;
     let mut elements: Vec<Term> = Vec::new();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(pair) => {
                 let (head, tail) = *pair;
@@ -1240,7 +1240,7 @@ pub fn bif_unique_integer_1(modifiers: Term) -> Result<Term, Exception> {
     // Validate the modifier list: proper list of `positive` | `monotonic`.
     let mut cur = modifiers;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -1398,7 +1398,7 @@ pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     let mut elems: Vec<Term> = Vec::new();
     let mut cur = list1.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(pair) => {
                 let (h, t) = *pair;
@@ -1426,7 +1426,7 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     let mut left: Vec<Term> = Vec::new();
     let mut cur = list1.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(pair) => {
                 let (h, t) = *pair;
@@ -1439,7 +1439,7 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     let mut right: Vec<Term> = Vec::new();
     let mut cur = list2.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(pair) => {
                 let (h, t) = *pair;
@@ -1508,7 +1508,7 @@ pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
     let mut elems: Vec<Term> = Vec::new();
     let mut cur = list;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return Ok(Term(Repr::Tuple(elems))),
             Repr::Cons(cell) => {
                 elems.push(cell.0);
@@ -1647,7 +1647,7 @@ pub fn bif_list_to_atom(list: Term) -> Result<Term, Exception> {
     let mut name = String::new();
     let mut cur = list;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -2171,7 +2171,7 @@ fn term_to_env_name(name: &Term) -> Result<String, Exception> {
             let mut buf = String::new();
             let mut cur = name.clone();
             loop {
-                match cur.0 {
+                match cur.into_repr() {
                     Repr::Nil => break,
                     Repr::Cons(cell) => {
                         let (head, tail) = *cell;
@@ -2456,7 +2456,7 @@ pub fn bif_erts_internal_list_to_integer(list: Term, base: Term) -> Result<Term,
     let rest: Term;
 
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => {
                 rest = Term::nil();
                 break;
@@ -2866,7 +2866,7 @@ mod phase4_iter_tests {
         let bytes: Vec<i64> = (0..10_000).map(|_| 65i64).collect();
         let list = list_of_ints(&bytes);
         let r = bif_list_to_binary_inner(list).unwrap();
-        match r.0 {
+        match r.into_repr() {
             Repr::Binary(b) => {
                 assert_eq!(b.len(), 10_000);
                 assert!(b.iter().all(|&c| c == b'A'));

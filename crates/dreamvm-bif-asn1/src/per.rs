@@ -548,7 +548,7 @@ mod tests {
     fn complete(bytes: &[u8]) -> Vec<u8> {
         let result = encode_per_complete(Term(Repr::Binary(bytes.to_vec())))
             .expect("encode_per_complete must succeed");
-        match result.0 {
+        match result.into_repr() {
             Repr::Binary(b) => b,
             other => panic!("expected Binary, got {other:?}"),
         }

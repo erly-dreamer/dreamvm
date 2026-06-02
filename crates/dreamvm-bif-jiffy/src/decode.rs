@@ -51,7 +51,7 @@ pub const DECODE_COST: u32 = 10;
 /// - Input bytes that are not valid UTF-8: `error:{0, invalid_json}`.
 /// - Malformed JSON: `error:{Position, invalid_json}`.
 pub fn decode_term(term: Term) -> Result<Term, Exception> {
-    let bytes = match term.0 {
+    let bytes = match term.into_repr() {
         Repr::Binary(b) => b,
         // jiffy's decode requires iodata; a non-binary argument fails the
         // NIF input check rather than producing a parse error.

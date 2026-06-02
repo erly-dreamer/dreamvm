@@ -411,7 +411,7 @@ fn atom(name: &str) -> Term {
 fn single_etf_to_dream(etf: &erly_etf::Term, atom_table: &AtomTable) -> Result<Term, Exception> {
     let list = etf_groups_to_dream_list(vec![etf.clone()], atom_table)
         .map_err(PgBifError::into_exception)?;
-    match list.0 {
+    match list.into_repr() {
         Repr::Cons(cell) => Ok(cell.0),
         // An empty conversion is impossible for a one-element input, but be
         // defensive: fall back to Nil.

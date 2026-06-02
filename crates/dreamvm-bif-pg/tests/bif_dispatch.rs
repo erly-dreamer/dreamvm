@@ -228,7 +228,7 @@ fn etf_pids_to_dream_list_empty_is_nil() {
 fn etf_pids_to_dream_list_single_pid() {
     let pid = make_erl_pid();
     let result = etf_pids_to_dream_list(vec![pid.clone()]);
-    match result.0 {
+    match result.into_repr() {
         Repr::Cons(cell) => {
             // Head should be a Pid; tail should be Nil.
             assert!(
@@ -263,7 +263,7 @@ fn etf_pids_to_dream_list_two_pids_preserves_order() {
     let mut items = Vec::new();
     let mut cursor = result;
     loop {
-        match cursor.0 {
+        match cursor.into_repr() {
             Repr::Cons(cell) => {
                 items.push(cell.0.clone());
                 cursor = cell.1;
@@ -306,7 +306,7 @@ fn etf_groups_to_dream_list_atom_group() {
     let table = fresh_atom_table();
     let groups = vec![etf_atom("workers")];
     let result = etf_groups_to_dream_list(groups, &table).expect("convert groups");
-    match result.0 {
+    match result.into_repr() {
         Repr::Cons(cell) => {
             assert!(
                 matches!(cell.0.0, Repr::Atom(_)),
@@ -332,7 +332,7 @@ fn etf_groups_to_dream_list_binary_group() {
     let table = fresh_atom_table();
     let groups = vec![EtfTerm::Binary(b"my_channel".to_vec())];
     let result = etf_groups_to_dream_list(groups, &table).expect("convert groups");
-    match result.0 {
+    match result.into_repr() {
         Repr::Cons(cell) => {
             assert!(
                 matches!(&cell.0.0, Repr::Binary(b) if b == b"my_channel"),
@@ -479,7 +479,7 @@ fn pg_bif_dispatch_which_groups_returns_group_list() {
     let mut items: Vec<String> = Vec::new();
     let mut cursor = result;
     loop {
-        match cursor.0 {
+        match cursor.into_repr() {
             Repr::Cons(cell) => {
                 match &cell.0.0 {
                     Repr::Atom(idx) => items.push(idx.atom().as_str().to_string()),

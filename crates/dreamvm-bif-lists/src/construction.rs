@@ -17,7 +17,7 @@ pub(crate) fn term_to_vec(list: &Term) -> Option<Vec<Term>> {
     let mut acc = Vec::new();
     let mut cur: Term = list.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return Some(acc),
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -176,7 +176,7 @@ pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
     let mut acc = tail;
     let mut cur = list;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return Ok(acc),
             Repr::Cons(cell) => {
                 let (head, rest) = *cell;
@@ -216,14 +216,14 @@ pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 1, cost = 3)]
 pub fn bif_reverse_1(list: Term) -> Result<Term, Exception> {
     // Clause 1: reverse([]) -> [].
-    let (first, rest) = match list.0 {
+    let (first, rest) = match list.into_repr() {
         Repr::Nil => return Ok(Term(Repr::Nil)),
         Repr::Cons(cell) => *cell,
         // Non-list argument matches no clause.
         _ => return Err(Exception::function_clause_no_interner()),
     };
     // Clause 2: reverse([_]) -> [_] (single element, proper tail).
-    let (second, tail) = match rest.0 {
+    let (second, tail) = match rest.into_repr() {
         Repr::Nil => return Ok(Term(Repr::Cons(Box::new((first, Term(Repr::Nil)))))),
         Repr::Cons(cell) => *cell,
         // Single-element improper list `[X | Y]` matches no clause.
@@ -289,7 +289,7 @@ pub fn bif_append_1(list_of_lists: Term) -> Result<Term, Exception> {
 
 /// Recursive core of `append/1`, mirroring the OTP clauses exactly.
 fn append_1_inner(term: Term) -> Result<Term, Exception> {
-    match term.0 {
+    match term.into_repr() {
         // append([]) -> []
         Repr::Nil => Ok(Term(Repr::Nil)),
         Repr::Cons(cell) => {
@@ -348,7 +348,7 @@ pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
 /// list X    -> the list elements appended as-is (string passthrough)
 /// Raises badarg on any other type (matching OTP's guard failure).
 fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
-    match elem.0 {
+    match elem.into_repr() {
         Repr::Atom(a) => {
             for byte in a.atom().as_str().bytes() {
                 out.push(Term::from(byte as i64));
@@ -413,7 +413,7 @@ fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
     // Work stack: each item is a Term awaiting processing.
     let mut stack: Vec<Term> = vec![list];
     while let Some(item) = stack.pop() {
-        match item.0 {
+        match item.into_repr() {
             Repr::Nil => {
                 // End of a (sub)list: nothing to emit.
             }
@@ -481,7 +481,7 @@ pub fn bif_last_1(list: Term) -> Result<Term, Exception> {
     let mut cur = list;
     let mut last: Option<Term> = None;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Cons(cell) => {
                 last = Some(cell.0);
                 cur = cell.1;
@@ -516,7 +516,7 @@ pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
     let mut cur = list;
     let mut remaining = n_int;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Cons(cell) => {
                 remaining -= 1;
                 if remaining == 0 {
@@ -554,7 +554,7 @@ pub fn bif_nthtail_2(n: Term, list: Term) -> Result<Term, Exception> {
     let mut cur = list;
     let mut remaining = n_int;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Cons(cell) => {
                 remaining -= 1;
                 if remaining == 0 {
@@ -582,7 +582,7 @@ pub fn bif_prefix_2(prefix: Term, list: Term) -> Result<Term, Exception> {
     let mut p = prefix;
     let mut l = list;
     loop {
-        match (p.0, l.0) {
+        match (p.into_repr(), l.into_repr()) {
             (Repr::Nil, Repr::Nil) | (Repr::Nil, Repr::Cons(_)) => return Ok(true_term()),
             (Repr::Cons(pc), Repr::Cons(lc)) => {
                 if pc.0 != lc.0 {
@@ -787,7 +787,7 @@ pub fn bif_sum_1(list: Term) -> Result<Term, Exception> {
     let mut acc = Term::from(0i64);
     let mut cur = list;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             // sum([], Sum) -> Sum.
             Repr::Nil => return Ok(acc),
             // sum([H|T], Sum) -> sum(T, Sum + H).
@@ -841,7 +841,7 @@ pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
     let mut xs = Vec::with_capacity(elems.len());
     let mut ys = Vec::with_capacity(elems.len());
     for elem in elems {
-        match elem.0 {
+        match elem.into_repr() {
             Repr::Tuple(v) if v.len() == 2 => {
                 let mut it = v.into_iter();
                 xs.push(it.next().unwrap());
@@ -896,7 +896,7 @@ pub fn bif_unzip3_1(list: Term) -> Result<Term, Exception> {
     let mut ys = Vec::with_capacity(elems.len());
     let mut zs = Vec::with_capacity(elems.len());
     for elem in elems {
-        match elem.0 {
+        match elem.into_repr() {
             Repr::Tuple(v) if v.len() == 3 => {
                 let mut it = v.into_iter();
                 xs.push(it.next().unwrap());

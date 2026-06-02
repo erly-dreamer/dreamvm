@@ -38,11 +38,11 @@ fn flatten_charlist(t: &Term) -> Option<String> {
     let mut out = String::new();
     let mut cur = t.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return Some(out),
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
-                let n = match head.0 {
+                let n = match head.into_repr() {
                     Repr::Int(n) => n,
                     _ => return None,
                 };
@@ -157,11 +157,11 @@ fn pre_loaded_returns_dreams_effectively_preloaded_set() {
     let mut names: Vec<String> = Vec::new();
     let mut cur = result;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
-                match head.0 {
+                match head.into_repr() {
                     Repr::Atom(a) => names.push(a.atom().as_str().to_owned()),
                     other => panic!("pre_loaded entries must be atoms, got {other:?}"),
                 }

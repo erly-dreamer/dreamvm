@@ -252,7 +252,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 panic!("oracle entry {:?}: encode failed: {:?}", entry.name, e)
             });
 
-            let encoded_bytes = match encoded.0 {
+            let encoded_bytes = match encoded.into_repr() {
                 Repr::Binary(b) => b,
                 _ => panic!("oracle entry {:?}: encode result not Binary", entry.name),
             };
@@ -286,7 +286,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
 
             if let Some(expected_code) = entry.expected_error_code {
                 // Expect a normal {error, Code} tuple.
-                match result.0 {
+                match result.into_repr() {
                     Repr::Tuple(ref e) if e.len() == 2 => {
                         assert_eq!(
                             e[0],
@@ -312,7 +312,7 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                     .as_ref()
                     .map(|h| hex_to_bytes(h))
                     .unwrap_or_default();
-                match result.0 {
+                match result.into_repr() {
                     Repr::Binary(ref b) => assert_eq!(
                         b, &expected,
                         "oracle entry {:?}: PER output mismatch",

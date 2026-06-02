@@ -90,7 +90,7 @@ fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry
 
 fn phash2_1(t: &Term) -> i64 {
     let r = (find_bif("phash2", 1).func)(std::slice::from_ref(t)).expect("phash2/1 ok");
-    match r.0 {
+    match r.into_repr() {
         Repr::Int(n) => n,
         other => panic!("phash2/1 returned non-int: {other:?}"),
     }
@@ -99,7 +99,7 @@ fn phash2_1(t: &Term) -> i64 {
 fn phash2_2(t: &Term, range: i64) -> i64 {
     let args = [t.clone(), int(range)];
     let r = (find_bif("phash2", 2).func)(&args).expect("phash2/2 ok");
-    match r.0 {
+    match r.into_repr() {
         Repr::Int(n) => n,
         other => panic!("phash2/2 returned non-int: {other:?}"),
     }
@@ -452,7 +452,7 @@ fn port_hashes_64bit_number() {
 fn term_to_binary_bytes(t: &Term) -> Vec<u8> {
     let r =
         (find_bif("term_to_binary", 1).func)(std::slice::from_ref(t)).expect("term_to_binary/1 ok");
-    match r.0 {
+    match r.into_repr() {
         Repr::Binary(bytes) => bytes,
         other => panic!("term_to_binary/1 returned non-binary: {other:?}"),
     }

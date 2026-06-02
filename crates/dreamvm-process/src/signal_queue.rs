@@ -369,7 +369,7 @@ mod tests {
         let msg = down_message(&r, &pid, reason.clone(), &at);
 
         // Expect a 5-tuple {'DOWN', Ref, process, Pid, Reason}.
-        let Repr::Tuple(elems) = msg.0 else {
+        let Repr::Tuple(elems) = msg.into_repr() else {
             panic!("down_message must return a tuple");
         };
         assert_eq!(elems.len(), 5);

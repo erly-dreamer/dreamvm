@@ -236,7 +236,7 @@ mod tests {
     }
 
     fn unwrap_float(t: Term) -> f64 {
-        match t.0 {
+        match t.into_repr() {
             Repr::Float(f) => f,
             other => panic!("expected Float, got {other:?}"),
         }

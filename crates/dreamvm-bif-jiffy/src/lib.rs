@@ -197,28 +197,28 @@ mod tests {
     }
 
     fn expect_binary(t: Term) -> Vec<u8> {
-        match t.0 {
+        match t.into_repr() {
             Repr::Binary(b) => b,
             other => panic!("expected Binary, got {other:?}"),
         }
     }
 
     fn expect_int(t: Term) -> i64 {
-        match t.0 {
+        match t.into_repr() {
             Repr::Int(n) => n,
             other => panic!("expected Int, got {other:?}"),
         }
     }
 
     fn expect_float(t: Term) -> f64 {
-        match t.0 {
+        match t.into_repr() {
             Repr::Float(v) => v,
             other => panic!("expected Float, got {other:?}"),
         }
     }
 
     fn expect_atom_str(t: Term) -> String {
-        match t.0 {
+        match t.into_repr() {
             Repr::Atom(a) => a.atom().as_str().to_string(),
             other => panic!("expected Atom, got {other:?}"),
         }
@@ -669,7 +669,7 @@ mod tests {
         // element is the atom `invalid_json`. Position is serde_json's column
         // and is not byte-identical to jiffy, so we pin only the shape.
         let reason = error_reason(bif_decode_inner(binary(b"not json")));
-        match reason.0 {
+        match reason.into_repr() {
             Repr::Tuple(elems) => {
                 assert_eq!(elems.len(), 2, "invalid_json reason is a 2-tuple");
                 assert!(

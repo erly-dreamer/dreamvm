@@ -490,7 +490,7 @@ mod tests {
 
     /// Helper: extract `{Tag, Value, Rest}` from a `{TLV, Rest}` decode result.
     fn unwrap_decode(result: Term) -> (Term, Term, Term) {
-        let outer = match result.0 {
+        let outer = match result.into_repr() {
             Repr::Tuple(e) => e,
             _ => panic!("expected outer {{TLV, Rest}} tuple"),
         };
@@ -635,7 +635,7 @@ mod tests {
     fn encode_invalid_returns_error_tuple() {
         let result = encode_ber_tlv(Term::atom("foo".parse().expect("static atom")))
             .expect("encode must return a value, not raise");
-        match result.0 {
+        match result.into_repr() {
             Repr::Tuple(ref e) if e.len() == 2 => {
                 assert_eq!(e[0], Term::atom("error".parse().unwrap()));
                 assert_eq!(e[1], Term(Repr::Int(-1)));
@@ -651,7 +651,7 @@ mod tests {
     fn encode_bad_value_returns_error_tuple() {
         let tlv = Term(Repr::Tuple(vec![Term(Repr::Int(2)), Term(Repr::Int(1))]));
         let result = encode_ber_tlv(tlv).expect("encode must return a value");
-        match result.0 {
+        match result.into_repr() {
             Repr::Tuple(ref e) if e.len() == 2 => {
                 assert_eq!(e[1], Term(Repr::Int(-1)));
             }

@@ -55,7 +55,7 @@ pub fn encode_term(term: Term) -> Result<Term, Exception> {
 /// Improper lists (tail is not Nil or Cons) raise `error:{invalid_ejson, Tail}`
 /// and non-UTF-8 binaries raise `error:{invalid_string, Bin}`.
 fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
-    match term.0 {
+    match term.into_repr() {
         Repr::Int(n) => Ok(serde_json::Value::Number(serde_json::Number::from(n))),
         Repr::Float(v) => {
             // serde_json::Number::from_f64 returns None for NaN / infinity,
@@ -119,7 +119,7 @@ fn atom_to_json(name: &str) -> Result<serde_json::Value, Exception> {
 fn map_to_json(pairs: Vec<(Term, Term)>) -> Result<serde_json::Value, Exception> {
     let mut obj = serde_json::Map::new();
     for (k, v) in pairs {
-        let key_str = match k.0 {
+        let key_str = match k.into_repr() {
             Repr::Binary(bytes) => match std::str::from_utf8(&bytes) {
                 Ok(s) => s.to_string(),
                 Err(_) => return Err(jiffy_error::invalid_string(bytes)),
@@ -145,7 +145,7 @@ fn cons_to_json_array(first_cell: (Term, Term)) -> Result<serde_json::Value, Exc
     items.push(term_to_json(head)?);
 
     loop {
-        match tail.0 {
+        match tail.into_repr() {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 head = cell.0;

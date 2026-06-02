@@ -468,7 +468,7 @@ fn make_hash2(term: &Term) -> u32 {
 /// Hash a single term node, pushing any children onto `stack` for the
 /// `hash2_common` loop to process. Does not itself recurse.
 fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, term: Term) {
-    match term.0 {
+    match term.into_repr() {
         Repr::Int(v) => {
             if is_otp_small(v) {
                 hash_small_int(h, v);
@@ -527,8 +527,8 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 stack.push(Work::Term(e));
             }
         }
-        Repr::Cons(_) => {
-            hash_list(h, stack, term);
+        Repr::Cons(cell) => {
+            hash_list(h, stack, Term(Repr::Cons(cell)));
         }
         Repr::Map(pairs) => {
             let size = pairs.len() as u32;
@@ -598,14 +598,17 @@ fn hash_list(h: &mut Hasher, stack: &mut Vec<Work>, list: Term) {
 
     loop {
         // `current` is a cons cell here.
-        let Repr::Cons(cell) = current.0 else {
-            // Not a list anymore: this is the (improper or nil) tail.
-            // Flush any partial byte run, then hand the tail to the common loop.
-            if c > 0 {
-                h.uint32_hash(sh, HCONST_4);
+        let cell = match current.into_repr() {
+            Repr::Cons(cell) => cell,
+            other => {
+                // Not a list anymore: this is the (improper or nil) tail.
+                // Flush any partial byte run, then hand the tail to the common loop.
+                if c > 0 {
+                    h.uint32_hash(sh, HCONST_4);
+                }
+                stack.push(Work::Term(Term(other)));
+                return;
             }
-            stack.push(Work::Term(current));
-            return;
         };
         let (head, tail) = *cell;
 

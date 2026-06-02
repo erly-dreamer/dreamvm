@@ -59,7 +59,7 @@ fn extract_patterns_from_list(list: &Term) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut cur = list.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return Some(out),
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -180,7 +180,7 @@ fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool), Exception> {
     let mut trim_all = false;
     let mut cur = options.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => return Ok((global, trim, trim_all)),
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -358,11 +358,11 @@ pub fn bif_binary_longest_common_prefix_1(bins: Term) -> Result<Term, Exception>
     let mut bs: Vec<Vec<u8>> = Vec::new();
     let mut cur = bins;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
-                match head.0 {
+                match head.into_repr() {
                     Repr::Binary(b) => bs.push(b),
                     _ => return Err(Exception::badarg_no_interner()),
                 }

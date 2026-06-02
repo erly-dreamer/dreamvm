@@ -238,7 +238,7 @@ fn strong_rand_bytes_returns_correct_length() {
             .dispatch(bif_ref, &[arg])
             .unwrap_or_else(|e| panic!("strong_rand_bytes({n}) raised exception: {:?}", e.value));
 
-        match result.0 {
+        match result.into_repr() {
             Repr::Binary(ref b) => {
                 assert_eq!(
                     b.len(),

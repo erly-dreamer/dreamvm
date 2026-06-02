@@ -131,7 +131,7 @@ pub fn open_port(
 /// returned args are empty (the shell-split behaviour is deferred to v0.4);
 /// for `{spawn_executable, Path}` args come from the `{args, [...]}` option.
 fn parse_port_name(t: Term) -> Result<(String, Vec<String>), Exception> {
-    let Repr::Tuple(elems) = t.0 else {
+    let Repr::Tuple(elems) = t.into_repr() else {
         return Err(badarg());
     };
     if elems.len() != 2 {
@@ -172,7 +172,7 @@ fn parse_port_opts(
     // Walk the proper list.
     let mut cur = opts;
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -407,7 +407,7 @@ fn flatten_iodata(t: Term) -> Result<Vec<u8>, Exception> {
 }
 
 fn flatten_iodata_inner(t: Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match t.0 {
+    match t.into_repr() {
         Repr::Binary(b) => out.extend_from_slice(&b),
         Repr::Nil => {}
         Repr::Cons(cell) => {
@@ -426,7 +426,7 @@ fn list_to_strings(t: &Term) -> Result<Vec<String>, Exception> {
     let mut out = Vec::new();
     let mut cur = t.clone();
     loop {
-        match cur.0 {
+        match cur.into_repr() {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 let (head, tail) = *cell;
@@ -635,7 +635,7 @@ mod tests {
         let result = port_info_2(port_term, atom_term("name"), &table);
         assert!(result.is_ok());
         let t = result.unwrap();
-        let Repr::Tuple(elems) = t.0 else {
+        let Repr::Tuple(elems) = t.into_repr() else {
             panic!("port_info name must return tuple");
         };
         assert_eq!(elems.len(), 2);
@@ -656,7 +656,7 @@ mod tests {
         assert!(result.is_ok());
         let t = result.unwrap();
         // Must be {os_pid, N} where N is an integer.
-        let Repr::Tuple(elems) = t.0 else {
+        let Repr::Tuple(elems) = t.into_repr() else {
             panic!("port_info os_pid must return tuple");
         };
         assert!(
@@ -721,7 +721,7 @@ mod tests {
         // The PortMessage::Data delivers raw bytes -- caller builds the term.
         let term = port_data_message(erl_port, bytes.clone());
         // Shape: {Port, {data, Binary}}.
-        let Repr::Tuple(outer) = term.0 else {
+        let Repr::Tuple(outer) = term.into_repr() else {
             panic!("outer must be tuple");
         };
         assert_eq!(outer.len(), 2);
@@ -745,7 +745,7 @@ mod tests {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
         let erl_port = ErlPort::new(node, 1, 0);
         let msg = port_closed_message(&erl_port);
-        let Repr::Tuple(elems) = msg.0 else {
+        let Repr::Tuple(elems) = msg.into_repr() else {
             panic!("must be tuple");
         };
         assert_eq!(elems.len(), 2);
