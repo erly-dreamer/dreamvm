@@ -724,9 +724,12 @@ dependencies = [
  "dreamvm-test-fixtures",
  "erly-etf",
  "erly-symbols",
+ "rcgen",
+ "rustls",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

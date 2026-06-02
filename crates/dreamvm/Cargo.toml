@@ -42,6 +42,14 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
 erly-etf = { workspace = true }
 tempfile = { workspace = true }
+# Phase 6.2 HTTPS probe (crates/dreamvm/tests/phase6_endpoint_bind_https.rs):
+# mint a one-shot self-signed cert + run a rustls client against the bound
+# endpoint to prove the TLS handshake completes. Both crates are already
+# workspace-wide dev tooling (rcgen for the acceptance harness PKI,
+# rustls for the dist + acceptance TLS surface).
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true
