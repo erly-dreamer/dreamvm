@@ -138,6 +138,18 @@ Each names the trigger that promotes it.
 
 In-DREAM cleanup blocked on concrete dependencies.
 
+- **`#[bif]` macro registry entries still hand-listed.** The macro
+  now emits the per-arity `_shim` wrapper (the
+  `BifFn = fn(&[Term]) -> Result<Term, Exception>` sibling) so each
+  BIF no longer needs a hand-written shim. The remaining boilerplate
+  is the static `BifEntry { module, function, arity, cost, func }`
+  array entry. Closing this fully needs `inventory` / `linkme`
+  collection so each `#[bif]` emits the registry entry inline and
+  `BifTable::new` walks the distributed-slice rather than the static
+  array. Promote when the maintenance pain re-surfaces (next big BIF
+  add) or when the registry grows past ~300 entries.
+
+
 - **`dreamvm-term::float_fmt` retirement is blocked by a layer
   cycle.** `Display for Term` routes through `float_fmt` in
   `dreamvm-term`; the erly-side renderer would need
@@ -151,12 +163,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   cwd` takes a `FileRoot` and the daemon has no sandbox. Clean fix
   is an erly-side `fs_ops::cwd_raw()` helper. Not on the boot-path
   critical path; route to erly when erly is open for changes.
-
-- **`#[bif]` macro requires hand-written registry entries in
-  `dispatch.rs`.** Every BIF added in two places. A
-  `distributed_slice` / `inventory` crate would let the macro emit
-  the registry entry inline. Tooling refactor; gets more attractive
-  as the BIF count grows.
 
 
 - **External-fun closure-resolution: BIF priority + autoload paths
