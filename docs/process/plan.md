@@ -144,9 +144,9 @@ here landed in full this session.
 ## Last completed
 
 **Backlog cleanup + bounded BEAM-compat fixes (single-stream
-session).** Seven items closed end-to-end; preflight green
-throughout. Two BEAM-compat divergences + one cleanup pair land per
-commit so the chunk boundary is unambiguous for pickup.
+session, ~7 commits).** Eight items closed end-to-end; preflight
+green throughout. Each ships as a focused commit so the chunk
+boundary is unambiguous for pickup.
 
 - **`ProcessTable::is_alive` exhaustive match + spawn_opt atom
   build** (`5f103c5`). `is_alive` now matches all `ProcessStatus`
@@ -188,6 +188,18 @@ commit so the chunk boundary is unambiguous for pickup.
   `dispatch_call_fun_term(fun_term, arity, label, trace)`; each
   opcode handler shrinks to fetch-the-closure + delegate. Trace
   output and autoload-signal labels stay byte-identical.
+- **`erts_internal:map_next/3` iterator-protocol primitive**
+  (`dfb1f99`). Native implementation in
+  `dreamvm-bif-maps::erts_internal` of the BIF that backs
+  `maps.beam`'s `iterator/1` / `next/1` / `to_list/1` and the
+  user-module body of `maps:fold/3`. Iterator mode emits the
+  nested-tuple chain `{K_0, V_0, ... {K_n-1, V_n-1, none}}`; list
+  mode prepends `[{K, V}, ...]` onto the accumulator. The companion
+  step of dropping the `maps:fold/3` HO intercept regressed the
+  c4 / g1d supervisor fixtures (restart_timeout from the maps.beam
+  fold body's reduction cost), so the intercept stays in place
+  pending a profile of the supervisor scenario; the BIF itself
+  ships standalone as a strict surface addition.
 
 Per the backlog re-classification stewardship from the prior
 session, all five fixes ship as discrete commits with the relevant
