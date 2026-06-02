@@ -649,6 +649,214 @@ fn daemon_check_seeds_sys_config_without_error() {
     let _ = std::fs::remove_file(&sys);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 6.0: `daemon --start <app>` auto-starts the OTP application tree.
+//
+// The test is skipped (returns green) when the acceptance fixtures are not
+// present (mis-installed OTP, Elixir, or the Phoenix `_build/` tree). This
+// mirrors the skip pattern in `phase5_phoenix_boot.rs`. The test spawns the
+// daemon in non-distributed mode (no `--name`) so no EPMD dependency; it writes
+// a temp `dream.toml` whose `[code] paths` point at the OTP, Elixir, and
+// Phoenix ebin dirs, then passes `--start dream_acceptance` on the CLI.
+// ---------------------------------------------------------------------------
+
+/// Collect all `*/ebin` dirs under `root/lib/` (OTP/Elixir layout).
+fn collect_ebins_from_root(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let lib = root.join("lib");
+    let read_root = if lib.is_dir() { &lib } else { root };
+    let Ok(rd) = std::fs::read_dir(read_root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<std::path::PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Locate the mise OTP 28.3 install root.
+fn mise_otp_root_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    root.is_dir().then_some(root)
+}
+
+/// Locate the mise Elixir 1.19.4-otp-28 install root.
+fn mise_elixir_root_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = std::path::Path::new(&home).join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    root.is_dir().then_some(root)
+}
+
+/// Locate the acceptance Phoenix app's `_build/prod/lib/` tree.
+fn phoenix_build_lib_dir() -> Option<std::path::PathBuf> {
+    // CLI crate is at crates/dreamvm-cli/; the acceptance app is two levels up.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.join("../../acceptance/phoenix_app/_build/prod/lib");
+    let resolved = root.canonicalize().ok()?;
+    resolved.is_dir().then_some(resolved)
+}
+
+/// Write a `dream.toml` to a temp file and return its path. The `[code] paths`
+/// entry lists all OTP, Elixir, and Phoenix ebin directories so the daemon can
+/// load them on demand. The caller is responsible for deleting the file.
+fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> std::path::PathBuf {
+    let paths_toml = ebins
+        .iter()
+        .map(|p| format!("{:?}", p.to_str().unwrap()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let contents = format!("[code]\npaths = [{paths_toml}]\n");
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "dreamvm-cli-phase60-{}-{:?}.toml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+/// Phase 6.0: daemon with `--start dream_acceptance` boots the Phoenix app tree
+/// via `application:ensure_all_started/1` and exits cleanly on SIGTERM.
+///
+/// Skipped when the acceptance fixtures (mise OTP 28.3, Elixir 1.19.4-otp-28,
+/// or the Phoenix `_build/` tree) are not present. Unix-only.
+#[cfg(unix)]
+#[test]
+fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skipping phase6.0 integration: mise OTP 28.3 not installed");
+        return;
+    };
+    let Some(elixir_root) = mise_elixir_root_dir() else {
+        eprintln!("skipping phase6.0 integration: mise Elixir 1.19.4-otp-28 not installed");
+        return;
+    };
+    let Some(phoenix_lib) = phoenix_build_lib_dir() else {
+        eprintln!(
+            "skipping phase6.0 integration: acceptance Phoenix app not built. \
+             Run `just acceptance-fixtures` first."
+        );
+        return;
+    };
+
+    // Build the ebin list: OTP + Elixir from their root `lib/` dirs, Phoenix
+    // directly from `_build/prod/lib/*/ebin`.
+    let mut ebins = collect_ebins_from_root(&otp_root);
+    ebins.extend(collect_ebins_from_root(&elixir_root));
+    for entry in std::fs::read_dir(&phoenix_lib)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+    {
+        let ebin = entry.path().join("ebin");
+        if ebin.is_dir() {
+            ebins.push(ebin);
+        }
+    }
+
+    let toml_path = write_phase60_toml(&ebins);
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+
+    // Non-distributed mode: no --name so no EPMD dependency.
+    let mut child = Command::new(&bin)
+        .args([
+            "daemon",
+            "--config",
+            toml_path.to_str().unwrap(),
+            "--start",
+            "dream_acceptance",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    // The acceptance app boot involves loading hundreds of BEAM modules; give
+    // it a generous window before we signal.
+    std::thread::sleep(Duration::from_secs(15));
+
+    let still_running = child.try_wait().expect("try_wait").is_none();
+    if !still_running {
+        // Daemon exited early -- collect output for the diagnostic.
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let _ = std::fs::remove_file(&toml_path);
+        panic!("daemon exited before SIGTERM; boot failed.\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    }
+
+    let pid = child.id().to_string();
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success(), "kill -TERM must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break s;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = std::fs::remove_file(&toml_path);
+            panic!("daemon did not exit within 5s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let _ = std::fs::remove_file(&toml_path);
+
+    assert!(
+        status.success(),
+        "daemon must exit 0 after SIGTERM, got {status:?}.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("started application dream_acceptance"),
+        "expected 'started application dream_acceptance' in stdout.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("shutdown complete"),
+        "expected orderly shutdown banner.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
 /// Spawn the daemon as a real long-lived process, let it come up, send SIGTERM,
 /// and assert it exits cleanly (orderly shutdown). Unix-only (uses /bin/kill).
 #[cfg(unix)]

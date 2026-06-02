@@ -38,17 +38,17 @@
 //! real OTP/Phoenix application load its hundreds of modules lazily on first
 //! call instead of needing every one preloaded.
 //!
-//! ## What is deferred to G1 (honestly)
+//! ## Auto-start (Phase 6.0)
 //!
-//! The daemon boots the VM substrate, the distribution layer, and on-demand
-//! code loading, but it does not yet drive `application:start` of a release app
-//! tree from the booted scheduler. The module-loading substrate that
-//! `application:start` needs is now in place; wiring the daemon to execute the
-//! boot and start the configured app -- and the full 3-node Phoenix-LiveView
-//! assertion -- is G1's acceptance-harness work. DREAM's own `dreamvm_app_master`
-//! mirror module must be provisioned onto the code path for the first
-//! `application:start` to redirect into `dreamvm_app_master:boot/4` without
-//! faulting; the acceptance harness places it alongside the app's `ebin` dirs.
+//! After step 6 (the `.boot` script, if any) the daemon drives
+//! `application:ensure_all_started/1` for each app in the resolved
+//! `start_apps` list. The list is the union of `dream.toml [boot] start_apps`
+//! (Phase 6.0 config surface) and any `--start <app>` CLI flags (CLI apps
+//! appended after file apps, deduplicated). This mirrors exactly the in-process
+//! boot script that `crates/dreamvm/tests/phase5_phoenix_boot.rs` proves; the
+//! daemon now runs the same path. Requires the `otp-interp-boot` Cargo feature
+//! (same gate as the `.boot` executor); without it, a non-empty `start_apps`
+//! list is a fatal configuration error rather than a silent no-op.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -110,6 +110,14 @@ pub struct DaemonArgs {
     /// (apps started by an explicit `application:start` over the wire).
     #[arg(long = "boot", value_name = "FILE")]
     pub boot: Option<PathBuf>,
+
+    /// OTP application name to auto-start via `application:ensure_all_started/1`
+    /// after the `.boot` script (if any) has run. Repeatable; CLI-supplied apps
+    /// are appended after `dream.toml [boot] start_apps` entries and deduplicated
+    /// (first occurrence wins). Requires the `otp-interp-boot` feature; emits a
+    /// fatal error if the feature is off and the list is non-empty.
+    #[arg(long = "start", value_name = "APP")]
+    pub start: Vec<String>,
 
     /// Distribution listen port. `0` (the default) binds an ephemeral port. A
     /// `dream.toml [dist] port_min` is used when this is unset.
@@ -383,7 +391,22 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // the real OTP `init` / `application_controller` in the interpreter; the
     // Rust path uses `dreamvm-application`'s native controller and does not
     // execute `.boot` apply directives.
+    let boot_script_ran = args.boot.is_some();
     run_boot_script(&mut scheduler, &args, &config)?;
+
+    // Phase 6.0: auto-start apps via `application:ensure_all_started/1`.
+    // The list is the union of `dream.toml [boot] start_apps` (file rung) and
+    // `--start` CLI flags (CLI apps appended after file apps, deduplicated).
+    // Independent of `--boot`: an operator can supply `--start dream_acceptance`
+    // without a `.boot` file. When both are supplied, the `.boot` script ran
+    // first (above), then the start_apps list runs here.
+    //
+    // `boot_script_ran` tells the impl whether a `.boot` script already started
+    // the kernel processes (logger_server etc.): if no `.boot` was supplied,
+    // the impl prepends a `KernelProcess(logger_server)` to bootstrap the
+    // logger before `ensure_all_started(kernel)` can succeed -- the same preamble
+    // that `crates/dreamvm/tests/phase5_phoenix_boot.rs` uses.
+    run_start_apps(&mut scheduler, &args, &config, boot_script_ran)?;
 
     // A node without a name is a non-distributed node: boot the substrate, print
     // the banner (already done), and idle until signalled. With a name, bring up
@@ -649,6 +672,125 @@ fn run_otp_boot(_scheduler: &mut Scheduler, _args: &DaemonArgs) -> Result<(), Da
          OTP-interp boot path (the `otp-interp-boot` feature is off). Set controller = \
          \"rust\" or rebuild with the feature enabled (ADR 0011).",
     ))
+}
+
+/// Phase 6.0: auto-start the apps in the resolved `start_apps` list via
+/// `application:ensure_all_started/1`. The list is the union of
+/// `dream.toml [boot] start_apps` (file rung) and `--start` CLI flags (CLI
+/// apps appended after file apps, deduplicated first-occurrence wins).
+///
+/// Each `ensure_all_started` call is an `Apply` instruction in an in-memory
+/// `BootScript` executed by `BootExecutor`. The pattern is identical to the
+/// Phase 5 probe at `crates/dreamvm/tests/phase5_phoenix_boot.rs::make_script`.
+/// Independent of `--boot`: the operator can supply `--start dream_acceptance`
+/// without a `.boot` file.
+///
+/// `boot_script_ran`: whether a `.boot` script was executed before this call.
+/// When `false` (no `--boot` supplied), the kernel processes have not been
+/// started yet, so the impl prepends a `KernelProcess(logger_server)` entry
+/// to bootstrap the logger before `ensure_all_started(kernel)` can succeed --
+/// the same preamble the Phase 5 probe includes in its script. When `true`,
+/// the `.boot` script already started logger_server; adding it again would
+/// fail with `{already_started, Pid}` which is not a valid `start_link` return.
+///
+/// Gated by the `otp-interp-boot` Cargo feature: the feature-off build emits
+/// a fatal error rather than silently ignoring a non-empty list, because there
+/// is no silent-fallback that makes sense (the app would never start).
+fn run_start_apps(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    config: &VmConfig,
+    boot_script_ran: bool,
+) -> Result<(), DaemonError> {
+    // Merge: file rung first, then CLI flags appended; deduplicate
+    // first-occurrence wins (stable order preserved).
+    let mut apps: Vec<String> = Vec::new();
+    for a in &config.boot.start_apps {
+        if !apps.contains(a) {
+            apps.push(a.clone());
+        }
+    }
+    for a in &args.start {
+        if !apps.contains(a) {
+            apps.push(a.clone());
+        }
+    }
+    if apps.is_empty() {
+        return Ok(());
+    }
+    run_start_apps_inner(scheduler, &apps, boot_script_ran)
+}
+
+#[cfg(feature = "otp-interp-boot")]
+fn run_start_apps_inner(
+    scheduler: &mut Scheduler,
+    apps: &[String],
+    boot_script_ran: bool,
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+    use dreamvm_sched::BootExecutor;
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    let mut instructions: Vec<BootInstruction> = Vec::new();
+
+    // When no `.boot` script ran, the kernel processes (notably logger_server)
+    // have not been started. Prepend the logger_server KernelProcess entry so
+    // `ensure_all_started(kernel)` can proceed. This is the same preamble the
+    // Phase 5 probe at `crates/dreamvm/tests/phase5_phoenix_boot.rs` includes.
+    // When a `.boot` script already ran, logger_server is up; adding it again
+    // would fail with `{already_started, Pid}` (not a valid `start_link` return).
+    if !boot_script_ran {
+        instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
+            name: Atom::from_utf8(b"logger").expect("static atom"),
+            module: Atom::from_utf8(b"logger_server").expect("static atom"),
+            function: Atom::from_utf8(b"start_link").expect("static atom"),
+            args: vec![],
+        }));
+    }
+
+    for app in apps {
+        let app_atom = Atom::from_utf8(app.as_bytes()).expect("app name must be valid UTF-8 bytes");
+        instructions.push(BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"application").expect("static atom"),
+            function: Atom::from_utf8(b"ensure_all_started").expect("static atom"),
+            args: vec![EtfTerm::Atom(app_atom)],
+        }));
+    }
+
+    let script = BootScript {
+        name: "start_apps".into(),
+        version: "1.0".into(),
+        instructions,
+    };
+
+    println!(
+        "dreamvm daemon: auto-starting {} application(s) via ensure_all_started",
+        apps.len()
+    );
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("start_apps: {e}")))?;
+
+    for app in apps {
+        println!("dreamvm daemon: started application {app}");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "otp-interp-boot"))]
+fn run_start_apps_inner(
+    _scheduler: &mut Scheduler,
+    apps: &[String],
+    _boot_script_ran: bool,
+) -> Result<(), DaemonError> {
+    Err(DaemonError::usage(format!(
+        "dream.toml [boot] start_apps / --start {} but this build does not include the \
+         OTP-interp boot path (the `otp-interp-boot` feature is off). Either rebuild \
+         with the feature enabled or remove the start_apps list (ADR 0011).",
+        apps.join(", ")
+    )))
 }
 
 /// Drive the unified single-scheduler node loop until a shutdown signal fires

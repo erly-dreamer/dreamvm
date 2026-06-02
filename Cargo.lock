@@ -994,6 +994,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "erly-app-resource",
  "erly-config",
+ "erly-etf",
  "erly-symbols",
  "predicates",
  "tokio",

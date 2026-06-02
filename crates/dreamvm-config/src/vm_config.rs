@@ -161,6 +161,13 @@ pub enum BootController {
 pub struct BootConfig {
     /// `[boot] controller = "otp" | "rust"`. Default `"otp"` (ADR 0011).
     pub controller: BootController,
+    /// `[boot] start_apps = ["kernel", "my_app"]`. OTP application names to
+    /// boot via `application:ensure_all_started/1` after the `.boot` script
+    /// (if any) has run. Executed in order; each call blocks until the
+    /// application tree is fully started. An empty list (the default) is a
+    /// no-op -- the lazy-load-only path (apps must be started over the wire
+    /// or by the `.boot` script itself).
+    pub start_apps: Vec<String>,
 }
 
 /// Verify posture for TLS distribution, parsed from `dream.toml`
@@ -245,12 +252,17 @@ pub struct DreamToml {
     pub boot: BootTable,
 }
 
-/// `[boot]` table: `controller = "otp" | "rust"`.
+/// `[boot]` table: `controller = "otp" | "rust"`, `start_apps = ["app"]`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BootTable {
     /// `controller = "otp"` (default) | `"rust"`. ADR 0011.
     pub controller: Option<String>,
+    /// `start_apps = ["kernel", "my_app"]`. OTP application names to boot via
+    /// `application:ensure_all_started/1` after the `.boot` script (if any).
+    /// An absent / empty list is a no-op (apps started over the wire or by the
+    /// `.boot` script itself).
+    pub start_apps: Vec<String>,
 }
 
 /// `[cluster]` table: `seed_nodes = ["n1@h", "n2@h"]`.
@@ -602,9 +614,11 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         seed_nodes: file.cluster.seed_nodes.clone(),
     };
 
-    // Boot controller: file-only (no CLI/env rung -- a deployment-time decision).
-    // `parse` already validated the string shape, so an unknown value cannot
-    // reach here; an absent value falls through to the default ("otp").
+    // Boot controller + start_apps: file-only (no CLI/env rung -- a
+    // deployment-time decision). `parse` already validated the string shape,
+    // so an unknown value cannot reach here; an absent value falls through to
+    // the default ("otp"). `start_apps` is taken verbatim from the file;
+    // CLI-supplied apps are appended + deduped later in the daemon layer.
     let boot = BootConfig {
         controller: file
             .boot
@@ -612,6 +626,7 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
             .as_deref()
             .and_then(parse_boot_controller)
             .unwrap_or_default(),
+        start_apps: file.boot.start_apps.clone(),
     };
 
     VmConfig {
@@ -682,6 +697,35 @@ mod tests {
             ConfigError::BadBootController(s) => assert_eq!(s, "java"),
             other => panic!("expected BadBootController, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn start_apps_empty_by_default() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+        );
+        assert!(cfg.boot.start_apps.is_empty());
+    }
+
+    #[test]
+    fn start_apps_come_from_file() {
+        let parsed =
+            DreamToml::parse("[boot]\nstart_apps = [\"kernel\", \"myapp\"]\n").expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &parsed);
+        assert_eq!(cfg.boot.start_apps, vec!["kernel", "myapp"]);
+    }
+
+    #[test]
+    fn start_apps_and_controller_coexist() {
+        let parsed = DreamToml::parse(
+            "[boot]\ncontroller = \"rust\"\nstart_apps = [\"dream_acceptance\"]\n",
+        )
+        .expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &parsed);
+        assert_eq!(cfg.boot.controller, BootController::Rust);
+        assert_eq!(cfg.boot.start_apps, vec!["dream_acceptance"]);
     }
 
     #[test]

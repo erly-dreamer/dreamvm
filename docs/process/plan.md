@@ -108,45 +108,52 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6 -- G1b assertions.** Phase 5 closed at iter 8 (commit
-`50fef75`): the `phase5_phoenix_boot.rs` probe boots
-`application:ensure_all_started(dream_acceptance)` to
-`{ok, [...]}` and dropped `#[ignore]` to join the regular preflight
-gate. The next milestone is the 4 G1b live-endpoint assertions in
+**Phase 6 -- G1b assertions.** Phase 5 closed at iter 8; Phase 6.0
+(daemon auto-start of OTP applications) has landed. The next milestone
+is the 4 G1b live-endpoint assertions in
 `crates/dreamvm-acceptance/tests/cluster.rs`
 (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`,
 `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`).
-These run against three real `dreamvm-cli daemon` OS processes
-(`just acceptance`); each is currently `#[ignore]`-d and will be
-dropped one by one as the live-endpoint surface comes online.
+These run against three real `dreamvm-cli daemon` OS processes with
+`--start dream_acceptance` or `[boot] start_apps = ["dream_acceptance"]`
+in their `dream.toml` (`just acceptance`); each is currently `#[ignore]`-d
+and will be dropped one by one as the live-endpoint surface comes online.
 
 **Definition of done (Phase 6):** the 4 G1b tests flip from
 `#[ignore]` to passing under `just acceptance`.
 
 ## Up next
 
-**Phase 6.0 -- daemon-boot of the Phoenix app.** Each `dreamvm-cli
-daemon` must boot the acceptance app at startup (today the daemon
-only stands up cluster substrate). Phase 5's
-`phase5_phoenix_boot.rs` proves the in-process path; Phase 6.0
-wires it into the daemon (CLI grows an auto-start declaration --
-`dream.toml` key or `--start` flag -- and runs the Phase 5-style
-boot script before entering the cluster run loop). G1a gains an
-"expect endpoint listens" assertion.
+**Phase 6.1 -- G1a endpoint-listens assertion.** The G1a cluster
+acceptance tests pass today; Phase 6.1 adds an "expect the Phoenix HTTPS
+endpoint listens on the per-node port" assertion to G1a so the acceptance
+harness verifies the acceptance app is actually serving HTTPS after daemon
+boot (not just booted). This requires binding the Phoenix Bandit endpoint
+in the daemon, which is a separate step from just booting the app tree.
 
 After that lands, the four G1b probes follow the Phase 5 shape --
 one assertion at a time, dropping `#[ignore]` as the substrate
 work for telemetry / re:import / logger:macro_log / apply_fun park
 / raise_exception watermark lands per backlog *substantial
-substrate*. The bounded BEAM-compat bug push that previously sat
-here landed in full this session.
+substrate*.
 
 ## Last completed
 
-**Backlog cleanup + bounded BEAM-compat fixes (single-stream
-session, ~7 commits).** Eight items closed end-to-end; preflight
-green throughout. Each ships as a focused commit so the chunk
-boundary is unambiguous for pickup.
+**Phase 6.0 -- daemon auto-start of OTP applications.** Wires the
+Phase 5 in-process boot path into `dreamvm-cli daemon`. Config surface:
+`dream.toml [boot] start_apps = ["dream_acceptance"]`; CLI surface:
+`--start <app>` (repeatable, CLI apps appended after file apps,
+deduplicated). The daemon builds an in-memory `BootScript` whose
+instructions are one `BootInstruction::Apply` per `start_apps` entry
+calling `application:ensure_all_started/<app>`, prepended by
+`KernelProcess(logger_server)` when no `--boot` script ran first (same
+preamble as the Phase 5 probe). Gated by `otp-interp-boot`; feature-off
+build emits a loud error rather than silently ignoring the list.
+Integration test `daemon_start_flag_boots_acceptance_app_and_exits_cleanly`
+in `crates/dreamvm-cli/tests/integration.rs` skips when the acceptance
+fixtures are not built; runs green when they are. G1a endpoint-listens
+assertion deferred to Phase 6.1 (requires Bandit to bind its HTTPS port,
+a separate step from booting the app tree).
 
 - **`ProcessTable::is_alive` exhaustive match + spawn_opt atom
   build** (`5f103c5`). `is_alive` now matches all `ProcessStatus`
