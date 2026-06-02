@@ -93,17 +93,6 @@ scope-doc updates.
   comment in `dispatch/binary.rs`. **Fix:** bit-level binary
   representation in `dreamvm-term` (see scope doc *Deferred*).
 
-- **`Term::Repr::Cons` has a recursive auto-derived `Drop`.** A
-  list of ~50k elements overflows Rust's default 8MB stack on
-  cleanup. Violates `resilience.md`'s "no VM crashes on valid
-  input." Affects every site that builds and drops a long list:
-  `binary_to_list`, ETS keys, mailbox queues, `lists:seq/2`
-  results. **Fix:** manual `Drop` impl on `Repr` (or a newtype
-  wrapper) that walks the cons spine iteratively and drops cells
-  in-place. Same pattern would apply to `Repr::Map`/`Repr::Tuple`
-  if those grow deeply nested, but those are `Vec`-bounded so
-  `Cons` is the immediate concern.
-
 - **`telemetry:{attach,attach_many,detach,execute/{2,3},list_
   handlers}` are no-op intercepts.** Phoenix's request-logging
   handler, channel metrics, bandit's connection counters all
