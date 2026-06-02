@@ -288,6 +288,33 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
         .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
 }
 
+/// Drive an async future to completion from a synchronous BIF body, escaping
+/// the runtime context when this thread is already inside a `block_on`.
+///
+/// Plain `handle.block_on(fut)` panics with "Cannot start a runtime from
+/// within a runtime" when called from a thread already driving a
+/// `block_on` (e.g. the daemon's `runtime.block_on(run_node(...))` -- the
+/// boot path then calls into BEAM bytecode, BEAM calls `gen_tcp:close/1`,
+/// the BIF re-enters block_on on the same thread). On a multi-thread
+/// runtime we can use `task::block_in_place` to mark the thread as
+/// "blocking" so the runtime moves outstanding tasks off it, then nest
+/// the block_on safely. On a current-thread runtime (the
+/// `dreamvm-test-harness` tests, the in-process probes) there is no
+/// other worker to migrate to, so `block_in_place` is unavailable; fall
+/// back to plain `block_on` which only fails on the
+/// nested-on-current-thread case (the runtime flavor's invariant).
+///
+/// Inlining keeps the typical BIF body short -- the helper is a couple of
+/// lines but it is called from every close / peer_addr / local_addr arm.
+fn run_blocking_io<F: std::future::Future>(handle: &tokio::runtime::Handle, fut: F) -> F::Output {
+    match handle.runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        _ => handle.block_on(fut),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // gen_tcp:listen/2
 // ---------------------------------------------------------------------------
@@ -307,8 +334,25 @@ pub(crate) fn bif_listen_2_inner(port_term: Term, _opts: Term) -> Result<Term, E
     let port: u16 = resolve_port(&port_term)?;
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    let handle = tokio_handle()?;
-    let listener_result = handle.block_on(async { TcpListener::bind(addr).await });
+
+    // The `bind` syscall is synchronous: the kernel binds the socket and
+    // returns immediately. Tokio's `TcpListener::bind` wraps `socket(2)` +
+    // `bind(2)` + `listen(2)` in an async fn for API symmetry but does NOT
+    // await any I/O. Calling `Handle::block_on` to drive it panics when
+    // the daemon's own `runtime.block_on(run_node(...))` is already
+    // driving this thread ("Cannot start a runtime from within a
+    // runtime"). Use `std::net::TcpListener::bind` + `from_std` instead:
+    // we still need a tokio handle to *register* the std listener so its
+    // accept() integrates with the reactor, but we avoid nesting
+    // block_on. The handle is required when the resulting socket is
+    // later used in an async context (accept/recv); we fetch + report it
+    // here for the same "graceful fail" stance as before.
+    let _handle = tokio_handle()?;
+    let std_listener_result = std::net::TcpListener::bind(addr);
+    let listener_result = std_listener_result.and_then(|std_listener| {
+        std_listener.set_nonblocking(true)?;
+        TcpListener::from_std(std_listener)
+    });
 
     match listener_result {
         Ok(listener) => {
@@ -774,7 +818,7 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        handle.block_on(socket_close(&arc));
+        run_blocking_io(&handle, socket_close(&arc));
         socket_table()
             .lock()
             .expect("socket table poisoned")
@@ -789,7 +833,7 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
         .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok());
 
     if let Some(arc) = listener_arc {
-        handle.block_on(listener_close(&arc));
+        run_blocking_io(&handle, listener_close(&arc));
         listener_table()
             .lock()
             .expect("listener table poisoned")
@@ -875,7 +919,7 @@ pub fn close_owned_sockets_for_owner(
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        handle.block_on(socket_close(&inner));
+        run_blocking_io(handle, socket_close(&inner));
         socket_table()
             .lock()
             .expect("socket table poisoned")
@@ -902,7 +946,7 @@ pub fn close_owned_sockets_for_owner(
         .collect();
 
     for (key, inner) in listener_victims {
-        handle.block_on(listener_close(&inner));
+        run_blocking_io(handle, listener_close(&inner));
         listener_table()
             .lock()
             .expect("listener table poisoned")
@@ -1296,7 +1340,7 @@ pub(crate) fn bif_peername_1_inner(socket_term: Term) -> Result<Term, Exception>
         .map_err(|_| badarg())?;
 
     let handle = tokio_handle()?;
-    match handle.block_on(socket_peer_addr(&inner_arc)) {
+    match run_blocking_io(&handle, socket_peer_addr(&inner_arc)) {
         Some(addr) => Ok(ok_tuple(sockaddr_to_term(addr))),
         None => Ok(error_tuple(Term::atom(atom_closed()))),
     }
@@ -1327,7 +1371,7 @@ pub(crate) fn bif_sockname_1_inner(socket_term: Term) -> Result<Term, Exception>
             .with_value(|ss| ss.clone_inner())
             .map_err(|_| badarg())?;
         let handle = tokio_handle()?;
-        return match handle.block_on(socket_local_addr(&inner_arc)) {
+        return match run_blocking_io(&handle, socket_local_addr(&inner_arc)) {
             Some(addr) => Ok(ok_tuple(sockaddr_to_term(addr))),
             None => Ok(error_tuple(Term::atom(atom_closed()))),
         };
@@ -1361,7 +1405,7 @@ pub(crate) fn bif_port_1_inner(socket_term: Term) -> Result<Term, Exception> {
             .with_value(|ss| ss.clone_inner())
             .map_err(|_| badarg())?;
         let handle = tokio_handle()?;
-        return match handle.block_on(socket_local_addr(&inner_arc)) {
+        return match run_blocking_io(&handle, socket_local_addr(&inner_arc)) {
             Some(addr) => Ok(ok_tuple(Term::from(addr.port() as i64))),
             None => Ok(error_tuple(Term::atom(atom_closed()))),
         };
