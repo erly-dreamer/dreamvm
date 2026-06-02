@@ -164,6 +164,16 @@ impl Drop for EpmdGuard {
 /// the `[dist]` mutual-TLS material (this node's cert/key + the shared CA).
 /// Returns the file path. Lives in `dir`, which the caller (the PKI / cluster)
 /// keeps alive for the run.
+///
+/// `code_paths` (Phase 6.1+): the OTP / Elixir / acceptance-app ebin
+/// directories the daemon must add to its runtime code path so the Phoenix
+/// supervision tree's modules auto-load. Empty for the dist-only cluster
+/// tests; non-empty when `start_apps` includes the acceptance app.
+///
+/// `start_apps` (Phase 6.0+): the OTP applications the daemon runs
+/// `application:ensure_all_started/1` for after boot. The cluster tests use
+/// `["dream_acceptance"]` to bring the Phoenix endpoint up; the dist-only
+/// tests pass an empty list.
 #[allow(clippy::too_many_arguments)]
 fn write_dream_toml(
     dir: &Path,
@@ -175,6 +185,8 @@ fn write_dream_toml(
     ca: &Path,
     epmd_addr: &str,
     seeds: &[String],
+    code_paths: &[PathBuf],
+    start_apps: &[&str],
 ) -> PathBuf {
     let path = dir.join(format!("dream-n{}.toml", idx + 1));
     // The seed list: every OTHER node (a node does not seed itself; `dial_seeds`
@@ -185,7 +197,7 @@ fn write_dream_toml(
         .map(|s| format!("\"{s}\""))
         .collect::<Vec<_>>()
         .join(", ");
-    let toml = format!(
+    let mut toml = format!(
         "node = \"{node}\"\n\
          cookie = \"{COOKIE}\"\n\
          \n\
@@ -204,8 +216,64 @@ fn write_dream_toml(
         key = key.display(),
         ca = ca.display(),
     );
+    if !code_paths.is_empty() {
+        toml.push_str("\n[code]\npaths = [");
+        for (i, p) in code_paths.iter().enumerate() {
+            if i > 0 {
+                toml.push_str(", ");
+            }
+            toml.push_str(&format!("\"{}\"", p.display()));
+        }
+        toml.push_str("]\n");
+    }
+    if !start_apps.is_empty() {
+        toml.push_str("\n[boot]\nstart_apps = [");
+        for (i, a) in start_apps.iter().enumerate() {
+            if i > 0 {
+                toml.push_str(", ");
+            }
+            toml.push_str(&format!("\"{a}\""));
+        }
+        toml.push_str("]\n");
+    }
     let mut f = std::fs::File::create(&path).expect("create dream.toml");
     f.write_all(toml.as_bytes()).expect("write dream.toml");
+    path
+}
+
+/// Write a per-node `sys.config` carrying the Phoenix endpoint env override.
+///
+/// Phase 6.1: the committed `config/config.exs` sets `server: false`, so the
+/// endpoint supervisor starts without the Bandit listener. The daemon ingests
+/// this file via `--sys-config` BEFORE `application:ensure_all_started/1`, so
+/// the override wins over the compile-time baseline -- same pattern an
+/// operator uses to per-environment customise an OTP release.
+///
+/// The keys mirror those `crates/dreamvm/tests/phase6_endpoint_bind.rs`
+/// sets in-process (kept in sync deliberately: a change to the endpoint
+/// shape needs to land in both places). HTTPS is deferred to Phase 6.2
+/// pending crypto-BIF expansion; plain HTTP proves the bind.
+fn write_sys_config(dir: &Path, idx: usize, http_port: u16) -> PathBuf {
+    let path = dir.join(format!("sys-n{}.config", idx + 1));
+    // Erlang term form. Atom names containing a `.` (Elixir modules) need
+    // single-quoting; ASCII atoms unquoted is standard OTP shape.
+    let text = format!(
+        "[\n  \
+         {{dream_acceptance, [\n    \
+           {{'Elixir.DreamAcceptanceWeb.Endpoint', [\n      \
+             {{server, true}},\n      \
+             {{adapter, 'Elixir.Bandit.PhoenixAdapter'}},\n      \
+             {{http, [{{ip, {{127, 0, 0, 1}}}}, {{port, {http_port}}}]}},\n      \
+             {{secret_key_base, <<\"acceptance-skeleton-secret-not-for-production-phase6-padding-padding\">>}},\n      \
+             {{pubsub_server, 'Elixir.DreamAcceptance.PubSub'}},\n      \
+             {{live_view, [{{signing_salt, <<\"acceptance\">>}}]}},\n      \
+             {{url, [{{host, <<\"localhost\">>}}]}}\n    \
+           ]}}\n  \
+         ]}}\n\
+         ].\n"
+    );
+    let mut f = std::fs::File::create(&path).expect("create sys.config");
+    f.write_all(text.as_bytes()).expect("write sys.config");
     path
 }
 
@@ -247,6 +315,11 @@ pub struct DaemonGuard {
     pub node: String,
     /// The dist port it was told to bind.
     pub dist_port: u16,
+    /// The Phoenix endpoint port (Phase 6.1) the daemon serves on, if the
+    /// cluster booted with the acceptance app. `None` for the dist-only
+    /// cluster shape (no `start_apps`). Plain HTTP at Phase 6.1; HTTPS once
+    /// the crypto-BIF expansion lands (Phase 6.2).
+    pub endpoint_port: Option<u16>,
     child: Option<Child>,
 }
 
@@ -364,7 +437,42 @@ impl Drop for TempDir {
 ///
 /// Returns `None` (the caller self-skips) when `epmd`, the `dreamvm-cli`
 /// release binary, or `--check` health-gating is unavailable.
+///
+/// Dist-only shape: no Phoenix acceptance app booted. For the G1a
+/// endpoint-listens and Phase 6.2 G1b assertions, use
+/// [`start_cluster_with_acceptance_app`] instead, which writes per-node
+/// code paths + a `sys.config` carrying the endpoint env override + a
+/// `[boot] start_apps = ["dream_acceptance"]` directive.
 pub fn start_cluster() -> Option<Cluster> {
+    start_cluster_inner(None)
+}
+
+/// Spawn a 3-node cluster with the Phoenix acceptance app started on each
+/// node (Phase 6.1+). Each daemon's `dream.toml` carries the OTP / Elixir
+/// / `dream_acceptance` ebin paths so cross-module calls auto-load the
+/// supervision tree, and a per-node `sys.config` overrides the endpoint
+/// env to flip `server: false` -> `server: true` + inject a plain HTTP
+/// listener on a per-node port (HTTPS deferred to Phase 6.2 pending the
+/// full crypto-BIF surface).
+///
+/// Returns `None` when the prerequisite ebins are not built
+/// (`just acceptance-fixtures` provisions them) or any other start_cluster
+/// dependency is unavailable.
+pub fn start_cluster_with_acceptance_app() -> Option<Cluster> {
+    let ebins = match acceptance_ebins() {
+        Some(e) => e,
+        None => {
+            eprintln!(
+                "SKIP: acceptance ebins not built. Run `just acceptance-fixtures` to \
+                 provision OTP / Elixir / dream_acceptance ebin directories."
+            );
+            return None;
+        }
+    };
+    start_cluster_inner(Some(ebins))
+}
+
+fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
     if !epmd_available() {
         return None;
     }
@@ -388,6 +496,12 @@ pub fn start_cluster() -> Option<Cluster> {
     // Every node seeds every other node: the three daemons dial each other on
     // boot (and reconnect on drop) to form the TLS dist mesh (C9).
     let seeds: Vec<String> = NODE_NAMES.iter().map(|n| n.to_string()).collect();
+    let start_apps: &[&str] = if code_paths.is_some() {
+        &["dream_acceptance"]
+    } else {
+        &[]
+    };
+    let code_paths_slice: &[PathBuf] = code_paths.as_deref().unwrap_or(&[]);
 
     // 1. Health-gate the binary itself: a `--check` on n1's config must exit 0
     //    before we commit to spawning long-lived daemons. This is the G1
@@ -402,6 +516,8 @@ pub fn start_cluster() -> Option<Cluster> {
         &pki.ca_pem,
         &epmd_addr,
         &seeds,
+        code_paths_slice,
+        start_apps,
     );
     let check = Command::new(&bin)
         .arg("daemon")
@@ -434,11 +550,25 @@ pub fn start_cluster() -> Option<Cluster> {
             &pki.ca_pem,
             &epmd_addr,
             &seeds,
+            code_paths_slice,
+            start_apps,
         );
-        let child = Command::new(&bin)
-            .arg("daemon")
-            .arg("--config")
-            .arg(&toml)
+        let mut cmd = Command::new(&bin);
+        cmd.arg("daemon").arg("--config").arg(&toml);
+
+        // Phase 6.1: per-node sys.config carries the endpoint env override
+        // (server: true, plain HTTP on a per-node port). Only written for
+        // the acceptance-app shape; the dist-only cluster has no endpoint.
+        let endpoint_port = if code_paths.is_some() {
+            let port = free_port();
+            let sys_config = write_sys_config(dir.path(), idx, port);
+            cmd.arg("--sys-config").arg(&sys_config);
+            Some(port)
+        } else {
+            None
+        };
+
+        let child = cmd
             .stdin(Stdio::null())
             // Inherit stdout/stderr so a failing daemon's banner/error is
             // visible in the test output (it is dev tooling; loud is good).
@@ -449,6 +579,7 @@ pub fn start_cluster() -> Option<Cluster> {
         daemons.push(DaemonGuard {
             node: node.to_string(),
             dist_port,
+            endpoint_port,
             child: Some(child),
         });
     }
@@ -460,4 +591,47 @@ pub fn start_cluster() -> Option<Cluster> {
         _epmd: epmd,
         _dir: dir,
     })
+}
+
+/// Discover the OTP / Elixir / `dream_acceptance` ebin directories that
+/// the daemon needs on its code path to lazy-load the Phoenix supervision
+/// tree. Returns `None` if any of the three roots is absent (the daemon
+/// would crash on first cross-module call into an unloaded module).
+///
+/// Matches the discovery the in-process Phase 5 / 6 probes do
+/// (`crates/dreamvm/tests/phase5_phoenix_boot.rs`,
+/// `crates/dreamvm/tests/phase6_endpoint_bind.rs`).
+fn acceptance_ebins() -> Option<Vec<PathBuf>> {
+    let home = std::env::var_os("HOME")?;
+    let home_path = Path::new(&home);
+    let otp_root = home_path.join(".local/share/mise/installs/erlang/28.3");
+    let elixir_root = home_path.join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    let phoenix_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../acceptance/phoenix_app/_build/prod/lib")
+        .canonicalize()
+        .ok()?;
+    if !otp_root.is_dir() || !elixir_root.is_dir() || !phoenix_root.is_dir() {
+        return None;
+    }
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    out.extend(collect_app_ebins(&otp_root.join("lib")));
+    out.extend(collect_app_ebins(&elixir_root.join("lib")));
+    out.extend(collect_app_ebins(&phoenix_root));
+    Some(out)
+}
+
+/// Walk one `lib/<app>/ebin` shape (OTP / Elixir install layout) and
+/// collect every `ebin/` directory found.
+fn collect_app_ebins(lib_root: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(lib_root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = read
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+    out.sort();
+    out
 }

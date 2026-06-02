@@ -39,14 +39,30 @@
 //! in-process `tls_mesh` oracle, which can read a `DreamNode`'s pool directly --
 //! the spawned daemons here expose no control-plane RPC for that yet.
 //!
-//! ## What is pending (G1b -- blocked on B1b application boot)
+//! ## What is also proven now (G1a Phase 6.1 endpoint-listens)
+//!
+//! `g1a_endpoint_listens_on_each_node` spawns the cluster via
+//! `start_cluster_with_acceptance_app`: each daemon ingests a per-node
+//! `sys.config` overriding the endpoint env (`server: true` + plain HTTP
+//! on a per-node port) and a `[boot] start_apps = ["dream_acceptance"]`
+//! directive so the daemon runs `application:ensure_all_started/1` after
+//! dist/EPMD come up. The test asserts each node's endpoint port is
+//! TCP-connectable -- proof the Phoenix.Endpoint.Supervisor tree drove
+//! the Bandit listener child end to end.
+//!
+//! ## What is pending (G1b -- blocked on the crypto-BIF expansion)
 //!
 //! LiveView mount over HTTPS, cross-node PubSub broadcast, cross-node Presence
 //! diff, and rolling hot reload with no dropped session all require the Phoenix
-//! app to BOOT (`application:start/2` -> endpoint supervisor), which is the
-//! in-flight B1b chunk. The `g1b_*` tests below are `#[ignore]`d with that
-//! reason and the harness is pre-wired (HTTPS cert minted, client helper ready)
-//! so flipping them on is a small change once B1b lands.
+//! app to serve over **TLS**. DREAM's `dreamvm-bif-crypto` ships hash + HMAC +
+//! CSPRNG only; the OTP `ssl` application's start_link transitively needs
+//! `crypto:supports/0` + `crypto:supports/1` + AES-GCM / ChaCha20 / ECDH /
+//! ECDSA / HKDF + X.509 / `public_key` -- substantial substrate work routed
+//! to backlog. Until that lands, the daemon binds plain HTTP (proven by G1a
+//! above); HTTPS goes online in Phase 6.2. The `g1b_*` tests below stay
+//! `#[ignore]`d with that reason; the harness HTTPS seam
+//! (`tls_client::https_connect`) and the provisioning recipe
+//! (`just acceptance-fixtures`) remain ready.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -56,7 +72,7 @@ mod harness;
 use harness::epmd_names::{self, short_name};
 use harness::probe;
 use harness::tls_client;
-use harness::{NODE_NAMES, dream_cli_bin, start_cluster};
+use harness::{NODE_NAMES, dream_cli_bin, start_cluster, start_cluster_with_acceptance_app};
 
 /// Cluster-formation: all three nodes EPMD-registered + TLS-dist live.
 #[test]
@@ -229,6 +245,48 @@ fn plaintext_prober_against_tls_daemon_is_pang() {
         probe::Pong::Unreachable,
         "a plaintext `cluster ping` against a private-epmd TLS-only daemon is expected to be pang"
     );
+}
+
+/// G1a endpoint-listens (Phase 6.1): each daemon's Phoenix endpoint
+/// binds its per-node port and accepts TCP connections after the
+/// `--start dream_acceptance` boot sequence completes.
+///
+/// Uses [`start_cluster_with_acceptance_app`], which writes per-node
+/// code paths + a `sys.config` override that flips
+/// `server: false -> true` + injects a plain `http:` block on a
+/// per-node ephemeral port. The acceptance is a TCP connect against
+/// that port: a live Bandit listener is connectable; a daemon that
+/// failed to boot the endpoint is not.
+///
+/// HTTPS is deferred to Phase 6.2 (the crypto-BIF expansion): the OTP
+/// `ssl` application's start_link needs `crypto:supports/0` +
+/// AES-GCM / ChaCha20 / ECDH / ECDSA / HKDF + X.509 / `public_key`,
+/// well beyond DREAM's current hash + HMAC + CSPRNG surface. The
+/// bind assertion is the load-bearing acceptance for Phase 6.1; the
+/// TLS handshake assertion lands once the crypto surface is in.
+#[test]
+fn g1a_endpoint_listens_on_each_node() {
+    let Some(cluster) = start_cluster_with_acceptance_app() else {
+        return;
+    };
+    let _ =
+        epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
+
+    // The endpoint comes up after the daemon's `start_apps` boot
+    // sequence runs (after EPMD registration, after dist listen). Allow
+    // generous slack: provisioning OTP + Elixir + Phoenix supervision is
+    // a multi-second tree on a debug build.
+    for daemon in &cluster.daemons {
+        let port = daemon
+            .endpoint_port
+            .expect("acceptance-app daemons allocate an endpoint port");
+        assert!(
+            harness::tcp_connectable(port, Duration::from_secs(30)),
+            "G1a: node {}'s endpoint port {port} must accept a TCP connection \
+             after the daemon's start_apps boot sequence runs",
+            daemon.node,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
