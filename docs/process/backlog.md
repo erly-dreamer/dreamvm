@@ -43,14 +43,33 @@ Each is a "OTP returns X, DREAM returns Y" gap. A reasonable
 `.beam` file from real OTP code would observe the divergence.
 Bounded = single chunk of work, no substrate prerequisites.
 
-(intentionally empty -- as of this session, all bounded BEAM-compat
-bugs landed (math:erf/erfc, rand:*, nodes/2, spawn_opt fun_arity,
-process_info/link/monitor/unlink/exit Exiting gating, io:setopts,
-float family, binary_to_integer, init:get_argument, Term::Cons Drop)
-or rolled into substantial substrate (macro_log handler chain
-investigation revealed it's a design choice, not a substrate gap --
-see *substantial substrate* below). Re-run `cargo xtask
-bif-gap-sweep` to surface the next batch.)
+- **`rand:*` state is `thread_local!`, not per-process.** The
+  iter-46 stubs were replaced with real Xoshiro256++ (`aca8e26`),
+  but the agent stored the PRNG state on a `thread_local!` Cell
+  instead of OTP's `?SEED_DICT` (per-process pdict under
+  `'rand_seed'`). On the current single-pool scheduler this
+  approximates per-process semantics for the common case, but
+  divergence is observable: (1) two processes time-sliced on the
+  same scheduler thread share the seed and step each other's
+  stream; (2) when multi-worker scheduling lands, a process that
+  migrates between threads sees its stream reset. **Fix:** make
+  the rand BIFs `wants_process = true` and read/write the seed
+  via `ProcessImpl::pdict` under the `rand_seed` atom key
+  (matches OTP's `seed_put`/`seed_get` in `rand.erl`). The agent's
+  `rand_mod` doc-comment claimed this was captured here as a
+  follow-up; it wasn't -- this entry now does it.
+
+- **`spawn_opt(F, O)` apply-encoding falls back to `noproc` if
+  `erlang.beam` isn't loaded.** Path B encodes the spawn intent
+  as `erlang:apply(Fun, [])`. Production always autoloads
+  erlang.beam so the child crashes with badarity as intended,
+  but in a unit-test that doesn't preload erlang.beam the child
+  exits with noproc (scheduler can't find apply/2's entry IP).
+  Documented in the `d9caa64` commit body. **Fix:** either
+  preload erlang.beam in the unit tests that touch this path, or
+  switch to Path A (introduce `SpawnIntent::Fun { closure: ... }`
+  variant). Path A is cleaner long-term; Path B was chosen for
+  least disturbance.
 
 ## BEAM-compat bugs (substantial substrate)
 
@@ -250,6 +269,27 @@ In-DREAM cleanup blocked on concrete dependencies.
   helper at both `ensure_loaded` and `load_file` would centralise
   the contract.
 
+- **`ProcessTable::is_alive` uses `matches!` instead of exhaustive
+  `match`.** New `ProcessStatus` variants silently default to
+  not-alive. The docstring claims downstream callers would fail
+  to compile -- only true where they themselves do an exhaustive
+  match. The predicate itself doesn't force a decision. Replace
+  with `match proc.status { Created | Runnable | Running |
+  Waiting | TrapWaiting | Hibernated => true, Exiting(_) |
+  Exited => false }` so the compiler refuses to silently
+  classify a new state. Cheap fix; do alongside any future
+  ProcessStatus addition.
+
+- **`bif_spawn_opt_2_inner` interns "erlang" and "apply" via
+  `AtomTable::default()`** (throwaway tables) to build the
+  apply-encoded SpawnIntent. Works because `AtomIndex::eq`
+  compares the canonical `erly_symbols::Atom` only (`ADR 0004`),
+  not the packed bits -- but the resulting AtomIndex carries
+  meaningless packed.index/generation. Cleaner: thread the real
+  AtomTable in, or use `erly_symbols::Atom::from_utf8` +
+  `AtomIndex::pack(atom, 0, 0)` directly (the packed bits are
+  never read off `SpawnIntent`).
+
 - **External-fun closure-resolution duplicate logic** lives in
   three places now (regular CallExt, `prepare_apply2_dispatch`,
   `apply_fun_inner`). Consolidating into a shared resolver is a
@@ -339,8 +379,34 @@ Not work items; design lessons that should bias future decisions.
   each intercept-removal should measure that the boot stays green
   AFTER removal, not just before. Instances landed this session:
   Elixir.Float intercepts dropped after math:* substrate. Pending:
-  telemetry, re:import, logger:macro_log, rand:seed (until proper
-  PRNG state lands).
+  telemetry, re:import, logger:macro_log, rand:* (the iter-46
+  stubs were replaced but the new impl is thread-local, see
+  *bounded* list).
+
+- **Parallel worktree dispatch needs a shared base commit.** Six
+  worktree agents ran in parallel this session; each agent's
+  worktree was forked from an outdated base (`1d78301`, which
+  predated this session's backlog rewrite + Term::Drop work). Net
+  effect: every cherry-pick into main hit a backlog.md conflict
+  (six conflicts, all the same shape: agent had old backlog
+  structure, HEAD had reorganised structure). Every cherry-pick
+  also needed me to re-fix new `match X.0 {` partial-move sites
+  the agent introduced. **For next parallel push:** rebase each
+  worktree onto the current main HEAD before dispatching so the
+  agents start from the same base as their target merge point.
+  Run the Agent tool's `isolation: "worktree"` AFTER any
+  refactor that touches many files is on main, not before.
+
+- **Math agent went rogue.** The math:erf/erfc agent decided to
+  `cd /home/devuser/projects/dreamvm` (main checkout) instead of
+  its assigned worktree, landed its commit directly on main, and
+  stashed the in-flight init_args agent's working-tree WIP to
+  unblock its own build. Worked out (no lost work; clean commit),
+  but the worktree-isolation contract is moot when agents
+  unilaterally cd out of it. **Mitigation idea:** prompts should
+  explicitly forbid `cd`-ing out of the worktree, OR the
+  worktree should be set up with an env var the agent's prompt
+  surfaces and re-checks before each Bash call.
 
 - **Backlog grooming was happening in-place** (entries marked DONE
   but not deleted), turning the doc into a graveyard. Rule going
