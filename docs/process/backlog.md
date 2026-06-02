@@ -251,58 +251,39 @@ a cold pickup sees them.
   the distributed-slice instead of the static array). Cross-ref
   the duplicate entry in *Internal cleanup* above.
 
-## v0.5 milestone prep (Phase 6.2 / Phase 7 scheduled work)
+## v0.5 milestone prep (Phase 6.3 / Phase 7 scheduled work)
 
 Not deferred; scheduled for the milestone gate. These open as
-their phase opens. Phase 6.1 closed (daemon endpoint bind +
-`g1a_endpoint_listens_on_each_node` green).
+their phase opens. Phase 6.2 closed (HTTPS endpoint bind +
+`g1a_endpoint_listens_on_each_node` driving TLS handshake green).
 
-### Phase 6.2 readiness
-
-- **Crypto-BIF surface for TLS 1.3 (blocks HTTPS).** Phase 6.1
-  closed the plain-HTTP daemon endpoint bind; HTTPS needs the OTP
-  `ssl` application's start_link to succeed, which transitively
-  pulls a much wider crypto surface than `dreamvm-bif-crypto`
-  ships today. Required additions, with OTP citations:
-  - **`crypto:supports/0`** (lib/crypto/src/crypto.erl:843) +
-    **`crypto:supports/1`** (same file, line 889) -- discovery
-    over `hashs | ciphers | macs | public_keys | curves | kems |
-    rsa_opts`. Without these, `ssl:versions/0` -> 
-    `tls_record:sufficient_crypto_support/1` returns `false` for
-    every TLS version and the listener refuses to bind.
-  - **AEAD ciphers** for TLS 1.3: AES-128-GCM, AES-256-GCM,
-    ChaCha20-Poly1305 via `crypto:crypto_one_time_aead/{6,7}` and
-    the init/update/final streaming variants
-    (`crypto:crypto_init/4`, `crypto:crypto_update/2`,
-    `crypto:crypto_final/1`).
-  - **Key agreement**: ECDH on P-256 + X25519 via
-    `crypto:generate_key/{2,3}` + `crypto:compute_key/4`.
-  - **Signatures**: ECDSA via `crypto:sign/4` + `crypto:verify/5`
-    (P-256 with SHA-256 / SHA-384 is the TLS 1.3 minimum).
-  - **HKDF**: `crypto:hkdf_extract/3` + `crypto:hkdf_expand/3`
-    (the TLS 1.3 key schedule).
-  - **X.509 / public_key**: parse + verify cert chains.
-    `public_key.beam` calls `pubkey_*` helpers which call into
-    `crypto:*` -- likely a sibling sub-chunk after the crypto
-    surface lands. Cert parsing alone is several BIFs in
-    `public_key` plus `asn1rt_nif:*`.
-
-  Scope guidance: split into 3-4 sessions (crypto:supports + AEAD
-  first; ECDH/ECDSA/HKDF second; X.509/public_key third; G1b
-  TLS-handshake assertion fourth). Each session migrates the
-  added BIFs to the `#[bif]` macro (paired with the bif-crypto
-  shim-migration in the Internal-cleanup queue). RustCrypto
-  crates (`aes-gcm`, `chacha20poly1305`, `p256`, `x25519-dalek`,
-  `ecdsa`, `hkdf`, `x509-parser`) cover the cipher / KEX /
-  signature suite; `webpki` covers chain verification.
+### Phase 6.3 readiness
 
 - **G1b live-endpoint assertions.** Four `#[ignore]`-d tests in
-  `crates/dreamvm-acceptance/tests/cluster.rs` flip one at a
-  time as the live-endpoint surface comes online (Phoenix.PubSub.
-  PG2 broadcast, Presence diff, session-token handoff, rolling
-  reload). All blocked on the Phase 6.2 crypto-BIF lift above
-  (the harness's `tls_client::https_connect` cannot reach the
-  acceptance app over TLS until the daemon's `ssl` app starts).
+  `crates/dreamvm-acceptance/tests/cluster.rs` flip one at a time
+  as the live-endpoint surface comes online: LiveView mount over
+  HTTPS, Phoenix.PubSub broadcast (cross-node), Presence diff
+  (cross-node), rolling-reload session survival. Phase 6.2 closed
+  the TLS handshake (the harness's `tls_client::https_connect`
+  now succeeds against any daemon's endpoint); the remaining work
+  is the request/response layer above the TLS stream -- HTTP
+  routing + WebSocket upgrade for `g1b_liveview_mounts_over_https`,
+  pg-backed PubSub delivery + `Phoenix.Presence` diffs for the
+  cross-node assertions. Rolling reload sits on top of those.
+
+- **Deferred crypto surface (low priority post-6.2).** The full
+  crypto BIF lift the original 6.2 brief sketched
+  (`crypto_one_time_aead/{6,7}`, `crypto:generate_key/{2,3}` +
+  `compute_key/4`, ECDSA `sign/verify`, `hkdf_extract/expand`, and
+  the X.509 / `public_key` chain) turned out NOT to be needed once
+  we shimmed `ssl:listen/2` + `ssl:sockname/1` natively over
+  rustls and advertised the minimum-credible `crypto:supports/*`
+  proplist: the crypto math itself runs inside rustls, not BEAM.
+  Re-open if a real `.beam` user-module path drives a code path
+  that calls `crypto:crypto_one_time_aead` etc. directly
+  (application-level encryption, not TLS). RustCrypto crates
+  (`aes-gcm`, `chacha20poly1305`, `p256`, `x25519-dalek`,
+  `ecdsa`, `hkdf`, `x509-parser`) remain the natural backing.
 
 ### Phase 7 prep
 

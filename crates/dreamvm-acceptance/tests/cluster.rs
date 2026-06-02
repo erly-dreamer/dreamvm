@@ -312,34 +312,26 @@ fn g1a_endpoint_listens_on_each_node() {
 }
 
 // ---------------------------------------------------------------------------
-// G1b: pending Phoenix-boot assertions.
+// G1b: pending live-endpoint assertions.
 // ---------------------------------------------------------------------------
 //
-// These are `#[ignore]`d with a reason, NOT faked. Phases 1-5 closed since the
-// original block-note was written:
+// These are `#[ignore]`d with a reason, NOT faked. Phases 1-6.2 closed since
+// the original block-note was written:
 //   - Phase 1: file:* / prim_file:* via the erly-file-host seam.
 //   - Phases 2-4: OTP C-BIF gap-fill (lists/maps/binary/erlang/ets/unicode/...).
 //   - Phase 5: `phase5_phoenix_boot.rs` boots
 //     `application:ensure_all_started(dream_acceptance)` to `{ok, [...]}` in
 //     the regular preflight gate -- the whole OTP + Elixir + Phoenix supervision
 //     tree comes up end-to-end against the provisioned ebins.
+//   - Phase 6.1: daemon-spawned Phoenix endpoint binds plain HTTP.
+//   - Phase 6.2: daemon-spawned Phoenix endpoint binds HTTPS;
+//     `g1a_endpoint_listens_on_each_node` proves the TLS handshake completes
+//     against each daemon. `crypto:supports/{0,1}` + `ssl:sockname/1` shimmed;
+//     `ssl:listen/2` nested-block_on + `tls_listener_accept` deadlock fixed.
 //
-// What G1b needs NEXT is the OUT-OF-PROCESS daemon boot of the same app: each
-// `dreamvm-cli daemon` process must boot the Phoenix app at startup (today the
-// daemon only stands up the cluster substrate -- EPMD + node + TLS mesh -- and
-// does not run application:ensure_all_started). Concretely, each G1b test below
-// needs:
-//   - the daemon's startup to read dream.toml / the acceptance app's .app
-//     resource and run the in-process Phase-5 boot at daemon launch (not just
-//     in the test-harness Scheduler);
-//   - the bandit HTTPS endpoint to actually listen on the per-node port
-//     declared in dream_acceptance's endpoint config;
-//   - the test to connect to that real port over TLS and exercise the live
-//     surface (LiveView mount, PubSub broadcast, Presence diff, code reload).
-// Un-ignoring any of these today makes them FAIL because the daemon does not
-// boot the app. They stay ignored until the daemon wires the Phase-5 boot at
-// startup. The harness HTTPS seam (`tls_client::https_connect`) and the
-// provisioning recipe (`just acceptance-fixtures`) remain ready.
+// What G1b needs NEXT is the request/response layer ABOVE the TLS stream: HTTP
+// routing, Plug pipeline, WebSocket upgrade to /live, plus pg-backed PubSub
+// delivery for the cross-node assertions. The TLS handshake is in hand.
 
 /// G1b: LiveView mounts over HTTPS. Blocked on the daemon booting the Phoenix
 /// app at startup; the in-process Phase-5 boot is green

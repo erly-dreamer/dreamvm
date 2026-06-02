@@ -65,7 +65,8 @@ canonical reference an agent reads BEFORE starting that phase.
 | 4 -- Elixir + `:logger` boot | DONE | `application:ensure_all_started(elixir)` returns `{ok, _}`, the Elixir `:logger` application boots, and `logger:log(info, _)` runs through the handler chain. Probe at `crates/dreamvm/tests/phase4_elixir_boot.rs` runs on the regular gate (`#[ignore]` dropped at iter 53). | iter 53 commit + `docs/crates/dreamvm-bif-erlang.md` *v0.5 Phase 4 BIF expansion* |
 | 5 -- Phoenix + bandit boot | DONE | the acceptance app at `acceptance/phoenix_app/` boots; the (plain HTTP) endpoint listens on the per-node port; PubSub + Presence are registered cross-node. Iter-8 commit drops `#[ignore]` from `phase5_phoenix_boot.rs`. HTTPS deferred to 6.2 pending crypto-BIF surface. | the acceptance app source + `acceptance/phoenix_app/lib/` |
 | 6.1 -- daemon endpoint bind | DONE | each daemon's `--start dream_acceptance` boot binds the Phoenix endpoint on the per-node port; `g1a_endpoint_listens_on_each_node` in `crates/dreamvm-acceptance/tests/cluster.rs` passes against three real daemons | `phase6_endpoint_bind.rs` + harness `start_cluster_with_acceptance_app` |
-| 6.2 -- G1b assertions | gate | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) flip from `#[ignore]`-d to passing (task #25) | `crates/dreamvm-acceptance/tests/cluster.rs` |
+| 6.2 -- HTTPS endpoint bind | DONE | each daemon's endpoint binds HTTPS on a per-node port; `g1a_endpoint_listens_on_each_node` drives a TLS handshake via `tls_client::https_connect` and passes against three real daemons | `phase6_endpoint_bind_https.rs` + `dreamvm-bif-crypto::supports` + `dreamvm-bif-ssl::tls::bif_sockname_1_inner` |
+| 6.3 -- G1b assertions | gate | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) flip from `#[ignore]`-d to passing (task #25) | `crates/dreamvm-acceptance/tests/cluster.rs` |
 | 7 -- close-out (tag) | gate | G2 smoke personas (#26) green; Z4 perf <=1.5x C BEAM + cold start <100ms (#31, gates the tag); Z5 release-readiness walks (#32); Z6 tag cut (#33) | `docs/process/smoke-test-discipline.md` + `~/projects/dreamvm-docs/roadmap/discussion.md` for the perf bar |
 
 The headline tags only when the real 3-node Phoenix acceptance passes
@@ -109,84 +110,77 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6.2 -- G1b LiveView mount over HTTPS.** Phase 6.1 closed
-with the daemon-spawned acceptance cluster binding a plain HTTP
-endpoint on each node (proven by the new G1a
-`g1a_endpoint_listens_on_each_node` test). The remaining acceptance
-is the 4 G1b live-endpoint assertions in
+**Phase 6.3 -- G1b LiveView mount over HTTPS.** Phase 6.2 closed
+with HTTPS endpoint bind + TLS handshake green across three real
+daemons (the `g1a_endpoint_listens_on_each_node` test now drives a
+TLS handshake via `tls_client::https_connect`, not a TCP connect).
+The remaining acceptance is the 4 G1b live-endpoint assertions in
 `crates/dreamvm-acceptance/tests/cluster.rs`
 (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`,
 `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`).
 
-The headline blocker is the **crypto-BIF expansion**: Bandit's HTTPS
-path needs the OTP `ssl` application's start_link to succeed, which
-transitively requires `crypto:supports/0` + `crypto:supports/1` +
-AES-GCM / ChaCha20 / ECDH / ECDSA / HKDF + X.509 / `public_key` BIFs.
-DREAM's `dreamvm-bif-crypto` ships hash + HMAC + CSPRNG only. Phase
-6.2 is the multi-crate BIF lift that unlocks HTTPS; the harness
-HTTPS seam (`tls_client::https_connect`) and the per-node PKI cert
-(`cluster.https_cert()`) are already wired.
+Phase 6.3 is HTTP request handling on top of the bound TLS endpoint:
+the LiveView mount + the cross-node PubSub broadcast + Presence diff
++ the rolling-reload session-survival check. The TLS plumbing
+(rustls server-side + client-side) is now load-bearing through
+Bandit; what G1b adds is the request/response layer.
 
-**Definition of done (Phase 6.2):** the 4 G1b tests flip from
+**Definition of done (Phase 6.3):** the 4 G1b tests flip from
 `#[ignore]` to passing under `just acceptance`.
 
 ## Up next
 
-**Phase 6.2.0 -- crypto-BIF surface for TLS 1.3.** Multi-crate
-BIF expansion in `dreamvm-bif-crypto`: `crypto:supports/{0,1}`
-(discovery), AES-GCM + ChaCha20-Poly1305 (TLS-1.3 cipher suite),
-ECDH P-256/X25519, ECDSA, HKDF. X.509 / `public_key` is likely
-a sibling sub-chunk. Detail + per-call OTP citations in `backlog.md`
-*Phase 6.2 readiness*.
-
-After that the four G1b probes follow the Phase 5 shape -- one
-assertion at a time, dropping `#[ignore]` as the substrate work
-for telemetry / apply_fun park lands per backlog *substantial
-substrate*.
+The four G1b probes follow the Phase 5 shape -- one assertion at a
+time, dropping `#[ignore]` as the live-endpoint surface comes
+online. `g1b_liveview_mounts_over_https` is the natural first probe
+(HTTP GET against the bound HTTPS port, then the LiveView WebSocket
+upgrade); it surfaces the next substrate gap (likely Plug routing /
+`Phoenix.Endpoint.start_link` request-handler wiring).
 
 ## Last completed
 
-**Phase 6.1 -- daemon-spawned endpoint bind + G1a endpoint-listens.**
-Phase 5 closed the in-process boot; Phase 6.0 wired the boot into the
-daemon; Phase 6.1 closes the bind gap so each daemon actually serves
-the endpoint after boot. Four commits:
+**Phase 6.2 -- HTTPS endpoint bind + G1a TLS handshake.** Phase 6.1
+closed the plain-HTTP daemon endpoint bind; Phase 6.2 lifts the
+crypto + ssl surface so the same daemon binds HTTPS and a real TLS
+handshake completes against the bound port. Four commits:
 
-- **`ir,interp`: `on_load/0` marker opcode (149).** Phoenix pulled
-  `crypto.beam` on `ssl:versions/0`; autoload errored on opcode 149.
-  The opcode is a marker the loader records so the on_load callback
-  can run after load; DREAM's `finish_after_on_load/2` is already a
-  stub and the affected modules' user surface is intercepted natively,
-  so treating it as a no-op is BEAM-faithful.
-- **`dreamvm`: Phase 6.1 endpoint-bind probe.** New
-  `phase6_endpoint_bind.rs` overrides the endpoint env at runtime
-  (`application:set_env(:dream_acceptance,
-  'Elixir.DreamAcceptanceWeb.Endpoint', [server: true, adapter:
-  Bandit.PhoenixAdapter, http: [ip: ..., port: P], ...])`) before
-  `ensure_all_started/1`, asserts the port is TCP-connectable. The
-  probe enters a multi-thread tokio runtime around `BootExecutor::run`
-  (production gets one via `Vm::run`; the direct boot path needs it
-  explicit). Plain HTTP, not HTTPS -- crypto-BIF surface is
-  substantial-substrate work routed to Phase 6.2.
-- **`bif-inet`: fix nested-block_on panic in gen_tcp BIFs.**
-  `handle.block_on(fut)` panicked with "Cannot start a runtime from
-  within a runtime" when the daemon's `runtime.block_on(run_node)`
-  already drove the scheduler thread and BEAM exercised `gen_tcp:*`.
-  `run_blocking_io` helper wraps `block_on` in
-  `tokio::task::block_in_place` on multi-thread runtimes; falls back
-  to plain `block_on` on current-thread (current callers don't nest
-  there). `bif_listen_2_inner` also moved off
-  `tokio::TcpListener::bind` to `std::net::TcpListener::bind` +
-  `from_std` (bind is a sync syscall; no runtime needed).
-- **`acceptance`: daemon-spawned bind + G1a endpoint-listens.**
-  `start_cluster_with_acceptance_app()` spawns 3 daemons with per-node
-  code paths (OTP/Elixir/`dream_acceptance` ebins), `[boot] start_apps
-  = ["dream_acceptance"]`, and a per-node `sys.config` overriding the
-  endpoint env. `g1a_endpoint_listens_on_each_node` asserts each
-  daemon's endpoint port is TCP-connectable after boot.
+- **`bif-crypto`: `crypto:supports/{0,1}` for TLS-1.3 discovery.**
+  Bandit's HTTPS path invokes `ssl:versions/0` during endpoint
+  setup; without `crypto:supports/*` the OTP `tls_record:
+  sufficient_crypto_support/'tlsv1.3'` returns `false` and the
+  listener refuses to bind. The advertisement is the TLS-1.3
+  minimum (aes_gcm; ecdh/ecdsa/rsa; sha256; secp256r1;
+  rsa_pkcs1_{padding,pss_padding}) plus the hash+mac surface DREAM
+  actually implements -- not a fabrication.
+- **`bif-ssl`: `ssl:sockname/1` + nested-block_on fix + accept
+  deadlock fix.** OTP's `ssl:sockname/1` clause-matches on
+  `#sslsocket{}`; DREAM returns a `Resource` so the OTP dispatch
+  never matches -- shimmed natively to read `local_addr()` off the
+  state. `bif_listen_2_inner` switched to sync
+  `std::net::TcpListener::bind` + `from_std` (same fix as Phase 6.1
+  for `bif-inet`) so the daemon's `runtime.block_on(run_node)`
+  doesn't trip nested-block_on. The lock-and-handshake deadlock in
+  `tls_listener_accept` (each acceptor cloned the acceptor under a
+  second lock acquisition; under load N>=2 parked acceptors
+  deadlocked) is fixed by cloning the acceptor under the same lock
+  as the accept.
+- **`dreamvm`: Phase 6.2 HTTPS endpoint-bind probe.** New
+  `phase6_endpoint_bind_https.rs` mints a self-signed cert via
+  `rcgen`, overrides the endpoint env to `server: true, http:
+  false, https: [...]`, drives
+  `application:ensure_all_started(dream_acceptance)`, and asserts a
+  rustls TLS handshake against the bound port completes. The
+  handshake is the load-bearing assertion.
+- **`acceptance`: G1a endpoint-listens drives TLS handshake.** The
+  per-node `sys.config` now writes the `https:` block with the
+  shared cluster HTTPS leaf cert/key (`cluster.https_cert()`);
+  `g1a_endpoint_listens_on_each_node` first checks TCP-connectable
+  (sharper failure for a missing bind) then drives
+  `tls_client::https_connect` for each daemon.
 
-`just preflight` green; G1a (formation / crash / TLS handshake /
-plaintext prober) unchanged; G1b stays `#[ignore]` pending the
-crypto-BIF expansion (Phase 6.2).
+`just preflight` green; `just acceptance` green (5 passed / 4 G1b
+ignored). G1a now proves cluster formation + TLS dist + Phoenix
+HTTPS endpoint end-to-end across three real daemon processes.
 
 ## Scope decisions (v0.5, carried)
 
@@ -210,13 +204,6 @@ crypto-BIF expansion (Phase 6.2).
 Surface when a phase reaches them. Full detail in `backlog.md`
 *BEAM-compat bugs (substantial substrate)*:
 
-- **Crypto-BIF gap blocks Phase 6.2 HTTPS.** Bandit's HTTPS path
-  needs `crypto:supports/{0,1}` + AES-GCM / ChaCha20-Poly1305 / ECDH
-  P-256 + X25519 / ECDSA / HKDF (TLS 1.3 cipher suite minimum) +
-  X.509 / `public_key` -- a multi-crate BIF surface DREAM does not
-  ship yet. `dreamvm-bif-crypto` has hash + HMAC + CSPRNG only.
-  Phase 6.1 uses plain HTTP to decouple bind from TLS; Phase 6.2
-  drives the lift.
 - `apply_fun` cannot park on closure-side receive. All
   iterator-shaped `lists:*` + `maps:*` HO intercepts have been
   dropped this round (their `.beam` user-module bodies use the
@@ -244,7 +231,8 @@ foundation ("what already works" above).
 | 4 -- Elixir/:logger boot | (done; empirical loop, Elixir leg) |
 | 5 -- Phoenix/bandit boot | (done; empirical loop, Phoenix leg) |
 | 6.1 -- daemon endpoint bind | (done; g1a_endpoint_listens_on_each_node) |
-| 6.2 -- G1b assertions | #25 (Phoenix-boot acceptance) + crypto-BIF lift |
+| 6.2 -- HTTPS endpoint bind | (done; G1a TLS handshake green) |
+| 6.3 -- G1b assertions | #25 (Phoenix-boot acceptance) |
 | 7 -- close-out | #26, #31, #32, #33 + quality tail in `backlog.md` |
 
 **#72** ("boot the Elixir + logger + Phoenix OTP application tree") is
