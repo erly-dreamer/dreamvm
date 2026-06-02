@@ -1085,6 +1085,19 @@ fn vec_to_list_term(args: Vec<Term>) -> Term {
     list
 }
 
+/// Build an OTP-faithful args list term from a register slice.
+///
+/// Used by `undef` raise sites to materialise the actual args at the top
+/// frame rather than the integer arity, so OTP pattern-matchers that
+/// destructure `[{Mod, Fun, [Args], _}|_]` see what they expect.
+fn args_list_from_slice(regs: &[Term]) -> Term {
+    let mut list = Term(Repr::Nil);
+    for reg in regs.iter().rev() {
+        list = Term(Repr::Cons(Box::new((reg.clone(), list))));
+    }
+    list
+}
+
 fn system_limit_exception() -> Exception {
     use std::sync::OnceLock;
     static SYSTEM_LIMIT: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -3823,7 +3836,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return Err(dreamvm_error::Exception::undef_with_mfa_no_interner(
                     Term(Repr::Atom(closure.module.clone())),
                     Term(Repr::Atom(closure.function.clone())),
-                    Term::int(closure.arity as i64),
+                    args_list_from_slice(args),
                 ));
             };
             // Lay out args. External funs from make_fun3 carry no captured
@@ -4418,10 +4431,12 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 // raises `undef`, not `badfun`. The autoload check above
                 // already gave the loader a chance to fetch M; reaching here
                 // means M is loaded but the F/A export is missing.
+                // Args have already been laid into x_regs[0..eff_arity] above.
+                let end = (eff_arity as usize).min(process.x_regs.len());
                 dreamvm_error::Exception::undef_with_mfa_no_interner(
                     Term(Repr::Atom(closure.module.clone())),
                     Term(Repr::Atom(closure.function.clone())),
-                    Term::int(eff_arity as i64),
+                    args_list_from_slice(&process.x_regs[..end]),
                 )
             })?;
         (target, entry)
@@ -4736,23 +4751,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Build an OTP-faithful args list term from `x_regs[0..arity]`.
     ///
-    /// OTP's `build_stacktrace` uses the actual args list (not the integer arity)
-    /// for the TOP FRAME of an undef exception (`EXF_ARGLIST` flag). This is what
-    /// OTP pattern-matches on in e.g. `logger_server.erl::check_formatter`:
-    ///   `{error, undef, [{Mod, check_config, [Config], _}|_]}`
-    /// The list `[Config]` is the single argument, not the integer `1`.
+    /// Delegates to the free function `args_list_from_slice` so the same logic
+    /// is reachable from non-`&mut self` contexts (e.g. `prepare_apply2_dispatch`).
     fn args_list_for_undef(&self, arity: u32) -> Term {
-        let mut list = Term(Repr::Nil);
-        for i in (0..arity as usize).rev() {
-            let arg = self
-                .process
-                .x_regs
-                .get(i)
-                .cloned()
-                .unwrap_or(Term(Repr::Nil));
-            list = Term(Repr::Cons(Box::new((arg, list))));
-        }
-        list
+        let end = (arity as usize).min(self.process.x_regs.len());
+        args_list_from_slice(&self.process.x_regs[..end])
     }
 
     /// Commit a float-arithmetic result to `dst`, raising `badarith` if not finite.
@@ -6433,7 +6436,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Exception::undef_with_mfa_no_interner(
                                     Term(Repr::Atom(target_module)),
                                     Term(Repr::Atom(target_function)),
-                                    Term(Repr::Int(dest_arity as i64)),
+                                    self.args_list_for_undef(dest_arity),
                                 ),
                             ));
                         }
@@ -9903,7 +9906,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dreamvm_error::Exception::undef_with_mfa_no_interner(
                             Term(Repr::Atom(mod_idx.clone())),
                             Term(Repr::Atom(fun_idx.clone())),
-                            Term(Repr::Int(*arity as i64)),
+                            self.args_list_for_undef(*arity),
                         ),
                     ));
                 }
@@ -9922,7 +9925,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dreamvm_error::Exception::undef_with_mfa_no_interner(
                     Term(Repr::Atom(mod_idx.clone())),
                     Term(Repr::Atom(fun_idx.clone())),
-                    Term(Repr::Int(*arity as i64)),
+                    self.args_list_for_undef(*arity),
                 ),
             ));
         }
