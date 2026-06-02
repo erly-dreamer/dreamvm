@@ -110,34 +110,61 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6.3 -- G1b LiveView mount over HTTPS.** Phase 6.2 closed
-with HTTPS endpoint bind + TLS handshake green across three real
-daemons (the `g1a_endpoint_listens_on_each_node` test now drives a
-TLS handshake via `tls_client::https_connect`, not a TCP connect).
-The remaining acceptance is the 4 G1b live-endpoint assertions in
-`crates/dreamvm-acceptance/tests/cluster.rs`
-(`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`,
-`g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`).
+**Phase 6.3 -- G1b LiveView mount over HTTPS (request-handling
+substrate program).** Phase 6.2 closed with HTTPS endpoint bind +
+TLS handshake green across three real daemons. Phase 6.3's empirical
+loop has begun: a new in-process probe at
+`crates/dreamvm/tests/phase6_3_liveview_mount.rs` (`#[ignore]`-d)
+boots the same Phoenix tree, mints a self-signed cert, drives the
+endpoint bind, then issues an HTTP GET / against the bound port.
+A new harness helper layer in
+`crates/dreamvm-acceptance/tests/harness/tls_client.rs` adds
+hand-rolled HTTP/1.1 + WebSocket-over-TLS clients on top of the
+existing `tls_client::https_connect` TLS seam (no heavyweight HTTP
+client dep added).
 
-Phase 6.3 is HTTP request handling on top of the bound TLS endpoint:
-the LiveView mount + the cross-node PubSub broadcast + Presence diff
-+ the rolling-reload session-survival check. The TLS plumbing
-(rustls server-side + client-side) is now load-bearing through
-Bandit; what G1b adds is the request/response layer.
+Empirical discovery this session:
+1. The daemon boots Bandit through ThousandIsland; ~100 acceptor
+   processes spawn and park on `ssl:transport_accept/1`.
+2. The acceptors' BIF traps need a tokio runtime context to spawn
+   their driver tasks. The daemon side gets this via
+   `runtime.block_on(run_node)`; in-process probes that drive
+   `sched.run_one()` from a non-tokio thread must call
+   `runtime.handle().enter()` first or every acceptor's
+   `transport_accept` returns badarg.
+3. The acceptor pool serialises on a single
+   `Arc<Mutex<TlsListenerInner>>` inside `tls_listener_accept`
+   (`dreamvm-bif-ssl/src/resource.rs`); under N parked acceptors,
+   incoming TCP / TLS handshake works for the lock-holder but the
+   path from `ssl:transport_accept` return through the Plug
+   pipeline to a 200 / WebSocket upgrade is not yet exercised end
+   to end -- the in-process probe times out at the GET layer.
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
-`#[ignore]` to passing under `just acceptance`.
+`#[ignore]` to passing under `just acceptance`. The first
+(`g1b_liveview_mounts_over_https`) is the gate; the other three
+ride its substrate.
 
 ## Up next
 
-The four G1b probes follow the Phase 5 shape -- one assertion at a
-time, dropping `#[ignore]` as the live-endpoint surface comes
-online. `g1b_liveview_mounts_over_https` is the natural first probe
-(HTTP GET against the bound HTTPS port, then the LiveView WebSocket
-upgrade); it surfaces the next substrate gap (likely Plug routing /
-`Phoenix.Endpoint.start_link` request-handler wiring).
+Drive the in-process probe `phase6_3_liveview_mount.rs` to a
+passing GET / response, one substrate gap at a time. Likely next
+investigations: confirm whether the acceptor mutex serialisation
+is actually OK under load or needs a per-acceptor wake fanout; what
+Bandit's HTTP/1.1 read-loop calls beyond `ssl:transport_accept` and
+whether those BIFs are present; what the Plug pipeline needs to
+produce a body. When the probe goes green, lift the same fix into
+the daemon path and drop the G1b test's `#[ignore]`.
 
 ## Last completed
+
+**Phase 6.3 substrate-gap discovery (in-flight).** This session laid
+the empirical-loop scaffolding for Phase 6.3 but the four G1b tests
+stay `#[ignore]`d: the substrate gap is real and substantial. The
+in-process probe + harness HTTP/WS helpers landed; a precise blocker
+note explains what's needed next. See *Now* above for the discovery
+details. The previous *Last completed* below remains the most recent
+DoD-reaching chunk.
 
 **Phase 6.2 -- HTTPS endpoint bind + G1a TLS handshake.** Phase 6.1
 closed the plain-HTTP daemon endpoint bind; Phase 6.2 lifts the

@@ -271,6 +271,57 @@ their phase opens. Phase 6.2 closed (HTTPS endpoint bind +
   pg-backed PubSub delivery + `Phoenix.Presence` diffs for the
   cross-node assertions. Rolling reload sits on top of those.
 
+### Phase 6.3 substrate (in-flight)
+
+The request-handling layer above TLS is a real substrate program,
+not a single chunk. Empirical loop instrumented this session:
+`crates/dreamvm/tests/phase6_3_liveview_mount.rs` (`#[ignore]`-d)
+boots the full Phoenix tree and drives an HTTP GET. Harness
+helpers landed: HTTP/1.1 + WebSocket clients over TLS in
+`crates/dreamvm-acceptance/tests/harness/tls_client.rs`.
+
+Discovery batch (open):
+- **Tokio runtime context for off-thread scheduler drive.** The
+  in-process probes that drive `sched.run_one()` from a non-tokio
+  thread must call `runtime.handle().enter()` first; otherwise
+  every async-BIF trap (`ssl:transport_accept`, `gen_tcp:recv`,
+  ...) hits `Handle::try_current() == Err` inside `trap_io` and
+  returns badarg. Daemon side gets this for free via
+  `runtime.block_on(run_node)`. Document the contract on the test
+  helpers; lift into a shared helper if a third probe pulls the
+  pattern.
+- **Acceptor pool serialises on one mutex.**
+  `dreamvm-bif-ssl/src/resource.rs::tls_listener_accept` holds
+  `Arc<Mutex<TlsListenerInner>>` across `l.accept().await`. N
+  parked acceptors queue on that single mutex. Phase 6.2 fixed
+  the deadlock; what remains is whether the queue depth scales
+  (Bandit defaults to ~100 acceptors per listener). Trigger:
+  characterise under load when the GET path is otherwise green.
+- **Plug pipeline / Bandit HTTP/1.1 read loop -- entirely
+  untraversed.** Once an acceptor returns the SslSocket, Bandit's
+  per-connection process drives the request through the Plug
+  pipeline. The BIFs that path needs (`ssl:recv/setopts`,
+  `ssl:send`, `Plug.Conn` body io, the router dispatch) are
+  largely present but have not been exercised by a real client.
+  Each gap that surfaces is a single-chunk fix; iterate against
+  the in-process probe.
+- **`apply_fun` trap+resume still open.** Bandit / Phoenix hit
+  `telemetry:execute/3` at request-entry, plug-stop, channel
+  events. Today these are no-op intercepts (handlers silently
+  never fire). Watch the in-process probe trace: any test that
+  fails because a telemetry-driven handler didn't fire is the
+  trigger to land the trap+resume substrate fix.
+- **WebSocket-upgrade surface (g1b test 1's second leg).**
+  Bandit accepts the WS upgrade via `ThousandIsland`'s
+  upgrade-on-the-same-process pattern. Once GET / works, the WS
+  upgrade exercises a few more frame-encode / handler-routing
+  paths; each gap is a single-chunk fix.
+- **Rolling-reload TOCTOU serialisation seam (g1b test 4).** Local
+  `code:load_file` invocations must drain before a cluster prepare
+  acks. The D2/D3 2PC machinery exists; the per-node serialisation
+  point against in-flight local loads does not. Build alongside
+  the test 4 assertion; do not start before test 1 is green.
+
 - **Deferred crypto surface (low priority post-6.2).** The full
   crypto BIF lift the original 6.2 brief sketched
   (`crypto_one_time_aead/{6,7}`, `crypto:generate_key/{2,3}` +
