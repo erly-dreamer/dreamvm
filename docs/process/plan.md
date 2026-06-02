@@ -151,8 +151,10 @@ wins precedence correctness now).
 
 ## Last completed
 
-**Phase 5 follow-up quality sweep: math:* + BIF gap batch.** Session
-landed three substrate chunks plus an autoload-audit closure.
+**Phase 5 follow-up quality sweep: math:* + BIF gap batch + audit
+self-review.** Session landed several substrate chunks plus a
+second-wave self-audit that caught real bugs in the just-shipped
+code.
 
 - **`math:*` BIF surface** (commits `abbecde` + review-fix `524191a`).
   All 22 non-erf math BIFs land in new `dreamvm-bif-erlang::math_mod`:
@@ -168,20 +170,36 @@ landed three substrate chunks plus an autoload-audit closure.
   surfaces.
 - **bif-gap-sweep batch** (commit `6813438`). 138 erlang:* MFA gaps
   surfaced; top-cliff four landed: `list_to_binary/1` (121 OTP
-  callers; iolist_to_binary alias with top-frame list-guard),
-  `iolist_size/1` (45 callers; new `count_iolist` helper),
+  callers), `iolist_size/1` (45 callers; new `count_iolist` helper),
   `binary_to_list/1` (116 callers), `is_process_alive/1` (21
-  callers; process BIF gates on `status != Exited`). Remaining gaps
-  are dispatch-level intercepts the sweep doesn't see or deferred
-  port/dist/hibernate work.
-- **External-fun autoload audit closed.** All `badfun_no_interner`
-  sites that resolve an external fun (op_call_fun/op_call_fun2,
-  apply_fun_inner, prepare_apply2_dispatch) try autoload before
-  declaring badfun. The remaining sites (non-Fun input;
-  invalid-label after module loaded) cannot autoload by
-  construction. No iter required; documented closure in backlog.
-- **gc_bif3 arity assert** already in place (verified at
-  lib.rs:7486); parity with gc_bif1/gc_bif2 confirmed.
+  callers).
+- **Self-audit fixes** (commits `a400898` + `80755fe`). Caught two
+  real bugs in the bif-gap-sweep chunk before they could surface
+  downstream: (1) `is_process_alive/1` returned `true` for Exiting
+  processes; OTP traps to sync with exit and reports `false` for
+  the observer. Now gates on an explicit "alive" state list. (2)
+  `iolist_size/1` cast `u64 -> i64` could wrap to negative for
+  pathological inputs; now uses `bigint_or_int`. Also made
+  `collect_iolist` / `count_iolist` iterative on the cons spine
+  (a flat 100k-element list would previously have overflowed the
+  Rust stack). Discovered that `Repr::Cons`'s auto-derived `Drop`
+  has the same recursive-spine problem (drops 100k cells via 100k
+  stack frames -- documented in *Known bugs (latent)*; real fix
+  is a manual `Drop` in `dreamvm-term`).
+- **macro_log option-(a) spike** (commit `1c52e2f`). Tried dropping
+  the logger:macro_log/{3,4,5} intercepts so the loaded body runs
+  the handler chain. Broke two supervisor restart tests:
+  `proc_lib:crash_report` reaches `error_logger:limit_term/1`
+  which surfaces as undef with an empty stack. Reverted; the
+  backlog now records that (a) needs the proc_lib + error_logger
+  substrate first AND a fix for the autoload-of-error_logger
+  failure the spike exposed.
+- **`prim_file:set_cwd/1` body coverage** (commit `8b09276`). Two
+  state-free tests cover the io-error -> posix mapping and the
+  badarg-for-non-path-input guard.
+- **External-fun autoload audit closed.** All sites that resolve an
+  external fun try autoload before declaring badfun. Documented.
+- **gc_bif3 arity assert** verified in place (lib.rs:7486).
 
 **Phase 5 iter 8 -- `bs_get_integer2` opcode + Phase 5 DoD reached**
 (commit `50fef75`). New `Instruction::BsGetInteger2` IR variant +
