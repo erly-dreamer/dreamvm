@@ -569,7 +569,13 @@ impl Vm {
         // This allows `proc_lib:crash_report` -> `logger:macro_log/4` ->
         // `logger.beam::log_allowed` -> `logger_config:get(Tid, primary)` to
         // succeed without a running `logger_server`. The initialisation is a
-        // no-op when the table already exists (e.g., the full OTP boot path).
+        // no-op when the table already exists (e.g., when the caller uses
+        // `Vm` from a path that runs the OTP boot script -- logger_server
+        // creates the table itself in that case). Required for the gen_server
+        // / supervisor unit tests in `build_gen_server_vm` /
+        // `build_supervisor_vm` (no boot script, no logger_server start) so
+        // crash-report formatting on a child exit reaches a populated table
+        // rather than badarg'ing on logger_config:get.
         sched.init_otp_logger_ets();
 
         let entry_pid = sched.spawn(

@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
 use dreamvm_logging::backend;
 use dreamvm_sched::{BootExecutor, Scheduler};
 use erly_symbols::Atom;
@@ -98,66 +98,35 @@ fn phase4_user_handler_fires_on_log_call() {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
 
-    // Boot preamble: same sequence as phase4_elixir_boot to get logger running.
+    // The DREAM logger preamble (KernelProcess(logger_server) + suppress
+    // logger_std_h + add dream_log_handler), followed by kernel boot and
+    // the probe log call. Helper from dreamvm_logging is the single source
+    // of truth for the preamble shape; see make_logger_preamble.
+    let mut instructions = dreamvm_logging::make_logger_preamble(true);
+    instructions.extend([
+        // Boot kernel so logger infrastructure is up.
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("application"),
+            function: atom("ensure_all_started"),
+            args: vec![erly_etf::Term::Atom(atom("kernel"))],
+        }),
+        // The actual assertion driver: call logger:log/2 with a unique
+        // probe message. If the handler chain fires, the ring buffer
+        // receives this event. The primary level after kernel boot is
+        // notice or info; we use error which always passes the gate.
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("logger"),
+            function: atom("log"),
+            args: vec![
+                erly_etf::Term::Atom(atom("error")),
+                erly_etf::Term::Binary(b"probe: user handler fires via dream_log_handler".to_vec()),
+            ],
+        }),
+    ]);
     let script = BootScript {
         name: "phase4_user_handler_fires".into(),
         version: "1.0".into(),
-        instructions: vec![
-            // 1. Start logger_server.
-            BootInstruction::KernelProcess(KernelProcessEntry {
-                name: atom("logger"),
-                module: atom("logger_server"),
-                function: atom("start_link"),
-                args: vec![],
-            }),
-            // 2. Suppress the default logger_std_h handler.
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("application"),
-                function: atom("set_env"),
-                args: vec![
-                    erly_etf::Term::Atom(atom("kernel")),
-                    erly_etf::Term::Atom(atom("logger")),
-                    erly_etf::Term::List {
-                        elements: vec![erly_etf::Term::Tuple(vec![
-                            erly_etf::Term::Atom(atom("handler")),
-                            erly_etf::Term::Atom(atom("default")),
-                            erly_etf::Term::Atom(atom("undefined")),
-                        ])],
-                        tail: Box::new(erly_etf::Term::Nil),
-                    },
-                ],
-            }),
-            // 3. Install DREAM's ring-buffer handler BEFORE kernel boots.
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("logger"),
-                function: atom("add_handler"),
-                args: vec![
-                    erly_etf::Term::Atom(atom("dream_ring_buffer")),
-                    erly_etf::Term::Atom(atom("dream_log_handler")),
-                    erly_etf::Term::Map(vec![]),
-                ],
-            }),
-            // 4. Boot kernel so logger infrastructure is up.
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("application"),
-                function: atom("ensure_all_started"),
-                args: vec![erly_etf::Term::Atom(atom("kernel"))],
-            }),
-            // 5. The actual assertion driver: call logger:log/2 with a unique
-            //    probe message. If the handler chain fires, the ring buffer
-            //    receives this event. The primary level after kernel boot is
-            //    notice or info; we use info which should pass.
-            BootInstruction::Apply(ApplyEntry {
-                module: atom("logger"),
-                function: atom("log"),
-                args: vec![
-                    erly_etf::Term::Atom(atom("error")), // error always passes the notice gate
-                    erly_etf::Term::Binary(
-                        b"probe: user handler fires via dream_log_handler".to_vec(),
-                    ),
-                ],
-            }),
-        ],
+        instructions,
     };
 
     // Snapshot the ring before the log call to detect the new event.

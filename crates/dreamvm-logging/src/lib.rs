@@ -67,6 +67,7 @@
 
 pub mod backend;
 pub mod bifs;
+pub mod boot_preamble;
 pub mod crashdump;
 pub mod dispatch;
 pub mod event;
@@ -83,6 +84,7 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 pub use backend::{configure, recent_events, set_primary_level};
 // Re-export the crashdump surface (Z2): the model + writer/reader/JSON render
 // that `dreamvm-cli`'s `crashdump` subcommand consumes.
+pub use boot_preamble::make_logger_preamble;
 pub use crashdump::{
     CrashDump, CrashDumpError, crashdump_to_json, read_crashdump, write_crashdump,
 };

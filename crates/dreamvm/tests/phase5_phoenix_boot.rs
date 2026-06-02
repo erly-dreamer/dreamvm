@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
 use dreamvm_sched::{BootExecutor, Scheduler};
 use erly_symbols::Atom;
 
@@ -117,63 +117,19 @@ fn phase5_application_ensure_all_started_phoenix() {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
 
-    let script = make_script(vec![
-        // 1. Start logger_server.
-        BootInstruction::KernelProcess(KernelProcessEntry {
-            name: atom("logger"),
-            module: atom("logger_server"),
-            function: atom("start_link"),
-            args: vec![],
-        }),
-        // 2. Suppress OTP's default logger_std_h handler to avoid logger_olp startup.
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("application"),
-            function: atom("set_env"),
-            args: vec![
-                erly_etf::Term::Atom(atom("kernel")),
-                erly_etf::Term::Atom(atom("logger")),
-                erly_etf::Term::List {
-                    elements: vec![erly_etf::Term::Tuple(vec![
-                        erly_etf::Term::Atom(atom("handler")),
-                        erly_etf::Term::Atom(atom("default")),
-                        erly_etf::Term::Atom(atom("undefined")),
-                    ])],
-                    tail: Box::new(erly_etf::Term::Nil),
-                },
-            ],
-        }),
-        // 3. Install DREAM's ring-buffer handler.
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("logger"),
-            function: atom("add_handler"),
-            args: vec![
-                erly_etf::Term::Atom(atom("dream_ring_buffer")),
-                erly_etf::Term::Atom(atom("dream_log_handler")),
-                erly_etf::Term::Map(vec![]),
-            ],
-        }),
-        // 4. Boot kernel, elixir, logger, then the acceptance app.
-        BootInstruction::Apply(ApplyEntry {
+    // The DREAM logger preamble (KernelProcess(logger_server) + suppress
+    // logger_std_h + add dream_log_handler), then ensure_all_started for
+    // the kernel / elixir / logger / dream_acceptance app chain. Helper
+    // from dreamvm_logging owns the preamble shape.
+    let mut instructions = dreamvm_logging::make_logger_preamble(true);
+    for app in ["kernel", "elixir", "logger", "dream_acceptance"] {
+        instructions.push(BootInstruction::Apply(ApplyEntry {
             module: atom("application"),
             function: atom("ensure_all_started"),
-            args: vec![erly_etf::Term::Atom(atom("kernel"))],
-        }),
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("application"),
-            function: atom("ensure_all_started"),
-            args: vec![erly_etf::Term::Atom(atom("elixir"))],
-        }),
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("application"),
-            function: atom("ensure_all_started"),
-            args: vec![erly_etf::Term::Atom(atom("logger"))],
-        }),
-        BootInstruction::Apply(ApplyEntry {
-            module: atom("application"),
-            function: atom("ensure_all_started"),
-            args: vec![erly_etf::Term::Atom(atom("dream_acceptance"))],
-        }),
-    ]);
+            args: vec![erly_etf::Term::Atom(atom(app))],
+        }));
+    }
+    let script = make_script(instructions);
 
     let outcome = BootExecutor::new(&mut sched).run(&script);
 

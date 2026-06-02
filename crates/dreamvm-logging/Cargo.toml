@@ -9,8 +9,10 @@ description = "Real :logger/error_logger/SASL backend bridging to tracing for DR
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
+erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

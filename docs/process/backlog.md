@@ -252,34 +252,11 @@ In-DREAM cleanup blocked on concrete dependencies.
   `make_logger_preamble() -> Vec<BootInstruction>`) consumed by
   all four sites.
 
-- **`dreamvm-logging` crate is mostly dead post-option-(a).** The
-  `bifs.rs` module dropped ~50 BIFs; only `error_logger:*` shims,
-  the new `dream_internal:emit_log_event/1` chain bridge, and a
-  pair of pure accessors remain. `ring`, `event`, `crashdump`,
-  `level`, `backend` are still load-bearing for the ring buffer
-  + crashdump path. **Fix:** scope-doc rewrite ("DREAM is a
-  handler, not the BIF backend"); optional crate rename to
-  `dreamvm-log-handler` for clarity. Inventory: nothing imports
-  the dropped BIF helpers; the crate seam is the handler-side
-  forwarder now.
 
 ## Known issues (latent)
 
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
-
-- **`listen_adopts_epmd_creation_observed_by_peer` flakes under
-  `just preflight`.** Crate: `dreamvm-node`, file:
-  `tests/epmd_visible_node.rs`. The test self-allocates a free port
-  for an `EpmdGuard` and runs an erly initiator that connects to
-  the daemon. Failure mode under preflight: only the single test
-  in its file failed; passes deterministically when run in
-  isolation. Likely port-allocation race with other parallel
-  `cargo test` workers also probing free ports. **Fix:** either
-  serialise the EPMD tests (`#[serial]` + a global EPMD lock), or
-  back the free-port helper with a system mutex during the bind
-  window. Not blocking; documented so the next person who sees
-  the flake doesn't waste time chasing a real bug.
 
 - **`y_stack` latent slots are never freed pre-process-
   termination.** The y_top watermark refactor keeps slots above
