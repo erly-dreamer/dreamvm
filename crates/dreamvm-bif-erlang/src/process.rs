@@ -739,10 +739,18 @@ fn shim_spawn_opt_4(
 /// module's function table and land on the correct entry IP, with the
 /// captured environment loaded into the right registers.
 ///
-/// `fun_arity != 0` is rejected here as `badarg` -- the OTP body would
-/// reach `apply(F, [])` which raises `{badarity, ...}` inside the new
-/// process; rejecting it at the parent surface keeps the failure
-/// observable on the spawn call rather than as a phantom child crash.
+/// `fun_arity != 0`: BEAM-faithful path. OTP `spawn_opt(F, O) when
+/// is_function(F) -> spawn_opt(erlang, apply, [F, []], O)` always
+/// succeeds (returns the pid) and the child crashes with
+/// `{badarity, {F, []}}` on first action. DREAM mirrors this by
+/// recording a spawn intent of `erlang:apply/2` with args `[F, []]`;
+/// the child's first dispatched instruction is the recursive
+/// `erlang:apply/2` call in `erlang.beam`'s apply body, which the
+/// `dreamvm-interp` apply/2 intercept catches, validates arity, and
+/// raises `{badarity, ...}` at the child. Previously DREAM rejected
+/// this synchronously as `badarg` at the parent, which observably
+/// diverged from OTP for callers that depend on the spawn-then-crash
+/// shape.
 ///
 /// ## Options
 ///
@@ -761,17 +769,23 @@ fn bif_spawn_opt_2_inner(
     opts_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    use dreamvm_term::{FunKind, Repr};
-    // Decompose F into (module, function, env, fun_arity). The two
-    // accepted shapes are a local/external fun closure and a `{M, F}`
+    use dreamvm_term::Repr;
+    // Decompose F into (module, function, env, fun_arity, original_fun_term).
+    // The original Term is retained so the `fun_arity != 0` path can
+    // encode the spawn intent as a deferred `erlang:apply(Fun, [])` --
+    // matching OTP semantics where the spawn always succeeds and the
+    // child crashes with `{badarity, {F, []}}` on first action.
+    //
+    // Accepted shapes: a fun closure (local or external) and a `{M, F}`
     // tuple of two atoms (OTP `spawn_opt(MF=...) when is_atom(M),
     // is_atom(F)`).
-    let (mod_idx, fun_idx, env, fun_arity) = match &fun_or_mf.0 {
+    let (mod_idx, fun_idx, env, fun_arity, fun_term) = match &fun_or_mf.0 {
         Repr::Fun(closure) => (
             closure.module.clone(),
             closure.function.clone(),
             closure.env.clone(),
             closure.arity,
+            fun_or_mf.clone(),
         ),
         Repr::Tuple(elems) if elems.len() == 2 => {
             let m = match &elems[0].0 {
@@ -782,26 +796,14 @@ fn bif_spawn_opt_2_inner(
                 Repr::Atom(a) => a.clone(),
                 _ => return Err(Exception::badarg_no_interner()),
             };
-            // `{M, F}` form: the child will run `M:F()`. No captured env.
-            (m, f, Vec::new(), 0)
+            // `{M, F}` form: the child will run `M:F()`. No captured env;
+            // the apply arity is implicitly 0 (the tuple shape does not
+            // carry a fun-arity field, and OTP's `apply({M,F}, [])`
+            // dispatches the zero-arity export).
+            (m, f, Vec::new(), 0, fun_or_mf.clone())
         }
         _ => return Err(Exception::badarg_no_interner()),
     };
-
-    // Reject fun_arity != 0. The OTP body's `apply(F, [])` requires F
-    // to take zero user args; non-zero would raise `{badarity, ...}`
-    // in the child. We surface that as `badarg` on the parent's
-    // `spawn_opt/2` call so the failure is observable at the spawn
-    // site rather than as a phantom child crash. For external funs
-    // (FunKind::External / make_fun/3), the same rule applies.
-    if fun_arity != 0 {
-        return Err(Exception::badarg_no_interner());
-    }
-    // External funs are M:F/A references, not closures with captured
-    // env. They behave like the `{M, F}` form (no env); the `arity ==
-    // 0` check above already ensures the entry function has arity 0,
-    // so the empty `env` encoding is correct.
-    let _ = FunKind::Local; // silence unused-import; kind is encoded above
 
     // Parse opts -- same surface as spawn_opt/4 (link, monitor; others
     // silently accepted for OTP-lib compat).
@@ -834,12 +836,53 @@ fn bif_spawn_opt_2_inner(
         table.spawn(SpawnOpts::default())
     };
 
-    if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(SpawnIntent {
+    // Build the spawn intent. Two shapes:
+    //
+    // 1. `fun_arity == 0`: direct dispatch into the closure's defining
+    //    function with the captured environment as initial registers.
+    //    (Or the `{M, F}` form's `M:F()` direct call.)
+    //
+    // 2. `fun_arity != 0`: encode as `erlang:apply(Fun, [])` so the
+    //    spawn always succeeds (returns pid). The child enters
+    //    `erlang:apply/2` at the boot site and the apply/2 BIF rejects
+    //    the arity-mismatch with `{badarity, {Fun, []}}` -- matching
+    //    OTP's `spawn_opt(F, O) when is_function(F) -> spawn_opt(erlang,
+    //    apply, [F, []], O)` lowering rule (`erts/preloaded/src/
+    //    erlang.erl`). The intercept fires on the recursive `CallExt
+    //    erlang:apply/2` in erlang.beam's apply/2 body
+    //    (`apply(Fun, Args) -> erlang:apply(Fun, Args)`); the BIF
+    //    intercept catches it and raises badarity at the child, which
+    //    is the OTP-observable failure shape.
+    let intent = if fun_arity == 0 {
+        SpawnIntent {
             module: mod_idx,
             function: fun_idx,
             args: env,
-        });
+        }
+    } else {
+        static ERLANG_ATOM: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+        static APPLY_ATOM: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+        let erlang_idx = ERLANG_ATOM
+            .get_or_init(|| {
+                let at = dreamvm_atom_table::AtomTable::default();
+                at.intern("erlang").expect("erlang atom intern")
+            })
+            .clone();
+        let apply_idx = APPLY_ATOM
+            .get_or_init(|| {
+                let at = dreamvm_atom_table::AtomTable::default();
+                at.intern("apply").expect("apply atom intern")
+            })
+            .clone();
+        SpawnIntent {
+            module: erlang_idx,
+            function: apply_idx,
+            args: vec![fun_term, Term(Repr::Nil)],
+        }
+    };
+
+    if let Some(proc) = table.get_mut(&child_erl) {
+        proc.spawn_intent = Some(intent);
     }
 
     let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
@@ -947,19 +990,11 @@ fn bif_is_process_alive_inner(
         Repr::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let alive = match table.get(&pid) {
-        Some(proc) => matches!(
-            proc.status,
-            ProcessStatus::Created
-                | ProcessStatus::Runnable
-                | ProcessStatus::Running
-                | ProcessStatus::Waiting
-                | ProcessStatus::TrapWaiting
-                | ProcessStatus::Hibernated
-        ),
-        None => false,
+    let atom_name = if table.is_alive(&pid) {
+        "true"
+    } else {
+        "false"
     };
-    let atom_name = if alive { "true" } else { "false" };
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(atom_name.as_bytes()).expect("static atom"),
     ))
@@ -1018,7 +1053,12 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     // OTP: `link_1` in `bif.c:424` calls `erts_proc_sig_send_link`; when the
     // target PID does not exist, a noproc exit signal is sent back to the
     // caller. The BIF still returns `true`.
-    if !table.contains(&target_erl) {
+    //
+    // Gate on `is_alive`, not `contains`: an Exiting target observably
+    // matches the dead-target path -- OTP's link signal is delivered into
+    // the exit cleanup path which short-circuits to a noproc signal back
+    // to the caller. See `ProcessTable::is_alive`.
+    if !table.is_alive(&target_erl) {
         let noproc_reason = {
             let at = dreamvm_atom_table::AtomTable::default();
             let idx = at.intern("noproc").expect("noproc atom intern");
@@ -1089,9 +1129,17 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // Remove from the process table's link sets.
     table.unlink(&caller_erl, &target_erl);
 
-    // Push Signal::Unlink into the target's signal queue.
+    // Push Signal::Unlink into the target's signal queue. Skip on a
+    // target that is not observably alive: OTP treats unlink-of-dead
+    // as a silent no-op (the unlink signal never reaches the corpse
+    // and never affects the caller's behaviour), so queueing onto an
+    // Exiting process would be a stale enqueue. See
+    // `ProcessTable::is_alive`.
+    //
     // OTP: `erts_proc_sig_send_unlink` in `erl_proc_sig_queue.c`.
-    if let Some(target_proc) = table.get_mut(&target_erl) {
+    if table.is_alive(&target_erl)
+        && let Some(target_proc) = table.get_mut(&target_erl)
+    {
         target_proc.push_signal(Signal::Unlink {
             from: caller.clone(),
         });
@@ -1143,8 +1191,14 @@ pub fn do_exit_2(
     // self-exit case here.
     let normal_kills = caller.inner() == target;
 
-    // Push the exit signal into the target's signal queue.
-    if let Some(target_proc) = table.get_mut(target) {
+    // Push the exit signal into the target's signal queue. Gate on
+    // `is_alive` so an Exiting target observably matches the dead-target
+    // path -- an exit signal queued onto a corpse is OTP-equivalent to
+    // signal-into-the-void (the cleanup sequence ignores newer signals).
+    // See `ProcessTable::is_alive`.
+    if table.is_alive(target)
+        && let Some(target_proc) = table.get_mut(target)
+    {
         target_proc.push_signal(Signal::Exit {
             from: caller.clone(),
             reason: exit_reason,
@@ -1276,9 +1330,16 @@ fn bif_monitor_2(
 
     match resolved {
         Ok(target_erl) => {
-            if table
-                .monitor(&caller_erl, &target_erl, mref.clone())
-                .is_none()
+            // Gate on `is_alive` so an Exiting target observably matches
+            // the dead-target path (immediate DOWN with reason `noproc`),
+            // mirroring OTP's trap-and-sync semantics. `table.monitor`
+            // returns None for absent entries but accepts Exiting ones,
+            // which would leave a stale monitor record on a corpse and
+            // skip the DOWN delivery. See `ProcessTable::is_alive`.
+            if !table.is_alive(&target_erl)
+                || table
+                    .monitor(&caller_erl, &target_erl, mref.clone())
+                    .is_none()
             {
                 // Target is dead: deliver immediate DOWN with reason `noproc`.
                 // OTP: `erl_proc_sig_queue.c` -- when the target does not exist,
@@ -1774,6 +1835,17 @@ fn bif_process_info(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
+    // Gate on the observable-alive predicate (not just `contains`). OTP traps
+    // through `erts_internal:is_process_alive/1` when the target carries
+    // `ERTS_PSFLG_EXITING` and reports `undefined` once the exit completes;
+    // DREAM has no trap primitive at this layer so we short-circuit by
+    // treating `Exiting(_)` as not-alive. Same approximation as
+    // `bif_is_process_alive_inner`; see `ProcessTable::is_alive` for the
+    // OTP citation.
+    if !table.is_alive(&target_erl) {
+        return Ok(cached_atom!("undefined"));
+    }
+
     // `registered_name` uses the name registry (on the table), not the
     // per-process struct. Handle it before acquiring the `proc` borrow so
     // there is no simultaneous shared borrow of both `table.processes` and
@@ -1784,10 +1856,6 @@ fn bif_process_info(
         // - Otherwise: return `[]` (NIL -- not a tuple, just the empty list).
         //   `proc_lib:get_my_name/0` pattern-matches `{registered_name, Name}`
         //   and falls back to `self()` for any other result, so `[]` is correct.
-        //   Process must still be alive for a non-undefined result.
-        if !table.contains(&target_erl) {
-            return Ok(cached_atom!("undefined"));
-        }
         return match table.name_of_pid(&target_erl) {
             Some(name_idx) => {
                 let name_term = Term(Repr::Atom(name_idx));
@@ -1799,6 +1867,9 @@ fn bif_process_info(
 
     let proc = match table.get(&target_erl) {
         Some(p) => p,
+        // Race-window guard: `is_alive` returned true above so the entry
+        // exists, but a defensive None arm keeps the BIF safe under any
+        // future change that lets the lookup miss.
         None => return Ok(cached_atom!("undefined")),
     };
 
@@ -4512,6 +4583,152 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // -----------------------------------------------------------------------
+    // Exiting-state gates on process-introspection BIFs
+    //
+    // OTP routes `process_info`, `link`, `monitor`, `unlink`, `exit/2`
+    // through `ERTS_PSFLG_EXITING` checks (see
+    // `erts/emulator/beam/erl_bif_info.c::process_info_aux` and
+    // `erl_proc_sig_queue.c`). DREAM approximates by treating
+    // `ProcessStatus::Exiting(_)` as not-alive via
+    // `ProcessTable::is_alive`. These tests pin the observable behaviour
+    // for each BIF, using the same direct-set-to-Exiting pattern as
+    // `is_process_alive_returns_false_for_exiting_pid`.
+    // -----------------------------------------------------------------------
+
+    /// Helper: spawn a process and force it into the Exiting state.
+    fn make_exiting_pid(pt: &mut ProcessTable) -> ErlPid {
+        let target = pt.spawn(SpawnOpts::default());
+        if let Some(proc) = pt.get_mut(&target) {
+            proc.status = ProcessStatus::Exiting(
+                dreamvm_process::ExitReason::Abnormal(Term::int(1)).as_exit_status(),
+            );
+        }
+        target
+    }
+
+    #[test]
+    fn process_info_on_exiting_pid_returns_undefined() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = make_exiting_pid(&mut pt);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        // Every key the BIF supports must short-circuit to `undefined`
+        // when the target is in Exiting -- not just the registered_name
+        // arm that already had a `contains` gate. Spot-check several
+        // representative keys (links, registered_name, trap_exit,
+        // message_queue_len) to pin the gate covers the surface, not
+        // a single arm.
+        for key_name in [
+            "links",
+            "registered_name",
+            "trap_exit",
+            "message_queue_len",
+            "status",
+            "priority",
+        ] {
+            let key = Term::atom(
+                erly_symbols::Atom::from_utf8(key_name.as_bytes()).expect("static atom"),
+            );
+            let result =
+                bif_process_info_inner(&caller, target_term.clone(), key, &mut pt).unwrap();
+            assert!(
+                is_atom_named(&result, "undefined"),
+                "process_info(ExitingPid, {key_name}) must return undefined, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn link_to_exiting_pid_delivers_noproc_exit_signal_to_caller() {
+        // Same observable contract as link-to-unknown-pid: the BIF returns
+        // `true` and the caller receives a noproc exit signal. The gate
+        // now broadens `!contains` to `!is_alive` so Exiting matches the
+        // dead-target path.
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_erl = make_exiting_pid(&mut pt);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let result = bif_link_inner(&caller, target_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "true"),
+            "link/1 must return true for Exiting target"
+        );
+        let caller_proc = pt.get(&caller_erl).unwrap();
+        assert!(
+            caller_proc.has_pending_signals(),
+            "caller must have a noproc exit signal pending after linking to Exiting target"
+        );
+    }
+
+    #[test]
+    fn monitor_2_on_exiting_pid_delivers_immediate_down() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_erl = make_exiting_pid(&mut pt);
+        let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        bif_monitor_2_inner(&caller, process_atom, target_term, &mut pt).unwrap();
+
+        let caller_proc = pt.get(&caller_erl).unwrap();
+        assert_eq!(
+            caller_proc.mailbox.len(),
+            1,
+            "Exiting-target monitor must deliver immediate DOWN to caller"
+        );
+    }
+
+    #[test]
+    fn unlink_to_exiting_pid_is_silent_noop() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_erl = make_exiting_pid(&mut pt);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let result = bif_unlink_inner(&caller, target_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "true"),
+            "unlink/1 to Exiting target must return true"
+        );
+        // The Unlink signal must NOT have been queued on the Exiting
+        // target (the corpse would just discard it during cleanup; OTP
+        // semantics: silent no-op).
+        let target_proc = pt.get(&target_erl).unwrap();
+        assert!(
+            !target_proc.has_pending_signals(),
+            "no Unlink signal must be enqueued onto an Exiting target"
+        );
+    }
+
+    #[test]
+    fn exit_2_to_exiting_pid_is_silent_noop() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_erl = make_exiting_pid(&mut pt);
+        let reason = Term::from(99i64);
+        let mut wakeups = Vec::new();
+
+        do_exit_2(&caller, &target_erl, reason, &mut pt, &mut wakeups).unwrap();
+
+        let target_proc = pt.get(&target_erl).unwrap();
+        assert!(
+            !target_proc.has_pending_signals(),
+            "exit/2 to Exiting target must not enqueue another exit signal"
+        );
+        assert!(
+            wakeups.is_empty(),
+            "exit/2 to Exiting target must not request a scheduler wakeup"
+        );
+    }
+
     #[test]
     fn process_info_links_key_returns_list() {
         let mut pt = make_table();
@@ -5591,5 +5808,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:spawn_opt/2 (fun_arity != 0)
+    //
+    // OTP semantics: `spawn_opt(F, O) when is_function(F) -> spawn_opt(
+    // erlang, apply, [F, []], O)`. The spawn ALWAYS succeeds and the
+    // child crashes with `{badarity, {F, []}}` on first action when F's
+    // arity does not match the empty arg list. Before this fix DREAM
+    // rejected `fun_arity != 0` synchronously at the parent with badarg,
+    // diverging from OTP's observable shape.
+    // -----------------------------------------------------------------------
+
+    fn make_local_fun(at: &Arc<AtomTable>, arity: u32) -> Term {
+        Term::fun(dreamvm_term::FunClosure {
+            module: at.intern("mymod").unwrap(),
+            function: at.intern("-fun-0-").unwrap(),
+            arity,
+            fun_label: 7,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
+        })
+    }
+
+    #[test]
+    fn spawn_opt_2_with_nonzero_arity_fun_returns_pid_no_exception() {
+        // Parent must observe a successful spawn (returns a pid Term),
+        // not a synchronous badarg. The badarity surfaces inside the
+        // child when its first dispatched instruction lands in
+        // erlang:apply/2's intercept -- not at this BIF layer.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let fun_term = make_local_fun(&at, 2); // arity 2 -- non-zero
+
+        let result = bif_spawn_opt_2_inner(&caller, fun_term, Term(Repr::Nil), &mut pt).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Pid(_)),
+            "spawn_opt/2 must return a pid even for arity-mismatched fun, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_opt_2_with_nonzero_arity_fun_records_apply_intent() {
+        // The child's SpawnIntent must encode `erlang:apply(Fun, [])`
+        // so the scheduler dispatches it through the apply/2 intercept
+        // (which raises badarity at the child). Pin the intent shape so
+        // future scheduler/intent changes can't silently undo the BEAM-
+        // faithful path.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let fun_term = make_local_fun(&at, 3);
+
+        let result =
+            bif_spawn_opt_2_inner(&caller, fun_term.clone(), Term(Repr::Nil), &mut pt).unwrap();
+        let child_erl = match &result.0 {
+            Repr::Pid(p) => p.inner().clone(),
+            _ => panic!("expected Pid"),
+        };
+        let child = pt.get(&child_erl).expect("child must be in table");
+        let intent = child
+            .spawn_intent
+            .as_ref()
+            .expect("child must carry a spawn intent");
+        assert_eq!(
+            intent.module.atom().as_str(),
+            "erlang",
+            "intent.module must be erlang for the apply-encoded path"
+        );
+        assert_eq!(
+            intent.function.atom().as_str(),
+            "apply",
+            "intent.function must be apply for the apply-encoded path"
+        );
+        assert_eq!(intent.args.len(), 2, "intent.args must be [Fun, []]");
+        assert_eq!(intent.args[0], fun_term, "first arg must be the Fun term");
+        assert!(
+            matches!(intent.args[1].0, Repr::Nil),
+            "second arg must be the empty list, got {:?}",
+            intent.args[1]
+        );
+    }
+
+    #[test]
+    fn spawn_opt_2_with_zero_arity_fun_keeps_direct_dispatch_intent() {
+        // Regression net: the zero-arity path must still encode the
+        // direct closure-body dispatch (module=closure.module,
+        // function=closure.function, args=env). Only the non-zero arity
+        // path swaps to the erlang:apply/2 encoding.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let fun_term = make_local_fun(&at, 0); // arity 0 -- direct path
+
+        let result = bif_spawn_opt_2_inner(&caller, fun_term, Term(Repr::Nil), &mut pt).unwrap();
+        let child_erl = match &result.0 {
+            Repr::Pid(p) => p.inner().clone(),
+            _ => panic!("expected Pid"),
+        };
+        let child = pt.get(&child_erl).unwrap();
+        let intent = child.spawn_intent.as_ref().unwrap();
+        assert_eq!(intent.module.atom().as_str(), "mymod");
+        assert_eq!(intent.function.atom().as_str(), "-fun-0-");
     }
 }

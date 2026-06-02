@@ -347,6 +347,42 @@ impl ProcessTable {
         self.processes.contains_key(pid)
     }
 
+    /// Whether `pid` refers to a process that is observably alive.
+    ///
+    /// Returns `true` only for processes in a pre-exit lifecycle state
+    /// (`Created`, `Runnable`, `Running`, `Waiting`, `TrapWaiting`,
+    /// `Hibernated`). A process in `Exiting(_)` or `Exited` reports
+    /// `false`: from the caller's perspective the process is gone, even
+    /// though the cleanup sequence may still be unwinding.
+    ///
+    /// This matches OTP's observable contract for process-introspection
+    /// BIFs that touch `ERTS_PSFLG_EXITING` (process_info, link, monitor,
+    /// is_process_alive, ...). OTP traps to a continuation that waits
+    /// for the exit to complete and then reports the post-sync answer;
+    /// DREAM has no trap-and-sync primitive at the BIF layer so we
+    /// short-circuit by treating `Exiting` as not-alive. See
+    /// `erts/emulator/beam/erl_bif_info.c::is_process_alive_1` and
+    /// `process_info_aux`.
+    ///
+    /// New `ProcessStatus` variants force a deliberate decision via the
+    /// explicit alive-state match (the un-listed variant is treated as
+    /// not-alive by default, but the addition will fail to compile in
+    /// downstream `matches!` callsites that need to know about it).
+    pub fn is_alive(&self, pid: &ErlPid) -> bool {
+        match self.get(pid) {
+            Some(proc) => matches!(
+                proc.status,
+                ProcessStatus::Created
+                    | ProcessStatus::Runnable
+                    | ProcessStatus::Running
+                    | ProcessStatus::Waiting
+                    | ProcessStatus::TrapWaiting
+                    | ProcessStatus::Hibernated
+            ),
+            None => false,
+        }
+    }
+
     /// Number of live processes.
     pub fn len(&self) -> usize {
         self.processes.len()

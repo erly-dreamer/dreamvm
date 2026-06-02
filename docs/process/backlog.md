@@ -50,24 +50,6 @@ Bounded = single chunk of work, no substrate prerequisites.
   `init:get_argument(feature)`. Plumb in `InitArgs` from the parsed
   `VmArgs` -- shape is OTP's "list of value-lists per flag" map.
 
-- **`erlang:spawn_opt(F, O)` with `fun_arity != 0` raises `badarg`
-  synchronously at the parent.** OTP semantics: spawn succeeds
-  (returns pid), child crashes with `{badarity, {F, []}}` on its
-  first action. Either add `SpawnIntent::Fun` variant (closure-body
-  spawn) or encode as `erlang:apply/2` with `[F, []]` at child's
-  entry.
-
-- **`process_info/{1,2}` doesn't gate on Exiting.** Returns real
-  data for a process in `ProcessStatus::Exiting(_)`; OTP traps and
-  the post-sync observable is `undefined`. Extract the
-  `table.is_alive(pid)` predicate added to `is_process_alive/1`
-  (commit `a400898`) and gate `process_info` on it.
-
-- **`erlang:link/1`, `monitor/2`, `unlink/1`, `exit/2` don't gate
-  on Exiting.** Same shape: succeed against an Exiting process
-  where OTP would surface `noproc` / similar. Thread the same
-  `is_alive` predicate through each.
-
 - **`error_logger:limit_term/1` autoload failure.** The macro_log
   spike (this session, commit `1c52e2f`, reverted) showed
   `error_logger:limit_term/1` reported `undef` with empty stack
