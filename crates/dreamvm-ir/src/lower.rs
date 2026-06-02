@@ -1810,6 +1810,40 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_match_string/4 -- match a literal byte string in the match
+        // context.
+        //
+        // Operands: Fail Ms Bits String. `Bits` is the count of bits the
+        // string covers (`u`); `String` is the `StrT`-resolved byte buffer
+        // (Operand::String).
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1305`.
+        // ------------------------------------------------------------------
+        "bs_match_string" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            let bits = require_u(op, args, 2, "bits")?;
+            let string = match get_arg(op, args, 3, "string")? {
+                DisasmOperand::String(s) => s.clone(),
+                other => {
+                    return Err(IrError::OperandMismatch {
+                        opcode: op,
+                        reason: format!(
+                            "bs_match_string operand 3 (string): expected String literal, got {other:?}"
+                        ),
+                    });
+                }
+            };
+            out.push(Instruction::BsMatchString {
+                fail,
+                ms,
+                bits,
+                string,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // bs_get_integer2/7 -- legacy fixed-size integer extract from a
         // match context.
         //

@@ -1241,6 +1241,40 @@ pub enum Instruction {
         unit: u32,
     },
 
+    /// `bs_match_string {fail, ms, bits, string}` -- match a literal byte
+    /// string against the head of the match context.
+    ///
+    /// Reads exactly `bits` bits from `ms`'s current position and compares
+    /// against the prefix of `string` (truncated to the right number of
+    /// bits). On match, advances the context position; on mismatch, branches
+    /// to `fail` without advancing.
+    ///
+    /// The string operand comes from the BEAM `StrT` chunk via the disasm
+    /// `Operand::String` upgrade. It is a flat byte buffer; OTP packs the
+    /// `bits` value into whole bytes from MSB. Only byte-aligned `bits` are
+    /// implemented at v0.5 -- a sub-byte length raises
+    /// `UnsupportedInstruction` (the same boundary as `bs_get_integer2`).
+    ///
+    /// Phase 6.3 surface: `Elixir.Phoenix.Controller`'s Accept-header
+    /// parser uses bit-string matching over the request `Accept` value;
+    /// without this opcode the module fails to lower at autoload time.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1305` (opcode 132 in the
+    /// `i_bs_match_string` family, lowered from the public `bs_match_string`
+    /// in `genop.tab`); body in `erts/emulator/beam/emu/bs_instrs.tab`.
+    BsMatchString {
+        /// Failure label (or `Label::NO_FAIL`).
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// The total number of bits the `string` operand represents
+        /// (compile-time constant). Must equal `string.len() * 8` for
+        /// byte-aligned strings; smaller for sub-byte payloads.
+        bits: u32,
+        /// The literal byte string to match against.
+        string: Vec<u8>,
+    },
+
     /// `bs_get_integer2 {fail, ms, live, size, unit, flags, dst}` -- extract
     /// `size * unit` bits from a match context as an integer.
     ///
