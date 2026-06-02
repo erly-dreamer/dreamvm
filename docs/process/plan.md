@@ -111,34 +111,42 @@ the acceptance app. The pattern stays; the entry point shifts.
 ## Now
 
 **Phase 6.3 -- G1b LiveView mount over HTTPS (request-handling
-substrate program).** Phase 6.2 closed with HTTPS endpoint bind +
-TLS handshake green across three real daemons. Phase 6.3's empirical
-loop has begun: a new in-process probe at
-`crates/dreamvm/tests/phase6_3_liveview_mount.rs` (`#[ignore]`-d)
-boots the same Phoenix tree, mints a self-signed cert, drives the
-endpoint bind, then issues an HTTP GET / against the bound port.
-A new harness helper layer in
-`crates/dreamvm-acceptance/tests/harness/tls_client.rs` adds
-hand-rolled HTTP/1.1 + WebSocket-over-TLS clients on top of the
-existing `tls_client::https_connect` TLS seam (no heavyweight HTTP
-client dep added).
+substrate program).** Six iters landed this session, each unblocking
+the next stop on Bandit's HTTP/1.1 request-handler path:
 
-Empirical discovery this session:
-1. The daemon boots Bandit through ThousandIsland; ~100 acceptor
-   processes spawn and park on `ssl:transport_accept/1`.
-2. The acceptors' BIF traps need a tokio runtime context to spawn
-   their driver tasks. The daemon side gets this via
-   `runtime.block_on(run_node)`; in-process probes that drive
-   `sched.run_one()` from a non-tokio thread must call
-   `runtime.handle().enter()` first or every acceptor's
-   `transport_accept` returns badarg.
-3. The acceptor pool serialises on a single
-   `Arc<Mutex<TlsListenerInner>>` inside `tls_listener_accept`
-   (`dreamvm-bif-ssl/src/resource.rs`); under N parked acceptors,
-   incoming TCP / TLS handshake works for the lock-holder but the
-   path from `ssl:transport_accept` return through the Plug
-   pipeline to a 200 / WebSocket upgrade is not yet exercised end
-   to end -- the in-process probe times out at the GET layer.
+- iter 1: `ssl:peername/1` + `ssl:negotiated_protocol/1` native
+  shims. Bandit's `DelegatingHandler:init/1` calls peername
+  immediately; the initial-handler's ALPN dispatch calls
+  negotiated_protocol. Both OTP impls route through
+  `ssl_gen_statem`, which DREAM's Resource-backed socket cannot
+  match. `TlsSocketState` now captures the ALPN bytes at
+  handshake-complete time.
+- iter 2: `erlang:decode_packet/3` for `:http_bin` + `:httph_bin`.
+  Bandit's HTTP/1.1 socket reader uses these packet types to parse
+  the request line and each header. OTP exposes only a NIF; the
+  autoloaded body raises `nif_error`. DREAM ships a native parser
+  covering the four return shapes (`{ok, packet, rest}`,
+  `{more, undefined}`, `{error, invalid}`, `{ok, :http_eoh, rest}`).
+- iter 3 + 4 + 5: `bs_match_string/4` end to end --
+  `BinaryMatchContext::match_bytes` + IR `Instruction::BsMatchString`
+  + the interp dispatch arm. Phoenix.Controller's Accept-header
+  parser uses bit-string matching; without this opcode the entire
+  `Phoenix.Controller` module failed to lower at autoload and any
+  router that dispatched through it crashed.
+- iter 6: wire `Plug.Session` + `:fetch_session` into the acceptance
+  app's `:browser` pipeline so the LiveView static-render path's
+  `get_session/1` does not raise `ArgumentError`.
+
+After iter 6 the in-process probe's GET / progresses through
+Bandit -> Plug -> Phoenix.Router -> Phoenix.LiveView.Plug ->
+Phoenix.LiveView.Controller.live_render before it parks at the
+autoload entry for `Phoenix.LiveView.Static:render/3`. The autoload
+either runs for >30s (substantial module + transitive deps) or trips
+a silent chain (no autoload-error print, no further pid=424 events
+before the test timeout). The G1b tests stay `#[ignore]`d; the
+substrate has progressed far enough that the next blocker is
+documented as a concrete next-iter for the in-process probe (not
+discovery-shape).
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
 `#[ignore]` to passing under `just acceptance`. The first
@@ -147,14 +155,18 @@ ride its substrate.
 
 ## Up next
 
-Drive the in-process probe `phase6_3_liveview_mount.rs` to a
-passing GET / response, one substrate gap at a time. Likely next
-investigations: confirm whether the acceptor mutex serialisation
-is actually OK under load or needs a per-acceptor wake fanout; what
-Bandit's HTTP/1.1 read-loop calls beyond `ssl:transport_accept` and
-whether those BIFs are present; what the Plug pipeline needs to
-produce a body. When the probe goes green, lift the same fix into
-the daemon path and drop the G1b test's `#[ignore]`.
+The next iter against the in-process probe: characterise why the
+`Phoenix.LiveView.Static:render/3` autoload parks the calling
+process. Candidates: (a) a transitive autoload triggers a long
+chain (each module-load is synchronous + chained, so a wide
+ensure_loaded fan-out behind the entry point looks the same as
+a hang from the outside); (b) a silent unsupported-opcode in the
+dependency closure (the autoload-error print is missing; either
+that path is not instrumented or the error is being swallowed by
+an inner `try`); (c) a slow lowering path (verify by timing the
+autoload work). When the probe goes green, lift the substrate
+gains into the daemon path and drop
+`g1b_liveview_mounts_over_https`'s `#[ignore]`.
 
 ## Last completed
 
