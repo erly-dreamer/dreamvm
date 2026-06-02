@@ -1524,10 +1524,7 @@ fn bif_process_flag(
         };
         let prev = SignalDispatch::process_flag_min_heap_size(proc, size);
         Ok(Term::from(prev as i64))
-    } else if is_atom_named(&flag, "async_dist")
-        || is_atom_named(&flag, "sensitive")
-        || is_atom_named(&flag, "monitor_nodes")
-    {
+    } else if is_atom_named(&flag, "async_dist") || is_atom_named(&flag, "sensitive") {
         // Iter 45: silent-accept the v0.5 unsupported boolean flags.
         //
         // `async_dist` (OTP 26+) -- per-process async distribution sends.
@@ -1541,17 +1538,43 @@ fn bif_process_flag(
         // `sensitive` -- debugging-tracer suppression flag. DREAM has no
         // tracer to suppress.
         //
-        // `monitor_nodes` -- legacy per-process node-monitor flag
-        // (superseded by net_kernel:monitor_nodes). Some OTP libs still
-        // toggle it for compatibility.
-        //
-        // For all three: accept `true`/`false`, return the previous
-        // value as `false` (DREAM never sets these flags internally;
-        // the OTP-faithful return value is the previous boolean, which
-        // is always false for a process that never had it set).
+        // Accept `true`/`false`, return the previous value as `false`.
+        // DREAM never sets these flags internally; the OTP-faithful
+        // return value is the previous boolean, which is always false
+        // for a process that never had it set.
         match &value.0 {
             Repr::Atom(a) if is_atom_named_idx(a, "true") || is_atom_named_idx(a, "false") => {
                 Ok(cached_atom!("false"))
+            }
+            _ => Err(Exception::badarg_no_interner()),
+        }
+    } else if is_atom_named(&flag, "monitor_nodes") {
+        // Iter 49: `monitor_nodes` atom-form returns the previous
+        // SUBSCRIPTION COUNT as an integer, not a boolean. The legacy
+        // node-monitor process flag (superseded by net_kernel:monitor_nodes
+        // public API) lives in the emulator and increments / decrements a
+        // subscription counter per-process. `net_kernel:monitor_nodes/1`'s
+        // body is:
+        //
+        //   monitor_nodes(Flag) ->
+        //       case catch process_flag(monitor_nodes, Flag) of
+        //           N when is_integer(N) -> ok;
+        //           _ -> mk_monitor_nodes_error(Flag, [])
+        //       end.
+        //
+        // Returning an atom (the prior boolean) makes `is_integer/1` fail,
+        // raises badarg, and tears down the calling process. Under
+        // `rpc:start_nodes_observer`'s supervised restart loop that becomes
+        // a tight respawn loop. Returning `0` (previous count for a
+        // process with no prior subscriptions) lets `ok` flow through and
+        // the observer's `nodes_observer_loop/1` enters its receive block.
+        //
+        // OTP source: `erts/emulator/beam/bif.c` `process_flag_2` --
+        // `am_monitor_nodes` arm; the prior count comes from
+        // `MONITOR_NODES(c_p)`.
+        match &value.0 {
+            Repr::Atom(a) if is_atom_named_idx(a, "true") || is_atom_named_idx(a, "false") => {
+                Ok(Term::from(0i64))
             }
             _ => Err(Exception::badarg_no_interner()),
         }

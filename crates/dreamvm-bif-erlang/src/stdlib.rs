@@ -2064,3 +2064,143 @@ pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception>
         Err(_) => Ok(default),
     }
 }
+
+// ---------------------------------------------------------------------------
+// erts_internal:list_to_integer/2 -- helper for string:list_to_integer/1
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:list_to_integer/2` -- parse a leading integer prefix from a
+/// charlist with an explicit base, returning the parsed integer plus the
+/// unconsumed tail.
+///
+/// Helper BIF behind `string:list_to_integer/1` / `string:to_integer/1`.
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1119` (the NIF stub);
+/// the real body lives at `erts/emulator/beam/bif.c` `erts_internal_list_to_integer_2`.
+///
+/// Return shape:
+///
+/// - `{Integer, Rest}` -- one or more leading digits parsed; `Rest` is the
+///   list tail after the integer prefix (possibly empty).
+/// - `'big'` -- the parse would overflow a small integer. DREAM has arbitrary-
+///   precision integers via [`Repr::BigInt`], so this variant is never
+///   returned; the boot path's caller (`string:list_to_integer/1`) handles it
+///   by re-parsing via `binary_to_integer`, a path DREAM does not exercise.
+/// - `'no_integer'` -- empty input or first character not a valid digit.
+/// - `'not_a_list'` -- input is not a list.
+/// - `'badarg'` -- `Base` is not an integer in `2..=36`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "list_to_integer",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_internal_list_to_integer(list: Term, base: Term) -> Result<Term, Exception> {
+    let base_int = match &base.0 {
+        Repr::Int(b) if (2..=36).contains(b) => *b as u32,
+        _ => return Ok(atom_named("badarg")),
+    };
+
+    // Validate that `list` is a proper / improper list (or nil). A non-list
+    // input returns the atom `not_a_list`.
+    match &list.0 {
+        Repr::Nil => return Ok(atom_named("no_integer")),
+        Repr::Cons(_) => {}
+        _ => return Ok(atom_named("not_a_list")),
+    }
+
+    // Walk the list head-by-head, extracting digits per `base_int`.
+    let mut digits: Vec<u32> = Vec::new();
+    let mut sign: i64 = 1;
+    let mut cur = list.clone();
+    let mut saw_sign = false;
+    let rest: Term;
+
+    loop {
+        match cur.0 {
+            Repr::Nil => {
+                rest = Term::nil();
+                break;
+            }
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                let cp = match &head.0 {
+                    Repr::Int(n) => *n,
+                    _ => return Ok(atom_named("badarg")),
+                };
+                // Leading sign (consumed once before any digit).
+                if digits.is_empty() && !saw_sign && (cp == b'+' as i64 || cp == b'-' as i64) {
+                    if cp == b'-' as i64 {
+                        sign = -1;
+                    }
+                    saw_sign = true;
+                    cur = tail;
+                    continue;
+                }
+                let Some(d) = digit_value(cp, base_int) else {
+                    rest = Term(Repr::Cons(Box::new((head, tail))));
+                    break;
+                };
+                digits.push(d);
+                cur = tail;
+            }
+            _ => return Ok(atom_named("badarg")),
+        }
+    }
+
+    if digits.is_empty() {
+        return Ok(atom_named("no_integer"));
+    }
+
+    // Build the integer. Use i64 path with overflow detection; on overflow
+    // fall back to num_bigint::BigInt.
+    let mut acc_small: Option<i64> = Some(0);
+    let mut acc_big: Option<num_bigint::BigInt> = None;
+    for &d in &digits {
+        if let Some(v) = acc_small {
+            let next = v
+                .checked_mul(base_int as i64)
+                .and_then(|m| m.checked_add(d as i64));
+            match next {
+                Some(n) => acc_small = Some(n),
+                None => {
+                    acc_small = None;
+                    let mut big = num_bigint::BigInt::from(v);
+                    big *= base_int;
+                    big += d;
+                    acc_big = Some(big);
+                }
+            }
+        } else if let Some(b) = acc_big.as_mut() {
+            *b *= base_int;
+            *b += d;
+        }
+    }
+
+    let int_term = if let Some(v) = acc_small {
+        let signed = if sign < 0 { -v } else { v };
+        Term::int(signed)
+    } else {
+        let mut big = acc_big.expect("either small or big path is taken");
+        if sign < 0 {
+            big = -big;
+        }
+        Term::bigint_or_int(big)
+    };
+
+    Ok(Term(Repr::Tuple(vec![int_term, rest])))
+}
+
+fn digit_value(cp: i64, base: u32) -> Option<u32> {
+    let c = u8::try_from(cp).ok()?;
+    let d = match c {
+        b'0'..=b'9' => (c - b'0') as u32,
+        b'a'..=b'z' => (c - b'a') as u32 + 10,
+        b'A'..=b'Z' => (c - b'A') as u32 + 10,
+        _ => return None,
+    };
+    (d < base).then_some(d)
+}
+
+fn atom_named(s: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
+}

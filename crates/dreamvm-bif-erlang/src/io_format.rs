@@ -238,6 +238,51 @@ pub fn bif_io_fwrite_3(device: Term, format: Term, args: Term) -> Result<Term, E
 }
 
 // ---------------------------------------------------------------------------
+// io:setopts / io:getopts -- io-server option BIFs
+// ---------------------------------------------------------------------------
+//
+// OTP's `io:setopts/2` (`lib/stdlib/src/io.erl:1620`) and `io:getopts/1`
+// dispatch through `io:request/3` -> `execute_request/3`, which sends a
+// `{io_request, Self, Mref, ...}` message to the target io_server and
+// blocks in `receive` for the reply. DREAM has no standard_io io_server
+// at v0.5 (the placeholder group leader never replies), so the user-module
+// path hangs forever after Phase 4's elixir:start hits the
+// `ok = io:setopts(standard_io, [binary])` line.
+//
+// Intercepting at the BIF level returns `ok` synchronously, bypassing the
+// io_request round-trip. The visible BEAM semantics match: option lists
+// configure the io_server's encoding / line-buffering, which DREAM does
+// not yet model -- accepting the call is a no-op behaviourally equivalent
+// to "applied the options, no objection." Real io-server work lands when
+// a Phase 5+ consumer surfaces option-dependent behaviour (line vs binary
+// reads, encoding round-trips).
+//
+// `io:getopts/1` mirrors the same pattern; DREAM returns an empty option
+// list (the OTP default for an io_server with no per-process overrides).
+
+/// `io:setopts/2` -- configure io-server options.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `setopts/2`. DREAM intercepts to
+/// short-circuit the io_server round-trip; see module-level docstring.
+#[dreamvm_bif_macro::bif(module = "io", name = "setopts", arity = 2, cost = 1)]
+pub fn bif_io_setopts_2(_io: Term, _opts: Term) -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"ok").expect("ok is valid atom"),
+    ))
+}
+
+/// `io:setopts/1` -- configure the default io-server's options.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `setopts/1`. Same rationale as
+/// `io:setopts/2`.
+#[dreamvm_bif_macro::bif(module = "io", name = "setopts", arity = 1, cost = 1)]
+pub fn bif_io_setopts_1(_opts: Term) -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"ok").expect("ok is valid atom"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

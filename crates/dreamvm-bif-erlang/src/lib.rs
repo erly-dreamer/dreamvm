@@ -53,6 +53,7 @@ pub mod process;
 pub(crate) mod stdlib;
 mod term_to_binary;
 mod type_tests;
+mod unicode;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
 pub use process::{
