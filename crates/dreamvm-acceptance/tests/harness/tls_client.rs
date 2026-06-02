@@ -31,7 +31,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistTlsConfig};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 /// Dial `peer_node` (an EPMD-registered daemon) as a real DREAM TLS initiator,
 /// over mutual TLS configured against the shared CA. Returns `true` if the full
@@ -169,5 +171,458 @@ pub async fn https_connect(
     match tokio::time::timeout(Duration::from_secs(5), attempt).await {
         Ok(res) => res,
         Err(_) => Err("timed out connecting to HTTPS port".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 + WebSocket over the established TLS stream
+// ---------------------------------------------------------------------------
+//
+// The G1b assertions need to drive HTTP requests and WebSocket frames against
+// the daemon's bound Phoenix endpoint. We hand-roll the protocol bits rather
+// than pulling in a heavyweight HTTP client crate: the surface we need is
+// tiny (GET /, WS upgrade, send + receive a handful of frames), the harness
+// already speaks rustls, and a one-file implementation keeps the dependency
+// graph honest. See bandit + thousand_island for the server side.
+
+/// A minimal HTTP response: status code + headers + body bytes.
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn body_string(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Open a TLS connection to `127.0.0.1:port` with the cluster's CA / client
+/// cert+key. Returns the established stream the caller drives further.
+pub async fn open_tls(
+    port: u16,
+    ca_pem: &Path,
+    client_cert: &Path,
+    client_key: &Path,
+) -> Result<TlsStream<tokio::net::TcpStream>, String> {
+    let Some(config) = https_client_config(ca_pem, client_cert, client_key) else {
+        return Err("could not build TLS client config".to_string());
+    };
+    let connector = TlsConnector::from(config);
+    let server_name =
+        ServerName::try_from("localhost").map_err(|e| format!("bad server name: {e}"))?;
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("tcp connect: {e}"))?;
+    connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("tls handshake: {e}"))
+}
+
+/// Issue `GET path HTTP/1.1` over an established TLS stream and return the
+/// response (status + headers + body). Closes the connection after read --
+/// fine for the G1b probes which open a fresh stream per request.
+pub async fn https_get(
+    port: u16,
+    path: &str,
+    ca_pem: &Path,
+    client_cert: &Path,
+    client_key: &Path,
+) -> Result<HttpResponse, String> {
+    let attempt = async {
+        let mut stream = open_tls(port, ca_pem, client_cert, client_key).await?;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             User-Agent: dreamvm-acceptance/0.1\r\n\
+             Accept: */*\r\n\
+             Connection: close\r\n\
+             \r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| format!("write request: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("flush request: {e}"))?;
+        let mut buf = Vec::with_capacity(8192);
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("read response: {e}"))?;
+        parse_http_response(&buf)
+    };
+    match tokio::time::timeout(Duration::from_secs(10), attempt).await {
+        Ok(res) => res,
+        Err(_) => Err("timed out issuing HTTPS GET".to_string()),
+    }
+}
+
+/// Parse an HTTP/1.1 response from a raw byte buffer. Handles
+/// `Content-Length` framing and `Transfer-Encoding: chunked`; if neither
+/// header is present, assumes the body is everything after `\r\n\r\n` (the
+/// `Connection: close` request we issue makes this safe).
+fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
+    let header_end = find_subslice(buf, b"\r\n\r\n")
+        .ok_or_else(|| "no header terminator (\\r\\n\\r\\n) in response".to_string())?;
+    let header_bytes = &buf[..header_end];
+    let body_start = header_end + 4;
+    let header_str =
+        std::str::from_utf8(header_bytes).map_err(|e| format!("non-utf8 headers: {e}"))?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| "empty response".to_string())?;
+    let mut parts = status_line.splitn(3, ' ');
+    let _version = parts.next().ok_or_else(|| "no HTTP version".to_string())?;
+    let status_str = parts.next().ok_or_else(|| "no status code".to_string())?;
+    let status: u16 = status_str
+        .parse()
+        .map_err(|e| format!("bad status {status_str}: {e}"))?;
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+
+    // Body framing: prefer Content-Length, then Transfer-Encoding: chunked,
+    // then read-to-close. The harness always sends `Connection: close` so the
+    // server may pick read-to-close, which is fine here.
+    let chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("Transfer-Encoding") && v.eq_ignore_ascii_case("chunked")
+    });
+    let content_len: Option<usize> = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .and_then(|(_, v)| v.parse().ok());
+
+    let body_buf = &buf[body_start..];
+    let body = if chunked {
+        dechunk(body_buf)?
+    } else if let Some(len) = content_len {
+        let take = len.min(body_buf.len());
+        body_buf[..take].to_vec()
+    } else {
+        body_buf.to_vec()
+    };
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Decode an HTTP/1.1 chunked body. Stops at the 0-sized terminator.
+fn dechunk(buf: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(buf.len());
+    let mut pos = 0;
+    while pos < buf.len() {
+        // Read the size line up to \r\n.
+        let line_end = find_subslice(&buf[pos..], b"\r\n")
+            .ok_or_else(|| "chunked: missing size CRLF".to_string())?;
+        let size_str = std::str::from_utf8(&buf[pos..pos + line_end])
+            .map_err(|e| format!("chunked: bad size utf8: {e}"))?;
+        // Drop any chunk extension after `;`.
+        let size_str = size_str.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|e| format!("chunked: bad size {size_str}: {e}"))?;
+        pos += line_end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > buf.len() {
+            return Err("chunked: truncated chunk body".to_string());
+        }
+        out.extend_from_slice(&buf[pos..pos + size]);
+        pos += size;
+        if pos + 2 > buf.len() || &buf[pos..pos + 2] != b"\r\n" {
+            return Err("chunked: missing trailing CRLF".to_string());
+        }
+        pos += 2;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket (RFC 6455) over TLS
+// ---------------------------------------------------------------------------
+
+/// A WebSocket frame opcode (text/binary/close/ping/pong + continuation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsOpcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+impl WsOpcode {
+    fn from_byte(b: u8) -> Option<Self> {
+        match b & 0x0F {
+            0x0 => Some(Self::Continuation),
+            0x1 => Some(Self::Text),
+            0x2 => Some(Self::Binary),
+            0x8 => Some(Self::Close),
+            0x9 => Some(Self::Ping),
+            0xA => Some(Self::Pong),
+            _ => None,
+        }
+    }
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Continuation => 0x0,
+            Self::Text => 0x1,
+            Self::Binary => 0x2,
+            Self::Close => 0x8,
+            Self::Ping => 0x9,
+            Self::Pong => 0xA,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WsFrame {
+    pub opcode: WsOpcode,
+    pub payload: Vec<u8>,
+}
+
+impl WsFrame {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.payload).into_owned()
+    }
+}
+
+/// An open WebSocket over TLS. The harness owns the stream and exposes
+/// send_text / read_frame so the LiveView protocol can be driven directly.
+pub struct WsClient {
+    stream: TlsStream<tokio::net::TcpStream>,
+}
+
+impl WsClient {
+    /// Send a TEXT frame with the given payload. Client frames are masked
+    /// per RFC 6455 (a fixed mask is fine for the harness).
+    pub async fn send_text(&mut self, payload: &str) -> Result<(), String> {
+        self.send_frame(WsOpcode::Text, payload.as_bytes()).await
+    }
+
+    pub async fn send_frame(&mut self, opcode: WsOpcode, payload: &[u8]) -> Result<(), String> {
+        let mut header: Vec<u8> = Vec::with_capacity(14);
+        header.push(0x80 | opcode.to_byte()); // FIN + opcode
+        let mask_bit = 0x80;
+        let len = payload.len();
+        if len < 126 {
+            header.push(mask_bit | len as u8);
+        } else if len <= u16::MAX as usize {
+            header.push(mask_bit | 126);
+            header.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            header.push(mask_bit | 127);
+            header.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        // Static mask: the value does not matter as long as it XORs both ways.
+        let mask: [u8; 4] = [0xA5, 0x5A, 0x3C, 0xC3];
+        header.extend_from_slice(&mask);
+        self.stream
+            .write_all(&header)
+            .await
+            .map_err(|e| format!("ws write header: {e}"))?;
+        let masked: Vec<u8> = payload
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i & 3])
+            .collect();
+        self.stream
+            .write_all(&masked)
+            .await
+            .map_err(|e| format!("ws write payload: {e}"))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| format!("ws flush: {e}"))?;
+        Ok(())
+    }
+
+    /// Read one frame. Auto-responds to PING with PONG (so the server's
+    /// keepalive does not disrupt a long wait).
+    pub async fn read_frame(&mut self, timeout: Duration) -> Result<WsFrame, String> {
+        let attempt = async {
+            loop {
+                let frame = self.read_frame_raw().await?;
+                if frame.opcode == WsOpcode::Ping {
+                    self.send_frame(WsOpcode::Pong, &frame.payload).await?;
+                    continue;
+                }
+                return Ok::<WsFrame, String>(frame);
+            }
+        };
+        match tokio::time::timeout(timeout, attempt).await {
+            Ok(res) => res,
+            Err(_) => Err("timed out waiting for WS frame".to_string()),
+        }
+    }
+
+    async fn read_frame_raw(&mut self) -> Result<WsFrame, String> {
+        let mut hdr = [0u8; 2];
+        self.stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| format!("ws read header: {e}"))?;
+        let _fin = hdr[0] & 0x80 != 0;
+        let opcode = WsOpcode::from_byte(hdr[0])
+            .ok_or_else(|| format!("ws unknown opcode {:#x}", hdr[0]))?;
+        let masked = hdr[1] & 0x80 != 0;
+        let mut len = (hdr[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            self.stream
+                .read_exact(&mut ext)
+                .await
+                .map_err(|e| format!("ws read len16: {e}"))?;
+            len = u16::from_be_bytes(ext) as usize;
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            self.stream
+                .read_exact(&mut ext)
+                .await
+                .map_err(|e| format!("ws read len64: {e}"))?;
+            len = u64::from_be_bytes(ext) as usize;
+        }
+        let mask: Option<[u8; 4]> = if masked {
+            let mut m = [0u8; 4];
+            self.stream
+                .read_exact(&mut m)
+                .await
+                .map_err(|e| format!("ws read mask: {e}"))?;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            self.stream
+                .read_exact(&mut payload)
+                .await
+                .map_err(|e| format!("ws read payload: {e}"))?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i & 3];
+                }
+            }
+        }
+        Ok(WsFrame { opcode, payload })
+    }
+
+    pub async fn close(&mut self) -> Result<(), String> {
+        let _ = self.send_frame(WsOpcode::Close, &[]).await;
+        let _ = self.stream.shutdown().await;
+        Ok(())
+    }
+}
+
+/// Perform an HTTP/1.1 -> WebSocket upgrade against `path` on the given
+/// port. Returns the established WS client on a 101 response.
+///
+/// `query` is appended raw (without a leading `?`); pass `""` if none.
+pub async fn ws_connect(
+    port: u16,
+    path: &str,
+    query: &str,
+    ca_pem: &Path,
+    client_cert: &Path,
+    client_key: &Path,
+) -> Result<WsClient, String> {
+    let attempt = async {
+        let mut stream = open_tls(port, ca_pem, client_cert, client_key).await?;
+        // A static base64-encoded 16-byte client nonce (RFC 6455 §4.1).
+        // The server's `Sec-WebSocket-Accept` is the SHA1 of this + magic,
+        // base64-encoded; we don't validate it here -- a 101 is sufficient.
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let request_path = if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{query}")
+        };
+        let request = format!(
+            "GET {request_path} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: phoenix\r\n\
+             User-Agent: dreamvm-acceptance/0.1\r\n\
+             \r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| format!("ws upgrade write: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("ws upgrade flush: {e}"))?;
+
+        // Read the response headers (up to and including \r\n\r\n).
+        let header_end = read_until_double_crlf(&mut stream).await?;
+        let header_str = std::str::from_utf8(&header_end)
+            .map_err(|e| format!("ws upgrade non-utf8 headers: {e}"))?;
+        let mut lines = header_str.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        if !status_line.contains(" 101 ") {
+            return Err(format!(
+                "ws upgrade not accepted: status line {status_line:?}; headers {header_str:?}"
+            ));
+        }
+        Ok::<WsClient, String>(WsClient { stream })
+    };
+    match tokio::time::timeout(Duration::from_secs(10), attempt).await {
+        Ok(res) => res,
+        Err(_) => Err("timed out on WS upgrade".to_string()),
+    }
+}
+
+/// Read from the stream byte-by-byte until `\r\n\r\n` is seen, returning the
+/// bytes up to (and excluding) the terminator. Bounded read so a misbehaving
+/// peer cannot exhaust memory.
+async fn read_until_double_crlf(
+    stream: &mut TlsStream<tokio::net::TcpStream>,
+) -> Result<Vec<u8>, String> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    loop {
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(|e| format!("ws upgrade header read: {e}"))?;
+        buf.push(byte[0]);
+        if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+            buf.truncate(buf.len() - 4);
+            return Ok(buf);
+        }
+        if buf.len() > 16 * 1024 {
+            return Err("ws upgrade headers too large".to_string());
+        }
     }
 }

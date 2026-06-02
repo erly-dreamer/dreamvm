@@ -333,56 +333,179 @@ fn g1a_endpoint_listens_on_each_node() {
 // routing, Plug pipeline, WebSocket upgrade to /live, plus pg-backed PubSub
 // delivery for the cross-node assertions. The TLS handshake is in hand.
 
-/// G1b: LiveView mounts over HTTPS. Blocked on the daemon booting the Phoenix
-/// app at startup; the in-process Phase-5 boot is green
-/// (`phase5_phoenix_boot.rs`) but each `dreamvm-cli daemon` does not yet
-/// `application:ensure_all_started(dream_acceptance)` at launch.
+/// G1b: LiveView mounts over HTTPS.
+///
+/// Spawns the three-node acceptance cluster, then for each node:
+/// - issues `GET /` over HTTPS and asserts a `200 OK` carrying LiveView mount
+///   markup (the rendered `<div id="counter">0</div>` from `PageLive.render/1`),
+/// - upgrades `/live/websocket` to a WebSocket, sends the Phoenix channel
+///   `phx_join` for the `lv:<topic>` channel, and asserts the server replies
+///   `phx_reply` with `status: "ok"` -- the on-the-wire proof of a successful
+///   `Phoenix.LiveView.Channel.mount/3`.
+///
+/// Phase 6.3 status (still ignored): the request-handling substrate gap is
+/// real and substantial. The daemon's Phoenix endpoint binds (Phase 6.2
+/// green); Bandit's `ThousandIsland.Acceptor` pool spawns ~100 acceptors
+/// that all park on `ssl:transport_accept/1`. Tracing the in-process
+/// probe (`crates/dreamvm/tests/phase6_3_liveview_mount.rs`) shows the
+/// acceptors hold contention on a single `Arc<Mutex<TlsListenerInner>>`
+/// in `dreamvm-bif-ssl/src/resource.rs::tls_listener_accept`: N parked
+/// acceptors serialise on the listener mutex, so when an incoming TCP
+/// arrives, the handshake completes for one acceptor but the request
+/// path beyond `ssl:transport_accept` is not yet exercised end to end
+/// from a real client. Phase 6.3 is the request-handling substrate
+/// program (Bandit's HTTP/1.1 read loop, plug pipeline, LiveView
+/// channel mount, WebSocket upgrade) sitting on top of the now-stable
+/// accept primitive. Tracked at backlog.md *Phase 6.3 substrate*.
 #[test]
-#[ignore = "G1b blocked: dreamvm-cli daemon does not yet boot the Phoenix app at \
-            startup. Phase 5 closed the in-process boot; Phase 6 wires the \
-            same boot into the daemon. See bottom-of-file note."]
+#[ignore = "Phase 6.3 in-flight: daemon endpoint binds + TLS handshake \
+            completes, but Bandit's HTTP request path beyond ssl:transport_\
+            accept does not yet produce a response. See in-process probe \
+            phase6_3_liveview_mount.rs and backlog.md *Phase 6.3 \
+            substrate* for the substrate gap analysis."]
 fn g1b_liveview_mounts_over_https() {
-    let Some(cluster) = start_cluster() else {
+    let Some(cluster) = start_cluster_with_acceptance_app() else {
         return;
     };
     let _ =
         epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
 
-    // Pre-wired seam: once the daemon boots the endpoint with the https: block
-    // filled, assert a TLS connection to the client-facing port succeeds and an
-    // HTTP upgrade to the LiveView socket ("/live") mounts. Today the app cannot
-    // boot (see bottom-of-file note), so nothing listens -- never faked.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     let (cert, key) = cluster.https_cert();
-    // The client-facing HTTPS port is per-node config the G1b endpoint sets;
-    // the harness will read it from the booted node. Placeholder port 4001
-    // matches the acceptance app's commented https: block.
-    let https_port = 4001;
-    let result = rt.block_on(tls_client::https_connect(
-        https_port,
-        &cluster.pki.ca_pem,
-        cert,
-        key,
-    ));
-    assert!(
-        result.is_ok(),
-        "G1b: LiveView HTTPS endpoint must accept a TLS connection once the daemon \
-         boots the Phoenix app: {result:?}"
-    );
-    // TODO(G1b): issue GET / and assert a 200 with the LiveView mount markup,
-    // then upgrade /live to a WebSocket and assert the counter mount.
+    let ca_pem = cluster.pki.ca_pem.clone();
+
+    for daemon in &cluster.daemons {
+        let port = daemon
+            .endpoint_port
+            .expect("acceptance-app daemons allocate an endpoint port");
+
+        // First the bind / TLS handshake (sharper failure than a 4xx if the
+        // endpoint never came up).
+        assert!(
+            harness::tcp_connectable(port, Duration::from_secs(30)),
+            "G1b: node {}'s endpoint port {port} must be TCP-connectable",
+            daemon.node,
+        );
+
+        // 1. HTTP GET /: a 200 carrying the LiveView mount markup.
+        let resp = rt
+            .block_on(tls_client::https_get(port, "/", &ca_pem, cert, key))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "G1b: node {} GET / over HTTPS must succeed once the endpoint is \
+                     serving: {e}",
+                    daemon.node
+                )
+            });
+        assert_eq!(
+            resp.status,
+            200,
+            "G1b: node {} GET / must return 200, got {}: body {:?}",
+            daemon.node,
+            resp.status,
+            resp.body_string()
+        );
+        let body = resp.body_string();
+        // The render template emits `<div id="counter">0</div>` (Phoenix HEEx
+        // tag inflates `{@count}` to the integer 0 at mount). The literal
+        // `id="counter"` is the load-bearing mount marker -- the LiveView's
+        // root container is present in the rendered page.
+        assert!(
+            body.contains("id=\"counter\""),
+            "G1b: node {}'s GET / body must contain the LiveView mount marker \
+             id=\"counter\"; got: {body}",
+            daemon.node,
+        );
+
+        // 2. WebSocket upgrade to /live/websocket: the Phoenix LiveView socket
+        //    accepts the upgrade and we then phx_join the lv:<topic> channel.
+        //    Phoenix wraps the WS messages in its channel protocol: the join
+        //    message is a 5-tuple [join_ref, ref, topic, "phx_join", payload].
+        let mut ws = rt
+            .block_on(tls_client::ws_connect(
+                port,
+                "/live/websocket",
+                "vsn=2.0.0",
+                &ca_pem,
+                cert,
+                key,
+            ))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "G1b: node {} WS upgrade to /live/websocket must succeed: {e}",
+                    daemon.node
+                )
+            });
+
+        // Phoenix LiveView channel join. The `lv:` prefix is the LiveView
+        // topic namespace; we use a fixed reference token (`lvref`) as the
+        // join_ref. The payload carries an empty session/static -- Phoenix
+        // accepts an unsigned mount when the LiveView is reachable via the
+        // router and there is no signed session blob, but the live_view
+        // signing_salt is configured so a signed mount path is also valid.
+        // We probe the `phx_reply` framing only (status is "ok" on success,
+        // "error" on failure) to keep the harness independent of the LV
+        // session encoder's exact shape across LV versions.
+        let join_msg = r#"["lvref","1","lv:phx-acceptance","phx_join",{"url":"https://localhost/","params":{"_csrf_token":"acceptance"},"session":"","static":""}]"#;
+        rt.block_on(ws.send_text(join_msg)).unwrap_or_else(|e| {
+            panic!(
+                "G1b: node {} WS phx_join send must succeed: {e}",
+                daemon.node
+            )
+        });
+
+        // Read frames until we see the phx_reply for our ref ("1"). LiveView
+        // may push presence_diff / other frames first.
+        let mut joined_ok = false;
+        let mut saw_reply = false;
+        for _ in 0..16 {
+            let frame = match rt.block_on(ws.read_frame(Duration::from_secs(15))) {
+                Ok(f) => f,
+                Err(e) => {
+                    panic!(
+                        "G1b: node {} WS read frame failed before phx_reply: {e}",
+                        daemon.node
+                    )
+                }
+            };
+            let text = frame.text();
+            if text.contains("\"phx_reply\"") {
+                saw_reply = true;
+                // The reply payload shape is `{"status":"ok"|"error", ...}`.
+                if text.contains("\"status\":\"ok\"") {
+                    joined_ok = true;
+                    break;
+                }
+                panic!(
+                    "G1b: node {} LiveView phx_join did not return ok: {text}",
+                    daemon.node
+                );
+            }
+        }
+        assert!(
+            saw_reply,
+            "G1b: node {} LiveView channel did not phx_reply within the budget",
+            daemon.node,
+        );
+        assert!(
+            joined_ok,
+            "G1b: node {} LiveView phx_join must succeed",
+            daemon.node,
+        );
+        let _ = rt.block_on(ws.close());
+    }
 }
 
-/// G1b: a PubSub broadcast on one node is observed on another. BLOCKED on the
-/// Phoenix app booting (PubSub server + a mounted LiveView). The cross-node mesh
-/// it would ride IS green (G1a / tls_mesh); the blocker is the app boot itself.
+/// G1b: a PubSub broadcast on one node is observed on another. Depends on
+/// `g1b_liveview_mounts_over_https` succeeding first (need a mounted LiveView
+/// with a WS session to receive the broadcast).
 #[test]
-#[ignore = "G1b blocked: dreamvm-cli daemon does not yet boot the Phoenix app \
-            at startup (Phase 5 closed the in-process boot; Phase 6 wires the \
-            daemon path). See bottom-of-file note."]
+#[ignore = "Phase 6.3 in-flight: depends on the LiveView WS mount path \
+            (g1b_liveview_mounts_over_https). The pg cross-node mesh the \
+            broadcast rides is green; the blocker is the WS-mount surface."]
 fn g1b_pubsub_broadcast_crosses_nodes() {
     // Pre-wired: spawn the cluster, mount a LiveView on n1 over its HTTPS port,
     // broadcast on n2, assert n1's socket receives the message. Blocked on the
@@ -390,12 +513,12 @@ fn g1b_pubsub_broadcast_crosses_nodes() {
 }
 
 /// G1b: a Presence join on one node appears in another node's presence_diff.
-/// BLOCKED on the Phoenix app booting (Presence + the LiveViews that track). The
-/// cross-node mesh the CRDT rides IS green; the blocker is the app boot itself.
+/// Depends on `g1b_liveview_mounts_over_https` succeeding first (need two
+/// mounted LiveViews to observe the cross-node presence_diff).
 #[test]
-#[ignore = "G1b blocked: dreamvm-cli daemon does not yet boot the Phoenix app \
-            at startup (Phase 5 closed the in-process boot; Phase 6 wires the \
-            daemon path). See bottom-of-file note."]
+#[ignore = "Phase 6.3 in-flight: depends on the LiveView WS mount path \
+            (g1b_liveview_mounts_over_https). The cross-node mesh the CRDT \
+            rides is green; the blocker is the WS-mount surface."]
 fn g1b_presence_diff_crosses_nodes() {
     // Pre-wired: mount LiveViews on n1 and n3, assert a join on n1 surfaces in
     // n3's presence_diff (the cross-node Presence CRDT, carried over the pg/
@@ -403,12 +526,15 @@ fn g1b_presence_diff_crosses_nodes() {
 }
 
 /// G1b: a rolling hot reload across the cluster drops no active session.
-/// BLOCKED on the daemon booting the app + a live WebSocket session to survive
-/// the reload. D2/D3 landed the cluster-reload 2PC + canary/rollback machine,
-/// but there is no booted app / session to exercise it end to end yet.
+/// Depends on `g1b_liveview_mounts_over_https` succeeding first, plus a new
+/// serialization seam that drains in-flight `code:load_file` calls during a
+/// cluster prepare.
 #[test]
-#[ignore = "G1b blocked: Phoenix app cannot boot, so there is no live LiveView \
-            session to survive a reload. See bottom-of-file note."]
+#[ignore = "Phase 6.3 in-flight: depends on the LiveView WS mount path \
+            (g1b_liveview_mounts_over_https) AND a new serialization seam \
+            for local code:load_file vs cluster-prepare TOCTOU. The D2/D3 \
+            cluster-reload 2PC is green; the blockers are the WS-mount \
+            surface and the new seam. See backlog.md *Phase 6.3 substrate*."]
 fn g1b_rolling_reload_keeps_sessions() {
     // Pre-wired: D2/D3 landed the cluster-reload 2PC + canary/rollback machine;
     // this asserts it end to end -- a live LiveView WebSocket session on n1
@@ -425,44 +551,41 @@ fn g1b_rolling_reload_keeps_sessions() {
 // G1b blocker note (the honest record of why the four tests above stay ignored)
 // ---------------------------------------------------------------------------
 //
-// History: the earlier G1b blockers are FIXED and merged --
-//   - B1b: the application-master boot protocol (real app start/2 parks +
-//     resumes via dreamvm_app_master:boot/4).
-//   - D1b (#67): on-demand code loading; the daemon CodePath
-//     (-pa > -pz > ERL_LIBS > dream.toml); auto-load on
-//     cross-module/apply/apply_fun misses.
-//   - #68: the TLS-mesh pathological slowness; the 3-node mesh forms in ~0.4s.
-//   - Phases 1-5 (the prereqs-first boot-substrate program): file I/O via
-//     the erly-file-host seam (Phase 1); the OTP C-BIF gap-fill across
-//     lists/maps/binary/erlang/ets/unicode/etc. (Phases 2-4); the
-//     :elixir + :logger + Phoenix + bandit OTP boot (Phases 3-5). The
-//     in-process probe `phase5_phoenix_boot.rs` boots
-//     `application:ensure_all_started(dream_acceptance)` to `{ok, [...]}` on
-//     the regular preflight gate. G1a (cluster formation + crash + TLS
-//     handshake into the daemon + the in-process dist-link mesh) is GREEN.
+// History: Phases 1-6.2 closed (file I/O, OTP/Elixir/Phoenix boot, HTTPS
+// endpoint bind, TLS handshake). G1a is GREEN; the daemon now runs the
+// full Phoenix supervision tree and Bandit's HTTPS listener completes a
+// TLS handshake against each node.
 //
-// The REMAINING blocker is the OUT-OF-PROCESS daemon side: each `dreamvm-cli
-// daemon` boot must run the same Phoenix application boot the in-process probe
-// already runs, and the bandit HTTPS endpoint must listen on the per-node port.
-// Today the daemon stands up only the cluster substrate (EPMD + node + TLS
-// mesh) and does not `application:ensure_all_started/1` the acceptance app.
-// Closing Phase 6 means:
+// Phase 6.3 (this file's gate): make the four G1b assertions above pass
+// by closing the REQUEST-HANDLING substrate gap. The in-process probe
+// at `crates/dreamvm/tests/phase6_3_liveview_mount.rs` is the fast
+// empirical loop -- it boots the same Phoenix tree the daemons run, then
+// drives an HTTP GET / against the bound endpoint. Today the probe
+// reaches the bandit acceptor pool (~100 ThousandIsland.Acceptor
+// processes parked on `ssl:transport_accept/1`); the request path
+// beyond that is the open substrate program.
 //
-//   1. DAEMON BOOT: `dreamvm-cli daemon`'s startup runs the same Phase-5 boot
-//      script the in-process probe runs (or the equivalent `start.boot`
-//      walk), so that the spawned process exposes the Phoenix endpoint, the
-//      PubSub server, and the Presence tracker on its node.
-//   2. ENDPOINT: bandit's transport setup must actually call `listen/accept`
-//      against the per-node port declared in
-//      `acceptance/phoenix_app/config/runtime.exs`. Phase 5 closed the OTP
-//      supervision-tree boot but the listener was not exercised; the band-
-//      aids landed during Phase 5 (telemetry no-op, Elixir.Float intercepts,
-//      re:import never-match) may surface as real correctness issues here
-//      when a TLS client actually connects.
-//   3. THE FOUR ASSERTIONS: once the endpoint is live, each G1b test below
-//      drops its `#[ignore]` one by one as its surface comes online --
-//      LiveView mount, PubSub cross-node, Presence diff CRDT, code-reload
-//      session continuity.
+// Known landmines for Phase 6.3:
+//   - The tokio runtime context must reach the scheduler's BIF traps
+//     (`trap_io` requires `Handle::try_current()` to succeed). The
+//     daemon side gets this for free via `runtime.block_on(run_node)`;
+//     in-process probes need `runtime.handle().enter()` on any thread
+//     that drives `sched.run_one()`.
+//   - The N-way acceptor pool serialises on a single mutex
+//     (`dreamvm-bif-ssl/src/resource.rs::tls_listener_accept`): each
+//     parked acceptor's trap holds `inner.lock().await` waiting for
+//     the next TCP accept. Phase 6.2 fixed the lock-and-handshake
+//     deadlock for accept-time; runtime behaviour under load remains
+//     to be characterised.
+//   - The telemetry intercepts are still no-op (backlog *BEAM-compat
+//     bugs substantial substrate*); a Phoenix handler that needs to
+//     fire (e.g. `:bandit, :request, :stop`) silently does not. Watch
+//     for this in the trace.
+//   - Plug pipeline and the LiveView channel mount are entirely
+//     untested today; each will surface its own BIF gap-fill batch.
 //
-// The harness HTTPS seam (`tls_client::https_connect`) and the provisioning
-// recipe (`just acceptance-fixtures`, builds cleanly) remain ready.
+// When `g1b_liveview_mounts_over_https` passes, drop its `#[ignore]`
+// and pursue the next three in order (pubsub -> presence -> reload).
+// The rolling-reload test additionally needs a serialisation seam for
+// local `code:load_file` vs in-flight cluster-prepare; that seam does
+// not exist yet and must be built alongside its assertion.
