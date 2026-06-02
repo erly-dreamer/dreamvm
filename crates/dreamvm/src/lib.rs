@@ -1696,6 +1696,14 @@ mod tests {
             .expect("otp/logger_filters.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("error_logger").unwrap())
             .expect("otp/error_logger.beam must load");
+        // maps.beam: gen_server + supervisor both use maps:fold/3 (now
+        // intercept-dropped, runs through the user-module body via
+        // erts_internal:map_next/3) and maps:foreach/2 (HO intercept still
+        // in place but bound to apply_fun). Preload so callers don't trip
+        // autoload failures in this code-path-free test VM. Any future
+        // intercept drop in the maps:* HO surface is also covered by this.
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("maps").unwrap())
+            .expect("otp/maps.beam must load");
 
         vm
     }
@@ -1721,17 +1729,6 @@ mod tests {
             .expect("g1_supervisor_drv.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("supervisor").unwrap())
             .expect("otp/supervisor.beam must load");
-        // supervisor.beam uses maps:fold/3 (via supervisor:find_child_by_pid)
-        // and maps:foreach/2. With the maps:fold/3 HO intercept the call goes
-        // through DREAM's native BIF and never touches maps.beam; if/when the
-        // intercept is dropped the call falls through to autoload, which
-        // fails in this code-path-free Vm. Preload maps.beam so the
-        // intercept-dropped path is exercised against the real user-module
-        // body. (Without this, dropping the intercept surfaces as
-        // {undef, [{gen_server, terminate, 9, ...}, ...]} on the supervisor's
-        // termination cascade -- a misleading symptom for a missing maps.)
-        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("maps").unwrap())
-            .expect("otp/maps.beam must load");
         vm
     }
 
