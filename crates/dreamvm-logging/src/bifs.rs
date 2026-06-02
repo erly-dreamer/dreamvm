@@ -43,10 +43,8 @@ use dreamvm_term::{Repr, Term};
 use erly_symbols::Atom;
 
 use crate::backend;
-use crate::event::render_report;
 use crate::event::{LogEvent, flatten_meta, render_msg};
-use crate::level::{Level, Threshold};
-use crate::report::{ReportKind, frame};
+use crate::level::Level;
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -158,139 +156,25 @@ pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// error_logger:* legacy SASL shims
+// error_logger:* legacy SASL surface -- DROPPED (option (a) extension).
 // ---------------------------------------------------------------------------
 //
-// These cover the legacy OTP report/msg API used by `gen_server`/`supervisor`
-// crash and progress reports. They do NOT go through the OTP handler chain
-// (they emit directly to `backend::emit`). The full chain path is via
-// `logger.beam` -> `logger_backend` -> `dream_log_handler:log/2` ->
-// `emit_log_event/1`. The legacy shims here are for completeness / backwards
-// compat in non-OTP-path test environments.
-
-fn error_logger_report(kind: ReportKind, report: &Term) -> Term {
-    let level = kind.level();
-    if !backend::allow(level, None) {
-        return atom_ok();
-    }
-    let body = render_report(report);
-    backend::emit(LogEvent::new(level, frame(kind, &body), Vec::new()));
-    atom_ok()
-}
-
-fn error_logger_msg(kind: ReportKind, format: &Term, args: &Term) -> Term {
-    let level = kind.level();
-    if !backend::allow(level, None) {
-        return atom_ok();
-    }
-    let msg = Term(Repr::Tuple(vec![format.clone(), args.clone()]));
-    let body = render_msg(&msg);
-    backend::emit(LogEvent::new(level, frame(kind, &body), Vec::new()));
-    atom_ok()
-}
-
-/// `error_logger:error_report/1`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "error_report", arity = 1, cost = 2)]
-pub fn bif_error_logger_error_report_1(report: Term) -> Result<Term, Exception> {
-    Ok(error_logger_report(ReportKind::Error, &report))
-}
-
-/// `error_logger:error_report/2`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "error_report", arity = 2, cost = 2)]
-pub fn bif_error_logger_error_report_2(_type: Term, report: Term) -> Result<Term, Exception> {
-    Ok(error_logger_report(ReportKind::Error, &report))
-}
-
-/// `error_logger:warning_report/1`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "warning_report", arity = 1, cost = 2)]
-pub fn bif_error_logger_warning_report_1(report: Term) -> Result<Term, Exception> {
-    Ok(error_logger_report(ReportKind::Warning, &report))
-}
-
-/// `error_logger:warning_report/2`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "warning_report", arity = 2, cost = 2)]
-pub fn bif_error_logger_warning_report_2(_type: Term, report: Term) -> Result<Term, Exception> {
-    Ok(error_logger_report(ReportKind::Warning, &report))
-}
-
-/// `error_logger:info_report/1`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "info_report", arity = 1, cost = 2)]
-pub fn bif_error_logger_info_report_1(report: Term) -> Result<Term, Exception> {
-    Ok(error_logger_report(ReportKind::Info, &report))
-}
-
-/// `error_logger:info_report/2`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "info_report", arity = 2, cost = 2)]
-pub fn bif_error_logger_info_report_2(_type: Term, report: Term) -> Result<Term, Exception> {
-    Ok(error_logger_report(ReportKind::Info, &report))
-}
-
-/// `error_logger:error_msg/1`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "error_msg", arity = 1, cost = 2)]
-pub fn bif_error_logger_error_msg_1(format: Term) -> Result<Term, Exception> {
-    Ok(error_logger_msg(ReportKind::Error, &format, &Term::nil()))
-}
-
-/// `error_logger:error_msg/2`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "error_msg", arity = 2, cost = 2)]
-pub fn bif_error_logger_error_msg_2(format: Term, arglist: Term) -> Result<Term, Exception> {
-    Ok(error_logger_msg(ReportKind::Error, &format, &arglist))
-}
-
-/// `error_logger:format/2`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "format", arity = 2, cost = 2)]
-pub fn bif_error_logger_format_2(format: Term, arglist: Term) -> Result<Term, Exception> {
-    Ok(error_logger_msg(ReportKind::Error, &format, &arglist))
-}
-
-/// `error_logger:warning_msg/1`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "warning_msg", arity = 1, cost = 2)]
-pub fn bif_error_logger_warning_msg_1(format: Term) -> Result<Term, Exception> {
-    Ok(error_logger_msg(ReportKind::Warning, &format, &Term::nil()))
-}
-
-/// `error_logger:warning_msg/2`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "warning_msg", arity = 2, cost = 2)]
-pub fn bif_error_logger_warning_msg_2(format: Term, arglist: Term) -> Result<Term, Exception> {
-    Ok(error_logger_msg(ReportKind::Warning, &format, &arglist))
-}
-
-/// `error_logger:info_msg/1`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "info_msg", arity = 1, cost = 2)]
-pub fn bif_error_logger_info_msg_1(format: Term) -> Result<Term, Exception> {
-    Ok(error_logger_msg(ReportKind::Info, &format, &Term::nil()))
-}
-
-/// `error_logger:info_msg/2`.
-#[dreamvm_bif_macro::bif(module = "error_logger", name = "info_msg", arity = 2, cost = 2)]
-pub fn bif_error_logger_info_msg_2(format: Term, arglist: Term) -> Result<Term, Exception> {
-    Ok(error_logger_msg(ReportKind::Info, &format, &arglist))
-}
-
-/// `error_logger:add_report_handler/1`.
-#[dreamvm_bif_macro::bif(
-    module = "error_logger",
-    name = "add_report_handler",
-    arity = 1,
-    cost = 2
-)]
-pub fn bif_error_logger_add_report_handler_1(module: Term) -> Result<Term, Exception> {
-    if let Some(id) = as_atom_str(&module) {
-        backend::register_handler_config(id, Threshold::Level(Level::Info));
-    }
-    Ok(atom_ok())
-}
-
-/// `error_logger:add_report_handler/2`.
-#[dreamvm_bif_macro::bif(
-    module = "error_logger",
-    name = "add_report_handler",
-    arity = 2,
-    cost = 2
-)]
-pub fn bif_error_logger_add_report_handler_2(module: Term, _args: Term) -> Result<Term, Exception> {
-    if let Some(id) = as_atom_str(&module) {
-        backend::register_handler_config(id, Threshold::Level(Level::Info));
-    }
-    Ok(atom_ok())
-}
+// `error_logger.beam`'s body in OTP forwards every legacy entry point to
+// `logger:log/3` with a `#{label => {?MODULE, _}}` metadata frame
+// (`lib/kernel/src/error_logger.erl::error_report` etc.). The native
+// chain-bypassing shims that used to live here emitted directly to
+// `backend::emit` and silently never invoked any user-installed handler.
+//
+// With the logger:* intercepts already dropped (option (a)), and
+// `error_logger.beam` autoloading cleanly in DREAM (proven by the
+// phase3_otp_module_loadability test + the `error_logger` OTP fixture
+// preloaded by `build_gen_server_vm`), letting the user-module body run is
+// the BEAM-faithful path: error_logger calls -> logger:log/3 -> handler
+// chain -> `dream_log_handler` + any user handler. Phoenix's `LoggerJSON`,
+// Elixir's `:logger_std_h`, custom backends now see `gen_server` /
+// `supervisor` crash + progress reports correctly.
+//
+// The pure accessors `get_format_depth/0` and `limit_term/1` stay above:
+// they are not chain-bypassing -- they're called by `proc_lib:crash_report`
+// to depth-limit reported terms before formatting. Native is faster and
+// produces identical output.

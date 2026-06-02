@@ -7,27 +7,26 @@
 //! - `dream_internal:emit_log_event/1` -- the chain-side bridge BIF called by
 //!   `dream_log_handler:log/2`.
 //! - `error_logger:get_format_depth/0`, `error_logger:limit_term/1` -- pure
-//!   accessors needed in non-OTP-path contexts (no `error_logger.beam` on code
-//!   path).
-//! - `error_logger:*_report/{1,2}`, `*_msg/{1,2}`, `format/2`,
-//!   `add_report_handler/{1,2}` -- legacy SASL shims.
+//!   accessors called by `proc_lib:crash_report` to depth-limit report terms
+//!   before formatting. Native is faster and produces identical output.
 //!
-//! All `logger:*` chain-bypassing BIFs (log/2,3,4; macro_log/3,4,5; the 8
-//! level entry points) are removed (option (a)).
+//! All chain-bypassing BIFs are removed:
+//!
+//! - `logger:*` (log/2,3,4; macro_log/3,4,5; the 8 level entry points; handler
+//!   / config management).
+//! - `error_logger:*` legacy SASL shims (`*_report/{1,2}`, `*_msg/{1,2}`,
+//!   `format/2`, `add_report_handler/{1,2}`).
+//!
+//! `error_logger.beam`'s user-module body forwards all of these to
+//! `logger:log/3`, so the full handler chain fires for user-installed
+//! handlers (Phoenix `LoggerJSON`, Elixir `:logger_std_h`, etc.).
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
 use crate::bifs::{
-    bif_dream_internal_emit_log_event_1_inner, bif_error_logger_add_report_handler_1_inner,
-    bif_error_logger_add_report_handler_2_inner, bif_error_logger_error_msg_1_inner,
-    bif_error_logger_error_msg_2_inner, bif_error_logger_error_report_1_inner,
-    bif_error_logger_error_report_2_inner, bif_error_logger_format_2_inner,
-    bif_error_logger_get_format_depth_0_inner, bif_error_logger_info_msg_1_inner,
-    bif_error_logger_info_msg_2_inner, bif_error_logger_info_report_1_inner,
-    bif_error_logger_info_report_2_inner, bif_error_logger_limit_term_1_inner,
-    bif_error_logger_warning_msg_1_inner, bif_error_logger_warning_msg_2_inner,
-    bif_error_logger_warning_report_1_inner, bif_error_logger_warning_report_2_inner,
+    bif_dream_internal_emit_log_event_1_inner, bif_error_logger_get_format_depth_0_inner,
+    bif_error_logger_limit_term_1_inner,
 };
 
 /// The BIF function-pointer type (mirrors `dreamvm-bif-erlang::BifFn`).
@@ -66,81 +65,6 @@ fn shim_el_limit_term_1(args: &[Term]) -> Result<Term, Exception> {
     bif_error_logger_limit_term_1_inner(args[0].clone())
 }
 
-fn shim_el_error_report_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_error_logger_error_report_1_inner(args[0].clone())
-}
-
-fn shim_el_error_report_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_logger_error_report_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_el_warning_report_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_error_logger_warning_report_1_inner(args[0].clone())
-}
-
-fn shim_el_warning_report_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_logger_warning_report_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_el_info_report_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_error_logger_info_report_1_inner(args[0].clone())
-}
-
-fn shim_el_info_report_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_logger_info_report_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_el_error_msg_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_error_logger_error_msg_1_inner(args[0].clone())
-}
-
-fn shim_el_error_msg_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_logger_error_msg_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_el_format_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_logger_format_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_el_warning_msg_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_error_logger_warning_msg_1_inner(args[0].clone())
-}
-
-fn shim_el_warning_msg_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_logger_warning_msg_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_el_info_msg_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_error_logger_info_msg_1_inner(args[0].clone())
-}
-
-fn shim_el_info_msg_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_logger_info_msg_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_el_add_report_handler_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_error_logger_add_report_handler_1_inner(args[0].clone())
-}
-
-fn shim_el_add_report_handler_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_logger_add_report_handler_2_inner(args[0].clone(), args[1].clone())
-}
-
 // ---------------------------------------------------------------------------
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
@@ -174,112 +98,9 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 1,
         func: shim_el_limit_term_1,
     },
-    // --- error_logger: SASL report/msg shims ---
-    BifEntry {
-        module: "error_logger",
-        function: "error_report",
-        arity: 1,
-        cost: 2,
-        func: shim_el_error_report_1,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "error_report",
-        arity: 2,
-        cost: 2,
-        func: shim_el_error_report_2,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "warning_report",
-        arity: 1,
-        cost: 2,
-        func: shim_el_warning_report_1,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "warning_report",
-        arity: 2,
-        cost: 2,
-        func: shim_el_warning_report_2,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "info_report",
-        arity: 1,
-        cost: 2,
-        func: shim_el_info_report_1,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "info_report",
-        arity: 2,
-        cost: 2,
-        func: shim_el_info_report_2,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "error_msg",
-        arity: 1,
-        cost: 2,
-        func: shim_el_error_msg_1,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "error_msg",
-        arity: 2,
-        cost: 2,
-        func: shim_el_error_msg_2,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "format",
-        arity: 2,
-        cost: 2,
-        func: shim_el_format_2,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "warning_msg",
-        arity: 1,
-        cost: 2,
-        func: shim_el_warning_msg_1,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "warning_msg",
-        arity: 2,
-        cost: 2,
-        func: shim_el_warning_msg_2,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "info_msg",
-        arity: 1,
-        cost: 2,
-        func: shim_el_info_msg_1,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "info_msg",
-        arity: 2,
-        cost: 2,
-        func: shim_el_info_msg_2,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "add_report_handler",
-        arity: 1,
-        cost: 2,
-        func: shim_el_add_report_handler_1,
-    },
-    BifEntry {
-        module: "error_logger",
-        function: "add_report_handler",
-        arity: 2,
-        cost: 2,
-        func: shim_el_add_report_handler_2,
-    },
+    // --- error_logger: chain-bypassing SASL shims DROPPED (option (a)
+    // extension; see bifs.rs for the rationale). error_logger.beam's
+    // user-module body forwards everything to logger:log/3.
 ];
 
 #[cfg(test)]

@@ -230,28 +230,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   `ProcessBifCtx` would work); switch to a borrow-keyed lookup
   to skip the allocs. File: `crates/dreamvm-bif-erlang/src/export_registry.rs`.
 
-- **`init_otp_logger_ets` is implicit / non-uniformly called.**
-  Only `Vm::run_scheduled` invokes it
-  (`crates/dreamvm/src/lib.rs:573`). The Phase 4/5/test_helper
-  paths that call `Scheduler::new` directly rely on
-  `logger_server:init/1` populating the ETS table during the
-  `KernelProcess(logger_server)` preamble. Works today by
-  coincidence; brittle. **Fix:** call `init_otp_logger_ets`
-  inside `Scheduler::new`, or expose a single canonical
-  `Scheduler::with_otp_logger` constructor that every consumer
-  uses.
-
-- **`dream_log_handler` registration boilerplate is duplicated**
-  across the daemon (`daemon_cmd.rs::run_node`) and every test
-  that boots `:logger` (`phase4_elixir_boot.rs`,
-  `phase4_user_handler_fires.rs`, `phase5_phoenix_boot.rs`). The
-  preamble is identical: start `logger_server`, suppress the
-  default `logger_std_h`, `logger:add_handler(dream_ring_buffer,
-  dream_log_handler, #{})`. **Fix:** a single helper (e.g.
-  `BootInstruction::PreambleStandardLogger` or a free function
-  `make_logger_preamble() -> Vec<BootInstruction>`) consumed by
-  all four sites.
-
 
 ## Known issues (latent)
 
