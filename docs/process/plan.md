@@ -139,6 +139,21 @@ substrate*.
 
 ## Last completed
 
+**logger option (a) -- drop native BIF intercepts, install dream_log_handler.**
+Drops ~50 `logger:*` / `error_logger:*` chain-bypassing BIFs; `logger.beam`
+now drives the full OTP handler chain. `dream_log_handler.beam` (new Erlang
+fixture) installed at startup via `logger:add_handler/3`; its `log/2` callback
+calls `dream_internal:emit_log_event/1` to feed the ring buffer + tracing bridge.
+Boot scripts add `application:set_env(kernel, logger, [{handler, default,
+undefined}])` before `ensure_all_started(kernel)` to suppress `logger_std_h`
+(which needs `logger_olp` substrate not yet wired). `Scheduler::init_otp_logger_ets`
+seeds the logger ETS table in `run_scheduled` so `logger.beam`'s `log_allowed`
+succeeds in non-`logger_server` contexts (gen_server/supervisor unit tests).
+New substrate gaps fixed: `erlang:display_string/2`, `erlang:function_exported/3`
+now checks loaded-module export registry, undef synthetic-frame top-level args
+list. New test `phase4_user_handler_fires_on_log_call` proves the chain fires.
+Preflight green.
+
 **Phase 6.0 -- daemon auto-start of OTP applications.** Wires the
 Phase 5 in-process boot path into `dreamvm-cli daemon`. Config surface:
 `dream.toml [boot] start_apps = ["dream_acceptance"]`; CLI surface:
