@@ -5326,6 +5326,77 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// Try the `erlang:hibernate/{0,3}` intercepts. Returns `None` when the
+    /// MFA is not a hibernate call; `Some(_)` consumes the call (the caller
+    /// returns the inner `Result` directly).
+    ///
+    /// `op_call_ext` and `op_call_ext_only` both intercept hibernate with
+    /// identical semantics: hibernate's stack-discard makes the tail vs
+    /// non-tail variants behaviourally indistinguishable. Hoisting the
+    /// intercept into one helper keeps the two opcode bodies in sync. See
+    /// the inline comments in [`Self::op_call_ext`] for the OTP-28 semantics.
+    fn try_intercept_hibernate(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang" || func_name != "hibernate" {
+            return None;
+        }
+        match dest_arity {
+            0 => {
+                self.process.x_regs[0] =
+                    Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
+                Some(Ok(DispatchStep::Wait {
+                    resume_ip: self.process.ip + 1,
+                }))
+            }
+            3 => Some(
+                match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
+                    HibernateSetup::Ready {
+                        entry_ip,
+                        module: target_mod,
+                        args,
+                    } => {
+                        do_hibernate3(
+                            self.process,
+                            &mut self.cur_module,
+                            entry_ip,
+                            target_mod,
+                            &args,
+                        );
+                        Ok(DispatchStep::Hibernate {
+                            resume_ip: self.process.ip,
+                            resume_args: args,
+                        })
+                    }
+                    HibernateSetup::Badarg => {
+                        Err(InterpError::Exception(Exception::badarg_no_interner()))
+                    }
+                    HibernateSetup::SystemLimit => {
+                        Err(InterpError::Exception(system_limit_exception()))
+                    }
+                    HibernateSetup::Undef {
+                        module: m,
+                        function: f,
+                        args,
+                    } => {
+                        let args_list = vec_to_list_term(args);
+                        Err(InterpError::Exception(
+                            Exception::undef_with_mfa_no_interner(
+                                Term(Repr::Atom(m)),
+                                Term(Repr::Atom(f)),
+                                args_list,
+                            ),
+                        ))
+                    }
+                },
+            ),
+            _ => None,
+        }
+    }
+
     /// call_ext {arity, dest} -- non-tail external call.
     ///
     /// At v0.1 the only supported external targets are registered BIFs.
@@ -5350,77 +5421,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let func_name: &str = &func_name_owned;
         let dest_arity: u32 = dest.arity;
         let arg_count = *arity as usize;
-        // erlang:hibernate/0 intercept. Since OTP 28.0,
-        // `erlang:hibernate/0` does NOT discard the call stack: "control
-        // resumes normally to the caller" with return value `ok`
-        // (`erts/preloaded/src/erlang.erl` `hibernate/0` doc, since OTP
-        // 28.0). It parks the self.process awaiting a message and GC-shrinks
-        // the heap; on wake it resumes at the instruction after the call.
-        // DREAM's resume-at-ip+1 is therefore the FAITHFUL /0 contract,
-        // not a fixture-shaped hack: it resumes the caller regardless of
-        // what follows the call. We set X[0] = `ok` so the caller reads
-        // the documented return value (gen_server's `loop_hibernate`
-        // tail-`receive`s and ignores it, but a direct caller would
-        // observe a stale X[0] otherwise). The heap-shrink is a
-        // scheduler concern (it GCs at slot boundaries); /0 does not need
-        // the full-sweep stack-discard path that /3 uses.
-        // OTP: `bif.c` `hibernate_0` -> `erts_hibernate`.
-        if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
-            self.process.x_regs[0] =
-                Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
-            return Ok(DispatchStep::Wait {
-                resume_ip: self.process.ip + 1,
-            });
-        }
-        // erlang:hibernate/3 intercept (Module, Function, Args). The
-        // faithful BEAM form: discard the call stack, GC-shrink the
-        // heap, become message-driven, and on the next message re-enter
-        // via `apply(Module, Function, Args)` from a collapsed stack.
-        // This is the form `proc_lib:hibernate/3` uses
-        // (`erlang:hibernate(proc_lib, wake_up, [M, F, A])`), which
-        // gen_server's `{ok, State, hibernate}` and gen_statem's
-        // hibernate paths route through. OTP: `bif.c` `hibernate_3` ->
-        // `erts_hibernate` (`beam_common.c`).
-        if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
-            match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
-                HibernateSetup::Ready {
-                    entry_ip,
-                    module: target_mod,
-                    args,
-                } => {
-                    do_hibernate3(
-                        self.process,
-                        &mut self.cur_module,
-                        entry_ip,
-                        target_mod,
-                        &args,
-                    );
-                    return Ok(DispatchStep::Hibernate {
-                        resume_ip: self.process.ip,
-                        resume_args: args,
-                    });
-                }
-                HibernateSetup::Badarg => {
-                    return Err(InterpError::Exception(Exception::badarg_no_interner()));
-                }
-                HibernateSetup::SystemLimit => {
-                    return Err(InterpError::Exception(system_limit_exception()));
-                }
-                HibernateSetup::Undef {
-                    module: m,
-                    function: f,
-                    args,
-                } => {
-                    let args_list = vec_to_list_term(args);
-                    return Err(InterpError::Exception(
-                        Exception::undef_with_mfa_no_interner(
-                            Term(Repr::Atom(m)),
-                            Term(Repr::Atom(f)),
-                            args_list,
-                        ),
-                    ));
-                }
-            }
+        // erlang:hibernate/{0,3} intercepts. OTP 28: /0 resumes normally to
+        // the caller with `ok` (parks awaiting a message, GC-shrinks the
+        // heap, resumes at ip+1); /3 discards the call stack and re-enters
+        // via apply(M,F,A) on next message. Shared with op_call_ext_only's
+        // tail-call path (stack discard makes them behaviourally identical).
+        // OTP: `bif.c` `hibernate_0` / `hibernate_3` -> `erts_hibernate`.
+        if let Some(res) = self.try_intercept_hibernate(module_name, func_name, dest.arity) {
+            return res;
         }
         // Pdict intercept: erlang:get/0, erlang:get/1, erlang:put/2,
         // erlang:erase/0, erlang:erase/1, erlang:get_keys/0,
@@ -6459,58 +6467,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let func_name: &str = &func_name_owned;
         let dest_arity: u32 = dest.arity;
         let arg_count = *arity as usize;
-        // erlang:hibernate/0 intercept (tail-call form). See the
-        // CallExt arm: OTP-28 /0 resumes normally to the caller with
-        // `ok`; park on receive at ip+1.
-        if module_name == "erlang" && func_name == "hibernate" && dest.arity == 0 {
-            self.process.x_regs[0] =
-                Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"));
-            return Ok(DispatchStep::Wait {
-                resume_ip: self.process.ip + 1,
-            });
-        }
-        // erlang:hibernate/3 intercept (tail-call form). The stack
-        // discard makes tail vs non-tail identical: see the CallExt arm.
-        if module_name == "erlang" && func_name == "hibernate" && dest.arity == 3 {
-            match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
-                HibernateSetup::Ready {
-                    entry_ip,
-                    module: target_mod,
-                    args,
-                } => {
-                    do_hibernate3(
-                        self.process,
-                        &mut self.cur_module,
-                        entry_ip,
-                        target_mod,
-                        &args,
-                    );
-                    return Ok(DispatchStep::Hibernate {
-                        resume_ip: self.process.ip,
-                        resume_args: args,
-                    });
-                }
-                HibernateSetup::Badarg => {
-                    return Err(InterpError::Exception(Exception::badarg_no_interner()));
-                }
-                HibernateSetup::SystemLimit => {
-                    return Err(InterpError::Exception(system_limit_exception()));
-                }
-                HibernateSetup::Undef {
-                    module: m,
-                    function: f,
-                    args,
-                } => {
-                    let args_list = vec_to_list_term(args);
-                    return Err(InterpError::Exception(
-                        Exception::undef_with_mfa_no_interner(
-                            Term(Repr::Atom(m)),
-                            Term(Repr::Atom(f)),
-                            args_list,
-                        ),
-                    ));
-                }
-            }
+        // erlang:hibernate/{0,3} intercepts (tail-call form). Hibernate's
+        // stack-discard makes tail vs non-tail behaviourally identical;
+        // the helper is shared with op_call_ext.
+        if let Some(res) = self.try_intercept_hibernate(module_name, func_name, dest.arity) {
+            return res;
         }
         // Pdict intercept (tail-call path): same as CallExt but acts
         // as a tail call (pop call stack / return if empty).
