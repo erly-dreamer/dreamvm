@@ -99,6 +99,15 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // precedence over the loaded body until they are removed in favour of
     // the real `rand` implementation.
     ("rand", Expect::Ok),
+    // `error_logger.beam` -- proc_lib:crash_report calls
+    // `error_logger:limit_term/1` (via `get_format_depth/0`) when a
+    // supervised child crashes. The macro_log option-(a) spike (commit
+    // `1c52e2f`, reverted) surfaced this as `undef` -- which would
+    // indicate either an autoload-path issue or
+    // `autoload_already_failed` cache poisoning. Pin loadability here
+    // so a regression is caught loudly; the dispatch-time undef
+    // (separately reproduced or not) is a different layer.
+    ("error_logger", Expect::Ok),
 ];
 
 #[derive(Debug, Clone, Copy)]

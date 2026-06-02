@@ -1667,6 +1667,16 @@ mod tests {
             .expect("otp/logger.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("logger_config").unwrap())
             .expect("otp/logger_config.beam must load");
+        // proc_lib:crash_report calls error_logger:limit_term/1 during
+        // supervisor restart storms. The macro_log intercepts currently
+        // short-circuit the path that reaches it, but preloading
+        // error_logger here makes the test VM equivalent to a real
+        // production VM with a code path (where error_logger.beam is
+        // autoloaded on first dispatch) -- so the future macro_log
+        // option-(a) work (drop intercepts; let the OTP handler chain
+        // run) won't regress these tests for VM-setup reasons.
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("error_logger").unwrap())
+            .expect("otp/error_logger.beam must load");
 
         vm
     }

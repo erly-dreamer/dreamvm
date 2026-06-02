@@ -43,15 +43,14 @@ Each is a "OTP returns X, DREAM returns Y" gap. A reasonable
 `.beam` file from real OTP code would observe the divergence.
 Bounded = single chunk of work, no substrate prerequisites.
 
-- **`error_logger:limit_term/1` autoload failure.** The macro_log
-  spike (this session, commit `1c52e2f`, reverted) showed
-  `error_logger:limit_term/1` reported `undef` with empty stack
-  during a supervisor crash, while `proc_lib` frames in the same
-  trace showed proc_lib loaded successfully. Either `error_logger.
-  beam` failed to autoload (path coverage issue) or DREAM has an
-  `autoload_already_failed` cache that's poisoning the retry on
-  this specific module. Investigate before re-attempting the
-  macro_log handler-chain fix.
+(intentionally empty -- as of this session, all bounded BEAM-compat
+bugs landed (math:erf/erfc, rand:*, nodes/2, spawn_opt fun_arity,
+process_info/link/monitor/unlink/exit Exiting gating, io:setopts,
+float family, binary_to_integer, init:get_argument, Term::Cons Drop)
+or rolled into substantial substrate (macro_log handler chain
+investigation revealed it's a design choice, not a substrate gap --
+see *substantial substrate* below). Re-run `cargo xtask
+bif-gap-sweep` to surface the next batch.)
 
 ## BEAM-compat bugs (substantial substrate)
 
@@ -128,14 +127,23 @@ scope-doc updates.
   chain.** DREAM's BIFs emit to `backend::emit` and return ok;
   Phoenix's `LoggerJSON.Formatters.Basic`, Elixir's
   `:logger_std_h`, etc. silently never fire. **Fix:** either
-  (a) drop the BIFs and let `logger.beam` body run (the
-  in-session spike at commit `1c52e2f` showed this needs
-  `proc_lib:crash_report` + `error_logger:limit_term/1` to
-  work, which itself surfaces an autoload bug -- see
-  *bounded* list above), or (c) replicate the filter/handler
-  chain inside `do_log` so DREAM's BIF is observably
-  equivalent. (a) is the right end state; (c) is the bridge
-  until proc_lib + error_logger substrate lands.
+  (a) drop the BIFs and let `logger.beam` body run, or
+  (c) replicate the filter/handler chain inside `do_log` so
+  DREAM's BIF is observably equivalent. **Pre-investigation done
+  this session** (was the `error_logger:limit_term/1` autoload
+  failure entry): the macro_log spike (commit `1c52e2f`, reverted)
+  was *not* an autoload bug -- `error_logger.beam` LOADS cleanly
+  (pinned by `phase3_otp_module_loadability` test). The
+  spike-failing supervisor tests used `build_gen_server_vm` which
+  doesn't configure a code path, so when `proc_lib:crash_report`
+  called `error_logger:limit_term/1` autoload signalled but the
+  scheduler had nowhere to load from -- `autoload_already_failed`
+  hint set, retry undef'd. Fixed in `build_gen_server_vm` by
+  preloading `error_logger.beam` (same pattern as the other OTP
+  modules). Production (Phoenix boot) already has a code path so
+  autoload would just work. **Net:** (a) is the right end state;
+  the prerequisite work is just deciding between (a) and (c) at
+  the design level -- there's no longer a substrate gap blocking.
 
 - **`re:import/1` returns a never-matching `mp()`.** Elixir
   regex literals compiled with OTP 27 embed as
