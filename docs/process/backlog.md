@@ -665,13 +665,13 @@ iter 11; it unblocks it. Subsequent iterations name the next gap.
   `erl_scan` / `erl_parse` leg is Phase 3's surface and will surface as
   iteration N when the loop reaches it.
 
-- **`prim_file:set_cwd/1` has no body-level test.** The dispatch wiring
-  + path extraction are covered by the other tests; the actual
-  `std::fs` call is not, because `set_cwd` mutates global process state
-  and would race with parallel test execution. Acceptable at v0.5 (the
-  body is a one-line `std::env::set_current_dir` + `io_error_to_posix`
-  mapping -- both exercised elsewhere); revisit if a real consumer
-  surfaces.
+- **DONE -- `prim_file:set_cwd/1` body coverage.** Two state-free tests
+  added: `prim_file_set_cwd_returns_error_for_nonexistent_dir`
+  (covers the io-error -> posix mapping) and
+  `prim_file_set_cwd_returns_badarg_for_non_path_input` (tuple input
+  via the `extract_path` guard). The successful-call path remains
+  covered indirectly by `prim_file_get_cwd_returns_ok_charlist`;
+  mutating the cwd in a test would race with parallel execution.
 
 ### Phase 7 quality tail (decided; not on the critical path)
 

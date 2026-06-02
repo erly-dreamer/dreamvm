@@ -424,12 +424,41 @@ fn prim_file_get_cwd_returns_ok_charlist() {
     assert!(matches!(outer[1].0, Repr::Cons(_)));
 }
 
-// `set_cwd` mutates global process state, which would race with parallel test
-// execution. The path-shape coverage is implicit: any cargo test run that
-// reaches `prim_file_set_cwd` triggers the same `extract_path` validation
-// covered by the read_file shape tests above. The successful-call path is
-// covered indirectly by `prim_file_get_cwd_returns_ok_charlist` (the cwd
-// always exists for the daemon).
+// `set_cwd` mutates global process state, so the successful-call path
+// is verified indirectly by `prim_file_get_cwd_returns_ok_charlist`
+// (the cwd always exists for the daemon). The failure paths below
+// exercise the body without mutating state.
+
+#[test]
+fn prim_file_set_cwd_returns_error_for_nonexistent_dir() {
+    // Pointing at a path the OS will refuse exercises the io-error
+    // -> posix mapping without mutating the real cwd.
+    let bif = lookup("prim_file", "set_cwd", 1);
+    let arg = binary_term(b"/this/path/should/not/exist/at/all/ever");
+    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected error tuple, got {reply:?}");
+    };
+    assert_eq!(outer.len(), 2);
+    assert_eq!(outer[0], atom_term("error"));
+    // The exact errno (enoent / enotdir) depends on which segment of the
+    // missing path the OS rejected; both are documented in
+    // `io_error_to_posix`'s mapping. Assert it's a posix atom rather
+    // than pinning to one specific value.
+    assert!(matches!(outer[1].0, Repr::Atom(_)));
+}
+
+#[test]
+fn prim_file_set_cwd_returns_badarg_for_non_path_input() {
+    // A tuple is not a valid path shape per `extract_path` /
+    // OTP `prim_file:encode_path/1` -- raises badarg before any
+    // syscall. Covers the body-frame guard.
+    let bif = lookup("prim_file", "set_cwd", 1);
+    let arg = tuple([atom_term("not"), atom_term("a"), atom_term("path")]);
+    let result = (bif.func)(&[arg]);
+    assert!(result.is_err(), "expected badarg, got {result:?}");
+}
 
 // ---------------------------------------------------------------------------
 // erl_prim_loader:read_file/1
