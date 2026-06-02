@@ -828,17 +828,16 @@ Carried from plan.md; off the v0.5 boot critical path.
   the observer, and the new child fails the same way -- 10k+ pids/sec,
   25+ GiB consumed before the BootExecutor returns the error. The
   iter-49 fix (`process_flag(monitor_nodes, _) -> integer`) closed the
-  specific instance.
-  Other BIFs with the same return-type-shape risk live in the
-  *Known bugs (latent)* iter-46/iter-49 stub list (`async_dist`,
-  `sensitive`, `system_flag(system_logger)`, `nodes/2` InfoMap,
-  `rand:seed/2`, `rand:uniform/1`). Each lies on read-back and could
-  trip a guard in a future caller. Mitigation surface:
-  `phase3_otp_boot.rs` / `phase4_elixir_boot.rs` could grow a
-  spawn-rate watchdog (fail with "spawn-loop suspected at pid=N" once
-  the table grows past, say, 1000 pids in a single boot script) so
-  this class of bug aborts fast instead of OOM-ing the host. Iter
-  budget: one short helper in the BootExecutor + the probe wiring.
+  specific instance. Mitigation: the BootExecutor's `SpawnLoop`
+  watchdog (cap 1000 live processes, sampled every 64 slots) catches
+  any future regression in this class before the host OOMs;
+  `BootExecError::SpawnLoopSuspected` names the count, cap, and this
+  backlog entry. Other BIFs with the same return-type-shape risk
+  remain in the *Known bugs (latent)* iter-46/iter-49 stub list
+  (`async_dist`, `sensitive`, `system_flag(system_logger)`, `nodes/2`
+  InfoMap, `rand:seed/2`); each lies on read-back and could trip a
+  guard in a future caller, but the watchdog now bounds the blast
+  radius.
 
 - **`spawn_opt(F, O)` with `fun_arity != 0` raises `badarg` at the
   parent.** OTP semantics: the spawn succeeds (returns the pid) and
