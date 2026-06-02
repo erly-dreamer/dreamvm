@@ -46,6 +46,7 @@ mod access;
 mod combination;
 mod construction;
 mod dispatch;
+mod erts_internal;
 mod helpers;
 mod higher_order;
 mod iteration;

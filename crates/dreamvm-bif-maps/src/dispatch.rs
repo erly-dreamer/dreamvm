@@ -29,6 +29,7 @@ use crate::construction::{
     maps_from_keys_inner, maps_from_list_inner, maps_is_key_inner, maps_new_inner, maps_size_inner,
     maps_to_list_inner,
 };
+use crate::erts_internal::bif_map_next_inner;
 use crate::higher_order::{
     maps_filter_ho, maps_filtermap_ho, maps_fold_ho, maps_foreach_ho, maps_map_ho,
     maps_update_with_3_ho, maps_update_with_4_ho,
@@ -294,7 +295,26 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 3,
         func: shim_merge,
     },
+    // --- erts_internal iterator protocol ---
+    // Backs maps.beam's iterator/next/to_list and the user-module body of
+    // maps:fold/3. With this BIF in place, the maps:fold/3 HO intercept
+    // can be dropped so the user-module iterator path runs (its
+    // Fun(K, V, Acc) goes through the regular CallFun dispatch path
+    // rather than apply_fun, so funs that park on a receive no longer
+    // trip apply_fun_interp_fault).
+    BifEntry {
+        module: "erts_internal",
+        function: "map_next",
+        arity: 3,
+        cost: 2,
+        func: shim_map_next_3,
+    },
 ];
+
+fn shim_map_next_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_map_next_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
 
 // ---------------------------------------------------------------------------
 // BifTable
@@ -394,9 +414,13 @@ pub struct HoBifEntry {
 
 /// Higher-order `maps:*` BIF registry (v0.4 A4).
 ///
-/// 5 BIFs: `map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2`.
-/// `iterator/1`, `iterator/2`, `next/1` are deferred (require
-/// `erts_internal:map_next` iterator protocol).
+/// 5 BIFs: `map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2`,
+/// plus `update_with/{3,4}`. `erts_internal:map_next/3` is now native
+/// (see [`crate::erts_internal`]) so a future commit can drop the
+/// `fold/3` intercept to let `maps.beam`'s user-module iterator
+/// protocol win -- but the c4/g1d supervisor fixtures regress at the
+/// reduction-budget layer when the intercept is removed today, so the
+/// drop is deferred until that path is profiled.
 pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
     HoBifEntry {
         module: "maps",

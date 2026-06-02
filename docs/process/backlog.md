@@ -148,16 +148,24 @@ scope-doc updates.
   `source` even on the exported-pattern path (smaller -- a
   runtime patch / DREAM-side intercept).
 
-- **`maps:fold/3` dispatches to a HO-BIF intercept that
-  bypasses `maps.beam`'s user-module body.** The other 10
-  `maps:*` HO BIFs were neutralised (kernel boot fine without
-  them); only `maps:fold/3` stays intercepted because the
-  user-module body uses `erts_internal:map_next/3` which DREAM
-  has not implemented. **Fix:** implement the
-  `erts_internal:map_next/3` map iterator protocol in
-  `dreamvm-bif-erlang` + the supporting iterator term in
-  `dreamvm-term`. Then drop the `maps:fold/3` intercept so
-  user-module `maps.beam` wins.
+- **`maps:fold/3` HO intercept is `apply_fun`-bound -- removal
+  blocked on reduction-budget regression.** `erts_internal:map_
+  next/3` is now native (in `dreamvm-bif-maps::erts_internal`), so
+  `maps.beam`'s user-module body of `fold/3` can run through it
+  and invoke `Fun(K, V, Acc)` via the regular `CallFun` dispatch
+  path (no `apply_fun` -- a fun that parks on a receive inside the
+  fold no longer trips `apply_fun_interp_fault`). Dropping the
+  intercept from `HO_BIF_REGISTRY` was tried in the same commit
+  but regressed `c4_supervisor_max_restarts_exceeded` /
+  `g1d_supervisor_restart_end_to_end`: the supervisor's restart
+  loop times out (`restart_timeout`). The reduction-budget cost of
+  the `maps.beam` -> `next/1` -> `erts_internal:map_next/3`
+  iteration vs the direct HO-BIF intercept is the suspected
+  cause. **Fix:** profile the maps.beam fold path under the
+  supervisor scenario and either bump the reduction budget the
+  intercept-dropped path needs or keep the intercept and accept
+  the apply_fun-park limitation as documented elsewhere
+  (`apply_fun trap+resume` entry above).
 
 ## Performance gaps (wait for profile / Z4 budget miss)
 
