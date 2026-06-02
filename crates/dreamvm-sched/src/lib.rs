@@ -1286,20 +1286,24 @@ impl Scheduler {
                 //   error to the trace stream so a
                 //   `DREAMVM_TRACE_DISPATCH=1` run surfaces "load failed:
                 //   UnknownBif erlang:band/2" directly.
+                dreamvm_interp::trace_autoload_entry(module.atom().as_str());
                 let load = self.ensure_module_loaded(&module);
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                     task.interp.ip = resume_ip;
                     match load {
                         Ok(true) => {
                             // Loaded (or already present): clear any stale hint.
+                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
                             task.interp.failed_autoload = None;
                         }
                         Ok(false) => {
                             // NoFile: OTP-compat undef. Silent.
+                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "nofile");
                             task.interp.failed_autoload = Some(module);
                         }
                         Err(detail) => {
                             // Real load failure: surface for debuggability.
+                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "error");
                             dreamvm_interp::trace_autoload_error(module.atom().as_str(), &detail);
                             task.interp.failed_autoload = Some(module);
                         }
