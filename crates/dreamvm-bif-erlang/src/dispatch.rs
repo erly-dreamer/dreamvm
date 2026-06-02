@@ -26,6 +26,12 @@ use crate::arith::{
     ARITH_COST, bif_abs_inner, bif_add_inner, bif_ceil_inner, bif_div_inner, bif_floor_inner,
     bif_mul_inner, bif_neg_inner, bif_rem_inner, bif_round_inner, bif_sub_inner, bif_trunc_inner,
 };
+use crate::binary_mod::{
+    BINARY_COST, bif_binary_bin_to_list_1_inner, bif_binary_copy_1_inner, bif_binary_copy_2_inner,
+    bif_binary_match_2_inner, bif_binary_match_3_inner, bif_binary_matches_2_inner,
+    bif_binary_matches_3_inner, bif_binary_part_mod_2_inner, bif_binary_part_mod_3_inner,
+    bif_binary_split_2_inner, bif_binary_split_3_inner,
+};
 use crate::bitwise::{
     BITWISE_COST, bif_band_inner, bif_bnot_inner, bif_bor_inner, bif_bsl_inner, bif_bsr_inner,
     bif_bxor_inner,
@@ -844,6 +850,63 @@ fn shim_atom_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_erts_internal_list_to_integer(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_erts_internal_list_to_integer_inner(args[0].clone(), args[1].clone())
+}
+
+// --- binary:* (Phase 5 iter 1) --------------------------------------------
+
+fn shim_binary_mod_split_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_split_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_binary_mod_split_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_binary_split_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_binary_mod_match_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_match_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_binary_mod_match_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_binary_match_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_binary_mod_matches_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_matches_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_binary_mod_matches_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_binary_matches_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_binary_mod_copy_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_binary_copy_1_inner(args[0].clone())
+}
+
+fn shim_binary_mod_copy_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_copy_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_binary_mod_bin_to_list_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_binary_bin_to_list_1_inner(args[0].clone())
+}
+
+fn shim_binary_mod_part_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_part_mod_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_binary_mod_part_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_binary_part_mod_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
 }
 
 // --- re:compile / re:run / re:inspect -------------------------------------
@@ -1946,6 +2009,84 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: STDLIB_COST,
         func: shim_erts_internal_list_to_integer,
+    },
+    // --- binary:* (v0.5 Phase 5) ---
+    BifEntry {
+        module: "binary",
+        function: "split",
+        arity: 2,
+        cost: BINARY_COST,
+        func: shim_binary_mod_split_2,
+    },
+    BifEntry {
+        module: "binary",
+        function: "split",
+        arity: 3,
+        cost: BINARY_COST,
+        func: shim_binary_mod_split_3,
+    },
+    BifEntry {
+        module: "binary",
+        function: "match",
+        arity: 2,
+        cost: BINARY_COST,
+        func: shim_binary_mod_match_2,
+    },
+    BifEntry {
+        module: "binary",
+        function: "match",
+        arity: 3,
+        cost: BINARY_COST,
+        func: shim_binary_mod_match_3,
+    },
+    BifEntry {
+        module: "binary",
+        function: "matches",
+        arity: 2,
+        cost: BINARY_COST,
+        func: shim_binary_mod_matches_2,
+    },
+    BifEntry {
+        module: "binary",
+        function: "matches",
+        arity: 3,
+        cost: BINARY_COST,
+        func: shim_binary_mod_matches_3,
+    },
+    BifEntry {
+        module: "binary",
+        function: "copy",
+        arity: 1,
+        cost: BINARY_COST,
+        func: shim_binary_mod_copy_1,
+    },
+    BifEntry {
+        module: "binary",
+        function: "copy",
+        arity: 2,
+        cost: BINARY_COST,
+        func: shim_binary_mod_copy_2,
+    },
+    BifEntry {
+        module: "binary",
+        function: "bin_to_list",
+        arity: 1,
+        cost: BINARY_COST,
+        func: shim_binary_mod_bin_to_list_1,
+    },
+    BifEntry {
+        module: "binary",
+        function: "part",
+        arity: 2,
+        cost: BINARY_COST,
+        func: shim_binary_mod_part_2,
+    },
+    BifEntry {
+        module: "binary",
+        function: "part",
+        arity: 3,
+        cost: BINARY_COST,
+        func: shim_binary_mod_part_3,
     },
     // --- re:compile / re:run / re:inspect (v0.5 Phase 4 iter 52) ---
     // OTP `re.beam` cannot be IR-lowered (uses bs_get_float2, opcode 118);

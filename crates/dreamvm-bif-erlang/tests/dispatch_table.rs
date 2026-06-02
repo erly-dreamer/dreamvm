@@ -224,6 +224,7 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "re"
                     | "prim_tty"
                     | "erts_internal"
+                    | "binary"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
