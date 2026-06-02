@@ -230,4 +230,44 @@ mod tests {
         assert_eq!(DispatchOutcome::Autoload.as_str(), "autoload");
         assert_eq!(DispatchOutcome::Undef.as_str(), "undef");
     }
+
+    /// The trace-pid thread-local starts cleared, an outermost guard
+    /// drop returns it to `None`, and nested guards save/restore the
+    /// outer value (so apply_fun re-entry, which constructs a nested
+    /// Dispatcher with the same pid, behaves correctly). Runs all
+    /// assertions on a fresh thread to avoid leaking state into other
+    /// tests in this binary.
+    #[test]
+    fn trace_pid_guard_save_restore_nests_and_clears() {
+        std::thread::spawn(|| {
+            assert_eq!(current_pid(), None, "thread starts clean");
+
+            {
+                let _outer = TracePidGuard::install(7);
+                assert_eq!(current_pid(), Some(7));
+
+                {
+                    let _inner = TracePidGuard::install(7);
+                    assert_eq!(current_pid(), Some(7));
+                }
+                assert_eq!(current_pid(), Some(7), "inner drop restores outer pid");
+
+                {
+                    // Different inner pid (would only happen if a
+                    // cross-process re-entry ever existed; defensive).
+                    let _inner = TracePidGuard::install(99);
+                    assert_eq!(current_pid(), Some(99));
+                }
+                assert_eq!(
+                    current_pid(),
+                    Some(7),
+                    "inner drop restores outer pid even after pid change"
+                );
+            }
+
+            assert_eq!(current_pid(), None, "outermost drop clears");
+        })
+        .join()
+        .expect("trace pid guard test thread should complete cleanly");
+    }
 }
