@@ -30,10 +30,7 @@ use crate::construction::{
     maps_to_list_inner,
 };
 use crate::erts_internal::bif_map_next_inner;
-use crate::higher_order::{
-    maps_filter_ho, maps_filtermap_ho, maps_foreach_ho, maps_map_ho, maps_update_with_3_ho,
-    maps_update_with_4_ho,
-};
+use crate::higher_order::{maps_update_with_3_ho, maps_update_with_4_ho};
 use crate::iteration::{maps_keys_inner, maps_values_inner};
 
 // ---------------------------------------------------------------------------
@@ -412,40 +409,22 @@ pub struct HoBifEntry {
 // HO_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Higher-order `maps:*` BIF registry (v0.4 A4).
+/// Higher-order `maps:*` BIF registry (v0.4 A4, slimmed at v0.5).
 ///
-/// 4 BIFs: `map/2`, `filter/2`, `foreach/2`, `filtermap/2`, plus
-/// `update_with/{3,4}`. `fold/3` was dropped from this set: the
-/// user-module body in `maps.beam` runs through
-/// `erts_internal:map_next/3` (native primitive) and its
-/// `Fun(K, V, Acc)` calls go via the regular `CallFun` dispatch path
-/// (not `apply_fun`). The other four HO intercepts remain bound to
-/// `apply_fun` and are blocked on the trap+resume substrate.
+/// Only `update_with/{3,4}` remain native. Every iterator-shaped HO
+/// BIF (`map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2`) was
+/// dropped: maps.beam's user-module body for each uses the
+/// iterator protocol (`iterator/1` + `next/1`) which routes through
+/// the native `erts_internal:map_next/3`, and `Fun(K, V[, Acc])` is
+/// invoked from maps.beam's local recursion via the regular `CallFun`
+/// dispatch path (not BIF-internal `apply_fun`). Funs that park on
+/// a receive inside the iteration unwind cleanly.
+///
+/// `update_with/{3,4}` are single-key + single-Fun BIFs (no
+/// iterator-protocol fall-through to maps.beam) so they remain
+/// apply_fun-bound and blocked on the trap+resume substrate alongside
+/// the lists:* / ets:* HO families.
 pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
-    HoBifEntry {
-        module: "maps",
-        function: "map",
-        arity: 2,
-        cost: 3,
-    },
-    HoBifEntry {
-        module: "maps",
-        function: "filter",
-        arity: 2,
-        cost: 3,
-    },
-    HoBifEntry {
-        module: "maps",
-        function: "foreach",
-        arity: 2,
-        cost: 3,
-    },
-    HoBifEntry {
-        module: "maps",
-        function: "filtermap",
-        arity: 2,
-        cost: 3,
-    },
     HoBifEntry {
         module: "maps",
         function: "update_with",
@@ -524,12 +503,9 @@ impl HoBifTable {
             )
         });
         match (entry.function, entry.arity) {
-            ("map", 2) => maps_map_ho(process, ctx, args),
-            ("filter", 2) => maps_filter_ho(process, ctx, args),
-            // fold/3: intercept dropped, runs through maps.beam's
-            // user-module body via erts_internal:map_next/3.
-            ("foreach", 2) => maps_foreach_ho(process, ctx, args),
-            ("filtermap", 2) => maps_filtermap_ho(process, ctx, args),
+            // map/2, filter/2, fold/3, foreach/2, filtermap/2: intercepts
+            // dropped (run through maps.beam's user-module body via
+            // erts_internal:map_next/3 -- no apply_fun barrier).
             ("update_with", 3) => maps_update_with_3_ho(process, ctx, args),
             ("update_with", 4) => maps_update_with_4_ho(process, ctx, args),
             (f, a) => panic!("unregistered maps HO BIF dispatch: {f}/{a}"),

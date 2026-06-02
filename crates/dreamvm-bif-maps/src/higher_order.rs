@@ -23,11 +23,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::OnceLock;
-
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::Term;
 
 use crate::helpers::{as_map, badkey, badmap, make_map_sorted, map_put};
 
@@ -38,165 +36,26 @@ fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C>
 }
 
 // ---------------------------------------------------------------------------
-// maps:map/2
-// ---------------------------------------------------------------------------
-
-/// `maps:map/2` -- apply `Fun(Key, Value)` to each association.
-///
-/// OTP: `lib/stdlib/src/maps.erl` line 926:
-/// `map(Fun, Map) when is_map(Map), is_function(Fun, 2) -> maps:from_list(map_1(...))`.
-/// The fun is called as `Fun(Key, Value1)` and must return `Value2`.
-/// Returns a new map with the same keys but transformed values.
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-/// Propagates exceptions raised by `Fun`.
-pub fn maps_map_ho<P: BifProcess + ?Sized>(
-    process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
-    args: &[Term],
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    let fun_term = &args[0];
-    let map = &args[1];
-    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    let mut new_pairs = Vec::with_capacity(pairs.len());
-    for (k, v) in pairs {
-        process.charge_reductions(1);
-        let new_v = process.apply_fun(fun_term, &[k.clone(), v.clone()], reborrow_ctx(&mut ctx))?;
-        new_pairs.push((k.clone(), new_v));
-    }
-    // Keys are unchanged and already sorted; new_pairs is sorted.
-    Ok(make_map_sorted(new_pairs))
-}
-
-// ---------------------------------------------------------------------------
-// maps:filter/2
-// ---------------------------------------------------------------------------
-
-/// `maps:filter/2` -- return a map with only the associations for which `Pred` returns `true`.
-///
-/// OTP: `lib/stdlib/src/maps.erl` line 700 (filter/2 spec):
-/// `filter(Pred, MapOrIter) -> Map`. The `Pred` fun is called as
-/// `Pred(Key, Value)` and must return a boolean.
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-/// Propagates exceptions raised by `Pred`.
-pub fn maps_filter_ho<P: BifProcess + ?Sized>(
-    process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
-    args: &[Term],
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    let fun_term = &args[0];
-    let map = &args[1];
-    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    let mut new_pairs = Vec::new();
-    for (k, v) in pairs {
-        process.charge_reductions(1);
-        let result =
-            process.apply_fun(fun_term, &[k.clone(), v.clone()], reborrow_ctx(&mut ctx))?;
-        if is_true(&result) {
-            new_pairs.push((k.clone(), v.clone()));
-        }
-    }
-    Ok(make_map_sorted(new_pairs))
-}
-
-// ---------------------------------------------------------------------------
-// maps:fold/3 -- intercept dropped (BEAM-compat win).
+// maps:{map/2, filter/2, fold/3, foreach/2, filtermap/2} -- intercepts DROPPED.
 // ---------------------------------------------------------------------------
 //
-// The native HO intercept was apply_fun-bound: a Fun that parked on a
-// receive inside the fold tripped apply_fun_interp_fault. Dropping it
-// lets maps.beam's user-module body run via erts_internal:map_next/3
-// (native primitive). The Fun(K, V, Acc) call there goes through the
-// regular CallFun dispatch path, which handles park-and-resume the same
-// as any other call site -- no apply_fun barrier. The remaining maps:*
-// HO BIFs (map/2, filter/2, foreach/2, filtermap/2) are still
-// apply_fun-bound and blocked on the trap+resume substrate.
-
-// ---------------------------------------------------------------------------
-// maps:foreach/2
-// ---------------------------------------------------------------------------
-
-/// `maps:foreach/2` -- apply `Fun(Key, Value)` to each association for side effects.
-///
-/// OTP: `lib/stdlib/src/maps.erl` line 830:
-/// `foreach(Fun, Map) when is_map(Map), is_function(Fun, 2) -> foreach_1(...)`.
-/// Returns `ok`. Raises `error:{badmap, Map}` if `Map` is not a map.
-/// Propagates exceptions raised by `Fun`.
-pub fn maps_foreach_ho<P: BifProcess + ?Sized>(
-    process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
-    args: &[Term],
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    let fun_term = &args[0];
-    let map = &args[1];
-    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    for (k, v) in pairs {
-        process.charge_reductions(1);
-        process.apply_fun(fun_term, &[k.clone(), v.clone()], reborrow_ctx(&mut ctx))?;
-    }
-    Ok(ok_term())
-}
-
-// ---------------------------------------------------------------------------
-// maps:filtermap/2
-// ---------------------------------------------------------------------------
-
-/// `maps:filtermap/2` -- filter + transform in one pass.
-///
-/// OTP: `lib/stdlib/src/maps.erl` line 778:
-/// `filtermap(Fun, Map) when is_map(Map), is_function(Fun, 2) -> ...`.
-/// The fun is called as `Fun(Key, Value)` and must return:
-/// - `false` -- exclude the entry.
-/// - `true` -- include with the original value.
-/// - `{true, NewValue}` -- include with `NewValue`.
-///
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-/// Propagates exceptions raised by `Fun`.
-pub fn maps_filtermap_ho<P: BifProcess + ?Sized>(
-    process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
-    args: &[Term],
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    let fun_term = &args[0];
-    let map = &args[1];
-    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    let mut new_pairs = Vec::new();
-    let true_atom = cached_true_atom();
-    for (k, v) in pairs {
-        process.charge_reductions(1);
-        let result =
-            process.apply_fun(fun_term, &[k.clone(), v.clone()], reborrow_ctx(&mut ctx))?;
-        match &result.0 {
-            // false: exclude
-            Repr::Atom(idx) if idx.atom() != &true_atom => {
-                // atom but not 'true' -- treat as false (includes 'false')
-            }
-            // true: include with original value
-            Repr::Atom(_) => {
-                new_pairs.push((k.clone(), v.clone()));
-            }
-            // {true, NewValue}: include with new value
-            Repr::Tuple(tuple) if tuple.len() == 2 => {
-                match &tuple[0].0 {
-                    Repr::Atom(idx) if idx.atom() == &true_atom => {
-                        new_pairs.push((k.clone(), tuple[1].clone()));
-                    }
-                    _ => {
-                        // Not {true, _} -- treat as false.
-                    }
-                }
-            }
-            _ => {
-                // Any other return value: treat as false (OTP does not raise here
-                // for non-boolean returns in the filter case, just excludes).
-            }
-        }
-    }
-    Ok(make_map_sorted(new_pairs))
-}
+// All five HO BIFs were apply_fun-bound: a Fun that parked on a receive
+// inside the iteration tripped apply_fun_interp_fault. The intercepts
+// were also the source of the original "supervisor wedge" red herring
+// (see the maps_fold_throw_probe commit). Dropping them lets maps.beam's
+// user-module body for each run via the iterator protocol -- iterator/1
+// + next/1 walk the map by repeatedly calling the native
+// erts_internal:map_next/3 (in `crate::erts_internal`); Fun(K, V[, Acc])
+// is invoked from maps.beam's local fold_1/map_1/etc. via the regular
+// CallFun dispatch path (NOT BIF-internal apply_fun). Funs that park on
+// a receive unwind cleanly the same way they would in any other call
+// site. BEAM-faithful by construction.
+//
+// `maps:update_with/{3,4}` keeps its native HO BIF below: those don't
+// use the iterator protocol -- they're a single-key lookup + single
+// Fun call -- so there is no user-module body to fall through to that
+// avoids the apply_fun path. They stay blocked on the trap+resume
+// substrate alongside the lists:* / ets:* HO families.
 
 // ---------------------------------------------------------------------------
 // maps:update_with/3
@@ -281,44 +140,21 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Returns `true` iff `t` is the atom `true`.
-#[inline]
-fn is_true(t: &Term) -> bool {
-    let true_atom = cached_true_atom();
-    match &t.0 {
-        Repr::Atom(idx) => idx.atom() == &true_atom,
-        _ => false,
-    }
-}
-
-/// Cache the `true` atom to avoid repeated allocation.
-fn cached_true_atom() -> erly_symbols::Atom {
-    static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    TRUE_ATOM
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("valid ASCII atom"))
-        .clone()
-}
-
-/// Returns the atom `ok` as a Term.
-#[inline]
-fn ok_term() -> Term {
-    static OK_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let atom = OK_ATOM
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("valid ASCII atom"))
-        .clone();
-    Term::atom(atom)
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::Repr;
+    use std::sync::OnceLock;
+
+    fn cached_true_atom() -> erly_symbols::Atom {
+        static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        TRUE_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("valid ASCII atom"))
+            .clone()
+    }
 
     // -----------------------------------------------------------------------
     // Stub BifProcess for unit testing (no interpreter needed).
@@ -402,87 +238,13 @@ mod tests {
         make_map_sorted(sorted)
     }
 
-    #[test]
-    fn maps_map_doubles_values() {
-        // maps:map(fun(_, V) -> V * 2 end, #{a => 1, b => 2}) = #{a => 2, b => 4}
-        let mut proc = StubProcess;
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
-        let expected = make_map(vec![(a.clone(), int(2)), (b.clone(), int(4))]);
-        let result = maps_map_ho(&mut proc, None, &[int(3), input]).unwrap();
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn maps_map_empty_map_returns_empty() {
-        let mut proc = StubProcess;
-        let input = make_map(vec![]);
-        let result = maps_map_ho(&mut proc, None, &[int(3), input]).unwrap();
-        assert_eq!(result, make_map(vec![]));
-    }
-
-    #[test]
-    fn maps_filter_keeps_all_when_always_true() {
-        let mut proc = StubProcess;
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let input = make_map(vec![(a.clone(), int(1))]);
-        let result = maps_filter_ho(&mut proc, None, &[int(1), input.clone()]).unwrap();
-        assert_eq!(result, input);
-    }
-
-    #[test]
-    fn maps_filter_drops_all_when_always_false() {
-        let mut proc = StubProcess;
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let input = make_map(vec![(a.clone(), int(1))]);
-        let result = maps_filter_ho(&mut proc, None, &[int(2), input]).unwrap();
-        assert_eq!(result, make_map(vec![]));
-    }
-
-    // maps_fold_sums_values: removed -- the native maps:fold/3 HO intercept
-    // was dropped. The user-module body runs through
-    // erts_internal:map_next/3 (covered by erts_internal::tests), so the
-    // pure-fold accumulator path is exercised via the .beam fixture path,
-    // not a constructed-input unit test on a deleted function.
-
-    #[test]
-    fn maps_foreach_returns_ok() {
-        let mut proc = StubProcess;
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let input = make_map(vec![(a.clone(), int(1))]);
-        let result = maps_foreach_ho(&mut proc, None, &[int(0), input]).unwrap();
-        assert_eq!(result, ok_term());
-    }
-
-    #[test]
-    fn maps_filtermap_doubles_and_keeps() {
-        // maps:filtermap(fun(_, V) -> {true, V*2} end, #{a => 1, b => 2}) = #{a => 2, b => 4}
-        let mut proc = StubProcess;
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
-        let expected = make_map(vec![(a.clone(), int(2)), (b.clone(), int(4))]);
-        let result = maps_filtermap_ho(&mut proc, None, &[int(5), input]).unwrap();
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn maps_filtermap_drops_all_when_false() {
-        let mut proc = StubProcess;
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let input = make_map(vec![(a.clone(), int(1))]);
-        let result = maps_filtermap_ho(&mut proc, None, &[int(2), input]).unwrap();
-        assert_eq!(result, make_map(vec![]));
-    }
-
-    #[test]
-    fn maps_map_raises_badmap_on_non_map() {
-        let mut proc = StubProcess;
-        let not_a_map = int(42);
-        let result = maps_map_ho(&mut proc, None, &[int(3), not_a_map]);
-        assert!(result.is_err(), "must raise on non-map");
-    }
+    // maps:{map/2, filter/2, fold/3, foreach/2, filtermap/2} unit tests
+    // removed -- all five HO intercepts dropped. The user-module body in
+    // maps.beam exercises the same logic via the iterator-protocol BIF
+    // erts_internal:map_next/3 (covered by `erts_internal::tests`), and the
+    // throw / regular-fold paths are pinned by the .beam-fixture test
+    // `crates/dreamvm/tests/maps_fold_throw_probe.rs`. update_with/{3,4}
+    // tests below stay (those BIFs remain native intercepts).
 
     // -----------------------------------------------------------------------
     // update_with/3
