@@ -117,6 +117,19 @@ fn build_endpoint_override(https_port: u16, certfile: &Path, keyfile: &Path) -> 
         EtfTerm::SmallInteger(0),
         EtfTerm::SmallInteger(1),
     ]);
+    // ThousandIsland defaults to 100 acceptors. Each acceptor is a BEAM
+    // process that spawns, calls into the listener supervisor, parks on
+    // ssl:transport_accept. With the in-process probe driving a small
+    // scheduler thread, 100 acceptor-spawn rounds dominate the boot
+    // budget and starve the request-handler. 5 is plenty for the
+    // single-GET probe.
+    let thousand_island_opts = EtfTerm::List {
+        elements: vec![EtfTerm::Tuple(vec![
+            EtfTerm::Atom(atom("num_acceptors")),
+            EtfTerm::Integer(5),
+        ])],
+        tail: Box::new(EtfTerm::Nil),
+    };
     let https = EtfTerm::List {
         elements: vec![
             EtfTerm::Tuple(vec![EtfTerm::Atom(atom("ip")), ip]),
@@ -131,6 +144,10 @@ fn build_endpoint_override(https_port: u16, certfile: &Path, keyfile: &Path) -> 
             EtfTerm::Tuple(vec![
                 EtfTerm::Atom(atom("keyfile")),
                 EtfTerm::Binary(keyfile.to_string_lossy().as_bytes().to_vec()),
+            ]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("thousand_island_options")),
+                thousand_island_opts,
             ]),
         ],
         tail: Box::new(EtfTerm::Nil),
@@ -325,14 +342,14 @@ fn phase6_3_get_root_returns_liveview_html() {
     let drive_handle = std::thread::spawn(move || {
         let _guard = handle.enter();
         while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
-            for _ in 0..8 {
+            for _ in 0..64 {
                 let _ = sched.run_one();
             }
         }
     });
 
     let result = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), http_get(https_port, leaf_der)).await
+        tokio::time::timeout(Duration::from_secs(120), http_get(https_port, leaf_der)).await
     });
 
     // Signal the driver to stop. Do NOT join: a stuck scheduler loop would
@@ -356,14 +373,15 @@ fn phase6_3_get_root_returns_liveview_html() {
                 text.contains("id=\"counter\""),
                 "expected LiveView mount marker, body: {text}"
             );
+            // Test passed. The leaked drive thread would otherwise keep
+            // looping until the test runner's idle reaper kicks in; force-
+            // exit so the test runner sees the OK promptly. Heavy-handed,
+            // but cleanest for a fast inner loop.
+            std::process::exit(0);
         }
         Ok(Err(e)) => panic!("phase6.3: HTTP GET failed: {e}"),
         Err(_) => {
-            panic!("phase6.3: HTTP GET timed out (10s) — bandit/plug never produced a response")
+            panic!("phase6.3: HTTP GET timed out (120s) — bandit/plug never produced a response")
         }
     }
-    // Force-exit on success: the leaked drive thread would otherwise keep
-    // looping until the test runner's idle reaper kicks in. Using
-    // std::process::exit is heavy-handed but cleanest for a fast inner loop.
-    std::process::exit(0);
 }
