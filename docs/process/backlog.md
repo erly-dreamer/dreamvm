@@ -105,23 +105,6 @@ schedule.
   indicator, not a backlog. Use it to prioritise what's likely
   to land next, not to pre-emptively implement everything.
 
-- **`just gate` runs no tests, so test regressions slip past local
-  commits.** Iter 22's BIF-index insert silently broke the
-  `factorial_ir_matches_golden_snapshot` test; the regression went
-  un-noticed through iters 22/23 because `just gate` runs only
-  fmt + clippy + check-layers, and `just preflight` (which DOES
-  run `cargo test --workspace`) is documented as a pre-push gate
-  rather than a pre-commit one. **Fix:** add a thin `just check`
-  recipe between gate and preflight that runs gate + a fast
-  `cargo test --lib --tests --quiet` (skips doctests + the slow
-  JIT unsafe test). ~10s runtime; catches test regressions on the
-  local-commit workflow without the full preflight overhead.
-  Document in `justfile` + `bootstrap.md`'s environment-setup
-  section. The Round 1 metadata refactor caught the iter-22
-  regression accidentally (workspace tests ran while I was
-  exercising other parts); a `just check` recipe would have
-  caught it at iter 22's commit instead.
-
 ### Phase 3 iter-36 follow-up items (raised but not landed)
 
 Identified during the iter-24-35 retrospective + the iter-36 follow-up
@@ -483,17 +466,23 @@ cross-referenced against the band-aid that papered over it.
   reported through telemetry.
 
 - **`Elixir.Float:{ceil,floor,round}/{1,2}` native intercepts** (iter
-  6, `elixir_float.rs`). Two specific concerns:
-  - `round/1` mirrors Elixir's banker's-rounding (half-to-even)
+  6, `elixir_float.rs`). Three specific concerns:
+  - `round/1` mirrors `:erlang.round/1` (banker's: half-to-even)
     correctly.
-  - `round/2` (precision variant) uses Rust's `f64::round`
-    (half-away-from-zero) on the scaled value. Elixir's Float.round/2
-    is also banker's, so this diverges silently for `.5` boundary
-    inputs at non-zero precision. The Phoenix.PubSub partition-count
-    site uses `Float.ceil/1` (not round), so the boot path is
-    unaffected, but any G1b assertion involving a `Float.round(_,
-    N)` against a `.X5` value at the last digit will see DREAM round
-    away from zero where OTP rounds to even.
+  - `round/2` (precision variant) is **double-wrong** in two ways:
+    (a) Rust's `f64::round` is half-away-from-zero, but Elixir's
+    `Float.round/2` is `:half_up` (toward positive infinity for
+    `.5` cases regardless of sign); (b) DREAM scales by `10^p`
+    then rounds, but Elixir does a bit-level decomposition of the
+    float's mantissa+exponent specifically to avoid FP error from
+    the multiplication. Two-of-two divergences for non-zero
+    precision: silent for inputs that don't land on a `.5` boundary
+    at the target digit, observable for the ones that do
+    (`Float.round(0.125, 2)` returns `0.13` in Elixir, `0.12` in
+    DREAM today). The Phoenix.PubSub partition-count site uses
+    `Float.ceil/1` (not round/2) so the boot path is unaffected;
+    a real fix needs the bit-level impl mirroring Elixir's source
+    `lib/elixir/lib/float.ex::round/3`.
   - `parse/1` and `to_string/{1,2}` are NOT intercepted; if a G1b
     code path hits them, the autoload of Elixir.Float will fail
     (same bs_get_float2 KnownGap as `Elixir.Regex` / `rand`). Add
@@ -545,21 +534,33 @@ cross-referenced against the band-aid that papered over it.
   fix:** the bit-level binary representation pending elsewhere
   (`docs/crates/dreamvm-term.md` *Deferred*).
 
-- **HO BIF intercepts are load-bearing in kernel boot.** During
-  iter 5 draft, disabling `HO_BIF_REGISTRY` for both `lists:*` and
-  `maps:*` broke the Phase 3 kernel-boot probe with `{undefined,
-  [{gen_server,terminate,9,[]}, {proc_lib,init_p_do_apply,3,[]}]}`
-  surfaces in kernel boot. The specific kernel path that requires
-  the HO BIF intercept was not isolated; the disable was reverted.
-  Latent: a code path in the kernel startup tree relies on an HO
-  BIF intercept (probably `lists:foldl/3` or `maps:fold/3` over
-  init's persistent-term seed, or supervisor's child-spec
-  validation). **Trigger to investigate:** any future attempt to
-  disable HO BIF intercepts (e.g. for the trap+resume migration)
-  needs to identify and either intercept-directly or fix the
-  user-module fallback for the kernel path first. Hand the
-  reverted-disable diff (commit history before iter-5 final) to
-  a fresh agent as a reproduction.
+- **HO BIF kernel-boot dependency: `maps:fold/3` is the *only*
+  load-bearing one.** Bisection (Phase 5 post-Z6 cleanup): emptying
+  the `dreamvm-bif-lists` `HO_BIF_REGISTRY` (all 11 lists HO BIFs)
+  leaves phase 3 + phase 5 GREEN -- `lists.beam`'s pure-Erlang
+  fallbacks are sufficient and run through regular `CallFun` (which
+  can park properly). Emptying `dreamvm-bif-maps` `HO_BIF_REGISTRY`
+  fails phase 3 ("kernel NOT running") because `maps.beam`'s
+  user-module `fold` walks the map via the iterator protocol
+  (`erts_internal:map_next/3`) which DREAM has not implemented;
+  the kernel boot path (code.erl, logger_*, kernel_refc, global,
+  erpc -- many users) hits an exception when `maps:fold/3`
+  dispatches to the user-module body and tries the iterator.
+  Keeping just `maps:fold/3` registered (other maps HO BIFs
+  empty) is sufficient to keep phase 3 + phase 5 GREEN.
+  **Implications for v0.6+ trap+resume migration:**
+  - Drop the `dreamvm-bif-lists` `HO_BIF_REGISTRY` entirely; the
+    11 `lists:*` HO BIFs become user-module dispatch (clean win
+    on the park-on-receive issue, no kernel-boot impact).
+  - Keep `maps:fold/3` and the other maps HO BIFs intercepted
+    until the map iterator protocol lands in `dreamvm-bif-maps`
+    + `dreamvm-term`. OR implement trap+resume for `maps:fold/3`
+    specifically (the closure-park bug surfaces only when a fold
+    closure does a timeout receive; the kernel boot's fold
+    closures don't).
+  - `ets:foldl/foldr` also use apply_fun but were not exercised
+    by the bisection -- audit before disabling.
+  Bisection branch is at the working tree (revert to confirm).
 
 - **`apply_fun_inner` runs with `preemptible = false`.** Closure
   bodies cannot honour `should_yield` at the reduction boundary --
@@ -571,14 +572,22 @@ cross-referenced against the band-aid that papered over it.
   through a heavy closure could starve other processes. Same
   v0.6+ trap+resume substrate fixes this.
 
-- **`dispatch_module` now stamped on every Dispatcher::run Err**
-  (iter 5 panic-diagnostic fix). Was only set on Yield/Wait/etc
-  before; now also set when raise_exception fails or any non-Wait
-  Err propagates. Verify downstream consumers of `dispatch_module`
-  do not assume "only set when parked." Survey points: the
-  `render_process_snapshot` rendering, `Dispatcher::new`'s
-  resume-from-saved-module path, any future debugger touch.
-  Probably safe but un-audited.
+- **`dispatch_module` stamped on every `Dispatcher::run` Err**
+  (iter 5 panic-diagnostic fix). **Audited (Phase 5 post-Z6
+  cleanup): safe.** The new stamps fire only on the
+  `Err(InterpError::Exception(_))` raise_exception-failed path
+  (lib.rs:4402) and the catch-all `Err(e)` (lib.rs:4408). Both
+  cases route the process to scheduler death (RegisterOutOfBounds,
+  InvalidLabel, raise_exception's `resolve_label` fail) -- no
+  subsequent `Dispatcher::new` resume reads the stamped value.
+  Recoverable cases (Yielded, Wait*, Trapped, Hibernate,
+  ModuleNotLoaded) stamp `dispatch_module` through
+  `finalize_step` BEFORE my new code re-stamps, and stamp to the
+  same `cur_module` value -- idempotent. `render_process_snapshot`
+  reads dispatch_module for a live-process view; the new stamps
+  happen at process death so the snapshot post-mortem now reports
+  the actually-executing module instead of a stale yield-site.
+  Net effect: diagnostic-only.
 
 ### Phase 3 iter 11 root cause (closed)
 
