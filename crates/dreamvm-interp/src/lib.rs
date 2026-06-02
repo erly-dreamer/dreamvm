@@ -3651,8 +3651,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let entry_ip =
                 entry_label.and_then(|lbl| target_module.label_offsets.get(&lbl).copied());
             let Some(entry_ip) = entry_ip else {
-                return Err(dreamvm_error::Exception::badfun_no_interner(
-                    fun_term.clone(),
+                // OTP semantics: external fun `fun M:F/A` whose target M.F/A
+                // doesn't exist after autoload raises `undef`, not `badfun`.
+                return Err(dreamvm_error::Exception::undef_with_mfa_no_interner(
+                    Term(Repr::Atom(closure.module.clone())),
+                    Term(Repr::Atom(closure.function.clone())),
+                    Term::int(closure.arity as i64),
                 ));
             };
             // Lay out args. External funs from make_fun3 carry no captured
@@ -4220,7 +4224,17 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
             .iter()
             .find(|f| f.name == closure.function && f.arity == eff_arity)
             .and_then(|f| target.label_offsets.get(&f.entry).copied())
-            .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun.clone()))?;
+            .ok_or_else(|| {
+                // OTP semantics: `fun M:F/A` invoked when M.F/A doesn't exist
+                // raises `undef`, not `badfun`. The autoload check above
+                // already gave the loader a chance to fetch M; reaching here
+                // means M is loaded but the F/A export is missing.
+                dreamvm_error::Exception::undef_with_mfa_no_interner(
+                    Term(Repr::Atom(closure.module.clone())),
+                    Term(Repr::Atom(closure.function.clone())),
+                    Term::int(eff_arity as i64),
+                )
+            })?;
         (target, entry)
     } else {
         // Regular closure: resolve the closure's defining module via
