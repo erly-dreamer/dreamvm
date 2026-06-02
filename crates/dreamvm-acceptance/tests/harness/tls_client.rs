@@ -86,7 +86,13 @@ pub async fn dist_tls_handshake_ok(
         }
         false
     };
-    match tokio::time::timeout(Duration::from_secs(15), attempt).await {
+    // 30s window so a parallel cluster test (the G1a Phase 6.1
+    // endpoint-listens variant boots the full Phoenix supervision
+    // tree on three daemons, dominating CPU + EPMD churn) does not
+    // starve this dialer past the prior 15s budget. The dial itself
+    // is fast under no load (sub-second); the budget protects against
+    // contention, not steady-state latency.
+    match tokio::time::timeout(Duration::from_secs(30), attempt).await {
         Ok(ok) => ok,
         Err(_) => {
             eprintln!("dist_tls_handshake_ok: dialing {peer_node} timed out");
