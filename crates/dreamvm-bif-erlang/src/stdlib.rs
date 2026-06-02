@@ -598,51 +598,126 @@ fn cons_self() -> Term {
     Term(Repr::Cons(Box::new((atom_nonode(), Term::nil()))))
 }
 
+/// True iff the requested `Type` argument selects the local node (so it
+/// should appear in the nodes/2 result). Mirrors the OTP per-atom flags
+/// (`dist.c::nodes` -- `am_this | am_known` flip the `this` flag).
+fn nodes_type_includes_self(arg: &Term) -> Result<bool, Exception> {
+    match &arg.0 {
+        Repr::Atom(a) => classify_node_type(a.atom().as_str()),
+        Repr::Nil => Ok(false),
+        Repr::Cons(_) => {
+            let mut include_self = false;
+            let mut cur = arg;
+            loop {
+                match &cur.0 {
+                    Repr::Nil => break,
+                    Repr::Cons(pair) => {
+                        let head_atom = match &pair.0.0 {
+                            Repr::Atom(a) => a.atom().as_str(),
+                            _ => return Err(Exception::badarg_no_interner()),
+                        };
+                        if classify_node_type(head_atom)? {
+                            include_self = true;
+                        }
+                        cur = &pair.1;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            }
+            Ok(include_self)
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
 /// `erlang:nodes/2` -- connected nodes with per-node info.
 ///
 /// `nodes(Type, InfoOpts)` returns `[{Node, InfoMap}]` where `InfoOpts` is a
-/// map with optional boolean keys `connection_id`, `node_type`,
-/// `nodedown_reason`. DREAM at v0.5 has no connected peers; returns `[]`
-/// regardless of `Type` and `InfoOpts` for `visible | connected | hidden`.
-/// For `this | known`, returns `[{node(), #{}}]` -- the local node with
-/// an empty info map (DREAM's single-node has no per-connection info to
-/// populate). `InfoOpts` validity is enforced (must be a map) but
-/// requested keys (`connection_id`, `node_type`, `nodedown_reason`) are
-/// not currently included in the info map -- a v0.5 honest gap. Real
-/// per-key info lands when distribution adds per-connection metadata.
+/// map with optional boolean keys `connection_id` and `node_type`. Each
+/// requested key contributes one entry to the per-node info map (omitted
+/// keys are not present). DREAM at v0.5 has no connected peers, so the
+/// only node that can appear is the local node, included when `Type`
+/// selects `this | known`.
 ///
-/// OTP source: `bif.c` `nodes_2`.
+/// For the local node:
+/// - `connection_id => undefined` -- the self-entry has no connection
+///   (OTP encodes this as `~((Uint32) 0)` and translates to `undefined`
+///   in the BIF output; `dist.c::nodes_2` lines 6357-6361, 6434-6435).
+/// - `node_type => this` -- per OTP, the self-entry's type is always
+///   `this`, even when reached via `known`.
+///
+/// `InfoOpts` validity is enforced per OTP: must be a map; keys must be
+/// `connection_id` / `node_type` (any other key is badarg); values must
+/// be booleans. The map may be empty (`#{}`) -- the BIF still returns
+/// the `{Node, #{}}` shape but with no info keys.
+///
+/// OTP source: `erts/emulator/beam/dist.c::nodes_2` / `nodes()`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 2, cost = 1)]
 pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
     // Enforce InfoOpts is a map (the OTP-faithful badarg shape).
-    if !matches!(&opts.0, Repr::Map(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Reuse the nodes/1 classification, then wrap each included node in
-    // `{Node, #{}}` per the nodes/2 return shape.
-    let nodes = bif_nodes_1_inner(arg)?;
-    // Wrap each list element in {Node, #{}}. For DREAM single-node this
-    // is either `[]` (visible/connected/hidden) or `[{nonode@nohost, #{}}]`
-    // (this/known) -- both small. Build the wrapped list inline.
-    let mut wrapped = Term::nil();
-    let mut cur = nodes;
-    let mut elements: Vec<Term> = Vec::new();
-    loop {
-        match cur.into_repr() {
-            Repr::Nil => break,
-            Repr::Cons(pair) => {
-                let (head, tail) = *pair;
-                let info_map = Term(Repr::Map(Default::default()));
-                elements.push(Term(Repr::Tuple(vec![head, info_map])));
-                cur = tail;
+    let pairs = match &opts.0 {
+        Repr::Map(p) => p,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Walk InfoOpts. OTP only accepts `connection_id` and `node_type`;
+    // any other key, any non-boolean value, or duplicate keys all
+    // trip the `no_opts != map_size(options)` check at dist.c:6323.
+    let mut want_connection_id = false;
+    let mut want_node_type = false;
+    let mut consumed = 0;
+    for (k, v) in pairs {
+        let key_name = match &k.0 {
+            Repr::Atom(a) => a.atom().as_str(),
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let value_bool = match &v.0 {
+            Repr::Atom(a) => match a.atom().as_str() {
+                "true" => true,
+                "false" => false,
+                _ => return Err(Exception::badarg_no_interner()),
+            },
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        match key_name {
+            "connection_id" => {
+                want_connection_id = value_bool;
+                consumed += 1;
             }
-            _ => unreachable!("nodes/1 always returns a proper list"),
+            "node_type" => {
+                want_node_type = value_bool;
+                consumed += 1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    for entry in elements.into_iter().rev() {
-        wrapped = Term(Repr::Cons(Box::new((entry, wrapped))));
+    if consumed != pairs.len() {
+        // Duplicate keys in the map would be folded by the map constructor,
+        // but check defensively so a malformed-but-not-rejected map can't
+        // sneak through.
+        return Err(Exception::badarg_no_interner());
     }
-    Ok(wrapped)
+
+    // Validate `Type` and decide whether to include self. DREAM has no
+    // connected peers, so the only contributor is the local node when
+    // `this` or `known` is requested.
+    let include_self = nodes_type_includes_self(&arg)?;
+    if !include_self {
+        return Ok(Term::nil());
+    }
+
+    // Build the info map for the self-entry. OTP encodes self's
+    // connection_id as `undefined` and node_type as `this`.
+    let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
+    if want_connection_id {
+        info_pairs.push((atom_named("connection_id"), atom_undefined()));
+    }
+    if want_node_type {
+        info_pairs.push((atom_named("node_type"), atom_named("this")));
+    }
+    let info_map = Term(Repr::Map(info_pairs));
+    let entry = Term(Repr::Tuple(vec![atom_nonode(), info_map]));
+    Ok(Term(Repr::Cons(Box::new((entry, Term::nil())))))
 }
 
 // ---------------------------------------------------------------------------
@@ -1771,6 +1846,425 @@ pub fn bif_integer_to_binary_2(integer: Term, base: Term) -> Result<Term, Except
 }
 
 // ---------------------------------------------------------------------------
+// erlang:float_to_binary/{1,2} + erlang:float_to_list/{1,2}
+// ---------------------------------------------------------------------------
+
+/// Render an `f64` as OTP's C `printf("%.<dec>e", f)` would.
+///
+/// Used by the legacy and `{scientific, N}` arms of the float family. C's
+/// `%e` always emits a signed two-or-more-digit exponent (`e+00`, `e+09`,
+/// `e+123`) and always emits the decimal point; we cannot use Rust's
+/// `{:.Ne}` directly because it omits the `+` sign and the two-digit
+/// minimum exponent width.
+///
+/// OTP source: `erts/emulator/sys/unix/sys_float.c::sys_double_to_chars_ext`
+/// (`erts_snprintf(buffer, ..., "%.*e", decimals, fp)`).
+fn format_scientific_otp(f: f64, decimals: usize) -> String {
+    // NaN / inf are not representable BEAM floats; format_float in
+    // dreamvm_term::float_fmt covers them defensively, but the OTP
+    // emitters here only ever see finite values from the BIF entrypoints
+    // because the type guard checked `Repr::Float` upstream.
+    let rust = format!("{f:.decimals$e}", decimals = decimals);
+    // Rust gives e.g. "1.000e0" or "-3e0" or "1.5e-5".
+    let (mantissa, exp_str) = rust
+        .split_once('e')
+        .expect("Rust's {:e} formatter always emits an 'e'");
+    let exp: i32 = exp_str
+        .parse()
+        .expect("Rust emits a signed integer exponent");
+
+    // Rust's `{:.Ne}` collapses "1.0" to "1" when decimals == 0; OTP's
+    // `%.0e` does the same (`1e+00`). Keep mantissa as-is; only fix up
+    // the exponent shape.
+    let (sign_char, abs_exp) = if exp < 0 {
+        ('-', (-exp) as u32)
+    } else {
+        ('+', exp as u32)
+    };
+    // OTP / C printf min exponent width = 2 digits.
+    format!("{mantissa}e{sign_char}{abs_exp:02}")
+}
+
+/// Render an `f64` as OTP's `sys_double_to_chars_fast(f, ..., decimals, compact)`
+/// would: a fixed-notation `[-]int.frac` form with `decimals` fractional
+/// digits, optionally trimming trailing zeroes when `compact` is set.
+///
+/// `compact` trims trailing `'0'` chars after the decimal point until a
+/// non-zero digit is hit, then leaves the trailing `.0` if everything
+/// would otherwise be trimmed (matches `find_first_trailing_zero` in
+/// `erl_sys_common_misc.c`).
+fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
+    let mut s = format!("{f:.decimals$}");
+    if compact && decimals > 0 {
+        // Find the last non-zero after the decimal point. If the
+        // fractional part is all zeroes, OTP leaves a single trailing
+        // zero ("`*p++ = '0'`" effectively: keep `.0`).
+        let dot = s
+            .rfind('.')
+            .expect("decimals > 0 forces Rust to emit a '.'");
+        let mut keep_to = s.len();
+        for (i, ch) in s[dot + 1..].char_indices().rev() {
+            if ch != '0' {
+                keep_to = dot + 1 + i + 1;
+                break;
+            }
+            keep_to = dot + 1 + i; // candidate
+        }
+        if keep_to == dot + 1 {
+            // All fractional digits were zero; keep a single "0" after
+            // the dot per OTP's `find_first_trailing_zero` post-fixup.
+            keep_to = dot + 2;
+        }
+        s.truncate(keep_to);
+    }
+    s
+}
+
+/// Parse and validate the `float_to_binary/2` / `float_to_list/2` options
+/// list, returning the formatted string. Errors with `badarg` on any
+/// malformed option, unknown tag, or non-list tail.
+///
+/// Recognised forms (OTP `bif.c::do_float_to_charbuf`):
+/// - `[]` -- legacy, equivalent to `[{scientific, 20}]`.
+/// - `[short]` -- Ryu shortest-roundtrip, layout per OTP `to_chars.h`.
+/// - `[{decimals, N}]` with optional `compact` -- fixed-notation
+///   with `N` fractional digits.
+/// - `[{scientific, N}]` -- scientific notation with `N` digits.
+fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
+    use dreamvm_term::format_float;
+
+    #[derive(Clone, Copy)]
+    enum Fmt {
+        Legacy,
+        Short,
+        Fixed(usize),
+        Scientific(usize),
+    }
+    let mut fmt = Fmt::Legacy;
+    let mut compact = false;
+
+    let mut cur = opts;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let head = &pair.0;
+                match &head.0 {
+                    Repr::Atom(a) => match a.atom().as_str() {
+                        "compact" => compact = true,
+                        "short" => fmt = Fmt::Short,
+                        _ => return Err(Exception::badarg_no_interner()),
+                    },
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        let tag = match &elems[0].0 {
+                            Repr::Atom(a) => a.atom().as_str(),
+                            _ => return Err(Exception::badarg_no_interner()),
+                        };
+                        let n = match &elems[1].0 {
+                            Repr::Int(n) if *n >= 0 => *n as usize,
+                            _ => return Err(Exception::badarg_no_interner()),
+                        };
+                        match tag {
+                            "decimals" => fmt = Fmt::Fixed(n),
+                            "scientific" => fmt = Fmt::Scientific(n),
+                            _ => return Err(Exception::badarg_no_interner()),
+                        }
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = &pair.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    Ok(match fmt {
+        // OTP `bif.c:3372`: SYS_DEFAULT_FLOAT_DECIMALS == 20, and the
+        // legacy path calls `sys_double_to_chars_ext`, which is %.20e.
+        Fmt::Legacy => format_scientific_otp(f, 20),
+        Fmt::Short => format_float(f),
+        Fmt::Fixed(n) => format_fixed_otp(f, n, compact),
+        Fmt::Scientific(n) => format_scientific_otp(f, n),
+    })
+}
+
+/// `erlang:float_to_binary/1` -- equivalent to `float_to_binary(F, [{scientific, 20}])`.
+///
+/// OTP source: `erts/emulator/beam/bif.c::float_to_binary_1`
+/// (delegates to `do_float_to_binary` with `opts = NIL`).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_binary", arity = 1, cost = 1)]
+pub fn bif_float_to_binary_1(float: Term) -> Result<Term, Exception> {
+    let f = match &float.0 {
+        Repr::Float(v) => *v,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let s = format_float_with_opts(f, &Term::nil())?;
+    Ok(Term::binary(s.into_bytes()))
+}
+
+/// `erlang:float_to_binary/2` -- format a float per the option list.
+///
+/// OTP source: `erts/emulator/beam/bif.c::float_to_binary_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_binary", arity = 2, cost = 1)]
+pub fn bif_float_to_binary_2(float: Term, opts: Term) -> Result<Term, Exception> {
+    let f = match &float.0 {
+        Repr::Float(v) => *v,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let s = format_float_with_opts(f, &opts)?;
+    Ok(Term::binary(s.into_bytes()))
+}
+
+/// `erlang:float_to_list/1` -- equivalent to `float_to_list(F, [{scientific, 20}])`.
+///
+/// OTP source: `erts/emulator/beam/bif.c::float_to_list_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_list", arity = 1, cost = 1)]
+pub fn bif_float_to_list_1(float: Term) -> Result<Term, Exception> {
+    let f = match &float.0 {
+        Repr::Float(v) => *v,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let s = format_float_with_opts(f, &Term::nil())?;
+    Ok(string_to_charlist(&s))
+}
+
+/// `erlang:float_to_list/2` -- format a float per the option list as a charlist.
+///
+/// OTP source: `erts/emulator/beam/bif.c::float_to_list_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_list", arity = 2, cost = 1)]
+pub fn bif_float_to_list_2(float: Term, opts: Term) -> Result<Term, Exception> {
+    let f = match &float.0 {
+        Repr::Float(v) => *v,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let s = format_float_with_opts(f, &opts)?;
+    Ok(string_to_charlist(&s))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:list_to_float/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:list_to_float/1` -- parse a charlist as a float.
+///
+/// OTP requires an explicit decimal point: `list_to_float("3")` is `badarg`,
+/// `list_to_float("3.0")` is `3.0`. An optional exponent suffix (`e+0`,
+/// `E-12`, ...) is accepted. The lexer in `bif.c::list_to_float_1` is the
+/// state machine `SIGN -> INT -> FRAC -> EXP_SIGN -> EXP0 -> EXP1 -> END`.
+///
+/// We collect the charlist into a Rust `String` (mirroring `list_to_atom`'s
+/// walk), validate the OTP-required shape, then defer to `f64::from_str`
+/// for the numeric conversion.
+///
+/// Raises `badarg` on:
+///   - non-list / improper list input,
+///   - a list element that is not a small integer codepoint,
+///   - input that does not match the OTP float grammar (no decimal point,
+///     empty integer part, empty fractional part, malformed exponent),
+///   - a numeric value that does not round-trip to a finite f64.
+///
+/// OTP source: `erts/emulator/beam/bif.c::list_to_float_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_float", arity = 1, cost = 1)]
+pub fn bif_list_to_float_1(list: Term) -> Result<Term, Exception> {
+    // Step 1: charlist -> String (ASCII only -- the OTP grammar tolerates
+    // no other codepoints).
+    let mut buf = String::new();
+    let mut cur = list;
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                let cp = match &head.0 {
+                    Repr::Int(n) => *n,
+                    _ => return Err(Exception::badarg_no_interner()),
+                };
+                let ch = u8::try_from(cp).map_err(|_| Exception::badarg_no_interner())? as char;
+                if !ch.is_ascii() {
+                    return Err(Exception::badarg_no_interner());
+                }
+                buf.push(ch);
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    // Step 2: OTP grammar validation. The minimal form is `<sign>?<int>.<int>(<exp>)?`
+    // -- an explicit decimal point is mandatory. Walk through the bytes
+    // once to enforce shape before handing off to `f64::from_str`.
+    let bytes = buf.as_bytes();
+    let mut i = 0;
+    // Optional sign.
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    // Integer part: at least one digit.
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == int_start {
+        return Err(Exception::badarg_no_interner());
+    }
+    // Mandatory decimal point.
+    if i >= bytes.len() || bytes[i] != b'.' {
+        return Err(Exception::badarg_no_interner());
+    }
+    i += 1;
+    // Fractional part: at least one digit.
+    let frac_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == frac_start {
+        return Err(Exception::badarg_no_interner());
+    }
+    // Optional exponent.
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return Err(Exception::badarg_no_interner());
+        }
+    }
+    // No trailing garbage.
+    if i != bytes.len() {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // Step 3: parse. Rust's `f64::from_str` accepts the validated grammar.
+    let f: f64 = buf.parse().map_err(|_| Exception::badarg_no_interner())?;
+    if !f.is_finite() {
+        return Err(Exception::badarg_no_interner());
+    }
+    Ok(Term::from(f))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:binary_to_integer/{1,2}
+// ---------------------------------------------------------------------------
+
+/// `erlang:binary_to_integer/1` -- parse a binary as a decimal integer.
+///
+/// Equivalent to `binary_to_integer(B, 10)`. Routes through the same
+/// `binary_to_integer_chars` helper as the /2 form.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::binary_to_integer/1`
+/// (calls `erts_internal:binary_to_integer(Binary, 10)`).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_integer", arity = 1, cost = 1)]
+pub fn bif_binary_to_integer_1(binary: Term) -> Result<Term, Exception> {
+    binary_to_integer_chars(&binary, 10)
+}
+
+/// `erlang:binary_to_integer/2` -- parse a binary as an integer in the
+/// given base (2..=36).
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::binary_to_integer/2`
+/// -> `erts/emulator/beam/big.c::erts_internal_binary_to_integer_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_integer", arity = 2, cost = 1)]
+pub fn bif_binary_to_integer_2(binary: Term, base: Term) -> Result<Term, Exception> {
+    let b = match &base.0 {
+        Repr::Int(n) if (2..=36).contains(n) => *n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    binary_to_integer_chars(&binary, b)
+}
+
+/// Shared body for `binary_to_integer/{1,2}`. Decodes the binary as
+/// ASCII bytes, accepts an optional leading `+` or `-` sign followed by
+/// one or more digits valid in `base`, then converts via the i64 fast
+/// path with bigint fallback on overflow.
+///
+/// Any non-digit byte, empty input, or non-binary input maps to `badarg`,
+/// matching OTP's `chars_to_integer` plus `c2int_is_invalid_char`.
+fn binary_to_integer_chars(binary: &Term, base: u32) -> Result<Term, Exception> {
+    use num_bigint::BigInt;
+
+    let bytes = match &binary.0 {
+        Repr::Binary(b) => b.as_slice(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if bytes.is_empty() {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    let (sign, body) = match bytes[0] {
+        b'+' => (1i64, &bytes[1..]),
+        b'-' => (-1i64, &bytes[1..]),
+        _ => (1i64, bytes),
+    };
+    if body.is_empty() {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // i64 fast path: try to multiply-accumulate, fall back on overflow.
+    let mut small: Option<i64> = Some(0);
+    let mut big: Option<BigInt> = None;
+    for &c in body {
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 10,
+            b'A'..=b'Z' => (c - b'A') as u32 + 10,
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        if d >= base {
+            return Err(Exception::badarg_no_interner());
+        }
+        if let Some(v) = small {
+            let next = v
+                .checked_mul(base as i64)
+                .and_then(|m| m.checked_add(d as i64));
+            match next {
+                Some(n) => small = Some(n),
+                None => {
+                    let mut nbig = BigInt::from(v);
+                    nbig *= base;
+                    nbig += d;
+                    small = None;
+                    big = Some(nbig);
+                }
+            }
+        } else if let Some(n) = big.as_mut() {
+            *n *= base;
+            *n += d;
+        }
+    }
+
+    // The fast path keeps the magnitude in `small`; the sign is applied
+    // last. Negation of `i64::MIN` overflows i64, so promote on the way
+    // out -- this matches OTP's range handling
+    // (`Sint`-fit integers become smalls, the rest become bignums via
+    // `big_norm`).
+    let term = if let Some(v) = small {
+        if sign < 0 {
+            match v.checked_neg() {
+                Some(n) => Term::int(n),
+                None => {
+                    let big = -BigInt::from(v);
+                    Term::bigint_or_int(big)
+                }
+            }
+        } else {
+            Term::int(v)
+        }
+    } else {
+        let mut n = big.expect("either small or big is set on each digit");
+        if sign < 0 {
+            n = -n;
+        }
+        Term::bigint_or_int(n)
+    };
+    Ok(term)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:iolist_to_binary/1
 // ---------------------------------------------------------------------------
 
@@ -2831,7 +3325,6 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_list_basic() {
         let r = bif_binary_to_list_inner(bin("abc")).unwrap();
-        // Expect cons cells [97, 98, 99].
         let expected = list_of_ints(&[97, 98, 99]);
         assert_eq!(r, expected);
     }
@@ -2850,11 +3343,6 @@ mod phase4_iter_tests {
 
     #[test]
     fn iolist_size_stack_safe_on_long_flat_list() {
-        // 10k-element flat list -- with the original recursive spine walk
-        // this exercised the depth path; the iterative spine walk runs
-        // in constant stack regardless. (A 100k list also passes the
-        // walker but trips `Term`'s recursive Drop impl on cleanup;
-        // see Known bugs (latent) for the Term-side recursion concern.)
         let bytes: Vec<i64> = (0..10_000).map(|i| (i % 256) as i64).collect();
         let list = list_of_ints(&bytes);
         let r = bif_iolist_size_inner(list).unwrap();
@@ -2872,6 +3360,400 @@ mod phase4_iter_tests {
                 assert!(b.iter().all(|&c| c == b'A'));
             }
             other => panic!("expected Binary, got {other:?}"),
+        }
+    }
+
+    // ---- nodes/2 InfoMap ----
+
+    fn list_of(items: &[Term]) -> Term {
+        items
+            .iter()
+            .rev()
+            .cloned()
+            .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))))
+    }
+    fn map_of(pairs: &[(Term, Term)]) -> Term {
+        Term(Repr::Map(pairs.to_vec()))
+    }
+
+    #[test]
+    fn nodes_2_visible_with_keys_returns_empty_list() {
+        let opts = map_of(&[(atom("connection_id"), atom("true"))]);
+        let r = bif_nodes_2_inner(atom("visible"), opts).unwrap();
+        assert!(matches!(r.0, Repr::Nil));
+    }
+
+    #[test]
+    fn nodes_2_this_with_both_keys_populates_self_entry() {
+        let opts = map_of(&[
+            (atom("connection_id"), atom("true")),
+            (atom("node_type"), atom("true")),
+        ]);
+        let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
+        let r_dbg = format!("{r:?}");
+        let cell = match r.into_repr() {
+            Repr::Cons(c) => *c,
+            _ => panic!("expected non-empty list, got {r_dbg}"),
+        };
+        let (head, tail) = cell;
+        assert!(matches!(tail.0, Repr::Nil));
+        let tup = match head.into_repr() {
+            Repr::Tuple(t) => t,
+            _ => panic!("expected tuple entry"),
+        };
+        assert_eq!(tup.len(), 2);
+        assert_eq!(tup[0], atom("nonode@nohost"));
+        let info = match &tup[1].0 {
+            Repr::Map(pairs) => pairs.clone(),
+            _ => panic!("expected info map"),
+        };
+        let lookup = |key: &str| {
+            info.iter()
+                .find(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == key))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(lookup("connection_id"), Some(atom("undefined")));
+        assert_eq!(lookup("node_type"), Some(atom("this")));
+    }
+
+    #[test]
+    fn nodes_2_this_with_node_type_only_omits_connection_id() {
+        let opts = map_of(&[(atom("node_type"), atom("true"))]);
+        let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
+        let cell = match r.into_repr() {
+            Repr::Cons(c) => *c,
+            _ => panic!(),
+        };
+        let tup = match cell.0.into_repr() {
+            Repr::Tuple(t) => t,
+            _ => panic!(),
+        };
+        let info = match &tup[1].0 {
+            Repr::Map(pairs) => pairs.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].0, atom("node_type"));
+    }
+
+    #[test]
+    fn nodes_2_this_with_false_keys_yields_empty_info_map() {
+        let opts = map_of(&[
+            (atom("connection_id"), atom("false")),
+            (atom("node_type"), atom("false")),
+        ]);
+        let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
+        let cell = match r.into_repr() {
+            Repr::Cons(c) => *c,
+            _ => panic!(),
+        };
+        let tup = match cell.0.into_repr() {
+            Repr::Tuple(t) => t,
+            _ => panic!(),
+        };
+        match &tup[1].0 {
+            Repr::Map(pairs) => assert!(pairs.is_empty()),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn nodes_2_rejects_unknown_key() {
+        let opts = map_of(&[(atom("nodedown_reason"), atom("true"))]);
+        let r = bif_nodes_2_inner(atom("this"), opts);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn nodes_2_rejects_non_boolean_value() {
+        let opts = map_of(&[(atom("connection_id"), Term::int(1))]);
+        let r = bif_nodes_2_inner(atom("this"), opts);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn nodes_2_rejects_non_map_opts() {
+        let r = bif_nodes_2_inner(atom("this"), Term::nil());
+        assert!(r.is_err());
+    }
+
+    // ---- float_to_binary/{1,2} + float_to_list/{1,2} ----
+
+    fn flt(v: f64) -> Term {
+        Term::from(v)
+    }
+    fn bin_str(t: &Term) -> String {
+        match &t.0 {
+            Repr::Binary(b) => String::from_utf8(b.clone()).unwrap(),
+            _ => panic!("not a binary: {t:?}"),
+        }
+    }
+    fn charlist_to_string(t: &Term) -> String {
+        let mut s = String::new();
+        let mut cur = t.clone();
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (h, tl) = *cell;
+                    match h.0 {
+                        Repr::Int(n) => s.push(n as u8 as char),
+                        _ => panic!(),
+                    }
+                    cur = tl;
+                }
+                _ => panic!(),
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn float_to_binary_1_legacy_matches_otp_scientific_20() {
+        let r = bif_float_to_binary_1_inner(flt(1.0)).unwrap();
+        assert_eq!(bin_str(&r), "1.00000000000000000000e+00");
+    }
+
+    #[test]
+    fn float_to_binary_2_short_matches_otp_shortest() {
+        let opts = list_of(&[atom("short")]);
+        let r = bif_float_to_binary_2_inner(flt(0.1), opts).unwrap();
+        assert_eq!(bin_str(&r), "0.1");
+    }
+
+    #[test]
+    fn float_to_binary_2_decimals_emits_fixed() {
+        let opts = list_of(&[Term(Repr::Tuple(vec![atom("decimals"), Term::int(4)]))]);
+        let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
+        assert_eq!(bin_str(&r), "7.1200");
+    }
+
+    #[test]
+    fn float_to_binary_2_decimals_compact_trims_zeros() {
+        let opts = list_of(&[
+            Term(Repr::Tuple(vec![atom("decimals"), Term::int(4)])),
+            atom("compact"),
+        ]);
+        let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
+        assert_eq!(bin_str(&r), "7.12");
+    }
+
+    #[test]
+    fn float_to_binary_2_compact_keeps_dot_zero_for_integer_valued() {
+        let opts = list_of(&[
+            Term(Repr::Tuple(vec![atom("decimals"), Term::int(3)])),
+            atom("compact"),
+        ]);
+        let r = bif_float_to_binary_2_inner(flt(5.0), opts).unwrap();
+        assert_eq!(bin_str(&r), "5.0");
+    }
+
+    #[test]
+    fn float_to_binary_2_scientific_3_matches_otp() {
+        let opts = list_of(&[Term(Repr::Tuple(vec![atom("scientific"), Term::int(3)]))]);
+        let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
+        assert_eq!(bin_str(&r), "7.120e+00");
+    }
+
+    #[test]
+    fn float_to_binary_2_negative_scientific() {
+        let opts = list_of(&[Term(Repr::Tuple(vec![atom("scientific"), Term::int(2)]))]);
+        let r = bif_float_to_binary_2_inner(flt(-1.5e-5), opts).unwrap();
+        assert_eq!(bin_str(&r), "-1.50e-05");
+    }
+
+    #[test]
+    fn float_to_binary_2_rejects_non_float() {
+        let opts = list_of(&[atom("short")]);
+        let r = bif_float_to_binary_2_inner(Term::int(1), opts);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn float_to_binary_2_rejects_unknown_option() {
+        let opts = list_of(&[atom("hex")]);
+        let r = bif_float_to_binary_2_inner(flt(1.0), opts);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn float_to_list_1_returns_charlist() {
+        let r = bif_float_to_list_1_inner(flt(1.0)).unwrap();
+        assert_eq!(charlist_to_string(&r), "1.00000000000000000000e+00");
+    }
+
+    #[test]
+    fn float_to_list_2_short_charlist() {
+        let opts = list_of(&[atom("short")]);
+        let r = bif_float_to_list_2_inner(flt(123.456), opts).unwrap();
+        assert_eq!(charlist_to_string(&r), "123.456");
+    }
+
+    // ---- list_to_float/1 ----
+
+    fn charlist(s: &str) -> Term {
+        let mut t = Term::nil();
+        for ch in s.chars().rev() {
+            t = Term(Repr::Cons(Box::new((Term::int(ch as i64), t))));
+        }
+        t
+    }
+
+    #[test]
+    fn list_to_float_1_decimal() {
+        let r = bif_list_to_float_1_inner(charlist("2.71")).unwrap();
+        match r.into_repr() {
+            Repr::Float(v) => assert!((v - 2.71).abs() < f64::EPSILON),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn list_to_float_1_scientific_round_trips() {
+        let r = bif_list_to_float_1_inner(charlist("2.2017764e+0")).unwrap();
+        match r.into_repr() {
+            Repr::Float(v) => assert!((v - 2.2017764).abs() < 1e-9),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn list_to_float_1_negative_with_exponent() {
+        let r = bif_list_to_float_1_inner(charlist("-1.5e-5")).unwrap();
+        match r.into_repr() {
+            Repr::Float(v) => assert!((v - (-1.5e-5)).abs() < 1e-20),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn list_to_float_1_rejects_no_decimal() {
+        let r = bif_list_to_float_1_inner(charlist("3"));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_float_1_rejects_no_fraction() {
+        let r = bif_list_to_float_1_inner(charlist("3."));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_float_1_rejects_empty() {
+        let r = bif_list_to_float_1_inner(Term::nil());
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_float_1_rejects_non_ascii() {
+        let r = bif_list_to_float_1_inner(charlist("\u{0100}"));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn float_to_list_then_list_to_float_round_trips_short() {
+        let opts = list_of(&[atom("short")]);
+        let formatted = bif_float_to_list_2_inner(flt(123456.789), opts).unwrap();
+        let r = bif_list_to_float_1_inner(formatted).unwrap();
+        match r.into_repr() {
+            Repr::Float(v) => assert!((v - 123456.789).abs() < 1e-9),
+            _ => panic!(),
+        }
+    }
+
+    // ---- binary_to_integer/{1,2} ----
+
+    #[test]
+    fn binary_to_integer_1_decimal() {
+        let r = bif_binary_to_integer_1_inner(bin("123")).unwrap();
+        assert!(matches!(r.0, Repr::Int(123)));
+    }
+
+    #[test]
+    fn binary_to_integer_1_negative() {
+        let r = bif_binary_to_integer_1_inner(bin("-99")).unwrap();
+        assert!(matches!(r.0, Repr::Int(-99)));
+    }
+
+    #[test]
+    fn binary_to_integer_1_positive_sign() {
+        let r = bif_binary_to_integer_1_inner(bin("+42")).unwrap();
+        assert!(matches!(r.0, Repr::Int(42)));
+    }
+
+    #[test]
+    fn binary_to_integer_1_empty_is_badarg() {
+        let r = bif_binary_to_integer_1_inner(bin(""));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn binary_to_integer_1_just_sign_is_badarg() {
+        let r = bif_binary_to_integer_1_inner(bin("-"));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn binary_to_integer_1_non_digit_is_badarg() {
+        let r = bif_binary_to_integer_1_inner(bin("12a"));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn binary_to_integer_1_non_binary_is_badarg() {
+        let r = bif_binary_to_integer_1_inner(Term::int(42));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn binary_to_integer_2_base_16_uppercase() {
+        let r = bif_binary_to_integer_2_inner(bin("3FF"), Term::int(16)).unwrap();
+        assert!(matches!(r.0, Repr::Int(1023)));
+    }
+
+    #[test]
+    fn binary_to_integer_2_base_16_lowercase() {
+        let r = bif_binary_to_integer_2_inner(bin("3ff"), Term::int(16)).unwrap();
+        assert!(matches!(r.0, Repr::Int(1023)));
+    }
+
+    #[test]
+    fn binary_to_integer_2_base_2() {
+        let r = bif_binary_to_integer_2_inner(bin("101"), Term::int(2)).unwrap();
+        assert!(matches!(r.0, Repr::Int(5)));
+    }
+
+    #[test]
+    fn binary_to_integer_2_invalid_digit_for_base_is_badarg() {
+        let r = bif_binary_to_integer_2_inner(bin("12"), Term::int(2));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn binary_to_integer_2_bad_base_is_badarg() {
+        let r = bif_binary_to_integer_2_inner(bin("10"), Term::int(99));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn binary_to_integer_1_overflows_to_bigint() {
+        let r = bif_binary_to_integer_1_inner(bin("1180591620717411303424")).unwrap();
+        match r.into_repr() {
+            Repr::BigInt(_) => {}
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binary_to_integer_1_i64_min_round_trip() {
+        let r = bif_binary_to_integer_1_inner(bin("-9223372036854775808")).unwrap();
+        match r.into_repr() {
+            Repr::Int(n) => assert_eq!(n, i64::MIN),
+            Repr::BigInt(b) => {
+                use num_traits::cast::ToPrimitive;
+                assert_eq!(b.to_i64(), Some(i64::MIN));
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 }

@@ -227,7 +227,7 @@ fn fold_seed(seed: &Term) -> Result<u64, Exception> {
             let mut acc: u64 = 0x9E3779B97F4A7C15;
             let mut cur = seed.clone();
             loop {
-                match cur.0 {
+                match cur.into_repr() {
                     Repr::Nil => break,
                     Repr::Cons(boxed) => {
                         let (head, tail) = *boxed;
@@ -485,11 +485,11 @@ mod tests {
         // forever; a future regression that wedges uniform/0 at a
         // constant would otherwise pass shape checks but fail this.
         bif_rand_seed_2_inner(atom_named("default"), Term(Repr::Int(7))).unwrap();
-        let a = match bif_rand_uniform_0_inner().unwrap().0 {
+        let a = match bif_rand_uniform_0_inner().unwrap().into_repr() {
             Repr::Float(f) => f,
             other => panic!("expected float, got {:?}", other),
         };
-        let b = match bif_rand_uniform_0_inner().unwrap().0 {
+        let b = match bif_rand_uniform_0_inner().unwrap().into_repr() {
             Repr::Float(f) => f,
             other => panic!("expected float, got {:?}", other),
         };

@@ -78,27 +78,29 @@ use crate::stdlib::{
     bif_atom_to_binary_2_inner, bif_atom_to_list_inner, bif_binary_part_2_inner,
     bif_binary_part_3_inner, bif_binary_to_atom_1_inner, bif_binary_to_atom_2_inner,
     bif_binary_to_existing_atom_1_inner, bif_binary_to_existing_atom_2_inner,
-    bif_binary_to_list_inner, bif_bit_size_inner, bif_byte_size_inner,
-    bif_convert_time_unit_3_inner, bif_display_inner, bif_dt_append_vm_tag_data_1_inner,
-    bif_dt_get_tag_0_inner, bif_dt_get_tag_data_0_inner, bif_dt_prepend_vm_tag_data_1_inner,
-    bif_dt_put_tag_1_inner, bif_dt_restore_tag_1_inner, bif_dt_spread_tag_1_inner,
-    bif_element_inner, bif_erlang_pre_loaded_0_inner, bif_erts_internal_list_to_integer_inner,
+    bif_binary_to_integer_1_inner, bif_binary_to_integer_2_inner, bif_binary_to_list_inner,
+    bif_bit_size_inner, bif_byte_size_inner, bif_convert_time_unit_3_inner, bif_display_inner,
+    bif_dt_append_vm_tag_data_1_inner, bif_dt_get_tag_0_inner, bif_dt_get_tag_data_0_inner,
+    bif_dt_prepend_vm_tag_data_1_inner, bif_dt_put_tag_1_inner, bif_dt_restore_tag_1_inner,
+    bif_dt_spread_tag_1_inner, bif_element_inner, bif_erlang_pre_loaded_0_inner,
+    bif_erts_internal_list_to_integer_inner, bif_float_to_binary_1_inner,
+    bif_float_to_binary_2_inner, bif_float_to_list_1_inner, bif_float_to_list_2_inner,
     bif_fun_info_2_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
     bif_has_prepared_code_on_load_inner, bif_hd_inner, bif_integer_to_binary_1_inner,
     bif_integer_to_binary_2_inner, bif_integer_to_list_inner, bif_iolist_size_inner,
     bif_iolist_to_binary_inner, bif_is_map_key_inner, bif_length_inner, bif_list_to_atom_inner,
-    bif_list_to_binary_inner, bif_list_to_tuple_inner, bif_make_fun_3_inner, bif_make_ref_0_inner,
-    bif_map_get_inner, bif_map_size_inner, bif_max_inner, bif_min_inner,
-    bif_monotonic_time_0_inner, bif_monotonic_time_1_inner, bif_nif_error_1_inner,
-    bif_nif_error_2_inner, bif_node_0_inner, bif_node_1_inner, bif_nodes_0_inner,
-    bif_nodes_1_inner, bif_nodes_2_inner, bif_not_inner, bif_or_inner, bif_os_getenv_1_inner,
-    bif_os_getenv_2_inner, bif_os_perf_counter_0_inner, bif_os_perf_counter_1_inner,
-    bif_os_system_time_0_inner, bif_os_system_time_1_inner, bif_prepare_loading_inner,
-    bif_put_2_inner, bif_raise_3_inner, bif_raise_inner, bif_size_inner, bif_subtract_op_inner,
-    bif_system_flag_2_inner, bif_system_time_0_inner, bif_system_time_1_inner,
-    bif_time_offset_0_inner, bif_time_offset_1_inner, bif_tl_inner, bif_tuple_size_inner,
-    bif_tuple_to_list_inner, bif_unique_integer_0_inner, bif_unique_integer_1_inner, bif_xor_inner,
-    bif_yield_0_inner,
+    bif_list_to_binary_inner, bif_list_to_float_1_inner, bif_list_to_tuple_inner,
+    bif_make_fun_3_inner, bif_make_ref_0_inner, bif_map_get_inner, bif_map_size_inner,
+    bif_max_inner, bif_min_inner, bif_monotonic_time_0_inner, bif_monotonic_time_1_inner,
+    bif_nif_error_1_inner, bif_nif_error_2_inner, bif_node_0_inner, bif_node_1_inner,
+    bif_nodes_0_inner, bif_nodes_1_inner, bif_nodes_2_inner, bif_not_inner, bif_or_inner,
+    bif_os_getenv_1_inner, bif_os_getenv_2_inner, bif_os_perf_counter_0_inner,
+    bif_os_perf_counter_1_inner, bif_os_system_time_0_inner, bif_os_system_time_1_inner,
+    bif_prepare_loading_inner, bif_put_2_inner, bif_raise_3_inner, bif_raise_inner, bif_size_inner,
+    bif_subtract_op_inner, bif_system_flag_2_inner, bif_system_time_0_inner,
+    bif_system_time_1_inner, bif_time_offset_0_inner, bif_time_offset_1_inner, bif_tl_inner,
+    bif_tuple_size_inner, bif_tuple_to_list_inner, bif_unique_integer_0_inner,
+    bif_unique_integer_1_inner, bif_xor_inner, bif_yield_0_inner,
 };
 use crate::telemetry::{
     TELEMETRY_COST, bif_telemetry_attach_4_inner, bif_telemetry_attach_many_4_inner,
@@ -764,6 +766,41 @@ fn shim_integer_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_integer_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_integer_to_binary_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_float_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_float_to_binary_1_inner(args[0].clone())
+}
+
+fn shim_float_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_float_to_binary_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_float_to_list_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_float_to_list_1_inner(args[0].clone())
+}
+
+fn shim_float_to_list_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_float_to_list_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_list_to_float_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_list_to_float_1_inner(args[0].clone())
+}
+
+fn shim_binary_to_integer_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_binary_to_integer_1_inner(args[0].clone())
+}
+
+fn shim_binary_to_integer_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_to_integer_2_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_iolist_to_binary(args: &[Term]) -> Result<Term, Exception> {
@@ -2220,6 +2257,60 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: STDLIB_COST,
         func: shim_integer_to_binary_2,
+    },
+    // --- float_to_binary / float_to_list / list_to_float
+    //     (BEAM-compat bug close-out: erlang float-conversion family).
+    //     See `crate::stdlib::format_float_with_opts` for the option-list
+    //     contract; OTP source `bif.c::do_float_to_charbuf`.
+    BifEntry {
+        module: "erlang",
+        function: "float_to_binary",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_float_to_binary_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "float_to_binary",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_float_to_binary_2,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "float_to_list",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_float_to_list_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "float_to_list",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_float_to_list_2,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "list_to_float",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_list_to_float_1,
+    },
+    // --- binary_to_integer/{1,2} (BEAM-compat bug close-out).
+    BifEntry {
+        module: "erlang",
+        function: "binary_to_integer",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_binary_to_integer_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "binary_to_integer",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_binary_to_integer_2,
     },
     BifEntry {
         module: "erlang",

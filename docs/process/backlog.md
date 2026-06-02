@@ -50,11 +50,6 @@ Bounded = single chunk of work, no substrate prerequisites.
   `init:get_argument(feature)`. Plumb in `InitArgs` from the parsed
   `VmArgs` -- shape is OTP's "list of value-lists per flag" map.
 
-- **`nodes/2` InfoMap is `#{}`.** Requested keys (`connection_id`,
-  `node_type`, `nodedown_reason`) deliberately not populated;
-  pattern-matching consumers see the wrong shape. Implement the
-  three keys against the connection table.
-
 - **`erlang:spawn_opt(F, O)` with `fun_arity != 0` raises `badarg`
   synchronously at the parent.** OTP semantics: spawn succeeds
   (returns pid), child crashes with `{badarity, {F, []}}` on its
@@ -72,25 +67,6 @@ Bounded = single chunk of work, no substrate prerequisites.
   on Exiting.** Same shape: succeed against an Exiting process
   where OTP would surface `noproc` / similar. Thread the same
   `is_alive` predicate through each.
-
-- **`erlang:float_to_binary/{1,2}` missing.** 3 OTP callers
-  including `io_lib` + the `:json` encoder Phoenix uses for
-  LiveView assigns. `Elixir.Float.to_string/{1,2}` delegates to
-  this. The `/1` form uses `[:short]` -- Grisu3-style shortest-
-  roundtrip per OTP's `erts/emulator/sys/common/erl_printf_format.c
-  ::sys_double_to_str`. The `/2` form takes `[{:decimals, N}]` /
-  `[{:scientific, N}]` / `:compact`.
-
-- **`erlang:float_to_list/{1,2}` missing.** 13 OTP callers. Maps
-  onto `float_to_binary/{1,2}` with binary->list conversion.
-
-- **`erlang:list_to_float/1` missing.** 10 OTP callers (`calendar`,
-  `crashdump_viewer`, etc.). Inverse of `float_to_list/1`; can
-  delegate to Rust's `f64::from_str` with charlist->str conversion.
-
-- **`erlang:binary_to_integer/{1,2}` missing.** 11 OTP callers
-  including `calendar`. Sibling of `binary_to_atom`/
-  `binary_to_existing_atom`; UTF-8 decode + integer parse.
 
 - **`error_logger:limit_term/1` autoload failure.** The macro_log
   spike (this session, commit `1c52e2f`, reverted) showed
