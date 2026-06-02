@@ -18,6 +18,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use erly_epmd_tokio::EpmdClient;
@@ -55,9 +56,39 @@ pub struct EpmdGuard {
     port: u16,
 }
 
+/// Process-wide mutex around the free-port-pick + epmd-bind window.
+///
+/// Mirrors the fix in `dreamvm-node/tests/common/mod.rs`: `free_port`
+/// returns a port after dropping its throwaway listener, leaving the port
+/// racy until something rebinds it. Without serialisation, two concurrent
+/// tests in the same binary can both pick the same port and one spawn
+/// loses (epmd's bind fails silently inside the daemonised child; `start`
+/// then returns `None` after the connect-deadline times out). Holding the
+/// mutex through pick + health-check makes the window atomic per process.
+static EPMD_BIND_GATE: Mutex<()> = Mutex::new(());
+
 impl EpmdGuard {
+    /// Pick a free port and start a private `epmd`, retrying on startup
+    /// failure (a peer's bind can race the daemonised child's). Returns
+    /// `None` only after `MAX_ATTEMPTS` retries.
+    pub fn start_on_free_port() -> Option<Self> {
+        const MAX_ATTEMPTS: usize = 8;
+        let _gate = EPMD_BIND_GATE.lock().expect("EPMD_BIND_GATE poisoned");
+        for _ in 0..MAX_ATTEMPTS {
+            let port = free_port();
+            if let Some(guard) = Self::start(port) {
+                return Some(guard);
+            }
+        }
+        None
+    }
+
     /// Start a private `epmd` on `port`, waiting until it accepts connections.
     /// Returns `None` if it could not be spawned or did not come up in time.
+    ///
+    /// Callers picking the port via `free_port` should prefer
+    /// `start_on_free_port` -- raw `start(port)` is racy across concurrent
+    /// tests that share an ephemeral-port allocator.
     pub fn start(port: u16) -> Option<Self> {
         let child = otp_command("epmd")
             .arg("-daemon")

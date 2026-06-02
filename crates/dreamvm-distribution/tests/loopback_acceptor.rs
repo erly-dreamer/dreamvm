@@ -37,7 +37,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
 
 mod common;
-use common::{EpmdGuard, epmd_available, free_port, initiator_identity};
+use common::{EpmdGuard, epmd_available, initiator_identity};
 
 const COOKIE: &str = "loopbackcookie";
 
@@ -55,11 +55,10 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
         eprintln!("hint: `epmd` not on PATH; skipping loopback acceptor test");
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };
@@ -153,11 +152,10 @@ async fn dream_rejects_bad_cookie_peer() {
         eprintln!("hint: `epmd` not on PATH; skipping bad-cookie acceptor test");
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };
