@@ -45,7 +45,7 @@ use crate::exc::{
 use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
     bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner, bif_io_setopts_1_inner,
-    bif_io_setopts_2_inner,
+    bif_io_setopts_2_inner, bif_prim_tty_isatty_inner,
 };
 use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
 use crate::stdlib::{
@@ -667,6 +667,11 @@ fn shim_io_setopts_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_io_setopts_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_io_setopts_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_prim_tty_isatty(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_prim_tty_isatty_inner(args[0].clone())
 }
 
 fn shim_tuple_to_list(args: &[Term]) -> Result<Term, Exception> {
@@ -1688,6 +1693,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: IO_FORMAT_COST,
         func: shim_io_setopts_2,
+    },
+    BifEntry {
+        module: "prim_tty",
+        function: "isatty",
+        arity: 1,
+        cost: IO_FORMAT_COST,
+        func: shim_prim_tty_isatty,
     },
     // --- term_to_binary / binary_to_term (B.5) ---
     // External-term-format codec. Phoenix uses these for ETS storage of

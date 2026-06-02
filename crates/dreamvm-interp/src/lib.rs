@@ -2878,6 +2878,19 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
         }
         "thread_pool_size" => Some(Term::from(0_i64)),
         "smp_support" => Some(atom("false")),
+        // `endian` -- host endianness as a code-point-stream atom `little` |
+        // `big`. Elixir's `System.endianness/0` exposes this (`lib/elixir/
+        // lib/system.ex` `def endianness do :erlang.system_info(:endian) end`)
+        // and `elixir:check_endianness/0` calls it during `elixir:start/2`'s
+        // boot. OTP source: `erl_bif_info.c::system_info_1` `am_endian`.
+        // Pick from compile-time target.
+        "endian" => {
+            if cfg!(target_endian = "little") {
+                Some(atom("little"))
+            } else {
+                Some(atom("big"))
+            }
+        }
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)

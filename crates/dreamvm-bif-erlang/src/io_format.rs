@@ -283,6 +283,57 @@ pub fn bif_io_setopts_1(_opts: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// prim_tty:isatty/1 -- terminal-detection NIF
+// ---------------------------------------------------------------------------
+//
+// `prim_tty.beam` is one of the modules DREAM cannot IR-lower (it uses
+// `nif_start`, opcode 179, the BEAM marker for NIF-stub functions).
+// Elixir's `elixir:start/2` calls `prim_tty:isatty(stdout)` to decide
+// whether to enable ANSI colour. Without a native BIF the autoloaded
+// body raises `error:undef`, which propagates out of elixir:start as
+// `bad_return`.
+//
+// The real OTP NIF (`erts/emulator/nifs/common/prim_tty_nif.c`) calls
+// the POSIX `isatty(3)` syscall; DREAM uses Rust's `std::io::IsTerminal`
+// which routes to the same syscall. Returns `true` | `false` | `ebadf`
+// per the OTP type spec (`isatty(stdin | stdout | stderr | tty()) ->
+// boolean() | ebadf`).
+
+/// `prim_tty:isatty/1` -- query whether a file descriptor is a terminal.
+///
+/// Accepts `stdin` / `stdout` / `stderr` atoms. Other values (a real
+/// tty handle resource) raise `ebadf` -- DREAM does not yet model
+/// tty handles.
+///
+/// OTP source: `lib/kernel/src/prim_tty.erl:isatty/1` (NIF stub);
+/// `erts/emulator/nifs/common/prim_tty_nif.c::isatty_nif`.
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "isatty", arity = 1, cost = 1)]
+pub fn bif_prim_tty_isatty(fd: Term) -> Result<Term, Exception> {
+    use std::io::IsTerminal;
+    let result = match &fd.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "stdin" => std::io::stdin().is_terminal(),
+            "stdout" => std::io::stdout().is_terminal(),
+            "stderr" => std::io::stderr().is_terminal(),
+            _ => {
+                return Ok(Term::atom(
+                    erly_symbols::Atom::from_utf8(b"ebadf").expect("ebadf is valid atom"),
+                ));
+            }
+        },
+        _ => {
+            return Ok(Term::atom(
+                erly_symbols::Atom::from_utf8(b"ebadf").expect("ebadf is valid atom"),
+            ));
+        }
+    };
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(if result { b"true" } else { b"false" })
+            .expect("true/false is valid atom"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
