@@ -247,23 +247,24 @@ fn plaintext_prober_against_tls_daemon_is_pang() {
     );
 }
 
-/// G1a endpoint-listens (Phase 6.1): each daemon's Phoenix endpoint
-/// binds its per-node port and accepts TCP connections after the
-/// `--start dream_acceptance` boot sequence completes.
+/// G1a endpoint-listens (Phase 6.2): each daemon's Phoenix endpoint
+/// binds its per-node HTTPS port and completes a TLS handshake after
+/// the `--start dream_acceptance` boot sequence completes.
 ///
 /// Uses [`start_cluster_with_acceptance_app`], which writes per-node
 /// code paths + a `sys.config` override that flips
-/// `server: false -> true` + injects a plain `http:` block on a
-/// per-node ephemeral port. The acceptance is a TCP connect against
-/// that port: a live Bandit listener is connectable; a daemon that
-/// failed to boot the endpoint is not.
+/// `server: false -> true` + injects an `https:` block on a per-node
+/// ephemeral port, pointing at the shared cluster HTTPS leaf cert/key.
+/// The acceptance is a TLS handshake against that port using the
+/// cluster's CA as the single trust anchor: a live Bandit HTTPS
+/// listener completes the handshake; a daemon that failed to boot the
+/// endpoint, or whose `ssl` application's start_link tripped on the
+/// crypto-BIF surface, will not.
 ///
-/// HTTPS is deferred to Phase 6.2 (the crypto-BIF expansion): the OTP
-/// `ssl` application's start_link needs `crypto:supports/0` +
-/// AES-GCM / ChaCha20 / ECDH / ECDSA / HKDF + X.509 / `public_key`,
-/// well beyond DREAM's current hash + HMAC + CSPRNG surface. The
-/// bind assertion is the load-bearing acceptance for Phase 6.1; the
-/// TLS handshake assertion lands once the crypto surface is in.
+/// Phase 6.2 closes the load-bearing crypto-BIF gap
+/// (`crypto:supports/{0,1}` + `ssl:sockname/1`) that previously blocked
+/// HTTPS; the load-bearing acceptance for HTTPS is the TLS handshake,
+/// not just a TCP connect.
 #[test]
 fn g1a_endpoint_listens_on_each_node() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
@@ -272,18 +273,39 @@ fn g1a_endpoint_listens_on_each_node() {
     let _ =
         epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
 
-    // The endpoint comes up after the daemon's `start_apps` boot
-    // sequence runs (after EPMD registration, after dist listen). Allow
-    // generous slack: provisioning OTP + Elixir + Phoenix supervision is
-    // a multi-second tree on a debug build.
+    // The endpoint comes up after the daemon's `start_apps` boot sequence
+    // runs (after EPMD registration, after dist listen). Allow generous slack:
+    // provisioning OTP + Elixir + Phoenix supervision is a multi-second tree
+    // on a debug build, and TLS handshake adds the ssl-app boot on top.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime for G1a HTTPS probe");
+    let (cert, key) = cluster.https_cert();
+    let ca_pem = cluster.pki.ca_pem.clone();
+
     for daemon in &cluster.daemons {
         let port = daemon
             .endpoint_port
             .expect("acceptance-app daemons allocate an endpoint port");
+
+        // First: the port has to be TCP-connectable at all. This rules out
+        // "daemon never bound" before the TLS handshake adds its own failure
+        // modes; a sharper error message when the bind itself was the gap.
         assert!(
             harness::tcp_connectable(port, Duration::from_secs(30)),
             "G1a: node {}'s endpoint port {port} must accept a TCP connection \
              after the daemon's start_apps boot sequence runs",
+            daemon.node,
+        );
+
+        // Then: a real TLS handshake against the bound port must complete.
+        // This is the load-bearing crypto-BIF / ssl-application gate.
+        let result = rt.block_on(tls_client::https_connect(port, &ca_pem, cert, key));
+        assert!(
+            result.is_ok(),
+            "G1a: node {}'s endpoint must complete a TLS handshake on port {port} \
+             once the ssl application is running: {result:?}",
             daemon.node,
         );
     }

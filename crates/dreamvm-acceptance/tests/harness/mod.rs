@@ -243,18 +243,28 @@ fn write_dream_toml(
 
 /// Write a per-node `sys.config` carrying the Phoenix endpoint env override.
 ///
-/// Phase 6.1: the committed `config/config.exs` sets `server: false`, so the
+/// Phase 6.2: the committed `config/config.exs` sets `server: false`, so the
 /// endpoint supervisor starts without the Bandit listener. The daemon ingests
 /// this file via `--sys-config` BEFORE `application:ensure_all_started/1`, so
 /// the override wins over the compile-time baseline -- same pattern an
 /// operator uses to per-environment customise an OTP release.
 ///
-/// The keys mirror those `crates/dreamvm/tests/phase6_endpoint_bind.rs`
-/// sets in-process (kept in sync deliberately: a change to the endpoint
-/// shape needs to land in both places). HTTPS is deferred to Phase 6.2
-/// pending crypto-BIF expansion; plain HTTP proves the bind.
-fn write_sys_config(dir: &Path, idx: usize, http_port: u16) -> PathBuf {
+/// The endpoint runs HTTPS only (`http: false`, `https: [...]`) using the
+/// shared cluster HTTPS leaf cert/key. Phase 6.2's crypto-BIF lift
+/// (`crypto:supports/{0,1}` + `ssl:sockname/1`) unblocked this path.
+fn write_sys_config(
+    dir: &Path,
+    idx: usize,
+    https_port: u16,
+    cert_pem: &Path,
+    key_pem: &Path,
+) -> PathBuf {
     let path = dir.join(format!("sys-n{}.config", idx + 1));
+    // The cert/key paths are interpolated as Erlang strings (lists of bytes);
+    // Bandit / ThousandIsland accept either binaries or strings for the
+    // `:certfile` / `:keyfile` options.
+    let cert_str = cert_pem.to_string_lossy();
+    let key_str = key_pem.to_string_lossy();
     // Erlang term form. Atom names containing a `.` (Elixir modules) need
     // single-quoting; ASCII atoms unquoted is standard OTP shape.
     let text = format!(
@@ -263,7 +273,13 @@ fn write_sys_config(dir: &Path, idx: usize, http_port: u16) -> PathBuf {
            {{'Elixir.DreamAcceptanceWeb.Endpoint', [\n      \
              {{server, true}},\n      \
              {{adapter, 'Elixir.Bandit.PhoenixAdapter'}},\n      \
-             {{http, [{{ip, {{127, 0, 0, 1}}}}, {{port, {http_port}}}]}},\n      \
+             {{http, false}},\n      \
+             {{https, [\n        \
+                {{ip, {{127, 0, 0, 1}}}},\n        \
+                {{port, {https_port}}},\n        \
+                {{certfile, \"{cert_str}\"}},\n        \
+                {{keyfile, \"{key_str}\"}}\n      \
+             ]}},\n      \
              {{secret_key_base, <<\"acceptance-skeleton-secret-not-for-production-phase6-padding-padding\">>}},\n      \
              {{pubsub_server, 'Elixir.DreamAcceptance.PubSub'}},\n      \
              {{live_view, [{{signing_salt, <<\"acceptance\">>}}]}},\n      \
@@ -556,12 +572,19 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
         let mut cmd = Command::new(&bin);
         cmd.arg("daemon").arg("--config").arg(&toml);
 
-        // Phase 6.1: per-node sys.config carries the endpoint env override
-        // (server: true, plain HTTP on a per-node port). Only written for
+        // Phase 6.2: per-node sys.config carries the endpoint env override
+        // (server: true, HTTPS-only on a per-node port). Only written for
         // the acceptance-app shape; the dist-only cluster has no endpoint.
+        // The HTTPS leaf cert + key come from the shared cluster PKI.
         let endpoint_port = if code_paths.is_some() {
             let port = free_port();
-            let sys_config = write_sys_config(dir.path(), idx, port);
+            let sys_config = write_sys_config(
+                dir.path(),
+                idx,
+                port,
+                &pki.https.cert_pem,
+                &pki.https.key_pem,
+            );
             cmd.arg("--sys-config").arg(&sys_config);
             Some(port)
         } else {
