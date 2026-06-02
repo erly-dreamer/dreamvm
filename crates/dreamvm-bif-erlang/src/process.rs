@@ -4383,6 +4383,63 @@ mod tests {
         assert!(is_atom_named(&result, "undefined"));
     }
 
+    // -----------------------------------------------------------------------
+    // erlang:is_process_alive/1
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn is_process_alive_returns_true_for_live_pid() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let live_erl = pt.spawn(SpawnOpts::default());
+        let live_term = Term(Repr::Pid(Pid::new(live_erl)));
+        let result = bif_is_process_alive_inner(&caller, live_term, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "true"));
+    }
+
+    #[test]
+    fn is_process_alive_returns_false_for_unknown_pid() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        // Generate a pid that was never registered in the table.
+        let unknown = PidGenerator::local().next();
+        let term = Term(Repr::Pid(Pid::new(unknown)));
+        let result = bif_is_process_alive_inner(&caller, term, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "false"));
+    }
+
+    #[test]
+    fn is_process_alive_returns_false_for_exiting_pid() {
+        // OTP traps until the exit completes; the observable answer
+        // to a caller racing with the exit is effectively `false`.
+        // DREAM short-circuits this by treating `Exiting` as not-alive.
+        // `ProcessTable::exit_process` transitions Exiting -> Exited
+        // atomically in our simple-driver path, so directly set
+        // Exiting here to pin the in-between state the BIF guards on.
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        if let Some(proc) = pt.get_mut(&target_erl) {
+            proc.status = ProcessStatus::Exiting(
+                dreamvm_process::ExitReason::Abnormal(Term::int(1)).as_exit_status(),
+            );
+        }
+        let term = Term(Repr::Pid(Pid::new(target_erl)));
+        let result = bif_is_process_alive_inner(&caller, term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "false"),
+            "Exiting process should report not-alive, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn is_process_alive_badarg_on_non_pid() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let result = bif_is_process_alive_inner(&caller, Term::int(42), &mut pt);
+        assert!(result.is_err());
+    }
+
     #[test]
     fn process_info_links_key_returns_list() {
         let mut pt = make_table();
