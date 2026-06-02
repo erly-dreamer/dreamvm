@@ -1,0 +1,361 @@
+//! v0.5 Phase 6.3 in-process empirical probe: HTTP request through the
+//! Phoenix endpoint.
+//!
+//! Phase 6.2 closed the TLS handshake against the bound endpoint; this
+//! probe is the next step in the boot-substrate program: drive a real
+//! HTTP GET / request through Bandit + Plug + Phoenix.Router and assert
+//! a 200 with the LiveView mount markup comes back.
+//!
+//! This runs in-process (no daemon spawn) so the empirical iter loop is
+//! fast: a single `cargo test` per round. Failures here drive Phase 6.3's
+//! substrate-gap discovery (the daemon side rides the same boot, so a
+//! fix here translates directly to a green G1b assertion).
+//!
+//! The probe is gated by the acceptance Phoenix build tree being present
+//! (`just acceptance-fixtures`) -- same skip shape as `phase6_endpoint_
+//! bind_https.rs`. Marked `#[ignore]` so the regular preflight gate stays
+//! green; flip the ignore when the request path works.
+
+#![allow(clippy::too_many_lines)]
+
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+use dreamvm_sched::{BootExecutor, Scheduler};
+use erly_etf::Term as EtfTerm;
+use erly_symbols::Atom;
+use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::TlsConnector;
+
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    root.is_dir().then_some(root)
+}
+
+fn mise_elixir_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    root.is_dir().then_some(root)
+}
+
+fn phoenix_build_root() -> Option<PathBuf> {
+    let root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../acceptance/phoenix_app/_build/prod/lib");
+    root.canonicalize().ok().filter(|r| r.is_dir())
+}
+
+fn collect_ebins(root: &Path) -> Vec<PathBuf> {
+    let lib = root.join("lib");
+    let read_root = if lib.is_dir() { &lib } else { root };
+    let Ok(read) = std::fs::read_dir(read_root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = read
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("ascii atom")
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind 0")
+        .local_addr()
+        .expect("local_addr")
+        .port()
+}
+
+fn tcp_connectable(port: u16, timeout: Duration) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn mint_self_signed(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "dream phase6.3 probe");
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress("127.0.0.1".parse().expect("valid ip")));
+    let cert = params.self_signed(&key).expect("self-sign");
+    let cert_path = dir.join("phase6_3.cert.pem");
+    let key_path = dir.join("phase6_3.key.pem");
+    std::fs::write(&cert_path, cert.pem()).expect("write cert");
+    std::fs::write(&key_path, key.serialize_pem()).expect("write key");
+    (cert_path, key_path, cert.der().to_vec())
+}
+
+fn build_endpoint_override(https_port: u16, certfile: &Path, keyfile: &Path) -> BootInstruction {
+    let ip = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(127),
+        EtfTerm::SmallInteger(0),
+        EtfTerm::SmallInteger(0),
+        EtfTerm::SmallInteger(1),
+    ]);
+    let https = EtfTerm::List {
+        elements: vec![
+            EtfTerm::Tuple(vec![EtfTerm::Atom(atom("ip")), ip]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("port")),
+                EtfTerm::Integer(i32::from(https_port)),
+            ]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("certfile")),
+                EtfTerm::Binary(certfile.to_string_lossy().as_bytes().to_vec()),
+            ]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("keyfile")),
+                EtfTerm::Binary(keyfile.to_string_lossy().as_bytes().to_vec()),
+            ]),
+        ],
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let endpoint_env = EtfTerm::List {
+        elements: vec![
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("server")),
+                EtfTerm::Atom(atom("true")),
+            ]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("adapter")),
+                EtfTerm::Atom(atom("Elixir.Bandit.PhoenixAdapter")),
+            ]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("http")),
+                EtfTerm::Atom(atom("false")),
+            ]),
+            EtfTerm::Tuple(vec![EtfTerm::Atom(atom("https")), https]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("secret_key_base")),
+                EtfTerm::Binary(
+                    "acceptance-skeleton-secret-not-for-production-phase6-3-probe-padding-padding"
+                        .as_bytes()
+                        .to_vec(),
+                ),
+            ]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("pubsub_server")),
+                EtfTerm::Atom(atom("Elixir.DreamAcceptance.PubSub")),
+            ]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("live_view")),
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(atom("signing_salt")),
+                        EtfTerm::Binary(b"acceptance".to_vec()),
+                    ])],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            ]),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("url")),
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(atom("host")),
+                        EtfTerm::Binary(b"localhost".to_vec()),
+                    ])],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            ]),
+        ],
+        tail: Box::new(EtfTerm::Nil),
+    };
+    BootInstruction::Apply(ApplyEntry {
+        module: atom("application"),
+        function: atom("set_env"),
+        args: vec![
+            EtfTerm::Atom(atom("dream_acceptance")),
+            EtfTerm::Atom(atom("Elixir.DreamAcceptanceWeb.Endpoint")),
+            endpoint_env,
+        ],
+    })
+}
+
+/// Issue HTTP GET / over TLS to the endpoint, returning the raw response bytes.
+async fn http_get(port: u16, leaf_der: Vec<u8>) -> Result<Vec<u8>, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = RootCertStore::empty();
+    let der = CertificateDer::from(leaf_der);
+    roots.add(der).map_err(|e| format!("add anchor: {e}"))?;
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+    let server_name = ServerName::try_from("localhost").map_err(|e| format!("server_name: {e}"))?;
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("tcp connect: {e}"))?;
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("tls handshake: {e}"))?;
+    let request = b"GET / HTTP/1.1\r\n\
+                    Host: localhost\r\n\
+                    User-Agent: dreamvm-phase6.3/0.1\r\n\
+                    Accept: */*\r\n\
+                    Connection: close\r\n\
+                    \r\n";
+    tls.write_all(request)
+        .await
+        .map_err(|e| format!("write: {e}"))?;
+    tls.flush().await.map_err(|e| format!("flush: {e}"))?;
+    let mut buf = Vec::with_capacity(8192);
+    tls.read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("read: {e}"))?;
+    Ok(buf)
+}
+
+#[test]
+#[ignore = "phase 6.3 in-flight: empirical probe for HTTP request handling"]
+fn phase6_3_get_root_returns_liveview_html() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skipping phase6.3 probe: mise OTP 28.3 not installed");
+        return;
+    };
+    let Some(elixir_root) = mise_elixir_root() else {
+        eprintln!("skipping phase6.3 probe: mise Elixir 1.19.4-otp-28 not installed");
+        return;
+    };
+    let Some(phoenix_root) = phoenix_build_root() else {
+        eprintln!(
+            "skipping phase6.3 probe: acceptance Phoenix app not built. \
+             Run `just acceptance-fixtures` first."
+        );
+        return;
+    };
+
+    let https_port = free_port();
+    let pki_dir = tempfile::tempdir().expect("tempdir");
+    let (cert_pem, key_pem, leaf_der) = mint_self_signed(pki_dir.path());
+
+    let mut ebins = collect_ebins(&otp_root);
+    ebins.extend(collect_ebins(&elixir_root));
+    for e in std::fs::read_dir(&phoenix_root)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+    {
+        let ebin = e.path().join("ebin");
+        if ebin.is_dir() {
+            ebins.push(ebin);
+        }
+    }
+
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    for ebin in &ebins {
+        sched.code_path_mut().add_pathz(ebin.clone());
+    }
+
+    let mut instructions = dreamvm_logging::make_logger_preamble(true);
+    instructions.push(build_endpoint_override(https_port, &cert_pem, &key_pem));
+    for app in ["kernel", "elixir", "logger", "dream_acceptance"] {
+        instructions.push(BootInstruction::Apply(ApplyEntry {
+            module: atom("application"),
+            function: atom("ensure_all_started"),
+            args: vec![EtfTerm::Atom(atom(app))],
+        }));
+    }
+    let script = BootScript {
+        name: "phase6_3".into(),
+        version: "1.0".into(),
+        instructions,
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let _guard = runtime.enter();
+
+    BootExecutor::new(&mut sched)
+        .run(&script)
+        .unwrap_or_else(|e| panic!("phase6.3 boot failed:\n  {e}"));
+
+    let (ctrl, _ets) = sched.application_env_mut();
+    assert!(
+        ctrl.is_running("dream_acceptance"),
+        "dream_acceptance not running after boot"
+    );
+
+    assert!(
+        tcp_connectable(https_port, Duration::from_secs(5)),
+        "endpoint port {https_port} must be TCP-connectable",
+    );
+
+    // Drive the scheduler in a background thread while the HTTP request
+    // runs. The endpoint is bound on bandit's listener process which lives
+    // inside the scheduler; without continuous scheduling, the accept
+    // handler cannot fire.
+    //
+    // CRITICAL: the driver thread must enter the tokio runtime context
+    // so the BIF traps (`trap_io`) can spawn their driver tasks onto the
+    // shared runtime. Without `Handle::enter()`, `tokio::runtime::Handle::
+    // try_current()` returns Err inside `trap_io`, the BIF returns badarg,
+    // and the acceptor crash-loops forever.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_drive = stop.clone();
+    let handle = runtime.handle().clone();
+    let drive_handle = std::thread::spawn(move || {
+        let _guard = handle.enter();
+        while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
+            for _ in 0..64 {
+                let _ = sched.run_one();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let result = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), http_get(https_port, leaf_der)).await
+    });
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = drive_handle.join();
+
+    match result {
+        Ok(Ok(bytes)) => {
+            let text = String::from_utf8_lossy(&bytes);
+            eprintln!("response bytes: {}", bytes.len());
+            eprintln!("response preview:\n{}", &text[..text.len().min(1024)]);
+            assert!(
+                text.starts_with("HTTP/1.1 200"),
+                "expected 200 OK, got: {}",
+                &text[..text.len().min(200)]
+            );
+            assert!(
+                text.contains("id=\"counter\""),
+                "expected LiveView mount marker, body: {text}"
+            );
+        }
+        Ok(Err(e)) => panic!("phase6.3: HTTP GET failed: {e}"),
+        Err(_) => {
+            panic!("phase6.3: HTTP GET timed out (20s) — bandit/plug never produced a response")
+        }
+    }
+}
