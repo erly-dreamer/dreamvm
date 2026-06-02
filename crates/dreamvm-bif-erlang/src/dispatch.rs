@@ -65,10 +65,6 @@ use crate::math_mod::{
     bif_math_tanh_1_inner,
 };
 use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
-use crate::rand_mod::{
-    RAND_COST, bif_rand_seed_1_inner, bif_rand_seed_2_inner, bif_rand_uniform_0_inner,
-    bif_rand_uniform_1_inner,
-};
 use crate::re::{
     RE_COST, bif_re_compile_1_inner, bif_re_compile_2_inner, bif_re_import_1_inner,
     bif_re_inspect_2_inner, bif_re_run_2_inner, bif_re_run_3_inner,
@@ -1228,35 +1224,6 @@ fn shim_re_import_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_re_inspect_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_re_inspect_2_inner(args[0].clone(), args[1].clone())
-}
-
-// --- rand:seed / rand:uniform ---------------------------------------------
-//
-// Real native implementations replacing the iter-46 `dreamvm-bif-inet`
-// stubs that returned `ok` (lying about the OTP `state()` shape) and the
-// always-`1` placeholder. `rand.beam` cannot IR-lower (opcode 118
-// bs_get_float2) so the user-module body cannot run; these are the
-// permanent BIF surface until that opcode lands and the loaded body
-// supersedes them.
-
-fn shim_rand_seed_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_rand_seed_1_inner(args[0].clone())
-}
-
-fn shim_rand_seed_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_rand_seed_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_rand_uniform_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    bif_rand_uniform_0_inner()
-}
-
-fn shim_rand_uniform_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_rand_uniform_1_inner(args[0].clone())
 }
 
 // --- unicode:characters_to_list -------------------------------------------
@@ -2654,39 +2621,8 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: RE_COST,
         func: shim_re_import_1,
     },
-    // --- rand:seed / rand:uniform ---
-    // OTP's `rand.beam` cannot IR-lower (opcode 118 `bs_get_float2`);
-    // these natives back the public surface. Replaces the iter-46
-    // stubs in `dreamvm-bif-inet` that returned the atom `ok` and a
-    // constant `1`. See `crate::rand_mod`.
-    BifEntry {
-        module: "rand",
-        function: "seed",
-        arity: 1,
-        cost: RAND_COST,
-        func: shim_rand_seed_1,
-    },
-    BifEntry {
-        module: "rand",
-        function: "seed",
-        arity: 2,
-        cost: RAND_COST,
-        func: shim_rand_seed_2,
-    },
-    BifEntry {
-        module: "rand",
-        function: "uniform",
-        arity: 0,
-        cost: RAND_COST,
-        func: shim_rand_uniform_0,
-    },
-    BifEntry {
-        module: "rand",
-        function: "uniform",
-        arity: 1,
-        cost: RAND_COST,
-        func: shim_rand_uniform_1,
-    },
+    // rand:seed / rand:uniform live in PROCESS_BIF_REGISTRY -- state is
+    // per-process (see crate::rand_mod and `Process::rand_state`).
     // --- unicode:characters_to_list (v0.5 Phase 4 iter 48) ---
     // Native chardata->codepoint flattening. Short-circuits the
     // `unicode.beam` wrappers whose bodies are NIF stubs that would

@@ -43,22 +43,6 @@ Each is a "OTP returns X, DREAM returns Y" gap. A reasonable
 `.beam` file from real OTP code would observe the divergence.
 Bounded = single chunk of work, no substrate prerequisites.
 
-- **`rand:*` state is `thread_local!`, not per-process.** The
-  iter-46 stubs were replaced with real Xoshiro256++ (`aca8e26`),
-  but the agent stored the PRNG state on a `thread_local!` Cell
-  instead of OTP's `?SEED_DICT` (per-process pdict under
-  `'rand_seed'`). On the current single-pool scheduler this
-  approximates per-process semantics for the common case, but
-  divergence is observable: (1) two processes time-sliced on the
-  same scheduler thread share the seed and step each other's
-  stream; (2) when multi-worker scheduling lands, a process that
-  migrates between threads sees its stream reset. **Fix:** make
-  the rand BIFs `wants_process = true` and read/write the seed
-  via `ProcessImpl::pdict` under the `rand_seed` atom key
-  (matches OTP's `seed_put`/`seed_get` in `rand.erl`). The agent's
-  `rand_mod` doc-comment claimed this was captured here as a
-  follow-up; it wasn't -- this entry now does it.
-
 - **`spawn_opt(F, O)` apply-encoding falls back to `noproc` if
   `erlang.beam` isn't loaded.** Path B encodes the spawn intent
   as `erlang:apply(Fun, [])`. Production always autoloads

@@ -872,9 +872,7 @@ fn bif_spawn_opt_2_inner(
             })
             .clone();
         let apply_idx = APPLY_ATOM
-            .get_or_init(|| {
-                dreamvm_term::AtomIndex::pack(Atom::from_utf8(b"apply").unwrap(), 0, 0)
-            })
+            .get_or_init(|| dreamvm_term::AtomIndex::pack(Atom::from_utf8(b"apply").unwrap(), 0, 0))
             .clone();
         SpawnIntent {
             module: erlang_idx,
@@ -3821,7 +3819,77 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: crate::io_format::IO_FORMAT_COST,
         func: shim_io_getopts_1,
     },
+    // --- rand:seed / rand:uniform ---
+    // OTP's `rand.beam` cannot IR-lower (opcode 118 `bs_get_float2`);
+    // these natives back the public surface. Per-process state lives
+    // on `Process::rand_state` (see `crate::rand_mod`); the BIFs must
+    // therefore route through `ProcessBifTable` rather than the
+    // stateless `BifTable`.
+    ProcessBifEntry {
+        module: "rand",
+        function: "seed",
+        arity: 1,
+        cost: crate::rand_mod::RAND_COST,
+        func: shim_rand_seed_1,
+    },
+    ProcessBifEntry {
+        module: "rand",
+        function: "seed",
+        arity: 2,
+        cost: crate::rand_mod::RAND_COST,
+        func: shim_rand_seed_2,
+    },
+    ProcessBifEntry {
+        module: "rand",
+        function: "uniform",
+        arity: 0,
+        cost: crate::rand_mod::RAND_COST,
+        func: shim_rand_uniform_0,
+    },
+    ProcessBifEntry {
+        module: "rand",
+        function: "uniform",
+        arity: 1,
+        cost: crate::rand_mod::RAND_COST,
+        func: shim_rand_uniform_1,
+    },
 ];
+
+fn shim_rand_seed_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    crate::rand_mod::bif_rand_seed_1_inner(caller, args[0].clone(), table)
+}
+
+fn shim_rand_seed_2(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    crate::rand_mod::bif_rand_seed_2_inner(caller, args[0].clone(), args[1].clone(), table)
+}
+
+fn shim_rand_uniform_0(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    crate::rand_mod::bif_rand_uniform_0_inner(caller, table)
+}
+
+fn shim_rand_uniform_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    crate::rand_mod::bif_rand_uniform_1_inner(caller, args[0].clone(), table)
+}
 
 /// Runtime dispatch table for process-aware BIFs.
 ///

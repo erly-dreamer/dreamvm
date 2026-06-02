@@ -453,6 +453,26 @@ pub struct Process {
     /// `lib/kernel/src/group.erl::getopts/1`; the `#state{}` record fields
     /// `read_type`, `encoding`, `echo`, `expand_fun`, `save_history`, `log`.
     pub io_opts: HashMap<AtomIndex, Term>,
+
+    /// Per-process PRNG state for `rand:*` BIFs.
+    ///
+    /// `None` means the process has not yet drawn from `rand:*`; the next
+    /// call lazily seeds from system time + the process's own pid hash so
+    /// independent processes get independent streams without needing an
+    /// explicit `rand:seed/1`. After the first draw the four-word
+    /// Xoshiro256++ state lives here for the lifetime of the process.
+    ///
+    /// ## BEAM-compat note
+    ///
+    /// OTP keeps the rand state in the process dictionary under the
+    /// `rand_seed` key (`?SEED_DICT` in `lib/stdlib/src/rand.erl`),
+    /// reachable from user code via `erlang:get(rand_seed)`. DREAM stores
+    /// it on `Process` directly so `wants_process = true` BIFs can reach
+    /// it from layer 6 without a layer-7 pdict hook. The observable
+    /// divergence is narrow: `erlang:get(rand_seed)` returns `undefined`
+    /// in DREAM, but the actual random stream is per-process and
+    /// migration-safe.
+    pub rand_state: Option<[u64; 4]>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -500,6 +520,7 @@ impl Process {
             pinned_code_gen: None,
             group_leader: None,
             io_opts: HashMap::new(),
+            rand_state: None,
         }
     }
 

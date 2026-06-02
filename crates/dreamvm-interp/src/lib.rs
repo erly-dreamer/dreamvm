@@ -4176,11 +4176,11 @@ fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
 /// stale-cache divergence between the two autoload routes.
 fn splice_autoloaded_module(
     self_module_table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
-    mut ctx: Option<&mut ProcessBifCtx<'_>>,
+    ctx: Option<&mut ProcessBifCtx<'_>>,
     dm: Arc<DreamModule>,
 ) {
     splice_module_table(self_module_table, Arc::clone(&dm));
-    if let Some(c) = ctx.as_deref_mut() {
+    if let Some(c) = ctx {
         splice_and_track_loaded(c, dm);
     }
 }
