@@ -868,3 +868,47 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   dispatched. Engineering reason: no Phoenix/Bandit/Tracker path matches a 16-bit
   float segment; the WebSocket frame header parse uses integer/binary sub-byte
   fields, not floats. A-tier feature work, not a G1 blocker.
+
+## v0.5 Phase 4 opcode + dispatch additions (iters 47-52)
+
+Three opcode-level changes landed during the Phase 4 buildout; see
+the relevant commits for diffs and per-iter context.
+
+- **`bs_skip_utf8` (opcode 139)** -- new IR variant `BsSkipUtf8 {
+  fail, ms }` and `op_bs_skip_utf8` dispatcher (iter 47, commit
+  `297ada6`). Decodes one UTF-8 codepoint from a match context,
+  discards the value, commits the context advance on success.
+  Mirrors `get_utf8` minus the destination write; OTP's `ops.tab:1287`
+  rewrite routes through `i_bs_get_utf8` with the scratch X register
+  as destination, which DREAM models explicitly to avoid a
+  scratch-register convention. The skip-16/32 siblings (opcodes 141 /
+  143) remain deferred until the probe surfaces one.
+
+- **`gc_bif3` (opcode 152)** -- new IR variant `GcBif3 { fail, live,
+  bif, a, b, c, dst }` and `op_gc_bif3` dispatcher (iter 51, commit
+  `305ad4a`). 3-argument GC-safe BIF call form. Emitted by the
+  compiler for `binary_part/3` inside guards. The
+  `Elixir.Logger.Formatter.beam` boot path uses it. Symmetric with
+  `gc_bif1`/`gc_bif2`; `debug_assert!(!is_pdict_bif(*bif))` guard
+  carried for parity. A `debug_assert!(bif_table.arity(*bif) == 3)`
+  guardrail is queued in the post-iter-52 issues list.
+
+- **`is_bitstr` opcode-129 alias** -- the `IsBitstring` lowering arm
+  in `crates/dreamvm-ir/src/lower.rs` now accepts both `is_bitstring`
+  (the compiler-level name) and `is_bitstr` (the older genop spelling
+  in OTP 28's `genop.tab:129`). `Elixir.Regex.beam` emits the older
+  name. Iter 52, commit `cdec086`.
+
+- **External-fun autoload-on-miss** (iter 51). `op_call_fun`,
+  `op_call_fun2`, and `apply_fun_inner` previously raised `badfun`
+  when an external fun's target module wasn't in `module_table`. A
+  closure `&Module.fun/Arity` references a module that may not have
+  been first-touched by a regular CallExt; the autoload sweep only
+  fires on direct module references. Each site now signals autoload
+  (CallFun / CallFun2 via `signal_autoload` to the dispatcher;
+  `apply_fun_inner` via `inline_load_module` synchronously) and
+  retries before declaring badfun. The two CallFun arms have
+  near-duplicate logic; a `dispatch_external_fun` helper is queued
+  in `dreamvm-bif-erlang.md`'s post-iter-52 issues list (mirrors
+  the architecture-follow-ups pattern of intercept-helper extraction
+  noted at iter 42).

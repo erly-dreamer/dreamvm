@@ -288,6 +288,137 @@ without per-function BIF intercepts. Forcing function: the next
 Phase 4 / 5 iter that surfaces an `io.erl` function with a
 behaviour the BIF cannot fake.
 
+### Post iters 47-52 issues queue (Phase 4 buildout)
+
+Items surfaced during the iter 47-52 buildout. None are gating the
+current Phase 4 surface (`Logger.Formatter:compile/1` divergence) but
+each is real and should be picked up before the relevant phase closes.
+
+- **Diagnose the Logger.Formatter:compile/1 divergence.** *This is the
+  Phase 4 *Now* item; named here for cold-pickup discoverability.* Real
+  Elixir at the same input returns `["\n", "$time", " ", "$metadata",
+  "[", "$level", "] ", "$message", "\n"]` from `Regex.split`; DREAM's
+  comprehension over the same call lands in `Enum.drop("\n", #Fun)` with
+  no matching clause. `re:run/3`'s output shape *was verified to match
+  OTP exactly* on the same `(?<head>)\$[a-z]+(?<tail>)` pattern, so
+  the divergence is downstream of `re:run`. Candidate sites, in
+  decreasing order of suspicion:
+  1. **`%Regex{}` struct literal decoding** -- Elixir's `~r/.../`
+     embeds a compile-time `%Regex{}` literal in the .beam (a Map with
+     `__struct__: 'Elixir.Regex'`). Verify DREAM's loader decodes the
+     literal as a Map (not a Tuple or other shape) and that field
+     access via `%Regex{re_pattern: rp}` matches.
+  2. **`erlang:system_info(otp_release)` list-compare** -- `safe_run`
+     does `:erlang.system_info(:otp_release) >= [?2, ?8]`. DREAM
+     returns charlist "28" = `[50, 56]`; list compare against `[50, 56]`
+     should return `true` (equal). Verify DREAM's list `>=` doesn't
+     short-circuit early or have a bug.
+  3. **Binary pattern match in `case`** -- the comprehension body is
+     `case part of "$" <> code -> ... | _ -> part end`. `"$" <> code`
+     compiles to `<<"$", code::binary>>`. If DREAM mis-compiles or
+     mis-executes this pattern (e.g. binds incorrectly, raises
+     unexpected exception, drops the catch-all clause), the
+     downstream Enum.drop call could be the unwind site.
+  4. **Elixir.Keyword.get / Keyword.merge** -- if option keyword lists
+     decode wrong, the eventual `Enum.map` argument shape may differ
+     from a plain list.
+  A small isolation test driving `Regex.split` directly through DREAM
+  and dumping the result Term shape would name the divergence in one
+  pass.
+
+- **`unwrap_regex` clones the inner `Regex` on every `re:run` call.**
+  `crates/dreamvm-bif-erlang/src/re.rs::unwrap_regex` extracts the
+  `CompiledRegex` from the resource via `Any::downcast_ref` but cannot
+  recover the `Arc` from the `&dyn Any`, so it clones the contained
+  `regex::Regex`. The regex crate's internal `Arc` makes the clone
+  cheap-but-not-free; a hot loop calling `re:run` repeatedly with the
+  same MP pays the clone every call. Fix: change `ResourceRef` to
+  expose the `Arc` via a typed downcast helper, or have the BIF take
+  the resource by reference. Not blocking; revisit once a profile
+  shows `re:run` hot.
+
+- **`op_call_fun` and `op_call_fun2` have nearly-duplicate
+  external-fun + autoload arms (iter 51).** Both methods do the same
+  three-step dance: try the bif_table, try the process_bif_table, try
+  the user module via module_table, fall through to autoload-or-badfun.
+  Extracting a `dispatch_external_fun` helper that returns
+  `Result<DispatchStep, InterpError>` would collapse ~100 lines of
+  duplicated logic. Defer to the next iter that touches CallFun for a
+  real reason.
+
+- **Sweep for other places where a BIF returns the wrong type and
+  triggers a supervised restart loop.** Iter 49's
+  `process_flag(monitor_nodes, _) -> atom(false)` consumed 25+ GiB in
+  ~5 seconds via `rpc:start_nodes_observer`'s spawn-monitor-on-DOWN
+  shape. Other BIFs likely have the same shape risk (return wrong
+  type → guard fails in a supervised child's init → DOWN → parent
+  restarts → infinite spawn loop). Specific watchlist:
+  - `erlang:nodes/{0,1,2}` -- iter 46 returns `[]`. If a caller
+    pattern-matches `[Node | _]` in an `init/1` and supervisor
+    restarts on miss, same loop.
+  - `process_flag/2` `async_dist` / `sensitive` -- still returns atom
+    `false` (iter 49 only fixed `monitor_nodes`). If a caller
+    expects an integer, same risk.
+  - `erlang:system_flag/2` `system_logger` returns `undefined`.
+  Mitigation: a probe-runner sanity check that watches pid allocation
+  rate and fails the test with a "spawn-loop suspected" diagnostic
+  before consuming dangerous memory.
+
+- **The "stubs that lie" pattern keeps growing.** Iters 46/49 added
+  entries to *Known bugs (latent)*'s stub list. The architectural
+  alternatives -- real io_server, real subscription counter, real
+  rand state -- are each substrate-level chunks that get deferred
+  every iter. Forcing function for a sweep: a Phase 5 surface where
+  one of the lying stubs is materially observable. Until then the
+  backlog entries are the trail-of-breadcrumbs for a cold pickup.
+
+- **op_call_fun's autoload-on-miss must also handle the
+  `non-user-fun + tail-call` case.** Iter 51 added autoload to
+  `op_call_fun` / `op_call_fun2` / `apply_fun_inner`. There may be
+  *other* paths that resolve an external fun without trying
+  autoload: `apply/2` intercepts, the closure-tail-call sites in
+  CallExtOnly arms, `make_fun/3`-built funs invoked via apply. Audit
+  by grepping for `badfun_no_interner` and verifying each site can
+  reach autoload before declaring badfun.
+
+- **Add unit tests for the iter 47-52 BIFs.** `unicode:
+  characters_to_list/{1,2}`, `erts_internal:list_to_integer/2`,
+  `erlang:error/3`, `erlang:binary_part/{2,3}`, `re:compile/run/
+  inspect`, `prim_tty:isatty/1` -- none have crate-local unit tests.
+  The Phase 4 probe exercises them end-to-end but a regression that
+  changes the return shape silently for one of these could route
+  through a different downstream path before failing
+  (the iter-49 spawn-loop scenario). One small `#[test]` per BIF in
+  the owning module is cheap insurance.
+
+- **`is_bitstr` opcode-129 alias is a one-off; sweep for more
+  opcode-name divergences.** Iter 52 added `is_bitstr` alongside
+  `is_bitstring`. OTP's `genop.tab` has the canonical names; the
+  compiler-level names (in `beam_disasm`'s output) sometimes differ.
+  Run `cargo xtask` (or a one-shot script) over the
+  `mise.toml`-pinned OTP's ebin/ + Elixir's ebin/ to find opcodes
+  the lowerer doesn't recognise; queue any non-`KnownGap` finds.
+
+- **`gc_bif3` lowering accepts the 7-operand form but doesn't
+  enforce `bif` arity == 3.** `op_gc_bif3` dispatches via
+  `bif_table.dispatch(*bif, &[av, bv, cv])` -- if a future BIF with
+  arity != 3 is mistakenly registered as a `gc_bif3` target, the
+  dispatch call will receive the wrong arg count. The
+  `debug_assert!(!is_pdict_bif(*bif))` is a different guardrail.
+  Worth a `debug_assert!(bif_table.arity(*bif) == 3)` for parity
+  with gc_bif1/gc_bif2.
+
+- **Phase 5 trajectory: substrate-vs-stub.** Each Phase 4 iter
+  alternated between *real primitive* (re, binary_part, gc_bif3) and
+  *band-aid stub* (io:setopts, process_flag(monitor_nodes), nodes/0
+  returning []). Phase 5 (Phoenix) will surface many more such
+  decisions: bandit's transport setup, Plug's middleware chain,
+  Phoenix.PubSub's process registry. Pre-Phase-5 architectural pass
+  worth considering: **what is the actual minimal substrate Phoenix
+  needs that DREAM doesn't have, vs what can stay band-aided?** A
+  one-iter inventory pass before opening Phase 5 saves rework when
+  the surface explodes.
+
 ### Phase 6 / 7 readiness items
 
 Pre-tag work that does NOT block the empirical loop but DOES block
@@ -483,6 +614,26 @@ Carried from plan.md; off the v0.5 boot critical path.
   observably equivalent. (c) is the most BEAM-compat-correct but
   duplicates OTP code; (a) is the cleanest if the perf cost is
   acceptable.
+
+- **Spawn-restart loop class: BIF-return-type mismatch with supervised
+  init.** Iter 49 named the canonical instance: a BIF returning the
+  wrong type (atom where integer expected) trips a guard in a
+  supervised child's init body, the child dies with `function_clause`
+  / `badarg`, the parent's `handle_info({'DOWN', ...})` arm respawns
+  the observer, and the new child fails the same way -- 10k+ pids/sec,
+  25+ GiB consumed before the BootExecutor returns the error. The
+  iter-49 fix (`process_flag(monitor_nodes, _) -> integer`) closed the
+  specific instance.
+  Other BIFs with the same return-type-shape risk live in the
+  *Known bugs (latent)* iter-46/iter-49 stub list (`async_dist`,
+  `sensitive`, `system_flag(system_logger)`, `nodes/2` InfoMap,
+  `rand:seed/2`, `rand:uniform/1`). Each lies on read-back and could
+  trip a guard in a future caller. Mitigation surface:
+  `phase3_otp_boot.rs` / `phase4_elixir_boot.rs` could grow a
+  spawn-rate watchdog (fail with "spawn-loop suspected at pid=N" once
+  the table grows past, say, 1000 pids in a single boot script) so
+  this class of bug aborts fast instead of OOM-ing the host. Iter
+  budget: one short helper in the BootExecutor + the probe wiring.
 
 - **`spawn_opt(F, O)` with `fun_arity != 0` raises `badarg` at the
   parent.** OTP semantics: the spawn succeeds (returns the pid) and

@@ -645,3 +645,116 @@ maintainer):
   (`spawn/3`, `send/2`, `self/0`) in `src/process.rs` remain on the
   `ProcessBifTable` hand-written path; migrating them onto `#[bif(wants_process
   = true)]` is F1 work.
+
+## v0.5 Phase 4 BIF expansion (iters 47-52)
+
+Six iterations added BIFs / opcodes the Elixir boot path requires.
+Each is documented here so a fresh agent inheriting the crate sees
+the surface without grepping the registry.
+
+### iter 47 (commit `297ada6`)
+
+- `erlang:error/3` -- EEP-54 form, accepts `Reason, Args, Options`.
+  Options carry static error_info metadata (currently discarded; the
+  exception term reaching `try`/`catch` is identical to `error/2`).
+  Required by the chain
+  `unicode:characters_to_list/1` -> `error_with_info(undef, [ML])` ->
+  `erlang:error(undef, [ML], [{error_info, ...}])`. Without this BIF
+  the autoloaded `erlang.beam` body raised `error:undefined`, masking
+  the real undef from `unicode:characters_to_list/2`. The parameter
+  name in source is `call_args` rather than `args` to avoid shadowing
+  the `#[bif]` macro's generated `args` slice.
+
+### iter 48 (commit `b723be7`)
+
+- `unicode:characters_to_list/{1,2}` -- flatten chardata to a list
+  of Unicode codepoints. /1 is `characters_to_list(Data, unicode)`.
+  /2 accepts encodings `unicode | utf8 | latin1`. UTF-16 / UTF-32
+  binary inputs return `error:badarg` until a real consumer surfaces.
+  Implementation: recursive descent on `Repr::Nil` / `Repr::Cons` /
+  `Repr::Int(cp)` / `Repr::Binary`; binary leaves decoded as UTF-8
+  (or byte-for-byte for `latin1`). Source: `src/unicode.rs`.
+- `erts_internal:list_to_integer/2` -- the helper NIF behind
+  `string:list_to_integer/1`. Returns `{Int, Rest}` on success,
+  `no_integer | not_a_list | badarg` per OTP. DREAM never returns
+  `big` (arbitrary-precision via `Repr::BigInt` means small-int
+  overflow always succeeds). Source: `src/stdlib.rs`.
+
+### iter 49 (commit `b723be7`)
+
+- `io:setopts/{1,2}` -- always returns `ok`. **Stub**: DREAM has no
+  real `standard_io` io_server, so the user-module path would hang
+  in `gen_server:call`. Documented as a "lies on read-back" stub
+  pending the `dreamvm_standard_io` substrate; see `backlog.md`
+  *io-server architecture (v0.5 substrate, queued)*. Source:
+  `src/io_format.rs`.
+- `erlang:process_flag(monitor_nodes, Bool)` -- returns `0` (integer)
+  instead of `false` (atom). **Critical fix**: the iter-45a stub
+  returned `false`, which tripped `is_integer(N)` in
+  `net_kernel:monitor_nodes/1`'s guard, raised `badarg`, and tore
+  down the calling process. Under `rpc:start_nodes_observer`'s
+  spawn-monitor-on-DOWN restart loop this consumed 25+ GiB in
+  seconds. Real OTP tracks the prior subscription count in
+  `MONITOR_NODES(c_p)`; DREAM returns `0` ("no prior subscriptions")
+  pending a per-process counter. See `backlog.md`
+  *Known bugs (latent)* `Spawn-restart loop class`. Source:
+  `src/process.rs`.
+
+### iter 50 (commit `d80afae`)
+
+- `erlang:system_info(endian) -> little | big` -- new system_info key
+  routed through `system_info_value` in `dreamvm-interp`. Picks from
+  Rust's compile-time `cfg!(target_endian)`. Required by Elixir's
+  `System.endianness/0`. Source: `dreamvm-interp/src/lib.rs`.
+- `prim_tty:isatty/1` -- terminal-detection NIF as a native BIF.
+  `prim_tty.beam` cannot IR-lower (opcode 179 `nif_start`).
+  Routes through Rust's `std::io::IsTerminal`. Accepts
+  `stdin | stdout | stderr`. Returns `true | false | ebadf`. Source:
+  `src/io_format.rs`.
+
+### iter 51 (commit `305ad4a`)
+
+- `erlang:binary_part/{2,3}` -- extract `Length` bytes from `Subject`
+  starting at byte offset `Start`. Negative `Length` extracts
+  backward from `Start`. Out-of-range raises `error:badarg`. Source:
+  `src/stdlib.rs`.
+
+### iter 52 (commit `cdec086`)
+
+- `re:compile/{1,2}` -- compile a regex, return `{ok, MP}` where MP
+  is a `Repr::Resource` wrapping a `CompiledRegex` (`regex::Regex`).
+  Implements `ErasedResource` directly; `as_any` returns `self`.
+- `re:run/{2,3}` -- match against subject. Supports `global`, named
+  captures via `{capture, [Name|Idx], Type}`. Type: `index` (default
+  `{Start, Length}`), `binary`, `list`. Source: `src/re.rs`.
+- `re:inspect/2` -- introspect compiled regex's named captures.
+- **Differences vs OTP's PCRE2**: no lookahead / lookbehind /
+  backreferences (RE2-style engine). Patterns using these return
+  `{error, _}` at compile time. Subject is interpreted as a UTF-8
+  binary or charlist; `latin1` is rejected. The MP shape is a
+  resource, not OTP's `{re_pattern, _, _, _, BinaryBlob}` tuple --
+  Elixir.Regex treats MP as opaque so this works for the boot path
+  but pattern-matching the OTP shape (rare; mostly inside `re.erl`)
+  would fail.
+
+## v0.5 Phase 4 *Deferred* (post-iter-52 issues queue)
+
+Survey pointers to the cross-cutting queue in
+`docs/process/backlog.md` *Post iters 47-52 issues queue*. Detail
+lives there; one-liners here for crate-local discoverability.
+
+- `unwrap_regex` clones the inner `Regex` per `re:run` call.
+  `ResourceRef`-typed-downcast helper would skip the clone.
+- `op_call_fun` and `op_call_fun2` autoload-on-miss arms have
+  ~100 lines of duplicate logic. `dispatch_external_fun` helper
+  would collapse them.
+- Unit tests for the iter-47-52 BIFs are missing. End-to-end probe
+  coverage only; a one-`#[test]`-per-BIF sweep is cheap insurance.
+- The "stubs that lie on read-back" pattern needs a forcing
+  function. `io:setopts`, `process_flag(monitor_nodes)`, and the
+  iter-46 stubs (`rand:seed`, `nodes/2` InfoMap, etc.) all lie.
+  Real implementations land when a Phase 5+ consumer materially
+  observes the gap.
+
+The Phase 4 *Now* item (`Logger.Formatter:compile/1` divergence) is
+named in `plan.md`; not duplicated here.
