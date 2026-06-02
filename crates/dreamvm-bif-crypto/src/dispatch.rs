@@ -15,6 +15,7 @@ use erly_symbols::Atom;
 
 use crate::hash::{bif_hash_2_inner, bif_hash_xof_3_inner};
 use crate::mac::bif_mac_4_inner;
+use crate::pbkdf2::bif_pbkdf2_hmac_5_inner;
 use crate::rand::bif_strong_rand_bytes_1_inner;
 use crate::streaming::{bif_hash_final_1_inner, bif_hash_init_1_inner, bif_hash_update_2_inner};
 use crate::supports::{bif_supports_0_inner, bif_supports_1_inner};
@@ -53,6 +54,12 @@ const CRYPTO_RAND_COST: u32 = 15;
 
 /// Baseline cost for `supports/0` and `supports/1`. Discovery; cheap.
 const CRYPTO_SUPPORTS_COST: u32 = 3;
+
+/// Baseline cost for `pbkdf2_hmac/5`. The loop is `iterations` HMAC
+/// invocations per output block; charging a flat cost since the per-call
+/// overhead dwarfs the loop body for typical key sizes (Phoenix.Token
+/// uses 1000 iter / 32-byte key).
+const CRYPTO_PBKDF2_HMAC_COST: u32 = 100;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims
@@ -106,6 +113,17 @@ fn shim_supports_0(args: &[Term]) -> Result<Term, Exception> {
 fn shim_supports_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_supports_1_inner(args[0].clone())
+}
+
+fn shim_pbkdf2_hmac_5(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 5);
+    bif_pbkdf2_hmac_5_inner(
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        args[3].clone(),
+        args[4].clone(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +224,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CRYPTO_SUPPORTS_COST,
         func: shim_supports_1,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "pbkdf2_hmac",
+        arity: 5,
+        cost: CRYPTO_PBKDF2_HMAC_COST,
+        func: shim_pbkdf2_hmac_5,
     },
 ];
 
