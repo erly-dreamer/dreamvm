@@ -59,11 +59,10 @@ use crate::io_format::{
 use crate::math_mod::{
     MATH_COST, bif_math_acos_1_inner, bif_math_acosh_1_inner, bif_math_asin_1_inner,
     bif_math_asinh_1_inner, bif_math_atan_1_inner, bif_math_atan2_2_inner, bif_math_atanh_1_inner,
-    bif_math_ceil_1_inner, bif_math_cos_1_inner, bif_math_cosh_1_inner, bif_math_erf_1_inner,
-    bif_math_erfc_1_inner, bif_math_exp_1_inner, bif_math_floor_1_inner, bif_math_fmod_2_inner,
-    bif_math_log_1_inner, bif_math_log2_1_inner, bif_math_log10_1_inner, bif_math_pow_2_inner,
-    bif_math_sin_1_inner, bif_math_sinh_1_inner, bif_math_sqrt_1_inner, bif_math_tan_1_inner,
-    bif_math_tanh_1_inner,
+    bif_math_ceil_1_inner, bif_math_cos_1_inner, bif_math_cosh_1_inner, bif_math_exp_1_inner,
+    bif_math_floor_1_inner, bif_math_fmod_2_inner, bif_math_log_1_inner, bif_math_log2_1_inner,
+    bif_math_log10_1_inner, bif_math_pow_2_inner, bif_math_sin_1_inner, bif_math_sinh_1_inner,
+    bif_math_sqrt_1_inner, bif_math_tan_1_inner, bif_math_tanh_1_inner,
 };
 use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
 use crate::re::{
@@ -1124,14 +1123,6 @@ fn shim_math_pow_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_math_sqrt_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_math_sqrt_1_inner(args[0].clone())
-}
-fn shim_math_erf_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_erf_1_inner(args[0].clone())
-}
-fn shim_math_erfc_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_erfc_1_inner(args[0].clone())
 }
 fn shim_math_ceil_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
@@ -2738,20 +2729,9 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: MATH_COST,
         func: shim_math_sqrt_1,
     },
-    BifEntry {
-        module: "math",
-        function: "erf",
-        arity: 1,
-        cost: MATH_COST,
-        func: shim_math_erf_1,
-    },
-    BifEntry {
-        module: "math",
-        function: "erfc",
-        arity: 1,
-        cost: MATH_COST,
-        func: shim_math_erfc_1,
-    },
+    // math:erf/1 and math:erfc/1 deliberately not registered -- see
+    // math_mod doc-comment. The loaded math.beam body's nif_error(undef)
+    // is BEAM-compat correct until a reference-accurate impl lands.
     BifEntry {
         module: "math",
         function: "ceil",

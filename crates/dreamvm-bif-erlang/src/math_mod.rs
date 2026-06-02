@@ -8,18 +8,33 @@
 //! ## Semantics
 //!
 //! Each math BIF accepts `Int`, `BigInt`, or `Float`; anything else raises
-//! `badarg`. The argument is coerced to `f64` (BigInts that exceed the
-//! `f64` range coerce to `+/-inf`, mirroring OTP's `big_to_double`). The
-//! C math function runs, and if the result is non-finite (NaN or inf)
-//! the BIF raises `badarith` -- the OTP behaviour gated by
-//! `ERTS_FP_ERROR_THOROUGH` in `erl_math.c::math_call_1` /
-//! `math_call_2`. `acos`/`asin` additionally raise `badarith` on out-of-
-//! domain input via the same NaN-result check (OTP guards on `errno !=
-//! 0`; the observable effect matches).
+//! `badarg`. The argument is coerced to `f64`; BigInts that exceed the
+//! `f64` range (~`|n| > 2^1023`) cannot be represented as a finite double
+//! and raise `badarith` immediately, mirroring OTP's `big_to_double`
+//! returning `-1` and the BIF jumping to its `badarith:` label
+//! (`erl_math.c::math_call_1`). After the math function runs, a
+//! non-finite result (NaN or +/-inf) raises `badarith` per
+//! `ERTS_FP_ERROR_THOROUGH`. `acos`/`asin` rely on this NaN-result check
+//! to surface domain errors (OTP additionally guards on `errno != 0`
+//! via `math_call_errno_1`; for Rust's `f64::asin`/`acos` the
+//! NaN-in-result path catches every out-of-domain input, so the
+//! observable behaviour matches).
 //!
 //! `math:pi/0` and `math:tau/0` are not NIFs in OTP -- they have real
 //! Erlang bodies returning literal constants. They are not intercepted
 //! here; the loaded `math.beam` runs them directly.
+//!
+//! `math:erf/1` and `math:erfc/1` are deliberately NOT registered. A
+//! correct implementation needs Chebyshev-rational approximations with
+//! a tail-friendly form to avoid catastrophic cancellation in
+//! `1 - erf(x)` at `|x| > ~4`; no v0.5 boot path consumes them, and a
+//! lossy A&S 7.1.26 approximation is worse than no answer (silently
+//! wrong at the tail). When a real consumer surfaces, land a
+//! reference-accurate implementation (Cody 1969 / Numerical Recipes
+//! `erfcc` style). Today, calling `math:erf(_)` falls through to the
+//! loaded `math.beam` body's `erlang:nif_error(undef)` and raises
+//! `error:undef` -- the same observable behaviour an OTP system would
+//! exhibit if the math NIF were unavailable.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -28,24 +43,33 @@ use num_traits::ToPrimitive;
 /// Reduction cost for math BIFs.
 pub const MATH_COST: u32 = 1;
 
-/// Coerce a numeric Term to `f64`, returning `badarg` on non-numbers.
+/// Coerce a numeric Term to `f64`, returning `badarg` on non-numbers and
+/// `badarith` on BigInts that exceed the `f64` range.
 ///
-/// BigInts that exceed the `f64` range coerce to `+/-inf`, matching OTP's
-/// `big_to_double` (which returns the saturating-infinity value rather
-/// than failing). Subsequent NaN/inf check in `finite_or_badarith` then
-/// decides whether the resulting math op is well-defined.
+/// OTP's `big_to_double` (big.c) returns -1 when the converted double is
+/// non-finite (BigInt of magnitude > ~2^1023), and `math_call_1` /
+/// `math_call_2` (erl_math.c) jumps straight to its `badarith:` label --
+/// the math function is never called on the out-of-range value. We
+/// mirror that here: if `num_bigint::BigInt::to_f64` returns a
+/// non-finite double, the BIF raises `badarith` before invoking the
+/// math function (so e.g. `math:tanh(2^2000)` raises rather than
+/// returning `1.0`, matching OTP).
 #[inline]
 fn coerce_f64(t: &Term) -> Result<f64, Exception> {
     match &t.0 {
         Repr::Float(f) => Ok(*f),
         Repr::Int(i) => Ok(*i as f64),
-        Repr::BigInt(n) => Ok(n.to_f64().unwrap_or_else(|| {
-            if *n < num_bigint::BigInt::ZERO {
-                f64::NEG_INFINITY
+        Repr::BigInt(n) => {
+            // num_bigint's to_f64 returns Some(+/-inf) on overflow
+            // (never None), so the .unwrap_or is unreachable; we
+            // bounce on the non-finite check below either way.
+            let d = n.to_f64().unwrap_or(f64::NAN);
+            if d.is_finite() {
+                Ok(d)
             } else {
-                f64::INFINITY
+                Err(Exception::badarith_no_interner())
             }
-        })),
+        }
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -176,39 +200,11 @@ pub fn bif_math_sqrt_1(x: Term) -> Result<Term, Exception> {
     unary(x, f64::sqrt)
 }
 
-// --- error function ----------------------------------------------------
-
-/// `math:erf/1` -- the error function.
-///
-/// Rust's standard library does not provide `erf`; this is the Abramowitz
-/// & Stegun 7.1.26 approximation, accurate to ~1.5e-7. Adequate for the
-/// observable use-cases (statistics, signal processing) at v0.5; if a
-/// consumer needs IEEE-754 reference accuracy we revisit with a vetted
-/// implementation.
-fn erf_a_and_s(x: f64) -> f64 {
-    // A&S 7.1.26 -- Maximum error: 1.5e-7.
-    const A1: f64 = 0.254829592;
-    const A2: f64 = -0.284496736;
-    const A3: f64 = 1.421413741;
-    const A4: f64 = -1.453152027;
-    const A5: f64 = 1.061405429;
-    const P: f64 = 0.3275911;
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + P * ax);
-    let y = 1.0 - (((((A5 * t + A4) * t) + A3) * t + A2) * t + A1) * t * (-ax * ax).exp();
-    sign * y
-}
-
-#[dreamvm_bif_macro::bif(module = "math", name = "erf", arity = 1, cost = 1)]
-pub fn bif_math_erf_1(x: Term) -> Result<Term, Exception> {
-    unary(x, erf_a_and_s)
-}
-
-#[dreamvm_bif_macro::bif(module = "math", name = "erfc", arity = 1, cost = 1)]
-pub fn bif_math_erfc_1(x: Term) -> Result<Term, Exception> {
-    unary(x, |x| 1.0 - erf_a_and_s(x))
-}
+// `math:erf/1` and `math:erfc/1` intentionally not registered -- see the
+// module doc-comment. The loaded `math.beam` body's
+// `erlang:nif_error(undef)` raises `error:undef`, which is the right
+// observable answer until a real consumer surfaces and a
+// reference-accurate implementation lands.
 
 // --- rounding ----------------------------------------------------------
 
@@ -243,6 +239,13 @@ mod tests {
         match t.0 {
             Repr::Float(f) => f,
             other => panic!("expected Float, got {other:?}"),
+        }
+    }
+
+    fn assert_reason(exc: &Exception, expected: &str) {
+        match &exc.value.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), expected, "wrong exception reason atom"),
+            other => panic!("expected atom reason, got {other:?}"),
         }
     }
 
@@ -303,32 +306,58 @@ mod tests {
     fn acos_out_of_domain_is_badarith() {
         // acos(2.0) is NaN -- maps to badarith per OTP.
         let err = bif_math_acos_1_inner(f(2.0)).unwrap_err();
-        // Confirm it's the badarith path -- match the exception reason.
-        let _ = err; // construction success is enough; deeper assertion in BIF tests.
+        assert_reason(&err, "badarith");
     }
 
     #[test]
     fn log_zero_is_badarith() {
         let err = bif_math_log_1_inner(f(0.0)).unwrap_err();
-        let _ = err;
+        assert_reason(&err, "badarith");
+    }
+
+    #[test]
+    fn log_negative_is_badarith() {
+        let err = bif_math_log_1_inner(f(-1.0)).unwrap_err();
+        assert_reason(&err, "badarith");
+    }
+
+    #[test]
+    fn sqrt_negative_is_badarith() {
+        let err = bif_math_sqrt_1_inner(f(-4.0)).unwrap_err();
+        assert_reason(&err, "badarith");
     }
 
     #[test]
     fn non_numeric_is_badarg() {
-        // Atom is non-numeric.
         let atom = Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap());
         let err = bif_math_sin_1_inner(atom).unwrap_err();
-        let _ = err;
+        assert_reason(&err, "badarg");
     }
 
     #[test]
-    fn erf_basic() {
-        assert!((unwrap_float(bif_math_erf_1_inner(f(0.0)).unwrap())).abs() < 1e-6);
-        assert!((unwrap_float(bif_math_erf_1_inner(f(10.0)).unwrap()) - 1.0).abs() < 1e-6);
+    fn bigint_in_range_works() {
+        // 2^60 fits comfortably in f64. log(2^60) ~= 41.589.
+        use num_bigint::BigInt as NumBigInt;
+        let big = Term(Repr::BigInt(NumBigInt::from(1u64) << 60));
+        let r = unwrap_float(bif_math_log_1_inner(big).unwrap());
+        assert!((r - 60.0 * std::f64::consts::LN_2).abs() < 1e-10);
     }
 
     #[test]
-    fn erfc_basic() {
-        assert!((unwrap_float(bif_math_erfc_1_inner(f(0.0)).unwrap()) - 1.0).abs() < 1e-6);
+    fn bigint_out_of_range_is_badarith() {
+        // 2^2000 exceeds f64 range (max ~2^1023). Should badarith before
+        // the math function is invoked, mirroring OTP's big_to_double
+        // returning -1.
+        use num_bigint::BigInt as NumBigInt;
+        let huge = Term(Repr::BigInt(NumBigInt::from(1u64) << 2000));
+        let err = bif_math_tanh_1_inner(huge).unwrap_err();
+        assert_reason(&err, "badarith");
+    }
+
+    #[test]
+    fn atan2_zero_zero_is_zero() {
+        // OTP's atan2(0.0, 0.0) returns 0.0 (finite, no exception).
+        let r = unwrap_float(bif_math_atan2_2_inner(f(0.0), f(0.0)).unwrap());
+        assert_eq!(r, 0.0);
     }
 }
