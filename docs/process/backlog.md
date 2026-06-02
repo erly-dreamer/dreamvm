@@ -43,13 +43,6 @@ Each is a "OTP returns X, DREAM returns Y" gap. A reasonable
 `.beam` file from real OTP code would observe the divergence.
 Bounded = single chunk of work, no substrate prerequisites.
 
-- **`init:get_argument/1` answers `error` for every flag.** Hardcoded
-  in iter 18 because DREAM has no command-line state plumbed to the
-  dispatcher. Phoenix release-mode reads `progname` / `home` /
-  `root` / `boot` / `cookie`; OTP libs read feature flags via
-  `init:get_argument(feature)`. Plumb in `InitArgs` from the parsed
-  `VmArgs` -- shape is OTP's "list of value-lists per flag" map.
-
 - **`error_logger:limit_term/1` autoload failure.** The macro_log
   spike (this session, commit `1c52e2f`, reverted) showed
   `error_logger:limit_term/1` reported `undef` with empty stack

@@ -10,6 +10,7 @@
 //!
 //! See `docs/crates/dreamvm-interp.md` for scope and design rationale.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -32,6 +33,64 @@ mod dispatch_trace;
 use dispatch_trace::{DispatchOutcome, TracePidGuard, trace as trace_dispatch};
 
 pub use dispatch_trace::trace_autoload_error;
+
+// ---------------------------------------------------------------------------
+// InitArgs -- the parsed command-line flags `init:get_argument/1` reads back.
+// ---------------------------------------------------------------------------
+
+/// The parsed `init:get_argument/1` / `init:get_arguments/0` flag table.
+///
+/// Mirrors OTP's contract: each flag name maps to a list of value-lists,
+/// one entry per occurrence on the command line (the same flag can appear
+/// multiple times). Flag names are stored without their leading `-`/`+`
+/// since OTP's `init:get_argument(progname)` looks up `progname`, not
+/// `-progname`.
+///
+/// Constructed by the CLI from the parsed `erly_config::VmArgs` and
+/// threaded through the scheduler into each slot's [`ProcessBifCtx`]. A
+/// missing flag is represented by absence from the map -- the lookup site
+/// returns OTP's `error` shape.
+#[derive(Debug, Clone, Default)]
+pub struct InitArgs {
+    /// Flag name (without leading `-`/`+`) -> per-occurrence value lists.
+    pub flags: HashMap<String, Vec<Vec<String>>>,
+}
+
+impl InitArgs {
+    /// Empty -- the no-flags-supplied default. Boot paths that don't run
+    /// through the CLI (unit tests, `call_function`) carry this shape.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build from an iterator of `(flag_name, args)` pairs. Same-named flags
+    /// preserve source order: each occurrence appends a value-list. Flag
+    /// names that start with `-` or `+` get the leading sigil stripped so
+    /// the lookup key matches OTP's `init:get_argument(progname)` shape.
+    pub fn from_pairs<I, S>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (S, Vec<String>)>,
+        S: AsRef<str>,
+    {
+        let mut flags: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        for (name, args) in pairs {
+            let key = name.as_ref();
+            let key = key
+                .strip_prefix('-')
+                .or_else(|| key.strip_prefix('+'))
+                .unwrap_or(key)
+                .to_owned();
+            flags.entry(key).or_default().push(args);
+        }
+        Self { flags }
+    }
+
+    /// Lookup a flag by name. Returns the list of per-occurrence value
+    /// lists if the flag was present, else `None`.
+    pub fn get(&self, name: &str) -> Option<&Vec<Vec<String>>> {
+        self.flags.get(name)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ProcessBifCtx
@@ -194,6 +253,15 @@ pub struct ProcessBifCtx<'a> {
     /// The ordered `ebin` search dirs for the `code:*` BIFs (paired with
     /// `code_server`). `Some` together with `code_server` or both `None`.
     pub code_path: Option<&'a mut dreamvm_code_server::CodePath>,
+    /// The parsed command-line flag table read back by
+    /// `init:get_argument/1` and `init:get_arguments/0`.
+    ///
+    /// `None` for unit-test call paths that never set flags; the dispatcher
+    /// then sees only the synthesised entries (`mode -> ["embedded"]`,
+    /// `root -> [<otp_root>]` when derivable from the code path,
+    /// `nouser -> []`). With `Some(args)` the dispatcher additionally
+    /// honours every flag the operator passed on the command line.
+    pub init_args: Option<&'a InitArgs>,
     /// Modules loaded *during* the current slot via the `code:ensure_loaded`
     /// / `code:load_file` intercepts. Drained by the scheduler at slot end
     /// into `Scheduler::module_table` so the next process's `ctx` snapshot
@@ -1455,12 +1523,15 @@ fn dispatch_application_controller<P: SchedulingPolicy>(
 ///
 /// `get_argument/1` is the first request the OTP boot trips on (from
 /// `peer:supervision_child_spec/0`, asking whether the kernel was started
-/// with `-user peer`). The current command-line surface DREAM exposes is
-/// empty, so the answer is the atom `error` for every key -- the exact
-/// shape `init.erl` returns when the flag is absent
-/// (`erts/preloaded/src/init.erl:391-395`). When DREAM grows real
-/// startup-flag plumbing (the dreamvm-cli surface or a config seed), this
-/// helper is where the lookup wires in.
+/// with `-user peer`). When the operator passed the flag on the command
+/// line, `dreamvm-cli` populates `ProcessBifCtx::init_args` and the
+/// answer is OTP's `{ok, [[Value, ...]]}` shape (per
+/// `erts/preloaded/src/init.erl::get_argument/1`); when the flag is
+/// absent, the answer is the atom `error` -- the exact shape `init.erl`
+/// returns at `:391-395`. A small set of synthesised flags (`root`,
+/// `mode`, `nouser`) is answered directly from the DREAM substrate
+/// regardless of the command line, since the embedded boot path needs
+/// them to converge.
 ///
 /// Returns `Some(Term)` for handled `init:*` MFAs; `None` falls through to
 /// the regular dispatch chain (autoload then user-module), which is what
@@ -1482,9 +1553,9 @@ fn dispatch_init<P: SchedulingPolicy>(
 
     match (func_name, arity) {
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
-        ("get_argument", 1) => init_get_argument_answer(&args[0], root.as_deref()),
+        ("get_argument", 1) => init_get_argument_answer(&args[0], root.as_deref(), ctx.init_args),
         // init:get_arguments() -> [{Flag, [Value, ...]}]
-        ("get_arguments", 0) => Some(init_get_arguments_answer(root.as_deref())),
+        ("get_arguments", 0) => Some(init_get_arguments_answer(root.as_deref(), ctx.init_args)),
         // init:fetch_loaded() -> [{Mod, File}]
         ("fetch_loaded", 0) => Some(init_fetch_loaded_answer()),
         // init:code_path_choice() -> strict | relaxed
@@ -1554,7 +1625,11 @@ fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> 
 /// blocks forever on `receive {init, Rep}`. We can't replicate the
 /// indefinite-block exactly, but autoload-then-undef is a more useful
 /// signal than a silent wrong `error`.
-fn init_get_argument_answer(flag: &Term, root: Option<&str>) -> Option<Term> {
+fn init_get_argument_answer(
+    flag: &Term,
+    root: Option<&str>,
+    init_args: Option<&InitArgs>,
+) -> Option<Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
     let charlist = |s: &str| {
         let mut acc = Term(Repr::Nil);
@@ -1590,29 +1665,77 @@ fn init_get_argument_answer(flag: &Term, root: Option<&str>) -> Option<Term> {
         ]))
     };
 
+    // Helper: shape `{ok, [[V1, V2, ...], [V1, V2, ...], ...]}` -- the
+    // full OTP shape for a flag that appeared one or more times on the
+    // command line. Each occurrence contributes one inner list; each
+    // inner list holds that occurrence's args as charlists.
+    //
+    // A flag with no args (e.g. `-noshell`) maps to a single inner `[]`,
+    // matching OTP's `init.erl` representation for boolean-style flags.
+    let ok_occurrences = |occurrences: &[Vec<String>]| {
+        let outer: Vec<Term> = occurrences
+            .iter()
+            .map(|values| {
+                let mut inner = Term(Repr::Nil);
+                for v in values.iter().rev() {
+                    inner = Term(Repr::Cons(Box::new((charlist(v), inner))));
+                }
+                inner
+            })
+            .collect();
+        let mut outer_term = Term(Repr::Nil);
+        for inner in outer.into_iter().rev() {
+            outer_term = Term(Repr::Cons(Box::new((inner, outer_term))));
+        }
+        Term(Repr::Tuple(vec![atom("ok"), outer_term]))
+    };
+
+    // Synthesised defaults (always answered, regardless of init_args):
+    // OTP-equivalent shapes for flags DREAM owns at the substrate level
+    // rather than at the command-line surface. A real `-root` / `-mode`
+    // / `-nouser` on the command line is ignored in favour of these --
+    // DREAM's embedded boot path requires them.
     match flag_name.as_str() {
         // {ok, [[Root]]} -- code:do_start/0:1686 badmatches this exact
         // shape, so the value must be a charlist.
-        "root" => match root {
-            Some(r) => Some(ok_one_value(charlist(r))),
-            None => Some(atom("error")),
-        },
+        "root" => {
+            return match root {
+                Some(r) => Some(ok_one_value(charlist(r))),
+                None => Some(atom("error")),
+            };
+        }
         // {ok, [["embedded"]]} -- DREAM does not run an interactive shell
         // and has no `erl_prim_loader:list_dir` for the kernel
         // code_server's `interactive` arm's LibDir walk. Embedded mode
         // skips that walk (`code_server.erl:104-114` `IPath = []`),
         // giving the boot path a hard-fast init.
-        "mode" => Some(ok_one_value(charlist("embedded"))),
+        "mode" => return Some(ok_one_value(charlist("embedded"))),
         // {ok, [[]]} -- suppresses user_drv:start/0 in user_sup.
         // DREAM runs headless; user_drv.beam cannot be autoloaded
         // at v0.5 (uses bs_skip_utf8, opcode 139). user_sup:get_user/1
         // sees `nouser` and returns the atom `nouser`; user_sup:init/1
         // returns `ignore`; supervisor_bridge terminates with `normal`;
         // kernel's `temporary` user child accepts the normal exit.
-        "nouser" => Some(ok_empty_value()),
-        // Everything else is unset.
-        _ => Some(atom("error")),
+        "nouser" => return Some(ok_empty_value()),
+        _ => {}
     }
+
+    // Real command-line flags. When the operator passed `-progname foo`,
+    // `init:get_argument(progname)` answers `{ok, [["foo"]]}` -- the OTP
+    // shape `peer:supervision_child_spec/0`, Phoenix release-mode boots,
+    // and feature-flag readers all destructure.
+    if let Some(args) = init_args
+        && let Some(occurrences) = args.get(&flag_name)
+    {
+        return Some(ok_occurrences(occurrences));
+    }
+
+    // Absent from both the synthesised set and the command-line table
+    // -> OTP's "flag not set" shape (atom `error`). The
+    // `peer:supervision_child_spec/0` boot path asks for `user` and
+    // relies on getting `error` when no `-user` was passed, so this
+    // arm must stay.
+    Some(atom("error"))
 }
 
 /// Compute `init:get_arguments/0`'s answer -- the full list of
@@ -1730,7 +1853,7 @@ fn init_fetch_loaded_answer() -> Term {
     Term(Repr::Nil)
 }
 
-fn init_get_arguments_answer(root: Option<&str>) -> Term {
+fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -> Term {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
     let charlist = |s: &str| {
         let mut acc = Term(Repr::Nil);
@@ -1766,6 +1889,29 @@ fn init_get_arguments_answer(root: Option<&str>) -> Term {
         singleton_charlist("embedded"),
     ])));
     entries.push(Term(Repr::Tuple(vec![atom("nouser"), Term(Repr::Nil)])));
+
+    // Append every command-line flag the operator passed. OTP's
+    // `init:get_arguments/0` flattens multi-occurrence flags into the
+    // same shape `{Flag, [Value]}` per occurrence -- one tuple per
+    // command-line appearance, so a caller walking the list sees each
+    // -pa entry as its own `{pa, [Dir]}`. We skip the synthesised keys
+    // (`root`, `mode`, `nouser`) since the substrate's answer wins for
+    // those; an operator-passed `-mode foo` is silently ignored.
+    if let Some(args) = init_args {
+        for (name, occurrences) in &args.flags {
+            if matches!(name.as_str(), "root" | "mode" | "nouser") {
+                continue;
+            }
+            let flag_atom = atom(name);
+            for values in occurrences {
+                let mut value_list = Term(Repr::Nil);
+                for v in values.iter().rev() {
+                    value_list = Term(Repr::Cons(Box::new((charlist(v), value_list))));
+                }
+                entries.push(Term(Repr::Tuple(vec![flag_atom.clone(), value_list])));
+            }
+        }
+    }
 
     let mut list = Term(Repr::Nil);
     for entry in entries.into_iter().rev() {
@@ -11398,12 +11544,10 @@ mod tests {
     // init_get_argument_answer -- pure helper covering dispatch_init's
     // get_argument arm.
     //
-    // Today's answer is hardcoded `error` for any atom flag (no command-
-    // line state plumbed through yet). Tests pin both the atom -> error
-    // shape AND the non-atom -> fall-through (None) contract so a future
-    // refactor that, for instance, returns `error` for non-atoms doesn't
-    // slip past preflight -- the regression would only surface via the
-    // ignored phase3 probe otherwise.
+    // Tests pin: atom + absent + no init_args -> `error`; non-atom flag
+    // -> fall-through (None); the substrate-synthesised `root` /
+    // `mode` / `nouser` arms; and the `init_args`-driven path that
+    // returns OTP's `{ok, [[Value, ...]]}` shape for command-line flags.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -11411,7 +11555,7 @@ mod tests {
         let cases = ["user", "peer", "progname", "home", "boot", "made_up_flag"];
         for name in cases {
             let flag = Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
-            let answer = init_get_argument_answer(&flag, None);
+            let answer = init_get_argument_answer(&flag, None, None);
             assert_eq!(
                 answer,
                 Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap())),
@@ -11436,7 +11580,7 @@ mod tests {
         ];
         for flag in cases {
             assert_eq!(
-                init_get_argument_answer(&flag, None),
+                init_get_argument_answer(&flag, None, None),
                 None,
                 "non-atom Flag must fall through to module dispatch (got Some): {flag:?}"
             );
@@ -11449,7 +11593,7 @@ mod tests {
         // the value must be `{ok, [[CharlistRoot]]}` when the scheduler can
         // derive a root from the code path. Surface for iter 31.
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"root").unwrap());
-        let answer = init_get_argument_answer(&flag, Some("/opt/otp")).expect("Some(...)");
+        let answer = init_get_argument_answer(&flag, Some("/opt/otp"), None).expect("Some(...)");
 
         // Walk the shape: {ok, [[$/, $o, $p, $t, $/, $o, $t, $p]]}.
         let tuple = match answer.into_repr() {
@@ -11501,7 +11645,7 @@ mod tests {
         // shape (`error`), keeping pre-iter-31 behaviour for callers that
         // ran without a code path.
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"root").unwrap());
-        let answer = init_get_argument_answer(&flag, None);
+        let answer = init_get_argument_answer(&flag, None, None);
         assert_eq!(
             answer,
             Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap()))
@@ -11516,7 +11660,7 @@ mod tests {
         // include the same key so a caller walking the list sees
         // mode and `get_argument(mode)` doesn't diverge.
         assert!(get_arguments_contains_key(
-            init_get_arguments_answer(None),
+            init_get_arguments_answer(None, None),
             "mode",
         ));
     }
@@ -11528,7 +11672,7 @@ mod tests {
         // entry (parity with init:get_argument/1). We scan for entries by
         // name rather than positional indexing so adding sibling entries
         // does not silently break the test.
-        let answer = init_get_arguments_answer(Some("/opt/otp"));
+        let answer = init_get_arguments_answer(Some("/opt/otp"), None);
         assert!(
             get_arguments_contains_key(answer.clone(), "root"),
             "get_arguments list must include a {{root, [Root]}} entry"
@@ -11537,6 +11681,161 @@ mod tests {
             get_arguments_contains_key(answer, "mode"),
             "get_arguments list must include a {{mode, [\"embedded\"]}} entry"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // InitArgs plumbing: command-line flags read back through
+    // init:get_argument/1.
+    //
+    // Pins the OTP shapes:
+    // - present single-value: `{ok, [["foo"]]}` for `-progname foo`.
+    // - present multi-value: each occurrence is its own inner list.
+    // - present boolean: `{ok, [[]]}` (one occurrence, no args).
+    // - absent: atom `error` (matches the `-user`-not-passed path that
+    //   `peer:supervision_child_spec/0` relies on).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn init_get_argument_returns_value_for_present_cli_flag() {
+        let init_args =
+            InitArgs::from_pairs(vec![("-progname".to_string(), vec!["foo".to_string()])]);
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"progname").unwrap());
+        let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
+
+        // Walk shape `{ok, [["foo"]]}`.
+        let tuple = match answer.into_repr() {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(tuple.len(), 2);
+        assert_eq!(
+            tuple[0],
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+        );
+        let outer = match &tuple[1].0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected outer Cons, got {other:?}"),
+        };
+        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
+        let inner = match &outer.0.0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected inner Cons, got {other:?}"),
+        };
+        assert_eq!(inner.1, Term(Repr::Nil), "inner list must be one element");
+        assert_eq!(charlist_to_string(inner.0), "foo");
+    }
+
+    #[test]
+    fn init_get_argument_returns_error_for_absent_cli_flag() {
+        // Operator passed -name node@host but is asked about progname:
+        // OTP returns `error` for the missing flag. The
+        // peer:supervision_child_spec/0 boot path asks for `user` with no
+        // `-user` passed and depends on this shape.
+        let init_args =
+            InitArgs::from_pairs(vec![("-name".to_string(), vec!["node@host".to_string()])]);
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
+        let answer = init_get_argument_answer(&flag, None, Some(&init_args));
+        assert_eq!(
+            answer,
+            Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap())),
+            "init:get_argument(user) must return atom(error) when no -user passed"
+        );
+    }
+
+    #[test]
+    fn init_get_argument_records_each_occurrence_as_inner_list() {
+        // Multiple occurrences of the same flag (-pa lib1 -pa lib2)
+        // surface as `{ok, [["lib1"], ["lib2"]]}` -- each command-line
+        // appearance contributes one inner list.
+        let init_args = InitArgs::from_pairs(vec![
+            ("-pa".to_string(), vec!["lib1".to_string()]),
+            ("-pa".to_string(), vec!["lib2".to_string()]),
+        ]);
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"pa").unwrap());
+        let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
+
+        let tuple = match answer.into_repr() {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        // Outer list has two elements; each is a one-element list.
+        let mut got: Vec<String> = Vec::new();
+        let mut cur = tuple[1].clone();
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    let inner_cons = match head.into_repr() {
+                        Repr::Cons(c) => *c,
+                        other => panic!("expected inner Cons, got {other:?}"),
+                    };
+                    got.push(charlist_to_string(inner_cons.0));
+                    cur = tail;
+                }
+                other => panic!("expected proper list, got {other:?}"),
+            }
+        }
+        assert_eq!(got, vec!["lib1".to_string(), "lib2".to_string()]);
+    }
+
+    #[test]
+    fn init_get_argument_returns_empty_inner_list_for_boolean_cli_flag() {
+        // -noshell takes no args; OTP answers `{ok, [[]]}` -- one
+        // inner list, empty.
+        let init_args = InitArgs::from_pairs(vec![("-noshell".to_string(), Vec::<String>::new())]);
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"noshell").unwrap());
+        let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
+
+        let tuple = match answer.into_repr() {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        let outer = match &tuple[1].0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected outer Cons, got {other:?}"),
+        };
+        assert_eq!(outer.0, Term(Repr::Nil), "inner list must be empty");
+        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
+    }
+
+    #[test]
+    fn init_get_arguments_includes_present_cli_flags() {
+        // The list-walking caller sees every cli flag plus the synthesised
+        // entries (`mode`, `nouser`, `root` when known).
+        let init_args =
+            InitArgs::from_pairs(vec![("-progname".to_string(), vec!["foo".to_string()])]);
+        let answer = init_get_arguments_answer(None, Some(&init_args));
+        assert!(
+            get_arguments_contains_key(answer.clone(), "progname"),
+            "get_arguments must include the cli-passed -progname entry"
+        );
+        // The synthesised `mode` entry must still be present.
+        assert!(
+            get_arguments_contains_key(answer, "mode"),
+            "get_arguments must still include the synthesised mode entry"
+        );
+    }
+
+    fn charlist_to_string(term: Term) -> String {
+        let mut chars: Vec<char> = Vec::new();
+        let mut cur = term;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (h, t) = *cell;
+                    let cp = match h.into_repr() {
+                        Repr::Int(n) => n,
+                        other => panic!("expected Int codepoint, got {other:?}"),
+                    };
+                    chars.push(char::from_u32(cp as u32).unwrap());
+                    cur = t;
+                }
+                other => panic!("expected charlist Cons or Nil, got {other:?}"),
+            }
+        }
+        chars.into_iter().collect()
     }
 
     fn get_arguments_contains_key(answer: Term, key: &str) -> bool {
@@ -13079,6 +13378,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -13644,6 +13944,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
@@ -15542,6 +15843,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         let result = run(&mut process, &module, &bif_table, Some(&mut ctx))
@@ -15607,6 +15909,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
@@ -15747,6 +16050,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -15832,6 +16136,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -15917,6 +16222,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -16066,6 +16372,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         // Return value is X(0) -- the first message received.
@@ -16190,6 +16497,7 @@ mod tests {
                 code_server: None,
                 code_path: None,
                 loaded_modules: Vec::new(),
+                init_args: None,
             };
 
             dispatch_loop::<LatencyPolicy>(
@@ -16283,6 +16591,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -16543,6 +16852,7 @@ mod tests {
                 code_server: None,
                 code_path: None,
                 loaded_modules: Vec::new(),
+                init_args: None,
             };
 
             let result = dispatch_loop::<LatencyPolicy>(
@@ -16691,6 +17001,7 @@ mod tests {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            init_args: None,
         };
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }
@@ -17770,6 +18081,7 @@ mod tests {
                 code_server: None,
                 code_path: None,
                 loaded_modules: Vec::new(),
+                init_args: None,
             };
             handle_register_started(&mut ctx, &app, &perm, &master, &sup)
                 .expect("register_started must succeed");

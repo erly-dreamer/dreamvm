@@ -369,6 +369,15 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // hundreds of modules lazily on first call.
     configure_code_path(&mut scheduler, &args, &config)?;
 
+    // Plumb the parsed command-line flags into the scheduler so the
+    // `init:get_argument/1` intercept in dreamvm-interp can answer real
+    // operator-supplied flags (`progname`, `boot`, `cookie`, feature flags,
+    // etc.) instead of OTP's "flag not set" `error` for everything. The
+    // same `--vm-args` file + inline forward-compat tokens that feed the
+    // code-path assembly drive this; reusing the same source keeps the
+    // two surfaces in lockstep.
+    configure_init_args(&mut scheduler, &args)?;
+
     // ADR 0011: drive the OTP-path `.boot`-script executor when the selector
     // is `otp` (the default) and a boot file is configured. The OTP path runs
     // the real OTP `init` / `application_controller` in the interpreter; the
@@ -528,6 +537,44 @@ fn configure_code_path(
             scheduler.code_path().get_path().len()
         );
     }
+    Ok(())
+}
+
+/// Plumb the parsed `--vm-args` file + inline `-flag value` tokens into the
+/// scheduler so the `init:get_argument/1` dispatch intercept (dreamvm-interp)
+/// can answer real flags rather than OTP's "flag not set" `error` for every
+/// key. Same sources `configure_code_path` reads -- we parse them once per
+/// boot but the cost is negligible (a few-line `vm.args` file plus an argv
+/// re-shape) and keeps the two surfaces (code path + init args) in lockstep.
+///
+/// The flag name is stored with its leading `-`/`+` stripped so the lookup
+/// key matches OTP's `init:get_argument(progname)` shape.
+fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+    use erly_config::parse_vm_args;
+
+    let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+
+    let mut collect = |bytes: &[u8], origin: &str| -> Result<(), DaemonError> {
+        let parsed =
+            parse_vm_args(bytes).map_err(|e| DaemonError::usage(format!("{origin}: {e}")))?;
+        for flag in &parsed.flags {
+            pairs.push((flag.name.clone(), flag.args.clone()));
+        }
+        Ok(())
+    };
+
+    if let Some(path) = &args.vm_args {
+        let bytes = std::fs::read(path)
+            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", path.display())))?;
+        collect(&bytes, &path.display().to_string())?;
+    }
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        collect(text.as_bytes(), "forward-compat flags")?;
+    }
+
+    let init_args = dreamvm_sched::InitArgs::from_pairs(pairs);
+    scheduler.set_init_args(init_args);
     Ok(())
 }
 

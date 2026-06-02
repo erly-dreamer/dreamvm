@@ -170,6 +170,10 @@ pub use dreamvm_interp::LatencyPolicy;
 /// InterpError)`), so the type must be nameable.
 pub use dreamvm_interp::InterpError;
 
+/// Re-export `InitArgs` so the CLI can populate the scheduler's
+/// command-line flag table without a direct `dreamvm-interp` dependency.
+pub use dreamvm_interp::InitArgs;
+
 /// Re-export `SpawnOpts` so callers can configure spawn options without a
 /// direct dependency on `dreamvm-process`.
 pub use dreamvm_process::SpawnOpts;
@@ -322,6 +326,15 @@ pub struct Scheduler {
     code_server: CodeServer,
     /// The ordered list of `ebin` directories searched for `<module>.beam`.
     code_path: CodePath,
+    /// The parsed command-line flags `init:get_argument/1` reads back.
+    ///
+    /// Defaults to empty. The CLI calls [`Scheduler::set_init_args`] after
+    /// it parses the `--vm-args` file and any inline forward-compat
+    /// `-flag value` tokens. Threaded into each slot's `ProcessBifCtx` so
+    /// the `init:*` dispatch intercept can answer
+    /// `init:get_argument(progname) -> {ok, [["foo"]]}` when the operator
+    /// passed `-progname foo`.
+    init_args: dreamvm_interp::InitArgs,
 }
 
 impl Scheduler {
@@ -390,7 +403,18 @@ impl Scheduler {
             application_controller: ApplicationController::new(controller_pid),
             code_server: CodeServer::new(),
             code_path: CodePath::new(),
+            init_args: dreamvm_interp::InitArgs::new(),
         }
+    }
+
+    /// Install the parsed command-line flags for `init:get_argument/1`.
+    ///
+    /// The CLI calls this once after it parses `--vm-args` + any inline
+    /// `-flag value` tokens (the same source the code-path assembly
+    /// reads). Subsequent slots see the new table via the next
+    /// `ProcessBifCtx` snapshot.
+    pub fn set_init_args(&mut self, init_args: dreamvm_interp::InitArgs) {
+        self.init_args = init_args;
     }
 
     /// Access the runtime code search path (D1b).
@@ -804,6 +828,7 @@ impl Scheduler {
                 code_server: Some(&mut self.code_server),
                 code_path: Some(&mut self.code_path),
                 loaded_modules: Vec::new(),
+                init_args: Some(&self.init_args),
             };
             // K1: publish the running pid so a blocking-I/O BIF that traps can
             // recover its own pid to arm its trap under the correct owner. Set
