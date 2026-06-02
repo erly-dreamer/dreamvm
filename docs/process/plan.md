@@ -139,6 +139,37 @@ substrate*.
 
 ## Last completed
 
+**Internal cleanup sweep -- EpmdGuard consolidation + small interp dedups.**
+Three landed commits while the substantial-substrate items (apply_fun
+trap+resume, Phase 6.1 Bandit bind) stayed parked:
+
+- **`dreamvm-test-epmd` test-only crate.** Two copies of
+  `tests/common/mod.rs` (EpmdGuard + free_port + otp_command +
+  initiator_*) lived alongside each other in dreamvm-node and
+  dreamvm-distribution; the race fix for one had to be copy-pasted
+  into the other. Consolidated into a single crate consumed by both
+  test trees as `[dev-dependencies]`. TlsCertFiles stays in
+  dreamvm-distribution's `tests/common` (single consumer).
+- **`find_function_entry_ip` helper.** "Find function by (name,
+  arity) in target_module -> entry IP" lookup was repeated identically
+  in three external-fun dispatch sites (apply_fun_inner,
+  prepare_apply2_dispatch, dispatch_call_fun_term). Hoist into one
+  helper near resolve_label.
+- **`try_intercept_hibernate` helper.** erlang:hibernate/{0,3}
+  intercepts were duplicated in op_call_ext and op_call_ext_only;
+  the stack-discard makes tail vs non-tail behaviourally identical,
+  so one helper now serves both. First sub-extraction in the
+  op_call_ext refactor backlog item; the rest stays inline because
+  the Pdict / process_info / apply / application_controller / code /
+  init / erl_prim_loader intercepts participate in an if/else chain
+  with shared state that needs a full try-cascade restructure.
+
+Backlog refreshed for each: EpmdGuard duplication entry deleted; the
+external-fun-resolution + op_call_ext entries updated with "progress:
+X done, Y remaining" notes; export_registry per-Scheduler isolation +
+#[bif] macro auto-emission scoped with concrete "what the real chunk
+needs" notes. Preflight green throughout.
+
 **logger option (a) -- drop native BIF intercepts, install dream_log_handler.**
 Drops ~50 `logger:*` / `error_logger:*` chain-bypassing BIFs; `logger.beam`
 now drives the full OTP handler chain. `dream_log_handler.beam` (new Erlang
