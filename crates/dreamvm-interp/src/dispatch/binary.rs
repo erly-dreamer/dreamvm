@@ -673,6 +673,43 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_match_string {fail, ms, bits, string}` -- match a literal byte
+/// string against the head of the match context.
+///
+/// Reads `bits` bits from the match context starting at its current
+/// position and compares against the leading `bits` of `string` (per
+/// OTP's MSB-first packing). On match, advances the position; on
+/// mismatch or insufficient bits, branches to `fail`.
+///
+/// Phase 6.3 surface: `Elixir.Phoenix.Controller`'s Accept-header
+/// parser uses bit-string matching.
+pub(crate) fn match_string<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    bits: u32,
+    string: &[u8],
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_match_string: source register did not hold a match context",
+        })?;
+
+    match ctx.match_bytes(bits as usize, string) {
+        Ok(true) => {
+            store_register(ms_reg, ctx_term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Ok(false) | Err(_) => branch_fail(process, module, fail),
+    }
+}
+
 /// `bs_get_utf8 {fail, ms, dst}` -- decode one UTF-8 code point from the
 /// match context in `ms` and bind it as a small integer in `dst`.
 ///

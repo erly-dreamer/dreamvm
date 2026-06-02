@@ -5052,6 +5052,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 unit,
             } => self.op_bs_skip_bits2(fail, ms, size, unit, module),
 
+            Instruction::BsMatchString {
+                fail,
+                ms,
+                bits,
+                string,
+            } => self.op_bs_match_string(fail, ms, bits, string, module),
+
             Instruction::BsGetBinary2 {
                 fail,
                 ms,
@@ -9802,6 +9809,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         dispatch::binary::skip_bits2(self.process, &self.cur_module, *fail, ms, size, *unit)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Opcode helper for [`Instruction::BsMatchString`] (v0.5 Phase 6.3).
+    fn op_bs_match_string(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        bits: &u32,
+        string: &[u8],
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::match_string(self.process, &self.cur_module, *fail, ms, *bits, string)?;
         Ok(DispatchStep::Continue)
     }
 
