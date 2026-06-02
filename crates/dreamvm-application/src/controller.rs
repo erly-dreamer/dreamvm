@@ -433,7 +433,15 @@ impl ApplicationController {
             .ok_or_else(|| ControllerError::NotLoaded(app.to_string()))?;
 
         if require_deps_running {
+            // OTP application_controller:find_missing_dependency excludes
+            // opt_apps from the check (application_controller.erl:1461) so an
+            // optional dep that failed to load (e.g. websock_adapter listing
+            // plug_cowboy alongside bandit) does not trip the not_started
+            // guard. Mirror that filter.
             for dep in &keys.dependencies {
+                if keys.optional_applications.iter().any(|o| o == dep) {
+                    continue;
+                }
                 if !self.is_running(dep) {
                     return Err(ControllerError::NotStarted(dep.clone()));
                 }

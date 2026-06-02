@@ -757,25 +757,7 @@ fn lower_instruction_into(
         // ------------------------------------------------------------------
         "test_heap" => {
             expect_arg_count(op, args, 2)?;
-            let heap_need = match get_arg(op, args, 0, "heap_need")? {
-                DisasmOperand::U(n) => u32::try_from(*n)
-                    .map_err(|_| mismatch(op, "heap_need", "U value exceeds u32"))?,
-                DisasmOperand::AllocList(allocs) => {
-                    // Sum all word-kind allocations. AllocKind::Words = heap words;
-                    // floats and funs also consume heap but we sum all for the hint.
-                    allocs.iter().map(|a| a.value as u32).sum()
-                }
-                other => {
-                    return Err(mismatch(
-                        op,
-                        "heap_need",
-                        &format!(
-                            "expected U or AllocList, got {:?}",
-                            std::mem::discriminant(other)
-                        ),
-                    ));
-                }
-            };
+            let heap_need = require_u_or_alloc_words(op, args, 0, "heap_need")?;
             let live = require_u(op, args, 1, "live")?;
             out.push(Instruction::TestHeap { heap_need, live });
         }
@@ -1768,7 +1750,15 @@ fn lower_instruction_into(
         "bs_create_bin" => {
             expect_arg_count(op, args, 6)?;
             let fail = require_label(op, args, 0, "fail")?;
-            let alloc = require_u(op, args, 1, "alloc")?;
+            // Per OTP 28: alloc is `{u,Heap}` in beam_disasm:resolve_inst, but
+            // the BEAM compact-term tag z=3 (alloc list) is also accepted at
+            // this position when the build needs fun / float / extra-words
+            // allocation. erly decodes the z=3 form as Operand::AllocList
+            // directly, OTP's resolve_alloc_list sums word counts inline.
+            // DREAM doesn't use the field (heap hint); we sum words for parity
+            // with OTP's get_alloc semantics so a debug consumer sees a sane
+            // number, and accept either shape.
+            let alloc = require_u_or_alloc_words(op, args, 1, "alloc")?;
             let live = require_u(op, args, 2, "live")?;
             let unit = require_u(op, args, 3, "unit")?;
             let dst = require_dst_reg(op, args, 4, "dst")?;
@@ -2672,6 +2662,32 @@ fn require_u(
             op,
             name,
             &format!("expected U, got {:?}", std::mem::discriminant(other)),
+        )),
+    }
+}
+
+/// Accept either a plain `U(n)` or an `AllocList` at `pos`; for the AllocList
+/// case the entry values are summed (OTP's `get_alloc` semantics: each entry
+/// contributes its word/float/fun count to the heap hint). `test_heap` and
+/// `bs_create_bin` both encounter this shape.
+fn require_u_or_alloc_words(
+    op: Opcode,
+    args: &[DisasmOperand],
+    pos: usize,
+    name: &'static str,
+) -> Result<u32, IrError> {
+    match get_arg(op, args, pos, name)? {
+        DisasmOperand::U(n) => {
+            u32::try_from(*n).map_err(|_| mismatch(op, name, "U value exceeds u32"))
+        }
+        DisasmOperand::AllocList(allocs) => Ok(allocs.iter().map(|a| a.value as u32).sum()),
+        other => Err(mismatch(
+            op,
+            name,
+            &format!(
+                "expected U or AllocList, got {:?}",
+                std::mem::discriminant(other)
+            ),
         )),
     }
 }
