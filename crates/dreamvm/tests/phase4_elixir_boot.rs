@@ -130,7 +130,11 @@ fn phase4_application_ensure_all_started_elixir() {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
 
-    // Mirror the Phase 3 probe: pre-register logger before kernel starts.
+    // Phase 4 DoD: `application:ensure_all_started(elixir)` returns `{ok, _}`,
+    // the Elixir `:logger` application boots, and a `Logger.info/1`-style
+    // log call routes through the configured handler chain. The landmine
+    // (`logger:macro_log` short-circuiting before user handlers run; see
+    // backlog.md *Known bugs (latent)*) surfaces here if it fires.
     let script = make_script(vec![
         BootInstruction::KernelProcess(KernelProcessEntry {
             name: atom("logger"),
@@ -148,6 +152,23 @@ fn phase4_application_ensure_all_started_elixir() {
             function: atom("ensure_all_started"),
             args: vec![erly_etf::Term::Atom(atom("elixir"))],
         }),
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("application"),
+            function: atom("ensure_all_started"),
+            args: vec![erly_etf::Term::Atom(atom("logger"))],
+        }),
+        // Phase 4 DoD: exercise the handler chain. Use OTP `logger:log/2`
+        // directly (Elixir's `Logger.info/1` macro expands to a call into
+        // the OTP logger module after the `:logger` application's handlers
+        // are installed).
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("logger"),
+            function: atom("log"),
+            args: vec![
+                erly_etf::Term::Atom(atom("info")),
+                erly_etf::Term::Binary(b"phase4 probe: logger handler chain check".to_vec()),
+            ],
+        }),
     ]);
 
     let outcome = BootExecutor::new(&mut sched).run(&script);
@@ -161,7 +182,11 @@ fn phase4_application_ensure_all_started_elixir() {
         ctrl.is_running("elixir"),
         "phase4 probe: apply returned normally but elixir is NOT running. \
          Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace to \
-         name the new iteration surface; update the probe's panic / iteration \
-         comments to match."
+         name the new iteration surface."
+    );
+    assert!(
+        ctrl.is_running("logger"),
+        "phase4 probe: elixir runs but `:logger` is NOT running. \
+         Re-run with DREAMVM_TRACE_DISPATCH=1 to see the boot surface."
     );
 }

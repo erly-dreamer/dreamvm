@@ -3589,25 +3589,60 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             // function via the module table. We still need to resolve the
             // target module (closure.module) and find the export by name
             // + arity (no label is encoded in an external fun).
-            let target_module = if let Some(home) = self.module.as_ref() {
-                if home.name == closure.module {
-                    Arc::clone(home)
-                } else if let Some(mt) = self.module_table.as_ref() {
-                    match mt.get(&closure.module) {
-                        Some(m) => Arc::clone(m),
-                        None => {
-                            return Err(dreamvm_error::Exception::badfun_no_interner(
-                                fun_term.clone(),
-                            ));
+            //
+            // Phase 4 iter 51: if the target module isn't in the table yet,
+            // try to autoload it via the code server. Required for
+            // `&Module.fun/Arity` external funs that target Elixir modules
+            // not on the boot path's first-touch sweep (e.g.
+            // `&Logger.default_formatter/0` invoked by
+            // `Elixir.Logger.App:add_elixir_handler/1` via
+            // `Elixir.Keyword:put_new_lazy/3`). The regular dispatch path
+            // signals autoload through `signal_autoload`; the apply_fun path
+            // calls a helper synchronously and so must drive autoload inline.
+            let mut ctx = ctx;
+            let target_module = if let Some(home) = self.module.as_ref()
+                && home.name == closure.module
+            {
+                Arc::clone(home)
+            } else {
+                let from_table = self
+                    .module_table
+                    .as_ref()
+                    .and_then(|mt| mt.get(&closure.module))
+                    .map(Arc::clone);
+                match from_table {
+                    Some(m) => m,
+                    None => {
+                        let loaded = match ctx.as_deref_mut() {
+                            Some(c) => match (c.code_server.as_deref_mut(), c.code_path.as_deref())
+                            {
+                                (Some(server), Some(path)) => inline_load_module(
+                                    server,
+                                    path,
+                                    c.atom_table,
+                                    bif_table.as_ref(),
+                                    closure.module.atom(),
+                                ),
+                                _ => Ok(None),
+                            },
+                            None => Ok(None),
+                        };
+                        match loaded {
+                            Ok(Some(dm)) => {
+                                splice_module_table(&mut self.module_table, Arc::clone(&dm));
+                                if let Some(c) = ctx.as_deref_mut() {
+                                    splice_module_table(&mut c.module_table, Arc::clone(&dm));
+                                }
+                                dm
+                            }
+                            Ok(None) | Err(()) => {
+                                return Err(dreamvm_error::Exception::badfun_no_interner(
+                                    fun_term.clone(),
+                                ));
+                            }
                         }
                     }
-                } else {
-                    return Err(dreamvm_error::Exception::badfun_no_interner(
-                        fun_term.clone(),
-                    ));
                 }
-            } else {
-                return Err(dreamvm_error::Exception::badarg_no_interner());
             };
             let entry_label = target_module
                 .functions
@@ -3637,7 +3672,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return_ip: APPLY_FUN_RETURN_SENTINEL,
                 return_module: Some(Arc::clone(&target_module)),
             });
-            let mut ctx = ctx;
             let result = loop {
                 match dispatch_loop::<P>(
                     self,
@@ -4472,6 +4506,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::GcBif1 {
                 fail, bif, a, dst, ..
             } => self.op_gc_bif1(fail, bif, a, dst, module),
+
+            Instruction::GcBif3 {
+                fail,
+                bif,
+                a,
+                b,
+                c,
+                dst,
+                ..
+            } => self.op_gc_bif3(fail, bif, a, b, c, dst, module),
 
             Instruction::Bif2 {
                 fail,
@@ -7226,6 +7270,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// gc_bif3 {fail, live, bif, a, b, c, dst}
+    /// Opcode helper for [`Instruction::GcBif3`] (Phase 4 iter 51).
+    #[allow(clippy::too_many_arguments)]
+    fn op_gc_bif3(
+        &mut self,
+        fail: &Label,
+        bif: &BifRef,
+        a: &Operand,
+        b: &Operand,
+        c: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        debug_assert!(
+            !self.is_pdict_bif(*bif),
+            "GcBif3 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab"
+        );
+        let av = eval_operand(a, self.process)?;
+        let bv = eval_operand(b, self.process)?;
+        let cv = eval_operand(c, self.process)?;
+        match self.bif_table.dispatch(*bif, &[av, bv, cv]) {
+            Ok(result) => {
+                store_register(*dst, result, self.process)?;
+                self.process.ip += 1;
+            }
+            Err(_) if *fail != Label::NO_FAIL => {
+                self.process.ip = resolve_label(&self.cur_module, *fail)?;
+            }
+            Err(exc) => {
+                return Err(InterpError::Exception(exc));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
     /// bif2 {fail, bif, a, b, dst} -- non-GC form; identical dispatch.
     /// Opcode helper for [`Instruction::Bif2`] (extracted iter 42 Stage 2).
     fn op_bif2(
@@ -8888,6 +8968,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     false
                 };
                 if !dispatched {
+                    // Phase 4 iter 51: try autoload before declaring badfun.
+                    // External funs whose target module hasn't been
+                    // first-touched by a regular CallExt aren't yet in
+                    // module_table; surfaced by `&Logger.default_formatter/0`
+                    // in `Elixir.Logger.App:add_elixir_handler/1`.
+                    let autoload_possible = self.proc_ctx.is_some()
+                        && !self.process.autoload_already_failed(&closure.module);
+                    if autoload_possible {
+                        let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
+                            Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
+                        });
+                        return self.signal_autoload(
+                            "CallFun",
+                            closure.module.clone(),
+                            closure.function.clone(),
+                            *arity,
+                            args_list,
+                            true,
+                        );
+                    }
                     let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
                     return Err(InterpError::Exception(exc));
                 }
@@ -9011,6 +9111,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     false
                 };
                 if !dispatched {
+                    // Phase 4 iter 51: same autoload-on-miss as op_call_fun.
+                    let autoload_possible = self.proc_ctx.is_some()
+                        && !self.process.autoload_already_failed(&closure.module);
+                    if autoload_possible {
+                        let args_list = (0..arity_usize).rev().fold(Term(Repr::Nil), |acc, i| {
+                            Term(Repr::Cons(Box::new((self.process.x_regs[i].clone(), acc))))
+                        });
+                        return self.signal_autoload(
+                            "CallFun2",
+                            closure.module.clone(),
+                            closure.function.clone(),
+                            *arity,
+                            args_list,
+                            true,
+                        );
+                    }
                     let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
                     return Err(InterpError::Exception(exc));
                 }

@@ -2066,6 +2066,67 @@ pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception>
 }
 
 // ---------------------------------------------------------------------------
+// erlang:binary_part/{2,3} -- extract a substring of a binary
+// ---------------------------------------------------------------------------
+
+/// `erlang:binary_part(Subject, Start, Length)` -- extract `Length` bytes from
+/// `Subject` starting at byte offset `Start`.
+///
+/// A negative `Length` extracts bytes ending AT `Start` (i.e. from
+/// `Start + Length` to `Start`). On out-of-range, raises `error:badarg`.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `binary_part/3` (NIF stub);
+/// `erts/emulator/beam/erl_bif_binary.c::binary_part_3`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 3, cost = 1)]
+pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Term, Exception> {
+    let bytes = match &subject.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let start_i = match &start.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let length_i = match &length.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let len = bytes.len() as i64;
+    if start_i < 0 || start_i > len {
+        return Err(Exception::badarg_no_interner());
+    }
+    let (begin, end) = if length_i >= 0 {
+        let end = start_i
+            .checked_add(length_i)
+            .ok_or_else(Exception::badarg_no_interner)?;
+        if end > len {
+            return Err(Exception::badarg_no_interner());
+        }
+        (start_i, end)
+    } else {
+        let begin = start_i
+            .checked_add(length_i)
+            .ok_or_else(Exception::badarg_no_interner)?;
+        if begin < 0 {
+            return Err(Exception::badarg_no_interner());
+        }
+        (begin, start_i)
+    };
+    Ok(Term::binary(bytes[begin as usize..end as usize].to_vec()))
+}
+
+/// `erlang:binary_part(Subject, {Start, Length})` -- the `{Start, Length}`
+/// tuple form. Delegates to the 3-arg path.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 2, cost = 1)]
+pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception> {
+    let (start, length) = match &pos_len.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    bif_binary_part_3_inner(subject, start, length)
+}
+
+// ---------------------------------------------------------------------------
 // erts_internal:list_to_integer/2 -- helper for string:list_to_integer/1
 // ---------------------------------------------------------------------------
 

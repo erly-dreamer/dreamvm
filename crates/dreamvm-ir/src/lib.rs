@@ -323,6 +323,33 @@ pub enum Instruction {
         dst: Register,
     },
 
+    /// `gc_bif3 {fail, live, bif, a, b, c, dst}` -- 3-argument GC-safe BIF call.
+    ///
+    /// OTP opcode 152. Symmetric with `gc_bif1`/`gc_bif2`; the third operand
+    /// extends the BIF surface to the small number of 3-argument arithmetic /
+    /// indexing primitives the compiler emits inside a guard
+    /// (`binary_part/3`, `element/3` in some shapes). Surfaced by
+    /// `Elixir.Logger.Formatter.beam` at Phase 4 iter 51.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab i_gc_bif3` and
+    /// `genop.tab:152`.
+    GcBif3 {
+        /// Branch target on BIF failure (0 = no-fail / exception).
+        fail: Label,
+        /// Number of live X-registers at this point (for GC root scanning).
+        live: u32,
+        /// The BIF to invoke.
+        bif: BifRef,
+        /// First argument.
+        a: Operand,
+        /// Second argument.
+        b: Operand,
+        /// Third argument.
+        c: Operand,
+        /// Destination register for the result.
+        dst: Register,
+    },
+
     /// `bif2 {fail, bif, a, b, dst}` -- non-GC 2-argument BIF call.
     ///
     /// Older BIF call form (no live-register count). Semantics identical to

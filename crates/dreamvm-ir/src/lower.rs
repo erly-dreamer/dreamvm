@@ -476,6 +476,29 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // gc_bif3/7 (3-arg GC-safe BIF; OTP opcode 152)
+        // ------------------------------------------------------------------
+        "gc_bif3" => {
+            expect_arg_count(op, args, 7)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let live = require_u(op, args, 1, "live")?;
+            let bif = require_bif(op, args, 2, "bif", atom_table, bif_resolver)?;
+            let a = lower_operand(op, args, 3, "a", atom_table)?;
+            let b = lower_operand(op, args, 4, "b", atom_table)?;
+            let c = lower_operand(op, args, 5, "c", atom_table)?;
+            let dst = require_dst_reg(op, args, 6, "dst")?;
+            out.push(Instruction::GcBif3 {
+                fail,
+                live,
+                bif,
+                a,
+                b,
+                c,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // bif2/5 (non-GC 2-arg BIF; older form seen in compare.beam)
         // ------------------------------------------------------------------
         "bif2" => {
