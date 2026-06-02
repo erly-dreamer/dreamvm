@@ -1802,6 +1802,62 @@ pub fn bif_iolist_to_binary(iolist: Term) -> Result<Term, Exception> {
     Ok(Term(Repr::Binary(buf)))
 }
 
+/// `erlang:list_to_binary/1` -- same surface as `iolist_to_binary/1` per
+/// OTP. The two BIFs share the `erts_iolist_to_buf` implementation
+/// (`erts/emulator/beam/erl_iolist.c`); the only difference is
+/// `list_to_binary` rejects a bare top-level binary (`is_list` guard at
+/// the top frame), where `iolist_to_binary` accepts one. We mirror that
+/// here.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c:8` (`list_to_binary_1`):
+/// `if (!is_list(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);`
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_binary", arity = 1, cost = 1)]
+pub fn bif_list_to_binary(list: Term) -> Result<Term, Exception> {
+    match &list.0 {
+        Repr::Nil | Repr::Cons(_) => {
+            let mut buf: Vec<u8> = Vec::new();
+            collect_iolist(&list, &mut buf)?;
+            Ok(Term(Repr::Binary(buf)))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `erlang:iolist_size/1` -- return the byte count of an iolist or binary.
+///
+/// Walks the same structure as `iolist_to_binary` but counts bytes
+/// instead of accumulating them. Bare binaries are accepted at top
+/// level (matching OTP, which short-circuits in `iolist_size_1` for
+/// bitstring inputs).
+///
+/// OTP source: `erts/emulator/beam/erl_iolist.c:1029` (`iolist_size_1`):
+/// validates structure via `erts_iolist_size`, returns a small or
+/// bignum byte count.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_size", arity = 1, cost = 1)]
+pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
+    let mut total: u64 = 0;
+    count_iolist(&iolist, &mut total)?;
+    Ok(Term(Repr::Int(total as i64)))
+}
+
+/// `erlang:binary_to_list/1` -- convert a binary to a list of its bytes.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c:121` (`binary_to_list_1`):
+/// `if (!is_binary(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then walks the
+/// bytes and conses them into a list.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 1, cost = 1)]
+pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
+    let bytes = match &binary.0 {
+        Repr::Binary(b) => b,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let mut acc = Term(Repr::Nil);
+    for &b in bytes.iter().rev() {
+        acc = Term(Repr::Cons(Box::new((Term(Repr::Int(b as i64)), acc))));
+    }
+    Ok(acc)
+}
+
 /// Recursive iolist accumulator.
 ///
 /// OTP's `erts_iolist_to_buf` (erl_iolist.c) walks the same structure
@@ -1822,6 +1878,29 @@ fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
             }
             // The tail may be a binary (iodata), Nil, or another cons cell.
             collect_iolist(tail, buf)?;
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    Ok(())
+}
+
+/// Recursive iolist byte counter (mirror of [`collect_iolist`] for size).
+///
+/// Validates the same structure but only accumulates a byte count rather
+/// than copying. Used by `erlang:iolist_size/1`.
+fn count_iolist(term: &Term, total: &mut u64) -> Result<(), Exception> {
+    match &term.0 {
+        Repr::Nil => {}
+        Repr::Binary(bytes) => *total += bytes.len() as u64,
+        Repr::Cons(cell) => {
+            let (head, tail) = (&cell.0, &cell.1);
+            match &head.0 {
+                Repr::Int(n) if *n >= 0 && *n <= 255 => *total += 1,
+                Repr::Binary(bytes) => *total += bytes.len() as u64,
+                Repr::Cons(_) | Repr::Nil => count_iolist(head, total)?,
+                _ => return Err(Exception::badarg_no_interner()),
+            }
+            count_iolist(tail, total)?;
         }
         _ => return Err(Exception::badarg_no_interner()),
     }
@@ -2658,5 +2737,92 @@ mod phase4_iter_tests {
             }
             _ => panic!(),
         }
+    }
+
+    // ---- iolist_size / list_to_binary / binary_to_list (bif-gap-sweep batch) ----
+
+    #[test]
+    fn iolist_size_counts_flat_bytes() {
+        let r = bif_iolist_size_inner(list_of_ints(&[1, 2, 3])).unwrap();
+        assert_eq!(r, Term::int(3));
+    }
+
+    #[test]
+    fn iolist_size_counts_binary_and_nested() {
+        // ["hello", [<<" world">>, [<<"!">>]]]  -> 12 bytes
+        let inner = Term(Repr::Cons(Box::new((bin("!"), Term::nil()))));
+        let mid = Term(Repr::Cons(Box::new((
+            bin(" world"),
+            Term(Repr::Cons(Box::new((inner, Term::nil())))),
+        ))));
+        let outer = Term(Repr::Cons(Box::new((
+            bin("hello"),
+            Term(Repr::Cons(Box::new((mid, Term::nil())))),
+        ))));
+        let r = bif_iolist_size_inner(outer).unwrap();
+        assert_eq!(r, Term::int(12));
+    }
+
+    #[test]
+    fn iolist_size_bare_binary_accepted() {
+        let r = bif_iolist_size_inner(bin("hello")).unwrap();
+        assert_eq!(r, Term::int(5));
+    }
+
+    #[test]
+    fn iolist_size_bad_byte_raises_badarg() {
+        let r = bif_iolist_size_inner(list_of_ints(&[256]));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_binary_flat_bytes() {
+        let r = bif_list_to_binary_inner(list_of_ints(&[b'a' as i64, b'b' as i64, b'c' as i64]))
+            .unwrap();
+        assert_eq!(r, bin("abc"));
+    }
+
+    #[test]
+    fn list_to_binary_rejects_bare_binary_top_level() {
+        // OTP: list_to_binary requires a list at the top frame.
+        // is_list(<<"abc">>) is false.
+        let r = bif_list_to_binary_inner(bin("abc"));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn list_to_binary_accepts_nested_iolist() {
+        // [<<"he">>, [<<"ll">>, "o"]]
+        let s = list_of_ints(&[b'o' as i64]);
+        let mid = Term(Repr::Cons(Box::new((
+            bin("ll"),
+            Term(Repr::Cons(Box::new((s, Term::nil())))),
+        ))));
+        let outer = Term(Repr::Cons(Box::new((
+            bin("he"),
+            Term(Repr::Cons(Box::new((mid, Term::nil())))),
+        ))));
+        let r = bif_list_to_binary_inner(outer).unwrap();
+        assert_eq!(r, bin("hello"));
+    }
+
+    #[test]
+    fn binary_to_list_basic() {
+        let r = bif_binary_to_list_inner(bin("abc")).unwrap();
+        // Expect cons cells [97, 98, 99].
+        let expected = list_of_ints(&[97, 98, 99]);
+        assert_eq!(r, expected);
+    }
+
+    #[test]
+    fn binary_to_list_empty() {
+        let r = bif_binary_to_list_inner(bin("")).unwrap();
+        assert_eq!(r, Term::nil());
+    }
+
+    #[test]
+    fn binary_to_list_rejects_non_binary() {
+        let r = bif_binary_to_list_inner(Term::int(42));
+        assert!(r.is_err());
     }
 }

@@ -907,6 +907,56 @@ fn shim_spawn_monitor_1(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:is_process_alive/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:is_process_alive/1` -- returns `true` if `Pid` refers to a
+/// live local process, `false` otherwise.
+///
+/// "Live" in OTP terms means the process is registered in the local
+/// process table and has not yet reached `ProcessStatus::Exited`. A
+/// process in `Exiting(_)` is still considered alive (the cleanup is
+/// in flight; observable signals continue to flow) -- see
+/// `erts/emulator/beam/bif.c:7115` `is_process_alive_1` which checks
+/// the process exists and rejects `is_proc_exiting` for parity. We
+/// gate on `status != Exited` and `is_some()` on the table lookup,
+/// which matches: `Exiting` is `Some` and not `Exited`.
+///
+/// Remote pids (different node) are not supported at v0.5: OTP raises
+/// `error:badarg` for `is_process_alive(RemotePid)` and we mirror.
+///
+/// OTP source: `erts/emulator/beam/bif.c:7115` (`is_process_alive_1`).
+pub const IS_PROCESS_ALIVE_COST: u32 = 1;
+
+fn bif_is_process_alive_inner(
+    _caller: &Pid,
+    target: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let pid = match &target.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let alive = match table.get(&pid) {
+        Some(proc) => !matches!(proc.status, ProcessStatus::Exited),
+        None => false,
+    };
+    let atom_name = if alive { "true" } else { "false" };
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(atom_name.as_bytes()).expect("static atom"),
+    ))
+}
+
+fn shim_is_process_alive_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_is_process_alive_inner(caller, args[0].clone(), table)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:link/1
 // ---------------------------------------------------------------------------
 
@@ -3414,6 +3464,13 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: SPAWN_MONITOR_1_COST,
         func: shim_spawn_monitor_1,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "is_process_alive",
+        arity: 1,
+        cost: IS_PROCESS_ALIVE_COST,
+        func: shim_is_process_alive_1,
     },
     ProcessBifEntry {
         module: "erlang",
