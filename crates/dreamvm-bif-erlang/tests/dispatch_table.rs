@@ -61,7 +61,9 @@ fn lookup_returns_none_for_unregistered_mfa() {
     let table = BifTable::new();
     assert!(table.lookup("erlang", "not_a_bif", 0).is_none());
     assert!(table.lookup("lists", "+", 2).is_none());
-    assert!(table.lookup("erlang", "+", 1).is_none()); // wrong arity
+    // `erlang:+/1` (unary plus) IS registered post-Phase-5 iter 2; pick
+    // a still-unregistered arity for the wrong-arity check.
+    assert!(table.lookup("erlang", "+", 3).is_none()); // wrong arity
 }
 
 #[test]

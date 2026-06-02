@@ -2375,6 +2375,63 @@ fn atom_named(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
 
+// ---------------------------------------------------------------------------
+// erlang:dt_* -- dynamic-tracing tag BIFs (Phase 5)
+// ---------------------------------------------------------------------------
+//
+// Erlang dtrace surface: `erlang:dt_get_tag/0`, `dt_get_tag_data/0`,
+// `dt_put_tag/1`, `dt_restore_tag/1`, `dt_spread_tag/1`,
+// `dt_prepend_vm_tag_data/1`, `dt_append_vm_tag_data/1`. All are NIF
+// stubs in OTP; DREAM has no dtrace probes so we return safe defaults
+// (`undefined` for getters, identity for tag manipulators). Surfaced by
+// Phoenix's boot path where `gen_server:init_it/6` calls `dt_spread_tag`
+// during process spawn for trace propagation.
+//
+// OTP source: `erts/preloaded/src/erlang.erl` -- the NIF stubs.
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag", arity = 0, cost = 1)]
+pub fn bif_dt_get_tag_0() -> Result<Term, Exception> {
+    Ok(atom_undefined())
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag_data", arity = 0, cost = 1)]
+pub fn bif_dt_get_tag_data_0() -> Result<Term, Exception> {
+    Ok(atom_undefined())
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_put_tag", arity = 1, cost = 1)]
+pub fn bif_dt_put_tag_1(_iodata: Term) -> Result<Term, Exception> {
+    Ok(atom_undefined())
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_restore_tag", arity = 1, cost = 1)]
+pub fn bif_dt_restore_tag_1(_tag: Term) -> Result<Term, Exception> {
+    Ok(atom_true())
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_spread_tag", arity = 1, cost = 1)]
+pub fn bif_dt_spread_tag_1(_bool: Term) -> Result<Term, Exception> {
+    // OTP: returns a TagData term that the caller passes to dt_restore_tag
+    // later. We use `undefined` as the sentinel; the no-op dt_restore_tag
+    // accepts it.
+    Ok(atom_undefined())
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "dt_prepend_vm_tag_data",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_dt_prepend_vm_tag_data_1(iodata: Term) -> Result<Term, Exception> {
+    Ok(iodata)
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_append_vm_tag_data", arity = 1, cost = 1)]
+pub fn bif_dt_append_vm_tag_data_1(iodata: Term) -> Result<Term, Exception> {
+    Ok(iodata)
+}
+
 #[cfg(test)]
 mod phase4_iter_tests {
     use super::*;

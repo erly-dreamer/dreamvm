@@ -169,6 +169,96 @@ pub fn bif_characters_to_list_2(data: Term, encoding: Term) -> Result<Term, Exce
     Ok(codepoints_to_list(out))
 }
 
+// ---------------------------------------------------------------------------
+// unicode:characters_to_binary/{1,2,3}
+// ---------------------------------------------------------------------------
+
+/// `unicode:characters_to_binary/1` -- flatten chardata to a UTF-8 binary.
+///
+/// Same shape as `characters_to_list/1` but the result is encoded back into
+/// UTF-8 as a binary.
+#[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 1, cost = 1)]
+pub fn bif_characters_to_binary_1(data: Term) -> Result<Term, Exception> {
+    match &data.0 {
+        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    let mut out = Vec::new();
+    flatten_chardata_utf8(&data, &mut out)?;
+    Ok(codepoints_to_binary(&out))
+}
+
+/// `unicode:characters_to_binary/2` -- encoding-aware flatten to binary.
+#[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 2, cost = 1)]
+pub fn bif_characters_to_binary_2(data: Term, in_encoding: Term) -> Result<Term, Exception> {
+    match &data.0 {
+        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    let mut out = Vec::new();
+    match &in_encoding.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "unicode" | "utf8" => flatten_chardata_utf8(&data, &mut out)?,
+            "latin1" => flatten_chardata_latin1(&data, &mut out)?,
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    Ok(codepoints_to_binary(&out))
+}
+
+/// `unicode:characters_to_binary/3` -- in + out encoding.
+#[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 3, cost = 1)]
+pub fn bif_characters_to_binary_3(
+    data: Term,
+    in_encoding: Term,
+    out_encoding: Term,
+) -> Result<Term, Exception> {
+    match &data.0 {
+        Repr::Nil | Repr::Cons(_) | Repr::Binary(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    let mut codepoints = Vec::new();
+    match &in_encoding.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "unicode" | "utf8" => flatten_chardata_utf8(&data, &mut codepoints)?,
+            "latin1" => flatten_chardata_latin1(&data, &mut codepoints)?,
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    match &out_encoding.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "unicode" | "utf8" => Ok(codepoints_to_binary(&codepoints)),
+            "latin1" => {
+                let mut bytes = Vec::with_capacity(codepoints.len());
+                for &cp in &codepoints {
+                    if !(0..=0xFF).contains(&cp) {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    bytes.push(cp as u8);
+                }
+                Ok(Term::binary(bytes))
+            }
+            _ => Err(Exception::badarg_no_interner()),
+        },
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Encode a flat codepoint vector as a UTF-8 byte vector.
+fn codepoints_to_binary(codepoints: &[i64]) -> Term {
+    let mut out = Vec::with_capacity(codepoints.len());
+    for &cp in codepoints {
+        if let Some(ch) = char::from_u32(cp as u32) {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+    Term::binary(out)
+}
+
 /// Latin-1 variant of [`flatten_chardata_utf8`]: binary leaves decode
 /// byte-for-byte instead of as UTF-8 sequences (each byte's value IS the
 /// codepoint, since Latin-1 occupies U+0000..U+00FF).

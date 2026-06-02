@@ -75,6 +75,17 @@ fn int_to_f64(n: &NumBigInt) -> f64 {
 /// SMALL+SMALL path (line 336): `IS_SSMALL(ires)` gates demotion.
 /// BigInt+anything path: `big_plus` (line 394); result demoted if small.
 /// Float path (line 439): `do_float` label, `f1.fd + f2.fd`.
+/// `erlang:+/1` -- unary plus. Identity on numbers; `badarith` otherwise.
+///
+/// OTP source: `bif.c::erts_unary_plus` -- numeric identity.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 1, cost = 1)]
+pub fn bif_unary_plus(a: Term) -> Result<Term, Exception> {
+    match &a.0 {
+        Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_) => Ok(a),
+        _ => Err(Exception::badarith_no_interner()),
+    }
+}
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 2, cost = 2)]
 pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
     match (&a.0, &b.0) {

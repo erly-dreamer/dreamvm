@@ -301,6 +301,75 @@ pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// binary:first/1, binary:last/1
+// ---------------------------------------------------------------------------
+
+/// `binary:first(Subject) -> byte()`. Empty binary raises `badarg`.
+#[dreamvm_bif_macro::bif(module = "binary", name = "first", arity = 1, cost = 1)]
+pub fn bif_binary_first_1(subject: Term) -> Result<Term, Exception> {
+    match &subject.0 {
+        Repr::Binary(b) if !b.is_empty() => Ok(Term::int(b[0] as i64)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `binary:last(Subject) -> byte()`. Empty binary raises `badarg`.
+#[dreamvm_bif_macro::bif(module = "binary", name = "last", arity = 1, cost = 1)]
+pub fn bif_binary_last_1(subject: Term) -> Result<Term, Exception> {
+    match &subject.0 {
+        Repr::Binary(b) if !b.is_empty() => Ok(Term::int(b[b.len() - 1] as i64)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `binary:at(Subject, Pos) -> byte()`. Pos is 0-based.
+#[dreamvm_bif_macro::bif(module = "binary", name = "at", arity = 2, cost = 1)]
+pub fn bif_binary_at_2(subject: Term, pos: Term) -> Result<Term, Exception> {
+    match (&subject.0, &pos.0) {
+        (Repr::Binary(b), Repr::Int(i)) if *i >= 0 && (*i as usize) < b.len() => {
+            Ok(Term::int(b[*i as usize] as i64))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `binary:longest_common_prefix(Bins) -> non_neg_integer()`.
+#[dreamvm_bif_macro::bif(module = "binary", name = "longest_common_prefix", arity = 1, cost = 1)]
+pub fn bif_binary_longest_common_prefix_1(bins: Term) -> Result<Term, Exception> {
+    let mut bs: Vec<Vec<u8>> = Vec::new();
+    let mut cur = bins;
+    loop {
+        match cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match head.0 {
+                    Repr::Binary(b) => bs.push(b),
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    if bs.is_empty() {
+        return Err(Exception::badarg_no_interner());
+    }
+    let min_len = bs.iter().map(|b| b.len()).min().unwrap_or(0);
+    let mut common = 0;
+    'outer: for i in 0..min_len {
+        let first = bs[0][i];
+        for b in &bs[1..] {
+            if b[i] != first {
+                break 'outer;
+            }
+        }
+        common += 1;
+    }
+    Ok(Term::int(common as i64))
+}
+
+// ---------------------------------------------------------------------------
 // binary:part/{2,3}
 // ---------------------------------------------------------------------------
 //
