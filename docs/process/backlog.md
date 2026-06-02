@@ -43,6 +43,34 @@ Each is a "OTP returns X, DREAM returns Y" gap. A reasonable
 `.beam` file from real OTP code would observe the divergence.
 Bounded = single chunk of work, no substrate prerequisites.
 
+- **`error_logger:*` shims bypass the OTP handler chain.** Logger
+  option (a) routed `logger:*` through the real handler chain via
+  `dream_log_handler`, but the `error_logger:*_report/{1,2}`,
+  `*_msg/{1,2}`, and `format/2` shims in `dreamvm-logging::bifs`
+  still emit directly to `backend::emit`. The comment marks this
+  as "legacy SASL shims for completeness / backwards compat in
+  non-OTP-path test environments," but OTP maps `error_logger`
+  calls to `logger` internally, so user handlers (e.g. Phoenix's
+  `LoggerJSON`) DO see `error_logger`-routed crash reports on real
+  OTP -- DREAM's behaviour diverges. `gen_server` / `supervisor`
+  crash and progress reports take this path. **Fix:** drop the
+  shims; let `error_logger.beam`'s user-module body run (it's a
+  thin wrapper that calls `logger:log/3`). Same shape as logger
+  option (a). Bounded once that pattern is established.
+
+- **`undef` synthetic-top-frame carries arity (not args list) at
+  11 of 15 raise sites.** The logger work fixed
+  `CallExt` / `CallExtOnly` / `Apply` (4 sites) to pass the args
+  LIST in `Exception::undef_with_mfa_no_interner`'s third element
+  via `args_list_for_undef(arity)`, so OTP pattern-matchers
+  expecting `[{Mod, Fun, [Args], _}|_]` see what they expect. The
+  remaining 11 sites (CallFun arms, apply_fun arms, ApplyLast
+  arms, autoload-failure arms) still pass arity. OTP would put the
+  args list at all 15. Bounded: pull args from `x_regs[0..arity]`
+  the same way `args_list_for_undef` does, at each remaining raise
+  site. Grep `undef_with_mfa_no_interner` in
+  `crates/dreamvm-interp/src/lib.rs`.
+
 ## BEAM-compat bugs (substantial substrate)
 
 Each is a real architecture chunk -- not blocked, just substantial.
@@ -192,6 +220,105 @@ In-DREAM cleanup blocked on concrete dependencies.
   three places now (regular CallExt, `prepare_apply2_dispatch`,
   `apply_fun_inner`). Consolidating into a shared resolver is a
   worthwhile cleanup but no longer a latent BEAM-compat bug.
+
+- **`export_registry` is a process-wide global with no purge,
+  no per-Scheduler isolation, and `String` allocations on every
+  `is_exported` call.** Introduced with the logger work to back
+  `erlang:function_exported/3`. Three real issues: (1) `code:purge`
+  / hot reload removes a function from a module but the registry
+  entry survives forever (the crate doc acknowledges this as a
+  v0.6+ concern); (2) two `Scheduler` instances in the same
+  process share state -- a module loaded by Scheduler A is
+  visible to Scheduler B's `function_exported` checks, which is
+  incorrect (module tables are per-Scheduler); (3) every
+  `function_exported/3` call does `(String, String, u32)`
+  allocation for the HashSet lookup. **Fix:** move the registry
+  to per-Scheduler state (the lower-layer crate doesn't have
+  direct access, but a `&dyn ExportLookup` trait on
+  `ProcessBifCtx` would work); switch to a borrow-keyed lookup
+  to skip the allocs. File: `crates/dreamvm-bif-erlang/src/export_registry.rs`.
+
+- **`init_otp_logger_ets` is implicit / non-uniformly called.**
+  Only `Vm::run_scheduled` invokes it
+  (`crates/dreamvm/src/lib.rs:573`). The Phase 4/5/test_helper
+  paths that call `Scheduler::new` directly rely on
+  `logger_server:init/1` populating the ETS table during the
+  `KernelProcess(logger_server)` preamble. Works today by
+  coincidence; brittle. **Fix:** call `init_otp_logger_ets`
+  inside `Scheduler::new`, or expose a single canonical
+  `Scheduler::with_otp_logger` constructor that every consumer
+  uses.
+
+- **`dream_log_handler` registration boilerplate is duplicated**
+  across the daemon (`daemon_cmd.rs::run_node`) and every test
+  that boots `:logger` (`phase4_elixir_boot.rs`,
+  `phase4_user_handler_fires.rs`, `phase5_phoenix_boot.rs`). The
+  preamble is identical: start `logger_server`, suppress the
+  default `logger_std_h`, `logger:add_handler(dream_ring_buffer,
+  dream_log_handler, #{})`. **Fix:** a single helper (e.g.
+  `BootInstruction::PreambleStandardLogger` or a free function
+  `make_logger_preamble() -> Vec<BootInstruction>`) consumed by
+  all four sites.
+
+- **`dreamvm-logging` crate is mostly dead post-option-(a).** The
+  `bifs.rs` module dropped ~50 BIFs; only `error_logger:*` shims,
+  the new `dream_internal:emit_log_event/1` chain bridge, and a
+  pair of pure accessors remain. `ring`, `event`, `crashdump`,
+  `level`, `backend` are still load-bearing for the ring buffer
+  + crashdump path. **Fix:** scope-doc rewrite ("DREAM is a
+  handler, not the BIF backend"); optional crate rename to
+  `dreamvm-log-handler` for clarity. Inventory: nothing imports
+  the dropped BIF helpers; the crate seam is the handler-side
+  forwarder now.
+
+## Known issues (latent)
+
+Test infra glitches and design characteristics worth recording so
+a cold pickup sees them.
+
+- **`listen_adopts_epmd_creation_observed_by_peer` flakes under
+  `just preflight`.** Crate: `dreamvm-node`, file:
+  `tests/epmd_visible_node.rs`. The test self-allocates a free port
+  for an `EpmdGuard` and runs an erly initiator that connects to
+  the daemon. Failure mode under preflight: only the single test
+  in its file failed; passes deterministically when run in
+  isolation. Likely port-allocation race with other parallel
+  `cargo test` workers also probing free ports. **Fix:** either
+  serialise the EPMD tests (`#[serial]` + a global EPMD lock), or
+  back the free-port helper with a system mutex during the bind
+  window. Not blocking; documented so the next person who sees
+  the flake doesn't waste time chasing a real bug.
+
+- **`y_stack` latent slots are never freed pre-process-
+  termination.** The y_top watermark refactor keeps slots above
+  `y_top` in the underlying `Vec<Term>` so an inner-catch shrink
+  followed by an outer-catch fire restores the pre-shrink values.
+  GC roots include `y_stack[..max(y_top, max_catch_depth)]`, so
+  latent slots may stay rooted for the life of a covering catch
+  frame; once all such catches pop the slots are eligible but
+  still NOT physically truncated until process termination. For
+  typical processes this is bounded by the high-water Y-stack
+  depth (small); for a long-running process that grows once and
+  shrinks, the memory characteristic is "max-seen" not "current."
+  Acceptable; flag for future cleanup if a profile shows it.
+
+- **JIT y_stack runs on a separate model.** The interp's `y_top`
+  watermark applies only to `ProcessImpl::y_stack`. The JIT's
+  per-function execution carries its own `y_regs` / `y_len`
+  pointer pair in `dreamvm-jit-cranelift::shims.rs`. The JIT path
+  is per-function and does not currently support cross-catch
+  unwinding from JIT-compiled code back into JIT-compiled code,
+  so the same data-loss class doesn't apply -- but if the JIT ever
+  grows that path, the watermark contract needs porting.
+
+- **`maps:fold/3` wedge -- root cause uninvestigated.** The
+  profile finding above (5000-yield retry still times out) ruled
+  out reduction budget. The throw-out-of-fold pattern in
+  `supervisor:find_child_by_pid/2` is the suspected wedge but is
+  unconfirmed. A small standalone fixture
+  (`maps:fold(Fun, Acc, Map) catch throw:R -> R`) compiled and
+  run against the intercept-dropped path would either reproduce
+  or rule out the throw hypothesis quickly.
 
 ## v0.5 milestone prep (Phase 6 / Phase 7 scheduled work)
 

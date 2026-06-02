@@ -179,6 +179,31 @@ BIFs, let `logger.beam` run); profile finding for `maps:fold/3`
 intercept removal documented (regression is NOT a budget gap;
 removal blocked on `apply_fun` trap+resume substrate).
 
+**Surfaced this session (added to `backlog.md`).** A retrospective
+pass over the work flagged eight design / latent issues a cold pickup
+should see:
+
+- BEAM-compat (bounded): `error_logger:*` shims still bypass the
+  OTP handler chain (same fix shape as logger (a)); `undef`
+  synthetic-top-frame carries arity at 11 of 15 raise sites
+  (only the 4 CallExt/Apply paths got the args-list fix in this
+  session).
+- Internal cleanup: `export_registry` is a process-wide global with
+  no purge / per-Scheduler isolation; `init_otp_logger_ets` is
+  implicit (only called from `Vm::run_scheduled`);
+  `dream_log_handler` registration boilerplate is duplicated
+  across daemon + 3 test files; `dreamvm-logging` crate is mostly
+  dead post-(a) (scope-doc rewrite needed).
+- Known issues (latent):
+  `listen_adopts_epmd_creation_observed_by_peer` flakes under
+  `just preflight` parallelism (port-allocation race); `y_stack`
+  latent slots never freed pre-process-termination (acceptable
+  characteristic, documented); JIT y_stack on a separate model
+  (no current path crosses, but watermark contract needs porting
+  if JIT grows cross-catch unwinding); `maps:fold/3` wedge root
+  cause uninvestigated (throw-out-of-fold hypothesis unconfirmed
+  -- a small standalone fixture would settle it).
+
 ## Scope decisions (v0.5, carried)
 
 - **OTP-AC is the v0.5 boot driver (ADR 0011).** The Rust
