@@ -969,6 +969,7 @@ version = "0.4.0"
 dependencies = [
  "dreamvm-error",
  "dreamvm-term",
+ "erly-symbols",
 ]
 
 [[package]]
@@ -1313,6 +1314,7 @@ name = "dreamvm-process"
 version = "0.4.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-gc",
  "dreamvm-mailbox",

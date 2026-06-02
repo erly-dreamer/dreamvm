@@ -1,74 +1,89 @@
-//! Global loaded-module export registry for `erlang:function_exported/3`.
+//! Per-Scheduler loaded-module export registry for `erlang:function_exported/3`.
 //!
 //! `erlang:function_exported(Module, Function, Arity)` must return `true`
 //! for any function that is currently exported by a loaded module. The
 //! `dreamvm-bif-erlang` crate cannot directly access the scheduler's module
-//! table (it is a lower layer), so the scheduler populates this global
-//! registry whenever a module is loaded. `function_exported/3` then checks
-//! here as the fallback after the BIF-table check.
+//! table (it is a lower layer), so the scheduler populates this registry
+//! whenever a module is loaded. `function_exported/3` then checks here as
+//! the fallback after the BIF-table check.
 //!
 //! Keys are `erly_symbols::Atom` (already-interned, Arc-shared) rather than
 //! `String` so neither register nor lookup allocates per call. The Atom hash
 //! is a cheap pointer-derived value.
 //!
-//! Pre-1.0 acknowledged design gaps (deferred):
+//! `ExportRegistry` implements the [`ExportLookup`] trait
+//! (`dreamvm-bif-traits`, layer 5) so it can be installed on a
+//! `dreamvm-process::ProcessTable` as `Arc<dyn ExportLookup>` without forcing
+//! `dreamvm-process` to depend on this crate (both are layer 6; a direct dep
+//! would create a same-layer cycle). Each `Scheduler` constructs one and
+//! shares it with its owned `ProcessTable`, so two `Scheduler` instances in
+//! the same process no longer share export state (the prior process-wide
+//! `static` made `function_exported/3` on Scheduler B return `true` for
+//! modules only Scheduler A had loaded; surfaced only in multi-Vm test runs
+//! because production has one Scheduler per process).
+//!
+//! Pre-1.0 acknowledged design gap (deferred):
 //!
 //! - **No module purge / hot-reload path removes entries.** Hot reload adds
-//!   the new version's exports; the old set survives forever. `code:purge`
-//!   is a v0.6+ concern (the export set is stable for nearly every module).
-//!
-//! - **Process-wide global, not per-Scheduler.** Two `Scheduler` instances
-//!   in the same process share state -- a module loaded by Scheduler A is
-//!   visible to Scheduler B's `function_exported/3` checks. Production
-//!   has one Scheduler per process; tests can have many. Per-Scheduler
-//!   isolation would need the export lookup threaded through
-//!   `ProcessBifCtx` (a substantial BIF-surface change that didn't fit
-//!   this chunk; documented in the backlog).
+//!   the new version's exports; the old set survives until the Scheduler is
+//!   dropped. `code:purge` is a v0.6+ concern (the export set is stable for
+//!   nearly every module).
 
 use std::collections::HashSet;
 use std::sync::RwLock;
 
+use dreamvm_bif_traits::ExportLookup;
 use erly_symbols::Atom;
 
-/// The global export registry: `(module, function, arity)` keys.
+/// One Scheduler's view of the loaded-module export table.
 ///
-/// `Atom` is `Arc`-shared and pointer-hashed, so lookup neither allocates
-/// nor walks a `String` byte-by-byte.
-static REGISTRY: RwLock<Option<HashSet<(Atom, Atom, u32)>>> = RwLock::new(None);
-
-fn registry() -> std::sync::RwLockReadGuard<'static, Option<HashSet<(Atom, Atom, u32)>>> {
-    REGISTRY.read().expect("export_registry RwLock poisoned")
+/// Constructed once per `Scheduler`; populated by `register_module_exports`
+/// from `Scheduler::register_module` (and the scheduler-internal preload
+/// path). Queried via the `ExportLookup` trait from `bif_function_exported`.
+///
+/// The interior `RwLock` is shared writer / reader: registration writes;
+/// `is_exported` reads. v0.5 is single-scheduler so contention is none in
+/// practice; the lock is in place so a future multi-scheduler runtime can
+/// share one registry across cooperating schedulers without redesign.
+#[derive(Default)]
+pub struct ExportRegistry {
+    entries: RwLock<HashSet<(Atom, Atom, u32)>>,
 }
 
-fn registry_write() -> std::sync::RwLockWriteGuard<'static, Option<HashSet<(Atom, Atom, u32)>>> {
-    REGISTRY.write().expect("export_registry RwLock poisoned")
-}
+impl ExportRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Register a set of exports for a loaded module.
-///
-/// Called by `dreamvm-sched::Scheduler` when a module is loaded into the
-/// module table. The `exports` slice contains `(function_name, arity)`
-/// pairs for all exported functions in the module.
-pub fn register_module_exports(module: &str, exports: &[(&str, u32)]) {
-    let Ok(module_atom) = Atom::from_utf8(module.as_bytes()) else {
-        return;
-    };
-    let mut guard = registry_write();
-    let set = guard.get_or_insert_with(HashSet::new);
-    for (function, arity) in exports {
-        let Ok(function_atom) = Atom::from_utf8(function.as_bytes()) else {
-            continue;
+    /// Register a set of exports for a loaded module.
+    ///
+    /// Called by `dreamvm-sched::Scheduler` when a module is loaded into the
+    /// module table. The `exports` slice contains `(function_name, arity)`
+    /// pairs for all exported functions in the module.
+    pub fn register_module_exports(&self, module: &str, exports: &[(&str, u32)]) {
+        let Ok(module_atom) = Atom::from_utf8(module.as_bytes()) else {
+            return;
         };
-        set.insert((module_atom.clone(), function_atom.clone(), *arity));
+        let mut guard = self
+            .entries
+            .write()
+            .expect("export_registry RwLock poisoned");
+        for (function, arity) in exports {
+            let Ok(function_atom) = Atom::from_utf8(function.as_bytes()) else {
+                continue;
+            };
+            guard.insert((module_atom.clone(), function_atom.clone(), *arity));
+        }
     }
 }
 
-/// Check whether `(module, function, arity)` is exported by any currently
-/// loaded module. The `Atom` keys are pointer-hashed; no allocation.
-pub fn is_exported(module: &Atom, function: &Atom, arity: u32) -> bool {
-    let guard = registry();
-    match &*guard {
-        Some(set) => set.contains(&(module.clone(), function.clone(), arity)),
-        None => false,
+impl ExportLookup for ExportRegistry {
+    fn is_exported(&self, module: &Atom, function: &Atom, arity: u32) -> bool {
+        let guard = self
+            .entries
+            .read()
+            .expect("export_registry RwLock poisoned");
+        guard.contains(&(module.clone(), function.clone(), arity))
     }
 }

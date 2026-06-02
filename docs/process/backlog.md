@@ -158,22 +158,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   the registry entry inline. Tooling refactor; gets more attractive
   as the BIF count grows.
 
-- **`op_call_ext` and `op_call_ext_only` are each ~1000 lines** with
-  12+ intercept families inline. Sub-extracting each intercept
-  family into its own helper would collapse the two giant methods
-  into a clean "try-intercept-then-fallback" cascade. The intercept
-  helpers exist as free functions already; the extraction work is
-  threading `&mut self` rather than passing
-  `process / proc_ctx / bif_table` as separate args. *Progress:*
-  `try_intercept_hibernate` extracted (hibernate/0 + hibernate/3,
-  shared by both `op_call_ext` and `op_call_ext_only` since the
-  stack-discard makes tail vs non-tail identical). The rest of the
-  intercepts (Pdict / process_info / apply/2 / apply/3 /
-  application_controller / code:* / init:* / erl_prim_loader:* /
-  erlang:* runtime) still inline because they participate in the
-  giant if/else chain with shared state (BIF priority, fallback to
-  user-module dispatch). Restructuring into a `try_each` cascade is
-  the real refactor.
 
 - **External-fun closure-resolution: BIF priority + autoload paths
   still duplicated.** The entry-IP-by-(function, arity) lookup is

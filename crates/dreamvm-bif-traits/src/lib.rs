@@ -11,6 +11,25 @@
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
+use erly_symbols::Atom;
+
+/// A per-Scheduler view of the loaded-module export table queried by
+/// `erlang:function_exported/3`. Implemented by `dreamvm_bif_erlang::
+/// ExportRegistry`; threaded through `ProcessTable` as `Arc<dyn
+/// ExportLookup>` so the BIF body (which only sees `&mut ProcessTable`
+/// via the `wants_process = true` shim) can answer cross-module export
+/// queries without consulting a process-wide static.
+///
+/// Lives in `dreamvm-bif-traits` (layer 5) so `dreamvm-process` (layer 6)
+/// can hold the trait object without depending on `dreamvm-bif-erlang`
+/// (same layer; same-layer dep would forbid).
+pub trait ExportLookup: Send + Sync {
+    /// Return `true` when `(module, function, arity)` is exported by some
+    /// currently-loaded module on this Scheduler. The keys are `Atom` (already
+    /// interned, pointer-hashed) so lookup neither allocates nor walks a
+    /// `String` byte-by-byte.
+    fn is_exported(&self, module: &Atom, function: &Atom, arity: u32) -> bool;
+}
 
 /// Hooks the `#[bif]`-generated wrapper invokes on the per-process
 /// state to record exceptions and account for reductions.

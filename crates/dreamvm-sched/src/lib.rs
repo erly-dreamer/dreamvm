@@ -59,7 +59,7 @@ use std::sync::Arc;
 
 use dreamvm_application::ApplicationController;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_code_server::{CodePath, CodeServer};
@@ -115,6 +115,7 @@ fn preload_embedded_modules(
     modules: &[(&'static str, &[u8])],
     atom_table: &AtomTable,
     bif_table: &BifTable,
+    export_registry: &ExportRegistry,
 ) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
     let mut map: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
     for (label, bytes) in modules {
@@ -134,7 +135,7 @@ fn preload_embedded_modules(
                 .iter()
                 .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
                 .collect();
-            dreamvm_bif_erlang::export_registry::register_module_exports(mod_name, &exports);
+            export_registry.register_module_exports(mod_name, &exports);
         }
         map.insert(name_idx, Arc::new(module));
     }
@@ -304,6 +305,12 @@ pub struct Scheduler {
     /// The `Arc<HashMap>` is cloned into each `ProcessBifCtx` slot so all
     /// processes on this scheduler share the same module table.
     module_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
+    /// Per-Scheduler loaded-module export registry. Threaded into
+    /// `ProcessTable::export_lookup` so `erlang:function_exported/3` answers
+    /// against THIS Scheduler's loaded set (the prior process-wide static
+    /// leaked exports across Scheduler instances; only mattered in
+    /// multi-Vm test runs because production has one Scheduler per process).
+    export_registry: Arc<ExportRegistry>,
     /// Port ownership registry (post-mortem #4).
     ///
     /// Tracks which ports are owned by which process. When a process exits,
@@ -358,7 +365,12 @@ impl Scheduler {
     /// would arise if the two subsystems had separate tables.
     pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
         let atom_table = Arc::new(atom_table);
+        let export_registry = Arc::new(ExportRegistry::new());
         let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        // Hook the registry up so `erlang:function_exported/3` answers
+        // through this Scheduler's view rather than a process-wide static
+        // (the prior shape leaked exports across Scheduler instances).
+        table.set_export_lookup(Arc::clone(&export_registry) as _);
 
         // Spawn + register the application_controller placeholder process. OTP
         // starts `application_controller` as a registered process at boot
@@ -402,6 +414,7 @@ impl Scheduler {
             ],
             &atom_table,
             &bif_table,
+            &export_registry,
         );
 
         Self {
@@ -416,6 +429,7 @@ impl Scheduler {
             ets_ho_bif_table: EtsHoBifTable::new(),
             ets_registry: EtsRegistry::new(),
             module_table,
+            export_registry,
             port_table: PortTable::new(),
             application_controller: ApplicationController::new(controller_pid),
             code_server: CodeServer::new(),
@@ -472,11 +486,12 @@ impl Scheduler {
     /// Replaces the entire `Arc` with a new one containing the added entry so
     /// that in-flight `ProcessBifCtx` copies (if any) keep the old snapshot.
     pub fn register_module(&mut self, module: Arc<DreamModule>) {
-        // Populate the global `function_exported/3` registry so
+        // Populate the per-Scheduler `function_exported/3` registry so
         // `erlang:function_exported(M, F, A)` returns `true` for exported
         // functions in loaded user modules. The BIF cannot access the module
-        // table directly (it lives at a lower layer), so we maintain this
-        // process-global cache as the fallback after the BIF-table check.
+        // table directly (it lives at a lower layer), so the registry is
+        // threaded into ProcessTable::export_lookup via Scheduler::new and
+        // the BIF reads through &mut ProcessTable.
         {
             let mod_name = module.name.atom().as_str();
             let exports: Vec<(&str, u32)> = module
@@ -485,7 +500,8 @@ impl Scheduler {
                 .iter()
                 .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
                 .collect();
-            dreamvm_bif_erlang::export_registry::register_module_exports(mod_name, &exports);
+            self.export_registry
+                .register_module_exports(mod_name, &exports);
         }
         let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.module_table).clone();
         map.insert(module.name.clone(), module);

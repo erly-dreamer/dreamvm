@@ -9,6 +9,9 @@ description = "Traits the #[bif] macro emits against, decoupling generated wrapp
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
+# Canonical Atom identity for the ExportLookup trait the BIF surface uses to
+# query loaded-module exports (per-Scheduler registry threaded via ProcessTable).
+erly-symbols = { workspace = true }
 
 [lints]
 workspace = true

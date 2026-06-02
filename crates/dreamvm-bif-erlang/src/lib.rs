@@ -62,6 +62,7 @@ mod type_tests;
 mod unicode;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
+pub use export_registry::ExportRegistry;
 pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,

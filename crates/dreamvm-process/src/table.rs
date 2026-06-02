@@ -51,6 +51,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_traits::ExportLookup;
 use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -190,6 +191,20 @@ pub struct ProcessTable {
     /// tree (`erts/emulator/beam/erl_hl_timer.c`). DREAM is single-scheduler at
     /// v0.4, so one wheel per node suffices.
     timers: TimerWheel,
+
+    /// Per-Scheduler loaded-module export registry.
+    ///
+    /// `bif_function_exported/3` consults this via `&mut ProcessTable` (the
+    /// `wants_process = true` shim's only context handle) when its native-BIF
+    /// check misses. `None` means the registry was never installed (test
+    /// paths that construct a bare ProcessTable + dispatch BIFs without a
+    /// Scheduler); the BIF then returns `false` for non-builtin MFAs, same
+    /// as if the modules genuinely weren't loaded.
+    ///
+    /// Replaces the prior process-wide `static` whose state leaked across
+    /// `Scheduler` instances in the same OS process; production has one
+    /// Scheduler per process so this only mattered in multi-Vm test runs.
+    export_lookup: Option<Arc<dyn ExportLookup>>,
 }
 
 impl ProcessTable {
@@ -208,6 +223,7 @@ impl ProcessTable {
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
+            export_lookup: None,
         }
     }
 
@@ -222,7 +238,21 @@ impl ProcessTable {
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
+            export_lookup: None,
         }
+    }
+
+    /// Install the per-Scheduler export-lookup hook. Called by
+    /// `Scheduler::new` after constructing the table; the BIF body
+    /// `bif_function_exported/3` reads through this Arc when the
+    /// native-BIF + builtin checks miss.
+    pub fn set_export_lookup(&mut self, lookup: Arc<dyn ExportLookup>) {
+        self.export_lookup = Some(lookup);
+    }
+
+    /// The installed export-lookup hook, if any.
+    pub fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
+        self.export_lookup.as_ref()
     }
 
     /// Drain pending signal wakeups accumulated by BIF shims.

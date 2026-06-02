@@ -2094,13 +2094,18 @@ fn bif_function_exported(
         return Ok(cached_atom!("true"));
     }
 
-    // Check the loaded-module export registry. Populated by
-    // `dreamvm-sched::Scheduler` when modules are loaded via the code server.
-    // This covers the OTP case where `erlang:function_exported/3` is called
-    // after a module has been autoloaded (e.g. `logger_server` checking
+    // Check the per-Scheduler loaded-module export registry. Populated by
+    // `dreamvm-sched::Scheduler` when modules are loaded via the code server;
+    // installed on ProcessTable via `set_export_lookup` so the BIF body can
+    // read it through `&mut ProcessTable` (the wants_process = true shim's
+    // only context handle). Covers the OTP case where
+    // `erlang:function_exported/3` is called after a module has been
+    // autoloaded (e.g. `logger_server` checking
     // `erlang:function_exported(logger_std_h, log, 2)` after the module's
     // `adding_handler/1` ran successfully).
-    if crate::export_registry::is_exported(module_name.atom(), function_name.atom(), arity) {
+    if let Some(lookup) = _table.export_lookup()
+        && lookup.is_exported(module_name.atom(), function_name.atom(), arity)
+    {
         return Ok(cached_atom!("true"));
     }
 
