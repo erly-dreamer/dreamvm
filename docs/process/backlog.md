@@ -758,6 +758,25 @@ Carried from plan.md; off the v0.5 boot critical path.
 
 ## Known bugs (latent)
 
+- **`Term::Repr::Cons` has a recursive auto-derived `Drop`.** A list
+  of N elements drops via N nested `Box<(Term, Term)>` drops on the
+  Rust stack -- ~50k elements overflows the default 8MB thread
+  stack. Surfaced this session while writing the
+  `iolist_size_stack_safe_on_long_flat_list` test: 100k passed the
+  iterative walker but SIGSEGV'd in the test-cleanup `Drop` path.
+  Affects every site that builds or drops a long list:
+  `bif_binary_to_list` (just-added; safe at 10k bytes, risky at
+  100k+), ETS table cleanup, mailbox drain, `lists:seq/2` results,
+  any tight build loop. Real fix: a manual `Drop` impl on `Repr`
+  (or a newtype wrapper) that walks the cons spine iteratively and
+  drops cells in-place. The same pattern would apply to `Repr::Map`
+  pairs and `Repr::Tuple` element vectors if those grow deeply
+  nested, but those are bounded by their `Vec` so the immediate
+  concern is `Cons`. Trigger: a Phase 6+ workload that builds long
+  ETS keys / mailbox queues / iolists and observes a crash. Until
+  then the tests cap inputs at 10k to stay below the overflow
+  threshold.
+
 - **`apply_fun` cannot park on closure-side receive (Phase 5+
   substrate gap).** HO BIFs that take a fun argument
   (`lists:foldl/foldr/map/foreach/...`, `maps:fold/map/filter/...`,
@@ -837,6 +856,23 @@ Carried from plan.md; off the v0.5 boot critical path.
   needs the proc_lib + error_logger substrate first. Pull that
   substrate in a Phase 6+ chunk before flipping the macro_log
   intercepts.
+
+- **Process-status liveness checks: BIF-wide Exiting vs Exited gap.**
+  `is_process_alive/1` was fixed this session to treat Exiting as
+  not-alive (matching OTP's post-trap observable answer). Other
+  process-aware BIFs that gate on `table.contains(pid)` or
+  `table.get(pid).is_some()` -- e.g. `process_info/{1,2}`,
+  `link/1`, `monitor/2`, `unlink/1`, `exit/2`, `register/2` --
+  return real data / succeed against a process in `Exiting(_)`.
+  OTP traps in many of these and observable returns are post-sync
+  (`undefined` for process_info, `noproc` exit signal for link,
+  etc.). DREAM's behaviour is observably different for the narrow
+  race window between exit start and exit complete. Forcing
+  function: a Phase 6+ workload where the observer races with
+  supervisor restart and sees stale data via process_info. Real
+  fix: a `table.is_alive(pid)` predicate gating each BIF (same
+  six-state allow-list `is_process_alive` uses), threaded through
+  the BIFs that have a "noproc" / `undefined` branch in OTP.
 
 - **Spawn-restart loop class: BIF-return-type mismatch with supervised
   init.** Iter 49 named the canonical instance: a BIF returning the

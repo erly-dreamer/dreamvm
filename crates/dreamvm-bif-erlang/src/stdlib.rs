@@ -1870,50 +1870,63 @@ pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
 /// Recursive iolist accumulator.
 ///
 /// OTP's `erts_iolist_to_buf` (erl_iolist.c) walks the same structure
-/// recursively. We mirror the same traversal: a list whose elements may be
-/// bytes (0..=255), binaries, or nested iolists; the tail may be a binary
-/// (the `iodata` extension) or must be Nil for a strict iolist.
+/// using an explicit `ESTACK`. We mirror the spine traversal iteratively
+/// (so a flat 10MB list does not blow the Rust stack) and only recurse
+/// on nested heads (typical iolist depth is shallow). A list whose
+/// elements may be bytes (0..=255), binaries, or nested iolists; the
+/// tail may be a binary (the `iodata` extension) or must be Nil for a
+/// strict iolist.
 fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
-    match &term.0 {
-        Repr::Nil => {}
-        Repr::Binary(bytes) => buf.extend_from_slice(bytes),
-        Repr::Cons(cell) => {
-            let (head, tail) = (&cell.0, &cell.1);
-            match &head.0 {
-                Repr::Int(n) if *n >= 0 && *n <= 255 => buf.push(*n as u8),
-                Repr::Binary(bytes) => buf.extend_from_slice(bytes),
-                Repr::Cons(_) | Repr::Nil => collect_iolist(head, buf)?,
-                _ => return Err(Exception::badarg_no_interner()),
+    let mut cur = term;
+    loop {
+        match &cur.0 {
+            Repr::Nil => return Ok(()),
+            Repr::Binary(bytes) => {
+                buf.extend_from_slice(bytes);
+                return Ok(());
             }
-            // The tail may be a binary (iodata), Nil, or another cons cell.
-            collect_iolist(tail, buf)?;
+            Repr::Cons(cell) => {
+                let (head, tail) = (&cell.0, &cell.1);
+                match &head.0 {
+                    Repr::Int(n) if *n >= 0 && *n <= 255 => buf.push(*n as u8),
+                    Repr::Binary(bytes) => buf.extend_from_slice(bytes),
+                    Repr::Cons(_) | Repr::Nil => collect_iolist(head, buf)?,
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
         }
-        _ => return Err(Exception::badarg_no_interner()),
     }
-    Ok(())
 }
 
-/// Recursive iolist byte counter (mirror of [`collect_iolist`] for size).
+/// Iolist byte counter (mirror of [`collect_iolist`] for size).
 ///
 /// Validates the same structure but only accumulates a byte count rather
-/// than copying. Used by `erlang:iolist_size/1`.
+/// than copying. Spine walk is iterative for the same stack-safety
+/// reason. Used by `erlang:iolist_size/1`.
 fn count_iolist(term: &Term, total: &mut u64) -> Result<(), Exception> {
-    match &term.0 {
-        Repr::Nil => {}
-        Repr::Binary(bytes) => *total += bytes.len() as u64,
-        Repr::Cons(cell) => {
-            let (head, tail) = (&cell.0, &cell.1);
-            match &head.0 {
-                Repr::Int(n) if *n >= 0 && *n <= 255 => *total += 1,
-                Repr::Binary(bytes) => *total += bytes.len() as u64,
-                Repr::Cons(_) | Repr::Nil => count_iolist(head, total)?,
-                _ => return Err(Exception::badarg_no_interner()),
+    let mut cur = term;
+    loop {
+        match &cur.0 {
+            Repr::Nil => return Ok(()),
+            Repr::Binary(bytes) => {
+                *total += bytes.len() as u64;
+                return Ok(());
             }
-            count_iolist(tail, total)?;
+            Repr::Cons(cell) => {
+                let (head, tail) = (&cell.0, &cell.1);
+                match &head.0 {
+                    Repr::Int(n) if *n >= 0 && *n <= 255 => *total += 1,
+                    Repr::Binary(bytes) => *total += bytes.len() as u64,
+                    Repr::Cons(_) | Repr::Nil => count_iolist(head, total)?,
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
         }
-        _ => return Err(Exception::badarg_no_interner()),
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2833,5 +2846,32 @@ mod phase4_iter_tests {
     fn binary_to_list_rejects_non_binary() {
         let r = bif_binary_to_list_inner(Term::int(42));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn iolist_size_stack_safe_on_long_flat_list() {
+        // 10k-element flat list -- with the original recursive spine walk
+        // this exercised the depth path; the iterative spine walk runs
+        // in constant stack regardless. (A 100k list also passes the
+        // walker but trips `Term`'s recursive Drop impl on cleanup;
+        // see Known bugs (latent) for the Term-side recursion concern.)
+        let bytes: Vec<i64> = (0..10_000).map(|i| (i % 256) as i64).collect();
+        let list = list_of_ints(&bytes);
+        let r = bif_iolist_size_inner(list).unwrap();
+        assert_eq!(r, Term::int(10_000));
+    }
+
+    #[test]
+    fn list_to_binary_stack_safe_on_long_flat_list() {
+        let bytes: Vec<i64> = (0..10_000).map(|_| 65i64).collect();
+        let list = list_of_ints(&bytes);
+        let r = bif_list_to_binary_inner(list).unwrap();
+        match r.0 {
+            Repr::Binary(b) => {
+                assert_eq!(b.len(), 10_000);
+                assert!(b.iter().all(|&c| c == b'A'));
+            }
+            other => panic!("expected Binary, got {other:?}"),
+        }
     }
 }
