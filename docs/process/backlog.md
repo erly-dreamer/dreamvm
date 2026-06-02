@@ -232,13 +232,23 @@ Known surfaces to watch for:
     surface, then implement the real `rand` BIFs (rand.beam
     can't be lowered: opcode 118 `bs_get_float2`).
   - `process_flag/2` silent-accept for `async_dist` / `sensitive`
-    / `monitor_nodes` (iter 45a) always returns prior-value
-    `false`, regardless of what was actually stored. If a Phase
-    4+ caller toggles a flag and reads the prior to make a
-    decision, they get a wrong answer. Fix: add per-process
-    storage for the flag (a `HashMap<&'static str, Term>` or
-    explicit bools on `ProcessImpl`) when a real consumer
-    surfaces.
+    (iter 45a) always returns prior-value `false`, regardless of
+    what was actually stored. If a Phase 4+ caller toggles a flag
+    and reads the prior to make a decision, they get a wrong
+    answer. Fix: add per-process storage for the flag (a
+    `HashMap<&'static str, Term>` or explicit bools on
+    `ProcessImpl`) when a real consumer surfaces.
+  - `process_flag(monitor_nodes, Bool)` (iter 49) returns `0`
+    (integer) regardless of actual subscription state. The
+    integer is required for `net_kernel:monitor_nodes/1`'s
+    `is_integer(N) -> ok` guard, but the value lies if anyone
+    reads it back. Real C BEAM tracks the count in the
+    `MONITOR_NODES(c_p)` counter on the process control block.
+    Fix: add a `monitor_nodes_count: u32` field to `ProcessImpl`,
+    increment / decrement on `true` / `false` respectively, and
+    return the previous value. Trigger: a Phase 5+ consumer (e.g.
+    a library that subscribes via this flag, reads the prior to
+    decide between "first subscription" and "already counted").
   - `erlang:system_flag/2` `system_logger` returns the C-BEAM
     initial `undefined` regardless of what was set. Real OTP
     semantics: it stores per-VM and returns the prior pid /
@@ -247,6 +257,36 @@ Known surfaces to watch for:
     (`connection_id`, `node_type`, `nodedown_reason`) are
     deliberately not populated. Surface a consumer that
     pattern-matches the map and implement the key set then.
+  - `io:setopts/{1,2}` (iter 49) always returns `ok` without
+    storing the option list. `io:getopts/1` (not yet
+    implemented) will need to return what was set, not the
+    default. Root cause: DREAM has no `standard_io` io_server at
+    v0.5 -- the placeholder group leader never replies to
+    `{io_request, From, Mref, Req}`, so without the BIF
+    intercept the user-module path hangs forever. **Real fix:**
+    a `dreamvm_standard_io` BEAM (or Rust) process registered as
+    the default group leader, with a receive loop that handles
+    `{io_request, From, Mref, Req}` for `{put_chars, ...}`,
+    `{setopts, _}`, `{getopts}`, and `{requests, _}`. Stores
+    per-server opts so the round-trip is honest. Trigger: a
+    Phase 5 consumer that depends on `io:get_chars` /
+    `io:get_line` returning binaries vs latin1 lists (the
+    primary setopts effect), or that pattern-matches
+    `io:getopts/1` against a non-default value.
+
+### io-server architecture (v0.5 substrate, queued)
+
+The Phase 4 / Phase 5 boot path drives multiple `io.erl` calls into
+`standard_io`. Today (iter 49) `io:setopts/{1,2}` is intercepted at
+the BIF level because the placeholder group leader has no receive
+loop. The structural fix is a real `dreamvm_standard_io` process
+implementing the OTP io-server protocol (`{io_request, From, Mref,
+Req}` -> `{io_reply, Mref, Reply}`). Once it lands, the
+`io:setopts/{1,2}` BIF intercepts can be removed and `io:put_chars`,
+`io:get_chars`, `io:nl`, etc. all work through the same gate
+without per-function BIF intercepts. Forcing function: the next
+Phase 4 / 5 iter that surfaces an `io.erl` function with a
+behaviour the BIF cannot fake.
 
 ### Phase 6 / 7 readiness items
 
