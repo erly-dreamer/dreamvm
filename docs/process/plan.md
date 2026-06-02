@@ -155,63 +155,14 @@ fixtures are not built; runs green when they are. G1a endpoint-listens
 assertion deferred to Phase 6.1 (requires Bandit to bind its HTTPS port,
 a separate step from booting the app tree).
 
-- **`ProcessTable::is_alive` exhaustive match + spawn_opt atom
-  build** (`5f103c5`). `is_alive` now matches all `ProcessStatus`
-  variants exhaustively so a new variant fails to compile rather
-  than silently classifying as not-alive. `bif_spawn_opt_2_inner`'s
-  throwaway `AtomTable::default()` interns drop in favour of
-  direct `AtomIndex::pack(Atom::from_utf8(...), 0, 0)`; the packed
-  bits are never read off the `SpawnIntent` so the throwaway table
-  was dead state.
-- **`splice_autoloaded_module` helper** (`8baec01`). The four
-  autoload-during-dispatch sites in `apply_fun_inner` /
-  `dispatch_loop` open-coded the same two-step splice. Centralise
-  via a helper that defers to `splice_and_track_loaded` so the
-  autoload-during-dispatch path is symmetric with the explicit
-  `code:ensure_loaded` arm -- both routes now push to
-  `loaded_modules` so peers see the autoloaded module without
-  re-autoloading on first touch.
-- **`rand:*` per-process state** (`6750731`). The iter-46 PRNG was
-  thread-local, so time-sliced processes shared the seed and stepped
-  each other's stream. State moves to `Process::rand_state` as
-  `Option<[u64; 4]>`; the BIFs become `wants_process = true` and
-  live in `PROCESS_BIF_REGISTRY`. Lazy seeding mixes pid hash with
-  system time so two unseeded processes started in the same
-  nanosecond still observe independent streams. Narrow OTP
-  divergence: `erlang:get(rand_seed)` returns `undefined` (state is
-  on `Process`, not in pdict) -- documented in `rand_mod`'s module
-  doc; the stream itself is per-process and migration-safe.
-- **`spawn_opt(F, O)` `SpawnIntent::BadArityFun`** (`91aff1f`).
-  Promotes `SpawnIntent` from a struct to an enum with `Mfa { ... }`
-  and `BadArityFun { closure }` variants. The arity-N fun path no
-  longer encodes as a synthetic `erlang:apply(Fun, [])` intent
-  (which exits with `noproc` if `erlang.beam` isn't preloaded); the
-  scheduler builds `{badarity, {Fun, []}}` and exits the child on
-  its first slot. Parent still observes a real pid; observers see
-  EXIT / DOWN through the regular propagation path.
-- **`op_call_fun` / `op_call_fun2` dedup** (`e8069fa`). Two ~160-
-  line dispatch bodies differing only in fun-Term source, trace-
-  on/off, and autoload-label string. Factored into a single
-  `dispatch_call_fun_term(fun_term, arity, label, trace)`; each
-  opcode handler shrinks to fetch-the-closure + delegate. Trace
-  output and autoload-signal labels stay byte-identical.
-- **`erts_internal:map_next/3` iterator-protocol primitive**
-  (`dfb1f99`). Native implementation in
-  `dreamvm-bif-maps::erts_internal` of the BIF that backs
-  `maps.beam`'s `iterator/1` / `next/1` / `to_list/1` and the
-  user-module body of `maps:fold/3`. Iterator mode emits the
-  nested-tuple chain `{K_0, V_0, ... {K_n-1, V_n-1, none}}`; list
-  mode prepends `[{K, V}, ...]` onto the accumulator. The companion
-  step of dropping the `maps:fold/3` HO intercept regressed the
-  c4 / g1d supervisor fixtures (restart_timeout from the maps.beam
-  fold body's reduction cost), so the intercept stays in place
-  pending a profile of the supervisor scenario; the BIF itself
-  ships standalone as a strict surface addition.
-
-Per the backlog re-classification stewardship from the prior
-session, all five fixes ship as discrete commits with the relevant
-backlog entry deleted (the git log carries the history) -- the
-"backlog actually shrinks" invariant holds.
+Other work this session: `Term` `y_top` watermark (raise_exception now
+preserves Y-slots across inner-catch shrink, BEAM-faithful);
+`re:import/1` re-compiles from the OrigBin in the exported 5-tuple
+(no longer never-matches; Elixir regex literals now match); design
+decision for `logger:macro_log` recorded (option (a) -- drop native
+BIFs, let `logger.beam` run); profile finding for `maps:fold/3`
+intercept removal documented (regression is NOT a budget gap;
+removal blocked on `apply_fun` trap+resume substrate).
 
 ## Scope decisions (v0.5, carried)
 
@@ -236,17 +187,19 @@ Surface when a phase reaches them. Full detail in `backlog.md`
 *BEAM-compat bugs (substantial substrate)*:
 
 - `apply_fun` cannot park on closure-side receive (HO BIFs trap
-  on `WaitingForTimeout` / `WaitingForMessage`).
+  on `WaitingForTimeout` / `WaitingForMessage`). Substrate fix
+  also unblocks the telemetry intercept removal and the maps:fold/3
+  intercept removal.
 - `bs_get_integer2` Unaligned deferral on sub-byte boundaries.
-- `Term::Repr::Cons` recursive auto-derived `Drop` -- ~50k-element
-  list crashes the VM on cleanup.
 - `telemetry:*` no-op intercepts -- Phoenix handlers silently never
-  fire.
+  fire. Blocked on `apply_fun` trap+resume.
 - `logger:macro_log` short-circuit -- Phoenix's `LoggerJSON` /
-  `:logger_std_h` silently never fire.
-- `re:import/1` returns a never-matching `mp()` -- Elixir regex
-  literals fail to match.
-- `maps:fold/3` user-module bypass -- map iterator protocol missing.
+  `:logger_std_h` silently never fire. Design decision recorded
+  (option (a) -- drop native BIFs, let `logger.beam` run);
+  implementation chunk pending.
+- `maps:fold/3` user-module bypass -- intercept stays in place
+  until `apply_fun` trap+resume lands (per profile finding;
+  not a reduction-budget gap).
 
 Phase 7 prep (no blocker, just sequencing): cold-start benchmark
 harness for Z4, perf workload definition.
