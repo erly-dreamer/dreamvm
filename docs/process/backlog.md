@@ -107,7 +107,21 @@ schedule.
   avoid:** Adding BIFs from the sweep without a known consumer --
   the sweep is a forward indicator, not a backlog. Use it to
   prioritise what's likely to land next, not to pre-emptively
-  implement everything.
+  implement everything. **Next likely batch (queued, not yet
+  landed):** `erlang:float_to_binary/{1,2}` (8 OTP callers
+  including the `:json` encoder Phoenix uses for LiveView assigns
+  + `io_lib`), `erlang:float_to_list/{1,2}` (13 callers including
+  `cerl` / `core_pp` -- non-runtime), `erlang:list_to_float/1`
+  (10 callers including `calendar` / `crashdump_viewer`),
+  `erlang:binary_to_integer/1` (11 callers). The float-to-string
+  family is the most pressing because Elixir.Float:to_string/{1,2}
+  delegates to `:erlang.float_to_binary` (a real consumer the
+  moment Phase 6+ renders a LiveView assign containing a float --
+  see the dedicated Elixir.Float.to_string entry in *Phase 5
+  post-mortem*). The /1 form's default-`[:short]` shape needs the
+  Grisu3-style shortest-roundtrip impl; OTP's
+  `erts/emulator/sys/common/erl_printf_format.c::sys_double_to_str`
+  is the reference.
 
 ### Phase 3 iter-36 follow-up items (raised but not landed)
 
@@ -429,6 +443,23 @@ cross-referenced against the band-aid that papered over it.
   chain inside the BIF so DREAM observably calls each registered
   handler. **Trigger:** a G1b that asserts on an event count
   reported through telemetry.
+
+- **`Elixir.Float.to_string/{1,2}` calls missing `:erlang.float_to_binary/{1,2}`.**
+  With the math:* substrate landing this session, the
+  Elixir.Float.beam body wins precedence and most arms (ceil/floor/
+  round/pow/parse/ratio) work. But `to_string/1` calls
+  `:erlang.float_to_binary(F, [:short])` and `to_string/2` calls the
+  /2 form with an expanded option list (`[{:decimals, N}]` /
+  `[{:scientific, N}]` / `:compact`); neither erlang BIF is in
+  DREAM's registry. Phase 5 probe didn't surface this because the
+  boot path doesn't render floats to strings; a Phase 6+ surface
+  that renders LiveView assigns containing floats, or logs a float
+  via `Logger.info/1`, would undef on Elixir.Float:to_string. Real
+  fix: native `erlang:float_to_binary/{1,2}` honouring the
+  `[:short]` / `[{:decimals, N}]` / `[{:scientific, N}]` /
+  `:compact` option shape (the `:short` form is the OTP 25+
+  Grisu3-equivalent shortest-roundtrip form). Trigger: a Phase 6+
+  consumer renders a float to a string.
 
 - **`Elixir.Float:{ceil,floor,round}/{1,2}` native intercepts** (iter
   6, `elixir_float.rs`). Three specific concerns:
@@ -855,7 +886,17 @@ Carried from plan.md; off the v0.5 boot critical path.
   blast radius. **Conclusion:** (a) is the right end state but
   needs the proc_lib + error_logger substrate first. Pull that
   substrate in a Phase 6+ chunk before flipping the macro_log
-  intercepts.
+  intercepts. **Investigation note from this session's spike:**
+  the spike trace showed proc_lib.beam DID autoload (frames for
+  `proc_lib:crash_report`, `my_info`, `get_messages` etc. appear
+  in the stack), but the call to `error_logger:limit_term/1` from
+  inside crash_report reported `undef` with an empty stack
+  (`{error_logger, limit_term, [1], []}`). That shape suggests
+  error_logger.beam either failed to autoload or DREAM has a
+  per-process `autoload_already_failed` cache poisoning the retry.
+  Worth pinning down *before* re-attempting (a) -- if error_logger
+  autoload itself is broken in the supervisor-crash code path,
+  flipping intercepts won't be the only fix needed.
 
 - **Process-status liveness checks: BIF-wide Exiting vs Exited gap.**
   `is_process_alive/1` was fixed this session to treat Exiting as
