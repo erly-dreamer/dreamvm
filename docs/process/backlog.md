@@ -461,6 +461,125 @@ the tag once Phases 3-5 close.
   the docs cold. Land the prompts before Z5 readiness walks open
   so each persona is tested against a stable target.
 
+### Phase 5 post-mortem (band-aids landed, structural gaps surfaced)
+
+Phase 5 closed at iter 8 with the boot probe green, but several
+iters were band-aids over substrate gaps that may surface as real
+correctness issues during Phase 6 (G1b live-endpoint assertions).
+Cataloguing them here so a Phase 6 surface that misbehaves can be
+cross-referenced against the band-aid that papered over it.
+
+- **`telemetry:{attach,attach_many,detach,execute/2,execute/3,
+  list_handlers}` are no-op intercepts** (iter 6,
+  `crates/dreamvm-bif-erlang/src/telemetry.rs`). The handler chain
+  is silently empty. Any G1b assertion that depends on telemetry
+  events firing (Phoenix's request-logging handler, channel join
+  / disconnect metrics, bandit's connection counters) will silently
+  see no events. Same observation shape as the `logger:macro_log`
+  short-circuit. **Real fix:** either an `apply_fun` park substrate
+  (the cross-cutting fix), or a Rust-side replay of the OTP handler-
+  chain inside the BIF so DREAM observably calls each registered
+  handler. **Trigger:** a G1b that asserts on an event count
+  reported through telemetry.
+
+- **`Elixir.Float:{ceil,floor,round}/{1,2}` native intercepts** (iter
+  6, `elixir_float.rs`). Two specific concerns:
+  - `round/1` mirrors Elixir's banker's-rounding (half-to-even)
+    correctly.
+  - `round/2` (precision variant) uses Rust's `f64::round`
+    (half-away-from-zero) on the scaled value. Elixir's Float.round/2
+    is also banker's, so this diverges silently for `.5` boundary
+    inputs at non-zero precision. The Phoenix.PubSub partition-count
+    site uses `Float.ceil/1` (not round), so the boot path is
+    unaffected, but any G1b assertion involving a `Float.round(_,
+    N)` against a `.X5` value at the last digit will see DREAM round
+    away from zero where OTP rounds to even.
+  - `parse/1` and `to_string/{1,2}` are NOT intercepted; if a G1b
+    code path hits them, the autoload of Elixir.Float will fail
+    (same bs_get_float2 KnownGap as `Elixir.Regex` / `rand`). Add
+    native intercepts as they surface, or lower bs_get_float2 (the
+    sibling of iter 8's bs_get_integer2).
+
+- **`re:import/1` returns a never-matching `mp()`** (iter 7,
+  `re.rs`). Elixir regex literals compiled with OTP 27 embed as
+  `{re_exported_pattern, _, _, _, SerializedBlob}` and
+  `Elixir.Regex.safe_run/3`'s `else` branch invokes `:re.import/1`
+  to re-compile. DREAM has no PCRE-blob decoder; the intercept
+  returns a `\b\B` (impossible by construction) regex, so all such
+  imports observably `nomatch` on every subject. Phoenix's host
+  check `host =~ ~r"[^:]:\d"` is wrapped in `if =~`, so the warning
+  branch silently never fires; that's the correct *observable*
+  behaviour for our specific host of "localhost" but is silently
+  wrong when the imported regex is meant to MATCH something. **Real
+  fix:** decode the OTP-27 exported blob (requires PCRE knowledge)
+  OR teach `Elixir.Regex` to re-compile from `source` even on the
+  exported-pattern path (probably easier; requires a runtime patch
+  to safe_run / a small DREAM-side intercept). **Trigger:** a G1b
+  that uses a regex literal compiled with Elixir 1.19.4 + OTP 27
+  for actual matching (LiveView template engine, route matchers).
+
+- **`apply_fun` cannot park on closure-side timeout receive** (root
+  cause, surfaced iter 5 / 6). Captured in *Known bugs (latent)*
+  with the trap+resume v0.6+ design sketch. Every Phase 6 surface
+  where a closure-from-HO-BIF needs to gen_server:call will need
+  another no-op band-aid (like the telemetry intercepts) OR the
+  structural fix. Watch for `apply_fun_interp_fault:WaitingForTimeout`
+  in the trace.
+
+- **`raise_exception` y_stack NIL-pad on cross-catch shrink** (root
+  cause, defensive fix iter 5). Captured in *Known bugs (latent)*
+  with the watermark refactor sketch. Handlers that read pre-catch
+  Y values on the cross-shrink path silently see NIL. The
+  master_init case that surfaced this only reads Y(5) (the catch
+  result), so safe. Other handlers in the wild may misbehave.
+  Trigger: an exception caught at a handler whose body uses Y(0..N)
+  for something other than the catch result, where intermediate
+  catches shrunk the stack below the handler's recorded depth.
+
+- **`bs_get_integer2` opcode helper inherits `bs_match`'s
+  "Unaligned" deferral** (iter 8). Non-byte-aligned binary inputs
+  raise `UnsupportedInstruction` rather than failing the match.
+  OTP's bitstring rep handles sub-byte slices natively; DREAM's
+  `Repr::Binary` is byte-granular. Pinned by the existing
+  "bitstring deferred" comment in `dispatch/binary.rs`. **Real
+  fix:** the bit-level binary representation pending elsewhere
+  (`docs/crates/dreamvm-term.md` *Deferred*).
+
+- **HO BIF intercepts are load-bearing in kernel boot.** During
+  iter 5 draft, disabling `HO_BIF_REGISTRY` for both `lists:*` and
+  `maps:*` broke the Phase 3 kernel-boot probe with `{undefined,
+  [{gen_server,terminate,9,[]}, {proc_lib,init_p_do_apply,3,[]}]}`
+  surfaces in kernel boot. The specific kernel path that requires
+  the HO BIF intercept was not isolated; the disable was reverted.
+  Latent: a code path in the kernel startup tree relies on an HO
+  BIF intercept (probably `lists:foldl/3` or `maps:fold/3` over
+  init's persistent-term seed, or supervisor's child-spec
+  validation). **Trigger to investigate:** any future attempt to
+  disable HO BIF intercepts (e.g. for the trap+resume migration)
+  needs to identify and either intercept-directly or fix the
+  user-module fallback for the kernel path first. Hand the
+  reverted-disable diff (commit history before iter-5 final) to
+  a fresh agent as a reproduction.
+
+- **`apply_fun_inner` runs with `preemptible = false`.** Closure
+  bodies cannot honour `should_yield` at the reduction boundary --
+  a long-running fun (e.g. `lists:map` over 10k+ items where each
+  call does real work) monopolises a slot. Reduction *counting*
+  still happens (the fcalls decrement); only the *yield action* is
+  suppressed. Acceptable today because the boot path's closures
+  are short-lived, but a G1b workload that folds a large list
+  through a heavy closure could starve other processes. Same
+  v0.6+ trap+resume substrate fixes this.
+
+- **`dispatch_module` now stamped on every Dispatcher::run Err**
+  (iter 5 panic-diagnostic fix). Was only set on Yield/Wait/etc
+  before; now also set when raise_exception fails or any non-Wait
+  Err propagates. Verify downstream consumers of `dispatch_module`
+  do not assume "only set when parked." Survey points: the
+  `render_process_snapshot` rendering, `Dispatcher::new`'s
+  resume-from-saved-module path, any future debugger touch.
+  Probably safe but un-audited.
+
 ### Phase 3 iter 11 root cause (closed)
 
 The iter-11 kernel-boot blocker turned out to be **two distinct bugs**
