@@ -108,21 +108,20 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 5 iter 2 -- diagnose `Plug.Upload.Supervisor:init/1` `undefined`
-exit.** The Phase 5 probe is wired
-(`crates/dreamvm/tests/phase5_phoenix_boot.rs`, `#[ignore]`-d) and the
-first BIF batch (`binary:split/match/matches/copy/part/bin_to_list`)
-landed at the Phase 5 iter-1 commit. The probe now drives
-`application:ensure_all_started(dream_acceptance)` through the
-transitive dep tree (kernel/stdlib/elixir/logger/phoenix/phoenix_live_view/
-phoenix_pubsub/jason/bandit) and gets past the binary:split call site
-into `Plug.Upload.Supervisor:init/1`, which raises with reason
-`undefined` from `gen_server:init_it/6` -> `proc_lib:init_p_do_apply/3`.
-The dispatch trace shows the supervisor init calls
-`Elixir.Enum:find_value/3` + `Elixir.System:get_env/1` (reading env
-vars), then chardata_to_string + binary:split + a chain ending in
-`erlang:raise(error, undefined, _)`. Likely cause: a `nil` / `undefined`
-from `os:getenv("TMPDIR")` (or similar) that Plug doesn't fall back from.
+**Phase 5 iter 7 -- diagnose `{undefined, [gen_server:init_it/6, ...]}`
+exit in `Phoenix.PubSub.PG2`'s partition-supervisor.** After iters
+3-6 (commits `8c8a334`, `242fec8`, `406f072`, `3780d05`), the boot
+sequence reaches `Phoenix.PubSub.PG2`'s `child_spec` then dies in the
+partition supervisor's gen_server init with a bare `undefined` reason
+and no further stack. The exit is shaped like a missing-function
+return, but the trace doesn't name the offending MFA (the
+`undefined` term lands without a synthesised top frame). Iter 7's
+work is to narrow this -- enable `DREAMVM_TRACE_RAISE` (added iter 5,
+gated env var) alongside `DREAMVM_TRACE_DISPATCH` and find the
+specific BIF / opcode gap. Likely candidates: `:pg`, `:erlang.monitor`
+on a registered name resolving to `undefined`, or one of the
+`partition_supervisor` helpers compiling to something the lowerer
+doesn't accept.
 
 **Definition of done:** the acceptance app boots, the HTTPS endpoint
 listens on the per-node port, PubSub + Presence are registered. The
@@ -141,455 +140,61 @@ tests in `crates/dreamvm-acceptance/tests/cluster.rs` flip from
 
 ## Last completed
 
-**Phase 5 iter 1 -- probe + binary:* BIFs.** Probe at
+**Phase 5 iters 3-6 -- four cohesive landings that took the probe from
+"undef on `Plug.Upload:child_spec/1`" to "undef in
+`Phoenix.PubSub.PG2`'s partition-supervisor init."** Four commits in
+one session:
+
+- **iter 3** (`8c8a334`): `bs_create_bin` alloc operand accepts
+  `AllocList` (Plug.Upload.beam emits `{alloc,[{words,1},{floats,0},
+  {funs,1}]}`; new `require_u_or_alloc_words` helper unifies the
+  decode with `test_heap`'s already-existing alloc-list path).
+  `application_controller:find_missing_dependency` excludes
+  `opt_apps` from the must-be-running check
+  (websock_adapter listed `plug_cowboy` as optional alongside
+  bandit; OTP's `application_controller.erl:1461` filter).
+- **iter 4** (`242fec8`): `binary:compile_pattern/1` native BIF
+  returns OTP's `{cp, [Bin,...]}` envelope; `extract_patterns`
+  recognises the wrapper alongside the raw-bin / cons forms. Phoenix.
+  Logger.compile_filter calls it twice.
+- **iter 5** (`406f072`): `raise_exception` RESIZES `y_stack` to the
+  catch frame's recorded depth (pads with NIL when expanding)
+  instead of truncate-only. When an INNER catch fires and its
+  handler shrinks y_stack below an OUTER catch's recorded depth
+  (gen_server:call's catch re-raising via exit/1 after deallocate
+  vs master_init's outer catch at depth 6), the outer handler's
+  Y-register writes used to trip `RegisterOutOfBounds` and panic
+  the VM; now they land on NIL and the handler forms a meaningful
+  error term. Pre-catch Y contents that were physically dropped
+  are gone (a logical-size refactor to fully match OTP's
+  E-pointer model is in `backlog.md`). Same commit upgraded the
+  interpreter-fault panic to print
+  `ip / dispatch_module / entry_module / y_stack_len /
+  call_depth / opcode`, no longer reading stale `dispatch_module`
+  (Dispatcher::run now stamps `process.dispatch_module = cur_module`
+  before returning any non-Wait Err so the panic site sees the live
+  module).
+- **iter 6** (`3780d05`): two band-aids around the apply_fun-cannot-
+  park substrate gap. `telemetry:{attach,attach_many,detach,
+  execute/{2,3},list_handlers}` as no-op native BIFs (the handler
+  chain isn't consumed at v0.5 -- DREAM's tracing backend collects
+  events directly, same precedent as `logger:macro_log`). `Elixir.
+  Float:{ceil,floor,round}/{1,2}` as native intercepts because
+  `Elixir.Float.beam` uses opcode 118 (`bs_get_float2`) and can't
+  IR-lower. The telemetry intercepts take the probe past
+  `Phoenix.Logger.install/0`; the Elixir.Float intercepts take it
+  past `Phoenix.PubSub.Supervisor:init/1`'s partition-count math.
+
+**Phase 5 iter 1 + 2 -- probe + binary BIFs (binary:* + dt_* +
+unicode bin + binary first/last/at + +/1).** Probe at
 `phase5_phoenix_boot.rs` mirrors phase4's shape, drives
 `application:ensure_all_started(dream_acceptance)` through the
 transitive dep tree, `#[ignore]`-d. New `crates/dreamvm-bif-erlang/src/
 binary_mod.rs` adds native `binary:{split, match, matches, copy, part,
-bin_to_list}` BIFs. Multi-pattern scan is naive
+bin_to_list}` plus `binary:{first,last,at,longest_common_prefix}`,
+the dt_* / unicode bin / `+/1` BIFs. Multi-pattern scan is naive
 `windows().position()`; fine for short patterns, can switch to
-Aho-Corasick when a perf consumer surfaces. After the BIF batch the
-probe reaches `Plug.Upload.Supervisor:init/1`'s `undefined` exit
-(*Now*).
-
-**iters 54-58 -- post-Phase-4 cleanup + closes the *Post iters 47-52
-issues queue*.** Five iters in one focused buildout pass:
-
-- **iter 54** (`e0f41ea`): autoload-on-miss across all closure-
-  dispatch sites (CallFun / CallFun2 / apply_fun_inner regular-
-  closure arm / prepare_apply2_dispatch via new
-  `Apply2Setup::AutoloadNeeded` variant + caller signal_autoload).
-  The iter-53 cross-module fix unblocked the path; iter 54 closes
-  the autoload audit so every site tries autoload before declaring
-  badfun.
-- **iter 55** (`1f6ada3`): unit tests for every iter-47-52 BIF
-  (~37 tests across re, unicode, stdlib, exc, io_format); fixes
-  one real regression (`characters_to_list_1(Term::int(42))` was
-  returning `[42]` instead of badarg). Plus `with_regex<F>(term, f)`
-  helper replacing the cloning `unwrap_regex`.
-- **iter 56** (`c61ae6f`): cleanup pass -- BootExecutor spawn-rate
-  watchdog (`DriveOutcome::SpawnLoop` + `BootExecError::
-  SpawnLoopSuspected`, samples every 64 slots, caps at 1000 live
-  procs) to fast-fail the iter-49 25-GiB shape; `debug_assert!`
-  arity match on gc_bif{1,2,3}; `just check` recipe; opcode-name
-  divergence sweep (only `set_tuple_element` + already-known
-  `nif_error` are missing, neither on runtime path);
-  `splice_and_track_loaded(ctx, dm)` helper centralising the
-  splice + push contract; `Apply2Setup` carries `AtomIndex` not
-  `String` so trace_dispatch lookups are lazy.
-- **iter 57** (`2c556f1`): real per-process `monitor_nodes` counter
-  on `ProcessFlags`. Closes the iter-49 stub.
-- **iter 58** (`bae59a7`): closes the iter-46/49 "stubs that lie"
-  set -- `async_dist` + `sensitive` tracked per-process,
-  `system_flag(system_logger, _)` tracked per-VM in
-  `OnceLock<Mutex<Term>>`, `rand:uniform/1` returns real random
-  integers via thread-local xorshift64.
-
-**iter 53 -- Phase 4 close-out: cross-module closure dispatch + binary_to_atom.**
-Two fixes together unblocked the Elixir Logger boot, closing the
-Phase 4 DoD. Probe at `phase4_elixir_boot.rs` drops `#[ignore]` and
-joins the regular gate.
-
-1. **`op_call_fun` / `op_call_fun2` regular-closure dispatch was
-   one-module wrong.** The label resolved against `self.cur_module`
-   -- the caller's module, not the closure's defining module. When
-   `:lists.map` invoked a fun defined in `Logger.Formatter`, the
-   label landed on a random offset of `lists.beam` and executed
-   whatever bytecode lived there -- the `@deprecated` literal of
-   `Elixir.Enum`, returned for every input element. Diagnosed via
-   the step-by-step isolation probe at
-   `crates/dreamvm/tests/phase4_regex_split_diag.rs` which proved
-   `re:run` and `Elixir.Regex.split` were correct in isolation;
-   only `Enum.map` + closure showed the divergence. The fix mirrors
-   `apply_fun_inner`'s already-correct arm: prefer `cur_module` if
-   the names match, else `process.module_table.get(closure.module)`.
-
-2. **`erlang:binary_to_atom/{1,2}` + `binary_to_existing_atom/{1,2}`
-   + `atom_to_binary/{1,2}` BIFs.** The
-   `Elixir.Logger.Formatter:compile/1` comprehension's case body
-   does `binary_to_atom(Code, utf8)` to convert format-pattern keys.
-   The user-module body raised `nif_error(undefined)`.
-
-**iters 47-52 -- Phase 4 buildout: substrate for the Elixir boot.**
-Six iters added the BIF surface and IR features that took the probe from
-"unable to start elixir" through to "elixir application running and
-:logger Elixir app booting":
-
-- **iter 47** (`297ada6`): `bs_skip_utf8` opcode 139 IR lowering +
-  `erlang:error/3` BIF. Required to unblock `string:to_integer/1` and
-  the unicode wrapper's `error_with_info` cascade.
-- **iter 48** (`b723be7`): `unicode:characters_to_list/{1,2}` native
-  BIFs (UTF-8 / Latin-1 flattening of chardata),
-  `erts_internal:list_to_integer/2` (helper behind
-  `string:list_to_integer/1`).
-- **iter 49** (`b723be7`): `io:setopts/{1,2}` BIF intercepts (no real
-  io_server at v0.5; placeholder group leader never replies), and the
-  critical `process_flag(monitor_nodes, Bool) -> integer` fix (atom-
-  return was triggering a `rpc:start_nodes_observer` spawn-restart loop
-  that consumed 25+ GiB before failing -- documented in
-  `backlog.md` *Known bugs (latent)*).
-- **iter 50** (`d80afae`): `erlang:system_info(endian)` (Elixir's
-  System.endianness/0) + `prim_tty:isatty/1` native BIF (prim_tty.beam
-  can't IR-lower due to opcode 179 nif_start).
-- **iter 51** (`305ad4a`): autoload on external-fun dispatch
-  (CallFun / CallFun2 / apply_fun_inner). External funs like
-  `&Logger.default_formatter/0` were declaring `badfun` if the target
-  module wasn't already in module_table. Plus `gc_bif3` opcode 152
-  + `erlang:binary_part/{2,3}` (the BIF gc_bif3 was demanding).
-- **iter 52** (`cdec086`): `re:compile/{1,2}`, `re:run/{2,3}`,
-  `re:inspect/2` native BIFs backed by Rust's `regex` crate. OTP's `re`
-  is a PCRE2 wrapper that DREAM cannot lower (re.beam uses
-  bs_get_float2). Plus the `is_bitstr` opcode-129 spelling alias
-  (Elixir.Regex.beam emits the older genop name).
-
-After iter 52 the probe reaches `Logger.Formatter:compile/1` inside the
-`:logger` application's start callback, where the comprehension over
-`Regex.split(...)` triggers the `Enum.drop` function_clause described
-above.
-
-**iter 46 -- Phase 3 close-out: kernel `running`, #[ignore] dropped.**
-Seven fixes across four crates closed the gap from `global_name_server`
-to kernel `running` (commit `54ac361`):
-
-1. `process_flag/2` tuple form: `net_kernel:monitor_nodes/2` calls
-   `process_flag({monitor_nodes, MapOpts}, Flag)`. The BIF previously
-   fell to catch-all badarg. Return `0` (previous subscription count)
-   so `true = is_integer(0)` passes and `global_name_server:init/1`
-   continues.
-
-2. `erlang:nodes/{0,1,2}` BIFs: NIF stubs in `erlang.beam`; `global:init/1`
-   calls `nodes(visible, #{connection_id => true})`. All three return `[]`
-   (no connected peers in single-node VM). Registered in BIF_REGISTRY.
-
-3. `process_flag/2 message_queue_data`: `logger_olp:init/1` sets this to
-   `off_heap`. Accept `on_heap | off_heap`, return `on_heap` as previous
-   value.
-
-4. `erlang:system_flag/2` BIF: `logger_proxy:init/1` calls
-   `system_flag(system_logger, self())`. Stub for `system_logger` returns
-   `undefined`; dispatches as bif instead of falling to `erlang.beam`'s
-   nif_error stub.
-
-5. `erts_internal:scheduler_wall_time/1` intercept: `kernel_refc:init/1`
-   calls this to disable scheduler-wall-time measurement. Added to
-   `dispatch_erts_internal_bif`; returns `false` (previously disabled).
-
-6. `init:get_arguments/0` + `get_argument/1` nouser flag: `user_sup` looks
-   for `-nouser`; if found, returns `nouser` from `get_user/1` and
-   `init/1` returns `ignore`. `supervisor_bridge` converts `ignore` to
-   `normal` exit; the `user` child is `restart => temporary` so the
-   kernel supervisor accepts it. DREAM runs headless; `user_drv.beam`
-   cannot be autoloaded (uses `bs_skip_utf8`, opcode 139).
-
-7. `rand:seed/2` + `rand:uniform/1` stubs in bif-inet: `global:init/1`
-   calls both. `rand.beam` uses `bs_get_float2` (opcode 118) which DREAM
-   cannot autoload. Stubs return `ok` and `1` respectively.
-
-**iter 42 -- `Dispatcher<P>` extraction (lift the LLVM
-compilation-size ceiling, land the right architecture).** Four
-commits (`e3d3aa2`, `ff8fc50`, `d9c8930`, `93a6f99`,
-`b59945c`) that turn the v0.4 stateless `Dispatcher<P>` (a
-`PhantomData<P>` wrapper) + the 4720-line `dispatch_loop` free
-function with body-local macros into the per-slot
-`Dispatcher<'a, 'ctx, P>` struct + 108 `op_*` methods.
-
-- **Stage 1 (`e3d3aa2`, `ff8fc50`)**: scaffold the new
-  stateful `Dispatcher<'a, 'ctx, P>` struct (process,
-  cur_module, bif_table, proc_ctx, preemptible), the
-  `DispatchStep` enum (Continue / Halt / Yield / Wait /
-  WaitTimeout / Trap / Hibernate / ModuleNotLoaded), and the
-  four helper methods (`finalize_step`, `tail_return_step`,
-  `signal_autoload`, `float_op_result`). `dispatch_loop` is a
-  5-line trampoline; `Dispatcher::run` runs the per-slot loop
-  + reduction boundary; `dispatch_instr` holds the giant
-  match. The scheduler call site in `dreamvm-sched` updated
-  to the new API. First-pass shape had `#[inline(always)]` on
-  dispatch_instr + retained body-local macros (a half-step
-  that did not lift the LLVM ceiling).
-
-- **Stage 1.5 (`d9c8930`)**: review fix — dropped
-  `#[inline(always)]`, deleted the four body-local
-  `macro_rules!` blocks (`raise_exc!` / `signal_autoload!` /
-  `tail_return!` / `float_op_result!`), translated every arm
-  identifier to `self.process` / `self.proc_ctx` /
-  `self.bif_table` / `self.cur_module` so the helper-method
-  calls don't conflict with rebound locals borrowing self,
-  wired the four helpers live (dropped
-  `#[allow(dead_code)]`). 80 compiler-driven borrow fixups
-  (column-precise `&` / `&mut` insertion). Two manual
-  NLL-shape fixes in CallExt / CallExtOnly autoload paths
-  (capture `let can_autoload = ctx.code_server.is_some();`
-  before the `self.signal_autoload` re-borrow). Harness
-  thread stack reverted 256 MB → 48 MB. The system_limit
-  guard fires at depth 256 as before — confirming the
-  iter-41 thesis that the prior overflow was inline(always)
-  frame bloat, not a real per-level stack-cost increase.
-
-- **Stage 2 (`93a6f99`)**: extracted 108 opcode arm bodies
-  from `dispatch_instr` into per-variant `op_*` methods on
-  `Dispatcher`. `dispatch_instr` shrunk from ~4500 lines to
-  ~336 lines of one-liner dispatch arms. Method-level
-  granularity throughout (the plan accepted family
-  granularity for guards / float / bif / bitstring / map /
-  select / movement / misc; per-method gives iter 43+
-  instrumentation knobs a dedicated home without further
-  extraction). Per-opcode commentary moved into the
-  corresponding method's `///` doc block.
-
-- **Stage 3 (`b59945c`)**: ceiling-relief assertions landed.
-  iter-38 `DREAMVM_TRACE_RETURN` env-gated `eprintln!` in
-  `op_return` (companion to `DREAMVM_TRACE_TAIL_RETURN`).
-  iter-39 `Apply2Setup` reshaped into `UserCall` /
-  `BifResult` enum with the Phase 0 BEAM-faithful BIF
-  priority check added to `prepare_apply2_dispatch`'s
-  external-fun arm; both apply/2 intercept sites (CallExt
-  non-tail + CallExtOnly tail) handle the new variant —
-  write value into x_regs[0] and advance IP or
-  tail_return_step, route raise via
-  `InterpError::Exception`. Both changes previously tripped
-  the LLVM ceiling under the v0.4 dispatch_loop; both land
-  cleanly post-extraction.
-
-All 176 dreamvm-interp lib tests pass; `just preflight`
-green; Phase 3 probe surface unchanged (still
-`{badmatch, undefined}` in the kernel on_load worker).
-The architecture is now in the shape iter 43+ needs.
-
-- **iter 39** (commit `2571370`): the slot-budget yield path
-  (when `fcalls <= 0` -> `YieldStrategy::should_yield` true)
-  returned `InterpError::Yielded { resume_ip }` WITHOUT saving
-  `cur_module` into `process.dispatch_module`. On resume,
-  `cur_module` fell back to the task's *entry* module via
-  `Arc::new(module.clone())`, and the dispatcher then indexed
-  the resume IP against the wrong instructions array --
-  surfacing as `InstructionPointerOutOfRange` (small entry
-  module) or a silent `function_clause` / mis-dispatched opcode
-  (entry module happens to have an IP that index-lands on a
-  foreign FuncInfo / Label). The bug fires at *exactly* 3
-  cross-module CallExts in a row, because the slot budget
-  (4000 reductions for `LatencyPolicy`) runs out mid-third-
-  iteration of any caller doing `f(P) -> g(P), ...` over a list
-  with that pattern. The phase3 probe's iter-3 wedge ("iter-3
-  of strip_path crashes inside filename:join") was a direct
-  consequence -- not a filename:join bug, not a strip_path bug,
-  just the dispatcher dropping `cur_module` on yield. ONE LINE
-  FIX: identical to what `Wait` / `WaitTimeout` already do when
-  parking on receive. Isolation test
-  `crates/dreamvm/tests/iter39_filename_join_iso.rs` drives the
-  same shape (`walk([P|R]) -> J = filename:join([P]), [J |
-  walk(R)]`) over 3 ebin paths; PASS post-fix, CRASH pre-fix.
-  `InstructionPointerOutOfRange` now carries the `module` name
-  so future desyncs surface with diagnostic context.
-
-- **iter 40** (commit `0a0b932`): `erlang:process_info/2`
-  accepts the list-of-keys form with OTP's `ERTS_PI_IX_ALWAYS_
-  WRAP` semantics (bare `[]` absence sentinels from the single-
-  key form get wrapped as `{key, []}` in the list form, or the
-  FIRST one crashes `lists:keyfind`). Closes proc_lib's
-  crash-report cascade (`exit_p -> crash_report/4 ->
-  my_info_1/3 -> process_info(self(), [Keys])`) that was
-  swallowing the *real* on_load error as `undefined ->
-  lists:keyfind badarg`. Also stubs `dictionary` / `heap_size`
-  / `stack_size` / `reductions` keys.
-
-- **iter 41** (commit `938db7c`): `erlang:monitor/2` accepts a
-  registered atom-name target. Resolves via the name registry;
-  on miss, delivers an immediate
-  `{'DOWN', Ref, process, Name, noproc}` to the caller's
-  mailbox carrying the atom name as the target field.
-  `init:run_on_load_handlers/0`'s `monitor(process,
-  init__boot__on_load_handler)` now returns a real ref and the
-  DOWN message, so the receive matches the no-handler case.
-  `deliver_immediate_down_term` is the new generalized helper
-  the existing pid-only `deliver_immediate_down` delegates to.
-
-- **`function_at_ip` FuncInfo fast-path** (commit `ba649f6`):
-  When `ip` lands on a `FuncInfo` opcode, resolve through its
-  operand directly instead of via the largest-entry-label-<=
-  ip heuristic (which off-by-ones at every function boundary).
-  Real bug that previously misnamed Return-frame mappings and
-  live `process_info` stacktraces. Regression test in
-  `dreamvm-ir/tests/lower_tests.rs`. Surfaced while diagnosing
-  iter-3 stack traces; the iter-3 wedge stacktrace that
-  previously misnamed the raise site `fun_info/2` now
-  correctly names `fun_info_mfa/1`.
-
-Architectural concern surfaced + scheduled: `dispatch_loop` is
-at LLVM's debug-build compilation-size ceiling. Initially
-classified as v0.6 -- that was wrong, it's a Phase 3 enabler.
-Scheduled as iter 42 (the *Now* item). See
-`docs/process/backlog.md` *Architecture follow-ups* for the
-minimum-viable-fix shape.
-
-**iter 36 + 37 + 38 -- Phase 3 diagnostic infrastructure.**
-Three cohesive commits that together turned the iter-36 "silent
-child wedge" into a named function-clause crash with a real
-stack trace and per-process snapshot:
-
-- **iter 36** (`render_process_snapshot` + sentinel-aware tail
-  pops): the wedge snapshot now reports each process's
-  registered name, current `dispatch_module` (the redirect
-  target, not the lazy first-entry module), mailbox depth, and
-  per-message preview, with the `application_controller`
-  placeholder flagged explicitly. Three unguarded
-  `APPLY_FUN_RETURN_SENTINEL` tail-pop sites in `dispatch_loop`
-  (the `process_bif_table` / `ets_bif_table` / `ets_ho_bif_table`
-  CallExtOnly arms) were routed through `tail_return!()` so a
-  closure body whose final action is a tail BIF no longer pops
-  the sentinel and loads `usize::MAX` as the next IP. Regression
-  in `autoload_code_path::closure_tail_process_bif_*`.
-
-- **iter 37** (uncaught-error stacktrace + FuncInfo MFA):
-  `Exception::captured_stack` carries a materialised
-  `[{M, F, ArgsOrArity, Loc}, ...]` trace set by
-  `raise_exception` at the uncaught-raise site, propagated up
-  through any apply_fun re-throws, and surfaced by the scheduler
-  as `{value, stack}` for `Class::Error` (matching OTP's
-  `terminate_proc`). The `FuncInfo` opcode synthesises its
-  M:F:A from the opcode operand directly (not via
-  `function_at_ip`, which off-by-ones at FuncInfo boundaries)
-  and packs the live `x_regs[0..arity]` as the args list of the
-  top stack frame. The relative IP is packed into the location
-  slot as `[{ip, N}]` on the uncaught-error capture path only
-  (opt-in via `with_ip_diagnostic` on `build_stacktrace_term`),
-  so BEAM code that pattern-matches the trace as a value keeps
-  the OTP-faithful `[]`.
-
-- **iter 38** (env-gated runtime traces): three env knobs --
-  `DREAMVM_TRACE_TAIL_RETURN=1` (every `tail_return!()` and the
-  BIF-tail-pop site emit `from -> to_ip + to_mod`),
-  `DREAMVM_TRACE_FUNCINFO=1` (the FuncInfo raise site dumps the
-  call_stack), and the existing `DREAMVM_TRACE_DISPATCH=1` --
-  composed surface the iter-3 wedge: paths 1 and 2 complete
-  through `lists:reverse -> code_server:1611`, but path 3
-  returns from `system_info` into `filename:major_os_type` and
-  never reaches `lists:reverse`; the next emitted event is the
-  FuncInfo raise at `erlang.beam:989`. Plus `iter37_ir_dump.rs`,
-  a `#[ignore]`-d IR walker (`DUMP_MODULE`, `DUMP_IP`,
-  `DUMP_CONTEXT`, `DUMP_LABEL`, `DUMP_LABEL_REFS`,
-  `DUMP_FN_NAME`/`DUMP_FN_ARITY`, `DUMP_ENTRIES`) to map
-  observed IPs back to opcodes.
-
-The iter-36 backlog item "render_process_snapshot shows the
-application_controller placeholder as Runnable module=<no-task>"
-is closed by iter 36's labelling path. Two of the four iter-36
-follow-ups still open in backlog (the `set_trace_pid` drop
-guard; the external-fun -> BIF mis-route through user-module
-body) remain; they did not affect the wedge surface so were not
-required to ship iter 36.
-
-**iter 35 -- `erl_prim_loader:read_file_info/1` + `list_dir/1`
-intercepts (delegate to `prim_file:*`).** After iter 34 the
-probe surfaced `erl_prim_loader:read_file_info/1` -- real
-filesystem access during code_server's code-path verification.
-The intercept delegates to DREAM's existing
-`prim_file:read_file_info` BIF (single source of truth for the
-FileInfo shape) and remaps the error path: prim_file returns
-`{error, Posix}` whereas erl_prim_loader returns the bare atom
-`error`. `list_dir/1` gets the same delegate-and-remap shape.
-The dispatch_erl_prim_loader helper now also receives the
-`bif_table` reference (refactored to take args + ctx + bif_table)
-so it can perform the lookup + dispatch inside the intercept.
-
-The probe now walks through all 3 code-path read_file_info
-checks + the subsequent lists:reverse / filename:join / os:type
-normalization loop, then parks silently. Iter 36 in *Now* will
-instrument the wedge-detector to name which process is stuck and
-why.
-
-**iter 34 -- `erl_prim_loader:*` + `init:*` intercept expansion.**
-After iter 33 the probe walked into code_server's code-path
-resolution and surfaced three OTP-named-process requests in
-sequence:
-
-1. `erl_prim_loader:get_path/0` -> `{ok, [Charlist...]}` (intercept
-   reads the scheduler's `CodePath` and formats it as the OTP
-   shape). New `dispatch_erl_prim_loader` helper wired in both
-   CallExt and CallExtOnly arms next to the existing `init:*`,
-   `code:*`, and `application_controller:*` intercepts.
-2. `init:code_path_choice/0` -> `relaxed` (the canonical v0.5
-   default; `strict` would force symlink-resolved paths which
-   DREAM does not yet model).
-3. `init:archive_extension/0` -> `"ez"` (OTP's
-   command-line-overridable canonical default).
-
-Each is a small intercept (no BIF table entries needed). The
-batch is named iter 34 because they're a cohesive unit -- the
-single trace tail after iter 33 surfaced all three in the same
-slot's progression through code_server.beam. The next surface
-is `erl_prim_loader:read_file_info/1` (real filesystem read) --
-iter 35 in *Now*.
-iter 32 unblocked the `code_server` child's progress through
-`erlang:register/2`, `erlang:process_flag/2`, `ets:new/2`,
-`ets:whereis/1`, and `erlang:pre_loaded/0`. The child now reaches
-line 100 of `code_server.erl`:
-`Loaded0 = init:fetch_loaded()`. `init:fetch_loaded/0` is in
-`init.beam`, but its body sends a message to the registered `init`
-process and waits for a reply. DREAM has no `init` process; iter 18
-chose dispatch-layer intercepts for `init:*` instead of running
-init.beam's body, so we need a `fetch_loaded` intercept too.
-
-**Definition of done:** add an `init:fetch_loaded/0` intercept
-returning the list of currently loaded modules (DREAM's
-`code_server.module_table` keys, or simpler: `[]` for v0.5 since
-code_server uses the list only to populate its moddb ETS table
-which is then queried by `is_loaded/1`; with `[]` the moddb is
-empty and `is_loaded/1` returns `false` for every module --
-matching DREAM's "module is loaded the moment code_server is
-asked" semantics).
-
-## Last completed
-
-**iter 32 -- `code_server` child boot progress (apply/2 cross-
-module + ets:new named_table + erlang:pre_loaded/0).** Three
-distinct fixes that together let the spawned child run through
-the first ~30 instructions of `code_server:init/3`:
-
-1. `apply/2` intercept (both CallExt and CallExtOnly arms) was
-   assuming the closure's body lived in the calling module's
-   instruction stream -- correct when `code_server` invokes a
-   closure built inside `code_server`, wrong when the child's
-   entry MFA is `erlang:apply/2` invoking a closure from a
-   different module. The intercept now resolves the closure's
-   defining module via `ctx.module_table` (with the
-   `process.module_table` fallback iter 30 wired up) and swaps
-   `cur_module` before jumping.
-2. `ets:new(Name, [named_table, ...])` was always returning the
-   Tid; OTP returns the atom `Name` when `named_table` is set.
-   `code_server.erl:95` does `Db = ets:whereis(ets:new(...
-   [named_table, ...]))` and `whereis/1` requires an atom -- the
-   pre-fix path raised `badarg` inside the child silently.
-3. `erlang:pre_loaded/0` had no DREAM BIF; the child's
-   `foreach(fun(M) -> ets:insert(Db, ...) end, erlang:pre_loaded())`
-   raised `undef`. Wired a native BIF returning `[]` (the
-   foreach becomes a no-op; safe because DREAM autoloads from
-   the code path rather than embedding a pre-loaded module set).
-
-Probe now reaches `init:fetch_loaded/0` (the next intercept that
-needs to land) -- iter 33 in *Now*.
-
-## Up next
-
-The UTF segment family continues: after utf16 lands the probe
-surfaces `bs_get_utf32` (genop 142). OTP lowers utf32 differently
--- not its own opcode body but `bs_get_integer2` + an
-`i_bs_validate_unicode_retract` step that rolls back the position
-on a non-codepoint value. DREAM can either follow OTP's compose
-(a separate validate step) or implement utf32 as a single IR
-variant with the validate inline; the latter is the natural fit
-for DREAM's commit-on-success discipline. iter 26 will pick a
-shape and commit. The skip variants (`bs_skip_utf{8,16,32}`,
-genops 139/141/143) are not used by `unicode.beam` per the source
-inspection; defer until the probe surfaces one.
-
-The `backlog.md` *Phase 3 design-pass follow-ups* section carries
-lower-priority cleanups (`cached_module_repr` Mutex,
-`dispatch_code_bif` splice helper, the
-`prim_file:read_file_info` calendar-time follow-up,
-`init:get_argument` plumb-in) -- pull when an iteration window
-opens. The `just gate` vs preflight workflow gap (snapshot
-regression slipped past iters 19/22/23 locally) wants a thin
-`just check` recipe between gate and preflight -- backlog item.
+Aho-Corasick when a perf consumer surfaces.
 
 ## Scope decisions (v0.5, carried)
 
@@ -621,6 +226,35 @@ detail in `backlog.md`.
   handler); fires the moment `:logger` installs a real handler at
   Phase 4. See `backlog.md` *Known bugs (latent)* for the fix
   options.
+- **Phase 5 -- `apply_fun` cannot park on closure-side receive.**
+  HO BIFs (`lists:foldl/3`, `maps:fold/3`, `ets:foldl/3`, plus any
+  other intercept that calls `BifProcess::apply_fun`) run the user
+  fun via a recursive `dispatch_loop` on the Rust stack. When the
+  closure body hits a `WaitingForTimeout` / `WaitingForMessage`
+  (e.g. a `gen_server:call` with finite timeout), the inner loop
+  cannot park; `apply_fun_inner` converts it to an
+  `apply_fun_interp_fault` error. Phoenix.Logger.install/0 surfaced
+  this through a `for/maps:fold` over telemetry handlers. **Worked
+  around at iter 6** via native `telemetry:*` + `Elixir.Float:*`
+  no-op intercepts that bypass the gen_server:call site; the
+  underlying gap is now a v0.6+ substrate item (HO-BIF trap+resume
+  around apply_fun + per-BIF iteration state save). Every Phase 5+
+  surface that hits the same pattern needs either a similar band-
+  aid or the structural fix.
+- **Phase 5 -- `raise_exception` y_stack expand pads with NIL on
+  shrink-then-cross-catch.** OTP's E-pointer model preserves Y-slot
+  contents across intermediate-catch shrinkage; DREAM's Vec model
+  loses the data when an inner catch's handler deallocates below an
+  outer catch's recorded depth. The iter-5 defensive fix RESIZES
+  (rather than only truncating) the y_stack to the outer catch's
+  depth so the handler's Y-register indices are in range, but the
+  expanded slots are NIL -- handlers that read pre-catch Y values
+  on the cross-catch-and-shrink path see NIL instead of the
+  original value. Acceptable for catch-all `Other -> exit(...)`
+  clauses (the master_init case that surfaced this); fundamental
+  fix is a logical-size y_stack refactor (Vec-backed buffer with a
+  separate `y_top` watermark; deallocate moves the watermark and
+  preserves the data). See `backlog.md` *Known bugs (latent)*.
 - **Phase 5 -- `spawn_opt(F, O)` with non-zero `fun_arity`** raises
   `badarg` synchronously instead of the OTP spawn-then-child-crash
   shape. Not exercised by current boot path; could surface in

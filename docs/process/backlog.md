@@ -596,6 +596,55 @@ Carried from plan.md; off the v0.5 boot critical path.
 
 ## Known bugs (latent)
 
+- **`apply_fun` cannot park on closure-side receive (Phase 5+
+  substrate gap).** HO BIFs that take a fun argument
+  (`lists:foldl/foldr/map/foreach/...`, `maps:fold/map/filter/...`,
+  `ets:foldl/foldr`) invoke the user fun via
+  `BifProcess::apply_fun` which runs a recursive `dispatch_loop` on
+  the Rust stack. When the closure body parks on a receive (a
+  `gen_server:call` with a finite timeout is the canonical case),
+  the inner loop returns `InterpError::WaitingForTimeout` /
+  `WaitingForMessage` and `apply_fun_inner` converts it to an
+  `error:apply_fun_interp_fault:...` since the Rust stack cannot
+  yield to the scheduler. Phase 5 iter 6 worked around the immediate
+  surface (`Phoenix.Logger.install/0`'s `for/maps:fold` over
+  `:telemetry.attach`) with native no-op `telemetry:*` intercepts
+  plus `Elixir.Float:*` intercepts; the underlying gap persists.
+  **Real fix (v0.6+):** trap-and-resume around `apply_fun`. When
+  the inner loop returns `Wait*`, the HO BIF body saves its
+  iteration state to the process (current acc + remaining list/
+  iter), returns a typed Trap up through the dispatch_loop, and the
+  scheduler parks the process. On wake, the dispatch_loop re-
+  invokes the HO BIF with the saved state, which resumes iteration
+  from where it left off. Disabling HO BIFs and falling through to
+  user-module impls (`lists.beam` / `maps.beam` -- they exist in
+  pure Erlang) is NOT a viable substitute: tried at Phase 5 iter 5
+  draft and broke kernel boot, because the kernel's own startup
+  uses HO BIFs through paths the user-module fallback can't
+  satisfy. Each future Phase 5 surface that trips this needs either
+  another no-op band-aid (like iter-6 telemetry) or the structural
+  fix.
+- **`raise_exception` y_stack restore is data-lossy across an
+  inner-catch shrink.** OTP's E-pointer model preserves Y-slot
+  contents above the live E (they sit in the buffer; reclaim is
+  not deletion). DREAM's `Vec<Term>` y_stack truncates on inner-
+  catch unwind / `deallocate`, so when the inner catch's handler
+  shrinks below an outer catch's recorded depth and then re-raises,
+  the outer catch's pre-shrink slot contents are physically gone.
+  Iter 5's defensive fix EXPANDS y_stack back to the outer catch's
+  depth (pads with NIL) so handler Y-indices are in range, but the
+  expanded slots are NIL instead of the original values. This is
+  enough for catch-all `Other -> exit(...)` clauses (the master_init
+  case that surfaced this on Phase 5) but is silently wrong for
+  handlers that pattern-match pre-catch Y values on the cross-catch-
+  and-shrink path. **Real fix:** refactor y_stack to a Vec-backed
+  buffer with a separate `y_top` watermark; `deallocate` moves the
+  watermark and preserves the data above; `op_catch` records the
+  watermark, not the Vec len; `raise_exception` restores the
+  watermark (data above is intact). Trigger to fix: a handler that
+  reads pre-catch Y values on the cross-shrink path and observably
+  misbehaves (today's master_init catch-all does not).
+
 - **`logger:macro_log/{3,4,5}` BIF short-circuits before the OTP
   handler chain.** `logger_server:do_internal_log` ends with
   `spawn(logger, macro_log, [Location, Level | Data] ++ [Meta])`;
