@@ -2443,6 +2443,72 @@ pub fn bif_display(term: Term) -> Result<Term, Exception> {
     Ok(atom_true())
 }
 
+/// `erlang:display_string/2` -- write a string to a standard I/O device.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `display_string_2`. The `Device`
+/// argument is `stdout` or `stderr`; DREAM maps both to `print!` / `eprint!`.
+/// Returns `true`. This BIF is called by `logger_simple_h` and `logger:internal_log`
+/// during kernel boot; without it the `logger_simple_h` handler crashes on the
+/// first log event, cascading to `logger_sup` exit and a failing kernel start.
+///
+/// OTP signature: `erlang:display_string(Device :: atom(), IoList :: iolist()) -> true`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "display_string", arity = 2, cost = 1)]
+pub fn bif_display_string_2(device: Term, string: Term) -> Result<Term, Exception> {
+    let text = term_to_display_string(&string);
+    // Route to stderr if Device is the atom `stderr`; everything else (including
+    // `stdout`) goes to stdout to match OTP's default terminal output path.
+    let is_stderr = matches!(&device.0, Repr::Atom(a) if a.atom().as_str() == "stderr");
+    if is_stderr {
+        eprint!("{text}");
+    } else {
+        print!("{text}");
+    }
+    Ok(atom_true())
+}
+
+/// Render a term as a display string for `erlang:display_string/2`.
+/// Handles the common cases: binary (UTF-8), list of chars.
+/// Falls back to the term's `Display` impl for everything else.
+fn term_to_display_string(t: &Term) -> String {
+    match &t.0 {
+        Repr::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        Repr::Cons(_) | Repr::Nil => {
+            // Collect a character list or binary list into a string.
+            // This handles the common `io_lib:format`-style iolist output.
+            let mut buf = String::new();
+            let mut cur = t;
+            loop {
+                match &cur.0 {
+                    Repr::Cons(cell) => {
+                        match &cell.0.0 {
+                            Repr::Int(n) if *n >= 0 && *n <= 0x10FFFF => {
+                                if let Some(c) = char::from_u32(*n as u32) {
+                                    buf.push(c);
+                                }
+                            }
+                            Repr::Binary(bytes) => {
+                                buf.push_str(&String::from_utf8_lossy(bytes));
+                            }
+                            _ => {
+                                // Nested iolist element: recurse.
+                                buf.push_str(&term_to_display_string(&cell.0));
+                            }
+                        }
+                        cur = &cell.1;
+                    }
+                    Repr::Nil => break,
+                    _ => {
+                        buf.push_str(&format!("{cur}"));
+                        break;
+                    }
+                }
+            }
+            buf
+        }
+        _ => format!("{t}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // erlang:nif_error/1 and erlang:nif_error/2
 // ---------------------------------------------------------------------------

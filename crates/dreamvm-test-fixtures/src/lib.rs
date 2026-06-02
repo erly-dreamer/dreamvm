@@ -266,6 +266,8 @@ static OTP_IO_BEAM: &[u8] = include_bytes!("../fixtures/otp/io.beam");
 static OTP_IO_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/io_lib.beam");
 static OTP_SYS_BEAM: &[u8] = include_bytes!("../fixtures/otp/sys.beam");
 static OTP_LOGGER_CONFIG_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_config.beam");
+static OTP_LOGGER_BACKEND_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_backend.beam");
+static OTP_LOGGER_FILTERS_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_filters.beam");
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -370,6 +372,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/io_lib" => OTP_IO_LIB_BEAM,
         "otp/sys" => OTP_SYS_BEAM,
         "otp/logger_config" => OTP_LOGGER_CONFIG_BEAM,
+        "otp/logger_backend" => OTP_LOGGER_BACKEND_BEAM,
+        "otp/logger_filters" => OTP_LOGGER_FILTERS_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",
             known = list_fixtures()
@@ -463,7 +467,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/io_lib",
         "otp/lists",
         "otp/logger",
+        "otp/logger_backend",
         "otp/logger_config",
+        "otp/logger_filters",
         "otp/maps",
         "otp/proc_lib",
         "otp/supervisor",
@@ -500,6 +506,8 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "io" => Some(OTP_IO_BEAM),
         "io_lib" => Some(OTP_IO_LIB_BEAM),
         "logger_config" => Some(OTP_LOGGER_CONFIG_BEAM),
+        "logger_backend" => Some(OTP_LOGGER_BACKEND_BEAM),
+        "logger_filters" => Some(OTP_LOGGER_FILTERS_BEAM),
         "sys" => Some(OTP_SYS_BEAM),
         _ => None,
     }
@@ -520,7 +528,9 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "io_lib",
         "lists",
         "logger",
+        "logger_backend",
         "logger_config",
+        "logger_filters",
         "maps",
         "proc_lib",
         "supervisor",
@@ -572,7 +582,7 @@ mod tests {
     #[test]
     fn list_otp_fixtures_returns_thirteen_names_in_sorted_order() {
         let names = list_otp_fixtures();
-        assert_eq!(names.len(), 15, "expected 15 OTP fixtures; got {names:?}");
+        assert_eq!(names.len(), 17, "expected 17 OTP fixtures; got {names:?}");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(

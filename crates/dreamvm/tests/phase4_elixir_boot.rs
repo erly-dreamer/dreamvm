@@ -129,12 +129,48 @@ fn phase4_application_ensure_all_started_elixir() {
     // (`logger:macro_log` short-circuiting before user handlers run; see
     // backlog.md *Known bugs (latent)*) surfaces here if it fires.
     let script = make_script(vec![
+        // 1. Start logger_server first (required before logger:add_handler/3).
         BootInstruction::KernelProcess(KernelProcessEntry {
             name: atom("logger"),
             module: atom("logger_server"),
             function: atom("start_link"),
             args: vec![],
         }),
+        // 2. Suppress OTP's default `logger_std_h` stdout handler. This tells
+        //    kernel's `internal_init_logger` / `init_kernel_handlers` to skip the
+        //    default-handler setup, avoiding `logger_olp`/`logger_sup` process
+        //    startup that DREAM's OTP-interp substrate doesn't fully support.
+        //    DREAM's own `dream_log_handler` (installed below) provides the ring
+        //    buffer + tracing bridge path. Must be set before ensure_all_started.
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("application"),
+            function: atom("set_env"),
+            args: vec![
+                erly_etf::Term::Atom(atom("kernel")),
+                erly_etf::Term::Atom(atom("logger")),
+                erly_etf::Term::List {
+                    elements: vec![erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(atom("handler")),
+                        erly_etf::Term::Atom(atom("default")),
+                        erly_etf::Term::Atom(atom("undefined")),
+                    ])],
+                    tail: Box::new(erly_etf::Term::Nil),
+                },
+            ],
+        }),
+        // 3. Install the DREAM ring-buffer handler. Must run after logger_server
+        //    starts (step 1) and before ensure_all_started so the handler is
+        //    registered for the Elixir :logger application's own add_handler calls.
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("logger"),
+            function: atom("add_handler"),
+            args: vec![
+                erly_etf::Term::Atom(atom("dream_ring_buffer")),
+                erly_etf::Term::Atom(atom("dream_log_handler")),
+                erly_etf::Term::Map(vec![]),
+            ],
+        }),
+        // 4. Boot kernel, elixir, and Elixir :logger.
         BootInstruction::Apply(ApplyEntry {
             module: atom("application"),
             function: atom("ensure_all_started"),

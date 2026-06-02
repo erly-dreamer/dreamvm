@@ -124,6 +124,18 @@ fn preload_embedded_modules(
         let name_idx = atom_table
             .intern(repr.name.as_str())
             .unwrap_or_else(|_| panic!("atom table cap exceeded interning {label}"));
+        // Register exports so `erlang:function_exported/3` returns `true`
+        // for functions in preloaded user modules (e.g. `dream_log_handler:log/2`).
+        {
+            let mod_name = module.name.atom().as_str();
+            let exports: Vec<(&str, u32)> = module
+                .metadata
+                .exports
+                .iter()
+                .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
+                .collect();
+            dreamvm_bif_erlang::export_registry::register_module_exports(mod_name, &exports);
+        }
         map.insert(name_idx, Arc::new(module));
     }
     Arc::new(map)
@@ -382,6 +394,11 @@ impl Scheduler {
             &[
                 ("dreamvm_app_master", dreamvm_application::APP_MASTER_BEAM),
                 ("dreamvm_boot_driver", dreamvm_application::BOOT_DRIVER_BEAM),
+                // The DREAM OTP logger handler: `dream_log_handler:log/2` is
+                // called by `logger_backend` for every event that passes the
+                // handler-chain filters. Preloaded so it is available immediately
+                // after `logger_server` starts (before any `ensure_all_started`).
+                ("dream_log_handler", dreamvm_logging::DREAM_LOG_HANDLER_BEAM),
             ],
             &atom_table,
             &bif_table,
@@ -455,6 +472,21 @@ impl Scheduler {
     /// Replaces the entire `Arc` with a new one containing the added entry so
     /// that in-flight `ProcessBifCtx` copies (if any) keep the old snapshot.
     pub fn register_module(&mut self, module: Arc<DreamModule>) {
+        // Populate the global `function_exported/3` registry so
+        // `erlang:function_exported(M, F, A)` returns `true` for exported
+        // functions in loaded user modules. The BIF cannot access the module
+        // table directly (it lives at a lower layer), so we maintain this
+        // process-global cache as the fallback after the BIF-table check.
+        {
+            let mod_name = module.name.atom().as_str();
+            let exports: Vec<(&str, u32)> = module
+                .metadata
+                .exports
+                .iter()
+                .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
+                .collect();
+            dreamvm_bif_erlang::export_registry::register_module_exports(mod_name, &exports);
+        }
         let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.module_table).clone();
         map.insert(module.name.clone(), module);
         self.module_table = Arc::new(map);
@@ -2081,6 +2113,96 @@ impl Scheduler {
     /// single split borrow avoids two overlapping `&mut self` calls.
     pub fn application_env_mut(&mut self) -> (&mut ApplicationController, &mut EtsRegistry) {
         (&mut self.application_controller, &mut self.ets_registry)
+    }
+
+    /// Initialize the OTP `logger` ETS named table with a default primary
+    /// config, mimicking the ETS setup that `logger_server:init/1` performs.
+    ///
+    /// This is called automatically by `Vm::run_scheduled` when `logger.beam`
+    /// is loaded (detected by the presence of the module in the module table),
+    /// so that `proc_lib:crash_report` -> `logger:macro_log` -> `logger.beam`
+    /// -> `logger_config:get(Tid, primary)` does not fail with `badarg` when
+    /// `logger_server` has not been started as a gen_server process.
+    ///
+    /// The table is created only once (if `logger` already exists, the call is
+    /// a no-op so that `Scheduler::new` can call it unconditionally and
+    /// `logger_server:start_link` can still create it for the full OTP path).
+    ///
+    /// OTP source: `logger_server.erl:init/1` (ETS + primary config creation).
+    pub fn init_otp_logger_ets(&mut self) {
+        use dreamvm_ets::{TableOptions, TableType};
+        use dreamvm_term::{Repr, Term};
+        use erly_symbols::{Atom, Pid as ErlPid};
+
+        // Check if the `logger` named table already exists.
+        if self.ets_registry.get_by_name("logger").is_some() {
+            return;
+        }
+
+        let logger_atom = self
+            .atom_table
+            .intern("logger")
+            .expect("atom table cap exceeded for 'logger'");
+        let logger_term = Term(Repr::Atom(logger_atom));
+
+        // Owner: use a placeholder PID (the table is named + global; the
+        // owner just prevents immediate GC and is not used for access checks
+        // on named tables in DREAM's implementation).
+        let owner = ErlPid::new(
+            Atom::from_utf8(b"nonode@nohost").expect("static atom"),
+            0,
+            0,
+            0,
+        );
+
+        let opts = TableOptions {
+            table_type: TableType::Set,
+            named_table: true,
+            read_concurrency: true,
+            write_concurrency: true,
+            ..TableOptions::default()
+        };
+
+        let tid = match self
+            .ets_registry
+            .new_table(logger_term, opts, owner.clone())
+        {
+            Ok(tid) => tid,
+            Err(_) => return, // already exists or other error: skip
+        };
+
+        // Build the OTP `$primary_config$` key atom and a minimal primary
+        // config map: `#{level => notice, filter_default => log, filters => [],
+        //               handlers => [], metadata => #{}}`.
+        // This is the subset that `logger.erl::log_allowed` reads via
+        // `logger_config:get(Tid, primary)`.
+        let mk_atom = |s: &str| -> Term {
+            let idx = self.atom_table.intern(s).expect("static atom");
+            Term(Repr::Atom(idx))
+        };
+
+        let primary_key = Term(Repr::Atom(
+            self.atom_table
+                .intern("$primary_config$")
+                .expect("atom cap"),
+        ));
+
+        let primary_config = Term(Repr::Map(vec![
+            (mk_atom("level"), mk_atom("notice")),
+            (mk_atom("filter_default"), mk_atom("log")),
+            (mk_atom("filters"), Term::nil()),
+            (mk_atom("handlers"), Term::nil()),
+            (mk_atom("metadata"), Term(Repr::Map(Vec::new()))),
+        ]));
+
+        let row = Term(Repr::Tuple(vec![primary_key, primary_config]));
+
+        let tid_term = dreamvm_ets::TableId(tid.0).to_term();
+        let _ = self.ets_registry.insert(&tid_term, &owner, row);
+        // Note: `logger_config:allow/1` uses `persistent_term:get({logger_config,
+        // primary_key}, ?NOTICE)` (with default ?NOTICE = 5) before checking ETS.
+        // DREAM's `persistent_term:get/2` returns the default when the key is
+        // absent, so no additional setup is needed for the allow gate.
     }
 
     /// Number of processes currently enqueued in the pool.

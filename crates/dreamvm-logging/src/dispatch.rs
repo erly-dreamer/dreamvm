@@ -2,42 +2,32 @@
 //! table by `dreamvm` (the same pattern as `dreamvm-bif-lists` /
 //! `dreamvm-bif-maps`).
 //!
-//! Each entry's `func` is a thin `&[Term]` shim over the `#[bif]`-generated
-//! `_inner` body in `crate::bifs`. The reduction cost is carried in
-//! [`BifEntry::cost`] and applied by the interpreter dispatch loop.
+//! ## What lives here (option-a)
+//!
+//! - `dream_internal:emit_log_event/1` -- the chain-side bridge BIF called by
+//!   `dream_log_handler:log/2`.
+//! - `error_logger:get_format_depth/0`, `error_logger:limit_term/1` -- pure
+//!   accessors needed in non-OTP-path contexts (no `error_logger.beam` on code
+//!   path).
+//! - `error_logger:*_report/{1,2}`, `*_msg/{1,2}`, `format/2`,
+//!   `add_report_handler/{1,2}` -- legacy SASL shims.
+//!
+//! All `logger:*` chain-bypassing BIFs (log/2,3,4; macro_log/3,4,5; the 8
+//! level entry points) are removed (option (a)).
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
 use crate::bifs::{
-    bif_error_logger_add_report_handler_1_inner, bif_error_logger_add_report_handler_2_inner,
-    bif_error_logger_error_msg_1_inner, bif_error_logger_error_msg_2_inner,
-    bif_error_logger_error_report_1_inner, bif_error_logger_error_report_2_inner,
-    bif_error_logger_format_2_inner, bif_error_logger_get_format_depth_0_inner,
-    bif_error_logger_info_msg_1_inner, bif_error_logger_info_msg_2_inner,
-    bif_error_logger_info_report_1_inner, bif_error_logger_info_report_2_inner,
+    bif_dream_internal_emit_log_event_1_inner, bif_error_logger_add_report_handler_1_inner,
+    bif_error_logger_add_report_handler_2_inner, bif_error_logger_error_msg_1_inner,
+    bif_error_logger_error_msg_2_inner, bif_error_logger_error_report_1_inner,
+    bif_error_logger_error_report_2_inner, bif_error_logger_format_2_inner,
+    bif_error_logger_get_format_depth_0_inner, bif_error_logger_info_msg_1_inner,
+    bif_error_logger_info_msg_2_inner, bif_error_logger_info_report_1_inner,
+    bif_error_logger_info_report_2_inner, bif_error_logger_limit_term_1_inner,
     bif_error_logger_warning_msg_1_inner, bif_error_logger_warning_msg_2_inner,
     bif_error_logger_warning_report_1_inner, bif_error_logger_warning_report_2_inner,
-    bif_logger_add_handler_3_inner, bif_logger_add_primary_filter_2_inner,
-    bif_logger_alert_1_inner, bif_logger_alert_2_inner, bif_logger_alert_3_inner,
-    bif_logger_allow_2_inner, bif_logger_critical_1_inner, bif_logger_critical_2_inner,
-    bif_logger_critical_3_inner, bif_logger_debug_1_inner, bif_logger_debug_2_inner,
-    bif_logger_debug_3_inner, bif_logger_emergency_1_inner, bif_logger_emergency_2_inner,
-    bif_logger_emergency_3_inner, bif_logger_error_1_inner, bif_logger_error_2_inner,
-    bif_logger_error_3_inner, bif_logger_format_report_1_inner,
-    bif_logger_formatter_check_config_1_inner, bif_logger_get_config_0_inner,
-    bif_logger_get_handler_config_1_inner, bif_logger_get_primary_config_0_inner,
-    bif_logger_get_process_metadata_0_inner, bif_logger_info_1_inner, bif_logger_info_2_inner,
-    bif_logger_info_3_inner, bif_logger_log_2_inner, bif_logger_log_3_inner,
-    bif_logger_log_4_inner, bif_logger_macro_log_3_inner, bif_logger_macro_log_4_inner,
-    bif_logger_macro_log_5_inner, bif_logger_notice_1_inner, bif_logger_notice_2_inner,
-    bif_logger_notice_3_inner, bif_logger_remove_handler_1_inner,
-    bif_logger_remove_primary_filter_1_inner, bif_logger_set_application_level_2_inner,
-    bif_logger_set_module_level_2_inner, bif_logger_set_primary_config_1_inner,
-    bif_logger_set_primary_config_2_inner, bif_logger_set_process_metadata_1_inner,
-    bif_logger_unset_process_metadata_0_inner, bif_logger_update_primary_config_1_inner,
-    bif_logger_update_process_metadata_1_inner, bif_logger_warning_1_inner,
-    bif_logger_warning_2_inner, bif_logger_warning_3_inner,
 };
 
 /// The BIF function-pointer type (mirrors `dreamvm-bif-erlang::BifFn`).
@@ -45,7 +35,7 @@ pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
 
 /// One registry entry: MFA identity, reduction cost, and the shim pointer.
 pub struct BifEntry {
-    /// The Erlang module (`"logger"` or `"error_logger"`).
+    /// The Erlang module.
     pub module: &'static str,
     /// The function name.
     pub function: &'static str,
@@ -61,558 +51,130 @@ pub struct BifEntry {
 // Per-arity shims
 // ---------------------------------------------------------------------------
 
-macro_rules! shim0 {
-    ($name:ident, $inner:path) => {
-        fn $name(args: &[Term]) -> Result<Term, Exception> {
-            debug_assert_eq!(args.len(), 0);
-            $inner()
-        }
-    };
-}
-macro_rules! shim1 {
-    ($name:ident, $inner:path) => {
-        fn $name(args: &[Term]) -> Result<Term, Exception> {
-            debug_assert_eq!(args.len(), 1);
-            $inner(args[0].clone())
-        }
-    };
-}
-macro_rules! shim2 {
-    ($name:ident, $inner:path) => {
-        fn $name(args: &[Term]) -> Result<Term, Exception> {
-            debug_assert_eq!(args.len(), 2);
-            $inner(args[0].clone(), args[1].clone())
-        }
-    };
-}
-macro_rules! shim3 {
-    ($name:ident, $inner:path) => {
-        fn $name(args: &[Term]) -> Result<Term, Exception> {
-            debug_assert_eq!(args.len(), 3);
-            $inner(args[0].clone(), args[1].clone(), args[2].clone())
-        }
-    };
-}
-macro_rules! shim4 {
-    ($name:ident, $inner:path) => {
-        fn $name(args: &[Term]) -> Result<Term, Exception> {
-            debug_assert_eq!(args.len(), 4);
-            $inner(
-                args[0].clone(),
-                args[1].clone(),
-                args[2].clone(),
-                args[3].clone(),
-            )
-        }
-    };
-}
-macro_rules! shim5 {
-    ($name:ident, $inner:path) => {
-        fn $name(args: &[Term]) -> Result<Term, Exception> {
-            debug_assert_eq!(args.len(), 5);
-            $inner(
-                args[0].clone(),
-                args[1].clone(),
-                args[2].clone(),
-                args[3].clone(),
-                args[4].clone(),
-            )
-        }
-    };
+fn shim_emit_log_event_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_dream_internal_emit_log_event_1_inner(args[0].clone())
 }
 
-// logger:allow / macro_log / log
-shim2!(shim_allow_2, bif_logger_allow_2_inner);
-shim3!(shim_macro_log_3, bif_logger_macro_log_3_inner);
-shim4!(shim_macro_log_4, bif_logger_macro_log_4_inner);
-shim5!(shim_macro_log_5, bif_logger_macro_log_5_inner);
-shim2!(shim_log_2, bif_logger_log_2_inner);
-shim3!(shim_log_3, bif_logger_log_3_inner);
-shim4!(shim_log_4, bif_logger_log_4_inner);
+fn shim_el_get_format_depth_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    bif_error_logger_get_format_depth_0_inner()
+}
 
-// logger level entry points (/1,/2,/3 each)
-shim1!(shim_emergency_1, bif_logger_emergency_1_inner);
-shim2!(shim_emergency_2, bif_logger_emergency_2_inner);
-shim3!(shim_emergency_3, bif_logger_emergency_3_inner);
-shim1!(shim_alert_1, bif_logger_alert_1_inner);
-shim2!(shim_alert_2, bif_logger_alert_2_inner);
-shim3!(shim_alert_3, bif_logger_alert_3_inner);
-shim1!(shim_critical_1, bif_logger_critical_1_inner);
-shim2!(shim_critical_2, bif_logger_critical_2_inner);
-shim3!(shim_critical_3, bif_logger_critical_3_inner);
-shim1!(shim_error_1, bif_logger_error_1_inner);
-shim2!(shim_error_2, bif_logger_error_2_inner);
-shim3!(shim_error_3, bif_logger_error_3_inner);
-shim1!(shim_warning_1, bif_logger_warning_1_inner);
-shim2!(shim_warning_2, bif_logger_warning_2_inner);
-shim3!(shim_warning_3, bif_logger_warning_3_inner);
-shim1!(shim_notice_1, bif_logger_notice_1_inner);
-shim2!(shim_notice_2, bif_logger_notice_2_inner);
-shim3!(shim_notice_3, bif_logger_notice_3_inner);
-shim1!(shim_info_1, bif_logger_info_1_inner);
-shim2!(shim_info_2, bif_logger_info_2_inner);
-shim3!(shim_info_3, bif_logger_info_3_inner);
-shim1!(shim_debug_1, bif_logger_debug_1_inner);
-shim2!(shim_debug_2, bif_logger_debug_2_inner);
-shim3!(shim_debug_3, bif_logger_debug_3_inner);
+fn shim_el_limit_term_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_error_logger_limit_term_1_inner(args[0].clone())
+}
 
-// logger config + metadata + format_report
-shim2!(shim_set_module_level_2, bif_logger_set_module_level_2_inner);
-shim1!(
-    shim_set_process_metadata_1,
-    bif_logger_set_process_metadata_1_inner
-);
-shim0!(
-    shim_get_process_metadata_0,
-    bif_logger_get_process_metadata_0_inner
-);
-shim1!(
-    shim_update_process_metadata_1,
-    bif_logger_update_process_metadata_1_inner
-);
-shim0!(
-    shim_unset_process_metadata_0,
-    bif_logger_unset_process_metadata_0_inner
-);
-shim1!(shim_format_report_1, bif_logger_format_report_1_inner);
+fn shim_el_error_report_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_error_logger_error_report_1_inner(args[0].clone())
+}
 
-// logger config + handler MFAs (Elixir Logger.App boot path)
-shim0!(
-    shim_get_primary_config_0,
-    bif_logger_get_primary_config_0_inner
-);
-shim0!(shim_get_config_0, bif_logger_get_config_0_inner);
-shim2!(
-    shim_set_primary_config_2,
-    bif_logger_set_primary_config_2_inner
-);
-shim1!(
-    shim_set_primary_config_1,
-    bif_logger_set_primary_config_1_inner
-);
-shim1!(
-    shim_update_primary_config_1,
-    bif_logger_update_primary_config_1_inner
-);
-shim2!(
-    shim_add_primary_filter_2,
-    bif_logger_add_primary_filter_2_inner
-);
-shim1!(
-    shim_remove_primary_filter_1,
-    bif_logger_remove_primary_filter_1_inner
-);
-shim1!(
-    shim_logger_formatter_check_config_1,
-    bif_logger_formatter_check_config_1_inner
-);
-shim3!(shim_add_handler_3, bif_logger_add_handler_3_inner);
-shim1!(shim_remove_handler_1, bif_logger_remove_handler_1_inner);
-shim1!(
-    shim_get_handler_config_1,
-    bif_logger_get_handler_config_1_inner
-);
-shim2!(
-    shim_set_application_level_2,
-    bif_logger_set_application_level_2_inner
-);
+fn shim_el_error_report_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_logger_error_report_2_inner(args[0].clone(), args[1].clone())
+}
 
-// error_logger:* shims
-shim1!(
-    shim_el_error_report_1,
-    bif_error_logger_error_report_1_inner
-);
-shim2!(
-    shim_el_error_report_2,
-    bif_error_logger_error_report_2_inner
-);
-shim1!(
-    shim_el_warning_report_1,
-    bif_error_logger_warning_report_1_inner
-);
-shim2!(
-    shim_el_warning_report_2,
-    bif_error_logger_warning_report_2_inner
-);
-shim1!(shim_el_info_report_1, bif_error_logger_info_report_1_inner);
-shim2!(shim_el_info_report_2, bif_error_logger_info_report_2_inner);
-shim1!(shim_el_error_msg_1, bif_error_logger_error_msg_1_inner);
-shim2!(shim_el_error_msg_2, bif_error_logger_error_msg_2_inner);
-shim2!(shim_el_format_2, bif_error_logger_format_2_inner);
-shim1!(shim_el_warning_msg_1, bif_error_logger_warning_msg_1_inner);
-shim2!(shim_el_warning_msg_2, bif_error_logger_warning_msg_2_inner);
-shim1!(shim_el_info_msg_1, bif_error_logger_info_msg_1_inner);
-shim2!(shim_el_info_msg_2, bif_error_logger_info_msg_2_inner);
-shim0!(
-    shim_el_get_format_depth_0,
-    bif_error_logger_get_format_depth_0_inner
-);
-shim1!(
-    shim_el_add_report_handler_1,
-    bif_error_logger_add_report_handler_1_inner
-);
-shim2!(
-    shim_el_add_report_handler_2,
-    bif_error_logger_add_report_handler_2_inner
-);
+fn shim_el_warning_report_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_error_logger_warning_report_1_inner(args[0].clone())
+}
+
+fn shim_el_warning_report_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_logger_warning_report_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_el_info_report_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_error_logger_info_report_1_inner(args[0].clone())
+}
+
+fn shim_el_info_report_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_logger_info_report_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_el_error_msg_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_error_logger_error_msg_1_inner(args[0].clone())
+}
+
+fn shim_el_error_msg_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_logger_error_msg_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_el_format_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_logger_format_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_el_warning_msg_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_error_logger_warning_msg_1_inner(args[0].clone())
+}
+
+fn shim_el_warning_msg_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_logger_warning_msg_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_el_info_msg_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_error_logger_info_msg_1_inner(args[0].clone())
+}
+
+fn shim_el_info_msg_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_logger_info_msg_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_el_add_report_handler_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_error_logger_add_report_handler_1_inner(args[0].clone())
+}
+
+fn shim_el_add_report_handler_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_error_logger_add_report_handler_2_inner(args[0].clone(), args[1].clone())
+}
 
 // ---------------------------------------------------------------------------
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The `logger:*` + `error_logger:*` BIF registry.
+/// The `dreamvm-logging` BIF registry.
 ///
-/// Aggregated by `dreamvm::build_bif_table`. Replaces the v0.4 no-op stubs that
-/// lived in `dreamvm-bif-erlang::logger_stub` (which is removed in B3).
+/// Aggregated by `dreamvm::build_bif_table`. See module docs for the full
+/// rationale (option (a)): all `logger:*` chain-bypassing BIFs are removed;
+/// `error_logger:*` SASL shims remain.
 pub static BIF_REGISTRY: &[BifEntry] = &[
-    // --- logger: gate + macro_log + log ---
+    // --- dream_internal:emit_log_event/1 ---
     BifEntry {
-        module: "logger",
-        function: "allow",
-        arity: 2,
-        cost: 1,
-        func: shim_allow_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "macro_log",
-        arity: 3,
-        cost: 1,
-        func: shim_macro_log_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "macro_log",
-        arity: 4,
-        cost: 1,
-        func: shim_macro_log_4,
-    },
-    BifEntry {
-        module: "logger",
-        function: "macro_log",
-        arity: 5,
-        cost: 1,
-        func: shim_macro_log_5,
-    },
-    BifEntry {
-        module: "logger",
-        function: "log",
-        arity: 2,
-        cost: 1,
-        func: shim_log_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "log",
-        arity: 3,
-        cost: 1,
-        func: shim_log_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "log",
-        arity: 4,
-        cost: 1,
-        func: shim_log_4,
-    },
-    // --- logger: the 8 level entry points (/1,/2,/3) ---
-    BifEntry {
-        module: "logger",
-        function: "emergency",
-        arity: 1,
-        cost: 1,
-        func: shim_emergency_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "emergency",
-        arity: 2,
-        cost: 1,
-        func: shim_emergency_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "emergency",
-        arity: 3,
-        cost: 1,
-        func: shim_emergency_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "alert",
-        arity: 1,
-        cost: 1,
-        func: shim_alert_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "alert",
-        arity: 2,
-        cost: 1,
-        func: shim_alert_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "alert",
-        arity: 3,
-        cost: 1,
-        func: shim_alert_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "critical",
-        arity: 1,
-        cost: 1,
-        func: shim_critical_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "critical",
-        arity: 2,
-        cost: 1,
-        func: shim_critical_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "critical",
-        arity: 3,
-        cost: 1,
-        func: shim_critical_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "error",
-        arity: 1,
-        cost: 1,
-        func: shim_error_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "error",
-        arity: 2,
-        cost: 1,
-        func: shim_error_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "error",
-        arity: 3,
-        cost: 1,
-        func: shim_error_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "warning",
-        arity: 1,
-        cost: 1,
-        func: shim_warning_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "warning",
-        arity: 2,
-        cost: 1,
-        func: shim_warning_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "warning",
-        arity: 3,
-        cost: 1,
-        func: shim_warning_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "notice",
-        arity: 1,
-        cost: 1,
-        func: shim_notice_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "notice",
-        arity: 2,
-        cost: 1,
-        func: shim_notice_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "notice",
-        arity: 3,
-        cost: 1,
-        func: shim_notice_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "info",
-        arity: 1,
-        cost: 1,
-        func: shim_info_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "info",
-        arity: 2,
-        cost: 1,
-        func: shim_info_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "info",
-        arity: 3,
-        cost: 1,
-        func: shim_info_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "debug",
-        arity: 1,
-        cost: 1,
-        func: shim_debug_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "debug",
-        arity: 2,
-        cost: 1,
-        func: shim_debug_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "debug",
-        arity: 3,
-        cost: 1,
-        func: shim_debug_3,
-    },
-    // --- logger: config + metadata + format_report ---
-    BifEntry {
-        module: "logger",
-        function: "set_module_level",
-        arity: 2,
-        cost: 1,
-        func: shim_set_module_level_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "set_process_metadata",
-        arity: 1,
-        cost: 1,
-        func: shim_set_process_metadata_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "get_process_metadata",
-        arity: 0,
-        cost: 1,
-        func: shim_get_process_metadata_0,
-    },
-    BifEntry {
-        module: "logger",
-        function: "update_process_metadata",
-        arity: 1,
-        cost: 1,
-        func: shim_update_process_metadata_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "unset_process_metadata",
-        arity: 0,
-        cost: 1,
-        func: shim_unset_process_metadata_0,
-    },
-    BifEntry {
-        module: "logger",
-        function: "format_report",
+        module: "dream_internal",
+        function: "emit_log_event",
         arity: 1,
         cost: 2,
-        func: shim_format_report_1,
+        func: shim_emit_log_event_1,
     },
-    // --- logger: config + handler MFAs (Elixir Logger.App boot path) ---
+    // --- error_logger: pure accessors ---
     BifEntry {
-        module: "logger",
-        function: "get_primary_config",
+        module: "error_logger",
+        function: "get_format_depth",
         arity: 0,
         cost: 1,
-        func: shim_get_primary_config_0,
+        func: shim_el_get_format_depth_0,
     },
     BifEntry {
-        module: "logger",
-        function: "get_config",
-        arity: 0,
-        cost: 2,
-        func: shim_get_config_0,
-    },
-    BifEntry {
-        module: "logger",
-        function: "set_primary_config",
-        arity: 2,
-        cost: 1,
-        func: shim_set_primary_config_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "set_primary_config",
+        module: "error_logger",
+        function: "limit_term",
         arity: 1,
         cost: 1,
-        func: shim_set_primary_config_1,
+        func: shim_el_limit_term_1,
     },
-    BifEntry {
-        module: "logger",
-        function: "update_primary_config",
-        arity: 1,
-        cost: 1,
-        func: shim_update_primary_config_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "add_primary_filter",
-        arity: 2,
-        cost: 1,
-        func: shim_add_primary_filter_2,
-    },
-    BifEntry {
-        module: "logger",
-        function: "remove_primary_filter",
-        arity: 1,
-        cost: 1,
-        func: shim_remove_primary_filter_1,
-    },
-    BifEntry {
-        module: "logger_formatter",
-        function: "check_config",
-        arity: 1,
-        cost: 1,
-        func: shim_logger_formatter_check_config_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "add_handler",
-        arity: 3,
-        cost: 2,
-        func: shim_add_handler_3,
-    },
-    BifEntry {
-        module: "logger",
-        function: "remove_handler",
-        arity: 1,
-        cost: 1,
-        func: shim_remove_handler_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "get_handler_config",
-        arity: 1,
-        cost: 1,
-        func: shim_get_handler_config_1,
-    },
-    BifEntry {
-        module: "logger",
-        function: "set_application_level",
-        arity: 2,
-        cost: 1,
-        func: shim_set_application_level_2,
-    },
-    // --- error_logger: legacy report/msg shims ---
+    // --- error_logger: SASL report/msg shims ---
     BifEntry {
         module: "error_logger",
         function: "error_report",
@@ -706,13 +268,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     BifEntry {
         module: "error_logger",
-        function: "get_format_depth",
-        arity: 0,
-        cost: 1,
-        func: shim_el_get_format_depth_0,
-    },
-    BifEntry {
-        module: "error_logger",
         function: "add_report_handler",
         arity: 1,
         cost: 2,
@@ -732,10 +287,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_modules_are_logger_or_error_logger() {
+    fn registry_modules_are_expected() {
         for e in BIF_REGISTRY {
             assert!(
-                matches!(e.module, "logger" | "error_logger" | "logger_formatter"),
+                matches!(e.module, "dream_internal" | "error_logger"),
                 "unexpected module {}:{}/{}",
                 e.module,
                 e.function,
@@ -759,26 +314,12 @@ mod tests {
     }
 
     #[test]
-    fn registry_has_the_8_levels_at_arities_1_2_3() {
-        let levels = [
-            "emergency",
-            "alert",
-            "critical",
-            "error",
-            "warning",
-            "notice",
-            "info",
-            "debug",
-        ];
-        for lvl in levels {
-            for arity in 1..=3 {
-                assert!(
-                    BIF_REGISTRY
-                        .iter()
-                        .any(|e| e.module == "logger" && e.function == lvl && e.arity == arity),
-                    "missing logger:{lvl}/{arity}"
-                );
-            }
-        }
+    fn emit_log_event_is_registered() {
+        assert!(
+            BIF_REGISTRY.iter().any(|e| e.module == "dream_internal"
+                && e.function == "emit_log_event"
+                && e.arity == 1),
+            "dream_internal:emit_log_event/1 must be in the registry"
+        );
     }
 }

@@ -34,6 +34,10 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # also drive the real `gen_tcp:*` BIFs through these crates.
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
+# `dream_log_handler.beam` is preloaded into every Scheduler so the OTP logger
+# handler is available as soon as `logger_server` starts. Same layer (7);
+# same-layer DAG, no cycle (dreamvm-logging does not depend on dreamvm-sched).
+dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-timer = { path = "../dreamvm-timer" }
 # Phase 2 OTP-path boot executor: converts ETF args from .boot apply/kernelProcess
 # directives into DREAM Terms before spawning. Optional -- the pure-Rust

@@ -89,30 +89,11 @@ scope-doc updates.
   fun via apply_fun -- but apply_fun park is the same gap).
   Most BEAM-faithful: drop intercepts + land trap+resume.
 
-- **`logger:macro_log/{3,4,5}` short-circuit the OTP handler
-  chain.** DREAM's BIFs emit to `backend::emit` and return ok;
-  Phoenix's `LoggerJSON.Formatters.Basic`, Elixir's
-  `:logger_std_h`, etc. silently never fire. **Decision: option
-  (a)** -- drop the native macro_log/log/allow/etc. BIFs and let
-  `logger.beam` run. Aligns with the BEAM-compat principle: real
-  user-installed handlers must fire. (c) (replicate the OTP
-  handler chain inside the native BIF) ends up rebuilding the
-  same machinery in Rust and still loses the BEAM-faithful
-  guarantee on any handler shape we don't anticipate.
-  **Implementation chunk:** drop the ~15 `logger:*` BIF
-  registrations from `dreamvm-logging::bifs`; verify
-  `logger.beam` autoload populates the surface (Phase 4 already
-  proves `:logger` boots, so the substrate is there); install a
-  DREAM-side handler via `logger:add_handler/4` that forwards
-  events into `backend::emit` so the ring buffer + crashdump
-  still get events; update `dreamvm-logging`'s scope doc to
-  reflect "DREAM is a handler, not the BIF backend"; add a
-  Phase 4 follow-up assertion that a user-installed handler
-  fires on `Logger.info("...")`. Pre-investigation done in the
-  prior session (the macro_log spike at commit `1c52e2f` was
-  reverted for an unrelated autoload bug in `build_gen_server_vm`
-  that has since been fixed); the substrate gap that blocked
-  the spike no longer exists.
+- **`logger:macro_log/{3,4,5}` short-circuit -- CLOSED.** Option
+  (a) landed: native `logger:*` chain-bypassing BIFs dropped,
+  `logger.beam` drives the full handler chain, `dream_log_handler`
+  installed at daemon/test startup. Phase 4 follow-up test
+  `phase4_user_handler_fires_on_log_call` green.
 
 - **`maps:fold/3` HO intercept is `apply_fun`-bound -- removal
   blocked on the substrate fix.** `erts_internal:map_next/3` is

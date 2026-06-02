@@ -47,6 +47,7 @@ mod cmp;
 mod counters;
 mod dispatch;
 mod exc;
+pub mod export_registry;
 pub(crate) mod io_format;
 mod math_mod;
 mod numeric;

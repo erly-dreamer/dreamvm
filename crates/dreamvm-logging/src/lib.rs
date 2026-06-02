@@ -2,26 +2,47 @@
 //!
 //! ## What this crate is
 //!
-//! Replaces the no-op `:logger`/`error_logger` stubs with a working `:logger`
-//! handler chain that bridges OTP log events to the host's `tracing`
-//! ecosystem, keeps a bounded in-memory ring buffer of recent events, and
-//! wires the `error_logger`/SASL report path that OTP behaviours emit on
-//! crash. The CBOR crashdump writer is a later v0.5 chunk (Z2), not scoped
-//! here -- it reads the ring buffer this crate exposes.
+//! The `:logger`/`error_logger` backend for DREAM. Provides the ring buffer,
+//! the `tracing` bridge, the crashdump writer/reader, and the DREAM-side OTP
+//! logger handler (`dream_log_handler`) that pipes events into the ring.
 //!
-//! ## Shape (B3)
+//! ## DREAM is a handler, not the BIF backend (option a)
+//!
+//! Previous versions of this crate implemented `:logger` / `error_logger`
+//! as native DREAM BIFs that short-circuited OTP's handler chain. That meant
+//! user-installed handlers (Phoenix's `LoggerJSON.Formatters.Basic`, Elixir's
+//! `:logger_std_h`, etc.) silently never fired.
+//!
+//! The fix (option (a) per `docs/process/backlog.md`): drop all `logger:*` /
+//! `error_logger:*` BIF intercepts and let OTP's `logger.beam` /
+//! `error_logger.beam` drive the handler chain. DREAM installs itself as a
+//! handler (`dream_ring_buffer`, module `dream_log_handler`) so the ring buffer
+//! + crashdump path still receive every event.
+//!
+//! The only BIF that remains in this crate is
+//! `dream_internal:emit_log_event/1`, called by `dream_log_handler:log/2`
+//! (the OTP handler callback). See [`bifs`] for the implementation.
+//!
+//! ## Handler installation
+//!
+//! `dream_log_handler.beam` is embedded in this crate as
+//! [`DREAM_LOG_HANDLER_BEAM`] and preloaded into every `Scheduler` instance
+//! (via `dreamvm-sched`). The boot script installs it via
+//! `logger:add_handler(dream_ring_buffer, dream_log_handler, #{})` after
+//! `logger_server` starts and before `ensure_all_started(kernel)`.
+//!
+//! ## Shape
 //!
 //! - [`level`] -- the eight OTP levels, their severity ints, and the 8 -> 5
 //!   `tracing` map (`docs/crates/dreamvm-logging.md`).
 //! - [`event`] -- the rendered log-event model and `Term` -> event extraction.
 //! - [`ring`] -- the bounded in-memory ring buffer (read via
 //!   [`backend::recent_events`]).
-//! - [`backend`] -- the process-global singleton: level config, the `allow/2`
-//!   hot-gate, the ring buffer, and the `tracing` bridge. The default handler
-//!   is a direct callback on the emitting thread (resolving the scope-doc
-//!   open question; see [`backend`]).
-//! - [`handler`] -- the additional-handler registry (the `gen_event` /
-//!   `logger:add_handler` fan-out for user-added handlers).
+//! - [`backend`] -- the process-global singleton: level config, the ring buffer,
+//!   and the `tracing` bridge. The default handler is a direct callback on the
+//!   emitting thread (see [`backend`]).
+//! - [`handler`] -- the additional-handler registry (the Rust `LogHandler` trait
+//!   fan-out for handlers added via the Rust API).
 //! - [`subscriber`] -- `tracing-subscriber` init (text/JSON, `DREAM_LOG` >
 //!   `RUST_LOG` > default env filter). Idempotent.
 //! - [`report`] -- `error_logger` / SASL report shaping (titles + levels).
@@ -32,14 +53,8 @@
 //!   mirrors OTP's `erl_crash.dump` section set; the one section reachable from
 //!   this crate today is the ring buffer (see the module docs for what is
 //!   captured vs deferred).
-//! - [`bifs`] / [`dispatch`] -- the native `logger:*` / `error_logger:*` BIF
-//!   surface and its registry, aggregated by `dreamvm::build_bif_table`.
-//!
-//! ## `:logger` is native BIFs, not a loaded module
-//!
-//! See [`bifs`] for the rationale: DREAM already owns the filter, config, and
-//! dispatch the OTP `logger` module graph exists to provide, so the surface is
-//! implemented as native DREAM BIFs whose observable behaviour matches OTP.
+//! - [`bifs`] / [`dispatch`] -- the `dream_internal:emit_log_event/1` BIF and
+//!   its registry, aggregated by `dreamvm::build_bif_table`.
 //!
 //! ## Ring-buffer capacity / `VmConfig`
 //!
@@ -77,3 +92,14 @@ pub use level::{Level, Threshold};
 
 pub mod subscriber;
 pub use subscriber::{Format, init};
+
+/// The DREAM OTP logger handler module (`dream_log_handler.beam`), embedded
+/// at build time.
+///
+/// Registered via `logger:add_handler(dream_ring_buffer, dream_log_handler, #{})`
+/// at startup. Its `log/2` callback calls `dream_internal:emit_log_event/1`
+/// to forward events into the ring buffer + `tracing` bridge.
+///
+/// Source: `crates/dreamvm-logging/sources/dream_log_handler.erl`.
+/// Compiled by `cargo xtask gen-fixtures` against the mise-pinned OTP.
+pub const DREAM_LOG_HANDLER_BEAM: &[u8] = include_bytes!("../fixtures/dream_log_handler.beam");

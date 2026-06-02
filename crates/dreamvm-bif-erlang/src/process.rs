@@ -2094,7 +2094,19 @@ fn bif_function_exported(
         return Ok(cached_atom!("true"));
     }
 
-    // Not a known builtin; code-server lookup deferred to B2.
+    // Check the loaded-module export registry. Populated by
+    // `dreamvm-sched::Scheduler` when modules are loaded via the code server.
+    // This covers the OTP case where `erlang:function_exported/3` is called
+    // after a module has been autoloaded (e.g. `logger_server` checking
+    // `erlang:function_exported(logger_std_h, log, 2)` after the module's
+    // `adding_handler/1` ran successfully).
+    let mod_str = module_name.atom().as_str();
+    let fun_str = function_name.atom().as_str();
+    if crate::export_registry::is_exported(mod_str, fun_str, arity) {
+        return Ok(cached_atom!("true"));
+    }
+
+    // Not a known builtin or loaded module; code-server full lookup deferred.
     Ok(cached_atom!("false"))
 }
 

@@ -193,10 +193,10 @@ Surface when a phase reaches them. Full detail in `backlog.md`
 - `bs_get_integer2` Unaligned deferral on sub-byte boundaries.
 - `telemetry:*` no-op intercepts -- Phoenix handlers silently never
   fire. Blocked on `apply_fun` trap+resume.
-- `logger:macro_log` short-circuit -- Phoenix's `LoggerJSON` /
-  `:logger_std_h` silently never fire. Design decision recorded
-  (option (a) -- drop native BIFs, let `logger.beam` run);
-  implementation chunk pending.
+- `logger:macro_log` short-circuit -- **FIXED** (option (a) landed):
+  native `logger:*` chain-bypassing BIFs dropped, `logger.beam` runs
+  the full handler chain, `dream_log_handler` registered at startup.
+  Phoenix's `LoggerJSON` / `:logger_std_h` can now fire.
 - `maps:fold/3` user-module bypass -- intercept stays in place
   until `apply_fun` trap+resume lands (per profile finding;
   not a reduction-budget gap).

@@ -4708,10 +4708,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arity,
                 DispatchOutcome::Undef,
             );
+            let _ = args_or_arity;
+            // OTP `build_stacktrace` uses the actual args list for the top undef
+            // frame (not the integer arity). Build it from x_regs[0..arity] so
+            // OTP patterns like `{error, undef, [{Mod, check_config, [Config], _}|_]}`
+            // (in `logger_server:check_formatter`) match correctly.
             let exc = Exception::undef_with_mfa_no_interner(
                 Term(Repr::Atom(target_module.clone())),
                 Term(Repr::Atom(function_atom.clone())),
-                args_or_arity,
+                self.args_list_for_undef(arity),
             );
             return Err(InterpError::Exception(exc));
         }
@@ -4727,6 +4732,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             module: target_module,
             resume_ip: self.process.ip,
         })
+    }
+
+    /// Build an OTP-faithful args list term from `x_regs[0..arity]`.
+    ///
+    /// OTP's `build_stacktrace` uses the actual args list (not the integer arity)
+    /// for the TOP FRAME of an undef exception (`EXF_ARGLIST` flag). This is what
+    /// OTP pattern-matches on in e.g. `logger_server.erl::check_formatter`:
+    ///   `{error, undef, [{Mod, check_config, [Config], _}|_]}`
+    /// The list `[Config]` is the single argument, not the integer `1`.
+    fn args_list_for_undef(&self, arity: u32) -> Term {
+        let mut list = Term(Repr::Nil);
+        for i in (0..arity as usize).rev() {
+            let arg = self
+                .process
+                .x_regs
+                .get(i)
+                .cloned()
+                .unwrap_or(Term(Repr::Nil));
+            list = Term(Repr::Cons(Box::new((arg, list))));
+        }
+        list
     }
 
     /// Commit a float-arithmetic result to `dst`, raising `badarith` if not finite.
@@ -6315,7 +6341,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     Exception::undef_with_mfa_no_interner(
                                         Term(Repr::Atom(target_module)),
                                         Term(Repr::Atom(target_function)),
-                                        Term(Repr::Int(dest_arity as i64)),
+                                        self.args_list_for_undef(dest_arity),
                                     ),
                                 ));
                             }
@@ -7381,7 +7407,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     Exception::undef_with_mfa_no_interner(
                                         Term(Repr::Atom(target_module)),
                                         Term(Repr::Atom(target_function)),
-                                        Term(Repr::Int(dest_arity as i64)),
+                                        self.args_list_for_undef(dest_arity),
                                     ),
                                 ));
                             }
@@ -7458,7 +7484,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Exception::undef_with_mfa_no_interner(
                                     Term(Repr::Atom(target_module)),
                                     Term(Repr::Atom(target_function)),
-                                    Term(Repr::Int(dest_arity as i64)),
+                                    self.args_list_for_undef(dest_arity),
                                 ),
                             ));
                         }
@@ -9648,11 +9674,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             *arity,
                             DispatchOutcome::Undef,
                         );
+                        // Use the actual args list (not integer arity) for the
+                        // synthetic undef top frame, matching OTP's `build_stacktrace`
+                        // behaviour for the top frame (OTP: `EXF_ARGLIST` flag).
+                        let args_term = {
+                            let mut list = Term(Repr::Nil);
+                            for arg in args.iter().rev() {
+                                list = Term(Repr::Cons(Box::new((arg.clone(), list))));
+                            }
+                            list
+                        };
                         return Err(InterpError::Exception(
                             dreamvm_error::Exception::undef_with_mfa_no_interner(
                                 Term(Repr::Atom(mod_idx.clone())),
                                 Term(Repr::Atom(fun_idx.clone())),
-                                Term(Repr::Int(*arity as i64)),
+                                args_term,
                             ),
                         ));
                     }
@@ -9680,7 +9716,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dreamvm_error::Exception::undef_with_mfa_no_interner(
                         Term(Repr::Atom(mod_idx.clone())),
                         Term(Repr::Atom(fun_idx.clone())),
-                        Term(Repr::Int(*arity as i64)),
+                        {
+                            let mut list = Term(Repr::Nil);
+                            for arg in args.iter().rev() {
+                                list = Term(Repr::Cons(Box::new((arg.clone(), list))));
+                            }
+                            list
+                        },
                     ),
                 ));
             }

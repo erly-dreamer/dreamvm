@@ -173,11 +173,13 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- logger:* and error_logger:* (v0.5 B3) ---
-    // The real logger backend. Replaces the v0.4 no-op `logger_stub` that used
-    // to live in `dreamvm-bif-erlang`: `allow/2` is now a real level gate, the
-    // level/log/macro_log entries emit into the ring buffer + tracing bridge,
-    // and the `error_logger`/SASL report shims route through the same path.
+    // --- dreamvm-logging BIF registry (option-a refactor) ---
+    // All `logger:*` chain-bypassing BIFs removed. OTP's `logger.beam` drives
+    // the handler chain. `dream_internal:emit_log_event/1` bridges events from
+    // `dream_log_handler:log/2` into the ring buffer + tracing bridge.
+    // `error_logger:*` SASL shims remain for legacy OTP behaviour crash reports.
+    // `Scheduler::init_otp_logger_ets` ensures the logger ETS table exists when
+    // `logger.beam`'s `log_allowed` runs without a live `logger_server`.
     table.extend(dreamvm_logging::BIF_REGISTRY.iter().map(|e| {
         (
             e.module,
@@ -561,6 +563,14 @@ impl Vm {
         for (_, dream_mod) in self.modules.by_name.values() {
             sched.register_module(std::sync::Arc::new(dream_mod.clone()));
         }
+
+        // Initialize the OTP `logger` ETS table when `logger.beam` is loaded
+        // but `logger_server` hasn't been started as a gen_server process.
+        // This allows `proc_lib:crash_report` -> `logger:macro_log/4` ->
+        // `logger.beam::log_allowed` -> `logger_config:get(Tid, primary)` to
+        // succeed without a running `logger_server`. The initialisation is a
+        // no-op when the table already exists (e.g., the full OTP boot path).
+        sched.init_otp_logger_ets();
 
         let entry_pid = sched.spawn(
             dream_module.clone(),
@@ -1667,14 +1677,17 @@ mod tests {
             .expect("otp/logger.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("logger_config").unwrap())
             .expect("otp/logger_config.beam must load");
-        // proc_lib:crash_report calls error_logger:limit_term/1 during
-        // supervisor restart storms. The macro_log intercepts currently
-        // short-circuit the path that reaches it, but preloading
-        // error_logger here makes the test VM equivalent to a real
-        // production VM with a code path (where error_logger.beam is
-        // autoloaded on first dispatch) -- so the future macro_log
-        // option-(a) work (drop intercepts; let the OTP handler chain
-        // run) won't regress these tests for VM-setup reasons.
+        // The logger dispatch chain (option-a): logger.beam -> logger_backend.beam
+        // -> logger_filters.beam (for filter funs). These are autoloaded from the
+        // code path in production; pre-load them here since the test VM has no code
+        // path configured. error_logger.beam provides the legacy SASL report path.
+        // `Vm::run_scheduled` calls `Scheduler::init_otp_logger_ets` to seed the
+        // logger ETS table so `logger_config:get(Tid, primary)` succeeds even
+        // without a live `logger_server` gen_server process.
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("logger_backend").unwrap())
+            .expect("otp/logger_backend.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("logger_filters").unwrap())
+            .expect("otp/logger_filters.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("error_logger").unwrap())
             .expect("otp/error_logger.beam must load");
 

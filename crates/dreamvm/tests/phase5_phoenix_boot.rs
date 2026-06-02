@@ -118,12 +118,41 @@ fn phase5_application_ensure_all_started_phoenix() {
     }
 
     let script = make_script(vec![
+        // 1. Start logger_server.
         BootInstruction::KernelProcess(KernelProcessEntry {
             name: atom("logger"),
             module: atom("logger_server"),
             function: atom("start_link"),
             args: vec![],
         }),
+        // 2. Suppress OTP's default logger_std_h handler to avoid logger_olp startup.
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("application"),
+            function: atom("set_env"),
+            args: vec![
+                erly_etf::Term::Atom(atom("kernel")),
+                erly_etf::Term::Atom(atom("logger")),
+                erly_etf::Term::List {
+                    elements: vec![erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(atom("handler")),
+                        erly_etf::Term::Atom(atom("default")),
+                        erly_etf::Term::Atom(atom("undefined")),
+                    ])],
+                    tail: Box::new(erly_etf::Term::Nil),
+                },
+            ],
+        }),
+        // 3. Install DREAM's ring-buffer handler.
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("logger"),
+            function: atom("add_handler"),
+            args: vec![
+                erly_etf::Term::Atom(atom("dream_ring_buffer")),
+                erly_etf::Term::Atom(atom("dream_log_handler")),
+                erly_etf::Term::Map(vec![]),
+            ],
+        }),
+        // 4. Boot kernel, elixir, logger, then the acceptance app.
         BootInstruction::Apply(ApplyEntry {
             module: atom("application"),
             function: atom("ensure_all_started"),

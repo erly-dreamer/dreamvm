@@ -1,41 +1,47 @@
 # dreamvm-logging
 
 Status: ready
-Milestone: v0.5 (B3)
+Milestone: v0.5 (B3 + option-a logger refactor)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
-DREAM's real logging backend. It replaces the no-op stubs currently in
-`dreamvm-bif-erlang/src/logger_stub.rs` (which accept `:logger` /
-`error_logger` calls and silently discard them) with a working `:logger`
-handler chain that bridges to the host's `tracing` ecosystem, keeps a bounded
-in-memory ring buffer of recent log events, and wires the `error_logger` /
-SASL report path that OTP behaviours emit on crash.
+DREAM's structured-logging backend. It provides:
+- the `dream_log_handler` OTP logger handler module (BEAM + Rust native emit BIF)
+- the in-memory ring buffer of recent events
+- the `tracing` bridge
+- the CBOR crashdump writer/reader
 
-Phoenix and the OTP behaviours it builds on log heavily: `gen_server`/
-`supervisor` emit crash and progress reports through `error_logger`/`logger`,
-and Phoenix's own `Phoenix.Logger` and `:telemetry`-backed logging go through
-`:logger`. With the current stubs those reports vanish, which makes a failing
-acceptance run undebuggable. This crate makes them real.
+### Design background: DREAM is a handler, not the BIF backend (option a)
 
-### Design background
+Previous versions implemented the `:logger` / `error_logger` surface as native
+DREAM BIFs that short-circuited OTP's handler chain. That meant user-installed
+handlers (Phoenix's `LoggerJSON.Formatters.Basic`, Elixir's `:logger_std_h`,
+etc.) silently never fired.
 
-OTP's `:logger` (`lib/kernel/src/logger.erl`) is the modern logging API; it
-dispatches a log event (a map with `level`, `msg`, `meta`) through a set of
-handlers, each with a level filter and a formatter. `error_logger`
-(`lib/kernel/src/error_logger.erl`) is the legacy API kept as a thin
-compatibility shim over `:logger`; SASL crash/supervisor/progress reports flow
-through it. OTP's eight levels are `emergency`, `alert`, `critical`, `error`,
-`warning`, `notice`, `info`, `debug` (`logger.erl` -- the syslog severity set).
+Option (a) fix: drop all `logger:*` / `error_logger:*` BIF intercepts and let
+OTP's `logger.beam` / `error_logger.beam` drive the handler chain. DREAM
+installs itself as a handler (`dream_ring_buffer`, module `dream_log_handler`)
+at startup so the ring buffer + tracing bridge still receive every event.
 
-DREAM does not reimplement a logging framework: it maps `:logger` events onto
-the Rust `tracing` ecosystem (DREAM is a Rust host; the operator's existing
-`tracing-subscriber` config, env-filter, and output sinks are the right place
-for log routing). The crate installs a `:logger` handler that translates each
-OTP event into a `tracing` event, plus a small in-memory ring buffer so the
-`dreamvm-cli` and the crashdump path (Z2) can read recent events without a
-subscriber round-trip.
+The only BIF remaining in this crate is `dream_internal:emit_log_event/1`,
+called by `dream_log_handler:log/2` (the OTP logger callback) to bridge events
+into `backend::emit`.
+
+Handler registration: the boot script inserts `logger:add_handler(dream_ring_buffer,
+dream_log_handler, #{})` AFTER `logger_server` starts and BEFORE
+`ensure_all_started(kernel)`. The default `logger_std_h` handler is suppressed
+via `application:set_env(kernel, logger, [{handler, default, undefined}])` to
+avoid starting `logger_olp`/`logger_sup` processes that DREAM's substrate
+doesn't fully support.
+
+OTP's `:logger` / `error_logger` is the modern/legacy logging API; it dispatches
+log events through a set of handlers. OTP's eight levels are `emergency`,
+`alert`, `critical`, `error`, `warning`, `notice`, `info`, `debug`.
+
+DREAM maps `:logger` events onto the Rust `tracing` ecosystem. The `dream_log_handler`
+translates each OTP event into a `tracing` event via `dream_internal:emit_log_event/1`,
+plus a small in-memory ring buffer for `dreamvm-cli` and the crashdump path (Z2).
 
 The eight OTP levels map onto `tracing`'s five (`ERROR`, `WARN`, `INFO`,
 `DEBUG`, `TRACE`):
@@ -109,24 +115,14 @@ The original OTP severity is preserved as a `tracing` field
   formatter swap).** Engineering reason: the acceptance run uses one default
   formatter; a user-pluggable formatter registry has no triggering consumer
   this milestone and would be unexercised surface.
-- **KNOWN DIVERGENCE (loud, not silent) -- process metadata is stored but
-  NOT read on the emit path.** `set/update_process_metadata/1` write a
-  thread-local store and `get_process_metadata/0` reads it back, but `do_log`
-  does NOT merge process metadata into emitted events (OTP merges
-  `'$logger_metadata$'` from the per-process dictionary into every event --
-  `logger.erl:1893`). Consequence: Phoenix `request_id` correlation is
-  silently absent from logs. This is observability-only (the acceptance test
-  functions without it) and the correct fix needs the `wants_process` BIF
-  surface to thread a process handle so metadata lives in the per-process
-  dictionary (a thread-local read under M:N would LEAK one process's metadata
-  onto another's events -- worse than dropping it). Wiring the read is
-  deliberately deferred until that substrate exists. **B3b update:** the drop
-  is now non-silent at runtime -- `set_process_metadata/1` and
-  `update_process_metadata/1` fire a one-time `tracing::warn!`
-  (`META_DROP_WARNED` `AtomicBool` latch in `bifs.rs`) the first time process
-  metadata is recorded, stating the metadata is not yet merged into emitted
-  events. The full per-process read stays deferred until the `wants_process`
-  BIF surface lands.
+- **Process metadata not merged into events.** OTP's `logger.beam` merges
+  `'$logger_metadata$'` from the per-process dictionary into every event
+  (`logger.erl:1893`). DREAM's process dictionary is at `dreamvm-process`; the
+  wiring from BEAM process dictionary to the OTP metadata merge path is not yet
+  done. Consequence: Phoenix `request_id` correlation is absent from logs. This
+  is observability-only (the acceptance test functions without it). Engineering
+  reason: needs the per-process dictionary surface to be accessible from within
+  `logger.beam`'s `proc_meta/0` call path.
 - **Z2 crashdump populates only `recent_log`; process/scheduler/ETS/module/
   dist sections are empty.** The schema models all OTP sections; population
   of the per-process, scheduler, ETS, module, and distribution sections needs
@@ -225,50 +221,22 @@ move. See `docs/crates/dreamvm-cli.md`.
 
 ## Definition of done
 
-- [x] Real `:logger` BIF surface (8 levels x /1,/2,/3; log/2,3,4; allow/2;
-      macro_log/3,4,5; set_module_level/2; get/set/update/unset
-      process_metadata; format_report/1) replacing the `logger_stub.rs`
-      no-ops. Native BIFs, not a loaded OTP module (rationale in `bifs.rs`).
-- [x] `error_logger` compatibility surface (error/warning/info `_report/1,2`,
-      `error_msg`/`warning_msg`/`info_msg`/`format`, `get_format_depth/0`)
-      routed into the same emit path at the OTP-faithful levels.
-- [x] **(B3b) Logger config/handler MFAs for the Elixir `Logger.App` boot
-      path.** Verified against Elixir 1.19.4 `lib/logger/lib/logger/app.ex`
-      `start/2` (the authoritative caller). Added to the registry so starting
-      the Logger application does not hit an `undef`:
-      - **Real behaviour (feeds the `allow/2` gate):**
-        `logger:set_primary_config/2` (the `level` key), `set_primary_config/1`,
-        and `update_primary_config/1` apply the level to the backend primary
-        threshold; `get_primary_config/0` and `get_config/0` reflect the live
-        threshold in the OTP map shape; `add_handler/3` records the handler id +
-        level into the backend handler-config registry, `get_handler_config/1`
-        reads it back as `{ok, #{id, level, module}}`, and `remove_handler/1`
-        removes it (returning `{error,{not_found,Id}}` when absent, per OTP).
-        `error_logger:add_report_handler/1,2` register the module id at OTP's
-        `info` handler default and return `ok`.
-      - **Graceful no-op (returns `ok`, no `undef`, documented divergence):**
-        `add_primary_filter/2` and `remove_primary_filter/1` -- the OTP primary
-        filter is an Erlang `{Fun, Args}` predicate the native emit path does
-        not run, so the filter fun is not invoked (Elixir's
-        `:logger_process_level` / `:logger_translator` translation/redaction is
-        not applied; the DREAM level gate is unaffected). `set_application_level/2`
-        returns `{error,{not_loaded, App}}` -- DREAM does not run the application
-        controller's module index here, so it cannot enumerate an app's modules;
-        rather than silently claim success it returns OTP's own
-        module-list-unavailable answer. Per-module gating via
-        `set_module_level/2` (real) is unaffected.
-      - `get_config/0` map shape: `#{primary => PrimaryMap, handlers => [],
-        proxy => #{}, module_levels => []}`, matching OTP's
-        `logger.erl:1380` keys. `handlers` is empty because DREAM's default emit
-        path is the direct `tracing` bridge, not a `?LOGGER_TABLE` handler row;
-        registered handler ids are queried via `get_handler_config/1`.
-- [x] SASL report handling: reports framed with the `=ERROR REPORT=` /
-      `=WARNING REPORT=` / `=INFO REPORT=` titles (`error_logger_tty_h.erl`
-      `parse_event/2`) and rendered into the ring buffer. The
-      gen_server/supervisor crash path flows through `error_logger` -> the
-      same emit path. (Progress-report `=PROGRESS=` framing is the `notice`
-      level info path; the title set covers the three legacy event tags OTP's
-      tty handler emits.)
+- [x] **(option-a logger refactor)** All `logger:*` / `error_logger:*` BIF
+      intercepts dropped. OTP's `logger.beam` / `error_logger.beam` drive the
+      handler chain. DREAM installs `dream_log_handler` as a handler at startup
+      so the ring buffer + tracing bridge still receive every event. The only
+      remaining BIF is `dream_internal:emit_log_event/1`. Boot scripts include
+      `{handler, default, undefined}` in kernel's logger env to suppress
+      `logger_std_h` (which needs `logger_olp` substrate that is not yet wired).
+- [x] `dream_log_handler.beam` fixture: Erlang source at
+      `crates/dreamvm-logging/sources/dream_log_handler.erl`, compiled via
+      `cargo xtask gen-fixtures`, embedded in `DREAM_LOG_HANDLER_BEAM` and
+      preloaded by `dreamvm-sched::Scheduler::new`.
+- [x] Phase 4 follow-up test `phase4_user_handler_fires.rs`: boots `:logger`,
+      installs `dream_log_handler`, calls `logger:log/2`, asserts the event
+      reaches the ring buffer via the handler chain.
+- [x] SASL report handling: via `error_logger.beam` -> `logger:log` ->
+      handler chain -> `dream_log_handler:log/2` -> ring buffer + tracing.
 - [x] 8-level OTP -> 5-level `tracing` map with `otp.level` field preserved
       (`level.rs::to_tracing`, captured by the bridge test).
 - [x] `tracing-subscriber` init (`subscriber::init`): text/JSON, idempotent
@@ -317,7 +285,7 @@ move. See `docs/crates/dreamvm-cli.md`.
       repeats.
 - [x] Scope doc flipped to `Status: ready`.
 
-## Resolved questions (B3)
+## Resolved questions (B3 + option-a)
 
 - **Default handler: process or callback?** Resolved to **direct callback** on
   the emitting thread (`backend::emit`): filter + render + ring-push +
@@ -325,9 +293,13 @@ move. See `docs/crates/dreamvm-cli.md`.
   `crate::handler` registry (inline fan-out). `logger_olp.erl`'s
   overload-protection / async-mode model is a v0.6 concern (the headline
   acceptance run uses synchronous logging); the `LogHandler` trait is the seam.
-- **Native BIFs vs loaded `logger.beam`?** Resolved to **native BIFs**: DREAM
-  already owns the filter, config, and dispatch the OTP `logger` module graph
-  provides; observable API matches OTP. Rationale in `bifs.rs`.
-- **Process metadata storage.** Thread-local (BIF fn-ptr carries no process
-  handle); documented approximation in `bifs.rs`. Seam to a true per-process
-  store is the `dreamvm-process` process dictionary.
+- **Native BIFs vs loaded `logger.beam`?** Resolved to **DREAM is a handler,
+  not the BIF backend** (option-a). The native BIF intercepts that previously
+  short-circuited OTP's handler chain are removed. `logger.beam` runs its full
+  body; DREAM's `dream_log_handler` is one of the registered handlers, bridging
+  events to `backend::emit`. This guarantees user-installed handlers fire
+  (Phoenix `LoggerJSON.Formatters.Basic`, Elixir `:logger_std_h`, etc.).
+- **Process metadata.** OTP's `logger.beam` reads the process dictionary for
+  `'$logger_metadata$'`. DREAM's process dictionary surface is at
+  `dreamvm-process`; wiring it into `logger.beam`'s `proc_meta/0` call path
+  is deferred until the `wants_process` BIF surface lands.

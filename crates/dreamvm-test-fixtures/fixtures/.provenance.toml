@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "28.3"
-generated_at = "2026-06-01T16:46:02Z"
-git_commit   = "8c96544f6eef5dc19569b442ad1dc41da39b58f9"
+generated_at = "2026-06-02T14:03:06Z"
+git_commit   = "d843ec96ce72caa59159c6feff77914107530652"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -54,7 +54,7 @@ g4_max_restart_sup = "28b421f06d125dc5e5425a3235a5f9e7277bb3fdd63a30b6aaaa9c0913
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
 guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
-logger_calls = "afc3efe21eca879542697a94a54ae4618f9ebba938d4bb8f73529f67954471ab"
+logger_calls = "c73d6a0eae8fe41d861abca97b93ba54377961e15947ee7e80cf88ef98531c22"
 map_ops_test = "fc98a2306dc580545ff68168bd6f813b848863dc9997839e42794a340f8b58bb"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"

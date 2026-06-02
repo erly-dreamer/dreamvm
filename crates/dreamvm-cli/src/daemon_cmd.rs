@@ -749,6 +749,42 @@ fn run_start_apps_inner(
         }));
     }
 
+    // Suppress OTP's default `logger_std_h` handler (stdout) so kernel's
+    // `internal_init_logger` skips logger_olp/logger_sup process startup.
+    // DREAM's `dream_log_handler` (installed below) provides the ring
+    // buffer + tracing bridge. Must be set before ensure_all_started(kernel).
+    instructions.push(BootInstruction::Apply(ApplyEntry {
+        module: Atom::from_utf8(b"application").expect("static atom"),
+        function: Atom::from_utf8(b"set_env").expect("static atom"),
+        args: vec![
+            EtfTerm::Atom(Atom::from_utf8(b"kernel").expect("static atom")),
+            EtfTerm::Atom(Atom::from_utf8(b"logger").expect("static atom")),
+            EtfTerm::List {
+                elements: vec![EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(Atom::from_utf8(b"handler").expect("static atom")),
+                    EtfTerm::Atom(Atom::from_utf8(b"default").expect("static atom")),
+                    EtfTerm::Atom(Atom::from_utf8(b"undefined").expect("static atom")),
+                ])],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ],
+    }));
+
+    // Install the DREAM ring-buffer handler so `logger.beam`'s handler chain
+    // routes events into backend::emit (ring buffer + tracing bridge). This
+    // runs after `logger_server` starts (above) so `logger:add_handler/3`
+    // finds a live `logger_server` gen_server to call. The `dream_log_handler`
+    // module is preloaded into every Scheduler by `dreamvm-sched::Scheduler::new`.
+    instructions.push(BootInstruction::Apply(ApplyEntry {
+        module: Atom::from_utf8(b"logger").expect("static atom"),
+        function: Atom::from_utf8(b"add_handler").expect("static atom"),
+        args: vec![
+            EtfTerm::Atom(Atom::from_utf8(b"dream_ring_buffer").expect("static atom")),
+            EtfTerm::Atom(Atom::from_utf8(b"dream_log_handler").expect("static atom")),
+            EtfTerm::Map(vec![]),
+        ],
+    }));
+
     for app in apps {
         let app_atom = Atom::from_utf8(app.as_bytes()).expect("app name must be valid UTF-8 bytes");
         instructions.push(BootInstruction::Apply(ApplyEntry {

@@ -1360,6 +1360,7 @@ dependencies = [
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-logging",
  "dreamvm-port",
  "dreamvm-process",
  "dreamvm-resources",

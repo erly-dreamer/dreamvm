@@ -76,12 +76,12 @@ use crate::stdlib::{
     bif_binary_to_existing_atom_1_inner, bif_binary_to_existing_atom_2_inner,
     bif_binary_to_integer_1_inner, bif_binary_to_integer_2_inner, bif_binary_to_list_inner,
     bif_bit_size_inner, bif_byte_size_inner, bif_convert_time_unit_3_inner, bif_display_inner,
-    bif_dt_append_vm_tag_data_1_inner, bif_dt_get_tag_0_inner, bif_dt_get_tag_data_0_inner,
-    bif_dt_prepend_vm_tag_data_1_inner, bif_dt_put_tag_1_inner, bif_dt_restore_tag_1_inner,
-    bif_dt_spread_tag_1_inner, bif_element_inner, bif_erlang_pre_loaded_0_inner,
-    bif_erts_internal_list_to_integer_inner, bif_float_to_binary_1_inner,
-    bif_float_to_binary_2_inner, bif_float_to_list_1_inner, bif_float_to_list_2_inner,
-    bif_fun_info_2_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
+    bif_display_string_2_inner, bif_dt_append_vm_tag_data_1_inner, bif_dt_get_tag_0_inner,
+    bif_dt_get_tag_data_0_inner, bif_dt_prepend_vm_tag_data_1_inner, bif_dt_put_tag_1_inner,
+    bif_dt_restore_tag_1_inner, bif_dt_spread_tag_1_inner, bif_element_inner,
+    bif_erlang_pre_loaded_0_inner, bif_erts_internal_list_to_integer_inner,
+    bif_float_to_binary_1_inner, bif_float_to_binary_2_inner, bif_float_to_list_1_inner,
+    bif_float_to_list_2_inner, bif_fun_info_2_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
     bif_has_prepared_code_on_load_inner, bif_hd_inner, bif_integer_to_binary_1_inner,
     bif_integer_to_binary_2_inner, bif_integer_to_list_inner, bif_iolist_size_inner,
     bif_iolist_to_binary_inner, bif_is_map_key_inner, bif_length_inner, bif_list_to_atom_inner,
@@ -822,6 +822,11 @@ fn shim_binary_to_list(args: &[Term]) -> Result<Term, Exception> {
 fn shim_display(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_display_inner(args[0].clone())
+}
+
+fn shim_display_string_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_display_string_2_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_nif_error_1(args: &[Term]) -> Result<Term, Exception> {
@@ -2313,6 +2318,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: STDLIB_COST,
         func: shim_display,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "display_string",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_display_string_2,
     },
     BifEntry {
         module: "erlang",
