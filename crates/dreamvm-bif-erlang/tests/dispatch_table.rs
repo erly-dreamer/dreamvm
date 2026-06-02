@@ -200,14 +200,31 @@ fn registry_all_expected_modules_are_present() {
 fn registry_all_entries_are_erlang_io_or_counters_module() {
     // The `erlang:*` BIFs, the `io:*` formatting BIFs, the `counters:*`
     // BIFs (v0.5 B4 -- counters is implemented natively rather than loaded as
-    // preloaded bytecode; see `crate::counters`), and the `os:*` time BIFs
+    // preloaded bytecode; see `crate::counters`), the `os:*` time BIFs
     // (v0.5 Phase 3 iter 10 -- os:system_time/perf_counter; OTP's `os.erl`
-    // declares these as NIF stubs so DREAM owns them at the BIF layer).
+    // declares these as NIF stubs so DREAM owns them at the BIF layer),
+    // `unicode:*` chardata-flattening BIFs (v0.5 Phase 4 iter 48 --
+    // `unicode.beam` wraps NIF stubs; DREAM owns the conversion),
+    // `re:*` regex BIFs (v0.5 Phase 4 iter 52 -- `re.beam` cannot lower),
+    // `prim_tty:*` terminal-detection BIFs (v0.5 Phase 4 iter 50 --
+    // `prim_tty.beam` uses opcode `nif_start`), and the
+    // `erts_internal:*` helpers (iter 48 -- the NIF helpers behind
+    // `string:list_to_integer/1`).
     // logger:* and error_logger:* moved to the `dreamvm-logging` backend in
     // v0.5 B3 and are no longer registered here. See `crate::io_format`.
     for entry in BIF_REGISTRY {
         assert!(
-            matches!(entry.module, "erlang" | "io" | "counters" | "os"),
+            matches!(
+                entry.module,
+                "erlang"
+                    | "io"
+                    | "counters"
+                    | "os"
+                    | "unicode"
+                    | "re"
+                    | "prim_tty"
+                    | "erts_internal"
+            ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
             entry.function,

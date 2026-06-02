@@ -2127,6 +2127,110 @@ pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception
 }
 
 // ---------------------------------------------------------------------------
+// erlang:binary_to_atom/{1,2} / erlang:binary_to_existing_atom/{1,2}
+// ---------------------------------------------------------------------------
+
+/// `erlang:binary_to_atom(Binary, Encoding) -> atom()`.
+///
+/// Encoding is `utf8 | unicode | latin1`. Surrogates and out-of-range
+/// codepoints raise `error:badarg`. Maximum atom name is 255 codepoints
+/// (OTP `MAX_ATOM_CHARACTERS`).
+///
+/// OTP source: `erts/emulator/beam/bif.c::binary_to_atom_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 2, cost = 1)]
+pub fn bif_binary_to_atom_2(binary: Term, encoding: Term) -> Result<Term, Exception> {
+    let bytes = match &binary.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let name = match &encoding.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "utf8" | "unicode" => match std::str::from_utf8(&bytes) {
+                Ok(s) => s.to_owned(),
+                Err(_) => return Err(Exception::badarg_no_interner()),
+            },
+            "latin1" => bytes.iter().map(|&b| b as char).collect(),
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if name.chars().count() > 255 {
+        return Err(Exception::badarg_no_interner());
+    }
+    Ok(atom_term(&name))
+}
+
+/// `erlang:binary_to_atom(Binary) -> atom()` -- defaults to `utf8` encoding.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 1, cost = 1)]
+pub fn bif_binary_to_atom_1(binary: Term) -> Result<Term, Exception> {
+    let utf8 = Term::atom(erly_symbols::Atom::from_utf8(b"utf8").expect("utf8 atom"));
+    bif_binary_to_atom_2_inner(binary, utf8)
+}
+
+/// `erlang:binary_to_existing_atom(Binary, Encoding) -> atom()`.
+///
+/// Same as `binary_to_atom/2` except raises `error:badarg` if the atom does
+/// not already exist in the atom table. DREAM uses a global symbol table
+/// (`erly-symbols`) where atoms are never garbage-collected; the "exists"
+/// check would require tracking which atoms have been observed. For now,
+/// this BIF delegates to `binary_to_atom/2` (atoms are always creatable).
+/// Documented in `backlog.md` *Known bugs (latent)* if the divergence
+/// surfaces.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_existing_atom",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_binary_to_existing_atom_2(binary: Term, encoding: Term) -> Result<Term, Exception> {
+    bif_binary_to_atom_2_inner(binary, encoding)
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_existing_atom",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_binary_to_existing_atom_1(binary: Term) -> Result<Term, Exception> {
+    bif_binary_to_atom_1_inner(binary)
+}
+
+/// `erlang:atom_to_binary(Atom, Encoding) -> binary()`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 2, cost = 1)]
+pub fn bif_atom_to_binary_2(atom: Term, encoding: Term) -> Result<Term, Exception> {
+    let name = match &atom.0 {
+        Repr::Atom(idx) => idx.atom().as_str().to_owned(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    match &encoding.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "utf8" | "unicode" => Ok(Term::binary(name.into_bytes())),
+            "latin1" => {
+                // Latin-1: each codepoint must fit in a single byte.
+                let mut out = Vec::new();
+                for ch in name.chars() {
+                    if (ch as u32) > 0xFF {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    out.push(ch as u8);
+                }
+                Ok(Term::binary(out))
+            }
+            _ => Err(Exception::badarg_no_interner()),
+        },
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `erlang:atom_to_binary(Atom) -> binary()` -- defaults to `utf8`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 1, cost = 1)]
+pub fn bif_atom_to_binary_1(atom: Term) -> Result<Term, Exception> {
+    let utf8 = Term::atom(erly_symbols::Atom::from_utf8(b"utf8").expect("utf8 atom"));
+    bif_atom_to_binary_2_inner(atom, utf8)
+}
+
+// ---------------------------------------------------------------------------
 // erts_internal:list_to_integer/2 -- helper for string:list_to_integer/1
 // ---------------------------------------------------------------------------
 

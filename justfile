@@ -4,6 +4,9 @@
 #                     have actually failed post-commit: fmt-check,
 #                     clippy `-D warnings`, and the layer rule.
 #                     Run before every commit.
+# `just check`     -- gate + fast tests (lib + integration). Catches
+#                     test regressions on the local-commit workflow
+#                     without the full preflight overhead (~10s).
 # `just preflight` -- full local CI sweep. Covers fmt, build, clippy,
 #                     test, check-layers. Run before push or when in
 #                     doubt. Delegates to `cargo xtask preflight`.
@@ -21,6 +24,14 @@ gate:
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
     cargo xtask check-layers
+
+# Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
+# so a BIF / registry / IR change that breaks an existing unit or integration
+# test surfaces on commit instead of on push. Doctests + the slow JIT unsafe
+# test are skipped (those run in `just preflight`); the resulting recipe is
+# ~10s on a warm cache.
+check: gate
+    cargo test --workspace --lib --tests --quiet
 
 # Full local CI sweep: fmt-check, build, clippy, test, check-layers.
 preflight:

@@ -7218,6 +7218,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "GcBif2 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab; \
              see Dispatcher::is_pdict_bif + try_pdict_bif_2 (iter 43)"
         );
+        debug_assert!(
+            self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(2),
+            "GcBif2 dispatched a non-2-arity BIF"
+        );
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
         match self.bif_table.dispatch(*bif, &[av, bv]) {
@@ -7254,6 +7258,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "GcBif1 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab; \
              see Dispatcher::is_pdict_bif + try_pdict_bif_1 (iter 43)"
         );
+        debug_assert!(
+            self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(1),
+            "GcBif1 dispatched a non-1-arity BIF"
+        );
         let av = eval_operand(a, self.process)?;
         match self.bif_table.dispatch(*bif, &[av]) {
             Ok(result) => {
@@ -7287,6 +7295,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         debug_assert!(
             !self.is_pdict_bif(*bif),
             "GcBif3 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab"
+        );
+        debug_assert!(
+            self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(3),
+            "GcBif3 dispatched a non-3-arity BIF -- the lowerer must \
+             register only arity-3 BIFs as gc_bif3 targets"
         );
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
@@ -8993,15 +9006,46 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
         } else {
-            // Regular closure: intra-module dispatch.
-            // Save self.cur_module so cross-module tail calls inside the
-            // closure do not corrupt the caller's module context on return.
+            // Regular closure: cross-module-safe dispatch.
+            //
+            // A closure created in module A and invoked from a BIF called by
+            // a process whose home module is B must dispatch into A's
+            // instruction stream, not B's. The previous "intra-module
+            // dispatch" path resolved the label against `self.cur_module`,
+            // which is the *caller's* module -- correct when caller == owner
+            // but catastrophic when a fun defined in module A is passed to
+            // `lists:map` (cur_module = `lists`) and the label lands on a
+            // random offset of `lists.beam`.
+            //
+            // The bug surfaced as the Phase 4 Logger.Formatter:compile/1
+            // divergence: the for-comprehension lambda was defined in
+            // `Logger.Formatter` but invoked from `:lists.map` (via
+            // `Elixir.Enum:map/2`'s `is_list` clause); the label resolved
+            // against `lists.beam` and the lambda body executed whatever
+            // happened to live at that offset -- the
+            // `@deprecated`-attribute literal of `Elixir.Enum`, returned
+            // verbatim for every input element.
+            //
+            // The cross-module shape mirrors `apply_fun_inner`'s regular-
+            // closure arm: prefer the live `self.cur_module` if it matches,
+            // otherwise consult `module_table`.
+            let target_module = if self.cur_module.name == closure.module {
+                Arc::clone(&self.cur_module)
+            } else if let Some(mt) = self.process.module_table.as_ref() {
+                match mt.get(&closure.module) {
+                    Some(m) => Arc::clone(m),
+                    None => Arc::clone(&self.cur_module),
+                }
+            } else {
+                Arc::clone(&self.cur_module)
+            };
             self.process.call_stack.push(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module: Some(Arc::clone(&self.cur_module)),
             });
-            let entry_ip = resolve_label(&self.cur_module, Label(closure.fun_label))?;
+            let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
             self.process.ip = entry_ip;
+            self.cur_module = target_module;
         }
         Ok(DispatchStep::Continue)
     }
@@ -9132,13 +9176,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
         } else {
-            // Regular closure: intra-module dispatch.
+            // Regular closure: cross-module-safe dispatch. See op_call_fun's
+            // matching arm for the rationale -- a closure defined in module
+            // A and called from module B (e.g. via `:lists.map`) must
+            // resolve its label against A's instruction stream, not B's.
+            let target_module = if self.cur_module.name == closure.module {
+                Arc::clone(&self.cur_module)
+            } else if let Some(mt) = self.process.module_table.as_ref() {
+                match mt.get(&closure.module) {
+                    Some(m) => Arc::clone(m),
+                    None => Arc::clone(&self.cur_module),
+                }
+            } else {
+                Arc::clone(&self.cur_module)
+            };
             self.process.call_stack.push(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module: Some(Arc::clone(&self.cur_module)),
             });
-            let entry_ip = resolve_label(&self.cur_module, Label(closure.fun_label))?;
+            let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
             self.process.ip = entry_ip;
+            self.cur_module = target_module;
         }
         Ok(DispatchStep::Continue)
     }

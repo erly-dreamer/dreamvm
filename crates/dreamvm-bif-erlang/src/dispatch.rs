@@ -53,9 +53,11 @@ use crate::re::{
     bif_re_run_2_inner, bif_re_run_3_inner,
 };
 use crate::stdlib::{
-    STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_atom_to_list_inner,
-    bif_binary_part_2_inner, bif_binary_part_3_inner, bif_bit_size_inner, bif_byte_size_inner,
-    bif_convert_time_unit_3_inner, bif_display_inner, bif_element_inner,
+    STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_atom_to_binary_1_inner,
+    bif_atom_to_binary_2_inner, bif_atom_to_list_inner, bif_binary_part_2_inner,
+    bif_binary_part_3_inner, bif_binary_to_atom_1_inner, bif_binary_to_atom_2_inner,
+    bif_binary_to_existing_atom_1_inner, bif_binary_to_existing_atom_2_inner, bif_bit_size_inner,
+    bif_byte_size_inner, bif_convert_time_unit_3_inner, bif_display_inner, bif_element_inner,
     bif_erlang_pre_loaded_0_inner, bif_erts_internal_list_to_integer_inner, bif_fun_info_2_inner,
     bif_fun_info_mfa_1_inner, bif_get_1_inner, bif_has_prepared_code_on_load_inner, bif_hd_inner,
     bif_integer_to_list_inner, bif_iolist_to_binary_inner, bif_is_map_key_inner, bif_length_inner,
@@ -803,6 +805,38 @@ fn shim_binary_part_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_binary_part_3(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     bif_binary_part_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+// --- erlang:binary_to_atom / atom_to_binary -------------------------------
+
+fn shim_binary_to_atom_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_binary_to_atom_1_inner(args[0].clone())
+}
+
+fn shim_binary_to_atom_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_to_atom_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_binary_to_existing_atom_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_binary_to_existing_atom_1_inner(args[0].clone())
+}
+
+fn shim_binary_to_existing_atom_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_binary_to_existing_atom_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_atom_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_atom_to_binary_1_inner(args[0].clone())
+}
+
+fn shim_atom_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_atom_to_binary_2_inner(args[0].clone(), args[1].clone())
 }
 
 // --- erts_internal:list_to_integer/2 --------------------------------------
@@ -1859,6 +1893,49 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: STDLIB_COST,
         func: shim_binary_part_3,
+    },
+    // --- erlang:binary_to_atom / atom_to_binary (v0.5 Phase 4 iter 53) ---
+    BifEntry {
+        module: "erlang",
+        function: "binary_to_atom",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_binary_to_atom_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "binary_to_atom",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_binary_to_atom_2,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "binary_to_existing_atom",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_binary_to_existing_atom_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "binary_to_existing_atom",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_binary_to_existing_atom_2,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "atom_to_binary",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: shim_atom_to_binary_1,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "atom_to_binary",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: shim_atom_to_binary_2,
     },
     // --- erts_internal:list_to_integer/2 (v0.5 Phase 4 iter 48) ---
     // Helper BIF behind `string:list_to_integer/1`. OTP source:

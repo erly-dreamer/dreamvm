@@ -15,20 +15,14 @@
 //! known landmine: `logger:macro_log` short-circuits the OTP handler chain;
 //! see `docs/process/backlog.md` *Known bugs (latent)*).
 //!
-//! ## Why `#[ignore]`d
+//! ## Probe history
 //!
-//! Until the empirical loop reaches its goal, the probe fails by design.
-//! Mark it `#[ignore]` so `just preflight` stays green while the instrument
-//! is committed and addressable:
-//!
-//! ```sh
-//! DREAMVM_TRACE_DISPATCH=1 cargo test -p dreamvm --test phase4_elixir_boot \
-//!   -- --ignored --nocapture
-//! ```
-//!
-//! When `ensure_all_started(elixir)` returns `{ok, _}` and the controller
-//! reports `elixir` `running`, drop the `#[ignore]` attribute in the same
-//! commit and Phase 4 joins the regular gate.
+//! Closed at iter 53: cross-module-closure dispatch fixed
+//! (`op_call_fun` / `op_call_fun2` now resolve the closure's `fun_label`
+//! against `closure.module` rather than the caller's `cur_module`), plus
+//! `binary_to_atom/{1,2}` + `atom_to_binary/{1,2}` BIFs. The probe joins
+//! the regular gate; a regression that breaks the elixir / `:logger` boot
+//! lights up on `cargo test -p dreamvm`.
 //!
 //! ## Skipped when the pinned toolchain is not installed
 //!
@@ -105,7 +99,6 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 ///
 /// The authoritative current surface lives in `docs/process/plan.md` *Now*.
 #[test]
-#[ignore = "Phase 4 empirical-loop probe; see plan.md *Now*"]
 fn phase4_application_ensure_all_started_elixir() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase4 probe: mise OTP 28.3 not installed");
