@@ -4395,10 +4395,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.process.ip = handler_ip;
                             continue;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            // Record the live cur_module so a downstream
+                            // fault panic prints the right module (not a
+                            // stale dispatch_module from an earlier yield).
+                            self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                            return Err(e);
+                        }
                     }
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                    return Err(e);
+                }
             }
         }
     }
@@ -11159,9 +11168,30 @@ fn raise_exception<P: SchedulingPolicy>(
         // subsequent Y-register accesses in the handler body see the wrong
         // frame. Mirrors OTP beam_common.c:468-558 `handle_error` E-pointer
         // restoration that discards inner Y slots on unwind.
+        //
+        // The Y stack is RESIZED to the catch's recorded depth, not just
+        // truncated downward. When an INNER catch fires first and its handler
+        // calls `exit/1` (or deallocates) before the OUTER catch unwinds,
+        // y_stack can shrink BELOW the outer catch's recorded depth. OTP's E
+        // pointer keeps the buffer; DREAM's Vec model loses the data, but the
+        // handler's Y indices still need to be in range, so padding with NIL
+        // keeps the catch_end / move ops from tripping `RegisterOutOfBounds`.
+        // The contents of the padded slots are not the original values --
+        // those are gone from this representation -- so handlers that read
+        // pre-catch Y slots may see NIL. For typical "Other -> exit(...)"
+        // catch-all clauses (the case that surfaced this on the Phase 5
+        // Phoenix boot, `dreamvm_app_master:master_init/5`), this is enough
+        // to let the handler form a meaningful error reply instead of
+        // crashing the VM. A faithful preservation of pre-catch Y values
+        // across intermediate-catch shrinkage requires the logical-size
+        // refactor noted in `docs/process/backlog.md` *Known bugs (latent)*.
         let y_target = frame.y_stack_depth as usize;
         if process.y_stack.len() > y_target {
             process.y_stack.truncate(y_target);
+        } else {
+            while process.y_stack.len() < y_target {
+                process.y_stack.push(Term(Repr::Nil));
+            }
         }
 
         // Set up exception registers per OTP beam_common.c:524-545.

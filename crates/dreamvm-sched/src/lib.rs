@@ -1227,9 +1227,41 @@ impl Scheduler {
             Err(other_err) => {
                 // Interpreter fault (framework invariant violation).
                 // Fail fast per docs/stewardship/resilience.md.
+                let (ip, dispatch_module, entry_module, y_stack_len, instr_desc, call_depth) =
+                    if let Some(task) = self.pool.get_task(&erl_pid) {
+                        let dm = task
+                            .interp
+                            .dispatch_module
+                            .as_ref()
+                            .map(|m| m.name.atom().as_str().to_string());
+                        let em = task
+                            .interp
+                            .module
+                            .as_ref()
+                            .map(|m| m.name.atom().as_str().to_string());
+                        let active = task
+                            .interp
+                            .dispatch_module
+                            .as_ref()
+                            .or(task.interp.module.as_ref());
+                        let instr = active
+                            .and_then(|m| m.instructions.get(task.interp.ip))
+                            .map(|i| format!("{:?}", i))
+                            .unwrap_or_else(|| "<no-instr>".into());
+                        (
+                            task.interp.ip,
+                            dm,
+                            em,
+                            task.interp.y_stack.len(),
+                            instr,
+                            task.interp.call_stack.len(),
+                        )
+                    } else {
+                        (0, None, None, 0, "<no-task>".into(), 0)
+                    };
                 panic!(
-                    "interpreter fault in process {:?}: {:?}",
-                    erl_pid, other_err
+                    "interpreter fault in process {:?} at ip={ip} dispatch_module={:?} entry_module={:?} y_stack_len={y_stack_len} call_depth={call_depth} instr={instr_desc}: {:?}",
+                    erl_pid, dispatch_module, entry_module, other_err
                 );
             }
         }
