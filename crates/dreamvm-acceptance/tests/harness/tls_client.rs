@@ -264,7 +264,12 @@ pub async fn https_get(
             .map_err(|e| format!("read response: {e}"))?;
         parse_http_response(&buf)
     };
-    match tokio::time::timeout(Duration::from_secs(10), attempt).await {
+    // 60s budget: a cold cluster + 5-acceptor pool + first-request module
+    // autoloads can take ~10-30s to produce the first response while the
+    // request walks the Plug pipeline + autoloads its dependency closure
+    // (Phoenix.LiveView.Static, Plug.Crypto, etc.). Once warm, subsequent
+    // requests are sub-second.
+    match tokio::time::timeout(Duration::from_secs(60), attempt).await {
         Ok(res) => res,
         Err(_) => Err("timed out issuing HTTPS GET".to_string()),
     }
@@ -275,8 +280,13 @@ pub async fn https_get(
 /// header is present, assumes the body is everything after `\r\n\r\n` (the
 /// `Connection: close` request we issue makes this safe).
 fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
-    let header_end = find_subslice(buf, b"\r\n\r\n")
-        .ok_or_else(|| "no header terminator (\\r\\n\\r\\n) in response".to_string())?;
+    let header_end = find_subslice(buf, b"\r\n\r\n").ok_or_else(|| {
+        format!(
+            "no header terminator (\\r\\n\\r\\n) in {}-byte response; head: {:?}",
+            buf.len(),
+            String::from_utf8_lossy(&buf[..buf.len().min(200)])
+        )
+    })?;
     let header_bytes = &buf[..header_end];
     let body_start = header_end + 4;
     let header_str =

@@ -267,6 +267,11 @@ fn write_sys_config(
     let key_str = key_pem.to_string_lossy();
     // Erlang term form. Atom names containing a `.` (Elixir modules) need
     // single-quoting; ASCII atoms unquoted is standard OTP shape.
+    // ThousandIsland defaults to 100 acceptors per listener; for a single
+    // GET probe over a 3-node cluster that's 300 acceptor-spawn rounds
+    // dominating the boot budget. 5 is plenty for the G1b assertions
+    // (LiveView mount + cross-node PubSub broadcast + Presence diff +
+    // rolling reload) -- each test opens at most 3 concurrent connections.
     let text = format!(
         "[\n  \
          {{dream_acceptance, [\n    \
@@ -278,7 +283,8 @@ fn write_sys_config(
                 {{ip, {{127, 0, 0, 1}}}},\n        \
                 {{port, {https_port}}},\n        \
                 {{certfile, \"{cert_str}\"}},\n        \
-                {{keyfile, \"{key_str}\"}}\n      \
+                {{keyfile, \"{key_str}\"}},\n        \
+                {{thousand_island_options, [{{num_acceptors, 5}}]}}\n      \
              ]}},\n      \
              {{secret_key_base, <<\"acceptance-skeleton-secret-not-for-production-phase6-padding-padding\">>}},\n      \
              {{pubsub_server, 'Elixir.DreamAcceptance.PubSub'}},\n      \

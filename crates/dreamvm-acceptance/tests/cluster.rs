@@ -343,26 +343,22 @@ fn g1a_endpoint_listens_on_each_node() {
 ///   `phx_reply` with `status: "ok"` -- the on-the-wire proof of a successful
 ///   `Phoenix.LiveView.Channel.mount/3`.
 ///
-/// Phase 6.3 status (still ignored): the request-handling substrate gap is
-/// real and substantial. The daemon's Phoenix endpoint binds (Phase 6.2
-/// green); Bandit's `ThousandIsland.Acceptor` pool spawns ~100 acceptors
-/// that all park on `ssl:transport_accept/1`. Tracing the in-process
-/// probe (`crates/dreamvm/tests/phase6_3_liveview_mount.rs`) shows the
-/// acceptors hold contention on a single `Arc<Mutex<TlsListenerInner>>`
-/// in `dreamvm-bif-ssl/src/resource.rs::tls_listener_accept`: N parked
-/// acceptors serialise on the listener mutex, so when an incoming TCP
-/// arrives, the handshake completes for one acceptor but the request
-/// path beyond `ssl:transport_accept` is not yet exercised end to end
-/// from a real client. Phase 6.3 is the request-handling substrate
-/// program (Bandit's HTTP/1.1 read loop, plug pipeline, LiveView
-/// channel mount, WebSocket upgrade) sitting on top of the now-stable
-/// accept primitive. Tracked at backlog.md *Phase 6.3 substrate*.
+/// Phase 6.3 iters 1-7 closed the GET / leg end to end **in process** at
+/// `crates/dreamvm/tests/phase6_3_liveview_mount.rs` (returns 200 OK with
+/// the rendered `<div id="counter">0</div>` markup). The 3-daemon cluster
+/// path here still returns 0 bytes for reasons not yet identified --
+/// either (a) the daemon's `run_until_signal` loop budget starves the
+/// request handler that the in-process probe scheduler does not, (b) a
+/// `secret_key_base` / `sys.config` parse difference between the probe's
+/// in-process `set_env` path and the daemon's `seed_sys_config` path,
+/// or (c) a TLS handshake completes but the connection-handler crashes
+/// before reading the request. Next iter: enable
+/// DREAMVM_TRACE_DISPATCH on a single daemon child and compare with the
+/// known-good probe trace.
 #[test]
-#[ignore = "Phase 6.3 in-flight: daemon endpoint binds + TLS handshake \
-            completes, but Bandit's HTTP request path beyond ssl:transport_\
-            accept does not yet produce a response. See in-process probe \
-            phase6_3_liveview_mount.rs and backlog.md *Phase 6.3 \
-            substrate* for the substrate gap analysis."]
+#[ignore = "Phase 6.3 in-flight: in-process probe (phase6_3_liveview_mount.rs) \
+            returns 200 OK with the LiveView mount markup, but the 3-daemon \
+            cluster path returns 0 bytes. Next: trace a single daemon child."]
 fn g1b_liveview_mounts_over_https() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
         return;
