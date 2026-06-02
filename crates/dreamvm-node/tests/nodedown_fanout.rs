@@ -43,7 +43,7 @@ use erly_erldist_tokio::{
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
 mod common;
-use common::{EpmdGuard, epmd_available, free_port, initiator_dflags};
+use common::{EpmdGuard, epmd_available, initiator_dflags};
 
 const COOKIE: &str = "c4nodedowncookie";
 const PEER: &str = "dead_peer@127.0.0.1";
@@ -54,11 +54,10 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     if !epmd_available() {
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };

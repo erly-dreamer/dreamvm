@@ -37,7 +37,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 
 mod common;
-use common::{EpmdGuard, epmd_available, free_port, initiator_dflags};
+use common::{EpmdGuard, epmd_available, initiator_dflags};
 
 const HOST_NODE: &str = "dream@127.0.0.1";
 const COOKIE: &str = "test_cookie";
@@ -257,11 +257,10 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
     if !epmd_available() {
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };

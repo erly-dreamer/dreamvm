@@ -34,7 +34,7 @@ use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_symbols::NodeName;
 
 mod common;
-use common::{EpmdGuard, epmd_available, free_port, initiator_identity};
+use common::{EpmdGuard, epmd_available, initiator_identity};
 
 const COOKIE: &str = "nodeepmdc2";
 
@@ -49,11 +49,10 @@ async fn listen_registers_visible_node_and_stop_deregisters() {
     if !epmd_available() {
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };
@@ -117,11 +116,10 @@ async fn peer_discovers_and_node_accepts() {
     if !epmd_available() {
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };
@@ -179,11 +177,10 @@ async fn listen_adopts_epmd_creation_observed_by_peer() {
     if !epmd_available() {
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };

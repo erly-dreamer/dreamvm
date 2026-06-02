@@ -17,6 +17,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use erly_epmd_tokio::EpmdClient;
@@ -54,9 +55,43 @@ pub struct EpmdGuard {
     port: u16,
 }
 
+/// Process-wide mutex around the free-port-pick + epmd-bind window.
+///
+/// `free_port` closes the throwaway listener before returning the port, so the
+/// port is racy until `epmd` (or a peer test) binds it again. Without this
+/// mutex, two concurrent tests in the same binary can both pick the same port
+/// and one spawn loses (epmd's bind fails silently inside the daemonised
+/// child; `start` then returns `None` after the connect-deadline times out).
+/// Holding the mutex from port-pick through health-check makes the
+/// pick-and-bind atomic per process. Across binaries we still depend on the
+/// in-kernel ephemeral-port allocator giving each cargo-test worker a fresh
+/// port; with the in-process race fenced off, that residual cross-binary race
+/// has not surfaced.
+static EPMD_BIND_GATE: Mutex<()> = Mutex::new(());
+
 impl EpmdGuard {
+    /// Pick a free TCP port and start a private `epmd` on it, retrying on
+    /// startup failure (the spawned daemon's bind can lose to a racing peer
+    /// in the brief window between port-pick and bind). Returns `None` only
+    /// after `max_attempts` retries, or if `epmd` cannot be invoked at all.
+    pub fn start_on_free_port() -> Option<Self> {
+        const MAX_ATTEMPTS: usize = 8;
+        let _gate = EPMD_BIND_GATE.lock().expect("EPMD_BIND_GATE poisoned");
+        for _ in 0..MAX_ATTEMPTS {
+            let port = free_port();
+            if let Some(guard) = Self::start(port) {
+                return Some(guard);
+            }
+        }
+        None
+    }
+
     /// Start a private `epmd` on `port`, waiting until it accepts connections.
     /// Returns `None` if it could not be spawned or did not come up in time.
+    ///
+    /// Callers picking the port via `free_port` should prefer
+    /// `start_on_free_port` -- this raw form is racy across concurrent tests
+    /// that ALL share an ephemeral-port allocator. See `EPMD_BIND_GATE`.
     pub fn start(port: u16) -> Option<Self> {
         let child = otp_command("epmd")
             .arg("-daemon")

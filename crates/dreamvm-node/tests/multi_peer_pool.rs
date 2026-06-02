@@ -40,7 +40,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
 
 mod common;
-use common::{EpmdGuard, epmd_available, free_port, initiator_dflags};
+use common::{EpmdGuard, epmd_available, initiator_dflags};
 
 const COOKIE: &str = "c3poolcookie";
 
@@ -62,11 +62,10 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     if !epmd_available() {
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };

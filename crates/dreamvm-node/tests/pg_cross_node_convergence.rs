@@ -51,7 +51,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 
 mod common;
-use common::{EpmdGuard, epmd_available, free_port};
+use common::{EpmdGuard, epmd_available};
 
 const COOKIE: &str = "pg_converge_cookie";
 const SCOPE: &str = "pg";
@@ -155,11 +155,10 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     if !epmd_available() {
         return;
     }
-    let epmd_port = free_port();
-    let daemon = match EpmdGuard::start(epmd_port) {
+    let daemon = match EpmdGuard::start_on_free_port() {
         Some(d) => d,
         None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            eprintln!("hint: could not start epmd on a free port; skipping");
             return;
         }
     };
