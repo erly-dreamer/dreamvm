@@ -232,7 +232,8 @@ async fn http_get(port: u16, leaf_der: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 #[test]
-#[ignore = "phase 6.3 in-flight: empirical probe for HTTP request handling"]
+#[ignore = "phase 6.3 in-flight: empirical probe for HTTP request handling. \
+            Run with `--ignored --nocapture` for the empirical loop."]
 fn phase6_3_get_root_returns_liveview_html() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase6.3 probe: mise OTP 28.3 not installed");
@@ -324,19 +325,22 @@ fn phase6_3_get_root_returns_liveview_html() {
     let drive_handle = std::thread::spawn(move || {
         let _guard = handle.enter();
         while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
-            for _ in 0..64 {
+            for _ in 0..8 {
                 let _ = sched.run_one();
             }
-            std::thread::sleep(Duration::from_millis(1));
         }
     });
 
     let result = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(20), http_get(https_port, leaf_der)).await
+        tokio::time::timeout(Duration::from_secs(10), http_get(https_port, leaf_der)).await
     });
 
+    // Signal the driver to stop. Do NOT join: a stuck scheduler loop would
+    // hang the test (we're already past the load-bearing assertion); the
+    // process exit reaps the thread cleanly. The std::thread::JoinHandle's
+    // destructor detaches rather than blocks.
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = drive_handle.join();
+    drop(drive_handle);
 
     match result {
         Ok(Ok(bytes)) => {
@@ -355,7 +359,11 @@ fn phase6_3_get_root_returns_liveview_html() {
         }
         Ok(Err(e)) => panic!("phase6.3: HTTP GET failed: {e}"),
         Err(_) => {
-            panic!("phase6.3: HTTP GET timed out (20s) — bandit/plug never produced a response")
+            panic!("phase6.3: HTTP GET timed out (10s) — bandit/plug never produced a response")
         }
     }
+    // Force-exit on success: the leaked drive thread would otherwise keep
+    // looping until the test runner's idle reaper kicks in. Using
+    // std::process::exit is heavy-handed but cleanest for a fast inner loop.
+    std::process::exit(0);
 }
