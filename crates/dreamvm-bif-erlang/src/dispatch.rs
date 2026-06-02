@@ -47,6 +47,7 @@ use crate::counters::{
     COUNTERS_COST, bif_counters_add_shim, bif_counters_get_shim, bif_counters_info_shim,
     bif_counters_new_shim, bif_counters_put_shim, bif_counters_sub_shim,
 };
+use crate::decode_packet::{DECODE_PACKET_COST, bif_decode_packet_3_shim};
 use crate::exc::{
     EXC_COST, bif_error_2_shim, bif_error_3_shim, bif_error_shim, bif_exit_shim, bif_throw_shim,
 };
@@ -1832,6 +1833,17 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: MATH_COST,
         func: bif_math_fmod_2_shim,
+    },
+    // --- erlang:decode_packet/3 (v0.5 Phase 6.3) ---
+    // Bandit's HTTP/1.1 socket reader uses :http_bin + :httph_bin to
+    // parse request lines and headers; OTP exposes this only as a NIF, so
+    // DREAM ships a native parser. See `decode_packet.rs`.
+    BifEntry {
+        module: "erlang",
+        function: "decode_packet",
+        arity: 3,
+        cost: DECODE_PACKET_COST,
+        func: bif_decode_packet_3_shim,
     },
 ];
 

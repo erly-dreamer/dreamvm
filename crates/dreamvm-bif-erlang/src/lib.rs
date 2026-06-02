@@ -45,6 +45,7 @@ mod binary_mod;
 mod bitwise;
 mod cmp;
 mod counters;
+mod decode_packet;
 mod dispatch;
 mod exc;
 pub mod export_registry;
