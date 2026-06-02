@@ -1810,6 +1810,37 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_get_integer2/7 -- legacy fixed-size integer extract from a
+        // match context.
+        //
+        // Operands: Fail Ms Live Sz Unit Flags Dst. `Sz` is `sq` (source
+        // or literal) -- a register read or an integer literal. The OTP 28
+        // compiler emits this for cases bs_match's Integer command can't
+        // consume; Elixir.URI.beam is the Phase 5 surface.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1163`.
+        // ------------------------------------------------------------------
+        "bs_get_integer2" => {
+            expect_arg_count(op, args, 7)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            let live = require_u(op, args, 2, "live")?;
+            let size = lower_operand(op, args, 3, "size", atom_table)?;
+            let unit = require_u(op, args, 4, "unit")?;
+            let flags = bs_flags(op, args, 5, "flags")?;
+            let dst = require_dst_reg(op, args, 6, "dst")?;
+            out.push(Instruction::BsGetInteger2 {
+                fail,
+                ms,
+                live,
+                size,
+                unit,
+                flags,
+                dst,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // bs_get_binary2/7 -- legacy fixed-size binary extract from a match
         // context.
         //

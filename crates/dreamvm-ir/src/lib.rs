@@ -1214,6 +1214,38 @@ pub enum Instruction {
         unit: u32,
     },
 
+    /// `bs_get_integer2 {fail, ms, live, size, unit, flags, dst}` -- extract
+    /// `size * unit` bits from a match context as an integer.
+    ///
+    /// The legacy fixed-size integer-fetch opcode (OTP genop 117). `bs_match`
+    /// (OTP 25+) folds most integer extractions into an `Integer` command in
+    /// a command list, but the OTP 28 compiler still emits standalone
+    /// `bs_get_integer2` for cases the bs_match fold cannot consume -- the
+    /// Phase 5 surface was `Elixir.URI.beam`'s scheme parsing in OTP 27-
+    /// shape. Endianness + signedness live in `flags`; the size operand can
+    /// be a register or integer literal. On a length shortfall control
+    /// branches to `fail`. `live` is the GC-live-register hint (unused).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1163` (`bs_get_integer2`
+    /// rewriting into `i_bs_get_integer`); body at
+    /// `erts/emulator/beam/emu/bs_instrs.tab:285-353`.
+    BsGetInteger2 {
+        /// Failure label (or `Label::NO_FAIL`).
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Field size in units (register or literal).
+        size: Operand,
+        /// Bits-per-unit multiplier.
+        unit: u32,
+        /// Endianness / signedness flags.
+        flags: BsFieldFlags,
+        /// Destination register for the extracted integer.
+        dst: Register,
+    },
+
     /// `bs_get_binary2 {fail, ms, live, size, unit, flags, dst}` -- extract
     /// `size * unit` bits from a match context as a sub-binary.
     ///

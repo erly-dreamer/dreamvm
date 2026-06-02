@@ -4837,6 +4837,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ..
             } => self.op_bs_get_binary2(fail, ms, size, size_all, unit, dst, module),
 
+            Instruction::BsGetInteger2 {
+                fail,
+                ms,
+                size,
+                unit,
+                flags,
+                dst,
+                ..
+            } => self.op_bs_get_integer2(fail, ms, size, unit, flags, dst, module),
+
             Instruction::BsGetUtf8 { fail, ms, dst } => self.op_bs_get_utf8(fail, ms, dst, module),
 
             Instruction::BsSkipUtf8 { fail, ms } => self.op_bs_skip_utf8(fail, ms, module),
@@ -10018,6 +10028,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             size,
             *size_all,
             *unit,
+            *dst,
+        )?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Opcode helper for [`Instruction::BsGetInteger2`] (v0.5 Phase 5 iter 8).
+    ///
+    /// Mirrors `op_bs_get_binary2`'s shape but extracts an integer. Reads
+    /// `size * unit` bits from the match context, parses per `flags`
+    /// (signed/unsigned + endianness), stores to `dst`. On a length
+    /// shortfall or invalid-size operand control branches to `fail`.
+    #[allow(clippy::too_many_arguments)]
+    fn op_bs_get_integer2(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        size: &Operand,
+        unit: &u32,
+        flags: &BsFieldFlags,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::get_integer2(
+            self.process,
+            &self.cur_module,
+            *fail,
+            ms,
+            size,
+            *unit,
+            *flags,
             *dst,
         )?;
         Ok(DispatchStep::Continue)

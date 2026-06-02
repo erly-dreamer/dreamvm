@@ -14,12 +14,6 @@
 //! tests under `crates/dreamvm-acceptance/tests/cluster.rs`; this probe
 //! is just the boot gate.
 //!
-//! ## Why `#[ignore]`d
-//!
-//! Until the empirical loop reaches its goal, the probe fails by design.
-//! Run with `--ignored --nocapture` plus `DREAMVM_TRACE_DISPATCH=1` to
-//! surface the current blocker.
-//!
 //! ## Skipped when the acceptance fixtures are not built
 //!
 //! `just acceptance-fixtures` builds the Phoenix app's `_build/` tree.
@@ -80,13 +74,12 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 }
 
 /// Phase 5 probe: drive `application:ensure_all_started(dream_acceptance)`
-/// and verify the controller actually marked the app as running. Until the
-/// empirical loop reaches its goal, this panics with the current
-/// iteration's surface.
-///
-/// The authoritative current surface lives in `docs/process/plan.md` *Now*.
+/// and verify the controller actually marked the app as running. As of
+/// iter 8 (commit landing the `bs_get_integer2` IR opcode) the boot
+/// succeeds end-to-end and the probe joins the regular gate. The G1b
+/// tests in `crates/dreamvm-acceptance/tests/cluster.rs` then drive
+/// the live endpoint / PubSub / Presence assertions.
 #[test]
-#[ignore = "Phase 5 empirical-loop probe; see plan.md *Now*"]
 fn phase5_application_ensure_all_started_phoenix() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase5 probe: mise OTP 28.3 not installed");

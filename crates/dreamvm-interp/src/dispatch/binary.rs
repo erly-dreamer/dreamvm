@@ -511,6 +511,55 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_get_integer2 {fail, ms, size, unit, flags, dst}` -- extract
+/// `size * unit` bits as an integer from the match context in `ms`.
+///
+/// Mirrors `get_binary2`'s commit-on-success discipline: the advanced
+/// context is written back to its register only after a successful read.
+/// On a length shortfall or invalid-size operand control branches to
+/// `fail`. v0.5 Phase 5 iter 8 -- Elixir.URI.beam surfaced this.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_integer2<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    size: &Operand,
+    unit: u32,
+    flags: BsFieldFlags,
+    dst: Register,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+
+    let size_value = eval_operand(size, process)?;
+    let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
+        name: "bs_get_integer2: size operand was not an integer",
+    })?;
+    if n < 0 {
+        return branch_fail(process, module, fail);
+    }
+    let num_bits = (n as usize) * (unit as usize);
+
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_get_integer2: source register did not hold a match context",
+        })?;
+
+    match ctx.get_integer(num_bits, term_flags(flags)) {
+        Ok(term) => {
+            store_register(ms_reg, ctx_term, process)?;
+            store_register(dst, term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) => branch_fail(process, module, fail),
+        Err(BitExtractError::Unaligned) => unreachable!("integers are never byte-sliced"),
+        Err(BitExtractError::InvalidUtf8) => unreachable!("get_integer never returns InvalidUtf8"),
+    }
+}
+
 /// `bs_skip_bits2 {fail, ms, size, unit}` -- advance the match context in
 /// `ms` by `size * unit` bits.
 ///
