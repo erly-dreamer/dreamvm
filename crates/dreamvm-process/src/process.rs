@@ -122,6 +122,26 @@ pub struct ProcessFlags {
     /// scheduling effect at v0.2 (the single-pool scheduler runs a simple FIFO;
     /// multi-queue priority scheduling lands at v0.3+).
     pub priority: ProcessPriority,
+
+    /// Subscription counter for the `monitor_nodes` per-process flag
+    /// (`process_flag(monitor_nodes, true | false)` -- the legacy
+    /// per-process node-monitor surface that
+    /// `net_kernel:monitor_nodes/{1,2}` wraps). OTP stores this on the
+    /// process control block as `MONITOR_NODES(c_p)`; `process_flag` returns
+    /// the PRIOR count as an integer, which is load-bearing for
+    /// `net_kernel:monitor_nodes/1`'s guard `case ... of N when
+    /// is_integer(N) -> ok end`. The integer-vs-atom bug behind that guard
+    /// was the iter-49 25-GiB spawn-loop crash; this field is the
+    /// architectural fix queued in the post-iter-52 issues queue.
+    ///
+    /// Iter 49 returned a hardcoded `0`; iter 56 wires the real counter.
+    /// `true` increments, `false` decrements (saturating at 0). Reading
+    /// back returns the value that was current *before* the increment /
+    /// decrement, matching OTP's prior-value semantics.
+    ///
+    /// OTP source: `erts/emulator/beam/bif.c::process_flag_2` `am_monitor_nodes`
+    /// arm and `erts/emulator/beam/erl_process.h::MONITOR_NODES`.
+    pub monitor_nodes_count: u32,
 }
 
 impl Default for ProcessFlags {
@@ -130,6 +150,7 @@ impl Default for ProcessFlags {
             trap_exit: false,
             min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
             priority: ProcessPriority::Normal,
+            monitor_nodes_count: 0,
         }
     }
 }

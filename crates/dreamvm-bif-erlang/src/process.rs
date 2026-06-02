@@ -1549,32 +1549,30 @@ fn bif_process_flag(
             _ => Err(Exception::badarg_no_interner()),
         }
     } else if is_atom_named(&flag, "monitor_nodes") {
-        // Iter 49: `monitor_nodes` atom-form returns the previous
-        // SUBSCRIPTION COUNT as an integer, not a boolean. The legacy
+        // Iter 56: real per-process subscription counter. The legacy
         // node-monitor process flag (superseded by net_kernel:monitor_nodes
         // public API) lives in the emulator and increments / decrements a
-        // subscription counter per-process. `net_kernel:monitor_nodes/1`'s
-        // body is:
-        //
-        //   monitor_nodes(Flag) ->
-        //       case catch process_flag(monitor_nodes, Flag) of
-        //           N when is_integer(N) -> ok;
-        //           _ -> mk_monitor_nodes_error(Flag, [])
-        //       end.
-        //
-        // Returning an atom (the prior boolean) makes `is_integer/1` fail,
-        // raises badarg, and tears down the calling process. Under
-        // `rpc:start_nodes_observer`'s supervised restart loop that becomes
-        // a tight respawn loop. Returning `0` (previous count for a
-        // process with no prior subscriptions) lets `ok` flow through and
-        // the observer's `nodes_observer_loop/1` enters its receive block.
+        // subscription counter per-process. Iter 49 returned a hardcoded
+        // `0`; that closed the integer-vs-atom guard that triggered the
+        // spawn-restart loop (see backlog *Spawn-restart loop class*) but
+        // lied on read-back. A consumer that toggles the flag and reads
+        // the prior to decide between "first subscription" and "already
+        // counted" would have gotten 0 every time. The real counter on
+        // `ProcessFlags.monitor_nodes_count` makes the round-trip honest.
         //
         // OTP source: `erts/emulator/beam/bif.c` `process_flag_2` --
         // `am_monitor_nodes` arm; the prior count comes from
         // `MONITOR_NODES(c_p)`.
         match &value.0 {
-            Repr::Atom(a) if is_atom_named_idx(a, "true") || is_atom_named_idx(a, "false") => {
-                Ok(Term::from(0i64))
+            Repr::Atom(a) if is_atom_named_idx(a, "true") => {
+                let prev = proc.flags.monitor_nodes_count;
+                proc.flags.monitor_nodes_count = prev.saturating_add(1);
+                Ok(Term::from(prev as i64))
+            }
+            Repr::Atom(a) if is_atom_named_idx(a, "false") => {
+                let prev = proc.flags.monitor_nodes_count;
+                proc.flags.monitor_nodes_count = prev.saturating_sub(1);
+                Ok(Term::from(prev as i64))
             }
             _ => Err(Exception::badarg_no_interner()),
         }
