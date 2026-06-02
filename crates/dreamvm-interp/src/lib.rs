@@ -5326,6 +5326,188 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// Whether `(erlang, func_name, arity)` is one of the process-dictionary
+    /// intercepts dispatched directly against the live `Process`'s pdict.
+    fn is_pdict_intercept(func_name: &str, arity: u32) -> bool {
+        matches!(
+            (func_name, arity),
+            ("get", 0 | 1) | ("put", 2) | ("erase", 0 | 1) | ("get_keys", 0 | 1)
+        )
+    }
+
+    /// Dispatch one of the `erlang:{get,put,erase,get_keys}` pdict intercepts
+    /// against the live process pdict, writing the result into `x_regs[0]`.
+    /// Callers must have already verified `is_pdict_intercept(func_name, arity)`
+    /// returns true (the unmatched arm panics).
+    ///
+    /// The /0 forms are intercept-only (they read the running process pdict
+    /// and would not be expressible as a stateless BIF); the /1+ forms exist
+    /// in the static BIF registry as stub bodies that route here.
+    /// OTP: `bif.c` get_0 / get_1 / put_2 / erase_0 / erase_1 / get_keys_0 /
+    /// get_keys_1 in `erts/emulator/beam/bif.c`.
+    fn dispatch_pdict_intercept(&mut self, func_name: &str, arity: u32) {
+        match (func_name, arity) {
+            ("get", 0) => {
+                self.process.x_regs[0] = self.process.pdict_to_list();
+            }
+            ("get", 1) => {
+                let key = self.process.x_regs[0].clone();
+                self.process.x_regs[0] = self.process.pdict_get(&key);
+            }
+            ("put", 2) => {
+                let key = self.process.x_regs[0].clone();
+                let val = self.process.x_regs[1].clone();
+                self.process.x_regs[0] = self.process.pdict_put(key, val);
+            }
+            ("erase", 0) => {
+                self.process.x_regs[0] = self.process.pdict_erase_all();
+            }
+            ("erase", 1) => {
+                let key = self.process.x_regs[0].clone();
+                self.process.x_regs[0] = self.process.pdict_erase(&key);
+            }
+            ("get_keys", 0) => {
+                self.process.x_regs[0] = self.process.pdict_keys();
+            }
+            ("get_keys", 1) => {
+                let val = self.process.x_regs[0].clone();
+                self.process.x_regs[0] = self.process.pdict_keys_for_value(&val);
+            }
+            _ => unreachable!("dispatch_pdict_intercept: gate is is_pdict_intercept"),
+        }
+    }
+
+    /// Try the `erlang:apply/2` intercept. Returns `None` for non-apply MFAs;
+    /// `Some(Ok(step))` when the apply was dispatched (the caller returns the
+    /// step); `Some(Err(_))` on validation / autoload failure.
+    ///
+    /// Shared by op_call_ext (non-tail) and op_call_ext_only (tail). The two
+    /// paths differ only in whether a return frame is pushed (non-tail) and
+    /// how the BifResult arm advances (`ip += 1` vs `tail_return_step()`);
+    /// `is_tail` selects the variant. All validation, arg-list expansion and
+    /// module-or-BIF resolution live in `prepare_apply2_dispatch`.
+    fn try_intercept_apply2(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang" || func_name != "apply" || arity != 2 {
+            return None;
+        }
+        let trace_label = if is_tail { "ApplyFunLast" } else { "ApplyFun" };
+        match prepare_apply2_dispatch(
+            self.process,
+            self.proc_ctx.as_deref(),
+            &self.cur_module,
+            self.bif_table,
+        ) {
+            Ok(Apply2Setup::UserCall {
+                target_module,
+                entry_ip,
+                closure_mod,
+                closure_fun,
+                eff_arity,
+            }) => {
+                trace_dispatch(
+                    trace_label,
+                    closure_mod.atom().as_str(),
+                    closure_fun.atom().as_str(),
+                    eff_arity,
+                    DispatchOutcome::UserModule,
+                );
+                if !is_tail {
+                    self.process.call_stack.push(ReturnFrame {
+                        return_ip: self.process.ip + 1,
+                        return_module: Some(Arc::clone(&self.cur_module)),
+                    });
+                }
+                self.cur_module = target_module;
+                self.process.ip = entry_ip;
+                Some(Ok(DispatchStep::Continue))
+            }
+            Ok(Apply2Setup::BifResult {
+                value,
+                closure_mod,
+                closure_fun,
+                eff_arity,
+            }) => {
+                trace_dispatch(
+                    trace_label,
+                    closure_mod.atom().as_str(),
+                    closure_fun.atom().as_str(),
+                    eff_arity,
+                    DispatchOutcome::Bif,
+                );
+                match value {
+                    Ok(result) => {
+                        self.process.x_regs[0] = result;
+                        if is_tail {
+                            Some(Ok(self.tail_return_step()))
+                        } else {
+                            self.process.ip += 1;
+                            Some(Ok(DispatchStep::Continue))
+                        }
+                    }
+                    Err(exc) => Some(Err(InterpError::Exception(exc))),
+                }
+            }
+            Ok(Apply2Setup::AutoloadNeeded {
+                target_module,
+                target_function,
+                eff_arity,
+            }) => {
+                let autoload_possible = self.proc_ctx.is_some()
+                    && !self.process.autoload_already_failed(&target_module);
+                if autoload_possible {
+                    Some(self.signal_autoload(
+                        trace_label,
+                        target_module,
+                        target_function,
+                        eff_arity,
+                        self.process.x_regs[1].clone(),
+                        true,
+                    ))
+                } else {
+                    Some(Err(InterpError::Exception(
+                        dreamvm_error::Exception::badfun_no_interner(
+                            self.process.x_regs[0].clone(),
+                        ),
+                    )))
+                }
+            }
+            Err(exc) => Some(Err(InterpError::Exception(exc))),
+        }
+    }
+
+    /// Try the `erlang:process_info(self(), Key)` execution-state intercept.
+    /// Returns `Some(reply)` when the MFA is `process_info/2`, the target is
+    /// the current process, and `Key` is one of the execution-state keys the
+    /// interpreter answers directly (current_stacktrace / current_function /
+    /// current_location -- live call-stack reads only the interp has). Other
+    /// keys + cross-process targets return `None` and fall through to the
+    /// generic process-BIF dispatch. A.9.
+    fn try_process_info_self_intercept(
+        &self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+    ) -> Option<Term> {
+        if module_name != "erlang" || func_name != "process_info" || arity != 2 {
+            return None;
+        }
+        if !process_info_targets_self(&self.process.x_regs[0], &self.process.pid) {
+            return None;
+        }
+        process_info_self_exec_state(
+            &self.process.x_regs[1],
+            &self.cur_module,
+            self.process.ip,
+            &self.process.call_stack,
+        )
+    }
+
     /// Try the `erlang:hibernate/{0,3}` intercepts. Returns `None` when the
     /// MFA is not a hibernate call; `Some(_)` consumes the call (the caller
     /// returns the inner `Result` directly).
@@ -5430,158 +5612,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(res) = self.try_intercept_hibernate(module_name, func_name, dest.arity) {
             return res;
         }
-        // Pdict intercept: erlang:get/0, erlang:get/1, erlang:put/2,
-        // erlang:erase/0, erlang:erase/1, erlang:get_keys/0,
-        // erlang:get_keys/1.
-        //
-        // The static BIF registry carries stub bodies for the /1+ forms
-        // (they were placeholders until the self.process dictionary was
-        // implemented). The /0 forms are intercept-only -- they need
-        // the running self.process's pdict and would not be expressible as
-        // a stateless BIF.
-        if module_name == "erlang"
-            && ((func_name == "get" && (dest.arity == 0 || dest.arity == 1))
-                || (func_name == "put" && dest.arity == 2)
-                || (func_name == "erase" && (dest.arity == 0 || dest.arity == 1))
-                || (func_name == "get_keys" && (dest.arity == 0 || dest.arity == 1)))
-        {
-            match (func_name, dest.arity) {
-                ("get", 0) => {
-                    self.process.x_regs[0] = self.process.pdict_to_list();
-                }
-                ("get", 1) => {
-                    let key = self.process.x_regs[0].clone();
-                    self.process.x_regs[0] = self.process.pdict_get(&key);
-                }
-                ("put", 2) => {
-                    let key = self.process.x_regs[0].clone();
-                    let val = self.process.x_regs[1].clone();
-                    self.process.x_regs[0] = self.process.pdict_put(key, val);
-                }
-                ("erase", 0) => {
-                    self.process.x_regs[0] = self.process.pdict_erase_all();
-                }
-                ("erase", 1) => {
-                    let key = self.process.x_regs[0].clone();
-                    self.process.x_regs[0] = self.process.pdict_erase(&key);
-                }
-                ("get_keys", 0) => {
-                    self.process.x_regs[0] = self.process.pdict_keys();
-                }
-                ("get_keys", 1) => {
-                    let val = self.process.x_regs[0].clone();
-                    self.process.x_regs[0] = self.process.pdict_keys_for_value(&val);
-                }
-                _ => unreachable!(),
-            }
+        // Pdict intercept: erlang:{get,put,erase,get_keys}. The /0 forms are
+        // intercept-only (they read the live process pdict); the /1+ forms
+        // have stub bodies in the static BIF registry that route here.
+        // Helper is shared with op_call_ext_only's tail-call path.
+        if module_name == "erlang" && Self::is_pdict_intercept(func_name, dest.arity) {
+            self.dispatch_pdict_intercept(func_name, dest.arity);
             self.process.ip += 1;
-        } else if module_name == "erlang"
-            && func_name == "process_info"
-            && dest.arity == 2
-            && process_info_targets_self(&self.process.x_regs[0], &self.process.pid)
-            && let Some(reply) = process_info_self_exec_state(
-                &self.process.x_regs[1],
-                &self.cur_module,
-                self.process.ip,
-                &self.process.call_stack,
-            )
+        } else if let Some(reply) =
+            self.try_process_info_self_intercept(module_name, func_name, dest.arity)
         {
-            // erlang:process_info(self(), Key) intercept (call path).
-            //
-            // The execution-state keys (current_stacktrace /
-            // current_function / current_location) read the running
-            // self.process's live call stack, which only the interpreter
-            // holds. Other keys (and cross-self.process targets) fall through
-            // to the generic self.process-BIF below. A.9.
+            // erlang:process_info(self(), Key) intercept (call path). Shared
+            // with op_call_ext_only's tail-call path; see helper.
             self.process.x_regs[0] = reply;
             self.process.ip += 1;
-        } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
-            // erlang:apply/2 intercept (call path, non-tail). All the
-            // validation + arg-expansion + module-or-BIF resolution shared
-            // with the CallExtOnly arm lives in `prepare_apply2_dispatch`;
-            // here we just push the return frame and swap into the
-            // closure body, or (iter 39 BIF-priority path) consume the
-            // already-dispatched BIF result. See that helper for the OTP
-            // citation and failure-shape contract.
-            match prepare_apply2_dispatch(
-                self.process,
-                self.proc_ctx.as_deref(),
-                &self.cur_module,
-                self.bif_table,
-            ) {
-                Ok(Apply2Setup::UserCall {
-                    target_module,
-                    entry_ip,
-                    closure_mod,
-                    closure_fun,
-                    eff_arity,
-                }) => {
-                    trace_dispatch(
-                        "ApplyFun",
-                        closure_mod.atom().as_str(),
-                        closure_fun.atom().as_str(),
-                        eff_arity,
-                        DispatchOutcome::UserModule,
-                    );
-                    self.process.call_stack.push(ReturnFrame {
-                        return_ip: self.process.ip + 1,
-                        return_module: Some(Arc::clone(&self.cur_module)),
-                    });
-                    self.cur_module = target_module;
-                    self.process.ip = entry_ip;
-                }
-                Ok(Apply2Setup::BifResult {
-                    value,
-                    closure_mod,
-                    closure_fun,
-                    eff_arity,
-                }) => {
-                    // Iter 39 external-fun -> BIF priority. The BIF has
-                    // already run; write the result (or raise) and advance
-                    // past the apply/2 call as if it were a regular BIF.
-                    trace_dispatch(
-                        "ApplyFun",
-                        closure_mod.atom().as_str(),
-                        closure_fun.atom().as_str(),
-                        eff_arity,
-                        DispatchOutcome::Bif,
-                    );
-                    match value {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            self.process.ip += 1;
-                        }
-                        Err(exc) => return Err(InterpError::Exception(exc)),
-                    }
-                }
-                Ok(Apply2Setup::AutoloadNeeded {
-                    target_module,
-                    target_function,
-                    eff_arity,
-                }) => {
-                    // Iter 54: apply/2 on a closure whose module isn't
-                    // loaded yet -- signal autoload so the dispatcher
-                    // outer loop loads + re-executes the CallExt.
-                    let autoload_possible = self.proc_ctx.is_some()
-                        && !self.process.autoload_already_failed(&target_module);
-                    if autoload_possible {
-                        return self.signal_autoload(
-                            "ApplyFun",
-                            target_module,
-                            target_function,
-                            eff_arity,
-                            self.process.x_regs[1].clone(),
-                            true,
-                        );
-                    }
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::badfun_no_interner(
-                            self.process.x_regs[0].clone(),
-                        ),
-                    ));
-                }
-                Err(exc) => return Err(InterpError::Exception(exc)),
-            }
+        } else if let Some(res) =
+            self.try_intercept_apply2(module_name, func_name, dest.arity, false)
+        {
+            return res;
         } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
             // erlang:apply/3 intercept (call path, non-tail).
             //
@@ -6473,139 +6521,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(res) = self.try_intercept_hibernate(module_name, func_name, dest.arity) {
             return res;
         }
-        // Pdict intercept (tail-call path): same as CallExt but acts
-        // as a tail call (pop call stack / return if empty).
-        if module_name == "erlang"
-            && ((func_name == "get" && (dest.arity == 0 || dest.arity == 1))
-                || (func_name == "put" && dest.arity == 2)
-                || (func_name == "erase" && (dest.arity == 0 || dest.arity == 1))
-                || (func_name == "get_keys" && (dest.arity == 0 || dest.arity == 1)))
-        {
-            match (func_name, dest.arity) {
-                ("get", 0) => {
-                    self.process.x_regs[0] = self.process.pdict_to_list();
-                }
-                ("get", 1) => {
-                    let key = self.process.x_regs[0].clone();
-                    self.process.x_regs[0] = self.process.pdict_get(&key);
-                }
-                ("put", 2) => {
-                    let key = self.process.x_regs[0].clone();
-                    let val = self.process.x_regs[1].clone();
-                    self.process.x_regs[0] = self.process.pdict_put(key, val);
-                }
-                ("erase", 0) => {
-                    self.process.x_regs[0] = self.process.pdict_erase_all();
-                }
-                ("erase", 1) => {
-                    let key = self.process.x_regs[0].clone();
-                    self.process.x_regs[0] = self.process.pdict_erase(&key);
-                }
-                ("get_keys", 0) => {
-                    self.process.x_regs[0] = self.process.pdict_keys();
-                }
-                ("get_keys", 1) => {
-                    let val = self.process.x_regs[0].clone();
-                    self.process.x_regs[0] = self.process.pdict_keys_for_value(&val);
-                }
-                _ => unreachable!(),
-            }
-            // Tail: pop same as Return.
+        // Pdict intercept (tail-call path): shared dispatch with CallExt;
+        // tail-form pops the call stack same as Return.
+        if module_name == "erlang" && Self::is_pdict_intercept(func_name, dest.arity) {
+            self.dispatch_pdict_intercept(func_name, dest.arity);
             return Ok(self.tail_return_step());
-        } else if module_name == "erlang"
-            && func_name == "process_info"
-            && dest.arity == 2
-            && process_info_targets_self(&self.process.x_regs[0], &self.process.pid)
-            && let Some(reply) = process_info_self_exec_state(
-                &self.process.x_regs[1],
-                &self.cur_module,
-                self.process.ip,
-                &self.process.call_stack,
-            )
+        } else if let Some(reply) =
+            self.try_process_info_self_intercept(module_name, func_name, dest.arity)
         {
             // erlang:process_info(self(), Key) intercept (tail-call path).
-            // See the CallExt arm for rationale. A.9.
+            // Shared with op_call_ext; tail pops same as Return.
             self.process.x_regs[0] = reply;
-            // Tail: pop same as Return.
             return Ok(self.tail_return_step());
-        } else if module_name == "erlang" && func_name == "apply" && dest.arity == 2 {
-            // erlang:apply/2 intercept (tail-call path). Shared
-            // validation + module-or-BIF resolution in
-            // `prepare_apply2_dispatch`; tail-call semantics here means
-            // no return frame is pushed. The closure body returns through
-            // the existing frame -- back to the caller of the function
-            // that did `erlang:apply(F, [])` in tail position. The iter
-            // 39 BIF-priority path writes the result into X[0] and tail-
-            // returns (same shape as a tail-call to a BIF intercept).
-            match prepare_apply2_dispatch(
-                self.process,
-                self.proc_ctx.as_deref(),
-                &self.cur_module,
-                self.bif_table,
-            ) {
-                Ok(Apply2Setup::UserCall {
-                    target_module,
-                    entry_ip,
-                    closure_mod,
-                    closure_fun,
-                    eff_arity,
-                }) => {
-                    trace_dispatch(
-                        "ApplyFunLast",
-                        closure_mod.atom().as_str(),
-                        closure_fun.atom().as_str(),
-                        eff_arity,
-                        DispatchOutcome::UserModule,
-                    );
-                    self.cur_module = target_module;
-                    self.process.ip = entry_ip;
-                }
-                Ok(Apply2Setup::BifResult {
-                    value,
-                    closure_mod,
-                    closure_fun,
-                    eff_arity,
-                }) => {
-                    trace_dispatch(
-                        "ApplyFunLast",
-                        closure_mod.atom().as_str(),
-                        closure_fun.atom().as_str(),
-                        eff_arity,
-                        DispatchOutcome::Bif,
-                    );
-                    match value {
-                        Ok(result) => {
-                            self.process.x_regs[0] = result;
-                            return Ok(self.tail_return_step());
-                        }
-                        Err(exc) => return Err(InterpError::Exception(exc)),
-                    }
-                }
-                Ok(Apply2Setup::AutoloadNeeded {
-                    target_module,
-                    target_function,
-                    eff_arity,
-                }) => {
-                    let autoload_possible = self.proc_ctx.is_some()
-                        && !self.process.autoload_already_failed(&target_module);
-                    if autoload_possible {
-                        return self.signal_autoload(
-                            "ApplyFunLast",
-                            target_module,
-                            target_function,
-                            eff_arity,
-                            self.process.x_regs[1].clone(),
-                            true,
-                        );
-                    }
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::badfun_no_interner(
-                            self.process.x_regs[0].clone(),
-                        ),
-                    ));
-                }
-                Err(exc) => return Err(InterpError::Exception(exc)),
-            }
+        } else if let Some(res) =
+            self.try_intercept_apply2(module_name, func_name, dest.arity, true)
+        {
+            return res;
         } else if module_name == "erlang" && func_name == "apply" && dest.arity == 3 {
             // erlang:apply/3 intercept (tail-call path).
             // Same as the CallExt version but uses the tail-call return mechanism.
