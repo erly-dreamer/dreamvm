@@ -108,20 +108,25 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 5 iter 7 -- diagnose `{undefined, [gen_server:init_it/6, ...]}`
-exit in `Phoenix.PubSub.PG2`'s partition-supervisor.** After iters
-3-6 (commits `8c8a334`, `242fec8`, `406f072`, `3780d05`), the boot
-sequence reaches `Phoenix.PubSub.PG2`'s `child_spec` then dies in the
-partition supervisor's gen_server init with a bare `undefined` reason
-and no further stack. The exit is shaped like a missing-function
-return, but the trace doesn't name the offending MFA (the
-`undefined` term lands without a synthesised top frame). Iter 7's
-work is to narrow this -- enable `DREAMVM_TRACE_RAISE` (added iter 5,
-gated env var) alongside `DREAMVM_TRACE_DISPATCH` and find the
-specific BIF / opcode gap. Likely candidates: `:pg`, `:erlang.monitor`
-on a registered name resolving to `undefined`, or one of the
-`partition_supervisor` helpers compiling to something the lowerer
-doesn't accept.
+**Phase 5 iter 8 -- `Elixir.URI:default_port/1` undef because
+Elixir.URI.beam uses opcode 117 (`bs_get_integer2`) and won't
+IR-lower.** After iter 7's `integer_to_binary/{1,2}` +
+`re:import/1`, the probe reaches Phoenix.Endpoint.Supervisor's
+`warmup_persistent` path which calls `Elixir.URI.default_port/1`.
+The autoload of `Elixir.URI` fails ("IR lowering error for module
+Elixir.URI: unsupported opcode in v0.1: bs_get_integer2"), so the
+function dispatches as `undef`. URI has many functions and is
+called from many code paths; native intercepts for the whole
+surface would be a chunk-of-iters' work. The right fix is to lower
+the `bs_get_integer2` opcode in `dreamvm-ir/src/lower.rs` -- the
+runtime semantics is "read `Size*Unit` bits from a match context,
+parse as integer (signedness + endianness per Flags), store to Dst,
+branch to Fail on underflow"; the existing `bs_match` machinery
+handles the integer-extract sub-command for OTP 25+ binaries and
+shares parsing primitives with what `bs_get_integer2` needs.
+Iter 8 picks a shape (port the existing match-context arith from
+bs_match or expose it as a shared helper) and lands the lowering +
+opcode helper.
 
 **Definition of done:** the acceptance app boots, the HTTPS endpoint
 listens on the per-node port, PubSub + Presence are registered. The
@@ -139,6 +144,20 @@ tests in `crates/dreamvm-acceptance/tests/cluster.rs` flip from
 `#[ignore]` to passing.
 
 ## Last completed
+
+**Phase 5 iter 7 -- `erlang:integer_to_binary/{1,2}` +
+`re:import/1`** (commit `f17af82`). `integer_to_binary` unblocks the
+PubSub PG2 partition supervisor's `Elixir.Registry.Partition:
+key_name/2` (formats the partition index into a registered-name
+suffix); arity 1 = base-10, arity 2 = base 2..=36 with A..Z
+uppercase digits, both small + bignum. `re:import/1` accepts the
+`{re_exported_pattern, ...}` shape that `Elixir.Regex.safe_run/3`
+calls when its `with` clause fails the OTP-28 `{re_pattern, ...}`
+match and returns a never-matching `mp()` (`\b\B` -- word-boundary
+followed by not-word-boundary). Phoenix.Endpoint.Supervisor's
+`host =~ ~r"[^:]:\d"` then evaluates to false, the host-warning log
+branch doesn't fire, and the boot continues. PCRE-blob decoding is
+a v0.6+ concern.
 
 **Phase 5 iters 3-6 -- four cohesive landings that took the probe from
 "undef on `Plug.Upload:child_spec/1`" to "undef in
