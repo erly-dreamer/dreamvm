@@ -47,11 +47,6 @@ use crate::counters::{
     COUNTERS_COST, bif_counters_add_inner, bif_counters_get_inner, bif_counters_info_inner,
     bif_counters_new_inner, bif_counters_put_inner, bif_counters_sub_inner,
 };
-use crate::elixir_float::{
-    ELIXIR_FLOAT_COST, bif_elixir_float_ceil_1_inner, bif_elixir_float_ceil_2_inner,
-    bif_elixir_float_floor_1_inner, bif_elixir_float_floor_2_inner, bif_elixir_float_round_1_inner,
-    bif_elixir_float_round_2_inner,
-};
 use crate::exc::{
     EXC_COST, bif_error_2_inner, bif_error_3_inner, bif_error_inner, bif_exit_inner,
     bif_throw_inner,
@@ -60,6 +55,15 @@ use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
     bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner, bif_io_setopts_1_inner,
     bif_io_setopts_2_inner, bif_prim_tty_isatty_inner,
+};
+use crate::math_mod::{
+    MATH_COST, bif_math_acos_1_inner, bif_math_acosh_1_inner, bif_math_asin_1_inner,
+    bif_math_asinh_1_inner, bif_math_atan_1_inner, bif_math_atan2_2_inner, bif_math_atanh_1_inner,
+    bif_math_ceil_1_inner, bif_math_cos_1_inner, bif_math_cosh_1_inner, bif_math_erf_1_inner,
+    bif_math_erfc_1_inner, bif_math_exp_1_inner, bif_math_floor_1_inner, bif_math_fmod_2_inner,
+    bif_math_log_1_inner, bif_math_log2_1_inner, bif_math_log10_1_inner, bif_math_pow_2_inner,
+    bif_math_sin_1_inner, bif_math_sinh_1_inner, bif_math_sqrt_1_inner, bif_math_tan_1_inner,
+    bif_math_tanh_1_inner,
 };
 use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
 use crate::re::{
@@ -1044,34 +1048,102 @@ fn shim_telemetry_list_handlers_1(args: &[Term]) -> Result<Term, Exception> {
     bif_telemetry_list_handlers_1_inner(args[0].clone())
 }
 
-fn shim_elixir_float_ceil_1(args: &[Term]) -> Result<Term, Exception> {
+// --- math:* shims (v0.5 Phase 5 substrate; see math_mod doc-comment).
+fn shim_math_sin_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    bif_elixir_float_ceil_1_inner(args[0].clone())
+    bif_math_sin_1_inner(args[0].clone())
 }
-
-fn shim_elixir_float_ceil_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_elixir_float_ceil_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_elixir_float_floor_1(args: &[Term]) -> Result<Term, Exception> {
+fn shim_math_cos_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    bif_elixir_float_floor_1_inner(args[0].clone())
+    bif_math_cos_1_inner(args[0].clone())
 }
-
-fn shim_elixir_float_floor_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_elixir_float_floor_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_elixir_float_round_1(args: &[Term]) -> Result<Term, Exception> {
+fn shim_math_tan_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    bif_elixir_float_round_1_inner(args[0].clone())
+    bif_math_tan_1_inner(args[0].clone())
 }
-
-fn shim_elixir_float_round_2(args: &[Term]) -> Result<Term, Exception> {
+fn shim_math_asin_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_asin_1_inner(args[0].clone())
+}
+fn shim_math_acos_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_acos_1_inner(args[0].clone())
+}
+fn shim_math_atan_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_atan_1_inner(args[0].clone())
+}
+fn shim_math_atan2_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
-    bif_elixir_float_round_2_inner(args[0].clone(), args[1].clone())
+    bif_math_atan2_2_inner(args[0].clone(), args[1].clone())
+}
+fn shim_math_sinh_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_sinh_1_inner(args[0].clone())
+}
+fn shim_math_cosh_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_cosh_1_inner(args[0].clone())
+}
+fn shim_math_tanh_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_tanh_1_inner(args[0].clone())
+}
+fn shim_math_asinh_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_asinh_1_inner(args[0].clone())
+}
+fn shim_math_acosh_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_acosh_1_inner(args[0].clone())
+}
+fn shim_math_atanh_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_atanh_1_inner(args[0].clone())
+}
+fn shim_math_exp_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_exp_1_inner(args[0].clone())
+}
+fn shim_math_log_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_log_1_inner(args[0].clone())
+}
+fn shim_math_log2_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_log2_1_inner(args[0].clone())
+}
+fn shim_math_log10_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_log10_1_inner(args[0].clone())
+}
+fn shim_math_pow_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_math_pow_2_inner(args[0].clone(), args[1].clone())
+}
+fn shim_math_sqrt_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_sqrt_1_inner(args[0].clone())
+}
+fn shim_math_erf_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_erf_1_inner(args[0].clone())
+}
+fn shim_math_erfc_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_erfc_1_inner(args[0].clone())
+}
+fn shim_math_ceil_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_ceil_1_inner(args[0].clone())
+}
+fn shim_math_floor_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_math_floor_1_inner(args[0].clone())
+}
+fn shim_math_fmod_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_math_fmod_2_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_binary_mod_longest_common_prefix_1(args: &[Term]) -> Result<Term, Exception> {
@@ -2527,51 +2599,179 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: TELEMETRY_COST,
         func: shim_telemetry_list_handlers_1,
     },
-    // --- Elixir.Float (v0.5 Phase 5 iter 6). Elixir.Float.beam can't be
-    // IR-lowered (opcode 118 bs_get_float2); intercept the ceil/floor/round
-    // surface natively. Phoenix.PubSub.Supervisor:init/1 uses Float.ceil/1
-    // to size the registry's partition count.
+    // --- math:* (v0.5 Phase 5 substrate). OTP ships math.erl as a NIF
+    // module (every entry is `erlang:nif_error(undef)`); DREAM owns the
+    // BIF surface. Replaces the iter-6 Elixir.Float:{ceil,floor,round}
+    // intercepts -- Elixir.Float.beam now lowers (bs_get_float2 landed)
+    // and its real body delegates to math:* for the integer-precision
+    // arms, so the loaded body wins precedence correctness.
     BifEntry {
-        module: "Elixir.Float",
+        module: "math",
+        function: "sin",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_sin_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "cos",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_cos_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "tan",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_tan_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "asin",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_asin_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "acos",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_acos_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "atan",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_atan_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "atan2",
+        arity: 2,
+        cost: MATH_COST,
+        func: shim_math_atan2_2,
+    },
+    BifEntry {
+        module: "math",
+        function: "sinh",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_sinh_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "cosh",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_cosh_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "tanh",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_tanh_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "asinh",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_asinh_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "acosh",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_acosh_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "atanh",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_atanh_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "exp",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_exp_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "log",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_log_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "log2",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_log2_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "log10",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_log10_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "pow",
+        arity: 2,
+        cost: MATH_COST,
+        func: shim_math_pow_2,
+    },
+    BifEntry {
+        module: "math",
+        function: "sqrt",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_sqrt_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "erf",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_erf_1,
+    },
+    BifEntry {
+        module: "math",
+        function: "erfc",
+        arity: 1,
+        cost: MATH_COST,
+        func: shim_math_erfc_1,
+    },
+    BifEntry {
+        module: "math",
         function: "ceil",
         arity: 1,
-        cost: ELIXIR_FLOAT_COST,
-        func: shim_elixir_float_ceil_1,
+        cost: MATH_COST,
+        func: shim_math_ceil_1,
     },
     BifEntry {
-        module: "Elixir.Float",
-        function: "ceil",
-        arity: 2,
-        cost: ELIXIR_FLOAT_COST,
-        func: shim_elixir_float_ceil_2,
-    },
-    BifEntry {
-        module: "Elixir.Float",
+        module: "math",
         function: "floor",
         arity: 1,
-        cost: ELIXIR_FLOAT_COST,
-        func: shim_elixir_float_floor_1,
+        cost: MATH_COST,
+        func: shim_math_floor_1,
     },
     BifEntry {
-        module: "Elixir.Float",
-        function: "floor",
+        module: "math",
+        function: "fmod",
         arity: 2,
-        cost: ELIXIR_FLOAT_COST,
-        func: shim_elixir_float_floor_2,
-    },
-    BifEntry {
-        module: "Elixir.Float",
-        function: "round",
-        arity: 1,
-        cost: ELIXIR_FLOAT_COST,
-        func: shim_elixir_float_round_1,
-    },
-    BifEntry {
-        module: "Elixir.Float",
-        function: "round",
-        arity: 2,
-        cost: ELIXIR_FLOAT_COST,
-        func: shim_elixir_float_round_2,
+        cost: MATH_COST,
+        func: shim_math_fmod_2,
     },
 ];
 

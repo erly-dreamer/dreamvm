@@ -231,10 +231,9 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // handler chain is observably empty until DREAM consumes
                     // it; see `crate::telemetry`).
                     | "telemetry"
-                    // v0.5 Phase 5 iter 6: Elixir.Float numeric intercepts
-                    // (Elixir.Float.beam uses bs_get_float2 / opcode 118 and
-                    // can't IR-lower; see `crate::elixir_float`).
-                    | "Elixir.Float"
+                    // v0.5 Phase 5 substrate: math:* native BIFs (math.erl
+                    // ships as a NIF module in OTP; DREAM owns the surface).
+                    | "math"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
