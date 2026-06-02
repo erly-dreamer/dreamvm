@@ -2127,8 +2127,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     //       would still miss and trigger an extra auto-load
                     //       roundtrip).
                     if let Some(dm) = ctx.code_server.as_deref().unwrap().lookup_current(&m) {
-                        splice_module_table(&mut ctx.module_table, Arc::clone(&dm));
-                        ctx.loaded_modules.push(dm);
+                        splice_and_track_loaded(ctx, dm);
                     }
                     Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
                 }
@@ -3996,6 +3995,25 @@ fn splice_module_table(
     *table = Some(Arc::new(map));
 }
 
+/// Splice `dm` into the running slot's `ctx.module_table` *and* record it
+/// for the slot-end drain into `Scheduler::module_table`. Combined helper
+/// for the `code:ensure_loaded` / `code:load_file` intercept arms (and
+/// future `code:atomic_load` / equivalents): keeps the two-step contract
+/// in one place so a new `code:*` intercept can't accidentally do one
+/// without the other.
+///
+/// Without the splice, same-slot dispatch (a subsequent `CallExt` to the
+/// freshly-loaded module) would miss `ctx.module_table` and trip an extra
+/// autoload roundtrip. Without the `loaded_modules` push, the next slot's
+/// `ctx` would not see the module either (the scheduler drains
+/// `loaded_modules` into `Scheduler::module_table` at slot end; without
+/// the drain, a cross-slot first-touch re-autoloads). The empirical-loop
+/// has surfaced both shapes; the helper documents the contract.
+fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
+    splice_module_table(&mut ctx.module_table, Arc::clone(&dm));
+    ctx.loaded_modules.push(dm);
+}
+
 /// Reduction cost for `erlang:apply/2`.
 ///
 /// OTP charges roughly the same as other simple BIFs (`bif.c` `apply_2`
@@ -4036,9 +4054,12 @@ enum Apply2Setup {
         target_module: Arc<DreamModule>,
         /// The bytecode entry IP for the closure body.
         entry_ip: usize,
-        /// Owned strings for `trace_dispatch` (the atoms aren't `'static`).
-        closure_mod_name: String,
-        closure_fun_name: String,
+        /// Module / function atom indices for `trace_dispatch`. Carried as
+        /// `AtomIndex` rather than owned `String`s so the per-call atom
+        /// `as_str()` clone is paid only when tracing is enabled
+        /// (post-iter-52 issues queue cleanup).
+        closure_mod: AtomIndex,
+        closure_fun: AtomIndex,
         /// The effective arity (args.len()), distinct from
         /// `closure.arity + env.len()`; needed by the trace call.
         eff_arity: u32,
@@ -4052,9 +4073,9 @@ enum Apply2Setup {
     BifResult {
         /// The BIF's return value, or its raised exception.
         value: Result<Term, Exception>,
-        /// Owned strings for `trace_dispatch`.
-        closure_mod_name: String,
-        closure_fun_name: String,
+        /// Module / function atom indices for `trace_dispatch`.
+        closure_mod: AtomIndex,
+        closure_fun: AtomIndex,
         /// The effective arity.
         eff_arity: u32,
     },
@@ -4130,8 +4151,8 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         ));
     }
 
-    let closure_mod_name = closure.module.atom().as_str().to_owned();
-    let closure_fun_name = closure.function.atom().as_str().to_owned();
+    let closure_mod = closure.module.clone();
+    let closure_fun = closure.function.clone();
 
     // Iter 39: external-fun -> BIF priority (Phase 0 task #71 BEAM-faithful
     // BIF rule). If the external fun's M:F/A targets a registered native
@@ -4147,14 +4168,18 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     // the same priority `apply_fun_inner` already does in its external-fun
     // arm and the regular CallExt / CallExtOnly arms do at top level.
     if closure.fun_label == u32::MAX
-        && let Some(bif_ref) = bif_table.lookup(&closure_mod_name, &closure_fun_name, eff_arity)
+        && let Some(bif_ref) = bif_table.lookup(
+            closure_mod.atom().as_str(),
+            closure_fun.atom().as_str(),
+            eff_arity,
+        )
     {
         let value = bif_table.dispatch(bif_ref, &expanded);
         process.charge_reductions(APPLY2_COST);
         return Ok(Apply2Setup::BifResult {
             value,
-            closure_mod_name,
-            closure_fun_name,
+            closure_mod,
+            closure_fun,
             eff_arity,
         });
     }
@@ -4242,8 +4267,8 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     Ok(Apply2Setup::UserCall {
         target_module,
         entry_ip,
-        closure_mod_name,
-        closure_fun_name,
+        closure_mod,
+        closure_fun,
         eff_arity,
     })
 }
@@ -5226,14 +5251,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(Apply2Setup::UserCall {
                     target_module,
                     entry_ip,
-                    closure_mod_name,
-                    closure_fun_name,
+                    closure_mod,
+                    closure_fun,
                     eff_arity,
                 }) => {
                     trace_dispatch(
                         "ApplyFun",
-                        &closure_mod_name,
-                        &closure_fun_name,
+                        closure_mod.atom().as_str(),
+                        closure_fun.atom().as_str(),
                         eff_arity,
                         DispatchOutcome::UserModule,
                     );
@@ -5246,8 +5271,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(Apply2Setup::BifResult {
                     value,
-                    closure_mod_name,
-                    closure_fun_name,
+                    closure_mod,
+                    closure_fun,
                     eff_arity,
                 }) => {
                     // Iter 39 external-fun -> BIF priority. The BIF has
@@ -5255,8 +5280,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // past the apply/2 call as if it were a regular BIF.
                     trace_dispatch(
                         "ApplyFun",
-                        &closure_mod_name,
-                        &closure_fun_name,
+                        closure_mod.atom().as_str(),
+                        closure_fun.atom().as_str(),
                         eff_arity,
                         DispatchOutcome::Bif,
                     );
@@ -6307,14 +6332,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(Apply2Setup::UserCall {
                     target_module,
                     entry_ip,
-                    closure_mod_name,
-                    closure_fun_name,
+                    closure_mod,
+                    closure_fun,
                     eff_arity,
                 }) => {
                     trace_dispatch(
                         "ApplyFunLast",
-                        &closure_mod_name,
-                        &closure_fun_name,
+                        closure_mod.atom().as_str(),
+                        closure_fun.atom().as_str(),
                         eff_arity,
                         DispatchOutcome::UserModule,
                     );
@@ -6323,14 +6348,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(Apply2Setup::BifResult {
                     value,
-                    closure_mod_name,
-                    closure_fun_name,
+                    closure_mod,
+                    closure_fun,
                     eff_arity,
                 }) => {
                     trace_dispatch(
                         "ApplyFunLast",
-                        &closure_mod_name,
-                        &closure_fun_name,
+                        closure_mod.atom().as_str(),
+                        closure_fun.atom().as_str(),
                         eff_arity,
                         DispatchOutcome::Bif,
                     );

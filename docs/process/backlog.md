@@ -391,6 +391,17 @@ each is real and should be picked up before the relevant phase closes.
   (the iter-49 spawn-loop scenario). One small `#[test]` per BIF in
   the owning module is cheap insurance.
 
+- **DONE (iter 56)** -- opcode-name divergence sweep. Scanned all 1803
+  `.beam` files under the pinned OTP + Elixir installs. The only real
+  missing opcodes are `nif_start` (14 modules, already a documented
+  KnownGap for `prim_file` / `prim_tty` / etc.) and `set_tuple_element`
+  (4 modules: `zip`, `elixir_erl`, `Mix.Compilers.{Elixir,Test}` --
+  dev/compile-time tools, NOT on the Phoenix runtime boot path). All
+  other "missing" matches in the initial grep turned out to be
+  meta-instruction families (`test`, `bif`, `gc_bif`) which
+  `beam_disasm` reports for sub-dispatched test/bif calls, not real
+  opcode names. The sweep script is at /tmp/sweep.erl (recreate from
+  this commit's diff if needed).
 - **`is_bitstr` opcode-129 alias is a one-off; sweep for more
   opcode-name divergences.** Iter 52 added `is_bitstr` alongside
   `is_bitstring`. OTP's `genop.tab` has the canonical names; the

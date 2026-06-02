@@ -139,6 +139,24 @@ pub enum BootExecError {
         budget: usize,
     },
 
+    /// Spawn-rate watchdog tripped: the live process count grew past the
+    /// configured cap mid-boot, which strongly suggests a supervised
+    /// restart loop (e.g. the iter-49 25-GiB instance:
+    /// `rpc:start_nodes_observer` respawn cascade when a BIF returns the
+    /// wrong type and trips a guard in the spawned child's init body). A
+    /// fast-fail bound to keep a regression from OOM-ing the host while
+    /// the BootExecutor's outer `apply_slot_budget` is still counting up.
+    #[error(
+        "boot script: spawn-loop suspected: process count grew to {process_count} mid-boot \
+         (cap={cap}); see backlog.md *Known bugs (latent)* `Spawn-restart loop class`"
+    )]
+    SpawnLoopSuspected {
+        /// The live process count when the watchdog tripped.
+        process_count: usize,
+        /// The configured cap.
+        cap: usize,
+    },
+
     /// ETF argument did not convert to a DREAM `Term`. The arg list in an
     /// `.apply` / `.kernelProcess` directive is verbatim ETF; an unconvertible
     /// shape (e.g. an unsupported reference form) becomes this.
@@ -155,6 +173,15 @@ pub enum BootExecError {
 /// apply directives finish in well under this; the cap is a wedge-detector
 /// for regressions, not an expected-traffic bound.
 pub const DEFAULT_APPLY_SLOT_BUDGET: usize = 1_000_000;
+
+/// Default cap on the live process-table count during a boot script. A
+/// healthy kernel + Elixir + logger boot reaches ~30-40 processes; a
+/// spawn-restart loop reaches the thousands within seconds. Tripping
+/// this surfaces [`BootExecError::SpawnLoopSuspected`] before the
+/// host runs out of memory. The cap is well above the expected-traffic
+/// ceiling so legitimate boots are not flagged; a regression that breaks
+/// this bound is genuinely pathological.
+pub const DEFAULT_SPAWN_LOOP_CAP: usize = 1000;
 
 const BOOT_DRIVER_MODULE: &str = "dreamvm_boot_driver";
 const BOOT_DRIVER_FUNCTION: &str = "run";
@@ -264,6 +291,9 @@ impl<'a> BootExecutor<'a> {
                 arity: 1,
                 budget: apply_slot_budget,
             }),
+            DriveOutcome::SpawnLoop { process_count, cap } => {
+                Err(BootExecError::SpawnLoopSuspected { process_count, cap })
+            }
         }
     }
 }
@@ -371,6 +401,9 @@ enum DriveOutcome {
     Wedged(String),
     /// Slot budget exhausted; the target did not reach a terminal state.
     BudgetExceeded,
+    /// Live process-count grew past the watchdog cap; a spawn-restart loop
+    /// is suspected. Carries the observed count and the cap.
+    SpawnLoop { process_count: usize, cap: usize },
 }
 
 /// Drive the scheduler until `target` reaches a terminal state. Other
@@ -379,7 +412,29 @@ enum DriveOutcome {
 /// pattern). The slot budget bounds the wait so a regression that wedges
 /// fails loudly rather than hanging.
 fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -> DriveOutcome {
-    for _ in 0..budget {
+    // Spawn-rate watchdog: sample the live process count every 64 slots and
+    // bail out if it crossed DEFAULT_SPAWN_LOOP_CAP. The check is cheap
+    // (one `len()` call) and runs infrequently enough that healthy boots
+    // pay essentially nothing. Documents and protects against the iter-49
+    // spawn-restart class: a BIF returning the wrong type trips a guard in
+    // a supervised child's init body, the parent restarts the child via
+    // `{'DOWN', ...}`, and the new child fails the same way -- 10k+
+    // pids/sec, 25+ GiB consumed before the regular `apply_slot_budget`
+    // bound notices anything is wrong. Tripping this surface fails fast
+    // with a typed diagnostic naming the count, the cap, and the backlog
+    // entry that describes the bug class.
+    const WATCHDOG_INTERVAL: usize = 64;
+    let cap = DEFAULT_SPAWN_LOOP_CAP;
+    for slot in 0..budget {
+        if slot % WATCHDOG_INTERVAL == 0 {
+            let n = scheduler.process_count();
+            if n > cap {
+                return DriveOutcome::SpawnLoop {
+                    process_count: n,
+                    cap,
+                };
+            }
+        }
         match scheduler.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if pid == *target => {
                 return DriveOutcome::Returned(value);
