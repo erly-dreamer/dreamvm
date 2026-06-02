@@ -53,8 +53,7 @@ use crate::exc::{
 };
 use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
-    bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner, bif_io_setopts_1_inner,
-    bif_io_setopts_2_inner, bif_prim_tty_isatty_inner,
+    bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner, bif_prim_tty_isatty_inner,
 };
 use crate::math_mod::{
     MATH_COST, bif_math_acos_1_inner, bif_math_acosh_1_inner, bif_math_asin_1_inner,
@@ -704,16 +703,6 @@ fn shim_io_fwrite_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_io_fwrite_3(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 3);
     bif_io_fwrite_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_io_setopts_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_io_setopts_1_inner(args[0].clone())
-}
-
-fn shim_io_setopts_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_io_setopts_2_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_prim_tty_isatty(args: &[Term]) -> Result<Term, Exception> {
@@ -2118,20 +2107,10 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: IO_FORMAT_COST,
         func: shim_io_fwrite_3,
     },
-    BifEntry {
-        module: "io",
-        function: "setopts",
-        arity: 1,
-        cost: IO_FORMAT_COST,
-        func: shim_io_setopts_1,
-    },
-    BifEntry {
-        module: "io",
-        function: "setopts",
-        arity: 2,
-        cost: IO_FORMAT_COST,
-        func: shim_io_setopts_2,
-    },
+    // NOTE: `io:setopts/{1,2}` and `io:getopts/{0,1}` moved to
+    // `PROCESS_BIF_REGISTRY` so they can store/read per-process opts on
+    // `Process::io_opts` (the BIF-level intercept replaces the missing
+    // io_server round-trip; see `crate::io_format`).
     BifEntry {
         module: "prim_tty",
         function: "isatty",

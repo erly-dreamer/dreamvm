@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 
 use dreamvm_gc::ProcessHeap;
 use dreamvm_mailbox::Mailbox;
-use dreamvm_term::Pid;
+use dreamvm_term::{AtomIndex, Pid, Term};
 use erly_symbols::Pid as ErlPid;
 use erly_symbols::Ref as ErlRef;
 
@@ -424,6 +424,35 @@ pub struct Process {
     /// OTP source: `erts/emulator/beam/bif.c` `group_leader_0` reads
     /// `BIF_P->group_leader`; `group_leader_2` sets `rp->group_leader`.
     pub group_leader: Option<ErlPid>,
+
+    /// Per-process IO-server option storage for `io:setopts/{1,2}` /
+    /// `io:getopts/{0,1}` (v0.5 Phase 4 minimal substrate).
+    ///
+    /// Real OTP routes `io:setopts(Io, Opts)` through an `{io_request, From,
+    /// Mref, {setopts, Opts}}` message to the target io_server (e.g. `group`
+    /// at `lib/kernel/src/group.erl::handle_info({io_request, ..., {setopts,
+    /// Opts}, ...})`) which stores the parsed opts on the io_server's `#state{}`
+    /// record (`binary`, `encoding`, `echo`, `expand_fun`, `line_history`,
+    /// `log`, etc.). DREAM has no real io_server at v0.5: the BIFs are
+    /// intercepted directly. To make `io:getopts/{0,1}` honest about what
+    /// `io:setopts/{1,2}` was told, the parsed opts are stored here on the
+    /// calling process. The IoDevice argument to the arity-2 forms is
+    /// ignored -- single-tenant, single-server -- and the calling process's
+    /// dict is read/written regardless.
+    ///
+    /// This is an explicit divergence from the OTP semantics, where opts
+    /// live on the io_server, not the caller. The observable effect for a
+    /// single caller talking to its own group leader is the same (setopts
+    /// followed by getopts on the same device by the same process round-
+    /// trips honestly); cross-process visibility of opts set by another
+    /// process is the missing piece, queued behind the real io-server
+    /// substrate work (see `docs/process/backlog.md` *io-server
+    /// architecture*).
+    ///
+    /// OTP source: `lib/kernel/src/group.erl::setopts/2` and
+    /// `lib/kernel/src/group.erl::getopts/1`; the `#state{}` record fields
+    /// `read_type`, `encoding`, `echo`, `expand_fun`, `save_history`, `log`.
+    pub io_opts: HashMap<AtomIndex, Term>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -470,6 +499,7 @@ impl Process {
             receive_timed_out: None,
             pinned_code_gen: None,
             group_leader: None,
+            io_opts: HashMap::new(),
         }
     }
 

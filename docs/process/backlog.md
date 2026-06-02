@@ -84,13 +84,6 @@ Bounded = single chunk of work, no substrate prerequisites.
   where OTP would surface `noproc` / similar. Thread the same
   `is_alive` predicate through each.
 
-- **`io:setopts/{1,2}` doesn't store the option list.** Always
-  returns `ok`; `io:getopts/1` reads back default values. Add
-  per-process opts dict (small map keyed by atom). Real fix is a
-  `dreamvm_standard_io` io-server process (own backlog entry under
-  *Substantial substrate*), but the per-process dict makes the
-  read-back honest in the meantime.
-
 - **`erlang:float_to_binary/{1,2}` missing.** 3 OTP callers
   including `io_lib` + the `:json` encoder Phoenix uses for
   LiveView assigns. `Elixir.Float.to_string/{1,2}` delegates to

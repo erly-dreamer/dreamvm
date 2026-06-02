@@ -3401,6 +3401,45 @@ fn shim_garbage_collect_1(
     bif_garbage_collect_1_inner(caller, args[0].clone(), table)
 }
 
+// io:setopts / io:getopts -- per-process opts storage. See
+// `crate::io_format` module docstring for the BEAM-compat rationale.
+
+fn shim_io_setopts_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    crate::io_format::bif_io_setopts_1_inner(caller, args[0].clone(), table)
+}
+
+fn shim_io_setopts_2(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    crate::io_format::bif_io_setopts_2_inner(caller, args[0].clone(), args[1].clone(), table)
+}
+
+fn shim_io_getopts_0(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    crate::io_format::bif_io_getopts_0_inner(caller, table)
+}
+
+fn shim_io_getopts_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    crate::io_format::bif_io_getopts_1_inner(caller, args[0].clone(), table)
+}
+
 // ---------------------------------------------------------------------------
 // ProcessBifEntry / ProcessBifTable
 // ---------------------------------------------------------------------------
@@ -3675,6 +3714,39 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: GARBAGE_COLLECT1_COST,
         func: shim_garbage_collect_1,
+    },
+    // --- io:setopts / io:getopts (per-process opts storage, v0.5 Phase 4) ---
+    //
+    // Process-aware because the BIF body needs to read/write
+    // `Process::io_opts` on the caller's process slot. See
+    // `crate::io_format` module docstring for the BEAM-compat rationale.
+    ProcessBifEntry {
+        module: "io",
+        function: "setopts",
+        arity: 1,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: shim_io_setopts_1,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "setopts",
+        arity: 2,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: shim_io_setopts_2,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "getopts",
+        arity: 0,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: shim_io_getopts_0,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "getopts",
+        arity: 1,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: shim_io_getopts_1,
     },
 ];
 

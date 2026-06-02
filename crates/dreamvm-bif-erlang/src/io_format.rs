@@ -33,7 +33,8 @@ use std::io::Write as _;
 
 use dreamvm_error::Exception;
 use dreamvm_etf::dream_to_etf_unindexed;
-use dreamvm_term::{Repr, Term};
+use dreamvm_process::ProcessTable;
+use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::format as iolib_format;
 
@@ -238,48 +239,279 @@ pub fn bif_io_fwrite_3(device: Term, format: Term, args: Term) -> Result<Term, E
 }
 
 // ---------------------------------------------------------------------------
-// io:setopts / io:getopts -- io-server option BIFs
+// io:setopts / io:getopts -- io-server option BIFs (per-process storage)
 // ---------------------------------------------------------------------------
 //
-// OTP's `io:setopts/2` (`lib/stdlib/src/io.erl:1620`) and `io:getopts/1`
-// dispatch through `io:request/3` -> `execute_request/3`, which sends a
-// `{io_request, Self, Mref, ...}` message to the target io_server and
-// blocks in `receive` for the reply. DREAM has no standard_io io_server
-// at v0.5 (the placeholder group leader never replies), so the user-module
-// path hangs forever after Phase 4's elixir:start hits the
-// `ok = io:setopts(standard_io, [binary])` line.
+// OTP's `io:setopts/2` (`lib/stdlib/src/io.erl::setopts/2`) and
+// `io:getopts/{0,1}` dispatch through `io:request/3` -> `execute_request/3`,
+// which sends an `{io_request, Self, Mref, {setopts, Opts} | getopts}`
+// message to the target io_server and blocks in `receive` for the reply.
+// The default standard_io io_server -- `lib/kernel/src/group.erl` -- handles
+// the request in `handle_info({io_request, From, ReplyAs, {setopts, Opts}},
+// Data)` and `handle_info({io_request, From, ReplyAs, getopts}, Data)`,
+// storing parsed opts on the `#state{}` record (`read_type`, `encoding`,
+// `echo`, `expand_fun`, `save_history`, `log`).
 //
-// Intercepting at the BIF level returns `ok` synchronously, bypassing the
-// io_request round-trip. The visible BEAM semantics match: option lists
-// configure the io_server's encoding / line-buffering, which DREAM does
-// not yet model -- accepting the call is a no-op behaviourally equivalent
-// to "applied the options, no objection." Real io-server work lands when
-// a Phase 5+ consumer surfaces option-dependent behaviour (line vs binary
-// reads, encoding round-trips).
+// DREAM has no standard_io io_server at v0.5: the placeholder group leader
+// never replies to `{io_request, ...}`, so the user-module path hangs
+// forever after Phase 4's elixir:start hits `ok = io:setopts(standard_io,
+// [binary])`. The BIFs are intercepted at the dispatch boundary to
+// short-circuit the round-trip.
 //
-// `io:getopts/1` mirrors the same pattern; DREAM returns an empty option
-// list (the OTP default for an io_server with no per-process overrides).
+// The previous intercept stored nothing: `io:setopts/{1,2}` returned `ok`
+// and threw the opts away; `io:getopts/{0,1}` returned the static defaults.
+// A `.beam` caller that did `io:setopts(standard_io, [binary])` then
+// pattern-matched `io:getopts(standard_io)` against the stored value got
+// the stale default -- silent BEAM divergence.
+//
+// THIS chunk closes the divergence with the minimum substrate: per-process
+// opts storage on `Process::io_opts`. The IoDevice argument to the arity-2
+// forms is IGNORED -- single-tenant v0.5 has one effective io_server, so
+// every caller talks to the same logical opt store, projected through its
+// own process. The full io-server (with cross-process opt visibility and
+// `io:put_chars` / `io:get_chars` working end-to-end) is the followup
+// landing in a later Phase 4/5 substrate chunk.
+//
+// Default opt values returned by `io:getopts` when nothing has been set
+// match OTP `group.erl::getopts/1` for a freshly-started shell-less io_server:
+// `binary -> false`, `encoding -> latin1`, `echo -> true`,
+// `expand_fun -> false`, `line_history -> true`, `log -> none`.
+// The exact value set varies by io_server type in OTP; DREAM's defaults
+// cover the ones a Phoenix / Elixir boot pattern-matches against.
 
 /// `io:setopts/2` -- configure io-server options.
 ///
-/// OTP source: `lib/stdlib/src/io.erl` `setopts/2`. DREAM intercepts to
-/// short-circuit the io_server round-trip; see module-level docstring.
-#[dreamvm_bif_macro::bif(module = "io", name = "setopts", arity = 2, cost = 1)]
-pub fn bif_io_setopts_2(_io: Term, _opts: Term) -> Result<Term, Exception> {
-    Ok(Term::atom(
-        erly_symbols::Atom::from_utf8(b"ok").expect("ok is valid atom"),
-    ))
+/// Parses the proplist into `(Key, Value)` pairs and stores them on the
+/// calling process's `io_opts` dict. The IoDevice argument is accepted
+/// but not used: v0.5 is single-tenant with one effective io_server, so
+/// per-process storage is honest enough for `getopts` round-trips by the
+/// same caller. Returns `ok` on success, `error:badarg` on malformed opts
+/// (OTP returns `{error, enotsup}` for unrecognised keys via the io-server
+/// reply path; we follow OTP-strict badarg here to surface bad usage loud,
+/// matching `proplists:unfold` -> `do_setopts` shape -- OTP itself only
+/// rejects unrecognised KEYS, not bad VALUE shapes; DREAM matches that.)
+///
+/// OTP source: `lib/kernel/src/group.erl::setopts/2` -- parses
+/// `proplists:unfold(proplists:substitute_negations([{list, binary}],
+/// expand_encoding(Opts0)))`, then `check_valid_opts/2`, then
+/// `do_setopts/2`.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "setopts",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_setopts_2(
+    caller: &Pid,
+    _io: Term,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    apply_setopts(caller, &opts, table)
 }
 
 /// `io:setopts/1` -- configure the default io-server's options.
 ///
-/// OTP source: `lib/stdlib/src/io.erl` `setopts/1`. Same rationale as
-/// `io:setopts/2`.
-#[dreamvm_bif_macro::bif(module = "io", name = "setopts", arity = 1, cost = 1)]
-pub fn bif_io_setopts_1(_opts: Term) -> Result<Term, Exception> {
-    Ok(Term::atom(
-        erly_symbols::Atom::from_utf8(b"ok").expect("ok is valid atom"),
-    ))
+/// Equivalent to `io:setopts(default_input(), Opts)` -- the default device
+/// argument is irrelevant in DREAM's per-process model.
+///
+/// OTP source: `lib/stdlib/src/io.erl::setopts/1` -- delegates to
+/// `setopts(default_input(), Opts)`.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "setopts",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_setopts_1(
+    caller: &Pid,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    apply_setopts(caller, &opts, table)
+}
+
+/// `io:getopts/1` -- read back the io-server's options.
+///
+/// Returns a proper list of `{Key, Value}` tuples. Each OTP-documented key
+/// is included: stored values override defaults. The IoDevice argument is
+/// accepted but not used (see the module-level note on per-process
+/// storage).
+///
+/// OTP source: `lib/stdlib/src/io.erl::getopts/1` -> `request(Io, getopts)`,
+/// handled by `lib/kernel/src/group.erl::getopts/1` which projects the
+/// `#state{}` record fields into a proplist. The default key set DREAM
+/// returns -- `expand_fun`, `echo`, `line_history`, `log`, `binary`,
+/// `encoding` -- mirrors the six-field projection in `group.erl::getopts/1`
+/// minus the terminal map (which depends on a live driver DREAM does not
+/// model at v0.5).
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "getopts",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_getopts_1(
+    caller: &Pid,
+    _io: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    Ok(build_getopts_reply(caller, table))
+}
+
+/// `io:getopts/0` -- read back the default io-server's options.
+///
+/// Equivalent to `io:getopts(default_input())`. OTP source:
+/// `lib/stdlib/src/io.erl::getopts/0` -> `getopts(default_input())`.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "getopts",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_getopts_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    Ok(build_getopts_reply(caller, table))
+}
+
+// --- setopts / getopts helpers ----------------------------------------------
+
+/// Apply a parsed opts list to the caller's `Process::io_opts`.
+///
+/// Returns `ok` on success, `error:badarg` on a malformed opts list. The
+/// caller's process slot is fetched via `ProcessTable::get_mut`; an
+/// exiting / unknown caller produces `ok` with no storage effect (matches
+/// the OTP behaviour where an io_request to a dead process is dropped).
+fn apply_setopts(caller: &Pid, opts: &Term, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let parsed = parse_setopts_list(opts).ok_or_else(Exception::badarg_no_interner)?;
+    if let Some(proc) = table.get_mut(caller.inner()) {
+        for (key, value) in parsed {
+            proc.io_opts.insert(key, value);
+        }
+    }
+    Ok(atom_ok())
+}
+
+/// Parse an io:setopts proplist into a flat `(AtomIndex, Term)` Vec.
+///
+/// Accepts the shapes OTP's `group.erl::expand_encoding` /
+/// `proplists:unfold` / `proplists:substitute_negations` produce:
+///   - `{Key, Value}` 2-tuples.
+///   - Bare atom shortcuts: `binary` -> `{binary, true}`,
+///     `list` -> `{binary, false}` (per OTP's `substitute_negations`
+///     `[{list, binary}]`); `latin1` / `unicode` / `utf8` ->
+///     `{encoding, ...}` (per `expand_encoding`).
+///
+/// Returns `None` on a non-list shape, an improper list, or a list
+/// element that is not one of the recognised forms. OTP's
+/// `check_valid_opts/2` rejects unknown keys with `{error, enotsup}`; we
+/// follow OTP-strict here and return `badarg` for unknown keys / shapes.
+fn parse_setopts_list(opts: &Term) -> Option<Vec<(AtomIndex, Term)>> {
+    let mut out = Vec::new();
+    let mut cur = opts;
+    loop {
+        match &cur.0 {
+            Repr::Nil => return Some(out),
+            Repr::Cons(cell) => {
+                let entry = &cell.0;
+                match &entry.0 {
+                    // `{Key, Value}` two-tuple.
+                    Repr::Tuple(t) if t.len() == 2 => {
+                        if let Repr::Atom(key) = &t[0].0 {
+                            out.push((key.clone(), t[1].clone()));
+                        } else {
+                            return None;
+                        }
+                    }
+                    // Bare atom shortcut: `binary`, `list`, `latin1`,
+                    // `unicode`, `utf8`.
+                    Repr::Atom(a) => match a.atom().as_str() {
+                        "binary" => out.push((a.clone(), term_atom("true"))),
+                        "list" => out.push((atom_index("binary"), term_atom("false"))),
+                        "latin1" => out.push((atom_index("encoding"), term_atom("latin1"))),
+                        "unicode" => out.push((atom_index("encoding"), term_atom("unicode"))),
+                        "utf8" => out.push((atom_index("encoding"), term_atom("utf8"))),
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+                cur = &cell.1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Build the `io:getopts` reply list -- per-process stored values overriding
+/// the OTP-faithful defaults.
+fn build_getopts_reply(caller: &Pid, table: &mut ProcessTable) -> Term {
+    let stored = table
+        .get(caller.inner())
+        .map(|p| p.io_opts.clone())
+        .unwrap_or_default();
+    let mut entries: Vec<(AtomIndex, Term)> = default_getopts()
+        .into_iter()
+        .map(|(k, v)| (atom_index(k), v))
+        .collect();
+    // Override defaults with stored values; preserve OTP's key order.
+    for (key, value) in entries.iter_mut() {
+        if let Some(v) = stored.get(key) {
+            *value = v.clone();
+        }
+    }
+    // Append any stored keys that are not in the default set so a caller
+    // that set a custom key can read it back (defensive; OTP rejects
+    // unknown keys at setopts time, so this list is empty in practice).
+    for (key, value) in stored.iter() {
+        if !entries.iter().any(|(k, _)| k == key) {
+            entries.push((key.clone(), value.clone()));
+        }
+    }
+    list_of_pairs(entries)
+}
+
+/// The OTP-default getopts key set, per `group.erl::getopts/1`'s state
+/// projection minus the terminal-map (`{terminal, ...}`) which depends on
+/// a live driver DREAM does not model at v0.5.
+fn default_getopts() -> Vec<(&'static str, Term)> {
+    vec![
+        ("expand_fun", term_atom("false")),
+        ("echo", term_atom("true")),
+        ("line_history", term_atom("true")),
+        ("log", term_atom("none")),
+        ("binary", term_atom("false")),
+        ("encoding", term_atom("latin1")),
+    ]
+}
+
+/// Build a proper list of `{Key, Value}` two-tuples.
+fn list_of_pairs(pairs: Vec<(AtomIndex, Term)>) -> Term {
+    let mut acc = Term(Repr::Nil);
+    for (k, v) in pairs.into_iter().rev() {
+        let pair = Term(Repr::Tuple(vec![Term(Repr::Atom(k)), v]));
+        acc = Term(Repr::Cons(Box::new((pair, acc))));
+    }
+    acc
+}
+
+/// Intern an atom name as a `Term`.
+fn term_atom(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
+}
+
+/// Build an `AtomIndex` for a literal name via a fresh `AtomTable`.
+///
+/// Equality on `AtomIndex` is defined on the wrapped canonical `Atom`
+/// (`dreamvm-term::atom_index`), so two `AtomIndex` values from different
+/// `AtomTable` instances compare equal iff their atoms are equal. The fresh
+/// table here is fine for the small fixed key set; we do not need to share
+/// a global atom-table reference at this BIF surface.
+fn atom_index(name: &str) -> AtomIndex {
+    let tmp = dreamvm_atom_table::AtomTable::default();
+    tmp.intern(name).expect("intern valid atom")
 }
 
 // ---------------------------------------------------------------------------
@@ -604,22 +836,169 @@ mod tests {
 #[cfg(test)]
 mod phase4_iter_tests {
     use super::*;
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
     use dreamvm_term::Term;
 
     fn atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
     }
 
+    /// Build a fresh ProcessTable + spawn one process; return both.
+    fn make_table_with_caller() -> (ProcessTable, Pid) {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        (table, caller)
+    }
+
+    /// Build a proper Erlang list of items.
+    fn elist(items: Vec<Term>) -> Term {
+        let mut acc = Term(Repr::Nil);
+        for it in items.into_iter().rev() {
+            acc = Term(Repr::Cons(Box::new((it, acc))));
+        }
+        acc
+    }
+
+    /// Walk a proper list and return its elements as a Vec.
+    fn from_list(list: &Term) -> Vec<Term> {
+        let mut out = Vec::new();
+        let mut cur = list;
+        loop {
+            match &cur.0 {
+                Repr::Nil => return out,
+                Repr::Cons(cell) => {
+                    out.push(cell.0.clone());
+                    cur = &cell.1;
+                }
+                _ => return out,
+            }
+        }
+    }
+
+    /// Find the {Key, Value} pair for `key` in a getopts reply list.
+    fn lookup_opt(reply: &Term, key: &str) -> Option<Term> {
+        for entry in from_list(reply) {
+            if let Repr::Tuple(t) = &entry.0
+                && t.len() == 2
+                && let Repr::Atom(a) = &t[0].0
+                && a.atom().as_str() == key
+            {
+                return Some(t[1].clone());
+            }
+        }
+        None
+    }
+
     #[test]
-    fn io_setopts_2_accepts_any_opts_returns_ok() {
-        let r = bif_io_setopts_2_inner(atom("standard_io"), Term::nil()).unwrap();
+    fn io_setopts_2_stores_and_returns_ok() {
+        let (mut table, caller) = make_table_with_caller();
+        let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        let r = bif_io_setopts_2_inner(&caller, atom("standard_io"), opts, &mut table).unwrap();
         assert_eq!(r, atom("ok"));
     }
 
     #[test]
-    fn io_setopts_1_accepts_any_opts_returns_ok() {
-        let r = bif_io_setopts_1_inner(Term::nil()).unwrap();
+    fn io_setopts_1_stores_and_returns_ok() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_setopts_1_inner(&caller, Term::nil(), &mut table).unwrap();
         assert_eq!(r, atom("ok"));
+    }
+
+    #[test]
+    fn setopts_then_getopts_round_trips() {
+        let (mut table, caller) = make_table_with_caller();
+        let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
+        let reply = bif_io_getopts_1_inner(&caller, atom("standard_io"), &mut table).unwrap();
+        assert_eq!(
+            lookup_opt(&reply, "binary"),
+            Some(atom("true")),
+            "binary should round-trip to true"
+        );
+    }
+
+    #[test]
+    fn getopts_returns_otp_defaults_with_no_setopts() {
+        let (mut table, caller) = make_table_with_caller();
+        let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
+        // OTP-default keys all present.
+        assert_eq!(lookup_opt(&reply, "binary"), Some(atom("false")));
+        assert_eq!(lookup_opt(&reply, "encoding"), Some(atom("latin1")));
+        assert_eq!(lookup_opt(&reply, "echo"), Some(atom("true")));
+        assert_eq!(lookup_opt(&reply, "line_history"), Some(atom("true")));
+        assert_eq!(lookup_opt(&reply, "log"), Some(atom("none")));
+        assert_eq!(lookup_opt(&reply, "expand_fun"), Some(atom("false")));
+    }
+
+    #[test]
+    fn setopts_bare_atom_binary_expands_to_true() {
+        // OTP's `proplists:unfold` turns a bare `binary` atom into
+        // `{binary, true}` before storage.
+        let (mut table, caller) = make_table_with_caller();
+        let opts = elist(vec![atom("binary")]);
+        bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
+        let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
+        assert_eq!(lookup_opt(&reply, "binary"), Some(atom("true")));
+    }
+
+    #[test]
+    fn setopts_bare_atom_list_expands_to_binary_false() {
+        // OTP's `proplists:substitute_negations([{list, binary}], _)` turns
+        // a bare `list` atom into `{binary, false}`.
+        let (mut table, caller) = make_table_with_caller();
+        // First set binary -> true, then `list` should flip it back to false.
+        let opts1 = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        bif_io_setopts_1_inner(&caller, opts1, &mut table).unwrap();
+        let opts2 = elist(vec![atom("list")]);
+        bif_io_setopts_1_inner(&caller, opts2, &mut table).unwrap();
+        let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
+        assert_eq!(lookup_opt(&reply, "binary"), Some(atom("false")));
+    }
+
+    #[test]
+    fn setopts_bare_atom_latin1_unicode_become_encoding() {
+        // `expand_encoding([latin1])` -> `[{encoding, latin1}]`.
+        let (mut table, caller) = make_table_with_caller();
+        let opts = elist(vec![atom("unicode")]);
+        bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
+        let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
+        assert_eq!(lookup_opt(&reply, "encoding"), Some(atom("unicode")));
+    }
+
+    #[test]
+    fn setopts_2_ignores_device_arg() {
+        // v0.5 single-tenant: the device argument is accepted but ignored;
+        // storage always lands on the caller's per-process dict. A non-self
+        // pid as device still results in `ok` + per-caller storage.
+        let (mut table, caller) = make_table_with_caller();
+        let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
+        // A bogus device value: still accepted (no device dispatch at v0.5).
+        let r =
+            bif_io_setopts_2_inner(&caller, atom("not_a_real_device"), opts, &mut table).unwrap();
+        assert_eq!(r, atom("ok"));
+        let reply = bif_io_getopts_1_inner(&caller, atom("standard_io"), &mut table).unwrap();
+        assert_eq!(lookup_opt(&reply, "binary"), Some(atom("true")));
+    }
+
+    #[test]
+    fn setopts_malformed_opts_is_badarg() {
+        // An integer in the proplist position is neither a recognised atom
+        // nor a {Key, Value} 2-tuple.
+        let (mut table, caller) = make_table_with_caller();
+        let opts = elist(vec![Term::int(42)]);
+        let r = bif_io_setopts_1_inner(&caller, opts, &mut table);
+        assert!(r.is_err(), "non-recognised opt entry must be badarg");
+    }
+
+    #[test]
+    fn setopts_non_list_is_badarg() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_setopts_1_inner(&caller, atom("not_a_list"), &mut table);
+        assert!(r.is_err(), "non-list opts must be badarg");
     }
 
     #[test]
