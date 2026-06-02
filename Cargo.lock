@@ -1069,6 +1069,7 @@ dependencies = [
  "dreamvm-mailbox",
  "dreamvm-process",
  "dreamvm-term",
+ "dreamvm-test-epmd",
  "erly-epmd-tokio",
  "erly-erldist",
  "erly-erldist-tls-tokio",
@@ -1266,6 +1267,7 @@ dependencies = [
  "dreamvm-process",
  "dreamvm-rust-process",
  "dreamvm-term",
+ "dreamvm-test-epmd",
  "erly-epmd-tokio",
  "erly-erldist-tokio",
  "erly-etf",
@@ -1386,6 +1388,15 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "proptest",
+]
+
+[[package]]
+name = "dreamvm-test-epmd"
+version = "0.4.0"
+dependencies = [
+ "erly-epmd-tokio",
+ "erly-erldist-tokio",
+ "erly-symbols",
 ]
 
 [[package]]

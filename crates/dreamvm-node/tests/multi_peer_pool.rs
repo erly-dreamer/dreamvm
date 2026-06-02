@@ -39,8 +39,8 @@ use erly_erldist_tokio::{
 use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
 
-mod common;
 use common::{EpmdGuard, epmd_available, initiator_dflags};
+use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c3poolcookie";
 

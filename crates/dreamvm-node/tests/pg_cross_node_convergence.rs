@@ -50,8 +50,8 @@ use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 
-mod common;
 use common::{EpmdGuard, epmd_available};
+use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "pg_converge_cookie";
 const SCOPE: &str = "pg";

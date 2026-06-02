@@ -26,6 +26,10 @@ thiserror = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+# Shared private-EPMD test harness (EpmdGuard + initiator helpers); replaces
+# the per-crate `tests/common/mod.rs` duplicate that lived alongside this one
+# under dreamvm-distribution.
+dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 # EPMD client for the visible-node round-trip test (port_please assertions).
 erly-epmd-tokio = { workspace = true }
 # ETF terms for the multi-peer pool test: the erly initiators dialing DREAM

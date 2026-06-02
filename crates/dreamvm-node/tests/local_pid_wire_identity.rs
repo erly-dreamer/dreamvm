@@ -48,8 +48,8 @@ use erly_erldist_tokio::{
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid};
 
-mod common;
 use common::{EpmdGuard, epmd_available, initiator_dflags, initiator_identity};
+use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c4cwirecookie";
 

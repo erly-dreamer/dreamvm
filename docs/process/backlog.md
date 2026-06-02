@@ -182,20 +182,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   ExportLookup` accessor on `ProcessBifCtx` (substantial BIF-
   surface change). File: `crates/dreamvm-bif-erlang/src/export_registry.rs`.
 
-- **`EpmdGuard` harness duplicated across `dreamvm-node` and
-  `dreamvm-distribution`.** Two copies of
-  `tests/common/mod.rs` (with the EpmdGuard, free_port,
-  initiator_identity, otp_command helpers + the new
-  EPMD_BIND_GATE / start_on_free_port). When the race fix
-  landed for `dreamvm-node` this session, the same race in
-  `dreamvm-distribution` surfaced on workspace-wide cargo test
-  and needed the same fix copy-pasted. **Fix:** consolidate
-  into a single `dreamvm-test-epmd` (or extend
-  `dreamvm-test-harness`) crate that both test trees
-  `[dev-dependencies]` consume. Tooling refactor; legitimate
-  deferral but a real maintenance smell.
-
-
 ## Known issues (latent)
 
 Test infra glitches and design characteristics worth recording so

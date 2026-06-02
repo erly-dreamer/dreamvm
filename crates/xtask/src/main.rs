@@ -361,6 +361,7 @@ fn cmd_check_layers() -> Result<(), String> {
         "xtask",
         "dreamvm-test-harness",
         "dreamvm-test-fixtures",
+        "dreamvm-test-epmd",
         "dreamvm-bif-macro",
         // v0.5 G1: the whole-system acceptance harness. It links no runtime
         // crate -- it drives the shipped `dreamvm-cli` binary as OS processes

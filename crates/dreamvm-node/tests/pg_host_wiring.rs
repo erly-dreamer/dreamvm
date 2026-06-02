@@ -36,8 +36,8 @@ use erly_erldist_tokio::DistMessage;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
 
-mod common;
 use common::{EpmdGuard, epmd_available, initiator_dflags};
+use dreamvm_test_epmd as common;
 
 const HOST_NODE: &str = "dream@127.0.0.1";
 const COOKIE: &str = "test_cookie";

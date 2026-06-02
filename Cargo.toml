@@ -16,6 +16,9 @@ members = [
     "crates/dreamvm-cli",
     "crates/dreamvm-test-harness",
     "crates/dreamvm-test-fixtures",
+    # Shared private-EPMD harness for the node + distribution integration
+    # tests (test-infra; no runtime consumers, excluded from the layer map).
+    "crates/dreamvm-test-epmd",
     "crates/dreamvm-bif-macro",
     "crates/dreamvm-bif-traits",
     "crates/dreamvm-mailbox",

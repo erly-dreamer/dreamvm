@@ -42,8 +42,8 @@ use erly_erldist_tokio::{
 };
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
-mod common;
 use common::{EpmdGuard, epmd_available, initiator_dflags};
+use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c4nodedowncookie";
 const PEER: &str = "dead_peer@127.0.0.1";

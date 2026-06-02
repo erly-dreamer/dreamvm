@@ -33,8 +33,8 @@ use erly_epmd_tokio::PortResponse;
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_symbols::NodeName;
 
-mod common;
 use common::{EpmdGuard, epmd_available, initiator_identity};
+use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "nodeepmdc2";
 

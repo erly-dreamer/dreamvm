@@ -42,7 +42,8 @@ use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_term::{Repr, Term};
 
 mod common;
-use common::{EpmdGuard, TlsCertFiles, epmd_available, free_port};
+use common::TlsCertFiles;
+use dreamvm_test_epmd::{EpmdGuard, epmd_available, free_port};
 
 const COOKIE: &str = "tlsdistcookie";
 

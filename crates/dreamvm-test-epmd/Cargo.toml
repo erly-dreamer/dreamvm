@@ -1,0 +1,15 @@
+[package]
+name = "dreamvm-test-epmd"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Shared private-EPMD test harness for the distribution / node integration tests"
+
+[dependencies]
+erly-epmd-tokio = { workspace = true }
+erly-erldist-tokio = { workspace = true }
+erly-symbols = { workspace = true }
+
+[lints]
+workspace = true

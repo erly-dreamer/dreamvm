@@ -1,19 +1,18 @@
-//! Shared private-EPMD harness for the node-coordinator integration tests.
+//! Shared private-EPMD harness for the distribution / node integration tests.
 //!
-//! `DreamNode::listen` registers with EPMD, so the coordinator's discovery /
-//! accept tests need a live daemon. We run a *private* `epmd` on an ephemeral
-//! port and tear it down on drop. The C2 review flagged the per-file
-//! duplication of this harness; this module is the single copy the node crate's
-//! tests (`epmd_visible_node`, `multi_peer_pool`) share.
+//! Both `dreamvm-node` (`DreamNode::listen` registers with EPMD) and
+//! `dreamvm-distribution` (`DistServer::bind` registers via the public erly
+//! `bind`) need a live daemon for their acceptor tests. We run a *private*
+//! `epmd` on an ephemeral port and tear it down on drop, so the suites never
+//! touch a system-wide daemon and can run in parallel. Previously the harness
+//! was duplicated as `tests/common/mod.rs` under both crates; this crate is the
+//! single source of truth they both consume as a `[dev-dependencies]` entry.
 //!
 //! All tests self-skip when `epmd` is absent on PATH (headless CI convention).
 //!
 //! # OTP reference
 //!
 //! EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
-
-// Not every test binary uses every item; silence dead-code per-binary warnings.
-#![allow(dead_code)]
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
@@ -73,7 +72,7 @@ impl EpmdGuard {
     /// Pick a free TCP port and start a private `epmd` on it, retrying on
     /// startup failure (the spawned daemon's bind can lose to a racing peer
     /// in the brief window between port-pick and bind). Returns `None` only
-    /// after `max_attempts` retries, or if `epmd` cannot be invoked at all.
+    /// after `MAX_ATTEMPTS` retries, or if `epmd` cannot be invoked at all.
     pub fn start_on_free_port() -> Option<Self> {
         const MAX_ATTEMPTS: usize = 8;
         let _gate = EPMD_BIND_GATE.lock().expect("EPMD_BIND_GATE poisoned");
