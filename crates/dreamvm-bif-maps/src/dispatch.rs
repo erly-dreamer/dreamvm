@@ -21,17 +21,17 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::access::{
-    maps_find_inner, maps_get_2_inner, maps_get_3_inner, maps_put_inner, maps_remove_inner,
-    maps_take_inner, maps_update_inner, maps_with_inner, maps_without_inner,
+    maps_find_shim, maps_get_2_shim, maps_get_3_shim, maps_put_shim, maps_remove_shim,
+    maps_take_shim, maps_update_shim, maps_with_shim, maps_without_shim,
 };
-use crate::combination::maps_merge_inner;
+use crate::combination::maps_merge_shim;
 use crate::construction::{
-    maps_from_keys_inner, maps_from_list_inner, maps_is_key_inner, maps_new_inner, maps_size_inner,
-    maps_to_list_inner,
+    maps_from_keys_shim, maps_from_list_shim, maps_is_key_shim, maps_new_shim, maps_size_shim,
+    maps_to_list_shim,
 };
-use crate::erts_internal::bif_map_next_inner;
+use crate::erts_internal::bif_map_next_shim;
 use crate::higher_order::{maps_update_with_3_ho, maps_update_with_4_ho};
-use crate::iteration::{maps_keys_inner, maps_values_inner};
+use crate::iteration::{maps_keys_shim, maps_values_shim};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -43,96 +43,6 @@ pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
 // ---------------------------------------------------------------------------
 // Per-arity shims
 // ---------------------------------------------------------------------------
-
-fn shim_new(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    maps_new_inner()
-}
-
-fn shim_from_list(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    maps_from_list_inner(args[0].clone())
-}
-
-fn shim_to_list(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    maps_to_list_inner(args[0].clone())
-}
-
-fn shim_from_keys(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_from_keys_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_size(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    maps_size_inner(args[0].clone())
-}
-
-fn shim_is_key(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_is_key_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_get_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_get_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_get_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    maps_get_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_find(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_find_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_put(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    maps_put_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_update(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    maps_update_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_remove(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_remove_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_take(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_take_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_without(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_without_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_with(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_with_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_keys(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    maps_keys_inner(args[0].clone())
-}
-
-fn shim_values(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    maps_values_inner(args[0].clone())
-}
-
-fn shim_merge(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    maps_merge_inner(args[0].clone(), args[1].clone())
-}
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -168,42 +78,42 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "new",
         arity: 0,
         cost: 1,
-        func: shim_new,
+        func: maps_new_shim,
     },
     BifEntry {
         module: "maps",
         function: "from_list",
         arity: 1,
         cost: 3,
-        func: shim_from_list,
+        func: maps_from_list_shim,
     },
     BifEntry {
         module: "maps",
         function: "from_keys",
         arity: 2,
         cost: 3,
-        func: shim_from_keys,
+        func: maps_from_keys_shim,
     },
     BifEntry {
         module: "maps",
         function: "to_list",
         arity: 1,
         cost: 2,
-        func: shim_to_list,
+        func: maps_to_list_shim,
     },
     BifEntry {
         module: "maps",
         function: "size",
         arity: 1,
         cost: 1,
-        func: shim_size,
+        func: maps_size_shim,
     },
     BifEntry {
         module: "maps",
         function: "is_key",
         arity: 2,
         cost: 1,
-        func: shim_is_key,
+        func: maps_is_key_shim,
     },
     // --- Access + update (cost = 1-2) ---
     BifEntry {
@@ -211,63 +121,63 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "get",
         arity: 2,
         cost: 1,
-        func: shim_get_2,
+        func: maps_get_2_shim,
     },
     BifEntry {
         module: "maps",
         function: "get",
         arity: 3,
         cost: 1,
-        func: shim_get_3,
+        func: maps_get_3_shim,
     },
     BifEntry {
         module: "maps",
         function: "find",
         arity: 2,
         cost: 1,
-        func: shim_find,
+        func: maps_find_shim,
     },
     BifEntry {
         module: "maps",
         function: "put",
         arity: 3,
         cost: 2,
-        func: shim_put,
+        func: maps_put_shim,
     },
     BifEntry {
         module: "maps",
         function: "update",
         arity: 3,
         cost: 2,
-        func: shim_update,
+        func: maps_update_shim,
     },
     BifEntry {
         module: "maps",
         function: "remove",
         arity: 2,
         cost: 2,
-        func: shim_remove,
+        func: maps_remove_shim,
     },
     BifEntry {
         module: "maps",
         function: "take",
         arity: 2,
         cost: 2,
-        func: shim_take,
+        func: maps_take_shim,
     },
     BifEntry {
         module: "maps",
         function: "without",
         arity: 2,
         cost: 2,
-        func: shim_without,
+        func: maps_without_shim,
     },
     BifEntry {
         module: "maps",
         function: "with",
         arity: 2,
         cost: 2,
-        func: shim_with,
+        func: maps_with_shim,
     },
     // --- Iteration (cost = 2) ---
     BifEntry {
@@ -275,14 +185,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "keys",
         arity: 1,
         cost: 2,
-        func: shim_keys,
+        func: maps_keys_shim,
     },
     BifEntry {
         module: "maps",
         function: "values",
         arity: 1,
         cost: 2,
-        func: shim_values,
+        func: maps_values_shim,
     },
     // --- Combination (cost = 3) ---
     BifEntry {
@@ -290,7 +200,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "merge",
         arity: 2,
         cost: 3,
-        func: shim_merge,
+        func: maps_merge_shim,
     },
     // --- erts_internal iterator protocol ---
     // Backs maps.beam's iterator/next/to_list and the user-module body of
@@ -304,14 +214,9 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "map_next",
         arity: 3,
         cost: 2,
-        func: shim_map_next_3,
+        func: bif_map_next_shim,
     },
 ];
-
-fn shim_map_next_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_map_next_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
 
 // ---------------------------------------------------------------------------
 // BifTable

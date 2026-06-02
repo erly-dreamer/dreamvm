@@ -139,16 +139,6 @@ pub struct BifEntry {
     pub func: BifFn,
 }
 
-fn shim_encode(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_encode_inner(args[0].clone())
-}
-
-fn shim_decode(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_decode_inner(args[0].clone())
-}
-
 /// The v0.3 jiffy BIF registry.
 ///
 /// Two entries: `jiffy:encode/1` and `jiffy:decode/1`. Suitable for consumption
@@ -159,14 +149,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "encode",
         arity: 1,
         cost: ENCODE_COST,
-        func: shim_encode,
+        func: bif_encode_shim,
     },
     BifEntry {
         module: "jiffy",
         function: "decode",
         arity: 1,
         cost: DECODE_COST,
-        func: shim_decode,
+        func: bif_decode_shim,
     },
 ];
 
