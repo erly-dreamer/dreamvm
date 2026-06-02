@@ -263,12 +263,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   returning `Result<DispatchStep, InterpError>` collapses the
   duplication.
 
-- **`dispatch_code_bif::ensure_loaded` does the `splice` +
-  `loaded_modules` push as two separate steps** under the same
-  `if let Some(dm) = ...` arm. A `splice_and_track(ctx, dm)`
-  helper at both `ensure_loaded` and `load_file` would centralise
-  the contract.
-
 - **External-fun closure-resolution duplicate logic** lives in
   three places now (regular CallExt, `prepare_apply2_dispatch`,
   `apply_fun_inner`). Consolidating into a shared resolver is a

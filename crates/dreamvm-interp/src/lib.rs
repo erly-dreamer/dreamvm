@@ -3774,10 +3774,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                splice_module_table(&mut self.module_table, Arc::clone(&dm));
-                                if let Some(c) = ctx.as_deref_mut() {
-                                    splice_module_table(&mut c.module_table, Arc::clone(&dm));
-                                }
+                                splice_autoloaded_module(
+                                    &mut self.module_table,
+                                    ctx.as_deref_mut(),
+                                    Arc::clone(&dm),
+                                );
                                 dm
                             }
                             Ok(None) | Err(()) => {
@@ -3849,10 +3850,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                splice_module_table(&mut self.module_table, Arc::clone(&dm));
-                                if let Some(c) = ctx.as_deref_mut() {
-                                    splice_module_table(&mut c.module_table, Arc::clone(&dm));
-                                }
+                                splice_autoloaded_module(
+                                    &mut self.module_table,
+                                    ctx.as_deref_mut(),
+                                    Arc::clone(&dm),
+                                );
                             }
                             Ok(None) | Err(()) => {
                                 self.failed_autoload = Some(missing);
@@ -3934,10 +3936,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         };
                         match loaded {
                             Ok(Some(dm)) => {
-                                splice_module_table(&mut self.module_table, Arc::clone(&dm));
-                                if let Some(c) = ctx.as_deref_mut() {
-                                    splice_module_table(&mut c.module_table, Arc::clone(&dm));
-                                }
+                                splice_autoloaded_module(
+                                    &mut self.module_table,
+                                    ctx.as_deref_mut(),
+                                    Arc::clone(&dm),
+                                );
                                 dm
                             }
                             Ok(None) | Err(()) => {
@@ -4070,10 +4073,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             // Splice into the inner loop's module tables (the
                             // ctx-path reads `ctx.module_table`; the no-ctx path
                             // and closure resolution read `process.module_table`).
-                            splice_module_table(&mut self.module_table, Arc::clone(&dm));
-                            if let Some(c) = ctx.as_deref_mut() {
-                                splice_module_table(&mut c.module_table, Arc::clone(&dm));
-                            }
+                            splice_autoloaded_module(
+                                &mut self.module_table,
+                                ctx.as_deref_mut(),
+                                Arc::clone(&dm),
+                            );
                         }
                         Ok(None) | Err(()) => {
                             // Unresolvable / failed load: arm the undef-on-retry
@@ -4162,6 +4166,23 @@ fn splice_module_table(
 fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
     splice_module_table(&mut ctx.module_table, Arc::clone(&dm));
     ctx.loaded_modules.push(dm);
+}
+
+/// Splice a freshly-autoloaded module into the running process's
+/// `module_table` snapshot *and* (when a dispatch ctx is available) into
+/// the ctx via [`splice_and_track_loaded`]. The autoload-during-dispatch
+/// paths produce a loaded module that all subsequent code must see;
+/// uniform contract with the explicit `code:ensure_loaded` arm avoids
+/// stale-cache divergence between the two autoload routes.
+fn splice_autoloaded_module(
+    self_module_table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    mut ctx: Option<&mut ProcessBifCtx<'_>>,
+    dm: Arc<DreamModule>,
+) {
+    splice_module_table(self_module_table, Arc::clone(&dm));
+    if let Some(c) = ctx.as_deref_mut() {
+        splice_and_track_loaded(c, dm);
+    }
 }
 
 /// Reduction cost for `erlang:apply/2`.
