@@ -143,60 +143,56 @@ here landed in full this session.
 
 ## Last completed
 
-**Bounded BEAM-compat bug sweep (all 10 landed in parallel
-worktrees).** Per the session's stewardship-driven backlog
-re-classification, every "wait for trigger" item that was actually
-a BEAM-compat divergence got landed. Six worktree agents ran in
-parallel; each merged ff-only with cherry-pick into main.
+**Backlog cleanup + bounded BEAM-compat fixes (single-stream
+session).** Seven items closed end-to-end; preflight green
+throughout. Two BEAM-compat divergences + one cleanup pair land per
+commit so the chunk boundary is unambiguous for pickup.
 
-- **`Term::Repr::Cons` manual `Drop`** (`3f50d9a`). Replaces the
-  auto-derived recursive Drop with an iterative spine walk. ~50k
-  element lists no longer crash the VM on cleanup. Added
-  `Term::into_repr` helper and threaded through 30 partial-move
-  sites across 15 files.
-- **`math:erf/1` + `math:erfc/1`** (`7759b74`). Two-region series +
-  Laplace continued fraction, derived from first principles. Tail
-  values match OTP within ~1e-15 absolute through `erfc(10.0)`.
-- **`io:setopts/{1,2}` per-process storage** (`e57d5ec`). New
-  `io_opts: HashMap<AtomIndex, Term>` field on Process; setopts
-  and getopts honour OTP's default key set.
-- **`rand:seed/{1,2}` + `rand:uniform/{0,1}`** (`aca8e26`).
-  Xoshiro256++ with SplitMix64 seed mixing in new `rand_mod`.
-  State() tuple shape matches OTP.
-- **stdlib bundle** (`4f9d781`). `nodes/2` InfoMap populates
-  `connection_id` + `node_type` per OTP `dist.c`;
-  `float_to_binary/{1,2}` + `float_to_list/{1,2}` (Ryu via
-  `dreamvm-term::format_float`) + `list_to_float/1` (OTP grammar)
-  + `binary_to_integer/{1,2}` (i64 + BigInt overflow fallback).
-- **process introspection BIFs** (`d9caa64`). `ProcessTable::is_
-  alive` predicate; `process_info`/`link`/`monitor`/`unlink`/
-  `exit` gate on it. `spawn_opt(F, O)` with `fun_arity != 0` now
-  succeeds at the parent and the child crashes with badarity
-  (encoded via `SpawnIntent` with `erlang:apply` + `[F, []]`).
-- **`init:get_argument/1`** (`7b04b08`). New `InitArgs` type
-  threaded from `dreamvm-cli` -> `Scheduler` -> `ProcessBifCtx`.
-  Real values from VmArgs; the OTP "list-of-value-lists per flag"
-  shape is faithful.
-- **`error_logger:limit_term/1` autoload investigation closed**
-  (`b5cc292`). Not a substrate bug. The macro_log option-(a) spike
-  failed because `build_gen_server_vm` (the supervisor test setup)
-  doesn't configure a code path; production (Phoenix boot) does.
-  Preloaded `error_logger.beam` in the test VM. The macro_log
-  handler-chain fix is now unblocked at the substrate level --
-  only a design decision remains.
+- **`ProcessTable::is_alive` exhaustive match + spawn_opt atom
+  build** (`5f103c5`). `is_alive` now matches all `ProcessStatus`
+  variants exhaustively so a new variant fails to compile rather
+  than silently classifying as not-alive. `bif_spawn_opt_2_inner`'s
+  throwaway `AtomTable::default()` interns drop in favour of
+  direct `AtomIndex::pack(Atom::from_utf8(...), 0, 0)`; the packed
+  bits are never read off the `SpawnIntent` so the throwaway table
+  was dead state.
+- **`splice_autoloaded_module` helper** (`8baec01`). The four
+  autoload-during-dispatch sites in `apply_fun_inner` /
+  `dispatch_loop` open-coded the same two-step splice. Centralise
+  via a helper that defers to `splice_and_track_loaded` so the
+  autoload-during-dispatch path is symmetric with the explicit
+  `code:ensure_loaded` arm -- both routes now push to
+  `loaded_modules` so peers see the autoloaded module without
+  re-autoloading on first touch.
+- **`rand:*` per-process state** (`6750731`). The iter-46 PRNG was
+  thread-local, so time-sliced processes shared the seed and stepped
+  each other's stream. State moves to `Process::rand_state` as
+  `Option<[u64; 4]>`; the BIFs become `wants_process = true` and
+  live in `PROCESS_BIF_REGISTRY`. Lazy seeding mixes pid hash with
+  system time so two unseeded processes started in the same
+  nanosecond still observe independent streams. Narrow OTP
+  divergence: `erlang:get(rand_seed)` returns `undefined` (state is
+  on `Process`, not in pdict) -- documented in `rand_mod`'s module
+  doc; the stream itself is per-process and migration-safe.
+- **`spawn_opt(F, O)` `SpawnIntent::BadArityFun`** (`91aff1f`).
+  Promotes `SpawnIntent` from a struct to an enum with `Mfa { ... }`
+  and `BadArityFun { closure }` variants. The arity-N fun path no
+  longer encodes as a synthetic `erlang:apply(Fun, [])` intent
+  (which exits with `noproc` if `erlang.beam` isn't preloaded); the
+  scheduler builds `{badarity, {Fun, []}}` and exits the child on
+  its first slot. Parent still observes a real pid; observers see
+  EXIT / DOWN through the regular propagation path.
+- **`op_call_fun` / `op_call_fun2` dedup** (`e8069fa`). Two ~160-
+  line dispatch bodies differing only in fun-Term source, trace-
+  on/off, and autoload-label string. Factored into a single
+  `dispatch_call_fun_term(fun_term, arity, label, trace)`; each
+  opcode handler shrinks to fetch-the-closure + delegate. Trace
+  output and autoload-signal labels stay byte-identical.
 
-The session opened with the user calling out that the backlog wasn't
-actually shrinking even though items were "done." Re-reading
-`docs/stewardship/scope-and-completeness.md` revealed I'd been
-hiding BEAM-compat bugs behind invalid deferrals ("no consumer
-yet"). The reclassification pass + bounded-bug push together
-removed ~600 lines of doc rot AND closed 10 real divergences.
-
-Earlier session work (still on main, summarised here for cold
-pickup): math:* substrate + Elixir.Float intercept drop (`abbecde`
-+ `524191a`), bif-gap-sweep top-cliff (`6813438`),
-`prim_file:set_cwd/1` body tests (`8b09276`), external-fun autoload
-audit.
+Per the backlog re-classification stewardship from the prior
+session, all five fixes ship as discrete commits with the relevant
+backlog entry deleted (the git log carries the history) -- the
+"backlog actually shrinks" invariant holds.
 
 ## Scope decisions (v0.5, carried)
 
