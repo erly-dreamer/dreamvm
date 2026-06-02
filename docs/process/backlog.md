@@ -182,6 +182,19 @@ In-DREAM cleanup blocked on concrete dependencies.
   ExportLookup` accessor on `ProcessBifCtx` (substantial BIF-
   surface change). File: `crates/dreamvm-bif-erlang/src/export_registry.rs`.
 
+- **`EpmdGuard` harness duplicated across `dreamvm-node` and
+  `dreamvm-distribution`.** Two copies of
+  `tests/common/mod.rs` (with the EpmdGuard, free_port,
+  initiator_identity, otp_command helpers + the new
+  EPMD_BIND_GATE / start_on_free_port). When the race fix
+  landed for `dreamvm-node` this session, the same race in
+  `dreamvm-distribution` surfaced on workspace-wide cargo test
+  and needed the same fix copy-pasted. **Fix:** consolidate
+  into a single `dreamvm-test-epmd` (or extend
+  `dreamvm-test-harness`) crate that both test trees
+  `[dev-dependencies]` consume. Tooling refactor; legitimate
+  deferral but a real maintenance smell.
+
 
 ## Known issues (latent)
 
@@ -292,11 +305,20 @@ Not work items; design lessons that should bias future decisions.
   pattern.** Each new BIF intercept should declare its
   trigger-to-remove in the comment ("remove when math:* lands");
   each intercept-removal should measure that the boot stays green
-  AFTER removal, not just before. Instances landed this session:
-  Elixir.Float intercepts dropped after math:* substrate. Pending:
-  telemetry, re:import, logger:macro_log, rand:* (the iter-46
-  stubs were replaced but the new impl is thread-local, see
-  *bounded* list).
+  AFTER removal, not just before.
+
+- **Intercepts can mask MISSING FIXTURES, not just substrate
+  gaps.** Two cases this session were resolved this way: (1)
+  dropping the `maps:fold/3` HO intercept surfaced what looked
+  like a `gen_server:terminate/9` undef on the supervisor
+  termination path, but the real cause was that
+  `build_supervisor_vm` didn't preload `otp/maps.beam` -- the
+  intercept hid the missing fixture. (2) The native logger BIFs
+  hid the same gap for several OTP behaviour modules. **Rule:**
+  before deferring an intercept removal as "blocked on
+  substantial substrate work," try the removal against a test
+  VM that has the OTP modules the intercept would otherwise
+  call preloaded. Cheaper than profiling, often dispositive.
 
 - **Parallel worktree dispatch needs a shared base commit.** Six
   worktree agents ran in parallel this session; each agent's
