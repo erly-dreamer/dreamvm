@@ -47,6 +47,11 @@ use crate::counters::{
     COUNTERS_COST, bif_counters_add_inner, bif_counters_get_inner, bif_counters_info_inner,
     bif_counters_new_inner, bif_counters_put_inner, bif_counters_sub_inner,
 };
+use crate::elixir_float::{
+    ELIXIR_FLOAT_COST, bif_elixir_float_ceil_1_inner, bif_elixir_float_ceil_2_inner,
+    bif_elixir_float_floor_1_inner, bif_elixir_float_floor_2_inner, bif_elixir_float_round_1_inner,
+    bif_elixir_float_round_2_inner,
+};
 use crate::exc::{
     EXC_COST, bif_error_2_inner, bif_error_3_inner, bif_error_inner, bif_exit_inner,
     bif_throw_inner,
@@ -84,6 +89,11 @@ use crate::stdlib::{
     bif_system_time_1_inner, bif_time_offset_0_inner, bif_time_offset_1_inner, bif_tl_inner,
     bif_tuple_size_inner, bif_tuple_to_list_inner, bif_unique_integer_0_inner,
     bif_unique_integer_1_inner, bif_xor_inner, bif_yield_0_inner,
+};
+use crate::telemetry::{
+    TELEMETRY_COST, bif_telemetry_attach_4_inner, bif_telemetry_attach_many_4_inner,
+    bif_telemetry_detach_1_inner, bif_telemetry_execute_2_inner, bif_telemetry_execute_3_inner,
+    bif_telemetry_list_handlers_1_inner,
 };
 use crate::term_to_binary::{
     TERM_TO_BINARY_COST, bif_binary_to_term_1_inner, bif_binary_to_term_2_inner,
@@ -976,6 +986,76 @@ fn shim_binary_mod_at_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_binary_mod_compile_pattern_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_binary_compile_pattern_1_inner(args[0].clone())
+}
+
+fn shim_telemetry_attach_4(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    bif_telemetry_attach_4_inner(
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        args[3].clone(),
+    )
+}
+
+fn shim_telemetry_attach_many_4(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    bif_telemetry_attach_many_4_inner(
+        args[0].clone(),
+        args[1].clone(),
+        args[2].clone(),
+        args[3].clone(),
+    )
+}
+
+fn shim_telemetry_detach_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_telemetry_detach_1_inner(args[0].clone())
+}
+
+fn shim_telemetry_execute_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_telemetry_execute_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_telemetry_execute_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_telemetry_execute_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_telemetry_list_handlers_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_telemetry_list_handlers_1_inner(args[0].clone())
+}
+
+fn shim_elixir_float_ceil_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_elixir_float_ceil_1_inner(args[0].clone())
+}
+
+fn shim_elixir_float_ceil_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_elixir_float_ceil_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_elixir_float_floor_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_elixir_float_floor_1_inner(args[0].clone())
+}
+
+fn shim_elixir_float_floor_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_elixir_float_floor_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_elixir_float_round_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_elixir_float_round_1_inner(args[0].clone())
+}
+
+fn shim_elixir_float_round_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_elixir_float_round_2_inner(args[0].clone(), args[1].clone())
 }
 
 fn shim_binary_mod_longest_common_prefix_1(args: &[Term]) -> Result<Term, Exception> {
@@ -2347,6 +2427,99 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: UNICODE_COST,
         func: shim_characters_to_binary_3,
+    },
+    // --- telemetry:* (v0.5 Phase 5 iter 6 band-aid; see telemetry module
+    // doc-comment). The handler chain is observably a no-op at v0.5; the
+    // intercepts exist so `Phoenix.Logger.install/0`'s `for {key, fun} <-
+    // handlers do :telemetry.attach(...) end` does not hit the apply_fun-
+    // cannot-park gap on the gen_server:call each attach issues.
+    BifEntry {
+        module: "telemetry",
+        function: "attach",
+        arity: 4,
+        cost: TELEMETRY_COST,
+        func: shim_telemetry_attach_4,
+    },
+    BifEntry {
+        module: "telemetry",
+        function: "attach_many",
+        arity: 4,
+        cost: TELEMETRY_COST,
+        func: shim_telemetry_attach_many_4,
+    },
+    BifEntry {
+        module: "telemetry",
+        function: "detach",
+        arity: 1,
+        cost: TELEMETRY_COST,
+        func: shim_telemetry_detach_1,
+    },
+    BifEntry {
+        module: "telemetry",
+        function: "execute",
+        arity: 2,
+        cost: TELEMETRY_COST,
+        func: shim_telemetry_execute_2,
+    },
+    BifEntry {
+        module: "telemetry",
+        function: "execute",
+        arity: 3,
+        cost: TELEMETRY_COST,
+        func: shim_telemetry_execute_3,
+    },
+    BifEntry {
+        module: "telemetry",
+        function: "list_handlers",
+        arity: 1,
+        cost: TELEMETRY_COST,
+        func: shim_telemetry_list_handlers_1,
+    },
+    // --- Elixir.Float (v0.5 Phase 5 iter 6). Elixir.Float.beam can't be
+    // IR-lowered (opcode 118 bs_get_float2); intercept the ceil/floor/round
+    // surface natively. Phoenix.PubSub.Supervisor:init/1 uses Float.ceil/1
+    // to size the registry's partition count.
+    BifEntry {
+        module: "Elixir.Float",
+        function: "ceil",
+        arity: 1,
+        cost: ELIXIR_FLOAT_COST,
+        func: shim_elixir_float_ceil_1,
+    },
+    BifEntry {
+        module: "Elixir.Float",
+        function: "ceil",
+        arity: 2,
+        cost: ELIXIR_FLOAT_COST,
+        func: shim_elixir_float_ceil_2,
+    },
+    BifEntry {
+        module: "Elixir.Float",
+        function: "floor",
+        arity: 1,
+        cost: ELIXIR_FLOAT_COST,
+        func: shim_elixir_float_floor_1,
+    },
+    BifEntry {
+        module: "Elixir.Float",
+        function: "floor",
+        arity: 2,
+        cost: ELIXIR_FLOAT_COST,
+        func: shim_elixir_float_floor_2,
+    },
+    BifEntry {
+        module: "Elixir.Float",
+        function: "round",
+        arity: 1,
+        cost: ELIXIR_FLOAT_COST,
+        func: shim_elixir_float_round_1,
+    },
+    BifEntry {
+        module: "Elixir.Float",
+        function: "round",
+        arity: 2,
+        cost: ELIXIR_FLOAT_COST,
+        func: shim_elixir_float_round_2,
     },
 ];
 

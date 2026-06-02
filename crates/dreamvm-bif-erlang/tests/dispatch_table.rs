@@ -227,6 +227,14 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "prim_tty"
                     | "erts_internal"
                     | "binary"
+                    // v0.5 Phase 5 iter 6: telemetry no-op intercepts (the
+                    // handler chain is observably empty until DREAM consumes
+                    // it; see `crate::telemetry`).
+                    | "telemetry"
+                    // v0.5 Phase 5 iter 6: Elixir.Float numeric intercepts
+                    // (Elixir.Float.beam uses bs_get_float2 / opcode 118 and
+                    // can't IR-lower; see `crate::elixir_float`).
+                    | "Elixir.Float"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
