@@ -135,11 +135,27 @@ impl TlsListenerState {
 pub async fn tls_listener_accept(
     inner: &Arc<Mutex<TlsListenerInner>>,
 ) -> Result<(TlsStream<tokio::net::TcpStream>, SocketAddr), std::io::Error> {
-    // Lock briefly to accept the TCP connection, then release before handshake.
-    let (tcp_stream, peer_addr) = {
+    // Lock briefly to grab BOTH the acceptor handle (cheap Arc clone) AND the
+    // TCP accept future. Holding the listener lock across `l.accept().await`
+    // would block all sibling acceptors -- fine -- but releasing it before
+    // grabbing the acceptor and then re-locking creates a dependency cycle
+    // with the next acceptor in the wait queue: the next one grabs the lock
+    // first and parks on its own `l.accept().await`, leaving us unable to
+    // re-acquire to read `acceptor` (deadlock under load with N>=2 parked
+    // acceptors, which Bandit / ThousandIsland always have).
+    //
+    // The fix: clone the acceptor under the same lock acquisition as the
+    // accept future, so the TLS handshake driver is in hand BEFORE the TCP
+    // accept returns and the lock is released. The `acceptor.accept(...)`
+    // call then runs entirely outside the lock.
+    let (tcp_stream, peer_addr, acceptor) = {
         let guard = inner.lock().await;
+        let acceptor = guard.acceptor.clone();
         match &guard.listener {
-            Some(l) => l.accept().await?,
+            Some(l) => {
+                let (tcp, peer) = l.accept().await?;
+                (tcp, peer, acceptor)
+            }
             None => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
@@ -150,12 +166,8 @@ pub async fn tls_listener_accept(
     };
 
     // Drive the TLS handshake outside the listener lock so concurrent accepts
-    // are not serialised by handshake latency (unlikely at v0.4 single-thread
-    // but correct either way).
-    let acceptor = {
-        let guard = inner.lock().await;
-        guard.acceptor.clone()
-    };
+    // (now contending only for the lock itself, not for the acceptor handle)
+    // can proceed in parallel.
     let tls_stream = acceptor.accept(tcp_stream).await?;
     Ok((tls_stream, peer_addr))
 }

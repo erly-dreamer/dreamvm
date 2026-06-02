@@ -205,6 +205,27 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
         .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
 }
 
+/// Drive an async future to completion from a synchronous BIF body, escaping
+/// the runtime context when this thread is already inside a `block_on`.
+///
+/// Mirror of `dreamvm-bif-inet::tcp::run_blocking_io`. Plain
+/// `handle.block_on(fut)` panics with "Cannot start a runtime from within a
+/// runtime" when called from a thread already driving a `block_on` (e.g. the
+/// daemon's `runtime.block_on(run_node(...))` -- the boot path then calls
+/// into BEAM bytecode, BEAM calls `ssl:close/1`, the BIF re-enters `block_on`
+/// on the same thread). On a multi-thread runtime `task::block_in_place` lets
+/// us nest safely; on a current-thread runtime (unit tests) plain `block_on`
+/// is the only option and only fails on the nested-on-current-thread case
+/// (which doesn't arise in our test set).
+fn run_blocking_io<F: std::future::Future>(handle: &tokio::runtime::Handle, fut: F) -> F::Output {
+    match handle.runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        _ => handle.block_on(fut),
+    }
+}
+
 /// Extract `iodata()` (`iolist() | binary()`) as a flat `Vec<u8>`.
 ///
 /// OTP's `ssl:send/2` accepts `Data :: iodata()` and flattens it via
@@ -418,20 +439,94 @@ pub(crate) fn bif_listen_2_inner(port_term: Term, opts_term: Term) -> Result<Ter
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    let handle = tokio_handle()?;
-    let listener_result = handle.block_on(async { TcpListener::bind(addr).await });
-
-    match listener_result {
-        Ok(listener) => {
-            // Record the owning pid (the `listen/2` caller, from the scheduler
-            // slot) for the owner-EOL sweep.
-            let owner = async_bif::current_pid();
-            let state = Resource::new(TlsListenerState::new(listener, acceptor, owner));
-            let (_key, rref) = register_tls_listener(state);
-            Ok(ok_tuple(Term::resource(rref)))
-        }
-        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    // Sync bind via std + lift to tokio. `tokio::net::TcpListener::bind` is a
+    // pure socket() / bind() / listen() syscall sequence -- no async I/O -- so
+    // doing it on the std side avoids the nested-block_on panic that fires
+    // when the daemon's `runtime.block_on(run_node(...))` drives the scheduler
+    // thread (see also `dreamvm-bif-inet::bif_listen_2_inner`).
+    let std_listener = match std::net::TcpListener::bind(addr) {
+        Ok(l) => l,
+        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    };
+    if let Err(e) = std_listener.set_nonblocking(true) {
+        return Ok(error_tuple(io_error_term(&e)));
     }
+    let listener = match TcpListener::from_std(std_listener) {
+        Ok(l) => l,
+        Err(e) => return Ok(error_tuple(io_error_term(&e))),
+    };
+
+    // Record the owning pid (the `listen/2` caller, from the scheduler
+    // slot) for the owner-EOL sweep.
+    let owner = async_bif::current_pid();
+    let state = Resource::new(TlsListenerState::new(listener, acceptor, owner));
+    let (_key, rref) = register_tls_listener(state);
+    Ok(ok_tuple(Term::resource(rref)))
+}
+
+// ---------------------------------------------------------------------------
+// ssl:sockname/1
+// ---------------------------------------------------------------------------
+
+/// `ssl:sockname(SslSocket) -> {ok, {Address, Port}} | {error, Reason}`
+///
+/// Returns the local address + port a TLS listener or connected socket is
+/// bound to. `Address` is an `inet:ip_address()` -- a 4-tuple of integers
+/// for IPv4 or an 8-tuple for IPv6.
+///
+/// OTP source: `lib/ssl/src/ssl.erl:3419` -- dispatches on the
+/// `#sslsocket{}` record shape to `tls_socket:sockname/2` or
+/// `dtls_socket:sockname/2`, which both delegate to `inet:sockname/1` on
+/// the underlying `gen_tcp` / `gen_udp` socket. DREAM shims `ssl:listen/2`
+/// natively (returning a `Resource` term, not an `#sslsocket{}` record),
+/// so the OTP dispatch can never match -- this BIF reads the local addr
+/// directly off the rustls listener / socket state.
+///
+/// Returns `{error, badarg}` for a non-resource term or a stale resource.
+pub(crate) fn bif_sockname_1_inner(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    // Try listener first, then connected socket. The same `ResourceRef` can
+    // never be in both tables (distinct registration paths produce distinct
+    // pointers), so the search order is order-independent.
+    let local_addr = if let Some(ls) = lookup_tls_listener(&rref) {
+        ls.with_value(|s| s.local_addr()).map_err(|_| badarg())?
+    } else if let Some(sock) = lookup_tls_socket(&rref) {
+        sock.with_value(|s| s.local_addr()).map_err(|_| badarg())?
+    } else {
+        return Ok(error_tuple(Term::atom(atom_badarg())));
+    };
+
+    Ok(ok_tuple(sockname_term(local_addr)))
+}
+
+/// Build the `{Address, Port}` 2-tuple OTP returns from `ssl:sockname/1`.
+/// `Address` is an IPv4 4-tuple or an IPv6 8-tuple of integer Terms.
+fn sockname_term(addr: SocketAddr) -> Term {
+    let address = match addr.ip() {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            Term(Repr::Tuple(vec![
+                Term::int(i64::from(oct[0])),
+                Term::int(i64::from(oct[1])),
+                Term::int(i64::from(oct[2])),
+                Term::int(i64::from(oct[3])),
+            ]))
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            Term(Repr::Tuple(
+                seg.iter().map(|s| Term::int(i64::from(*s))).collect(),
+            ))
+        }
+    };
+    Term(Repr::Tuple(vec![
+        address,
+        Term::int(i64::from(addr.port())),
+    ]))
 }
 
 // ---------------------------------------------------------------------------
@@ -775,7 +870,7 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        handle.block_on(tls_socket_close(&arc));
+        run_blocking_io(&handle, tls_socket_close(&arc));
         tls_socket_table()
             .lock()
             .expect("tls socket table poisoned")
@@ -790,7 +885,7 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
         .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok());
 
     if let Some(arc) = listener_arc {
-        handle.block_on(tls_listener_close(&arc));
+        run_blocking_io(&handle, tls_listener_close(&arc));
         tls_listener_table()
             .lock()
             .expect("tls listener table poisoned")
@@ -868,7 +963,7 @@ pub fn close_owned_sockets_for_owner(
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        handle.block_on(tls_socket_close(&inner));
+        run_blocking_io(handle, tls_socket_close(&inner));
         tls_socket_table()
             .lock()
             .expect("tls socket table poisoned")
@@ -895,7 +990,7 @@ pub fn close_owned_sockets_for_owner(
         .collect();
 
     for (key, inner) in listener_victims {
-        handle.block_on(tls_listener_close(&inner));
+        run_blocking_io(handle, tls_listener_close(&inner));
         tls_listener_table()
             .lock()
             .expect("tls listener table poisoned")
@@ -932,7 +1027,7 @@ pub(crate) fn bif_peercert_1_inner(socket_term: Term) -> Result<Term, Exception>
         .map_err(|_| badarg())?;
 
     let handle = tokio_handle()?;
-    let cert_opt = handle.block_on(tls_socket_peercert(&inner_arc));
+    let cert_opt = run_blocking_io(&handle, tls_socket_peercert(&inner_arc));
 
     match cert_opt {
         Some(der) => Ok(ok_tuple(Term(Repr::Binary(der)))),

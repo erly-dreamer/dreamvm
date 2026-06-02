@@ -17,7 +17,7 @@ use crate::tls::{
     bif_accept_1_inner, bif_accept_2_inner, bif_close_1_inner, bif_controlling_process_2_inner,
     bif_getopts_2_inner, bif_handshake_1_inner, bif_handshake_2_inner, bif_listen_2_inner,
     bif_peercert_1_inner, bif_recv_2_inner, bif_recv_3_inner, bif_send_2_inner,
-    bif_setopts_2_inner, bif_transport_accept_1_inner,
+    bif_setopts_2_inner, bif_sockname_1_inner, bif_transport_accept_1_inner,
 };
 
 // ---------------------------------------------------------------------------
@@ -63,6 +63,9 @@ const SETOPTS_COST: u32 = 5;
 
 /// `ssl:getopts/2` -- placeholder values at v0.4; low cost.
 const GETOPTS_COST: u32 = 5;
+
+/// `ssl:sockname/1` -- memory read off the resource state; minimal cost.
+const SOCKNAME_COST: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims
@@ -136,6 +139,11 @@ fn shim_setopts_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_getopts_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_getopts_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_sockname_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_sockname_1_inner(args[0].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +300,18 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: GETOPTS_COST,
         func: shim_getopts_2,
+    },
+    // ssl:sockname/1 -- local address + port of a TLS listener or socket.
+    // Phase 6.2: Bandit / ThousandIsland calls this to discover the bound
+    // port after `ssl:listen/2` returns; OTP's clause-based dispatch on
+    // `#sslsocket{}` records can never match DREAM's Resource-backed
+    // listen result, so we shim it natively. See `tls::bif_sockname_1_inner`.
+    BifEntry {
+        module: "ssl",
+        function: "sockname",
+        arity: 1,
+        cost: SOCKNAME_COST,
+        func: shim_sockname_1,
     },
 ];
 
