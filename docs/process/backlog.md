@@ -91,13 +91,6 @@ Bounded = single chunk of work, no substrate prerequisites.
   *Substantial substrate*), but the per-process dict makes the
   read-back honest in the meantime.
 
-- **`math:erf/1` and `math:erfc/1` missing.** Removed this session
-  for un-correctness (A&S 7.1.26 collapses to 0.0 in erfc tail).
-  Land a Chebyshev-rational impl that handles the tail (Cody 1969
-  "Rational Chebyshev approximations for the error function" is
-  the canonical reference; or a vetted port of OTP's `erts/
-  emulator/sys/common/erl_math.c` if that uses a clean algorithm).
-
 - **`erlang:float_to_binary/{1,2}` missing.** 3 OTP callers
   including `io_lib` + the `:json` encoder Phoenix uses for
   LiveView assigns. `Elixir.Float.to_string/{1,2}` delegates to

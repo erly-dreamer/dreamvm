@@ -126,15 +126,14 @@ dropped one by one as the live-endpoint surface comes online.
 ## Up next
 
 **BEAM-compat bug push.** Per the session's backlog re-classification,
-~14 bounded BEAM-compat bugs (`init:get_argument/1`, `rand:seed/2`,
+~13 bounded BEAM-compat bugs (`init:get_argument/1`, `rand:seed/2`,
 `rand:uniform/1`, `nodes/2` InfoMap, `spawn_opt(F)` fun_arity,
 `process_info`/`link`/`monitor`/`unlink`/`exit` Exiting gating,
-`io:setopts` storage, `math:erf`/`erfc`, the `float_to_binary`
-family, `binary_to_integer/1`, error_logger autoload investigation)
-are real divergences that real OTP code observes. Each is a
-single-chunk fix with no substrate prerequisite. Push through them
-before opening Phase 6.0 -- they would surface as G1b assertion
-failures otherwise.
+`io:setopts` storage, the `float_to_binary` family,
+`binary_to_integer/1`, error_logger autoload investigation) are real
+divergences that real OTP code observes. Each is a single-chunk fix
+with no substrate prerequisite. Push through them before opening
+Phase 6.0 -- they would surface as G1b assertion failures otherwise.
 
 **Then Phase 6.0 -- daemon-boot of the Phoenix app.** Each
 `dreamvm-cli daemon` must boot the acceptance app at startup (today
