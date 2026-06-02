@@ -47,5 +47,6 @@ mod hash;
 mod mac;
 mod rand;
 mod streaming;
+mod supports;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};

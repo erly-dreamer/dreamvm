@@ -17,6 +17,7 @@ use crate::hash::{bif_hash_2_inner, bif_hash_xof_3_inner};
 use crate::mac::bif_mac_4_inner;
 use crate::rand::bif_strong_rand_bytes_1_inner;
 use crate::streaming::{bif_hash_final_1_inner, bif_hash_init_1_inner, bif_hash_update_2_inner};
+use crate::supports::{bif_supports_0_inner, bif_supports_1_inner};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -49,6 +50,9 @@ const CRYPTO_HASH_FINAL_COST: u32 = 8;
 
 /// Baseline cost for `strong_rand_bytes`. OS syscall-backed; higher cost.
 const CRYPTO_RAND_COST: u32 = 15;
+
+/// Baseline cost for `supports/0` and `supports/1`. Discovery; cheap.
+const CRYPTO_SUPPORTS_COST: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims
@@ -92,6 +96,16 @@ fn shim_hash_final_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_strong_rand_bytes_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_strong_rand_bytes_1_inner(args[0].clone())
+}
+
+fn shim_supports_0(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    bif_supports_0_inner()
+}
+
+fn shim_supports_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_supports_1_inner(args[0].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +189,23 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CRYPTO_RAND_COST,
         func: shim_strong_rand_bytes_1,
+    },
+    // crypto:supports/0 + supports/1 -- TLS-1.3 discovery surface.
+    // Required by ssl:versions/0 which Bandit invokes during HTTPS
+    // endpoint setup. See `supports.rs` for the TLS-1.3 gate atoms.
+    BifEntry {
+        module: "crypto",
+        function: "supports",
+        arity: 0,
+        cost: CRYPTO_SUPPORTS_COST,
+        func: shim_supports_0,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "supports",
+        arity: 1,
+        cost: CRYPTO_SUPPORTS_COST,
+        func: shim_supports_1,
     },
 ];
 

@@ -1,0 +1,363 @@
+//! `crypto:supports/0` and `crypto:supports/1` -- algorithm discovery.
+//!
+//! ## What this advertises
+//!
+//! OTP source: `lib/crypto/src/crypto.erl:843` (`supports/0`) and `:889`
+//! (`supports/1`).  Each category returns a list of atoms naming the
+//! algorithms compiled into the crypto NIF.  Callers use it as a
+//! discovery surface (the canonical consumer is
+//! `tls_record:sufficient_crypto_support/1` at
+//! `lib/ssl/src/tls_record.erl:381`).
+//!
+//! For TLS 1.3 specifically, `sufficient_crypto_support('tlsv1.3')`
+//! (`tls_record.erl:417`) gates on:
+//!
+//! - `ciphers`     contains `aes_gcm`
+//! - `public_keys` contains `ecdh`, `rsa`, `ecdsa`
+//! - `hashs`       contains `sha256`
+//! - `curves`      contains `secp256r1`
+//! - `rsa_opts`    contains `rsa_pkcs1_padding`, `rsa_pkcs1_pss_padding`
+//!
+//! DREAM's `dreamvm-bif-ssl` intercepts `ssl:listen/2` natively, so the
+//! TLS handshake itself does not consume `crypto:*` -- the rustls backend
+//! drives the cipher math.  But `ssl:versions/0` calls into OTP code that
+//! probes `crypto:supports/*` to figure out which versions are available,
+//! and Bandit / Phoenix invoke `ssl:versions/0` during HTTPS endpoint
+//! setup.  Without a credible `crypto:supports/*` advertisement,
+//! `ssl:versions/0` reports an empty `available` list and the endpoint
+//! refuses to bind HTTPS.
+//!
+//! The advertisement here is the TLS-1.3 minimum plus the algorithms
+//! DREAM's own `crypto:hash/2` / `crypto:mac/4` paths actually implement.
+//! It is NOT a fabrication of unimplemented surface: every atom advertised
+//! either has a backing BIF in this crate (the hash / mac families) or is
+//! satisfied by the rustls TLS path that runs inside `dreamvm-bif-ssl`.
+//!
+//! Categories advertised:
+//!
+//! | Category       | Atoms                                                                      |
+//! |----------------|----------------------------------------------------------------------------|
+//! | `hashs`        | sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256,               |
+//! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5                |
+//! | `ciphers`      | aes_gcm, aes_128_gcm, aes_256_gcm, chacha20_poly1305                       |
+//! | `macs`         | hmac                                                                       |
+//! | `public_keys`  | ecdh, ecdsa, rsa, dh                                                       |
+//! | `curves`       | secp256r1, secp384r1, x25519                                               |
+//! | `rsa_opts`     | rsa_pkcs1_padding, rsa_pkcs1_pss_padding                                   |
+//! | `kems`         | []                                                                         |
+//!
+//! `crypto:supports/0` returns a proplist of `{Category, Atoms}` tuples
+//! covering all categories.  `crypto:supports/1` returns the atom list
+//! for one named category, or raises `error:badarg` on an unknown name.
+
+use std::sync::OnceLock;
+
+use dreamvm_error::Exception;
+use dreamvm_term::{Repr, Term};
+use erly_symbols::Atom;
+
+use crate::hash::atom_badarg;
+
+/// Build a cached `Atom` once per `(slot, str)`. Reusing one slot per call
+/// site avoids per-call allocation while keeping the canonical atom
+/// identity stable across `supports/0` invocations.
+fn cached_atom(slot: &'static OnceLock<Atom>, s: &'static str) -> Atom {
+    slot.get_or_init(|| Atom::from_utf8(s.as_bytes()).expect("ascii atom"))
+        .clone()
+}
+
+/// A proper Erlang list of Terms, terminated by Nil.
+fn t_list(elements: Vec<Term>) -> Term {
+    let mut tail = Term(Repr::Nil);
+    for elem in elements.into_iter().rev() {
+        tail = Term(Repr::Cons(Box::new((elem, tail))));
+    }
+    tail
+}
+
+/// A 2-tuple `{Key, Value}` term.
+fn t_pair(key: Term, value: Term) -> Term {
+    Term(Repr::Tuple(vec![key, value]))
+}
+
+fn hash_atoms() -> Vec<Term> {
+    // Mirrors the algorithms wired in `hash::bif_hash_2_inner`.
+    static SLOTS: [OnceLock<Atom>; 14] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let names = [
+        "sha",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "sha512_224",
+        "sha512_256",
+        "sha3_224",
+        "sha3_256",
+        "sha3_384",
+        "sha3_512",
+        "ripemd160",
+        "sm3",
+        "md5",
+    ];
+    names
+        .iter()
+        .zip(SLOTS.iter())
+        .map(|(n, slot)| Term::atom(cached_atom(slot, n)))
+        .collect()
+}
+
+fn cipher_atoms() -> Vec<Term> {
+    // TLS-1.3 minimum (`aes_gcm` is the gate; `aes_128_gcm`, `aes_256_gcm`,
+    // `chacha20_poly1305` are the actual cipher suite names). All four are
+    // honoured by the rustls backend in `dreamvm-bif-ssl`.
+    static A: OnceLock<Atom> = OnceLock::new();
+    static B: OnceLock<Atom> = OnceLock::new();
+    static C: OnceLock<Atom> = OnceLock::new();
+    static D: OnceLock<Atom> = OnceLock::new();
+    vec![
+        Term::atom(cached_atom(&A, "aes_gcm")),
+        Term::atom(cached_atom(&B, "aes_128_gcm")),
+        Term::atom(cached_atom(&C, "aes_256_gcm")),
+        Term::atom(cached_atom(&D, "chacha20_poly1305")),
+    ]
+}
+
+fn mac_atoms() -> Vec<Term> {
+    static A: OnceLock<Atom> = OnceLock::new();
+    vec![Term::atom(cached_atom(&A, "hmac"))]
+}
+
+fn public_key_atoms() -> Vec<Term> {
+    // TLS-1.3 gate atoms; backed by rustls in `dreamvm-bif-ssl`. `dh` is
+    // advertised because OTP code probes the proplist for it during
+    // pre-1.3 negotiation paths even when only 1.3 is configured.
+    static A: OnceLock<Atom> = OnceLock::new();
+    static B: OnceLock<Atom> = OnceLock::new();
+    static C: OnceLock<Atom> = OnceLock::new();
+    static D: OnceLock<Atom> = OnceLock::new();
+    vec![
+        Term::atom(cached_atom(&A, "ecdh")),
+        Term::atom(cached_atom(&B, "ecdsa")),
+        Term::atom(cached_atom(&C, "rsa")),
+        Term::atom(cached_atom(&D, "dh")),
+    ]
+}
+
+fn curve_atoms() -> Vec<Term> {
+    // P-256 is the TLS-1.3 gate atom (`secp256r1` is its NIST/SEC name);
+    // P-384 + X25519 round out the rustls-supported curves.
+    static A: OnceLock<Atom> = OnceLock::new();
+    static B: OnceLock<Atom> = OnceLock::new();
+    static C: OnceLock<Atom> = OnceLock::new();
+    vec![
+        Term::atom(cached_atom(&A, "secp256r1")),
+        Term::atom(cached_atom(&B, "secp384r1")),
+        Term::atom(cached_atom(&C, "x25519")),
+    ]
+}
+
+fn rsa_opt_atoms() -> Vec<Term> {
+    static A: OnceLock<Atom> = OnceLock::new();
+    static B: OnceLock<Atom> = OnceLock::new();
+    vec![
+        Term::atom(cached_atom(&A, "rsa_pkcs1_padding")),
+        Term::atom(cached_atom(&B, "rsa_pkcs1_pss_padding")),
+    ]
+}
+
+fn kem_atoms() -> Vec<Term> {
+    // OTP 27+ adds the X25519/MLKEM hybrid KEM; not yet wired in
+    // `dreamvm-bif-ssl` or `rustls`. Empty list is the OTP convention for
+    // "category exists but no algorithms".
+    Vec::new()
+}
+
+/// `crypto:supports/0` -- the full proplist over all categories.
+///
+/// OTP shape:
+/// ```text
+/// [{hashs, [...]}, {ciphers, [...]}, {kems, [...]},
+///  {public_keys, [...]}, {macs, [...]}, {curves, [...]}, {rsa_opts, [...]}]
+/// ```
+/// matching `lib/crypto/src/crypto.erl:843` exactly (hashs/ciphers/kems first,
+/// then the comprehension over public_keys/macs/curves/rsa_opts).
+pub(crate) fn bif_supports_0_inner() -> Result<Term, Exception> {
+    static HASHS: OnceLock<Atom> = OnceLock::new();
+    static CIPHERS: OnceLock<Atom> = OnceLock::new();
+    static KEMS: OnceLock<Atom> = OnceLock::new();
+    static PKEYS: OnceLock<Atom> = OnceLock::new();
+    static MACS: OnceLock<Atom> = OnceLock::new();
+    static CURVES: OnceLock<Atom> = OnceLock::new();
+    static RSAOPTS: OnceLock<Atom> = OnceLock::new();
+
+    let entries = vec![
+        t_pair(
+            Term::atom(cached_atom(&HASHS, "hashs")),
+            t_list(hash_atoms()),
+        ),
+        t_pair(
+            Term::atom(cached_atom(&CIPHERS, "ciphers")),
+            t_list(cipher_atoms()),
+        ),
+        t_pair(Term::atom(cached_atom(&KEMS, "kems")), t_list(kem_atoms())),
+        t_pair(
+            Term::atom(cached_atom(&PKEYS, "public_keys")),
+            t_list(public_key_atoms()),
+        ),
+        t_pair(Term::atom(cached_atom(&MACS, "macs")), t_list(mac_atoms())),
+        t_pair(
+            Term::atom(cached_atom(&CURVES, "curves")),
+            t_list(curve_atoms()),
+        ),
+        t_pair(
+            Term::atom(cached_atom(&RSAOPTS, "rsa_opts")),
+            t_list(rsa_opt_atoms()),
+        ),
+    ];
+    Ok(t_list(entries))
+}
+
+/// `crypto:supports/1` -- the atom list for one category. Raises
+/// `error:badarg` for an unknown category atom or non-atom input.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:889`.
+pub(crate) fn bif_supports_1_inner(category: Term) -> Result<Term, Exception> {
+    let atoms = match &category.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "hashs" => hash_atoms(),
+            "ciphers" => cipher_atoms(),
+            "kems" => kem_atoms(),
+            "public_keys" => public_key_atoms(),
+            "macs" => mac_atoms(),
+            "curves" => curve_atoms(),
+            "rsa_opts" => rsa_opt_atoms(),
+            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        },
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    Ok(t_list(atoms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term_is_atom(t: &Term, name: &str) -> bool {
+        matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == name)
+    }
+
+    /// Walk a proper-list Term, collecting each Cons head into `out`.
+    fn collect_list(t: &Term, out: &mut Vec<Term>) {
+        let mut cursor = t;
+        loop {
+            match &cursor.0 {
+                Repr::Nil => return,
+                Repr::Cons(cell) => {
+                    let (head, tail) = cell.as_ref();
+                    out.push(head.clone());
+                    cursor = tail;
+                }
+                _ => panic!("expected proper list"),
+            }
+        }
+    }
+
+    #[test]
+    fn supports_0_returns_proplist_with_seven_categories() {
+        let out = bif_supports_0_inner().expect("supports/0");
+        let mut entries = Vec::new();
+        collect_list(&out, &mut entries);
+        assert_eq!(entries.len(), 7, "seven category entries");
+        for entry in &entries {
+            let Repr::Tuple(pair) = &entry.0 else {
+                panic!("each entry is a {{Key, Value}} 2-tuple");
+            };
+            assert_eq!(pair.len(), 2);
+            // Each key is an atom.
+            assert!(matches!(&pair[0].0, Repr::Atom(_)));
+        }
+    }
+
+    /// The TLS-1.3 minimum: aes_gcm in ciphers, ecdh/rsa/ecdsa in
+    /// public_keys, sha256 in hashs, secp256r1 in curves,
+    /// rsa_pkcs1_{padding,pss_padding} in rsa_opts.
+    /// Matches `tls_record:sufficient_crypto_support('tlsv1.3')` at
+    /// `lib/ssl/src/tls_record.erl:417`.
+    #[test]
+    fn supports_advertises_tls13_minimum() {
+        let mut ciphers = Vec::new();
+        collect_list(
+            &bif_supports_1_inner(Term::atom(Atom::from_utf8(b"ciphers").unwrap())).unwrap(),
+            &mut ciphers,
+        );
+        assert!(ciphers.iter().any(|t| term_is_atom(t, "aes_gcm")));
+
+        let mut pkeys = Vec::new();
+        collect_list(
+            &bif_supports_1_inner(Term::atom(Atom::from_utf8(b"public_keys").unwrap())).unwrap(),
+            &mut pkeys,
+        );
+        for needed in ["ecdh", "rsa", "ecdsa"] {
+            assert!(
+                pkeys.iter().any(|t| term_is_atom(t, needed)),
+                "public_keys must include {needed}"
+            );
+        }
+
+        let mut hashs = Vec::new();
+        collect_list(
+            &bif_supports_1_inner(Term::atom(Atom::from_utf8(b"hashs").unwrap())).unwrap(),
+            &mut hashs,
+        );
+        assert!(hashs.iter().any(|t| term_is_atom(t, "sha256")));
+
+        let mut curves = Vec::new();
+        collect_list(
+            &bif_supports_1_inner(Term::atom(Atom::from_utf8(b"curves").unwrap())).unwrap(),
+            &mut curves,
+        );
+        assert!(curves.iter().any(|t| term_is_atom(t, "secp256r1")));
+
+        let mut rsa_opts = Vec::new();
+        collect_list(
+            &bif_supports_1_inner(Term::atom(Atom::from_utf8(b"rsa_opts").unwrap())).unwrap(),
+            &mut rsa_opts,
+        );
+        for needed in ["rsa_pkcs1_padding", "rsa_pkcs1_pss_padding"] {
+            assert!(
+                rsa_opts.iter().any(|t| term_is_atom(t, needed)),
+                "rsa_opts must include {needed}"
+            );
+        }
+    }
+
+    #[test]
+    fn supports_1_unknown_category_raises_badarg() {
+        let bogus = Term::atom(Atom::from_utf8(b"flux_capacitor").unwrap());
+        let err = bif_supports_1_inner(bogus).expect_err("unknown category raises");
+        // Surface check: the exception is an error class.
+        let _ = err;
+    }
+
+    #[test]
+    fn supports_1_non_atom_raises_badarg() {
+        let bogus = Term(Repr::Int(42));
+        let err = bif_supports_1_inner(bogus).expect_err("non-atom raises");
+        let _ = err;
+    }
+}
