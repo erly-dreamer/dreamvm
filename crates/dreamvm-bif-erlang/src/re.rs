@@ -230,37 +230,87 @@ fn parse_compile_options(options: &Term) -> (String, bool) {
 
 /// `re:import(Exported) -> mp()`.
 ///
-/// OTP's `re:import/1` takes a `{re_exported_pattern, _, _, _,
-/// SerializedBlob}` produced by `re:export/1` on a foreign node and returns
-/// a re-compiled `mp()` usable on this node. DREAM's regex stack is PCRE-
-/// shaped at the surface but Rust-`regex`-backed under the hood; the
-/// serialised PCRE blob isn't decodable. Phoenix's
-/// `Phoenix.Endpoint.Supervisor:build_url/2` reaches this via the literal
-/// `~r"[^:]:\d"` in `host =~ ~r"..."` -- Elixir 1.19.4 compiled against
-/// OTP 27 embeds the regex as `{re_exported_pattern, ...}`, and
+/// OTP's `re:import/1` takes a 5-tuple produced by `re:export/1`:
+/// `{re_exported_pattern, HeaderBin, OrigBin, OrigOpts, EncodedBin}`
+/// where `OrigBin` is the original regex source and `OrigOpts` is the
+/// compile-options list. Per `erl_bif_re.c::re_export_1` (line 694) the
+/// exported tuple carries the source string explicitly so a foreign node
+/// can re-compile against its local PCRE version. DREAM re-compiles via
+/// the same `compile_inner` path used by `re:compile/2`; the encoded
+/// PCRE blob is ignored (Rust `regex` is RE2-shaped, not PCRE).
+///
+/// Phoenix's `Phoenix.Endpoint.Supervisor:build_url/2` reaches this via
+/// the literal `~r"[^:]:\d"`. Elixir 1.19.4 compiled against OTP 27
+/// embeds the regex as `{re_exported_pattern, ...}`, and
 /// `Elixir.Regex.safe_run/3`'s fallback path calls `:re.import/1` on
-/// non-OTP-28 patterns.
+/// non-`{re_pattern, ...}` shapes (`lib/elixir/lib/regex.ex::safe_run/3`).
 ///
-/// DREAM returns a never-matching `mp()` (an empty Resource with a regex
-/// that matches nothing) so `re:run/{2,3}` returns `nomatch` on every
-/// subject. The Phoenix host check is wrapped in an `if =~` whose
-/// `else` branch is a warning log; `nomatch` keeps the warning silent
-/// without crashing.
-///
-/// **Trigger to fix:** a code path where a never-matching imported
-/// pattern is a correctness regression (e.g. an authorization filter
-/// that depends on regex matching). Real fix needs decoding the
-/// exported binary -- structurally a v0.6+ concern.
-#[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 1)]
-pub fn bif_re_import_1(_exported: Term) -> Result<Term, Exception> {
-    // `(?!)` is a zero-width negative lookahead on the empty string --
-    // always fails. The Rust `regex` crate doesn't support lookaround,
-    // but `\b\B` (word boundary followed by not-word-boundary) is
-    // equivalent on all inputs (a position can't be both).
-    let never = Regex::new(r"\b\B").expect("never-matching regex compiles");
-    Ok(Term(Repr::Resource(
-        CompiledRegex::new(never).into_resource_ref(),
-    )))
+/// Returns the same `mp()` resource shape as `re:compile/2`. Raises
+/// `error:badarg` if the input is not a 5-tuple with the expected head
+/// atom or the unwrapped pattern/options fail to compile.
+#[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 10)]
+pub fn bif_re_import_1(exported: Term) -> Result<Term, Exception> {
+    let Repr::Tuple(elems) = &exported.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if elems.len() != 5 {
+        return Err(Exception::badarg_no_interner());
+    }
+    let Repr::Atom(head) = &elems[0].0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if head.atom().as_str() != "re_exported_pattern" {
+        return Err(Exception::badarg_no_interner());
+    }
+    // tpl[2] = OrigBin, tpl[3] = OrigOpts (1-indexed in C; here 0-indexed Vec
+    // so index 2 / 3 -- the head atom is at index 0).
+    //
+    // Strip the `:export` option from the recorded opts: it tells re:compile
+    // to PRODUCE an exportable pattern (per Elixir's `Regex.__escape__/1` in
+    // `lib/elixir/lib/regex.ex:1054`, which calls
+    // `:re.compile(source, [:export] ++ opts)` at AST-escape time). Re-
+    // compiling here is the inverse direction -- we want a plain mp -- so
+    // `:export` would be inappropriate and our `parse_compile_options`
+    // rejects it as unknown.
+    let pattern = &elems[2];
+    let options = strip_export_option(&elems[3]);
+    let compiled = compile_inner(pattern, &options)?;
+    match &compiled.0 {
+        Repr::Tuple(parts) if parts.len() == 2 => match &parts[0].0 {
+            // {ok, MP} -> MP
+            Repr::Atom(a) if a.atom().as_str() == "ok" => Ok(parts[1].clone()),
+            // {error, _} -> badarg (OTP's re_import_1 likewise raises
+            // badarg on decode failure; same external shape).
+            _ => Err(Exception::badarg_no_interner()),
+        },
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Walk an Erlang options list and drop any element that is the atom
+/// `export`. Returns a freshly-built list of the surviving options. Any
+/// non-list term passes through unchanged (compile_inner will surface
+/// the badarg).
+fn strip_export_option(options: &Term) -> Term {
+    let mut kept: Vec<Term> = Vec::new();
+    let mut cur = options.clone();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                let drop = matches!(&head.0, Repr::Atom(a) if a.atom().as_str() == "export");
+                if !drop {
+                    kept.push(head);
+                }
+                cur = tail;
+            }
+            other => return Term(other),
+        }
+    }
+    kept.into_iter()
+        .rev()
+        .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -665,5 +715,94 @@ mod tests {
             }
             _ => panic!("expected {{match, _}}, got {:?}", r),
         }
+    }
+
+    #[test]
+    fn re_import_5tuple_recompiles_from_source_and_matches() {
+        // Build a synthetic re_exported_pattern carrying the source
+        // "hello" + an empty options list. The header and encoded blob
+        // bytes are placeholders -- DREAM ignores them (Rust regex is
+        // RE2, not PCRE) and re-compiles via the OrigBin/OrigOpts pair.
+        let exported = Term(Repr::Tuple(vec![
+            atom("re_exported_pattern"),
+            bin("placeholder-header"),
+            bin("hello"),
+            Term::nil(),
+            bin("placeholder-encoded-blob"),
+        ]));
+        let mp = bif_re_import_1_inner(exported).unwrap();
+        assert!(matches!(&mp.0, Repr::Resource(_)));
+        // Confirm the resource is a usable, real (matching) regex.
+        let r = bif_re_run_2_inner(bin("say hello world"), mp).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+            }
+            _ => panic!("expected {{match, _}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn re_import_respects_compile_options_in_4th_element() {
+        // OrigOpts = [caseless] -- the re-compiled MP should match
+        // case-insensitively.
+        let exported = Term(Repr::Tuple(vec![
+            atom("re_exported_pattern"),
+            bin("placeholder-header"),
+            bin("hello"),
+            list(vec![atom("caseless")]),
+            bin("placeholder-encoded-blob"),
+        ]));
+        let mp = bif_re_import_1_inner(exported).unwrap();
+        let r = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+            }
+            _ => panic!("expected {{match, _}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn re_import_strips_export_option_inherited_from_elixir_escape() {
+        // Elixir's Regex.__escape__/1 calls
+        // `:re.compile(source, [:export] ++ opts)`, so the embedded
+        // exported tuple's OrigOpts contains `:export`. Compile_inner
+        // would reject it as unsupported -- re:import must drop it
+        // before re-compiling.
+        let exported = Term(Repr::Tuple(vec![
+            atom("re_exported_pattern"),
+            bin("placeholder-header"),
+            bin("hello"),
+            list(vec![atom("export"), atom("caseless")]),
+            bin("placeholder-encoded-blob"),
+        ]));
+        let mp = bif_re_import_1_inner(exported).expect("import must succeed despite :export");
+        // The caseless option must still flow through.
+        let r = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+            }
+            _ => panic!("expected {{match, _}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn re_import_badarg_on_wrong_arity() {
+        let bad = Term(Repr::Tuple(vec![atom("re_exported_pattern"), bin("hello")]));
+        assert!(bif_re_import_1_inner(bad).is_err());
+    }
+
+    #[test]
+    fn re_import_badarg_on_wrong_head_atom() {
+        let bad = Term(Repr::Tuple(vec![
+            atom("re_pattern"),
+            bin("hdr"),
+            bin("hello"),
+            Term::nil(),
+            bin("blob"),
+        ]));
+        assert!(bif_re_import_1_inner(bad).is_err());
     }
 }

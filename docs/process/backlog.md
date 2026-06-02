@@ -111,18 +111,6 @@ scope-doc updates.
   the prerequisite work is just deciding between (a) and (c) at
   the design level -- there's no longer a substrate gap blocking.
 
-- **`re:import/1` returns a never-matching `mp()`.** Elixir
-  regex literals compiled with OTP 27 embed as
-  `{re_exported_pattern, _, _, _, SerializedBlob}` and
-  `Elixir.Regex.safe_run/3` invokes `:re.import/1` to
-  re-compile. DREAM has no PCRE-blob decoder; the intercept
-  returns `\b\B` (impossible by construction) so all such
-  imports observably `nomatch`. **Fix:** either (a) decode the
-  OTP-27 PCRE-exported blob (substantial -- needs the PCRE
-  binary format), or (b) teach Elixir.Regex to re-compile from
-  `source` even on the exported-pattern path (smaller -- a
-  runtime patch / DREAM-side intercept).
-
 - **`maps:fold/3` HO intercept is `apply_fun`-bound -- removal
   blocked on the substrate fix.** `erts_internal:map_next/3` is
   native (in `dreamvm-bif-maps::erts_internal`); `maps.beam`'s
