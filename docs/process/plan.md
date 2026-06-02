@@ -63,7 +63,7 @@ canonical reference an agent reads BEFORE starting that phase.
 | 2 -- Dual-impl + BIF gap-fill | DONE | OTP `.boot` executor + dual-AC selector (ADR 0011); survey-driven BIF gap-fill batches 1-5 | `docs/decisions/0011-dual-application-controller.md` |
 | 3 -- OTP kernel/stdlib boot | DONE | `application:ensure_all_started(kernel)` reports kernel `running` on the probe at `crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]` flag dropped in the same commit when it goes green) | `docs/process/loop.md` + `docs/crates/dreamvm-interp.md` for dispatch arms |
 | 4 -- Elixir + `:logger` boot | DONE | `application:ensure_all_started(elixir)` returns `{ok, _}`, the Elixir `:logger` application boots, and `logger:log(info, _)` runs through the handler chain. Probe at `crates/dreamvm/tests/phase4_elixir_boot.rs` runs on the regular gate (`#[ignore]` dropped at iter 53). | iter 53 commit + `docs/crates/dreamvm-bif-erlang.md` *v0.5 Phase 4 BIF expansion* |
-| 5 -- Phoenix + bandit boot | IN FLIGHT | the acceptance app at `acceptance/phoenix_app/` boots; the HTTPS endpoint listens on the per-node port; PubSub + Presence are registered cross-node | the acceptance app source + `acceptance/phoenix_app/lib/` |
+| 5 -- Phoenix + bandit boot | DONE | the acceptance app at `acceptance/phoenix_app/` boots; the HTTPS endpoint listens on the per-node port; PubSub + Presence are registered cross-node. Iter-8 commit drops `#[ignore]` from `phase5_phoenix_boot.rs`. | the acceptance app source + `acceptance/phoenix_app/lib/` |
 | 6 -- G1b assertions | gate | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) flip from `#[ignore]`-d to passing (task #25) | `crates/dreamvm-acceptance/tests/cluster.rs` |
 | 7 -- close-out (tag) | gate | G2 smoke personas (#26) green; Z4 perf <=1.5x C BEAM + cold start <100ms (#31, gates the tag); Z5 release-readiness walks (#32); Z6 tag cut (#33) | `docs/process/smoke-test-discipline.md` + `~/projects/dreamvm-docs/roadmap/discussion.md` for the perf bar |
 
@@ -108,42 +108,47 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 5 iter 8 -- `Elixir.URI:default_port/1` undef because
-Elixir.URI.beam uses opcode 117 (`bs_get_integer2`) and won't
-IR-lower.** After iter 7's `integer_to_binary/{1,2}` +
-`re:import/1`, the probe reaches Phoenix.Endpoint.Supervisor's
-`warmup_persistent` path which calls `Elixir.URI.default_port/1`.
-The autoload of `Elixir.URI` fails ("IR lowering error for module
-Elixir.URI: unsupported opcode in v0.1: bs_get_integer2"), so the
-function dispatches as `undef`. URI has many functions and is
-called from many code paths; native intercepts for the whole
-surface would be a chunk-of-iters' work. The right fix is to lower
-the `bs_get_integer2` opcode in `dreamvm-ir/src/lower.rs` -- the
-runtime semantics is "read `Size*Unit` bits from a match context,
-parse as integer (signedness + endianness per Flags), store to Dst,
-branch to Fail on underflow"; the existing `bs_match` machinery
-handles the integer-extract sub-command for OTP 25+ binaries and
-shares parsing primitives with what `bs_get_integer2` needs.
-Iter 8 picks a shape (port the existing match-context arith from
-bs_match or expose it as a shared helper) and lands the lowering +
-opcode helper.
+**Phase 6 -- G1b assertions.** Phase 5 closed at iter 8 (commit
+`50fef75`): the `phase5_phoenix_boot.rs` probe boots
+`application:ensure_all_started(dream_acceptance)` to
+`{ok, [...]}` and dropped `#[ignore]` to join the regular preflight
+gate. The next milestone is the 4 G1b live-endpoint assertions in
+`crates/dreamvm-acceptance/tests/cluster.rs`
+(`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`,
+`g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`).
+These run against three real `dreamvm-cli daemon` OS processes
+(`just acceptance`); each is currently `#[ignore]`-d and will be
+dropped one by one as the live-endpoint surface comes online.
 
-**Definition of done:** the acceptance app boots, the HTTPS endpoint
-listens on the per-node port, PubSub + Presence are registered. The
-4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` flip from
-`#[ignore]` to passing.
+**Definition of done (Phase 6):** the 4 G1b tests flip from
+`#[ignore]` to passing under `just acceptance`.
 
 ## Up next
 
-**Iterate the Phase 5 probe.** Run with `--ignored --nocapture` plus
-`DREAMVM_TRACE_DISPATCH=1`; the trace tail names the next surface. The
-first ~20-30 iters are expected to be BIF gap-fills (binary, Elixir
-stdlib helpers, system info) plus the occasional opcode lowering or
-substrate fix. After the boot tree reaches a stable point, the G1b
-tests in `crates/dreamvm-acceptance/tests/cluster.rs` flip from
-`#[ignore]` to passing.
+**Wire up the G1b probes one at a time, same empirical-loop shape as
+Phase 5.** Each test exercises a different live-endpoint surface
+(HTTPS mount via bandit, PubSub.broadcast cross-node, Presence
+diff CRDT, code-reload session continuity). Expect substrate gaps
+in: bandit transport setup + acceptor pool, websock_adapter
+upgrade path, Phoenix.PubSub.PG2 broadcast over `:pg`, and the
+cross-node session-token handoff. The Phase 5 band-aids (telemetry
++ Elixir.Float intercepts, re:import never-match) may surface as
+real correctness issues once a live client connects.
 
 ## Last completed
+
+**Phase 5 iter 8 -- `bs_get_integer2` opcode + Phase 5 DoD reached.**
+Commit `50fef75`. New `Instruction::BsGetInteger2` IR variant + the
+`bs_get_integer2` (genop 117) lowering arm + opcode helper that wraps
+the existing `BinaryMatchContext::get_integer` primitive the
+`bs_match` Integer command already shares. Same commit-on-success
+discipline as `get_binary2`. This unblocks `Elixir.URI.beam` (and
+any other module that emits the legacy bs_get_integer2 standalone
+alongside bs_match), which lets `Phoenix.Endpoint.Supervisor`'s
+`warmup_persistent` complete. The
+`phase5_phoenix_boot.rs` probe now returns `{ok, [...]}` from
+`application:ensure_all_started(dream_acceptance)` and joins the
+regular preflight gate (`#[ignore]` dropped in the same commit).
 
 **Phase 5 iter 7 -- `erlang:integer_to_binary/{1,2}` +
 `re:import/1`** (commit `f17af82`). `integer_to_binary` unblocks the
