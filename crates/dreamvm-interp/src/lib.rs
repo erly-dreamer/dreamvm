@@ -32,7 +32,7 @@ mod dispatch_trace;
 
 use dispatch_trace::{DispatchOutcome, TracePidGuard, trace as trace_dispatch};
 
-pub use dispatch_trace::trace_autoload_error;
+pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
 
 // ---------------------------------------------------------------------------
 // InitArgs -- the parsed command-line flags `init:get_argument/1` reads back.
@@ -3141,13 +3141,24 @@ fn inline_load_module(
     bif_resolver: &impl dreamvm_ir::BifResolver,
     module: &erly_symbols::Atom,
 ) -> Result<Option<Arc<DreamModule>>, ()> {
+    dispatch_trace::trace_autoload_entry(module.as_str());
     let lower = |repr: &dreamvm_loader::ModuleRepr| {
         dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
     };
     match server.ensure_loaded(module, path, lower) {
-        Ok(_) => Ok(server.lookup_current(module)),
-        Err(dreamvm_code_server::CodeServerError::NoFile(_)) => Ok(None),
-        Err(_) => Err(()),
+        Ok(_) => {
+            dispatch_trace::trace_autoload_exit(module.as_str(), "ok (inline)");
+            Ok(server.lookup_current(module))
+        }
+        Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
+            dispatch_trace::trace_autoload_exit(module.as_str(), "nofile (inline)");
+            Ok(None)
+        }
+        Err(e) => {
+            dispatch_trace::trace_autoload_exit(module.as_str(), "error (inline)");
+            dispatch_trace::trace_autoload_error(module.as_str(), &e.to_string());
+            Err(())
+        }
     }
 }
 

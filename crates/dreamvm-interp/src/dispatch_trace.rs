@@ -211,6 +211,36 @@ pub fn trace_autoload_error(module: &str, error: &str) {
     eprintln!("dreamvm-autoload-error {module}: {error}");
 }
 
+/// Emit an autoload-entry diagnostic when `DREAMVM_TRACE_DISPATCH` is enabled.
+///
+/// Paired with [`trace_autoload_exit`] to bracket the time spent inside
+/// `ensure_module_loaded`. Without the bracket pair, a parked autoload (a
+/// transitive chain that fans out into many `.beam` lowerings, or a slow
+/// lowering) and a hung post-autoload execution path look identical from the
+/// outside: the dispatch trace shows the `-> autoload` line and then nothing.
+/// With the bracket, the empirical iter loop can tell apart "autoload took
+/// 5s" from "autoload was fast but the next instruction stalled."
+pub fn trace_autoload_entry(module: &str) {
+    if !trace_enabled() {
+        return;
+    }
+    eprintln!("dreamvm-autoload-entry {module}");
+}
+
+/// Emit an autoload-exit diagnostic.
+///
+/// Fires after `ensure_module_loaded` returns regardless of outcome
+/// (success, NoFile, or Err); the outcome string discriminates. Paired
+/// with [`trace_autoload_entry`] so a trace can be timed by counting
+/// `dreamvm-dispatch` lines between the entry and exit, or by reading
+/// the wall-clock between them.
+pub fn trace_autoload_exit(module: &str, outcome: &str) {
+    if !trace_enabled() {
+        return;
+    }
+    eprintln!("dreamvm-autoload-exit {module} -> {outcome}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
