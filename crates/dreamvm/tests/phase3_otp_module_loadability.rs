@@ -75,14 +75,14 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // Pin it as a load gate so the iter-15 file shim regression net
     // covers the autoload step.
     ("file", Expect::Ok),
-    // `prim_file.beam` previously fenced on `bs_get_binary2`; with that
-    // landed (iter 17b), the next surface is `nif_start` -- the BIF /
-    // NIF-stub entry-point marker. DREAM does not load NIFs so the
-    // implementation will be a no-op opcode, but it stays a KnownGap
-    // until that lowering arm lands. The boot path never executes
-    // prim_file.beam's bodies (DREAM's `prim_file:*` are BIFs), so
-    // this is a regression net rather than a boot blocker.
-    ("prim_file", Expect::KnownGap("nif_start")),
+    // `prim_file.beam` lowers cleanly now that `nif_start` is a no-op
+    // marker. The marker is the BEAM-compiler hint that the function
+    // body would be replaced by a registered NIF; DREAM does not load
+    // NIFs and the prim_file functions are intercepted at the BIF
+    // level, so the marker just falls through to the stub body which
+    // raises `nif_error` -- never executed in practice. Pinned so a
+    // future lowering regression on this surface fires loudly.
+    ("prim_file", Expect::Ok),
     // iter 17b unblocked `erlang.beam` -- it used `bs_get_binary2`
     // (plus a handful of already-supported ops). Pin the loader green
     // here too; a future opcode regression in the erts erlang module
@@ -97,6 +97,11 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
 #[derive(Debug, Clone, Copy)]
 enum Expect {
     Ok,
+    /// Reserved for future surfaces: when a new boot-critical module surfaces
+    /// an opcode DREAM hasn't lowered yet, the entry lands as a `KnownGap`
+    /// until the lowering arm follows. No entries currently use this; kept
+    /// available for the next round.
+    #[allow(dead_code)]
     KnownGap(&'static str),
 }
 

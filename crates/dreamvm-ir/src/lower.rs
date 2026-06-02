@@ -2127,6 +2127,15 @@ fn lower_instruction_into(
             out.push(Instruction::BuildStacktrace);
         }
 
+        // nif_start/0 -- compile-time marker for functions whose body is a
+        // NIF stub. DREAM doesn't load NIFs and the affected modules
+        // (`prim_file`, `prim_tty`, ...) are intercepted at the BIF level, so
+        // the marker is a no-op at runtime. OTP opcode 179.
+        "nif_start" => {
+            expect_arg_count(op, args, 0)?;
+            out.push(Instruction::NifStart);
+        }
+
         // try_case_end/1 -- raise error:{try_clause, Src} when no try-of clause matches.
         // OTP source: opcode 107.
         "try_case_end" => {

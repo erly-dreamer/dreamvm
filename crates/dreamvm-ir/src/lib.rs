@@ -164,6 +164,17 @@ pub enum Instruction {
         index: u32,
     },
 
+    /// `nif_start/0` -- marker emitted by the OTP compiler at the head of a
+    /// function whose body is a NIF stub (typically `erlang:nif_error(...)`).
+    /// In C BEAM the runtime patches the function entry to dispatch into the
+    /// loaded NIF when one is registered; otherwise control falls through and
+    /// runs the stub body. DREAM does not load NIFs and the modules that emit
+    /// this opcode (e.g. `prim_file`, `prim_tty`) are intercepted at the BIF
+    /// level so their bodies never run -- treating the marker as a no-op
+    /// lets the loader accept these modules without forcing a body-level
+    /// rewrite of the stub. OTP opcode 179.
+    NifStart,
+
     /// `move {src, dst}` -- copy `src` into destination register `dst`.
     Move {
         /// Source operand.

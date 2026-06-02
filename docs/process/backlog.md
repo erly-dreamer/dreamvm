@@ -194,14 +194,13 @@ Known surfaces to watch for:
   individually serviced; profile the boot time once we get there
   and decide whether bulk-load fast-path is needed (probably not
   for v0.5; it is a Z4-perf-tail item).
-- **`prim_tty.beam` and `user_drv.beam` cannot be IR-lowered.**
+- **`user_drv.beam` cannot be IR-lowered** (opcode 139 `bs_skip_utf8`).
   Phase 3 sidestepped by adding `{nouser, []}` to the synthesised
   `init:get_arguments/0` answer in iter 46, so `user_sup` chose
-  the no-tty boot path. `prim_tty` uses `nif_start` (opcode 179)
-  -- same KnownGap as `prim_file` -- and `user_drv` uses opcode
-  139 (`bs_skip_utf8`) which DREAM does not lower. Elixir's `IO`
-  surface may want a real user driver; Phoenix probably doesn't
-  until the CLI tools layer (`mix release` etc.). Pinned by
+  the no-tty boot path. `prim_tty.beam` now lowers (the `nif_start`
+  arm landed). Elixir's `IO` surface may want a real user driver;
+  Phoenix probably doesn't until the CLI tools layer (`mix release`
+  etc.). Pinned by
   `crates/dreamvm/tests/phase3_otp_module_loadability.rs`.
 - **iter-46 stubs that lie if anyone reads back.** Captured here
   so the next iter that surfaces a re-read knows to fix-not-stub:
@@ -859,19 +858,16 @@ Carried from plan.md; off the v0.5 boot critical path.
   macro emit the registry entry inline. Tooling refactor that gets
   more attractive as the BIF count grows; not urgent at v0.5.
 
-- **`prim_file.beam` from OTP 28 cannot be IR-lowered** because of the
-  `nif_start` opcode (a no-op marker for NIF stubs). DREAM does not
-  load NIFs and `prim_file:*` is implemented as native BIFs, so the
-  module body never runs anyway -- this is a regression net rather
-  than a boot blocker. `peer.beam` and `erlang.beam` are no longer
-  affected: `bs_get_binary2` + `bs_init_writable` landed in iter 17b
-  and `bs_skip_bits2` landed in iter 20. **Trigger to fix:** any
-  module on the boot critical path that emits `nif_start` and whose
-  body DREAM needs to execute. The lowering arm is trivial (a no-op
-  opcode); the work is mostly the IR variant + dispatch arm
-  scaffolding. Pinned by the smoke test at
-  `crates/dreamvm/tests/phase3_otp_module_loadability.rs` (the
-  `KnownGap("nif_start")` entry).
+- **DONE -- `nif_start` opcode lowering.** Added `Instruction::NifStart`
+  as a no-op marker (same shape as `Line`). `prim_file.beam`,
+  `prim_tty.beam`, and `user_drv.beam` (and the dev-time `zip`,
+  `elixir_erl`, `Mix.Compilers.*`) now lower cleanly. The marker is
+  the compile-time hint that the function body would be replaced by
+  a registered NIF; DREAM does not load NIFs and the affected
+  modules are intercepted at the BIF level, so the marker just
+  falls through to the stub body which raises `nif_error` -- never
+  executed in practice. Pinned green on `prim_file` in
+  `crates/dreamvm/tests/phase3_otp_module_loadability.rs`.
 
 ## Per-crate deferrals (survey pointers; detail in each scope doc)
 
