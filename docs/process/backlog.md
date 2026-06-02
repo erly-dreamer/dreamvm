@@ -177,6 +177,31 @@ In-DREAM cleanup blocked on concrete dependencies.
   state-mutation + `DispatchStep`). Worth a real chunk; defer until
   the ProcessBif divergence forces it.
 
+- **Six BIF crates still hand-roll their shims (no `#[bif]`
+  macro).** `dreamvm-bif-pg`, `dreamvm-bif-crypto`,
+  `dreamvm-bif-asn1`, `dreamvm-bif-inet`, `dreamvm-bif-ssl`,
+  `dreamvm-bif-file` define `fn shim_X(args)` + hand-written
+  registries directly; they never went through ADR 0003's `#[bif]`
+  authoring surface. ~48 hand-written shims total. Migrating to
+  the macro is per-BIF (annotate, rename `fn X` <- `fn shim_X`'s
+  user-fn target, drop the explicit shim) and the macro's
+  shim/cost emission would absorb the rest. Worthwhile: it makes
+  the BIF surface uniform across the workspace and gets the new
+  authors a single mental model. Scope: ~1-2 sessions for the
+  6 crates; coordinate with the inventory work above so the
+  migration target is the final shape.
+
+- **`Repr::Map` sorted-key invariant still convention-only.** The
+  `Repr::Map(Vec<(Term, Term)>)` variant relies on every
+  construction site emitting pairs already in OTP map-key order.
+  No `Term::map_sorted(pairs) -> Term` constructor exists; raw
+  `Repr::Map(unsorted_vec)` is constructable anywhere. Cross-ref:
+  `docs/crates/dreamvm-term.md` Open Questions. The risk is a
+  future construction site (a new BIF, an ETF decode path, a test
+  fixture) emitting unsorted pairs and silently breaking
+  `maps:get/2` lookups. Real BEAM-compat hazard; the cost is one
+  small constructor + a deprecation sweep of raw construction.
+
 ## Known issues (latent)
 
 Test infra glitches and design characteristics worth recording so
@@ -203,6 +228,28 @@ a cold pickup sees them.
   unwinding from JIT-compiled code back into JIT-compiled code,
   so the same data-loss class doesn't apply -- but if the JIT ever
   grows that path, the watermark contract needs porting.
+
+- **Bare-`ProcessTable::new` test paths have `export_lookup = None`.**
+  The per-Scheduler `ExportRegistry` lives on `ProcessTable` via
+  `set_export_lookup`, installed by `Scheduler::new`. Test paths
+  that construct a `ProcessTable` directly (`dreamvm-process`'s own
+  tests, `dreamvm-cli/cluster_cmd.rs`, distribution-side doctests
+  + integration tests) leave `export_lookup` as `None`, so
+  `erlang:function_exported/3` returns `false` for any non-builtin
+  MFA in those tests even if the module is "loaded". Acceptable for
+  now (those paths don't exercise `function_exported/3`), but a
+  future test that does will trip the hidden default and look like
+  a regression. If the spread grows, plumb a default
+  `Arc<ExportRegistry>` into `ProcessTable::new`.
+
+- **`#[bif]` macro `BifEntry` array entries still hand-listed.** The
+  shim auto-emission landed this session; `BIF_REGISTRY` /
+  `PROCESS_BIF_REGISTRY` entries themselves still need a hand-typed
+  `BifEntry { module, function, arity, cost, func }` line per BIF.
+  Closing that fully needs `inventory` / `linkme` collection (the
+  macro emits `inventory::submit!` per BIF; `BifTable::new` walks
+  the distributed-slice instead of the static array). Cross-ref
+  the duplicate entry in *Internal cleanup* above.
 
 ## v0.5 milestone prep (Phase 6 / Phase 7 scheduled work)
 

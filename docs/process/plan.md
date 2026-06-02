@@ -174,12 +174,30 @@ parked:
   fourth output (`bif_X_shim`) -- the arity-asserting `&[Term]` /
   `(&Pid, &[Term], &mut TABLE)` wrapper that `BIF_REGISTRY` /
   `PROCESS_BIF_REGISTRY` entries reference. 250+ hand-written
-  shim_X sites in dispatch.rs + process.rs migrated; net -1300
-  lines. The remaining `BifEntry { ... }` array entries still need
+  shim_X sites in dispatch.rs + process.rs migrated, then
+  `dreamvm-bif-lists` / `dreamvm-bif-maps` / `dreamvm-bif-jiffy`
+  swept the same way (58 more sites). Net -1500 lines. The
+  remaining `BifEntry { ... }` array entries still need
   inventory / linkme collection to fully close the "two-places"
   comment on the macro -- routed to backlog.
+- **`#[bif]` macro `cost = CONST` DX fix.** `cost` now accepts a
+  const-path expression (`cost = SPAWN_OPT4_COST`) alongside the
+  existing literal (`cost = 5`) and DSL string (`cost = "len(arg1)/16"`).
+  Lets a BIF family share one `const X: u32 = N` rather than
+  duplicate the literal at each `#[bif(...)]` site.
+- **`EpmdGuard::start` orphan-process fix.** The connect-deadline
+  branch dropped the foreground `Child` without `epmd -port N -kill`,
+  leaving the daemonised epmd alive forever and feeding
+  `start_on_free_port`'s retry an orphan per failed attempt. Cleanup
+  is now symmetric with `Drop`.
 
-Preflight green throughout.
+Preflight green throughout. New design observations + latent bugs
+recorded in `backlog.md` Internal-cleanup / Known-issues sections:
+the ProcessBif divergence in apply_fun_inner / prepare_apply2_dispatch,
+the 6 BIF crates that still hand-roll shims (bif-pg / bif-crypto /
+bif-asn1 / bif-inet / bif-ssl / bif-file), the `Repr::Map`
+sorted-key invariant convention, and the bare-`ProcessTable::new`
+test path's `None` `export_lookup`.
 
 **logger option (a) -- drop native BIF intercepts, install dream_log_handler.**
 Drops ~50 `logger:*` / `error_logger:*` chain-bypassing BIFs; `logger.beam`
