@@ -125,19 +125,9 @@ dropped one by one as the live-endpoint surface comes online.
 
 ## Up next
 
-**BEAM-compat bug push.** Per the session's backlog re-classification,
-~13 bounded BEAM-compat bugs (`init:get_argument/1`, `rand:seed/2`,
-`rand:uniform/1`, `nodes/2` InfoMap, `spawn_opt(F)` fun_arity,
-`process_info`/`link`/`monitor`/`unlink`/`exit` Exiting gating,
-`io:setopts` storage, the `float_to_binary` family,
-`binary_to_integer/1`, error_logger autoload investigation) are real
-divergences that real OTP code observes. Each is a single-chunk fix
-with no substrate prerequisite. Push through them before opening
-Phase 6.0 -- they would surface as G1b assertion failures otherwise.
-
-**Then Phase 6.0 -- daemon-boot of the Phoenix app.** Each
-`dreamvm-cli daemon` must boot the acceptance app at startup (today
-the daemon only stands up cluster substrate). Phase 5's
+**Phase 6.0 -- daemon-boot of the Phoenix app.** Each `dreamvm-cli
+daemon` must boot the acceptance app at startup (today the daemon
+only stands up cluster substrate). Phase 5's
 `phase5_phoenix_boot.rs` proves the in-process path; Phase 6.0
 wires it into the daemon (CLI grows an auto-start declaration --
 `dream.toml` key or `--start` flag -- and runs the Phase 5-style
@@ -148,43 +138,65 @@ After that lands, the four G1b probes follow the Phase 5 shape --
 one assertion at a time, dropping `#[ignore]` as the substrate
 work for telemetry / re:import / logger:macro_log / apply_fun park
 / raise_exception watermark lands per backlog *substantial
-substrate*.
+substrate*. The bounded BEAM-compat bug push that previously sat
+here landed in full this session.
 
 ## Last completed
 
-**Backlog re-classification + math:* substrate + bif-gap-sweep
-batch.** Session combined three landings with a hard look at the
-backlog framing.
+**Bounded BEAM-compat bug sweep (all 10 landed in parallel
+worktrees).** Per the session's stewardship-driven backlog
+re-classification, every "wait for trigger" item that was actually
+a BEAM-compat divergence got landed. Six worktree agents ran in
+parallel; each merged ff-only with cherry-pick into main.
 
-- **Backlog rewrite.** Re-read `docs/stewardship/scope-and-completeness.
-  md`; many "wait for trigger" entries were BEAM-compat bugs hiding
-  behind "no internal consumer" -- an explicit anti-pattern per the
-  doc. Re-classified: real bugs (bounded + substantial substrate),
-  performance gaps (legit wait-for-profile), engineering blockers
-  (legit), milestone prep (scheduled, not deferred). Deleted ~17
-  DONE-in-place entries (git log is the canonical history).
-- **`math:*` substrate** (commits `abbecde` + `524191a`). 22 of
-  math.erl's 24 NIF entries land natively in
-  `dreamvm-bif-erlang::math_mod`. Elixir.Float ceil/floor/round
-  intercepts dropped -- the loaded body wins precedence correctness.
-  Review-fix: BigInt overflow now raises `badarith` *before* the
-  math function runs (`math:tanh(2^2000)` now matches OTP).
-  `math:erf/1` + `erfc/1` un-registered pending Chebyshev-rational
-  impl (queued in backlog *bounded BEAM-compat bugs*).
-- **bif-gap-sweep batch** (commit `6813438`). Top-cliff four:
-  `list_to_binary/1`, `iolist_size/1` (new `count_iolist` helper),
-  `binary_to_list/1`, `is_process_alive/1`.
-- **Self-audit fixes** (commits `a400898` + `80755fe`).
-  `is_process_alive/1` Exiting semantics, `iolist_size/1` overflow,
-  iolist walker spine iterative. Discovered `Repr::Cons`'s
-  recursive auto-derived `Drop` (queued in backlog *substantial
-  substrate*).
-- **macro_log option-(a) spike** (commit `1c52e2f`, reverted).
-  Surfaced `error_logger:limit_term/1` autoload failure (queued in
-  backlog *bounded*).
-- **`prim_file:set_cwd/1` body coverage** (commit `8b09276`).
-- **External-fun autoload audit closed.** All sites that resolve
-  external funs try autoload before badfun.
+- **`Term::Repr::Cons` manual `Drop`** (`3f50d9a`). Replaces the
+  auto-derived recursive Drop with an iterative spine walk. ~50k
+  element lists no longer crash the VM on cleanup. Added
+  `Term::into_repr` helper and threaded through 30 partial-move
+  sites across 15 files.
+- **`math:erf/1` + `math:erfc/1`** (`7759b74`). Two-region series +
+  Laplace continued fraction, derived from first principles. Tail
+  values match OTP within ~1e-15 absolute through `erfc(10.0)`.
+- **`io:setopts/{1,2}` per-process storage** (`e57d5ec`). New
+  `io_opts: HashMap<AtomIndex, Term>` field on Process; setopts
+  and getopts honour OTP's default key set.
+- **`rand:seed/{1,2}` + `rand:uniform/{0,1}`** (`aca8e26`).
+  Xoshiro256++ with SplitMix64 seed mixing in new `rand_mod`.
+  State() tuple shape matches OTP.
+- **stdlib bundle** (`4f9d781`). `nodes/2` InfoMap populates
+  `connection_id` + `node_type` per OTP `dist.c`;
+  `float_to_binary/{1,2}` + `float_to_list/{1,2}` (Ryu via
+  `dreamvm-term::format_float`) + `list_to_float/1` (OTP grammar)
+  + `binary_to_integer/{1,2}` (i64 + BigInt overflow fallback).
+- **process introspection BIFs** (`d9caa64`). `ProcessTable::is_
+  alive` predicate; `process_info`/`link`/`monitor`/`unlink`/
+  `exit` gate on it. `spawn_opt(F, O)` with `fun_arity != 0` now
+  succeeds at the parent and the child crashes with badarity
+  (encoded via `SpawnIntent` with `erlang:apply` + `[F, []]`).
+- **`init:get_argument/1`** (`7b04b08`). New `InitArgs` type
+  threaded from `dreamvm-cli` -> `Scheduler` -> `ProcessBifCtx`.
+  Real values from VmArgs; the OTP "list-of-value-lists per flag"
+  shape is faithful.
+- **`error_logger:limit_term/1` autoload investigation closed**
+  (`b5cc292`). Not a substrate bug. The macro_log option-(a) spike
+  failed because `build_gen_server_vm` (the supervisor test setup)
+  doesn't configure a code path; production (Phoenix boot) does.
+  Preloaded `error_logger.beam` in the test VM. The macro_log
+  handler-chain fix is now unblocked at the substrate level --
+  only a design decision remains.
+
+The session opened with the user calling out that the backlog wasn't
+actually shrinking even though items were "done." Re-reading
+`docs/stewardship/scope-and-completeness.md` revealed I'd been
+hiding BEAM-compat bugs behind invalid deferrals ("no consumer
+yet"). The reclassification pass + bounded-bug push together
+removed ~600 lines of doc rot AND closed 10 real divergences.
+
+Earlier session work (still on main, summarised here for cold
+pickup): math:* substrate + Elixir.Float intercept drop (`abbecde`
++ `524191a`), bif-gap-sweep top-cliff (`6813438`),
+`prim_file:set_cwd/1` body tests (`8b09276`), external-fun autoload
+audit.
 
 ## Scope decisions (v0.5, carried)
 
