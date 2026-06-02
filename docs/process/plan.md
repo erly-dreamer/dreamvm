@@ -108,18 +108,21 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 5 open -- Phoenix + bandit boot.** Phase 4 closed at iter 53
-with `application:ensure_all_started(elixir)` + the Elixir `:logger`
-application both `running` and `logger:log(info, _)` exercising the
-handler chain. The probe at
-`crates/dreamvm/tests/phase4_elixir_boot.rs` runs on the regular gate.
-
-Phase 5 boots the committed acceptance Phoenix app at
-`acceptance/phoenix_app/` (counter + PubSub + Presence; see ADR 0010).
-The first iter wires a Phase 5 probe analogous to phase4: load the
-app's ebin onto the code path, drive
-`application:ensure_all_started(phoenix_app)`, observe the first
-surface, fix, iterate.
+**Phase 5 iter 2 -- diagnose `Plug.Upload.Supervisor:init/1` `undefined`
+exit.** The Phase 5 probe is wired
+(`crates/dreamvm/tests/phase5_phoenix_boot.rs`, `#[ignore]`-d) and the
+first BIF batch (`binary:split/match/matches/copy/part/bin_to_list`)
+landed at the Phase 5 iter-1 commit. The probe now drives
+`application:ensure_all_started(dream_acceptance)` through the
+transitive dep tree (kernel/stdlib/elixir/logger/phoenix/phoenix_live_view/
+phoenix_pubsub/jason/bandit) and gets past the binary:split call site
+into `Plug.Upload.Supervisor:init/1`, which raises with reason
+`undefined` from `gen_server:init_it/6` -> `proc_lib:init_p_do_apply/3`.
+The dispatch trace shows the supervisor init calls
+`Elixir.Enum:find_value/3` + `Elixir.System:get_env/1` (reading env
+vars), then chardata_to_string + binary:split + a chain ending in
+`erlang:raise(error, undefined, _)`. Likely cause: a `nil` / `undefined`
+from `os:getenv("TMPDIR")` (or similar) that Plug doesn't fall back from.
 
 **Definition of done:** the acceptance app boots, the HTTPS endpoint
 listens on the per-node port, PubSub + Presence are registered. The
@@ -128,18 +131,59 @@ listens on the per-node port, PubSub + Presence are registered. The
 
 ## Up next
 
-**Phase 5 first iter: wire the probe.** Mirror `phase4_elixir_boot.rs`'s
-shape -- add Elixir app + Phoenix app ebins to the code path, drive
-`application:ensure_all_started(phoenix_app)` through the
-`BootExecutor`. Run with the trace knobs to surface the first blocker.
-
-**Pre-Phase-5 substrate inventory (queued in backlog).** Before
-opening Phase 5, audit the iter-47-52 substrate-vs-stub decisions
-(`io:setopts` lies on read-back, `monitor_nodes` lies, etc.) and
-decide which need real implementations before Phoenix exercises
-them. See `backlog.md` *Post iters 47-52 issues queue*.
+**Iterate the Phase 5 probe.** Run with `--ignored --nocapture` plus
+`DREAMVM_TRACE_DISPATCH=1`; the trace tail names the next surface. The
+first ~20-30 iters are expected to be BIF gap-fills (binary, Elixir
+stdlib helpers, system info) plus the occasional opcode lowering or
+substrate fix. After the boot tree reaches a stable point, the G1b
+tests in `crates/dreamvm-acceptance/tests/cluster.rs` flip from
+`#[ignore]` to passing.
 
 ## Last completed
+
+**Phase 5 iter 1 -- probe + binary:* BIFs.** Probe at
+`phase5_phoenix_boot.rs` mirrors phase4's shape, drives
+`application:ensure_all_started(dream_acceptance)` through the
+transitive dep tree, `#[ignore]`-d. New `crates/dreamvm-bif-erlang/src/
+binary_mod.rs` adds native `binary:{split, match, matches, copy, part,
+bin_to_list}` BIFs. Multi-pattern scan is naive
+`windows().position()`; fine for short patterns, can switch to
+Aho-Corasick when a perf consumer surfaces. After the BIF batch the
+probe reaches `Plug.Upload.Supervisor:init/1`'s `undefined` exit
+(*Now*).
+
+**iters 54-58 -- post-Phase-4 cleanup + closes the *Post iters 47-52
+issues queue*.** Five iters in one focused buildout pass:
+
+- **iter 54** (`e0f41ea`): autoload-on-miss across all closure-
+  dispatch sites (CallFun / CallFun2 / apply_fun_inner regular-
+  closure arm / prepare_apply2_dispatch via new
+  `Apply2Setup::AutoloadNeeded` variant + caller signal_autoload).
+  The iter-53 cross-module fix unblocked the path; iter 54 closes
+  the autoload audit so every site tries autoload before declaring
+  badfun.
+- **iter 55** (`1f6ada3`): unit tests for every iter-47-52 BIF
+  (~37 tests across re, unicode, stdlib, exc, io_format); fixes
+  one real regression (`characters_to_list_1(Term::int(42))` was
+  returning `[42]` instead of badarg). Plus `with_regex<F>(term, f)`
+  helper replacing the cloning `unwrap_regex`.
+- **iter 56** (`c61ae6f`): cleanup pass -- BootExecutor spawn-rate
+  watchdog (`DriveOutcome::SpawnLoop` + `BootExecError::
+  SpawnLoopSuspected`, samples every 64 slots, caps at 1000 live
+  procs) to fast-fail the iter-49 25-GiB shape; `debug_assert!`
+  arity match on gc_bif{1,2,3}; `just check` recipe; opcode-name
+  divergence sweep (only `set_tuple_element` + already-known
+  `nif_error` are missing, neither on runtime path);
+  `splice_and_track_loaded(ctx, dm)` helper centralising the
+  splice + push contract; `Apply2Setup` carries `AtomIndex` not
+  `String` so trace_dispatch lookups are lazy.
+- **iter 57** (`2c556f1`): real per-process `monitor_nodes` counter
+  on `ProcessFlags`. Closes the iter-49 stub.
+- **iter 58** (`bae59a7`): closes the iter-46/49 "stubs that lie"
+  set -- `async_dist` + `sensitive` tracked per-process,
+  `system_flag(system_logger, _)` tracked per-VM in
+  `OnceLock<Mutex<Term>>`, `rand:uniform/1` returns real random
+  integers via thread-local xorshift64.
 
 **iter 53 -- Phase 4 close-out: cross-module closure dispatch + binary_to_atom.**
 Two fixes together unblocked the Elixir Logger boot, closing the
