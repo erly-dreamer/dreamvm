@@ -52,6 +52,7 @@ mod math_mod;
 mod numeric;
 mod phash2;
 pub mod process;
+mod rand_mod;
 mod re;
 pub(crate) mod stdlib;
 mod telemetry;

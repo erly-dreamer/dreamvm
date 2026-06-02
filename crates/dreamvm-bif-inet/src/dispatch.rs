@@ -112,84 +112,6 @@ fn shim_prim_inet_open_4(args: &[Term]) -> Result<Term, Exception> {
     Ok(eafnosupport_error())
 }
 
-/// `rand:seed/2` -- stub for global:init/1's PRNG seeding.
-///
-/// `global:init/1` calls `_ = rand:seed(default, Seed)` at the end of
-/// initialisation to seed the per-process PRNG used for lock-spreading.
-/// `rand.beam` uses `bs_get_float2` (opcode 118) which DREAM does not
-/// implement at v0.5; the module cannot be loaded.
-///
-/// The return value is ignored (`_ =`), so returning `ok` is correct
-/// for the boot path.  Real `rand:seed/2` returns a `state()` tuple;
-/// that shape is needed only if a caller pattern-matches the result,
-/// which the global:init/1 boot path does not.
-///
-/// OTP source: `lib/stdlib/src/rand.erl` `seed/2`.
-fn shim_rand_seed_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    let _ = args;
-    Ok(Term::atom(crate::atoms::atom_ok()))
-}
-
-/// `rand:uniform/1` -- minimal but real PRNG.
-///
-/// Returns a uniformly-distributed integer in `1..=N`. Iter 56's "stubs
-/// that lie" sweep replaced the always-`1` body with a real
-/// xorshift64 PRNG seeded from `SystemTime::now()` + thread id on
-/// first use. Future consumers (load distribution, jittered timeouts,
-/// random keys) now get actual variation. `N` must be a positive
-/// integer; non-positive or non-integer raises `error:badarg`.
-///
-/// Phase-4 expediency: this is NOT cryptographically secure -- use
-/// `crypto:rand_uniform/2` for that path. OTP's `rand` is also not
-/// crypto-secure; equivalent contract.
-///
-/// OTP source: `lib/stdlib/src/rand.erl` `uniform/1`.
-fn shim_rand_uniform_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    let n = match &args[0].0 {
-        dreamvm_term::Repr::Int(n) if *n >= 1 => *n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    Ok(Term::from((next_rand() % (n as u64)) as i64 + 1))
-}
-
-/// Thread-local xorshift64 state, seeded lazily from
-/// `SystemTime::now().as_nanos()` + the thread's `ThreadId` raw value.
-fn next_rand() -> u64 {
-    use std::cell::Cell;
-    thread_local! {
-        static STATE: Cell<u64> = const { Cell::new(0) };
-    }
-    STATE.with(|s| {
-        let mut v = s.get();
-        if v == 0 {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0xcafef00d_deadbeef);
-            // Mix in a thread-distinguisher so per-thread streams diverge.
-            let tid = std::thread::current().id();
-            // ThreadId's Debug "ThreadId(N)" -- hash for entropy.
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            format!("{:?}", tid).hash(&mut h);
-            v = nanos ^ h.finish();
-            if v == 0 {
-                v = 0x9E3779B97F4A7C15;
-            }
-        }
-        // xorshift64 step.
-        v ^= v << 13;
-        v ^= v >> 7;
-        v ^= v << 17;
-        s.set(v);
-        v
-    })
-}
-
 fn eafnosupport_error() -> Term {
     use crate::atoms::{atom_eafnosupport, atom_error};
     Term(dreamvm_term::Repr::Tuple(vec![
@@ -440,28 +362,12 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: PRIM_INET_OPEN_COST,
         func: shim_prim_inet_open_4,
     },
-    // v0.5 Phase 3 (iter 46): rand:seed/2 + rand:uniform/1 stubs.
-    //
-    // `global:init/1` calls `_ = rand:seed(default, Seed)` and
-    // `rand:uniform(Range)` at the end of its init sequence.
-    // `rand.beam` uses `bs_get_float2` (opcode 118) which DREAM
-    // does not implement at v0.5; the module cannot be autoloaded.
-    // These stubs shadow the cross-module call sites so global_name_server
-    // can complete its init without running rand.beam.
-    BifEntry {
-        module: "rand",
-        function: "seed",
-        arity: 2,
-        cost: 5,
-        func: shim_rand_seed_2,
-    },
-    BifEntry {
-        module: "rand",
-        function: "uniform",
-        arity: 1,
-        cost: 5,
-        func: shim_rand_uniform_1,
-    },
+    // Note: `rand:seed/{1,2}` and `rand:uniform/{0,1}` previously lived
+    // here as iter-46 boot-path stubs. They moved to
+    // `dreamvm-bif-erlang::rand_mod` as real Xoshiro256++ natives once
+    // the lying return shape needed fixing -- the BIF table is a flat
+    // namespace, not a per-module-crate registry, so the rand surface
+    // belongs alongside the rest of the `erlang:*`-adjacent natives.
 ];
 
 // ---------------------------------------------------------------------------

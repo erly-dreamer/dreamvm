@@ -50,17 +50,6 @@ Bounded = single chunk of work, no substrate prerequisites.
   `init:get_argument(feature)`. Plumb in `InitArgs` from the parsed
   `VmArgs` -- shape is OTP's "list of value-lists per flag" map.
 
-- **`rand:seed/2` returns `ok` stub.** OTP returns a `state()` tuple
-  (per `rand.erl`'s `seed/2` -> `seed_put(...)`); DREAM's stub
-  returns the atom `ok`. Pattern-matching callers see the wrong
-  type. Implement real per-process PRNG state in process dict
-  (matches OTP's `'$user'` ETS-free seed_put).
-
-- **`rand:uniform/1` returns `1`.** Always returns the same value
-  regardless of seed or range. Implement Xoshiro256++ (OTP's
-  default algorithm per `rand_xoshiro256.erl`) keyed off the
-  per-process seed from `rand:seed/2`.
-
 - **`nodes/2` InfoMap is `#{}`.** Requested keys (`connection_id`,
   `node_type`, `nodedown_reason`) deliberately not populated;
   pattern-matching consumers see the wrong shape. Implement the
@@ -102,14 +91,6 @@ Bounded = single chunk of work, no substrate prerequisites.
 - **`erlang:binary_to_integer/{1,2}` missing.** 11 OTP callers
   including `calendar`. Sibling of `binary_to_atom`/
   `binary_to_existing_atom`; UTF-8 decode + integer parse.
-
-- **`iter-46 stubs that lie if anyone reads back.**
-  - `rand:seed/2` -> see above.
-  - `rand:uniform/1` -> see above.
-  - `nodes/2` InfoMap -> see above.
-  - `io:setopts/{1,2}` -> see above.
-  - All in this bounded list because they share the "stub returns
-    the wrong type / value" shape.
 
 - **`error_logger:limit_term/1` autoload failure.** The macro_log
   spike (this session, commit `1c52e2f`, reverted) showed
