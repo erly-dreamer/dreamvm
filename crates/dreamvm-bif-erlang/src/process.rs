@@ -913,19 +913,29 @@ fn shim_spawn_monitor_1(
 /// `erlang:is_process_alive/1` -- returns `true` if `Pid` refers to a
 /// live local process, `false` otherwise.
 ///
-/// "Live" in OTP terms means the process is registered in the local
-/// process table and has not yet reached `ProcessStatus::Exited`. A
-/// process in `Exiting(_)` is still considered alive (the cleanup is
-/// in flight; observable signals continue to flow) -- see
-/// `erts/emulator/beam/bif.c:7115` `is_process_alive_1` which checks
-/// the process exists and rejects `is_proc_exiting` for parity. We
-/// gate on `status != Exited` and `is_some()` on the table lookup,
-/// which matches: `Exiting` is `Some` and not `Exited`.
+/// OTP semantics (`erts/emulator/beam/erl_bif_info.c:4060`
+/// `is_process_alive_1`): if the looked-up process has the
+/// `ERTS_PSFLG_EXITING` flag set, OTP TRAPS to the
+/// `erts_internal:is_process_alive/1` continuation which waits for
+/// the exit to complete and then returns based on the final state --
+/// effectively `false` for any Exiting process the caller observes.
+/// Same for processes whose signal queue carries an unprocessed exit
+/// signal.
 ///
-/// Remote pids (different node) are not supported at v0.5: OTP raises
-/// `error:badarg` for `is_process_alive(RemotePid)` and we mirror.
+/// DREAM has no trap-and-sync primitive at this BIF layer, so we
+/// approximate: a process in `ProcessStatus::Exiting(_)` is treated
+/// as not-alive (returns `false`). The cleanup is in flight; an
+/// observer racing with the exit sees the post-sync answer
+/// immediately rather than the pre-sync one. Matches the practical
+/// observable behaviour OTP exposes to callers, modulo the no-trap
+/// short-cut.
 ///
-/// OTP source: `erts/emulator/beam/bif.c:7115` (`is_process_alive_1`).
+/// Remote pids (different node) currently return `badarg`; OTP routes
+/// to `erts_internal:is_process_alive/2` for remote pids. v0.5 is
+/// single-node so the divergence is contained.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c:4060`
+/// (`is_process_alive_1`).
 pub const IS_PROCESS_ALIVE_COST: u32 = 1;
 
 fn bif_is_process_alive_inner(
@@ -938,7 +948,15 @@ fn bif_is_process_alive_inner(
         _ => return Err(Exception::badarg_no_interner()),
     };
     let alive = match table.get(&pid) {
-        Some(proc) => !matches!(proc.status, ProcessStatus::Exited),
+        Some(proc) => matches!(
+            proc.status,
+            ProcessStatus::Created
+                | ProcessStatus::Runnable
+                | ProcessStatus::Running
+                | ProcessStatus::Waiting
+                | ProcessStatus::TrapWaiting
+                | ProcessStatus::Hibernated
+        ),
         None => false,
     };
     let atom_name = if alive { "true" } else { "false" };

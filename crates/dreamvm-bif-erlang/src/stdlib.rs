@@ -1837,7 +1837,16 @@ pub fn bif_list_to_binary(list: Term) -> Result<Term, Exception> {
 pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
     let mut total: u64 = 0;
     count_iolist(&iolist, &mut total)?;
-    Ok(Term(Repr::Int(total as i64)))
+    // OTP promotes to bignum when the size exceeds the small-int
+    // range. Practically a u64 byte count is always within i64
+    // range (max iolist size is RAM-bounded), but go through
+    // `bigint_or_int` for defensive correctness: an `as i64` cast
+    // would silently wrap to negative for `total > i64::MAX`.
+    if total <= i64::MAX as u64 {
+        Ok(Term::int(total as i64))
+    } else {
+        Ok(Term::bigint_or_int(num_bigint::BigInt::from(total)))
+    }
 }
 
 /// `erlang:binary_to_list/1` -- convert a binary to a list of its bytes.
