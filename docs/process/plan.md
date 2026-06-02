@@ -153,15 +153,26 @@ parse+lower timings (`dreamvm-autoload-entry`,
 durable diagnostic surface for any autoload-park or slow-lowering
 question.
 
-**Cluster path still ignored.** The 3-daemon cluster G1b test reaches
-the same LiveView mount but fails inside `Phoenix.Presence.list/1` ->
-`Phoenix.Tracker.Shard:list/2` -> `GenServer.call(name, ...)`:
-`Process.whereis(name)` returns nil because the Tracker.Shard child
-has not registered its name on the daemon by the time the first
-request arrives. The in-process probe sidesteps this by reaching the
-mount after `ensure_all_started` has settled; the cluster harness
-hits the registration race. A 3s settle window before the first GET
-helps but does not eliminate the failure (60s timeout still hits).
+**Cluster path still ignored.** The 3-daemon cluster G1b test
+returns 0-byte responses on every GET attempt. The trace shows
+Bandit's acceptor processes calling `ssl:transport_accept/1`
+repeatedly in a loop, indicating the TLS handshake errors out and
+ThousandIsland's accept loop retries on `econnaborted` / `einval`
+shapes. Eventually `AcceptorPoolSupervisor` hits `max_restarts` and
+the listener goes down (subsequent connects get "Connection
+refused"). This is a different failure mode than the previously-
+suspected Tracker.Shard registration race; the actual issue is in
+the TLS-accept path's error handling under the cluster's load
+pattern (5 acceptors x 3 daemons + cross-node dist seed dials).
+
+The G1b cluster test body is fully wired for when this closes:
+- `get_with_retry` helper (settle + bounded retry; tuned to avoid
+  pounding the daemon's acceptor pool past max_restarts);
+- `extract_phx_id` + `extract_phx_attr` helpers to pull the
+  LiveView mount credentials (id, session, static) from the
+  rendered HTML;
+- the `phx_join` message interpolates the extracted topic and
+  signed tokens so the LiveView channel mount can verify them.
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
 `#[ignore]` to passing under `just acceptance`. The in-process probe
@@ -169,17 +180,22 @@ proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-Close the cluster-path Presence-tracker registration race. Two
-candidate approaches:
+Bisect the cluster TLS-accept failure mode:
 
-1. Harness helper that polls `code:is_loaded(...)` / `whereis(...)`
-   over the wire (or via a small Erlang RPC seam) for
-   `Phoenix.Tracker.Shard` and waits for it before the first GET.
-   Less invasive but slower for routine runs.
-2. Daemon-side change that drives `ensure_all_started` to a settled
-   state before exposing the endpoint as TCP-connectable, so the
-   harness's `tcp_connectable` already implies "Tracker is up." More
-   architecturally clean but needs care around startup ordering.
+1. Add structured tracing (or temporarily-eprintln) inside
+   `tls_listener_accept` to log the exact `io::Error::kind()` and
+   message for each failed handshake. The acceptor-loop trace
+   shows transport_accept returning quickly with an error; we need
+   to see which error.
+2. Try a single-node daemon variant (no TLS dist, no cross-node
+   seed dials) to bisect: if it works, the cluster contention is
+   the issue; if it still fails, the daemon's run_until_signal
+   loop shape vs the in-process probe's tight run_one loop is the
+   gap.
+3. Verify `io_error_term` mapping: today every IO error kind
+   collapses to `closed`. If a real `econnaborted` or `einval`
+   gets through during a retry-storm, it should map distinctly so
+   ThousandIsland's accept-loop retries correctly.
 
 Once the cluster GET returns 200, drop the
 `g1b_liveview_mounts_over_https` `#[ignore]` and continue with the
