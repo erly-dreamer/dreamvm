@@ -808,34 +808,35 @@ Carried from plan.md; off the v0.5 boot critical path.
   misbehaves (today's master_init catch-all does not).
 
 - **`logger:macro_log/{3,4,5}` BIF short-circuits before the OTP
-  handler chain.** `logger_server:do_internal_log` ends with
-  `spawn(logger, macro_log, [Location, Level | Data] ++ [Meta])`;
-  in OTP the spawned process runs `macro_log` -> `log_allowed/4` ->
-  `do_log_allowed/5` -> `logger_backend:log_allowed/3`, which walks
-  the configured handler list and invokes each handler's `log/2`
-  callback. DREAM's `bif_logger_macro_log_*` BIFs win precedence
-  over the user-module body (Phase 0 BEAM-faithful BIF priority,
-  task #71); they emit to DREAM's `backend::emit` (which feeds the
-  tracing-bridge backend + the ring) and `return ok`. The
-  configured OTP handler chain never runs. This was invisible at
-  iter 12 (DREAM's tracing-bridge backend caught the events; the
-  configured handler at that point is `logger_simple_h` which has
-  already been "primed" before the kernel sup starts), but the
+  handler chain.** DREAM's `bif_logger_macro_log_*` BIFs win
+  precedence over the user-module body (Phase 0 BEAM-faithful BIF
+  priority, task #71); they emit to DREAM's `backend::emit` (which
+  feeds the tracing-bridge backend + the ring) and `return ok`. The
+  configured OTP handler chain never runs. This is invisible at the
+  current boot path (DREAM's tracing-bridge backend catches every
+  event; `logger_simple_h`'s handler is never relied on), but the
   moment user code installs a real handler (Phoenix's
   `LoggerJSON.Formatters.Basic`, an Elixir `:logger_std_h`, etc.)
   the handler's `log/2` callback will silently never fire. Trigger:
-  Phase 5 / Phoenix boot installs a handler and a downstream log
-  call goes through the `?LOG_INTERNAL` -> `do_internal_log` ->
-  `spawn(logger, macro_log, ...)` path. Fix options: (a) remove the
-  BIFs and let the user-module `macro_log/4` body run (loses the
-  fast-path emit to DREAM's backend; need a backend shim at
-  `logger_backend:log_allowed/3` instead), (b) make the BIF fall
-  through to the user-module body when DREAM detects a handler
-  beyond the simple bridge is installed, (c) replicate the
+  Phase 5+ / Phoenix-Logger handler dispatch + a downstream log
+  call going through `?LOG_*` -> `logger:macro_log/3` ->
+  `logger:log_allowed/4`. Fix options: (a) remove the BIFs and let
+  the user-module `macro_log` body run -- **tried in this session
+  and broke `c4_supervisor_max_restarts_exceeded` /
+  `g1d_supervisor_restart_end_to_end`:** OTP's `log_allowed/4`
+  reaches `proc_lib:crash_report` -> `error_logger:limit_term/1`
+  which is `undef` at v0.5. So (a) requires landing the `proc_lib`
+  + `error_logger` chain first (substantial substrate work).
+  (b) make the BIF fall through to the user-module body when DREAM
+  detects a handler beyond the simple bridge is installed -- the
+  detect-handler-installed gate requires reading `logger_config`
+  from inside the BIF, doable but non-trivial. (c) replicate the
   filter/handler chain inside `do_log` so DREAM's BIF is
-  observably equivalent. (c) is the most BEAM-compat-correct but
-  duplicates OTP code; (a) is the cleanest if the perf cost is
-  acceptable.
+  observably equivalent -- duplicates OTP code, but bounds the
+  blast radius. **Conclusion:** (a) is the right end state but
+  needs the proc_lib + error_logger substrate first. Pull that
+  substrate in a Phase 6+ chunk before flipping the macro_log
+  intercepts.
 
 - **Spawn-restart loop class: BIF-return-type mismatch with supervised
   init.** Iter 49 named the canonical instance: a BIF returning the
