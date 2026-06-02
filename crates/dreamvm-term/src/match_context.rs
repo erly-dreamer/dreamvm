@@ -565,6 +565,88 @@ impl BinaryMatchContext {
         Ok(())
     }
 
+    /// Compare the next `num_bits` against the leading `num_bits` of a
+    /// literal byte buffer (MSB first per OTP's `bs_match_string` layout).
+    ///
+    /// Used by the `bs_match_string` opcode: the matcher reads `num_bits`
+    /// bits from the match context and asserts they equal the leading
+    /// `num_bits` of `string`. On match the position advances; on
+    /// mismatch returns `Ok(false)` without advancing. `NotEnoughBits`
+    /// surfaces when the context has fewer than `num_bits` remaining.
+    ///
+    /// `string`'s byte buffer is interpreted as the bit stream with the
+    /// MSB of byte 0 first; for non-byte-aligned `num_bits` the lower
+    /// `(8 - num_bits % 8)` bits of the last byte are ignored.
+    pub fn match_bytes(&mut self, num_bits: usize, string: &[u8]) -> Result<bool, BitExtractError> {
+        if self.bits_remaining() < num_bits {
+            return Err(BitExtractError::NotEnoughBits);
+        }
+        // Quick path: byte-aligned context position + byte-aligned num_bits
+        // -> direct byte compare.
+        if num_bits == 0 {
+            return Ok(true);
+        }
+        let n_full_bytes = num_bits / 8;
+        let trailing_bits = num_bits % 8;
+        let start = self.bit_pos;
+        if start.is_multiple_of(8) && trailing_bits == 0 && n_full_bytes <= string.len() {
+            let off = start / 8;
+            if self.base[off..off + n_full_bytes] == string[..n_full_bytes] {
+                self.bit_pos += num_bits;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        // Slow path: bit-by-bit compare via the existing big-endian reader.
+        // Read up to 64 bits at a time to amortise the per-bit cost.
+        let mut consumed = 0usize;
+        let mut byte_idx = 0usize;
+        let mut tmp_pos = start;
+        while consumed < num_bits {
+            let chunk = (num_bits - consumed).min(64);
+            // Read `chunk` bits as an integer from the context.
+            // We use a local pos shift so we can rewind on mismatch.
+            // The match_context reader walks bit_pos; we temporarily set it.
+            self.bit_pos = tmp_pos;
+            let got = self.read_big_endian(chunk);
+            tmp_pos += chunk;
+            // Build the expected integer from `string` bytes.
+            let mut expected: u128 = 0;
+            let mut bits_left = chunk;
+            while bits_left > 0 {
+                let take = bits_left.min(8);
+                let byte = if byte_idx < string.len() {
+                    string[byte_idx]
+                } else {
+                    0
+                };
+                let masked = if take == 8 {
+                    byte as u128
+                } else {
+                    ((byte >> (8 - take)) & ((1u8 << take) - 1)) as u128
+                };
+                expected = (expected << take) | masked;
+                bits_left -= take;
+                if take == 8 {
+                    byte_idx += 1;
+                } else {
+                    // partial byte means we're done at this chunk boundary
+                    byte_idx += 1;
+                }
+            }
+            // Compare. `got` is BigInt; convert expected to BigInt too.
+            let exp_big: NumBigInt = expected.into();
+            if got != exp_big {
+                // Restore original position; no advance.
+                self.bit_pos = start;
+                return Ok(false);
+            }
+            consumed += chunk;
+        }
+        self.bit_pos = start + num_bits;
+        Ok(true)
+    }
+
     /// Compare the next `num_bits` against a literal big-endian bit value.
     ///
     /// Used by the `=:=` bs_match command (`beam_disasm.erl:1474`
