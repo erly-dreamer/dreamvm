@@ -21,6 +21,7 @@ erly-io-lib = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
+regex = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

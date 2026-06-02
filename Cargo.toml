@@ -117,6 +117,13 @@ criterion = { version = "0.8", features = ["html_reports"] }
 ring = "0.17"
 num-bigint = "0.4"
 num-traits = "0.2"
+# Regex engine for the `re` module (Phase 4 / Logger.Formatter, Phoenix).
+# OTP's `re` is a PCRE2 wrapper; Rust's `regex` is RE2-style (no
+# lookahead/lookbehind, no backrefs). For the patterns Elixir Logger and
+# Phoenix exercise this is sufficient; PCRE-only features that surface
+# in a Phase 5+ consumer are caught at compile time (returns
+# `{error, ...}` matching OTP's shape).
+regex = "1"
 # Calendar-time conversion at BIF boundaries (e.g.
 # `prim_file:read_file_info/{1,2}` `{time, local|universal}` opt).
 # Default features OFF: pulls in `clock` (which needs `iana-time-zone`)

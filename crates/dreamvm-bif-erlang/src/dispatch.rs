@@ -48,6 +48,10 @@ use crate::io_format::{
     bif_io_setopts_2_inner, bif_prim_tty_isatty_inner,
 };
 use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
+use crate::re::{
+    RE_COST, bif_re_compile_1_inner, bif_re_compile_2_inner, bif_re_inspect_2_inner,
+    bif_re_run_2_inner, bif_re_run_3_inner,
+};
 use crate::stdlib::{
     STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_atom_to_list_inner,
     bif_binary_part_2_inner, bif_binary_part_3_inner, bif_bit_size_inner, bif_byte_size_inner,
@@ -806,6 +810,33 @@ fn shim_binary_part_3(args: &[Term]) -> Result<Term, Exception> {
 fn shim_erts_internal_list_to_integer(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_erts_internal_list_to_integer_inner(args[0].clone(), args[1].clone())
+}
+
+// --- re:compile / re:run / re:inspect -------------------------------------
+
+fn shim_re_compile_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_re_compile_1_inner(args[0].clone())
+}
+
+fn shim_re_compile_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_re_compile_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_re_run_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_re_run_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_re_run_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_re_run_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
+}
+
+fn shim_re_inspect_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_re_inspect_2_inner(args[0].clone(), args[1].clone())
 }
 
 // --- unicode:characters_to_list -------------------------------------------
@@ -1838,6 +1869,45 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: STDLIB_COST,
         func: shim_erts_internal_list_to_integer,
+    },
+    // --- re:compile / re:run / re:inspect (v0.5 Phase 4 iter 52) ---
+    // OTP `re.beam` cannot be IR-lowered (uses bs_get_float2, opcode 118);
+    // native BIFs back the public surface. See `crate::re` for the
+    // Rust-regex-backed implementation and the PCRE2 deviations.
+    BifEntry {
+        module: "re",
+        function: "compile",
+        arity: 1,
+        cost: RE_COST,
+        func: shim_re_compile_1,
+    },
+    BifEntry {
+        module: "re",
+        function: "compile",
+        arity: 2,
+        cost: RE_COST,
+        func: shim_re_compile_2,
+    },
+    BifEntry {
+        module: "re",
+        function: "run",
+        arity: 2,
+        cost: RE_COST,
+        func: shim_re_run_2,
+    },
+    BifEntry {
+        module: "re",
+        function: "run",
+        arity: 3,
+        cost: RE_COST,
+        func: shim_re_run_3,
+    },
+    BifEntry {
+        module: "re",
+        function: "inspect",
+        arity: 2,
+        cost: RE_COST,
+        func: shim_re_inspect_2,
     },
     // --- unicode:characters_to_list (v0.5 Phase 4 iter 48) ---
     // Native chardata->codepoint flattening. Short-circuits the

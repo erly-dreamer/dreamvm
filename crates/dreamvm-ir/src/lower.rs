@@ -2073,8 +2073,11 @@ fn lower_instruction_into(
 
         // is_bitstring/2 -- bitstring (binary or sub-binary).
         // At v0.4, treated as equivalent to is_binary.
-        // OTP source: opcode 122.
-        "is_bitstring" => {
+        // OTP source: opcode 122 (compiler-level name), opcode 129 (genop name
+        // `is_bitstr` -- the older raw genop spelling still present in
+        // `genop.tab`; emitted by some Elixir modules including
+        // `Elixir.Regex`).
+        "is_bitstring" | "is_bitstr" => {
             expect_arg_count(op, args, 2)?;
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;

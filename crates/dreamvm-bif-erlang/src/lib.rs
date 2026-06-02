@@ -50,6 +50,7 @@ pub(crate) mod io_format;
 mod numeric;
 mod phash2;
 pub mod process;
+mod re;
 pub(crate) mod stdlib;
 mod term_to_binary;
 mod type_tests;

@@ -830,6 +830,7 @@ dependencies = [
  "erly-symbols",
  "num-bigint",
  "num-traits",
+ "regex",
  "serde",
  "toml 0.8.23",
 ]
