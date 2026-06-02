@@ -197,22 +197,16 @@ In-DREAM cleanup blocked on concrete dependencies.
   `apply_fun_inner`). Consolidating into a shared resolver is a
   worthwhile cleanup but no longer a latent BEAM-compat bug.
 
-- **`export_registry` is a process-wide global with no purge,
-  no per-Scheduler isolation, and `String` allocations on every
-  `is_exported` call.** Introduced with the logger work to back
-  `erlang:function_exported/3`. Three real issues: (1) `code:purge`
-  / hot reload removes a function from a module but the registry
-  entry survives forever (the crate doc acknowledges this as a
-  v0.6+ concern); (2) two `Scheduler` instances in the same
-  process share state -- a module loaded by Scheduler A is
-  visible to Scheduler B's `function_exported` checks, which is
-  incorrect (module tables are per-Scheduler); (3) every
-  `function_exported/3` call does `(String, String, u32)`
-  allocation for the HashSet lookup. **Fix:** move the registry
-  to per-Scheduler state (the lower-layer crate doesn't have
-  direct access, but a `&dyn ExportLookup` trait on
-  `ProcessBifCtx` would work); switch to a borrow-keyed lookup
-  to skip the allocs. File: `crates/dreamvm-bif-erlang/src/export_registry.rs`.
+- **`export_registry` per-Scheduler isolation -- still pending.**
+  Allocation cost fixed (Atom-keyed lookup, no String allocs).
+  `code:purge` is a v0.6+ concern. The remaining gap: two
+  `Scheduler` instances in the same process share the registry,
+  so a module loaded by Scheduler A is visible to Scheduler B's
+  `function_exported/3` checks. Production has one Scheduler per
+  process so this surfaces only in multi-Vm test runs. **Fix:**
+  move the registry to per-Scheduler state via a `&dyn
+  ExportLookup` accessor on `ProcessBifCtx` (substantial BIF-
+  surface change). File: `crates/dreamvm-bif-erlang/src/export_registry.rs`.
 
 
 ## Known issues (latent)

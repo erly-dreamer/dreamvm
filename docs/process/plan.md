@@ -179,30 +179,42 @@ BIFs, let `logger.beam` run); profile finding for `maps:fold/3`
 intercept removal documented (regression is NOT a budget gap;
 removal blocked on `apply_fun` trap+resume substrate).
 
-**Surfaced this session (added to `backlog.md`).** A retrospective
-pass over the work flagged eight design / latent issues a cold pickup
-should see:
+**Retrospective sweep (this session, post-option-(a)).** Eight
+issues were surfaced after option (a); seven landed as commits, one
+documented as accepted-for-now:
 
-- BEAM-compat (bounded): `error_logger:*` shims still bypass the
-  OTP handler chain (same fix shape as logger (a)); `undef`
-  synthetic-top-frame carries arity at 11 of 15 raise sites
-  (only the 4 CallExt/Apply paths got the args-list fix in this
-  session).
-- Internal cleanup: `export_registry` is a process-wide global with
-  no purge / per-Scheduler isolation; `init_otp_logger_ets` is
-  implicit (only called from `Vm::run_scheduled`);
-  `dream_log_handler` registration boilerplate is duplicated
-  across daemon + 3 test files; `dreamvm-logging` crate is mostly
-  dead post-(a) (scope-doc rewrite needed).
-- Known issues (latent):
-  `listen_adopts_epmd_creation_observed_by_peer` flakes under
-  `just preflight` parallelism (port-allocation race); `y_stack`
-  latent slots never freed pre-process-termination (acceptable
-  characteristic, documented); JIT y_stack on a separate model
-  (no current path crosses, but watermark contract needs porting
-  if JIT grows cross-catch unwinding); `maps:fold/3` wedge root
-  cause uninvestigated (throw-out-of-fold hypothesis unconfirmed
-  -- a small standalone fixture would settle it).
+- **`maps:fold/3` wedge root cause investigated.** Probe at
+  `crates/dreamvm/tests/maps_fold_throw_probe.rs` proves throw-out-
+  of-fold WORKS with the intercept dropped. The supervisor
+  regression is a different failure mode -- a `gen_server:terminate/9`
+  undef on the termination path that the intercept was masking.
+  Documented; intercept stays until the wedge is traced.
+- **`undef` synthetic-frame args list at all raise sites.** Logger
+  work fixed 4 of 15; the remaining 5 chain-bypassing sites
+  (10 were already correct) now carry the args list too.
+- **`error_logger:*` chain-bypassing SASL shims dropped.**
+  error_logger.beam autoloads + forwards to logger:log/3; user
+  handlers (Phoenix LoggerJSON, :logger_std_h) now see crash +
+  progress reports.
+- **EPMD test serialization.** Process-wide mutex around the
+  free-port-pick + bind window; the flaky
+  `listen_adopts_epmd_creation_observed_by_peer` is fenced.
+- **logger preamble consolidation.** Three-instruction sequence
+  (`KernelProcess(logger_server)` + suppress `logger_std_h` +
+  add `dream_log_handler`) extracted into
+  `dreamvm_logging::make_logger_preamble()`; daemon + 3 phase
+  tests consume the helper.
+- **`export_registry` allocation cost fixed.** `HashSet<(Atom,
+  Atom, u32)>` keys (Atom is pointer-hashed); no String allocs on
+  lookup. Per-Scheduler isolation still pending (substantial
+  BIF-surface change, documented in backlog).
+- **`dreamvm-logging` scope doc rewrite.** Already in place from
+  option (a); confirmed.
+- **`init_otp_logger_ets` placement.** Tried calling from
+  `Scheduler::new` -- collides with `logger_server:start_link`'s
+  `ets:new` on the OTP boot path. Reverted: stays in
+  `Vm::run_scheduled` for the gen_server/supervisor unit-test
+  consumers, documented inline.
 
 ## Scope decisions (v0.5, carried)
 
@@ -233,13 +245,18 @@ Surface when a phase reaches them. Full detail in `backlog.md`
 - `bs_get_integer2` Unaligned deferral on sub-byte boundaries.
 - `telemetry:*` no-op intercepts -- Phoenix handlers silently never
   fire. Blocked on `apply_fun` trap+resume.
-- `logger:macro_log` short-circuit -- **FIXED** (option (a) landed):
-  native `logger:*` chain-bypassing BIFs dropped, `logger.beam` runs
-  the full handler chain, `dream_log_handler` registered at startup.
-  Phoenix's `LoggerJSON` / `:logger_std_h` can now fire.
 - `maps:fold/3` user-module bypass -- intercept stays in place
-  until `apply_fun` trap+resume lands (per profile finding;
-  not a reduction-budget gap).
+  until a `gen_server:terminate/9` undef on the termination path
+  is diagnosed (the wedge the intercept masks; see backlog for
+  the latest finding -- NOT the throw-out-of-fold hypothesis).
+- `gen_server:terminate/9` external call on the termination path
+  -- surfaced by the maps:fold probe (`crates/dreamvm/tests/
+  maps_fold_throw_probe.rs`). `terminate/9` exists in
+  `lib/stdlib/src/gen_server.erl` but is NOT exported, so some
+  path is calling it via `Module:Fun(...)` (external) rather than
+  locally. Trace where the external call shape comes from
+  (autoload-after-fold? hot reload? a wrong dispatch decision?)
+  to either fix the call site or surface a real OTP-compat gap.
 
 Phase 7 prep (no blocker, just sequencing): cold-start benchmark
 harness for Z4, perf workload definition.
