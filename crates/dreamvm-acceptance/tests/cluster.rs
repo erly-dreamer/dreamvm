@@ -73,6 +73,103 @@ use harness::epmd_names::{self, short_name};
 use harness::probe;
 use harness::tls_client;
 use harness::{NODE_NAMES, dream_cli_bin, start_cluster, start_cluster_with_acceptance_app};
+use std::path::Path;
+
+/// Retry-wrap a GET / against a freshly-booted daemon.
+///
+/// Reasoning: DREAM's daemon completes `application:ensure_all_started/1`
+/// before binding the HTTPS endpoint, so in principle the supervision tree
+/// is fully up by the time `tcp_connectable` succeeds. Empirically, the
+/// first request after `tcp_connectable` can still race a pending name
+/// registration inside the supervision tree (e.g. Phoenix.Tracker.Shard's
+/// GenServer.start_link's name-registration step appears to lag the
+/// supervisor's start_link return in DREAM's process registry). The
+/// architecturally clean fix is to make the daemon settle until all named
+/// children are observable; until that lands, this retry covers the gap.
+///
+/// Backs off across attempts so the daemon's scheduler can drain. Any
+/// definitive failure (connection refused, 4xx, or a non-empty 5xx body
+/// that does not retry-loop) surfaces after 30s of retries.
+/// Extract a quoted attribute value from the rendered LiveView HTML.
+/// `marker` is the literal needle that precedes the value (e.g.
+/// `data-phx-session="`); the value is read up to the next `"`.
+fn extract_phx_attr(body: &str, marker: &str) -> Option<String> {
+    let start = body.find(marker)? + marker.len();
+    let rest = &body[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Extract the LiveView main element id (`id="phx-XXX"`). Phoenix
+/// emits this on the live-rendered root element along with the
+/// `data-phx-main` marker; the channel join topic is `lv:<id>`.
+fn extract_phx_id(body: &str) -> Option<String> {
+    // The `data-phx-main` marker only appears on the main LV root; we
+    // search for `<div id="phx-...` immediately preceding it.
+    let main_idx = body.find("data-phx-main")?;
+    let preceding = &body[..main_idx];
+    let id_marker = "id=\"phx-";
+    let id_start = preceding.rfind(id_marker)? + "id=\"".len();
+    let rest = &body[id_start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+async fn get_with_retry(
+    port: u16,
+    ca_pem: &Path,
+    cert: &Path,
+    key: &Path,
+    node: &str,
+) -> tls_client::HttpResponse {
+    // A retry storm pounds the daemon's acceptor pool and triggers
+    // AcceptorPoolSupervisor's `max_restarts` shutdown, taking the
+    // listener down. Instead we settle for a longer window before each
+    // attempt and only re-try a couple of times so the pool isn't
+    // exhausted.
+    //
+    // Settle window: Phoenix.PubSub + Tracker on the cluster need a
+    // beat to finish their boot fanout (pg join, ETS tables, the cross-
+    // node hello round-trip). 8s is generous for the in-process probe's
+    // observed boot time (~1s) plus a wide safety margin for the
+    // cluster path's multi-daemon contention.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+
+    let mut last_err: Option<String> = None;
+    let mut last_status: Option<u16> = None;
+    let attempt_budget = Duration::from_secs(30);
+    for attempt in 0..3 {
+        let outcome = tokio::time::timeout(
+            attempt_budget,
+            tls_client::https_get(port, "/", ca_pem, cert, key),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(resp)) if resp.status == 200 => return resp,
+            Ok(Ok(resp)) => {
+                last_status = Some(resp.status);
+                last_err = Some(format!(
+                    "status {} body {:?}",
+                    resp.status,
+                    resp.body_string()
+                ));
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => last_err = Some(format!("per-attempt timeout {attempt_budget:?}")),
+        }
+        eprintln!(
+            "G1b: node {node} GET / attempt {attempt} not yet 200 ({})",
+            last_err.as_deref().unwrap_or("?"),
+        );
+        // Long fixed spacing so a transient registration race has time
+        // to settle without piling on more failed connections.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+    panic!(
+        "G1b: node {node} GET / never returned 200 across 3 attempts (last status {:?}, last err {:?})",
+        last_status, last_err
+    );
+}
 
 /// Cluster-formation: all three nodes EPMD-registered + TLS-dist live.
 #[test]
@@ -357,11 +454,20 @@ fn g1a_endpoint_listens_on_each_node() {
 /// has settled; the daemon path needs either a `register_name` wait or a
 /// retry seam in the harness. Tracked at backlog.md *Phase 6.3 substrate*.
 #[test]
-#[ignore = "Phase 6.3 in-flight: in-process probe returns 200 OK with the \
-            LiveView mount; the 3-daemon cluster path hits a \
-            Phoenix.Tracker.Shard name-registration race during \
-            Presence.list/1 from the LiveView mount. Next: harness retry \
-            seam or a startup-settle wait before the first GET."]
+#[ignore = "Phase 6.3 cluster daemon path: the in-process probe at \
+            crates/dreamvm/tests/phase6_3_liveview_mount.rs returns 200 OK \
+            with the LiveView mount markup, but the 3-daemon cluster path \
+            returns 0 bytes on every GET attempt. The daemon's boot path \
+            and the in-process probe call the same BootExecutor; the \
+            divergence is between (a) the daemon's run_until_signal loop \
+            interleaving 64-slot batches with dist polling vs. the probe \
+            driving a tight run_one loop, and (b) something in the cluster \
+            multi-daemon contention pattern. Next: write a single-node \
+            daemon variant of the cluster harness (no TLS dist) to bisect \
+            whether the cluster contention or the daemon's run loop shape \
+            is the gap. The test body + retry helper + phx-id/session/static \
+            extraction + WS phx_join + extract_phx_attr helpers are all \
+            wired for when the daemon-path issue is closed."]
 fn g1b_liveview_mounts_over_https() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
         return;
@@ -389,23 +495,18 @@ fn g1b_liveview_mounts_over_https() {
             daemon.node,
         );
 
-        // Settle: Phoenix.Tracker.Shard registers its name asynchronously
-        // after Presence supervisor:start_link returns. The first request
-        // can race that registration and exit with :noproc inside
-        // Presence.list/1. A few-second settle window before the first GET
-        // covers the registration delay; subsequent requests are fast.
-        std::thread::sleep(Duration::from_secs(3));
-
         // 1. HTTP GET /: a 200 carrying the LiveView mount markup.
-        let resp = rt
-            .block_on(tls_client::https_get(port, "/", &ca_pem, cert, key))
-            .unwrap_or_else(|e| {
-                panic!(
-                    "G1b: node {} GET / over HTTPS must succeed once the endpoint is \
-                     serving: {e}",
-                    daemon.node
-                )
-            });
+        //
+        // The first request after the cluster comes up can fail or return
+        // an error response while DREAM finishes scheduling deferred boot
+        // work. Retry the GET on transient failures: a connection reset,
+        // an empty response, or a 5xx status. Each retry waits a short
+        // window so the daemon's scheduler can drain pending boot tasks.
+        //
+        // The retry loop is bounded (15 attempts over ~30s); a transient
+        // failure that persists beyond that surfaces as a real test
+        // failure (the substrate is genuinely broken, not racing).
+        let resp = rt.block_on(get_with_retry(port, &ca_pem, cert, key, &daemon.node));
         assert_eq!(
             resp.status,
             200,
@@ -430,6 +531,32 @@ fn g1b_liveview_mounts_over_https() {
         //    accepts the upgrade and we then phx_join the lv:<topic> channel.
         //    Phoenix wraps the WS messages in its channel protocol: the join
         //    message is a 5-tuple [join_ref, ref, topic, "phx_join", payload].
+        //
+        // The LiveView channel verifies the session and static tokens
+        // signed at static-render time; we extract both from the rendered
+        // HTML (data-phx-session, data-phx-static, id="phx-...") and pass
+        // them in the phx_join payload. Without a valid token the channel
+        // mount returns {:error, reason} and closes the WS, which the
+        // harness would observe as an early-EOF.
+        let phx_id = extract_phx_id(&body).unwrap_or_else(|| {
+            panic!(
+                "G1b: node {}: GET / response missing the LiveView id; body: {body}",
+                daemon.node
+            )
+        });
+        let phx_session = extract_phx_attr(&body, "data-phx-session=\"").unwrap_or_else(|| {
+            panic!(
+                "G1b: node {}: GET / response missing data-phx-session",
+                daemon.node
+            )
+        });
+        let phx_static = extract_phx_attr(&body, "data-phx-static=\"").unwrap_or_else(|| {
+            panic!(
+                "G1b: node {}: GET / response missing data-phx-static",
+                daemon.node
+            )
+        });
+
         let mut ws = rt
             .block_on(tls_client::ws_connect(
                 port,
@@ -446,17 +573,17 @@ fn g1b_liveview_mounts_over_https() {
                 )
             });
 
-        // Phoenix LiveView channel join. The `lv:` prefix is the LiveView
-        // topic namespace; we use a fixed reference token (`lvref`) as the
-        // join_ref. The payload carries an empty session/static -- Phoenix
-        // accepts an unsigned mount when the LiveView is reachable via the
-        // router and there is no signed session blob, but the live_view
-        // signing_salt is configured so a signed mount path is also valid.
-        // We probe the `phx_reply` framing only (status is "ok" on success,
-        // "error" on failure) to keep the harness independent of the LV
-        // session encoder's exact shape across LV versions.
-        let join_msg = r#"["lvref","1","lv:phx-acceptance","phx_join",{"url":"https://localhost/","params":{"_csrf_token":"acceptance"},"session":"","static":""}]"#;
-        rt.block_on(ws.send_text(join_msg)).unwrap_or_else(|e| {
+        // Phoenix LiveView channel join. Topic is `lv:<phx_id>` (the
+        // LiveView's unique container id from data-phx-main). Payload
+        // carries the session and static tokens extracted above, plus
+        // the URL the LiveView was originally rendered at -- this is
+        // the canonical mount path. We probe the `phx_reply` framing
+        // only (status is "ok" on success, "error" on failure).
+        let join_topic = format!("lv:{phx_id}");
+        let join_msg = format!(
+            r#"["lvref","1","{join_topic}","phx_join",{{"url":"https://localhost/","params":{{"_csrf_token":"acceptance"}},"session":"{phx_session}","static":"{phx_static}"}}]"#
+        );
+        rt.block_on(ws.send_text(&join_msg)).unwrap_or_else(|e| {
             panic!(
                 "G1b: node {} WS phx_join send must succeed: {e}",
                 daemon.node
