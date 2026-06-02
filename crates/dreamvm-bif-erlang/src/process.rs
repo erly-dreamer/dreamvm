@@ -559,7 +559,7 @@ fn spawn_mfa(
 
     // Record the spawn intent.
     if let Some(proc) = table.get_mut(&erl_pid) {
-        proc.spawn_intent = Some(SpawnIntent {
+        proc.spawn_intent = Some(SpawnIntent::Mfa {
             module: module_idx,
             function: func_idx,
             args: spawn_args,
@@ -663,7 +663,7 @@ fn bif_spawn_opt_4_inner(
     let spawn_args = collect_list(&args_term);
 
     if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(SpawnIntent {
+        proc.spawn_intent = Some(SpawnIntent::Mfa {
             module: module_idx,
             function: func_idx,
             args: spawn_args,
@@ -743,14 +743,17 @@ fn shim_spawn_opt_4(
 /// is_function(F) -> spawn_opt(erlang, apply, [F, []], O)` always
 /// succeeds (returns the pid) and the child crashes with
 /// `{badarity, {F, []}}` on first action. DREAM mirrors this by
-/// recording a spawn intent of `erlang:apply/2` with args `[F, []]`;
-/// the child's first dispatched instruction is the recursive
-/// `erlang:apply/2` call in `erlang.beam`'s apply body, which the
-/// `dreamvm-interp` apply/2 intercept catches, validates arity, and
-/// raises `{badarity, ...}` at the child. Previously DREAM rejected
-/// this synchronously as `badarg` at the parent, which observably
-/// diverged from OTP for callers that depend on the spawn-then-crash
-/// shape.
+/// creating the child, establishing requested links and monitors,
+/// and immediately calling `exit_process(child, Abnormal({badarity,
+/// {F, []}}))`: the parent sees a real pid synchronously, observers
+/// receive the same `{badarity, {F, []}}` reason they would observe
+/// from OTP, and the propagation runs through the same exit-signal
+/// path used for any other abnormal child exit. The earlier shape
+/// recorded a synthetic `erlang:apply/2` `SpawnIntent`; that worked
+/// in production where `erlang.beam` is autoloaded but exited the
+/// child with `noproc` in unit tests with no preload (the scheduler
+/// could not resolve `apply/2`'s entry IP). The direct-exit form has
+/// no autoload dependency.
 ///
 /// ## Options
 ///
@@ -772,9 +775,7 @@ fn bif_spawn_opt_2_inner(
     use dreamvm_term::Repr;
     // Decompose F into (module, function, env, fun_arity, original_fun_term).
     // The original Term is retained so the `fun_arity != 0` path can
-    // encode the spawn intent as a deferred `erlang:apply(Fun, [])` --
-    // matching OTP semantics where the spawn always succeeds and the
-    // child crashes with `{badarity, {F, []}}` on first action.
+    // build the `{badarity, {F, []}}` exit reason after the spawn.
     //
     // Accepted shapes: a fun closure (local or external) and a `{M, F}`
     // tuple of two atoms (OTP `spawn_opt(MF=...) when is_atom(M),
@@ -836,64 +837,46 @@ fn bif_spawn_opt_2_inner(
         table.spawn(SpawnOpts::default())
     };
 
-    // Build the spawn intent. Two shapes:
-    //
-    // 1. `fun_arity == 0`: direct dispatch into the closure's defining
-    //    function with the captured environment as initial registers.
-    //    (Or the `{M, F}` form's `M:F()` direct call.)
-    //
-    // 2. `fun_arity != 0`: encode as `erlang:apply(Fun, [])` so the
-    //    spawn always succeeds (returns pid). The child enters
-    //    `erlang:apply/2` at the boot site and the apply/2 BIF rejects
-    //    the arity-mismatch with `{badarity, {Fun, []}}` -- matching
-    //    OTP's `spawn_opt(F, O) when is_function(F) -> spawn_opt(erlang,
-    //    apply, [F, []], O)` lowering rule (`erts/preloaded/src/
-    //    erlang.erl`). The intercept fires on the recursive `CallExt
-    //    erlang:apply/2` in erlang.beam's apply/2 body
-    //    (`apply(Fun, Args) -> erlang:apply(Fun, Args)`); the BIF
-    //    intercept catches it and raises badarity at the child, which
-    //    is the OTP-observable failure shape.
+    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+
+    // Establish the requested monitor BEFORE any potential exit so the
+    // DOWN message fires through the regular monitor-propagation path.
+    let mref_term = if do_monitor {
+        let mref = fresh_ref();
+        let term = Term(Repr::Ref(Ref::new(mref.clone())));
+        table.monitor(&caller_erl, &child_erl, mref);
+        Some(term)
+    } else {
+        None
+    };
+
     let intent = if fun_arity == 0 {
-        SpawnIntent {
+        // Direct dispatch into the closure's defining function with the
+        // captured environment loaded as initial registers. (Or the
+        // `{M, F}` form's `M:F()` direct call.)
+        SpawnIntent::Mfa {
             module: mod_idx,
             function: fun_idx,
             args: env,
         }
     } else {
-        // The packed index/generation bits on the apply-encoded SpawnIntent
-        // are never read (AtomIndex equality is canonical-atom-only per
-        // ADR 0004); construct directly from the canonical atom to avoid
-        // a throwaway AtomTable.
-        static ERLANG_ATOM: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-        static APPLY_ATOM: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-        let erlang_idx = ERLANG_ATOM
-            .get_or_init(|| {
-                dreamvm_term::AtomIndex::pack(Atom::from_utf8(b"erlang").unwrap(), 0, 0)
-            })
-            .clone();
-        let apply_idx = APPLY_ATOM
-            .get_or_init(|| dreamvm_term::AtomIndex::pack(Atom::from_utf8(b"apply").unwrap(), 0, 0))
-            .clone();
-        SpawnIntent {
-            module: erlang_idx,
-            function: apply_idx,
-            args: vec![fun_term, Term(Repr::Nil)],
-        }
+        // Arity-mismatched fun: spawn must succeed (return the child pid)
+        // and the child must crash with `{badarity, {Fun, []}}` on its
+        // first scheduling slot. `SpawnIntent::BadArityFun` carries the
+        // original fun term; the scheduler builds the badarity exit
+        // reason when it drains this intent and calls `exit_process`.
+        // BEAM-faithful at the observable level (parent gets a pid; one
+        // slot later, observers see badarity) without depending on
+        // `erlang.beam` autoload.
+        SpawnIntent::BadArityFun { closure: fun_term }
     };
-
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
     }
 
-    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
-
-    if do_monitor {
-        let mref = fresh_ref();
-        let mref_term = Term(Repr::Ref(Ref::new(mref.clone())));
-        table.monitor(&caller_erl, &child_erl, mref);
-        Ok(Term(Repr::Tuple(vec![child_pid_term, mref_term])))
-    } else {
-        Ok(child_pid_term)
+    match mref_term {
+        Some(term) => Ok(Term(Repr::Tuple(vec![child_pid_term, term]))),
+        None => Ok(child_pid_term),
     }
 }
 
@@ -5925,12 +5908,13 @@ mod tests {
     }
 
     #[test]
-    fn spawn_opt_2_with_nonzero_arity_fun_records_apply_intent() {
-        // The child's SpawnIntent must encode `erlang:apply(Fun, [])`
-        // so the scheduler dispatches it through the apply/2 intercept
-        // (which raises badarity at the child). Pin the intent shape so
-        // future scheduler/intent changes can't silently undo the BEAM-
-        // faithful path.
+    fn spawn_opt_2_with_nonzero_arity_fun_records_badarity_intent() {
+        // Replaces the earlier "encode as erlang:apply" test. The fixed
+        // path records `SpawnIntent::BadArityFun { closure: Fun }`; the
+        // scheduler drains it on the child's first slot and exits the
+        // child with `{badarity, {Fun, []}}`. No erlang.beam autoload
+        // dependency, and the parent observes a real pid (child is
+        // Runnable until drain runs).
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller_erl = pt.spawn(SpawnOpts::default());
@@ -5948,23 +5932,15 @@ mod tests {
             .spawn_intent
             .as_ref()
             .expect("child must carry a spawn intent");
-        assert_eq!(
-            intent.module.atom().as_str(),
-            "erlang",
-            "intent.module must be erlang for the apply-encoded path"
-        );
-        assert_eq!(
-            intent.function.atom().as_str(),
-            "apply",
-            "intent.function must be apply for the apply-encoded path"
-        );
-        assert_eq!(intent.args.len(), 2, "intent.args must be [Fun, []]");
-        assert_eq!(intent.args[0], fun_term, "first arg must be the Fun term");
-        assert!(
-            matches!(intent.args[1].0, Repr::Nil),
-            "second arg must be the empty list, got {:?}",
-            intent.args[1]
-        );
+        match intent {
+            SpawnIntent::BadArityFun { closure } => assert_eq!(
+                closure, &fun_term,
+                "intent must carry the original fun term"
+            ),
+            other => {
+                panic!("intent must be BadArityFun for arity-mismatched spawn_opt, got {other:?}")
+            }
+        }
     }
 
     #[test]
@@ -5972,7 +5948,7 @@ mod tests {
         // Regression net: the zero-arity path must still encode the
         // direct closure-body dispatch (module=closure.module,
         // function=closure.function, args=env). Only the non-zero arity
-        // path swaps to the erlang:apply/2 encoding.
+        // path swaps to `BadArityFun`.
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller_erl = pt.spawn(SpawnOpts::default());
@@ -5986,7 +5962,14 @@ mod tests {
         };
         let child = pt.get(&child_erl).unwrap();
         let intent = child.spawn_intent.as_ref().unwrap();
-        assert_eq!(intent.module.atom().as_str(), "mymod");
-        assert_eq!(intent.function.atom().as_str(), "-fun-0-");
+        match intent {
+            SpawnIntent::Mfa {
+                module, function, ..
+            } => {
+                assert_eq!(module.atom().as_str(), "mymod");
+                assert_eq!(function.atom().as_str(), "-fun-0-");
+            }
+            other => panic!("arity-0 spawn must produce Mfa intent, got {other:?}"),
+        }
     }
 }

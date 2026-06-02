@@ -43,18 +43,6 @@ Each is a "OTP returns X, DREAM returns Y" gap. A reasonable
 `.beam` file from real OTP code would observe the divergence.
 Bounded = single chunk of work, no substrate prerequisites.
 
-- **`spawn_opt(F, O)` apply-encoding falls back to `noproc` if
-  `erlang.beam` isn't loaded.** Path B encodes the spawn intent
-  as `erlang:apply(Fun, [])`. Production always autoloads
-  erlang.beam so the child crashes with badarity as intended,
-  but in a unit-test that doesn't preload erlang.beam the child
-  exits with noproc (scheduler can't find apply/2's entry IP).
-  Documented in the `d9caa64` commit body. **Fix:** either
-  preload erlang.beam in the unit tests that touch this path, or
-  switch to Path A (introduce `SpawnIntent::Fun { closure: ... }`
-  variant). Path A is cleaner long-term; Path B was chosen for
-  least disturbance.
-
 ## BEAM-compat bugs (substantial substrate)
 
 Each is a real architecture chunk -- not blocked, just substantial.

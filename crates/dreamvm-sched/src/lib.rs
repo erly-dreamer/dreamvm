@@ -1715,75 +1715,103 @@ impl Scheduler {
                 None => continue,
             };
 
-            // Resolve the target module. Two fallbacks in order:
-            // 1. `self.module_table` -- the authoritative cross-module
-            //    dispatch table. The slot-end `loaded_modules` drain
-            //    (in `run_one`) registers same-slot loads here BEFORE
-            //    `drain_spawn_intents` runs, so a `code:ensure_loaded(M)`
-            //    + `spawn(M, F, A)` in the same slot is fully resolved
-            //    by this lookup.
-            // 2. `pool.any_module()` -- single-module-test fallback (v0.2
-            //    legacy).
-            let arity = intent.args.len() as u32;
-            let module: Arc<DreamModule> = if let Some(m) = self.module_table.get(&intent.module) {
-                Arc::clone(m)
-            } else {
-                match self.pool.any_module() {
-                    Some(m) => Arc::new(m.clone()),
-                    None => continue, // No tasks yet; will retry next slot.
-                }
-            };
+            match intent {
+                dreamvm_process::SpawnIntent::Mfa {
+                    module: intent_module,
+                    function: intent_function,
+                    args: intent_args,
+                } => {
+                    // Resolve the target module. Two fallbacks in order:
+                    // 1. `self.module_table` -- the authoritative cross-module
+                    //    dispatch table. The slot-end `loaded_modules` drain
+                    //    (in `run_one`) registers same-slot loads here BEFORE
+                    //    `drain_spawn_intents` runs, so a
+                    //    `code:ensure_loaded(M) + spawn(M, F, A)` in the same
+                    //    slot is fully resolved by this lookup.
+                    // 2. `pool.any_module()` -- single-module-test fallback
+                    //    (v0.2 legacy).
+                    let arity = intent_args.len() as u32;
+                    let module: Arc<DreamModule> =
+                        if let Some(m) = self.module_table.get(&intent_module) {
+                            Arc::clone(m)
+                        } else {
+                            match self.pool.any_module() {
+                                Some(m) => Arc::new(m.clone()),
+                                None => continue, // No tasks yet; will retry.
+                            }
+                        };
 
-            // Resolve the entry IP by function name + arity in the module.
-            let entry_ip = module
-                .functions
-                .iter()
-                .find(|f| f.name == intent.function && f.arity == arity)
-                .and_then(|f| module.label_offsets.get(&f.entry).copied());
+                    // Resolve the entry IP by function name + arity.
+                    let entry_ip = module
+                        .functions
+                        .iter()
+                        .find(|f| f.name == intent_function && f.arity == arity)
+                        .and_then(|f| module.label_offsets.get(&f.entry).copied());
 
-            let entry_ip = match entry_ip {
-                Some(ip) => ip,
-                None => {
-                    // Function not found in module: this is a caller error.
-                    // Fail the spawned process immediately (exit with noproc).
-                    self.table.exit_process(
-                        &pid,
-                        ExitReason::Abnormal(dreamvm_term::Term(dreamvm_term::Repr::Atom(
-                            self.atom_table
-                                .intern("noproc")
-                                .expect("atom table cap exceeded"),
-                        ))),
+                    let entry_ip = match entry_ip {
+                        Some(ip) => ip,
+                        None => {
+                            // Function not found in module: caller error.
+                            // Exit the spawned process with noproc.
+                            self.table.exit_process(
+                                &pid,
+                                ExitReason::Abnormal(dreamvm_term::Term(dreamvm_term::Repr::Atom(
+                                    self.atom_table
+                                        .intern("noproc")
+                                        .expect("atom table cap exceeded"),
+                                ))),
+                            );
+                            continue;
+                        }
+                    };
+
+                    // Build the pid term from the process table.
+                    let pid_term = match self.table.get(&pid) {
+                        Some(p) => p.pid.clone(),
+                        None => continue,
+                    };
+
+                    // Build the ProcessImpl for the spawned process.
+                    let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term.clone());
+                    interp.set_args(&intent_args);
+                    interp.ip = entry_ip;
+
+                    // Build the Task and enqueue at Normal priority.
+                    let task = Task::new(
+                        pid_term,
+                        interp,
+                        (*module).clone(),
+                        intent_function,
+                        Priority::Normal,
                     );
-                    continue;
+
+                    if let Some(proc) = self.table.get_mut(&pid) {
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    self.pool.enqueue(pid, task, Priority::Normal);
                 }
-            };
-
-            // Build the pid term from the process table.
-            let pid_term = match self.table.get(&pid) {
-                Some(p) => p.pid.clone(),
-                None => continue,
-            };
-
-            // Build the ProcessImpl for the spawned process.
-            let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term.clone());
-            interp.set_args(&intent.args);
-            interp.ip = entry_ip;
-
-            // Build the Task and enqueue at Normal priority.
-            // Task::new takes a DreamModule by value; the Arc is only for the
-            // module_table lookup, so we clone the inner value here.
-            let task = Task::new(
-                pid_term,
-                interp,
-                (*module).clone(),
-                intent.function,
-                Priority::Normal,
-            );
-
-            if let Some(proc) = self.table.get_mut(&pid) {
-                proc.status = ProcessStatus::Runnable;
+                dreamvm_process::SpawnIntent::BadArityFun { closure } => {
+                    // `spawn_opt(Fun, _)` with mismatched arity: exit the
+                    // child with `{badarity, {Fun, []}}` here, on its first
+                    // scheduling slot. Parent has already observed the pid
+                    // synchronously; observers receive EXIT / DOWN through
+                    // the regular propagation path. OTP-faithful via the
+                    // `spawn_opt(F, O) -> spawn_opt(erlang, apply, [F, []],
+                    // O)` lowering rule, without depending on `erlang:apply
+                    // /2` being resolvable at the moment of spawn.
+                    let badarity_atom = dreamvm_term::Term::atom(
+                        erly_symbols::Atom::from_utf8(b"badarity")
+                            .expect("badarity is a valid atom"),
+                    );
+                    let inner = dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![
+                        closure,
+                        dreamvm_term::Term(dreamvm_term::Repr::Nil),
+                    ]));
+                    let reason =
+                        dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![badarity_atom, inner]));
+                    self.table.exit_process(&pid, ExitReason::Abnormal(reason));
+                }
             }
-            self.pool.enqueue(pid, task, Priority::Normal);
         }
     }
 

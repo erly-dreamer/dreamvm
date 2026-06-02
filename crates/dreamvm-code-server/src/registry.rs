@@ -607,7 +607,9 @@ fn has_processes_in_old(processes: &ProcessTable, module_name: &Atom) -> bool {
     for pid in processes.iter_pids() {
         if let Some(proc) = processes.get(&pid)
             && let Some(intent) = &proc.spawn_intent
-            && intent.module.atom().as_str() == target
+            && intent
+                .module_atom()
+                .is_some_and(|m| m.atom().as_str() == target)
         {
             return true;
         }
@@ -642,7 +644,8 @@ fn kill_processes_in_old(processes: &mut ProcessTable, module_name: &Atom) -> bo
         let targets_module = processes
             .get(pid)
             .and_then(|p| p.spawn_intent.as_ref())
-            .map(|intent| intent.module.atom().as_str() == target)
+            .and_then(|intent| intent.module_atom())
+            .map(|m| m.atom().as_str() == target)
             .unwrap_or(false);
 
         if targets_module {
@@ -943,7 +946,7 @@ mod tests {
         let at2 = AtomTable::default();
         let idx = at2.intern("m").expect("intern");
         let fn_idx = at2.intern("start").expect("intern");
-        pt.get_mut(&pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent {
+        pt.get_mut(&pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
             module: idx,
             function: fn_idx,
             args: vec![],
@@ -1000,7 +1003,7 @@ mod tests {
         let at2 = AtomTable::default();
         let idx = at2.intern("m").expect("intern");
         let fn_idx = at2.intern("start").expect("intern");
-        pt.get_mut(&pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent {
+        pt.get_mut(&pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
             module: idx,
             function: fn_idx,
             args: vec![],
@@ -1042,11 +1045,12 @@ mod tests {
         let at2 = AtomTable::default();
         let mod_b_idx = at2.intern("module_b").expect("intern");
         let fn_idx = at2.intern("start").expect("intern");
-        pt.get_mut(&bystander_pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent {
-            module: mod_b_idx,
-            function: fn_idx,
-            args: vec![],
-        });
+        pt.get_mut(&bystander_pid).unwrap().spawn_intent =
+            Some(dreamvm_process::SpawnIntent::Mfa {
+                module: mod_b_idx,
+                function: fn_idx,
+                args: vec![],
+            });
 
         // Hard purge module_a -- bystander in module_b must NOT be signalled.
         let killed = cs.hard_purge(&make_atom("module_a"), &mut pt);

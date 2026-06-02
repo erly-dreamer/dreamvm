@@ -224,20 +224,46 @@ pub struct SpawnOpts {
 /// Set by `bif_spawn_3` (in `dreamvm-bif-erlang`) immediately after calling
 /// `ProcessTable::spawn`. The scheduler reads and clears this field after each
 /// `run_one` slot, creating a `Task<P>` so the spawned process executes.
-///
-/// v0.2 single-module limitation: the module atom is ignored (only one module
-/// is loaded). The scheduler looks up the function by `function` atom + arity
-/// (derived from `args.len()`) in the single loaded module.
-///
-/// At v0.3+ the code server replaces this with a proper MFA dispatch.
 #[derive(Debug, Clone)]
-pub struct SpawnIntent {
-    /// The module atom (recorded for correctness; ignored at v0.2 dispatch).
-    pub module: dreamvm_term::AtomIndex,
-    /// The function name atom within the module.
-    pub function: dreamvm_term::AtomIndex,
-    /// Arguments to pass to the function.
-    pub args: Vec<dreamvm_term::Term>,
+pub enum SpawnIntent {
+    /// Direct module-function-args dispatch: child enters
+    /// `module:function(args)` on its first scheduling slot. The primary
+    /// shape produced by `erlang:spawn/3`, `spawn_link/3`, `spawn_opt/4`,
+    /// and the arity-0 closure path of `spawn_opt(Fun, _)`.
+    Mfa {
+        /// Target module atom.
+        module: dreamvm_term::AtomIndex,
+        /// Target function name atom.
+        function: dreamvm_term::AtomIndex,
+        /// Positional arguments. Arity is derived from `args.len()`.
+        args: Vec<dreamvm_term::Term>,
+    },
+    /// Spawn-a-fun intent recorded by `spawn_opt(Fun, _)` when `Fun`'s
+    /// arity does not match the empty arg list. The scheduler dispatches
+    /// the child to exit with `{badarity, {Fun, []}}` on its first slot;
+    /// the parent has already observed a real pid synchronously. This
+    /// matches OTP's `spawn_opt(F, O) when is_function(F) -> spawn_opt(
+    /// erlang, apply, [F, []], O)` lowering without depending on the
+    /// `erlang:apply/2` BIF being resolvable at the time of spawn.
+    BadArityFun {
+        /// The original fun term; surfaces as the first element of the
+        /// inner badarity tuple `{Fun, []}`.
+        closure: dreamvm_term::Term,
+    },
+}
+
+impl SpawnIntent {
+    /// The module atom this intent targets (when one applies). Used by
+    /// the code server's purge orchestration to find processes pending
+    /// dispatch into a soon-to-be-replaced module. `BadArityFun` intents
+    /// have no MFA-level target (the child will exit before dispatch),
+    /// so they return `None`.
+    pub fn module_atom(&self) -> Option<&dreamvm_term::AtomIndex> {
+        match self {
+            SpawnIntent::Mfa { module, .. } => Some(module),
+            SpawnIntent::BadArityFun { .. } => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

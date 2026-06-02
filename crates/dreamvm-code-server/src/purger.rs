@@ -363,7 +363,7 @@ mod tests {
         let at2 = AtomTable::default();
         let idx = at2.intern("m").expect("intern");
         let fn_idx = at2.intern("f").expect("intern");
-        pt.get_mut(&pid).unwrap().spawn_intent = Some(SpawnIntent {
+        pt.get_mut(&pid).unwrap().spawn_intent = Some(SpawnIntent::Mfa {
             module: idx,
             function: fn_idx,
             args: vec![],
