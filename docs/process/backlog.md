@@ -156,18 +156,10 @@ Still open:
   refresh on first-touch) has the iter-30 staleness bug, so any
   optimisation has to preserve the invariant.
 
-- **The phase3 probe is `#[ignore]`-d.** preflight runs the regression
-  nets added in iter 36 (boot_executor `{error,_}` surfacing,
-  cross-module-closure-after-autoload) which catch the two
-  highest-cost iter-30 / iter-29-class regressions, BUT the probe
-  itself only runs when an operator passes `--ignored --nocapture`.
-  When kernel boot eventually goes green (Phase 3 close-out), the
-  probe should flip from `#[ignore]` to a regular preflight test --
-  if a regression breaks kernel boot, preflight should catch it.
-  Pinned by the comment at the top of `phase3_otp_boot.rs`: "When the
-  last iteration lands the assertion goes green; the `#[ignore]`
-  attribute is removed in the same commit and the test joins the
-  regular gate."
+- **DONE** -- phase3 probe runs on the regular preflight gate; the
+  `#[ignore]` attribute dropped when kernel boot went green. The
+  docstring at the top of `phase3_otp_boot.rs` describes the closed
+  state.
 
 ### Phase 4 readiness items
 

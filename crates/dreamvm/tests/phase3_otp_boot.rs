@@ -12,20 +12,19 @@
 //! it surfaces the current blocker via the panic message so the next commit's
 //! fix is named in the test diff.
 //!
-//! ## Why `#[ignore]`d
+//! ## On the regular gate
 //!
-//! Until the empirical loop reaches its goal, the probe fails by design --
-//! that's the entire point of a probe. Marking it `#[ignore]` keeps `just
-//! preflight` green while the instrument is committed and addressable:
+//! Phase 3 closed when `application:ensure_all_started(kernel)` returned
+//! `{ok, _}` with the controller marking kernel `running`; the `#[ignore]`
+//! attribute was dropped in the same commit and the probe now runs on the
+//! regular `just preflight` gate. A regression that breaks kernel boot
+//! fires here loudly. The diagnostic envelope below stays useful when a
+//! future BIF / dispatch change regresses the boot:
 //!
 //! ```sh
 //! DREAMVM_TRACE_DISPATCH=1 cargo test -p dreamvm --test phase3_otp_boot \
-//!   -- --ignored --nocapture
+//!   -- --nocapture
 //! ```
-//!
-//! When the last iteration lands the assertion goes green; the `#[ignore]`
-//! attribute is removed in the same commit and the test joins the regular
-//! gate.
 //!
 //! ## Why a single-iteration test (not a full start.boot walk)
 //!
