@@ -409,6 +409,13 @@ impl CodeServer {
             return Ok(EnsureLoaded::AlreadyLoaded);
         }
 
+        // Phase 6.3 instrumentation: time each phase of the load when
+        // DREAMVM_TRACE_DISPATCH is enabled. A "fast autoload chain that
+        // looks like a hang from the outside" vs "one module's lowering
+        // is genuinely slow" are indistinguishable in the dispatch trace
+        // without this. Honours the same env latch as the dispatch tracer.
+        let trace = std::env::var_os("DREAMVM_TRACE_DISPATCH").is_some();
+
         let beam_path = path
             .which(module)
             .ok_or_else(|| CodeServerError::NoFile(module.as_str().to_string()))?;
@@ -418,15 +425,29 @@ impl CodeServer {
             detail: e.to_string(),
         })?;
 
+        let t_parse = std::time::Instant::now();
         let repr = dreamvm_loader::parse_beam(&bytes).map_err(|e| CodeServerError::Parse {
             module: module.as_str().to_string(),
             detail: e.to_string(),
         })?;
+        let parse_elapsed = t_parse.elapsed();
 
+        let t_lower = std::time::Instant::now();
         let dream_module = lower(&repr).map_err(|e| CodeServerError::Lower {
             module: module.as_str().to_string(),
             detail: e.to_string(),
         })?;
+        let lower_elapsed = t_lower.elapsed();
+
+        if trace {
+            eprintln!(
+                "dreamvm-load {} -> {} bytes (parse {:?} / lower {:?})",
+                module.as_str(),
+                bytes.len(),
+                parse_elapsed,
+                lower_elapsed,
+            );
+        }
 
         self.load_module(Arc::new(dream_module), Arc::new(repr));
         Ok(EnsureLoaded::Loaded)
