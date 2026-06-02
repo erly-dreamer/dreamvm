@@ -23,100 +23,97 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::arith::{
-    ARITH_COST, bif_abs_inner, bif_add_inner, bif_ceil_inner, bif_div_inner, bif_float_inner,
-    bif_floor_inner, bif_mul_inner, bif_neg_inner, bif_rem_inner, bif_round_inner, bif_sub_inner,
-    bif_trunc_inner, bif_unary_plus_inner,
+    ARITH_COST, bif_abs_shim, bif_add_shim, bif_ceil_shim, bif_div_shim, bif_float_shim,
+    bif_floor_shim, bif_mul_shim, bif_neg_shim, bif_rem_shim, bif_round_shim, bif_sub_shim,
+    bif_trunc_shim, bif_unary_plus_shim,
 };
 use crate::binary_mod::{
-    BINARY_COST, bif_binary_at_2_inner, bif_binary_bin_to_list_1_inner,
-    bif_binary_compile_pattern_1_inner, bif_binary_copy_1_inner, bif_binary_copy_2_inner,
-    bif_binary_first_1_inner, bif_binary_last_1_inner, bif_binary_longest_common_prefix_1_inner,
-    bif_binary_match_2_inner, bif_binary_match_3_inner, bif_binary_matches_2_inner,
-    bif_binary_matches_3_inner, bif_binary_part_mod_2_inner, bif_binary_part_mod_3_inner,
-    bif_binary_split_2_inner, bif_binary_split_3_inner,
+    BINARY_COST, bif_binary_at_2_shim, bif_binary_bin_to_list_1_shim,
+    bif_binary_compile_pattern_1_shim, bif_binary_copy_1_shim, bif_binary_copy_2_shim,
+    bif_binary_first_1_shim, bif_binary_last_1_shim, bif_binary_longest_common_prefix_1_shim,
+    bif_binary_match_2_shim, bif_binary_match_3_shim, bif_binary_matches_2_shim,
+    bif_binary_matches_3_shim, bif_binary_part_mod_2_shim, bif_binary_part_mod_3_shim,
+    bif_binary_split_2_shim, bif_binary_split_3_shim,
 };
 use crate::bitwise::{
-    BITWISE_COST, bif_band_inner, bif_bnot_inner, bif_bor_inner, bif_bsl_inner, bif_bsr_inner,
-    bif_bxor_inner,
+    BITWISE_COST, bif_band_shim, bif_bnot_shim, bif_bor_shim, bif_bsl_shim, bif_bsr_shim,
+    bif_bxor_shim,
 };
 use crate::cmp::{
-    CMP_COST, bif_eq_inner, bif_exact_eq_inner, bif_exact_ne_inner, bif_gt_inner, bif_gte_inner,
-    bif_lt_inner, bif_lte_inner, bif_ne_inner,
+    CMP_COST, bif_eq_shim, bif_exact_eq_shim, bif_exact_ne_shim, bif_gt_shim, bif_gte_shim,
+    bif_lt_shim, bif_lte_shim, bif_ne_shim,
 };
 use crate::counters::{
-    COUNTERS_COST, bif_counters_add_inner, bif_counters_get_inner, bif_counters_info_inner,
-    bif_counters_new_inner, bif_counters_put_inner, bif_counters_sub_inner,
+    COUNTERS_COST, bif_counters_add_shim, bif_counters_get_shim, bif_counters_info_shim,
+    bif_counters_new_shim, bif_counters_put_shim, bif_counters_sub_shim,
 };
 use crate::exc::{
-    EXC_COST, bif_error_2_inner, bif_error_3_inner, bif_error_inner, bif_exit_inner,
-    bif_throw_inner,
+    EXC_COST, bif_error_2_shim, bif_error_3_shim, bif_error_shim, bif_exit_shim, bif_throw_shim,
 };
 use crate::io_format::{
-    IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
-    bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner, bif_prim_tty_isatty_inner,
+    IO_FORMAT_COST, bif_io_format_1_shim, bif_io_format_2_shim, bif_io_format_3_shim,
+    bif_io_fwrite_1_shim, bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_prim_tty_isatty_shim,
 };
 use crate::math_mod::{
-    MATH_COST, bif_math_acos_1_inner, bif_math_acosh_1_inner, bif_math_asin_1_inner,
-    bif_math_asinh_1_inner, bif_math_atan_1_inner, bif_math_atan2_2_inner, bif_math_atanh_1_inner,
-    bif_math_ceil_1_inner, bif_math_cos_1_inner, bif_math_cosh_1_inner, bif_math_erf_1_inner,
-    bif_math_erfc_1_inner, bif_math_exp_1_inner, bif_math_floor_1_inner, bif_math_fmod_2_inner,
-    bif_math_log_1_inner, bif_math_log2_1_inner, bif_math_log10_1_inner, bif_math_pow_2_inner,
-    bif_math_sin_1_inner, bif_math_sinh_1_inner, bif_math_sqrt_1_inner, bif_math_tan_1_inner,
-    bif_math_tanh_1_inner,
+    MATH_COST, bif_math_acos_1_shim, bif_math_acosh_1_shim, bif_math_asin_1_shim,
+    bif_math_asinh_1_shim, bif_math_atan_1_shim, bif_math_atan2_2_shim, bif_math_atanh_1_shim,
+    bif_math_ceil_1_shim, bif_math_cos_1_shim, bif_math_cosh_1_shim, bif_math_erf_1_shim,
+    bif_math_erfc_1_shim, bif_math_exp_1_shim, bif_math_floor_1_shim, bif_math_fmod_2_shim,
+    bif_math_log_1_shim, bif_math_log2_1_shim, bif_math_log10_1_shim, bif_math_pow_2_shim,
+    bif_math_sin_1_shim, bif_math_sinh_1_shim, bif_math_sqrt_1_shim, bif_math_tan_1_shim,
+    bif_math_tanh_1_shim,
 };
-use crate::phash2::{PHASH2_COST, bif_phash2_1_inner, bif_phash2_2_inner};
+use crate::phash2::{PHASH2_COST, bif_phash2_1_shim, bif_phash2_2_shim};
 use crate::re::{
-    RE_COST, bif_re_compile_1_inner, bif_re_compile_2_inner, bif_re_import_1_inner,
-    bif_re_inspect_2_inner, bif_re_run_2_inner, bif_re_run_3_inner,
+    RE_COST, bif_re_compile_1_shim, bif_re_compile_2_shim, bif_re_import_1_shim,
+    bif_re_inspect_2_shim, bif_re_run_2_shim, bif_re_run_3_shim,
 };
 use crate::stdlib::{
-    STDLIB_COST, bif_and_inner, bif_append_op_inner, bif_atom_to_binary_1_inner,
-    bif_atom_to_binary_2_inner, bif_atom_to_list_inner, bif_binary_part_2_inner,
-    bif_binary_part_3_inner, bif_binary_to_atom_1_inner, bif_binary_to_atom_2_inner,
-    bif_binary_to_existing_atom_1_inner, bif_binary_to_existing_atom_2_inner,
-    bif_binary_to_integer_1_inner, bif_binary_to_integer_2_inner, bif_binary_to_list_inner,
-    bif_bit_size_inner, bif_byte_size_inner, bif_convert_time_unit_3_inner, bif_display_inner,
-    bif_display_string_2_inner, bif_dt_append_vm_tag_data_1_inner, bif_dt_get_tag_0_inner,
-    bif_dt_get_tag_data_0_inner, bif_dt_prepend_vm_tag_data_1_inner, bif_dt_put_tag_1_inner,
-    bif_dt_restore_tag_1_inner, bif_dt_spread_tag_1_inner, bif_element_inner,
-    bif_erlang_pre_loaded_0_inner, bif_erts_internal_list_to_integer_inner,
-    bif_float_to_binary_1_inner, bif_float_to_binary_2_inner, bif_float_to_list_1_inner,
-    bif_float_to_list_2_inner, bif_fun_info_2_inner, bif_fun_info_mfa_1_inner, bif_get_1_inner,
-    bif_has_prepared_code_on_load_inner, bif_hd_inner, bif_integer_to_binary_1_inner,
-    bif_integer_to_binary_2_inner, bif_integer_to_list_inner, bif_iolist_size_inner,
-    bif_iolist_to_binary_inner, bif_is_map_key_inner, bif_length_inner, bif_list_to_atom_inner,
-    bif_list_to_binary_inner, bif_list_to_float_1_inner, bif_list_to_tuple_inner,
-    bif_make_fun_3_inner, bif_make_ref_0_inner, bif_map_get_inner, bif_map_size_inner,
-    bif_max_inner, bif_min_inner, bif_monotonic_time_0_inner, bif_monotonic_time_1_inner,
-    bif_nif_error_1_inner, bif_nif_error_2_inner, bif_node_0_inner, bif_node_1_inner,
-    bif_nodes_0_inner, bif_nodes_1_inner, bif_nodes_2_inner, bif_not_inner, bif_or_inner,
-    bif_os_getenv_1_inner, bif_os_getenv_2_inner, bif_os_perf_counter_0_inner,
-    bif_os_perf_counter_1_inner, bif_os_system_time_0_inner, bif_os_system_time_1_inner,
-    bif_prepare_loading_inner, bif_put_2_inner, bif_raise_3_inner, bif_raise_inner, bif_size_inner,
-    bif_subtract_op_inner, bif_system_flag_2_inner, bif_system_time_0_inner,
-    bif_system_time_1_inner, bif_time_offset_0_inner, bif_time_offset_1_inner, bif_tl_inner,
-    bif_tuple_size_inner, bif_tuple_to_list_inner, bif_unique_integer_0_inner,
-    bif_unique_integer_1_inner, bif_xor_inner, bif_yield_0_inner,
+    STDLIB_COST, bif_and_shim, bif_append_op_shim, bif_atom_to_binary_1_shim,
+    bif_atom_to_binary_2_shim, bif_atom_to_list_shim, bif_binary_part_2_shim,
+    bif_binary_part_3_shim, bif_binary_to_atom_1_shim, bif_binary_to_atom_2_shim,
+    bif_binary_to_existing_atom_1_shim, bif_binary_to_existing_atom_2_shim,
+    bif_binary_to_integer_1_shim, bif_binary_to_integer_2_shim, bif_binary_to_list_shim,
+    bif_bit_size_shim, bif_byte_size_shim, bif_convert_time_unit_3_shim, bif_display_shim,
+    bif_display_string_2_shim, bif_dt_append_vm_tag_data_1_shim, bif_dt_get_tag_0_shim,
+    bif_dt_get_tag_data_0_shim, bif_dt_prepend_vm_tag_data_1_shim, bif_dt_put_tag_1_shim,
+    bif_dt_restore_tag_1_shim, bif_dt_spread_tag_1_shim, bif_element_shim,
+    bif_erlang_pre_loaded_0_shim, bif_erts_internal_list_to_integer_shim,
+    bif_float_to_binary_1_shim, bif_float_to_binary_2_shim, bif_float_to_list_1_shim,
+    bif_float_to_list_2_shim, bif_fun_info_2_shim, bif_fun_info_mfa_1_shim, bif_get_1_shim,
+    bif_has_prepared_code_on_load_shim, bif_hd_shim, bif_integer_to_binary_1_shim,
+    bif_integer_to_binary_2_shim, bif_integer_to_list_shim, bif_iolist_size_shim,
+    bif_iolist_to_binary_shim, bif_is_map_key_shim, bif_length_shim, bif_list_to_atom_shim,
+    bif_list_to_binary_shim, bif_list_to_float_1_shim, bif_list_to_tuple_shim, bif_make_fun_3_shim,
+    bif_make_ref_0_shim, bif_map_get_shim, bif_map_size_shim, bif_max_shim, bif_min_shim,
+    bif_monotonic_time_0_shim, bif_monotonic_time_1_shim, bif_nif_error_1_shim,
+    bif_nif_error_2_shim, bif_node_0_shim, bif_node_1_shim, bif_nodes_0_shim, bif_nodes_1_shim,
+    bif_nodes_2_shim, bif_not_shim, bif_or_shim, bif_os_getenv_1_shim, bif_os_getenv_2_shim,
+    bif_os_perf_counter_0_shim, bif_os_perf_counter_1_shim, bif_os_system_time_0_shim,
+    bif_os_system_time_1_shim, bif_prepare_loading_shim, bif_put_2_shim, bif_raise_3_shim,
+    bif_raise_shim, bif_size_shim, bif_subtract_op_shim, bif_system_flag_2_shim,
+    bif_system_time_0_shim, bif_system_time_1_shim, bif_time_offset_0_shim, bif_time_offset_1_shim,
+    bif_tl_shim, bif_tuple_size_shim, bif_tuple_to_list_shim, bif_unique_integer_0_shim,
+    bif_unique_integer_1_shim, bif_xor_shim, bif_yield_0_shim,
 };
 use crate::telemetry::{
-    TELEMETRY_COST, bif_telemetry_attach_4_inner, bif_telemetry_attach_many_4_inner,
-    bif_telemetry_detach_1_inner, bif_telemetry_execute_2_inner, bif_telemetry_execute_3_inner,
-    bif_telemetry_list_handlers_1_inner,
+    TELEMETRY_COST, bif_telemetry_attach_4_shim, bif_telemetry_attach_many_4_shim,
+    bif_telemetry_detach_1_shim, bif_telemetry_execute_2_shim, bif_telemetry_execute_3_shim,
+    bif_telemetry_list_handlers_1_shim,
 };
 use crate::term_to_binary::{
-    TERM_TO_BINARY_COST, bif_binary_to_term_1_inner, bif_binary_to_term_2_inner,
-    bif_term_to_binary_1_inner, bif_term_to_binary_2_inner,
+    TERM_TO_BINARY_COST, bif_binary_to_term_1_shim, bif_binary_to_term_2_shim,
+    bif_term_to_binary_1_shim, bif_term_to_binary_2_shim,
 };
 use crate::type_tests::{
-    TYPE_TEST_COST, bif_is_atom_inner, bif_is_binary_inner, bif_is_bitstring_inner,
-    bif_is_boolean_inner, bif_is_float_inner, bif_is_function_2_inner, bif_is_function_inner,
-    bif_is_integer_inner, bif_is_list_inner, bif_is_map_inner, bif_is_number_inner,
-    bif_is_pid_inner, bif_is_port_inner, bif_is_reference_inner, bif_is_tuple_inner,
+    TYPE_TEST_COST, bif_is_atom_shim, bif_is_binary_shim, bif_is_bitstring_shim,
+    bif_is_boolean_shim, bif_is_float_shim, bif_is_function_2_shim, bif_is_function_shim,
+    bif_is_integer_shim, bif_is_list_shim, bif_is_map_shim, bif_is_number_shim, bif_is_pid_shim,
+    bif_is_port_shim, bif_is_reference_shim, bif_is_tuple_shim,
 };
 use crate::unicode::{
-    UNICODE_COST, bif_characters_to_binary_1_inner, bif_characters_to_binary_2_inner,
-    bif_characters_to_binary_3_inner, bif_characters_to_list_1_inner,
-    bif_characters_to_list_2_inner,
+    UNICODE_COST, bif_characters_to_binary_1_shim, bif_characters_to_binary_2_shim,
+    bif_characters_to_binary_3_shim, bif_characters_to_list_1_shim, bif_characters_to_list_2_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -142,529 +139,18 @@ pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
 // right arity since the BIF was registered at the correct arity.
 // ---------------------------------------------------------------------------
 
-fn shim_add(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_add_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_sub(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_sub_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_neg(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_neg_inner(args[0].clone())
-}
-
-fn shim_unary_plus(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_unary_plus_inner(args[0].clone())
-}
-
-fn shim_mul(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_mul_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_div(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_div_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_rem(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_rem_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_band(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_band_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_bor(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_bor_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_bxor(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_bxor_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_bnot(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_bnot_inner(args[0].clone())
-}
-
-fn shim_trunc(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_trunc_inner(args[0].clone())
-}
-
-fn shim_round(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_round_inner(args[0].clone())
-}
-
-fn shim_abs(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_abs_inner(args[0].clone())
-}
-
-fn shim_ceil(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_ceil_inner(args[0].clone())
-}
-
-fn shim_floor(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_floor_inner(args[0].clone())
-}
-
-fn shim_float(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_float_inner(args[0].clone())
-}
-
-fn shim_bsl(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_bsl_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_bsr(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_bsr_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_eq(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_eq_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_exact_eq(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_exact_eq_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_lt(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_lt_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_gt(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_gt_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_lte(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_lte_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_gte(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_gte_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_ne(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_ne_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_exact_ne(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_exact_ne_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_is_integer(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_integer_inner(args[0].clone())
-}
-
-fn shim_is_atom(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_atom_inner(args[0].clone())
-}
-
-fn shim_is_list(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_list_inner(args[0].clone())
-}
-
-fn shim_is_tuple(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_tuple_inner(args[0].clone())
-}
-
-fn shim_is_binary(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_binary_inner(args[0].clone())
-}
-
-fn shim_is_bitstring(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_bitstring_inner(args[0].clone())
-}
-
-fn shim_is_pid(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_pid_inner(args[0].clone())
-}
-
-fn shim_is_reference(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_reference_inner(args[0].clone())
-}
-
-fn shim_is_port(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_port_inner(args[0].clone())
-}
-
-fn shim_is_function(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_function_inner(args[0].clone())
-}
-
-fn shim_is_function_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_is_function_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_is_map(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_map_inner(args[0].clone())
-}
-
-fn shim_is_number(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_number_inner(args[0].clone())
-}
-
-fn shim_is_float(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_float_inner(args[0].clone())
-}
-
-fn shim_is_boolean(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_boolean_inner(args[0].clone())
-}
-
-fn shim_error(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_error_inner(args[0].clone())
-}
-
-fn shim_error_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_error_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_error_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_error_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_throw(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_throw_inner(args[0].clone())
-}
-
-fn shim_exit(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_exit_inner(args[0].clone())
-}
-
 // --- stdlib BIFs ---
-
-fn shim_hd(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_hd_inner(args[0].clone())
-}
-
-fn shim_tl(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_tl_inner(args[0].clone())
-}
-
-fn shim_length(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_length_inner(args[0].clone())
-}
-
-fn shim_map_size(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_map_size_inner(args[0].clone())
-}
-
-fn shim_element(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_element_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_tuple_size(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_tuple_size_inner(args[0].clone())
-}
-
-fn shim_map_get(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_map_get_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_is_map_key(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_is_map_key_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_max(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_max_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_min(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_min_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_and(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_and_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_or(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_or_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_not(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_not_inner(args[0].clone())
-}
-
-fn shim_xor(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_xor_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_raise(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_raise_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_raise_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_raise_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_node_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_node_1_inner(args[0].clone())
-}
-
-fn shim_node_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_node_0_inner()
-}
-
-fn shim_nodes_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_nodes_0_inner()
-}
-
-fn shim_nodes_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_nodes_1_inner(args[0].clone())
-}
-
-fn shim_nodes_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_nodes_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_yield_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_yield_0_inner()
-}
-
-fn shim_system_flag_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_system_flag_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_make_ref_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_make_ref_0_inner()
-}
-
-fn shim_get_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_get_1_inner(args[0].clone())
-}
-
-fn shim_put_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_put_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_make_fun_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_make_fun_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_fun_info_mfa_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_fun_info_mfa_1_inner(args[0].clone())
-}
-
-fn shim_fun_info_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_fun_info_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_monotonic_time_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_monotonic_time_0_inner()
-}
-
-fn shim_monotonic_time_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_monotonic_time_1_inner(args[0].clone())
-}
 
 // --- time + unique_integer BIFs needed by Phoenix LiveView mount (B4) ---
 // System.system_time/1 and System.unique_integer/1 route here. See
 // `crate::stdlib` time-BIF section.
 
-fn shim_system_time_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_system_time_0_inner()
-}
-
-fn shim_system_time_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_system_time_1_inner(args[0].clone())
-}
-
-fn shim_os_system_time_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_os_system_time_0_inner()
-}
-
-fn shim_os_system_time_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_os_system_time_1_inner(args[0].clone())
-}
-
-fn shim_os_perf_counter_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_os_perf_counter_0_inner()
-}
-
-fn shim_os_perf_counter_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_os_perf_counter_1_inner(args[0].clone())
-}
-
-fn shim_erlang_pre_loaded_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_erlang_pre_loaded_0_inner()
-}
-
-fn shim_os_getenv_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_os_getenv_1_inner(args[0].clone())
-}
-
-fn shim_os_getenv_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_os_getenv_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_time_offset_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_time_offset_0_inner()
-}
-
-fn shim_time_offset_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_time_offset_1_inner(args[0].clone())
-}
-
-fn shim_convert_time_unit_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_convert_time_unit_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_unique_integer_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    let _ = args;
-    bif_unique_integer_0_inner()
-}
-
-fn shim_unique_integer_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_unique_integer_1_inner(args[0].clone())
-}
-
 // --- counters:* BIFs needed by Phoenix LiveView HEEx engine (B4) ---
 // counters:new/2, get/2, add/3, sub/3, put/3, info/1. See `crate::counters`.
-
-fn shim_counters_new(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_counters_new_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_counters_get(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_counters_get_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_counters_add(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_counters_add_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_counters_sub(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_counters_sub_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_counters_put(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_counters_put_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_counters_info(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_counters_info_inner(args[0].clone())
-}
 
 // --- list operators surfaced as call_ext targets by OTP stdlib (G1d) ---
 // supervisor / proc_lib emit `call_ext erlang:++/2` rather than the bif2
 // shape for list concat. erlang:--/2 is added for symmetry.
-
-fn shim_append_op(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_append_op_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_subtract_op(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_subtract_op_inner(args[0].clone(), args[1].clone())
-}
 
 // logger:* and error_logger:* moved to the real `dreamvm-logging` backend in
 // v0.5 B3. The v0.4 no-op stubs (allow/2 -> false, macro_log/* -> ok,
@@ -677,586 +163,34 @@ fn shim_subtract_op(args: &[Term]) -> Result<Term, Exception> {
 // these. The `_inner` bodies format the term and write to stdout/stderr,
 // returning `ok`. See `crate::io_format`.
 
-fn shim_io_format_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_io_format_1_inner(args[0].clone())
-}
-
-fn shim_io_format_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_io_format_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_io_format_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_io_format_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_io_fwrite_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_io_fwrite_1_inner(args[0].clone())
-}
-
-fn shim_io_fwrite_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_io_fwrite_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_io_fwrite_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_io_fwrite_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_prim_tty_isatty(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_prim_tty_isatty_inner(args[0].clone())
-}
-
-fn shim_tuple_to_list(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_tuple_to_list_inner(args[0].clone())
-}
-
-fn shim_list_to_tuple(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_list_to_tuple_inner(args[0].clone())
-}
-
-fn shim_size(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_size_inner(args[0].clone())
-}
-
-fn shim_byte_size(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_byte_size_inner(args[0].clone())
-}
-
-fn shim_bit_size(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_bit_size_inner(args[0].clone())
-}
-
 // --- string / charlist / iolist conversion BIFs (v0.5 Phase 2 gap-fill) ---
-
-fn shim_atom_to_list(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_atom_to_list_inner(args[0].clone())
-}
-
-fn shim_list_to_atom(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_list_to_atom_inner(args[0].clone())
-}
-
-fn shim_integer_to_list(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_integer_to_list_inner(args[0].clone())
-}
-
-fn shim_integer_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_integer_to_binary_1_inner(args[0].clone())
-}
-
-fn shim_integer_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_integer_to_binary_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_float_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_float_to_binary_1_inner(args[0].clone())
-}
-
-fn shim_float_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_float_to_binary_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_float_to_list_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_float_to_list_1_inner(args[0].clone())
-}
-
-fn shim_float_to_list_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_float_to_list_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_list_to_float_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_list_to_float_1_inner(args[0].clone())
-}
-
-fn shim_binary_to_integer_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_to_integer_1_inner(args[0].clone())
-}
-
-fn shim_binary_to_integer_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_to_integer_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_iolist_to_binary(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_iolist_to_binary_inner(args[0].clone())
-}
-
-fn shim_list_to_binary(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_list_to_binary_inner(args[0].clone())
-}
-
-fn shim_iolist_size(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_iolist_size_inner(args[0].clone())
-}
-
-fn shim_binary_to_list(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_to_list_inner(args[0].clone())
-}
-
-fn shim_display(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_display_inner(args[0].clone())
-}
-
-fn shim_display_string_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_display_string_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_nif_error_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_nif_error_1_inner(args[0].clone())
-}
-
-fn shim_nif_error_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_nif_error_2_inner(args[0].clone(), args[1].clone())
-}
 
 // --- code-loading pipeline (v0.5 Phase 2 gap-fill batch 4) ----------------
 // Pure (parse + inspect only; no scheduler state). See `crate::stdlib` for
 // body documentation and OTP citations.
 
-fn shim_prepare_loading(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_prepare_loading_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_has_prepared_code_on_load(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_has_prepared_code_on_load_inner(args[0].clone())
-}
-
 // --- phash2 (B.6) ---------------------------------------------------------
 // The canonical OTP portable hash. Maps, ETS partitioning, and user code
 // depend on its exact values. See `crate::phash2`.
-
-fn shim_phash2_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_phash2_1_inner(args[0].clone())
-}
-
-fn shim_phash2_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_phash2_2_inner(args[0].clone(), args[1].clone())
-}
 
 // --- term_to_binary / binary_to_term (B.5) --------------------------------
 // The external-term-format codec. The conversion + codec live in dreamvm-etf
 // (layer 5). See `crate::term_to_binary`.
 
-fn shim_term_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_term_to_binary_1_inner(args[0].clone())
-}
-
-fn shim_term_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_term_to_binary_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_to_term_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_to_term_1_inner(args[0].clone())
-}
-
-fn shim_binary_to_term_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_to_term_2_inner(args[0].clone(), args[1].clone())
-}
-
 // --- erlang:binary_part/{2,3} ---------------------------------------------
-
-fn shim_binary_part_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_part_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_part_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_binary_part_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
 
 // --- erlang:binary_to_atom / atom_to_binary -------------------------------
 
-fn shim_binary_to_atom_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_to_atom_1_inner(args[0].clone())
-}
-
-fn shim_binary_to_atom_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_to_atom_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_to_existing_atom_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_to_existing_atom_1_inner(args[0].clone())
-}
-
-fn shim_binary_to_existing_atom_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_to_existing_atom_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_atom_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_atom_to_binary_1_inner(args[0].clone())
-}
-
-fn shim_atom_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_atom_to_binary_2_inner(args[0].clone(), args[1].clone())
-}
-
 // --- erts_internal:list_to_integer/2 --------------------------------------
-
-fn shim_erts_internal_list_to_integer(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_erts_internal_list_to_integer_inner(args[0].clone(), args[1].clone())
-}
 
 // --- erlang:dt_* dynamic-tracing tag BIFs (Phase 5) -----------------------
 
-fn shim_dt_get_tag_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    bif_dt_get_tag_0_inner()
-}
-
-fn shim_dt_get_tag_data_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    bif_dt_get_tag_data_0_inner()
-}
-
-fn shim_dt_put_tag_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_dt_put_tag_1_inner(args[0].clone())
-}
-
-fn shim_dt_restore_tag_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_dt_restore_tag_1_inner(args[0].clone())
-}
-
-fn shim_dt_spread_tag_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_dt_spread_tag_1_inner(args[0].clone())
-}
-
-fn shim_dt_prepend_vm_tag_data_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_dt_prepend_vm_tag_data_1_inner(args[0].clone())
-}
-
-fn shim_dt_append_vm_tag_data_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_dt_append_vm_tag_data_1_inner(args[0].clone())
-}
-
 // --- binary:* (Phase 5 iter 1) --------------------------------------------
 
-fn shim_binary_mod_split_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_split_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_mod_split_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_binary_split_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_binary_mod_match_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_match_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_mod_match_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_binary_match_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_binary_mod_matches_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_matches_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_mod_matches_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_binary_matches_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_binary_mod_copy_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_copy_1_inner(args[0].clone())
-}
-
-fn shim_binary_mod_copy_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_copy_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_mod_bin_to_list_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_bin_to_list_1_inner(args[0].clone())
-}
-
-fn shim_binary_mod_part_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_part_mod_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_mod_part_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_binary_part_mod_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_binary_mod_first_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_first_1_inner(args[0].clone())
-}
-
-fn shim_binary_mod_last_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_last_1_inner(args[0].clone())
-}
-
-fn shim_binary_mod_at_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_binary_at_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_mod_compile_pattern_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_compile_pattern_1_inner(args[0].clone())
-}
-
-fn shim_telemetry_attach_4(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 4);
-    bif_telemetry_attach_4_inner(
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-    )
-}
-
-fn shim_telemetry_attach_many_4(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 4);
-    bif_telemetry_attach_many_4_inner(
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-    )
-}
-
-fn shim_telemetry_detach_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_telemetry_detach_1_inner(args[0].clone())
-}
-
-fn shim_telemetry_execute_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_telemetry_execute_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_telemetry_execute_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_telemetry_execute_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_telemetry_list_handlers_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_telemetry_list_handlers_1_inner(args[0].clone())
-}
-
 // --- math:* shims (v0.5 Phase 5 substrate; see math_mod doc-comment).
-fn shim_math_sin_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_sin_1_inner(args[0].clone())
-}
-fn shim_math_cos_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_cos_1_inner(args[0].clone())
-}
-fn shim_math_tan_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_tan_1_inner(args[0].clone())
-}
-fn shim_math_asin_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_asin_1_inner(args[0].clone())
-}
-fn shim_math_acos_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_acos_1_inner(args[0].clone())
-}
-fn shim_math_atan_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_atan_1_inner(args[0].clone())
-}
-fn shim_math_atan2_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_math_atan2_2_inner(args[0].clone(), args[1].clone())
-}
-fn shim_math_sinh_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_sinh_1_inner(args[0].clone())
-}
-fn shim_math_cosh_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_cosh_1_inner(args[0].clone())
-}
-fn shim_math_tanh_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_tanh_1_inner(args[0].clone())
-}
-fn shim_math_asinh_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_asinh_1_inner(args[0].clone())
-}
-fn shim_math_acosh_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_acosh_1_inner(args[0].clone())
-}
-fn shim_math_atanh_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_atanh_1_inner(args[0].clone())
-}
-fn shim_math_exp_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_exp_1_inner(args[0].clone())
-}
-fn shim_math_log_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_log_1_inner(args[0].clone())
-}
-fn shim_math_log2_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_log2_1_inner(args[0].clone())
-}
-fn shim_math_log10_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_log10_1_inner(args[0].clone())
-}
-fn shim_math_pow_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_math_pow_2_inner(args[0].clone(), args[1].clone())
-}
-fn shim_math_sqrt_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_sqrt_1_inner(args[0].clone())
-}
-fn shim_math_erf_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_erf_1_inner(args[0].clone())
-}
-fn shim_math_erfc_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_erfc_1_inner(args[0].clone())
-}
-fn shim_math_ceil_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_ceil_1_inner(args[0].clone())
-}
-fn shim_math_floor_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_math_floor_1_inner(args[0].clone())
-}
-fn shim_math_fmod_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_math_fmod_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_binary_mod_longest_common_prefix_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_binary_longest_common_prefix_1_inner(args[0].clone())
-}
-
 // --- re:compile / re:run / re:inspect -------------------------------------
 
-fn shim_re_compile_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_re_compile_1_inner(args[0].clone())
-}
-
-fn shim_re_compile_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_re_compile_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_re_run_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_re_run_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_re_run_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_re_run_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_re_import_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_re_import_1_inner(args[0].clone())
-}
-
-fn shim_re_inspect_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_re_inspect_2_inner(args[0].clone(), args[1].clone())
-}
-
 // --- unicode:characters_to_list -------------------------------------------
-
-fn shim_characters_to_list_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_characters_to_list_1_inner(args[0].clone())
-}
-
-fn shim_characters_to_list_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_characters_to_list_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_characters_to_binary_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_characters_to_binary_1_inner(args[0].clone())
-}
-
-fn shim_characters_to_binary_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_characters_to_binary_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_characters_to_binary_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_characters_to_binary_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -1302,14 +236,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "+",
         arity: 2,
         cost: ARITH_COST,
-        func: shim_add,
+        func: bif_add_shim,
     },
     BifEntry {
         module: "erlang",
         function: "-",
         arity: 2,
         cost: ARITH_COST,
-        func: shim_sub,
+        func: bif_sub_shim,
     },
     // erlang:-/1 -- unary minus (numeric negation). Lives next to its
     // arity-2 sibling so a reader scanning the family sees both.
@@ -1318,7 +252,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "-",
         arity: 1,
         cost: ARITH_COST,
-        func: shim_neg,
+        func: bif_neg_shim,
     },
     // erlang:+/1 -- unary plus (numeric identity).
     BifEntry {
@@ -1326,28 +260,28 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "+",
         arity: 1,
         cost: ARITH_COST,
-        func: shim_unary_plus,
+        func: bif_unary_plus_shim,
     },
     BifEntry {
         module: "erlang",
         function: "*",
         arity: 2,
         cost: ARITH_COST,
-        func: shim_mul,
+        func: bif_mul_shim,
     },
     BifEntry {
         module: "erlang",
         function: "div",
         arity: 2,
         cost: ARITH_COST,
-        func: shim_div,
+        func: bif_div_shim,
     },
     BifEntry {
         module: "erlang",
         function: "rem",
         arity: 2,
         cost: ARITH_COST,
-        func: shim_rem,
+        func: bif_rem_shim,
     },
     // --- Bitwise (cost = 2) ---
     BifEntry {
@@ -1355,42 +289,42 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "band",
         arity: 2,
         cost: BITWISE_COST,
-        func: shim_band,
+        func: bif_band_shim,
     },
     BifEntry {
         module: "erlang",
         function: "bor",
         arity: 2,
         cost: BITWISE_COST,
-        func: shim_bor,
+        func: bif_bor_shim,
     },
     BifEntry {
         module: "erlang",
         function: "bxor",
         arity: 2,
         cost: BITWISE_COST,
-        func: shim_bxor,
+        func: bif_bxor_shim,
     },
     BifEntry {
         module: "erlang",
         function: "bnot",
         arity: 1,
         cost: BITWISE_COST,
-        func: shim_bnot,
+        func: bif_bnot_shim,
     },
     BifEntry {
         module: "erlang",
         function: "bsl",
         arity: 2,
         cost: BITWISE_COST,
-        func: shim_bsl,
+        func: bif_bsl_shim,
     },
     BifEntry {
         module: "erlang",
         function: "bsr",
         arity: 2,
         cost: BITWISE_COST,
-        func: shim_bsr,
+        func: bif_bsr_shim,
     },
     // --- Numeric conversion (cost shared with arithmetic family) ---
     // erlang:trunc/1 -- truncate a number toward zero, returning an integer.
@@ -1401,7 +335,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "trunc",
         arity: 1,
         cost: ARITH_COST,
-        func: shim_trunc,
+        func: bif_trunc_shim,
     },
     // erlang:round/1 -- round half away from zero, returning an integer.
     // iter 23 surface (gap was holding up gb_sets.beam autoload).
@@ -1410,7 +344,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "round",
         arity: 1,
         cost: ARITH_COST,
-        func: shim_round,
+        func: bif_round_shim,
     },
     // iter 44 numeric gap-fill (gap was holding up global.beam autoload).
     BifEntry {
@@ -1418,21 +352,21 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "abs",
         arity: 1,
         cost: ARITH_COST,
-        func: shim_abs,
+        func: bif_abs_shim,
     },
     BifEntry {
         module: "erlang",
         function: "ceil",
         arity: 1,
         cost: ARITH_COST,
-        func: shim_ceil,
+        func: bif_ceil_shim,
     },
     BifEntry {
         module: "erlang",
         function: "floor",
         arity: 1,
         cost: ARITH_COST,
-        func: shim_floor,
+        func: bif_floor_shim,
     },
     // erlang:float/1 -- coerce a number to float. Surface from
     // `Elixir.Float.beam`'s `Elixir.Float:parse/1` autoload, and OTP-
@@ -1442,7 +376,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "float",
         arity: 1,
         cost: ARITH_COST,
-        func: shim_float,
+        func: bif_float_shim,
     },
     // --- Comparison (cost = 1) ---
     BifEntry {
@@ -1450,56 +384,56 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "==",
         arity: 2,
         cost: CMP_COST,
-        func: shim_eq,
+        func: bif_eq_shim,
     },
     BifEntry {
         module: "erlang",
         function: "=:=",
         arity: 2,
         cost: CMP_COST,
-        func: shim_exact_eq,
+        func: bif_exact_eq_shim,
     },
     BifEntry {
         module: "erlang",
         function: "<",
         arity: 2,
         cost: CMP_COST,
-        func: shim_lt,
+        func: bif_lt_shim,
     },
     BifEntry {
         module: "erlang",
         function: ">",
         arity: 2,
         cost: CMP_COST,
-        func: shim_gt,
+        func: bif_gt_shim,
     },
     BifEntry {
         module: "erlang",
         function: "=<",
         arity: 2,
         cost: CMP_COST,
-        func: shim_lte,
+        func: bif_lte_shim,
     },
     BifEntry {
         module: "erlang",
         function: ">=",
         arity: 2,
         cost: CMP_COST,
-        func: shim_gte,
+        func: bif_gte_shim,
     },
     BifEntry {
         module: "erlang",
         function: "/=",
         arity: 2,
         cost: CMP_COST,
-        func: shim_ne,
+        func: bif_ne_shim,
     },
     BifEntry {
         module: "erlang",
         function: "=/=",
         arity: 2,
         cost: CMP_COST,
-        func: shim_exact_ne,
+        func: bif_exact_ne_shim,
     },
     // --- Type tests (cost = 1) ---
     BifEntry {
@@ -1507,105 +441,105 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "is_integer",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_integer,
+        func: bif_is_integer_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_atom",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_atom,
+        func: bif_is_atom_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_list",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_list,
+        func: bif_is_list_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_tuple",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_tuple,
+        func: bif_is_tuple_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_binary",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_binary,
+        func: bif_is_binary_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_bitstring",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_bitstring,
+        func: bif_is_bitstring_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_pid",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_pid,
+        func: bif_is_pid_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_reference",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_reference,
+        func: bif_is_reference_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_port",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_port,
+        func: bif_is_port_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_function",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_function,
+        func: bif_is_function_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_function",
         arity: 2,
         cost: TYPE_TEST_COST,
-        func: shim_is_function_2,
+        func: bif_is_function_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_map",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_map,
+        func: bif_is_map_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_number",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_number,
+        func: bif_is_number_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_float",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_float,
+        func: bif_is_float_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_boolean",
         arity: 1,
         cost: TYPE_TEST_COST,
-        func: shim_is_boolean,
+        func: bif_is_boolean_shim,
     },
     // --- Exception-raising (cost = 1) ---
     BifEntry {
@@ -1613,35 +547,35 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "error",
         arity: 1,
         cost: EXC_COST,
-        func: shim_error,
+        func: bif_error_shim,
     },
     BifEntry {
         module: "erlang",
         function: "error",
         arity: 2,
         cost: EXC_COST,
-        func: shim_error_2,
+        func: bif_error_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "error",
         arity: 3,
         cost: EXC_COST,
-        func: shim_error_3,
+        func: bif_error_3_shim,
     },
     BifEntry {
         module: "erlang",
         function: "throw",
         arity: 1,
         cost: EXC_COST,
-        func: shim_throw,
+        func: bif_throw_shim,
     },
     BifEntry {
         module: "erlang",
         function: "exit",
         arity: 1,
         cost: EXC_COST,
-        func: shim_exit,
+        func: bif_exit_shim,
     },
     // --- stdlib BIFs needed by OTP gen_server / gen / proc_lib / supervisor ---
     BifEntry {
@@ -1649,119 +583,119 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "hd",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_hd,
+        func: bif_hd_shim,
     },
     BifEntry {
         module: "erlang",
         function: "tl",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_tl,
+        func: bif_tl_shim,
     },
     BifEntry {
         module: "erlang",
         function: "length",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_length,
+        func: bif_length_shim,
     },
     BifEntry {
         module: "erlang",
         function: "map_size",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_map_size,
+        func: bif_map_size_shim,
     },
     BifEntry {
         module: "erlang",
         function: "element",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_element,
+        func: bif_element_shim,
     },
     BifEntry {
         module: "erlang",
         function: "tuple_size",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_tuple_size,
+        func: bif_tuple_size_shim,
     },
     BifEntry {
         module: "erlang",
         function: "map_get",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_map_get,
+        func: bif_map_get_shim,
     },
     BifEntry {
         module: "erlang",
         function: "is_map_key",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_is_map_key,
+        func: bif_is_map_key_shim,
     },
     BifEntry {
         module: "erlang",
         function: "max",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_max,
+        func: bif_max_shim,
     },
     BifEntry {
         module: "erlang",
         function: "min",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_min,
+        func: bif_min_shim,
     },
     BifEntry {
         module: "erlang",
         function: "and",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_and,
+        func: bif_and_shim,
     },
     BifEntry {
         module: "erlang",
         function: "or",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_or,
+        func: bif_or_shim,
     },
     BifEntry {
         module: "erlang",
         function: "not",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_not,
+        func: bif_not_shim,
     },
     BifEntry {
         module: "erlang",
         function: "xor",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_xor,
+        func: bif_xor_shim,
     },
     BifEntry {
         module: "erlang",
         function: "raise",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_raise,
+        func: bif_raise_shim,
     },
     BifEntry {
         module: "erlang",
         function: "raise",
         arity: 3,
         cost: STDLIB_COST,
-        func: shim_raise_3,
+        func: bif_raise_3_shim,
     },
     BifEntry {
         module: "erlang",
         function: "node",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_node_1,
+        func: bif_node_1_shim,
     },
     // --- 0-arity erlang BIFs needed by OTP stdlib modules (G1b) ---
     BifEntry {
@@ -1769,49 +703,49 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "node",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_node_0,
+        func: bif_node_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "nodes",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_nodes_0,
+        func: bif_nodes_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "nodes",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_nodes_1,
+        func: bif_nodes_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "nodes",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_nodes_2,
+        func: bif_nodes_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "yield",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_yield_0,
+        func: bif_yield_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "system_flag",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_system_flag_2,
+        func: bif_system_flag_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "make_ref",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_make_ref_0,
+        func: bif_make_ref_0_shim,
     },
     // --- Process-dictionary BIFs (v0.4 stubs for IR lowering) ---
     //
@@ -1842,14 +776,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "get",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_get_1,
+        func: bif_get_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "put",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_put_2,
+        func: bif_put_2_shim,
     },
     // --- Fun-related BIFs needed by gen_server (G1b) ---
     BifEntry {
@@ -1857,21 +791,21 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "make_fun",
         arity: 3,
         cost: STDLIB_COST,
-        func: shim_make_fun_3,
+        func: bif_make_fun_3_shim,
     },
     BifEntry {
         module: "erlang",
         function: "fun_info_mfa",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_fun_info_mfa_1,
+        func: bif_fun_info_mfa_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "fun_info",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_fun_info_2,
+        func: bif_fun_info_2_shim,
     },
     // --- Time BIFs needed by proc_lib:stop/3 (G1c) ---
     BifEntry {
@@ -1879,14 +813,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "monotonic_time",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_monotonic_time_0,
+        func: bif_monotonic_time_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "monotonic_time",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_monotonic_time_1,
+        func: bif_monotonic_time_1_shim,
     },
     // --- Time + unique_integer BIFs needed by Phoenix LiveView mount (B4) ---
     BifEntry {
@@ -1894,98 +828,98 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "system_time",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_system_time_0,
+        func: bif_system_time_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "system_time",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_system_time_1,
+        func: bif_system_time_1_shim,
     },
     BifEntry {
         module: "os",
         function: "system_time",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_os_system_time_0,
+        func: bif_os_system_time_0_shim,
     },
     BifEntry {
         module: "os",
         function: "system_time",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_os_system_time_1,
+        func: bif_os_system_time_1_shim,
     },
     BifEntry {
         module: "os",
         function: "perf_counter",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_os_perf_counter_0,
+        func: bif_os_perf_counter_0_shim,
     },
     BifEntry {
         module: "os",
         function: "perf_counter",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_os_perf_counter_1,
+        func: bif_os_perf_counter_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "pre_loaded",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_erlang_pre_loaded_0,
+        func: bif_erlang_pre_loaded_0_shim,
     },
     BifEntry {
         module: "os",
         function: "getenv",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_os_getenv_1,
+        func: bif_os_getenv_1_shim,
     },
     BifEntry {
         module: "os",
         function: "getenv",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_os_getenv_2,
+        func: bif_os_getenv_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "time_offset",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_time_offset_0,
+        func: bif_time_offset_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "time_offset",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_time_offset_1,
+        func: bif_time_offset_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "convert_time_unit",
         arity: 3,
         cost: STDLIB_COST,
-        func: shim_convert_time_unit_3,
+        func: bif_convert_time_unit_3_shim,
     },
     BifEntry {
         module: "erlang",
         function: "unique_integer",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_unique_integer_0,
+        func: bif_unique_integer_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "unique_integer",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_unique_integer_1,
+        func: bif_unique_integer_1_shim,
     },
     // --- counters:* BIFs needed by Phoenix LiveView HEEx engine (B4) ---
     // counters is a preloaded module in OTP whose bytecode dispatches to
@@ -1998,42 +932,42 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "new",
         arity: 2,
         cost: COUNTERS_COST,
-        func: shim_counters_new,
+        func: bif_counters_new_shim,
     },
     BifEntry {
         module: "counters",
         function: "get",
         arity: 2,
         cost: COUNTERS_COST,
-        func: shim_counters_get,
+        func: bif_counters_get_shim,
     },
     BifEntry {
         module: "counters",
         function: "add",
         arity: 3,
         cost: COUNTERS_COST,
-        func: shim_counters_add,
+        func: bif_counters_add_shim,
     },
     BifEntry {
         module: "counters",
         function: "sub",
         arity: 3,
         cost: COUNTERS_COST,
-        func: shim_counters_sub,
+        func: bif_counters_sub_shim,
     },
     BifEntry {
         module: "counters",
         function: "put",
         arity: 3,
         cost: COUNTERS_COST,
-        func: shim_counters_put,
+        func: bif_counters_put_shim,
     },
     BifEntry {
         module: "counters",
         function: "info",
         arity: 1,
         cost: COUNTERS_COST,
-        func: shim_counters_info,
+        func: bif_counters_info_shim,
     },
     // --- list operators surfaced as call_ext targets (G1d) ---
     BifEntry {
@@ -2041,14 +975,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "++",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_append_op,
+        func: bif_append_op_shim,
     },
     BifEntry {
         module: "erlang",
         function: "--",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_subtract_op,
+        func: bif_subtract_op_shim,
     },
     // logger:* and error_logger:* now live in the real `dreamvm-logging`
     // backend (v0.5 B3) and are aggregated by `dreamvm::build_bif_table`. The
@@ -2058,35 +992,35 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "tuple_to_list",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_tuple_to_list,
+        func: bif_tuple_to_list_shim,
     },
     BifEntry {
         module: "erlang",
         function: "list_to_tuple",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_list_to_tuple,
+        func: bif_list_to_tuple_shim,
     },
     BifEntry {
         module: "erlang",
         function: "size",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_size,
+        func: bif_size_shim,
     },
     BifEntry {
         module: "erlang",
         function: "byte_size",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_byte_size,
+        func: bif_byte_size_shim,
     },
     BifEntry {
         module: "erlang",
         function: "bit_size",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_bit_size,
+        func: bif_bit_size_shim,
     },
     // --- phash2 (B.6) ---
     // BEAM-exact portable term hash. See `crate::phash2`.
@@ -2095,14 +1029,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "phash2",
         arity: 1,
         cost: PHASH2_COST,
-        func: shim_phash2_1,
+        func: bif_phash2_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "phash2",
         arity: 2,
         cost: PHASH2_COST,
-        func: shim_phash2_2,
+        func: bif_phash2_2_shim,
     },
     // --- io:format / io:fwrite (B.7) ---
     // The whole `io:` module was undef before v0.4. These cover the formatting
@@ -2112,42 +1046,42 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "format",
         arity: 1,
         cost: IO_FORMAT_COST,
-        func: shim_io_format_1,
+        func: bif_io_format_1_shim,
     },
     BifEntry {
         module: "io",
         function: "format",
         arity: 2,
         cost: IO_FORMAT_COST,
-        func: shim_io_format_2,
+        func: bif_io_format_2_shim,
     },
     BifEntry {
         module: "io",
         function: "format",
         arity: 3,
         cost: IO_FORMAT_COST,
-        func: shim_io_format_3,
+        func: bif_io_format_3_shim,
     },
     BifEntry {
         module: "io",
         function: "fwrite",
         arity: 1,
         cost: IO_FORMAT_COST,
-        func: shim_io_fwrite_1,
+        func: bif_io_fwrite_1_shim,
     },
     BifEntry {
         module: "io",
         function: "fwrite",
         arity: 2,
         cost: IO_FORMAT_COST,
-        func: shim_io_fwrite_2,
+        func: bif_io_fwrite_2_shim,
     },
     BifEntry {
         module: "io",
         function: "fwrite",
         arity: 3,
         cost: IO_FORMAT_COST,
-        func: shim_io_fwrite_3,
+        func: bif_io_fwrite_3_shim,
     },
     // NOTE: `io:setopts/{1,2}` and `io:getopts/{0,1}` moved to
     // `PROCESS_BIF_REGISTRY` so they can store/read per-process opts on
@@ -2158,7 +1092,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "isatty",
         arity: 1,
         cost: IO_FORMAT_COST,
-        func: shim_prim_tty_isatty,
+        func: bif_prim_tty_isatty_shim,
     },
     // --- term_to_binary / binary_to_term (B.5) ---
     // External-term-format codec. Phoenix uses these for ETS storage of
@@ -2169,28 +1103,28 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "term_to_binary",
         arity: 1,
         cost: TERM_TO_BINARY_COST,
-        func: shim_term_to_binary_1,
+        func: bif_term_to_binary_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "term_to_binary",
         arity: 2,
         cost: TERM_TO_BINARY_COST,
-        func: shim_term_to_binary_2,
+        func: bif_term_to_binary_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "binary_to_term",
         arity: 1,
         cost: TERM_TO_BINARY_COST,
-        func: shim_binary_to_term_1,
+        func: bif_binary_to_term_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "binary_to_term",
         arity: 2,
         cost: TERM_TO_BINARY_COST,
-        func: shim_binary_to_term_2,
+        func: bif_binary_to_term_2_shim,
     },
     // --- string / charlist / iolist / NIF-sentinel BIFs (v0.5 Phase 2) ---
     // OTP bootstrap paths exercise these on the very first module load.
@@ -2200,35 +1134,35 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "atom_to_list",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_atom_to_list,
+        func: bif_atom_to_list_shim,
     },
     BifEntry {
         module: "erlang",
         function: "list_to_atom",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_list_to_atom,
+        func: bif_list_to_atom_shim,
     },
     BifEntry {
         module: "erlang",
         function: "integer_to_list",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_integer_to_list,
+        func: bif_integer_to_list_shim,
     },
     BifEntry {
         module: "erlang",
         function: "integer_to_binary",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_integer_to_binary_1,
+        func: bif_integer_to_binary_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "integer_to_binary",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_integer_to_binary_2,
+        func: bif_integer_to_binary_2_shim,
     },
     // --- float_to_binary / float_to_list / list_to_float
     //     (BEAM-compat bug close-out: erlang float-conversion family).
@@ -2239,35 +1173,35 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "float_to_binary",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_float_to_binary_1,
+        func: bif_float_to_binary_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "float_to_binary",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_float_to_binary_2,
+        func: bif_float_to_binary_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "float_to_list",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_float_to_list_1,
+        func: bif_float_to_list_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "float_to_list",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_float_to_list_2,
+        func: bif_float_to_list_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "list_to_float",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_list_to_float_1,
+        func: bif_list_to_float_1_shim,
     },
     // --- binary_to_integer/{1,2} (BEAM-compat bug close-out).
     BifEntry {
@@ -2275,70 +1209,70 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "binary_to_integer",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_binary_to_integer_1,
+        func: bif_binary_to_integer_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "binary_to_integer",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_binary_to_integer_2,
+        func: bif_binary_to_integer_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "iolist_to_binary",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_iolist_to_binary,
+        func: bif_iolist_to_binary_shim,
     },
     BifEntry {
         module: "erlang",
         function: "list_to_binary",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_list_to_binary,
+        func: bif_list_to_binary_shim,
     },
     BifEntry {
         module: "erlang",
         function: "iolist_size",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_iolist_size,
+        func: bif_iolist_size_shim,
     },
     BifEntry {
         module: "erlang",
         function: "binary_to_list",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_binary_to_list,
+        func: bif_binary_to_list_shim,
     },
     BifEntry {
         module: "erlang",
         function: "display",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_display,
+        func: bif_display_shim,
     },
     BifEntry {
         module: "erlang",
         function: "display_string",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_display_string_2,
+        func: bif_display_string_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "nif_error",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_nif_error_1,
+        func: bif_nif_error_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "nif_error",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_nif_error_2,
+        func: bif_nif_error_2_shim,
     },
     // --- code-loading pipeline (v0.5 Phase 2 gap-fill batch 4) ---
     // See `crate::stdlib` for body documentation and OTP citations.
@@ -2347,14 +1281,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "prepare_loading",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_prepare_loading,
+        func: bif_prepare_loading_shim,
     },
     BifEntry {
         module: "erlang",
         function: "has_prepared_code_on_load",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_has_prepared_code_on_load,
+        func: bif_has_prepared_code_on_load_shim,
     },
     // --- erlang:binary_part/{2,3} (v0.5 Phase 4 iter 51) ---
     BifEntry {
@@ -2362,14 +1296,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "binary_part",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_binary_part_2,
+        func: bif_binary_part_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "binary_part",
         arity: 3,
         cost: STDLIB_COST,
-        func: shim_binary_part_3,
+        func: bif_binary_part_3_shim,
     },
     // --- erlang:binary_to_atom / atom_to_binary (v0.5 Phase 4 iter 53) ---
     BifEntry {
@@ -2377,42 +1311,42 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "binary_to_atom",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_binary_to_atom_1,
+        func: bif_binary_to_atom_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "binary_to_atom",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_binary_to_atom_2,
+        func: bif_binary_to_atom_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "binary_to_existing_atom",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_binary_to_existing_atom_1,
+        func: bif_binary_to_existing_atom_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "binary_to_existing_atom",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_binary_to_existing_atom_2,
+        func: bif_binary_to_existing_atom_2_shim,
     },
     BifEntry {
         module: "erlang",
         function: "atom_to_binary",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_atom_to_binary_1,
+        func: bif_atom_to_binary_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "atom_to_binary",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_atom_to_binary_2,
+        func: bif_atom_to_binary_2_shim,
     },
     // --- erts_internal:list_to_integer/2 (v0.5 Phase 4 iter 48) ---
     // Helper BIF behind `string:list_to_integer/1`. OTP source:
@@ -2422,7 +1356,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "list_to_integer",
         arity: 2,
         cost: STDLIB_COST,
-        func: shim_erts_internal_list_to_integer,
+        func: bif_erts_internal_list_to_integer_shim,
     },
     // --- erlang:dt_* dynamic-tracing tags (v0.5 Phase 5) ---
     BifEntry {
@@ -2430,49 +1364,49 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "dt_get_tag",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_dt_get_tag_0,
+        func: bif_dt_get_tag_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "dt_get_tag_data",
         arity: 0,
         cost: STDLIB_COST,
-        func: shim_dt_get_tag_data_0,
+        func: bif_dt_get_tag_data_0_shim,
     },
     BifEntry {
         module: "erlang",
         function: "dt_put_tag",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_dt_put_tag_1,
+        func: bif_dt_put_tag_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "dt_restore_tag",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_dt_restore_tag_1,
+        func: bif_dt_restore_tag_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "dt_spread_tag",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_dt_spread_tag_1,
+        func: bif_dt_spread_tag_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "dt_prepend_vm_tag_data",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_dt_prepend_vm_tag_data_1,
+        func: bif_dt_prepend_vm_tag_data_1_shim,
     },
     BifEntry {
         module: "erlang",
         function: "dt_append_vm_tag_data",
         arity: 1,
         cost: STDLIB_COST,
-        func: shim_dt_append_vm_tag_data_1,
+        func: bif_dt_append_vm_tag_data_1_shim,
     },
     // --- binary:* (v0.5 Phase 5) ---
     BifEntry {
@@ -2480,112 +1414,112 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "split",
         arity: 2,
         cost: BINARY_COST,
-        func: shim_binary_mod_split_2,
+        func: bif_binary_split_2_shim,
     },
     BifEntry {
         module: "binary",
         function: "split",
         arity: 3,
         cost: BINARY_COST,
-        func: shim_binary_mod_split_3,
+        func: bif_binary_split_3_shim,
     },
     BifEntry {
         module: "binary",
         function: "match",
         arity: 2,
         cost: BINARY_COST,
-        func: shim_binary_mod_match_2,
+        func: bif_binary_match_2_shim,
     },
     BifEntry {
         module: "binary",
         function: "match",
         arity: 3,
         cost: BINARY_COST,
-        func: shim_binary_mod_match_3,
+        func: bif_binary_match_3_shim,
     },
     BifEntry {
         module: "binary",
         function: "matches",
         arity: 2,
         cost: BINARY_COST,
-        func: shim_binary_mod_matches_2,
+        func: bif_binary_matches_2_shim,
     },
     BifEntry {
         module: "binary",
         function: "matches",
         arity: 3,
         cost: BINARY_COST,
-        func: shim_binary_mod_matches_3,
+        func: bif_binary_matches_3_shim,
     },
     BifEntry {
         module: "binary",
         function: "copy",
         arity: 1,
         cost: BINARY_COST,
-        func: shim_binary_mod_copy_1,
+        func: bif_binary_copy_1_shim,
     },
     BifEntry {
         module: "binary",
         function: "copy",
         arity: 2,
         cost: BINARY_COST,
-        func: shim_binary_mod_copy_2,
+        func: bif_binary_copy_2_shim,
     },
     BifEntry {
         module: "binary",
         function: "bin_to_list",
         arity: 1,
         cost: BINARY_COST,
-        func: shim_binary_mod_bin_to_list_1,
+        func: bif_binary_bin_to_list_1_shim,
     },
     BifEntry {
         module: "binary",
         function: "part",
         arity: 2,
         cost: BINARY_COST,
-        func: shim_binary_mod_part_2,
+        func: bif_binary_part_mod_2_shim,
     },
     BifEntry {
         module: "binary",
         function: "part",
         arity: 3,
         cost: BINARY_COST,
-        func: shim_binary_mod_part_3,
+        func: bif_binary_part_mod_3_shim,
     },
     BifEntry {
         module: "binary",
         function: "first",
         arity: 1,
         cost: BINARY_COST,
-        func: shim_binary_mod_first_1,
+        func: bif_binary_first_1_shim,
     },
     BifEntry {
         module: "binary",
         function: "last",
         arity: 1,
         cost: BINARY_COST,
-        func: shim_binary_mod_last_1,
+        func: bif_binary_last_1_shim,
     },
     BifEntry {
         module: "binary",
         function: "at",
         arity: 2,
         cost: BINARY_COST,
-        func: shim_binary_mod_at_2,
+        func: bif_binary_at_2_shim,
     },
     BifEntry {
         module: "binary",
         function: "longest_common_prefix",
         arity: 1,
         cost: BINARY_COST,
-        func: shim_binary_mod_longest_common_prefix_1,
+        func: bif_binary_longest_common_prefix_1_shim,
     },
     BifEntry {
         module: "binary",
         function: "compile_pattern",
         arity: 1,
         cost: BINARY_COST,
-        func: shim_binary_mod_compile_pattern_1,
+        func: bif_binary_compile_pattern_1_shim,
     },
     // --- re:compile / re:run / re:inspect (v0.5 Phase 4 iter 52) ---
     // OTP `re.beam` cannot be IR-lowered (uses bs_get_float2, opcode 118);
@@ -2596,42 +1530,42 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "compile",
         arity: 1,
         cost: RE_COST,
-        func: shim_re_compile_1,
+        func: bif_re_compile_1_shim,
     },
     BifEntry {
         module: "re",
         function: "compile",
         arity: 2,
         cost: RE_COST,
-        func: shim_re_compile_2,
+        func: bif_re_compile_2_shim,
     },
     BifEntry {
         module: "re",
         function: "run",
         arity: 2,
         cost: RE_COST,
-        func: shim_re_run_2,
+        func: bif_re_run_2_shim,
     },
     BifEntry {
         module: "re",
         function: "run",
         arity: 3,
         cost: RE_COST,
-        func: shim_re_run_3,
+        func: bif_re_run_3_shim,
     },
     BifEntry {
         module: "re",
         function: "inspect",
         arity: 2,
         cost: RE_COST,
-        func: shim_re_inspect_2,
+        func: bif_re_inspect_2_shim,
     },
     BifEntry {
         module: "re",
         function: "import",
         arity: 1,
         cost: RE_COST,
-        func: shim_re_import_1,
+        func: bif_re_import_1_shim,
     },
     // rand:seed / rand:uniform live in PROCESS_BIF_REGISTRY -- state is
     // per-process (see crate::rand_mod and `Process::rand_state`).
@@ -2644,35 +1578,35 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "characters_to_list",
         arity: 1,
         cost: UNICODE_COST,
-        func: shim_characters_to_list_1,
+        func: bif_characters_to_list_1_shim,
     },
     BifEntry {
         module: "unicode",
         function: "characters_to_list",
         arity: 2,
         cost: UNICODE_COST,
-        func: shim_characters_to_list_2,
+        func: bif_characters_to_list_2_shim,
     },
     BifEntry {
         module: "unicode",
         function: "characters_to_binary",
         arity: 1,
         cost: UNICODE_COST,
-        func: shim_characters_to_binary_1,
+        func: bif_characters_to_binary_1_shim,
     },
     BifEntry {
         module: "unicode",
         function: "characters_to_binary",
         arity: 2,
         cost: UNICODE_COST,
-        func: shim_characters_to_binary_2,
+        func: bif_characters_to_binary_2_shim,
     },
     BifEntry {
         module: "unicode",
         function: "characters_to_binary",
         arity: 3,
         cost: UNICODE_COST,
-        func: shim_characters_to_binary_3,
+        func: bif_characters_to_binary_3_shim,
     },
     // --- telemetry:* (v0.5 Phase 5 iter 6 band-aid; see telemetry module
     // doc-comment). The handler chain is observably a no-op at v0.5; the
@@ -2684,42 +1618,42 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "attach",
         arity: 4,
         cost: TELEMETRY_COST,
-        func: shim_telemetry_attach_4,
+        func: bif_telemetry_attach_4_shim,
     },
     BifEntry {
         module: "telemetry",
         function: "attach_many",
         arity: 4,
         cost: TELEMETRY_COST,
-        func: shim_telemetry_attach_many_4,
+        func: bif_telemetry_attach_many_4_shim,
     },
     BifEntry {
         module: "telemetry",
         function: "detach",
         arity: 1,
         cost: TELEMETRY_COST,
-        func: shim_telemetry_detach_1,
+        func: bif_telemetry_detach_1_shim,
     },
     BifEntry {
         module: "telemetry",
         function: "execute",
         arity: 2,
         cost: TELEMETRY_COST,
-        func: shim_telemetry_execute_2,
+        func: bif_telemetry_execute_2_shim,
     },
     BifEntry {
         module: "telemetry",
         function: "execute",
         arity: 3,
         cost: TELEMETRY_COST,
-        func: shim_telemetry_execute_3,
+        func: bif_telemetry_execute_3_shim,
     },
     BifEntry {
         module: "telemetry",
         function: "list_handlers",
         arity: 1,
         cost: TELEMETRY_COST,
-        func: shim_telemetry_list_handlers_1,
+        func: bif_telemetry_list_handlers_1_shim,
     },
     // --- math:* (v0.5 Phase 5 substrate). OTP ships math.erl as a NIF
     // module (every entry is `erlang:nif_error(undef)`); DREAM owns the
@@ -2732,133 +1666,133 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "sin",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_sin_1,
+        func: bif_math_sin_1_shim,
     },
     BifEntry {
         module: "math",
         function: "cos",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_cos_1,
+        func: bif_math_cos_1_shim,
     },
     BifEntry {
         module: "math",
         function: "tan",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_tan_1,
+        func: bif_math_tan_1_shim,
     },
     BifEntry {
         module: "math",
         function: "asin",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_asin_1,
+        func: bif_math_asin_1_shim,
     },
     BifEntry {
         module: "math",
         function: "acos",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_acos_1,
+        func: bif_math_acos_1_shim,
     },
     BifEntry {
         module: "math",
         function: "atan",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_atan_1,
+        func: bif_math_atan_1_shim,
     },
     BifEntry {
         module: "math",
         function: "atan2",
         arity: 2,
         cost: MATH_COST,
-        func: shim_math_atan2_2,
+        func: bif_math_atan2_2_shim,
     },
     BifEntry {
         module: "math",
         function: "sinh",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_sinh_1,
+        func: bif_math_sinh_1_shim,
     },
     BifEntry {
         module: "math",
         function: "cosh",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_cosh_1,
+        func: bif_math_cosh_1_shim,
     },
     BifEntry {
         module: "math",
         function: "tanh",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_tanh_1,
+        func: bif_math_tanh_1_shim,
     },
     BifEntry {
         module: "math",
         function: "asinh",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_asinh_1,
+        func: bif_math_asinh_1_shim,
     },
     BifEntry {
         module: "math",
         function: "acosh",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_acosh_1,
+        func: bif_math_acosh_1_shim,
     },
     BifEntry {
         module: "math",
         function: "atanh",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_atanh_1,
+        func: bif_math_atanh_1_shim,
     },
     BifEntry {
         module: "math",
         function: "exp",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_exp_1,
+        func: bif_math_exp_1_shim,
     },
     BifEntry {
         module: "math",
         function: "log",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_log_1,
+        func: bif_math_log_1_shim,
     },
     BifEntry {
         module: "math",
         function: "log2",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_log2_1,
+        func: bif_math_log2_1_shim,
     },
     BifEntry {
         module: "math",
         function: "log10",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_log10_1,
+        func: bif_math_log10_1_shim,
     },
     BifEntry {
         module: "math",
         function: "pow",
         arity: 2,
         cost: MATH_COST,
-        func: shim_math_pow_2,
+        func: bif_math_pow_2_shim,
     },
     BifEntry {
         module: "math",
         function: "sqrt",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_sqrt_1,
+        func: bif_math_sqrt_1_shim,
     },
     // math:erf/1 + math:erfc/1 -- two-region series + continued-
     // fraction implementation, see `crate::math_mod` doc-comment.
@@ -2869,35 +1803,35 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "erf",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_erf_1,
+        func: bif_math_erf_1_shim,
     },
     BifEntry {
         module: "math",
         function: "erfc",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_erfc_1,
+        func: bif_math_erfc_1_shim,
     },
     BifEntry {
         module: "math",
         function: "ceil",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_ceil_1,
+        func: bif_math_ceil_1_shim,
     },
     BifEntry {
         module: "math",
         function: "floor",
         arity: 1,
         cost: MATH_COST,
-        func: shim_math_floor_1,
+        func: bif_math_floor_1_shim,
     },
     BifEntry {
         module: "math",
         function: "fmod",
         arity: 2,
         cost: MATH_COST,
-        func: shim_math_fmod_2,
+        func: bif_math_fmod_2_shim,
     },
 ];
 

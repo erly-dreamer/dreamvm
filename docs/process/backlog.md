@@ -171,17 +171,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   state-mutation + `DispatchStep`). Worth a real chunk; defer until
   the ProcessBif divergence forces it.
 
-- **`export_registry` per-Scheduler isolation -- still pending.**
-  Allocation cost fixed (Atom-keyed lookup, no String allocs).
-  `code:purge` is a v0.6+ concern. The remaining gap: two
-  `Scheduler` instances in the same process share the registry,
-  so a module loaded by Scheduler A is visible to Scheduler B's
-  `function_exported/3` checks. Production has one Scheduler per
-  process so this surfaces only in multi-Vm test runs. **Fix:**
-  move the registry to per-Scheduler state via a `&dyn
-  ExportLookup` accessor on `ProcessBifCtx` (substantial BIF-
-  surface change). File: `crates/dreamvm-bif-erlang/src/export_registry.rs`.
-
 ## Known issues (latent)
 
 Test infra glitches and design characteristics worth recording so

@@ -95,6 +95,15 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
+// Cross-module shims that the PROCESS_BIF_REGISTRY entries below reference.
+// The `#[bif]` macro emits these in their owning modules; pulling them in
+// here lets the registry table use the bare names.
+use crate::io_format::{
+    bif_io_getopts_0_shim, bif_io_getopts_1_shim, bif_io_setopts_1_shim, bif_io_setopts_2_shim,
+};
+use crate::rand_mod::{
+    bif_rand_seed_1_shim, bif_rand_seed_2_shim, bif_rand_uniform_0_shim, bif_rand_uniform_1_shim,
+};
 use dreamvm_process::{
     ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
     Signal, SignalDispatch, SpawnIntent, SpawnOpts,
@@ -600,7 +609,14 @@ fn spawn_mfa(
 ///   ```
 const SPAWN_OPT4_COST: u32 = 5;
 
-fn bif_spawn_opt_4_inner(
+#[bif(
+    module = "erlang",
+    name = "spawn_opt",
+    arity = 4,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_spawn_opt_4(
     caller: &Pid,
     module: Term,
     function: Term,
@@ -684,22 +700,6 @@ fn bif_spawn_opt_4_inner(
     }
 }
 
-fn shim_spawn_opt_4(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 4);
-    bif_spawn_opt_4_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-        table,
-    )
-}
-
 // ---------------------------------------------------------------------------
 // erlang:spawn_opt/2
 // ---------------------------------------------------------------------------
@@ -766,7 +766,14 @@ fn shim_spawn_opt_4(
 /// BIF the OTP body delegates to).
 const SPAWN_OPT2_COST: u32 = 5;
 
-fn bif_spawn_opt_2_inner(
+#[bif(
+    module = "erlang",
+    name = "spawn_opt",
+    arity = 2,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_spawn_opt_2(
     caller: &Pid,
     fun_or_mf: Term,
     opts_term: Term,
@@ -880,15 +887,6 @@ fn bif_spawn_opt_2_inner(
     }
 }
 
-fn shim_spawn_opt_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_spawn_opt_2_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
 // ---------------------------------------------------------------------------
 // erlang:spawn_monitor/1
 // ---------------------------------------------------------------------------
@@ -907,7 +905,14 @@ fn shim_spawn_opt_2(
 /// so the closure-spawn + atomic-monitor wiring is shared.
 const SPAWN_MONITOR_1_COST: u32 = 5;
 
-fn bif_spawn_monitor_1_inner(
+#[bif(
+    module = "erlang",
+    name = "spawn_monitor",
+    arity = 1,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_spawn_monitor_1(
     caller: &Pid,
     fun_arg: Term,
     table: &mut ProcessTable,
@@ -921,15 +926,6 @@ fn bif_spawn_monitor_1_inner(
     );
     let opts = Term(Repr::Cons(Box::new((monitor_atom, Term(Repr::Nil)))));
     bif_spawn_opt_2_inner(caller, fun_arg, opts, table)
-}
-
-fn shim_spawn_monitor_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_spawn_monitor_1_inner(caller, args[0].clone(), table)
 }
 
 // ---------------------------------------------------------------------------
@@ -964,7 +960,14 @@ fn shim_spawn_monitor_1(
 /// (`is_process_alive_1`).
 pub const IS_PROCESS_ALIVE_COST: u32 = 1;
 
-fn bif_is_process_alive_inner(
+#[bif(
+    module = "erlang",
+    name = "is_process_alive",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_is_process_alive(
     _caller: &Pid,
     target: Term,
     table: &mut ProcessTable,
@@ -981,15 +984,6 @@ fn bif_is_process_alive_inner(
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(atom_name.as_bytes()).expect("static atom"),
     ))
-}
-
-fn shim_is_process_alive_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_is_process_alive_inner(caller, args[0].clone(), table)
 }
 
 // ---------------------------------------------------------------------------
@@ -3145,63 +3139,6 @@ pub type ProcessBifFn =
 // that `ProcessBifTable` expects. Each shim unpacks the args slice and calls
 // the corresponding macro-generated `_inner` function.
 
-fn shim_self(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    bif_self_inner(caller, table)
-}
-
-fn shim_send_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_send_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_send_3(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_send_3_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        table,
-    )
-}
-
-fn shim_spawn_3(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_spawn_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        table,
-    )
-}
-
-fn shim_spawn_link_3(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_spawn_link_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        table,
-    )
-}
-
-fn shim_link_1(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_link_inner(caller, args[0].clone(), table)
-}
-
-fn shim_unlink_1(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_unlink_inner(caller, args[0].clone(), table)
-}
-
 fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     let target_erl: ErlPid = match &args[0].0 {
@@ -3225,289 +3162,8 @@ fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<
     result
 }
 
-fn shim_monitor_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_monitor_2_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_monitor_3(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_monitor_3_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        table,
-    )
-}
-
-fn shim_demonitor_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_demonitor_1_inner(caller, args[0].clone(), table)
-}
-
-fn shim_demonitor_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_demonitor_2_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_process_flag(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_process_flag_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_process_info(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_process_info_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_function_exported(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_function_exported_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        table,
-    )
-}
-
-fn shim_cancel_timer(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_cancel_timer_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_cancel_timer_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_cancel_timer_1_inner(caller, args[0].clone(), table)
-}
-
-fn shim_read_timer(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_read_timer_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_read_timer_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_read_timer_1_inner(caller, args[0].clone(), table)
-}
-
-fn shim_start_timer_3(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_start_timer_3_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        table,
-    )
-}
-
-fn shim_start_timer_4(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 4);
-    bif_start_timer_4_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-        table,
-    )
-}
-
-fn shim_send_after_3(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_send_after_3_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        table,
-    )
-}
-
-fn shim_send_after_4(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 4);
-    bif_send_after_4_inner(
-        caller,
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-        table,
-    )
-}
-
-fn shim_register_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_register_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_unregister_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_unregister_name_inner(caller, args[0].clone(), table)
-}
-
-fn shim_whereis_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_whereis_inner(caller, args[0].clone(), table)
-}
-
-fn shim_registered_0(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    bif_registered_inner(caller, table)
-}
-
-fn shim_group_leader_0(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    bif_group_leader_0_inner(caller, table)
-}
-
-fn shim_group_leader_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_group_leader_2_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_garbage_collect_0(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    bif_garbage_collect_0_inner(caller, table)
-}
-
-fn shim_garbage_collect_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_garbage_collect_1_inner(caller, args[0].clone(), table)
-}
-
 // io:setopts / io:getopts -- per-process opts storage. See
 // `crate::io_format` module docstring for the BEAM-compat rationale.
-
-fn shim_io_setopts_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    crate::io_format::bif_io_setopts_1_inner(caller, args[0].clone(), table)
-}
-
-fn shim_io_setopts_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    crate::io_format::bif_io_setopts_2_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_io_getopts_0(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    crate::io_format::bif_io_getopts_0_inner(caller, table)
-}
-
-fn shim_io_getopts_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    crate::io_format::bif_io_getopts_1_inner(caller, args[0].clone(), table)
-}
 
 // ---------------------------------------------------------------------------
 // ProcessBifEntry / ProcessBifTable
@@ -3539,21 +3195,21 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         function: "self",
         arity: 0,
         cost: SELF_COST,
-        func: shim_self,
+        func: bif_self_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "send",
         arity: 2,
         cost: SEND_COST,
-        func: shim_send_2,
+        func: bif_send_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "spawn",
         arity: 3,
         cost: SPAWN_COST,
-        func: shim_spawn_3,
+        func: bif_spawn_shim,
     },
     // v0.3 new
     ProcessBifEntry {
@@ -3561,56 +3217,56 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         function: "send",
         arity: 3,
         cost: SEND3_COST,
-        func: shim_send_3,
+        func: bif_send_3_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "spawn_link",
         arity: 3,
         cost: SPAWN_LINK_COST,
-        func: shim_spawn_link_3,
+        func: bif_spawn_link_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "spawn_opt",
         arity: 4,
         cost: SPAWN_OPT4_COST,
-        func: shim_spawn_opt_4,
+        func: bif_spawn_opt_4_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "spawn_opt",
         arity: 2,
         cost: SPAWN_OPT2_COST,
-        func: shim_spawn_opt_2,
+        func: bif_spawn_opt_2_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "spawn_monitor",
         arity: 1,
         cost: SPAWN_MONITOR_1_COST,
-        func: shim_spawn_monitor_1,
+        func: bif_spawn_monitor_1_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "is_process_alive",
         arity: 1,
         cost: IS_PROCESS_ALIVE_COST,
-        func: shim_is_process_alive_1,
+        func: bif_is_process_alive_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "link",
         arity: 1,
         cost: LINK_COST,
-        func: shim_link_1,
+        func: bif_link_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "unlink",
         arity: 1,
         cost: UNLINK_COST,
-        func: shim_unlink_1,
+        func: bif_unlink_shim,
     },
     ProcessBifEntry {
         module: "erlang",
@@ -3624,91 +3280,91 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         function: "monitor",
         arity: 2,
         cost: MONITOR2_COST,
-        func: shim_monitor_2,
+        func: bif_monitor_2_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "monitor",
         arity: 3,
         cost: MONITOR3_COST,
-        func: shim_monitor_3,
+        func: bif_monitor_3_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "demonitor",
         arity: 1,
         cost: DEMONITOR1_COST,
-        func: shim_demonitor_1,
+        func: bif_demonitor_1_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "demonitor",
         arity: 2,
         cost: DEMONITOR2_COST,
-        func: shim_demonitor_2,
+        func: bif_demonitor_2_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "process_flag",
         arity: 2,
         cost: PROCESS_FLAG_COST,
-        func: shim_process_flag,
+        func: bif_process_flag_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "process_info",
         arity: 2,
         cost: PROCESS_INFO_COST,
-        func: shim_process_info,
+        func: bif_process_info_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "function_exported",
         arity: 3,
         cost: FUNCTION_EXPORTED_COST,
-        func: shim_function_exported,
+        func: bif_function_exported_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "cancel_timer",
         arity: 2,
         cost: CANCEL_TIMER_COST,
-        func: shim_cancel_timer,
+        func: bif_cancel_timer_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "cancel_timer",
         arity: 1,
         cost: CANCEL_TIMER_COST,
-        func: shim_cancel_timer_1,
+        func: bif_cancel_timer_1_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "read_timer",
         arity: 2,
         cost: READ_TIMER_COST,
-        func: shim_read_timer,
+        func: bif_read_timer_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "read_timer",
         arity: 1,
         cost: READ_TIMER_COST,
-        func: shim_read_timer_1,
+        func: bif_read_timer_1_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "start_timer",
         arity: 3,
         cost: START_TIMER_COST,
-        func: shim_start_timer_3,
+        func: bif_start_timer_3_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "start_timer",
         arity: 4,
         cost: START_TIMER_COST,
-        func: shim_start_timer_4,
+        func: bif_start_timer_4_shim,
     },
     // v0.4 send_after BIFs -- bare-delivery timers (no {timeout,...} wrapper).
     // OTP source: erl_hl_timer.c send_after_3/4 (setup_bif_timer with wrap=0).
@@ -3717,14 +3373,14 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         function: "send_after",
         arity: 3,
         cost: SEND_AFTER_COST,
-        func: shim_send_after_3,
+        func: bif_send_after_3_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "send_after",
         arity: 4,
         cost: SEND_AFTER_COST,
-        func: shim_send_after_4,
+        func: bif_send_after_4_shim,
     },
     // v0.4 name registry BIFs (B.4)
     ProcessBifEntry {
@@ -3732,28 +3388,28 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         function: "register",
         arity: 2,
         cost: REGISTER_COST,
-        func: shim_register_2,
+        func: bif_register_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "unregister",
         arity: 1,
         cost: UNREGISTER_COST,
-        func: shim_unregister_1,
+        func: bif_unregister_name_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "whereis",
         arity: 1,
         cost: WHEREIS_COST,
-        func: shim_whereis_1,
+        func: bif_whereis_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "registered",
         arity: 0,
         cost: REGISTERED_COST,
-        func: shim_registered_0,
+        func: bif_registered_shim,
     },
     // v0.5 Phase 2 batch 5: group_leader + garbage_collect
     ProcessBifEntry {
@@ -3761,28 +3417,28 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         function: "group_leader",
         arity: 0,
         cost: GROUP_LEADER0_COST,
-        func: shim_group_leader_0,
+        func: bif_group_leader_0_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "group_leader",
         arity: 2,
         cost: GROUP_LEADER2_COST,
-        func: shim_group_leader_2,
+        func: bif_group_leader_2_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "garbage_collect",
         arity: 0,
         cost: GARBAGE_COLLECT0_COST,
-        func: shim_garbage_collect_0,
+        func: bif_garbage_collect_0_shim,
     },
     ProcessBifEntry {
         module: "erlang",
         function: "garbage_collect",
         arity: 1,
         cost: GARBAGE_COLLECT1_COST,
-        func: shim_garbage_collect_1,
+        func: bif_garbage_collect_1_shim,
     },
     // --- io:setopts / io:getopts (per-process opts storage, v0.5 Phase 4) ---
     //
@@ -3794,28 +3450,28 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         function: "setopts",
         arity: 1,
         cost: crate::io_format::IO_FORMAT_COST,
-        func: shim_io_setopts_1,
+        func: bif_io_setopts_1_shim,
     },
     ProcessBifEntry {
         module: "io",
         function: "setopts",
         arity: 2,
         cost: crate::io_format::IO_FORMAT_COST,
-        func: shim_io_setopts_2,
+        func: bif_io_setopts_2_shim,
     },
     ProcessBifEntry {
         module: "io",
         function: "getopts",
         arity: 0,
         cost: crate::io_format::IO_FORMAT_COST,
-        func: shim_io_getopts_0,
+        func: bif_io_getopts_0_shim,
     },
     ProcessBifEntry {
         module: "io",
         function: "getopts",
         arity: 1,
         cost: crate::io_format::IO_FORMAT_COST,
-        func: shim_io_getopts_1,
+        func: bif_io_getopts_1_shim,
     },
     // --- rand:seed / rand:uniform ---
     // OTP's `rand.beam` cannot IR-lower (opcode 118 `bs_get_float2`);
@@ -3828,66 +3484,30 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         function: "seed",
         arity: 1,
         cost: crate::rand_mod::RAND_COST,
-        func: shim_rand_seed_1,
+        func: bif_rand_seed_1_shim,
     },
     ProcessBifEntry {
         module: "rand",
         function: "seed",
         arity: 2,
         cost: crate::rand_mod::RAND_COST,
-        func: shim_rand_seed_2,
+        func: bif_rand_seed_2_shim,
     },
     ProcessBifEntry {
         module: "rand",
         function: "uniform",
         arity: 0,
         cost: crate::rand_mod::RAND_COST,
-        func: shim_rand_uniform_0,
+        func: bif_rand_uniform_0_shim,
     },
     ProcessBifEntry {
         module: "rand",
         function: "uniform",
         arity: 1,
         cost: crate::rand_mod::RAND_COST,
-        func: shim_rand_uniform_1,
+        func: bif_rand_uniform_1_shim,
     },
 ];
-
-fn shim_rand_seed_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    crate::rand_mod::bif_rand_seed_1_inner(caller, args[0].clone(), table)
-}
-
-fn shim_rand_seed_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    crate::rand_mod::bif_rand_seed_2_inner(caller, args[0].clone(), args[1].clone(), table)
-}
-
-fn shim_rand_uniform_0(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    crate::rand_mod::bif_rand_uniform_0_inner(caller, table)
-}
-
-fn shim_rand_uniform_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    crate::rand_mod::bif_rand_uniform_1_inner(caller, args[0].clone(), table)
-}
 
 /// Runtime dispatch table for process-aware BIFs.
 ///
