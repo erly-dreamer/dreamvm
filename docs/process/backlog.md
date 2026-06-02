@@ -124,23 +124,27 @@ scope-doc updates.
   runtime patch / DREAM-side intercept).
 
 - **`maps:fold/3` HO intercept is `apply_fun`-bound -- removal
-  blocked on reduction-budget regression.** `erts_internal:map_
-  next/3` is now native (in `dreamvm-bif-maps::erts_internal`), so
-  `maps.beam`'s user-module body of `fold/3` can run through it
-  and invoke `Fun(K, V, Acc)` via the regular `CallFun` dispatch
-  path (no `apply_fun` -- a fun that parks on a receive inside the
-  fold no longer trips `apply_fun_interp_fault`). Dropping the
-  intercept from `HO_BIF_REGISTRY` was tried in the same commit
-  but regressed `c4_supervisor_max_restarts_exceeded` /
-  `g1d_supervisor_restart_end_to_end`: the supervisor's restart
-  loop times out (`restart_timeout`). The reduction-budget cost of
-  the `maps.beam` -> `next/1` -> `erts_internal:map_next/3`
-  iteration vs the direct HO-BIF intercept is the suspected
-  cause. **Fix:** profile the maps.beam fold path under the
-  supervisor scenario and either bump the reduction budget the
-  intercept-dropped path needs or keep the intercept and accept
-  the apply_fun-park limitation as documented elsewhere
-  (`apply_fun trap+resume` entry above).
+  blocked on the substrate fix.** `erts_internal:map_next/3` is
+  native (in `dreamvm-bif-maps::erts_internal`); `maps.beam`'s
+  user-module body of `fold/3` can iterate through it with
+  `Fun(K, V, Acc)` going via the regular `CallFun` path (no
+  `apply_fun` barrier). Dropping the intercept regressed
+  `c4_supervisor_max_restarts_exceeded` /
+  `g1d_supervisor_restart_end_to_end` (`restart_timeout`).
+  **Profile finding:** the regression is NOT a simple
+  reduction-budget gap -- bumping the driver poll count from 50
+  to 5000 (100x) still times out. The supervisor's restart loop
+  genuinely fails to converge on the maps.beam fold path. The
+  most likely culprit is the throw-out-of-fold pattern in
+  `supervisor:find_child_by_pid/2` (which calls
+  `maps:fold(Fun, error, Db) catch throw:Child -> ...`); the
+  fold body throws to unwind out of the iteration on a match,
+  and the interaction of that throw with the multi-frame
+  unwinding through `maps.beam` (fold_1 -> fold -> caller) is
+  the suspected wedge. **Decision:** keep the intercept until
+  the `apply_fun trap+resume` substrate (entry above) lands --
+  that work eliminates the apply_fun limitation and lets the
+  intercept be dropped without regressing the supervisor path.
 
 ## Performance gaps (wait for profile / Z4 budget miss)
 
