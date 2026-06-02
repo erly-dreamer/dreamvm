@@ -139,9 +139,10 @@ substrate*.
 
 ## Last completed
 
-**Internal cleanup sweep -- EpmdGuard consolidation + small interp dedups.**
-Three landed commits while the substantial-substrate items (apply_fun
-trap+resume, Phase 6.1 Bandit bind) stayed parked:
+**Internal cleanup sweep -- 5 backlog items closed.** A multi-commit
+sweep of the durable Internal-cleanup queue while the substantial-
+substrate items (apply_fun trap+resume, Phase 6.1 Bandit bind) stayed
+parked:
 
 - **`dreamvm-test-epmd` test-only crate.** Two copies of
   `tests/common/mod.rs` (EpmdGuard + free_port + otp_command +
@@ -155,20 +156,30 @@ trap+resume, Phase 6.1 Bandit bind) stayed parked:
   in three external-fun dispatch sites (apply_fun_inner,
   prepare_apply2_dispatch, dispatch_call_fun_term). Hoist into one
   helper near resolve_label.
-- **`try_intercept_hibernate` helper.** erlang:hibernate/{0,3}
-  intercepts were duplicated in op_call_ext and op_call_ext_only;
-  the stack-discard makes tail vs non-tail behaviourally identical,
-  so one helper now serves both. First sub-extraction in the
-  op_call_ext refactor backlog item; the rest stays inline because
-  the Pdict / process_info / apply / application_controller / code /
-  init / erl_prim_loader intercepts participate in an if/else chain
-  with shared state that needs a full try-cascade restructure.
+- **`op_call_ext` / `op_call_ext_only` intercept extraction.** All
+  seven intercept families (hibernate, pdict, process_info, apply/2,
+  apply/3, application_controller, code, init, erl_prim_loader,
+  runtime erlang/erts_internal) lifted into named `try_intercept_*`
+  helpers parameterised on `is_tail`. The two giant opcode bodies
+  now read as a clean try-cascade with shared state at the helper
+  layer. ~1000 lines collapsed.
+- **Per-Scheduler `export_registry` via `ExportLookup` trait.**
+  The process-wide `static HashSet` that backed
+  `erlang:function_exported/3` is gone; `dreamvm-bif-traits` now
+  carries the `ExportLookup` trait (layer 5, no same-layer cycle
+  for the layer-6 process / bif-erlang pair) and each Scheduler
+  owns one `ExportRegistry` Arc threaded onto its `ProcessTable`.
+  Multi-Vm test runs no longer see exports leak across Schedulers.
+- **`#[bif]` macro emits the per-registry shim.** The macro grew a
+  fourth output (`bif_X_shim`) -- the arity-asserting `&[Term]` /
+  `(&Pid, &[Term], &mut TABLE)` wrapper that `BIF_REGISTRY` /
+  `PROCESS_BIF_REGISTRY` entries reference. 250+ hand-written
+  shim_X sites in dispatch.rs + process.rs migrated; net -1300
+  lines. The remaining `BifEntry { ... }` array entries still need
+  inventory / linkme collection to fully close the "two-places"
+  comment on the macro -- routed to backlog.
 
-Backlog refreshed for each: EpmdGuard duplication entry deleted; the
-external-fun-resolution + op_call_ext entries updated with "progress:
-X done, Y remaining" notes; export_registry per-Scheduler isolation +
-#[bif] macro auto-emission scoped with concrete "what the real chunk
-needs" notes. Preflight green throughout.
+Preflight green throughout.
 
 **logger option (a) -- drop native BIF intercepts, install dream_log_handler.**
 Drops ~50 `logger:*` / `error_logger:*` chain-bypassing BIFs; `logger.beam`
