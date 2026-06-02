@@ -503,6 +503,79 @@ pub(crate) fn bif_sockname_1_inner(socket_term: Term) -> Result<Term, Exception>
     Ok(ok_tuple(sockname_term(local_addr)))
 }
 
+// ---------------------------------------------------------------------------
+// ssl:peername/1
+// ---------------------------------------------------------------------------
+
+/// `ssl:peername(SslSocket) -> {ok, {Address, Port}} | {error, Reason}`
+///
+/// Returns the peer's address + port for a connected TLS socket. The
+/// `{Address, Port}` tuple shape is identical to `ssl:sockname/1`.
+///
+/// OTP source: `lib/ssl/src/ssl.erl:peername/1` -- dispatches on the
+/// `#sslsocket{}` record shape to `tls_socket:peername/2` or
+/// `dtls_socket:peername/2`. DREAM stores connected TLS sockets as
+/// `Resource` terms (see `bif_transport_accept_1_inner`), so OTP's
+/// clause-based dispatch can never match -- this BIF reads the peer
+/// address recorded at handshake-complete time directly off the
+/// `TlsSocketState`.
+///
+/// Bandit / ThousandIsland call this from the per-connection handler
+/// (`DelegatingHandler:init/1`) right after acquiring the socket, so
+/// it is on the hot path for every accepted connection.
+///
+/// Returns `{error, badarg}` for a non-resource term or for a listener
+/// resource (a listener has no peer; OTP returns `{error, einval}` in
+/// that case, but DREAM's Bandit path never invokes peername on a
+/// listener).
+pub(crate) fn bif_peername_1_inner(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let sock = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    let peer_addr = sock.with_value(|s| s.peer_addr()).map_err(|_| badarg())?;
+    Ok(ok_tuple(sockname_term(peer_addr)))
+}
+
+// ---------------------------------------------------------------------------
+// ssl:negotiated_protocol/1
+// ---------------------------------------------------------------------------
+
+/// `ssl:negotiated_protocol(SslSocket) -> {ok, Protocol} | {error, protocol_not_negotiated}`
+///
+/// Returns the ALPN-negotiated application protocol for a connected TLS
+/// socket. `Protocol` is a binary like `<<"http/1.1">>` or `<<"h2">>`.
+/// When the peer did not offer an ALPN list or no protocol was agreed
+/// on, returns `{error, protocol_not_negotiated}`.
+///
+/// OTP source: `lib/ssl/src/ssl.erl:negotiated_protocol/1` -- dispatches
+/// to `ssl_gen_statem:call(SslPid, negotiated_protocol)` against the
+/// connection state machine. DREAM stores connected TLS sockets as
+/// `Resource` terms (no gen_statem), so we read the ALPN bytes captured
+/// at handshake-complete time directly off `TlsSocketState`.
+///
+/// Bandit's `InitialHandler.handle_connection/2` calls this immediately
+/// after acquiring the socket to choose between HTTP/1.1 and HTTP/2
+/// (`alpn_protocol/1`).
+pub(crate) fn bif_negotiated_protocol_1_inner(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+    let sock = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    let alpn = sock
+        .with_value(|s| s.alpn_protocol())
+        .map_err(|_| badarg())?;
+    match alpn {
+        Some(bytes) => Ok(ok_tuple(Term(Repr::Binary(bytes)))),
+        None => Ok(error_tuple(Term::atom(
+            erly_symbols::Atom::from_utf8(b"protocol_not_negotiated").expect("static atom"),
+        ))),
+    }
+}
+
 /// Build the `{Address, Port}` 2-tuple OTP returns from `ssl:sockname/1`.
 /// `Address` is an IPv4 4-tuple or an IPv6 8-tuple of integer Terms.
 fn sockname_term(addr: SocketAddr) -> Term {

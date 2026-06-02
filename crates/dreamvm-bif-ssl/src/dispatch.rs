@@ -16,8 +16,9 @@ use erly_symbols::Atom;
 use crate::tls::{
     bif_accept_1_inner, bif_accept_2_inner, bif_close_1_inner, bif_controlling_process_2_inner,
     bif_getopts_2_inner, bif_handshake_1_inner, bif_handshake_2_inner, bif_listen_2_inner,
-    bif_peercert_1_inner, bif_recv_2_inner, bif_recv_3_inner, bif_send_2_inner,
-    bif_setopts_2_inner, bif_sockname_1_inner, bif_transport_accept_1_inner,
+    bif_negotiated_protocol_1_inner, bif_peercert_1_inner, bif_peername_1_inner, bif_recv_2_inner,
+    bif_recv_3_inner, bif_send_2_inner, bif_setopts_2_inner, bif_sockname_1_inner,
+    bif_transport_accept_1_inner,
 };
 
 // ---------------------------------------------------------------------------
@@ -66,6 +67,12 @@ const GETOPTS_COST: u32 = 5;
 
 /// `ssl:sockname/1` -- memory read off the resource state; minimal cost.
 const SOCKNAME_COST: u32 = 3;
+
+/// `ssl:peername/1` -- memory read off the resource state; minimal cost.
+const PEERNAME_COST: u32 = 3;
+
+/// `ssl:negotiated_protocol/1` -- memory read off the resource state.
+const NEGOTIATED_PROTOCOL_COST: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims
@@ -144,6 +151,16 @@ fn shim_getopts_2(args: &[Term]) -> Result<Term, Exception> {
 fn shim_sockname_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_sockname_1_inner(args[0].clone())
+}
+
+fn shim_peername_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_peername_1_inner(args[0].clone())
+}
+
+fn shim_negotiated_protocol_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_negotiated_protocol_1_inner(args[0].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -312,6 +329,30 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: SOCKNAME_COST,
         func: shim_sockname_1,
+    },
+    // ssl:peername/1 -- peer address + port of a connected TLS socket.
+    // Phase 6.3: Bandit's `DelegatingHandler:init/1` calls this immediately
+    // after acquiring the accepted socket; OTP's clause-based dispatch on
+    // `#sslsocket{}` records can never match DREAM's Resource-backed
+    // socket, so we shim it natively. See `tls::bif_peername_1_inner`.
+    BifEntry {
+        module: "ssl",
+        function: "peername",
+        arity: 1,
+        cost: PEERNAME_COST,
+        func: shim_peername_1,
+    },
+    // ssl:negotiated_protocol/1 -- the ALPN-negotiated application protocol.
+    // Phase 6.3: Bandit's `InitialHandler.handle_connection/2` calls this to
+    // choose between HTTP/1.1 and HTTP/2; OTP routes through ssl_gen_statem,
+    // which DREAM's Resource-backed socket has no equivalent of. See
+    // `tls::bif_negotiated_protocol_1_inner`.
+    BifEntry {
+        module: "ssl",
+        function: "negotiated_protocol",
+        arity: 1,
+        cost: NEGOTIATED_PROTOCOL_COST,
+        func: shim_negotiated_protocol_1,
     },
 ];
 

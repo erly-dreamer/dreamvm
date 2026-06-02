@@ -221,6 +221,12 @@ pub struct TlsSocketState {
     peer_addr: SocketAddr,
     /// Local address, captured at construction.
     local_addr: SocketAddr,
+    /// ALPN-negotiated application protocol bytes (e.g. `b"http/1.1"`,
+    /// `b"h2"`), captured from the rustls handshake state at
+    /// post-handshake construction. `None` when the peer did not present
+    /// an ALPN list or no protocol was negotiated. Read by
+    /// `ssl:negotiated_protocol/1`.
+    alpn_protocol: Option<Vec<u8>>,
     /// The controlling process pid (target of active-mode `{ssl, _, _}`
     /// messages). `None` until assigned; `controlling_process/2` sets it.
     /// A `std::sync::Mutex` so it is readable/writable synchronously from
@@ -254,6 +260,14 @@ impl TlsSocketState {
             .0
             .local_addr()
             .expect("TcpStream::local_addr must succeed on a connected socket");
+        // Capture the ALPN-negotiated protocol bytes from the rustls
+        // handshake state before splitting the stream (split halves do
+        // not expose the rustls connection metadata).
+        let alpn_protocol = stream
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(|bytes| bytes.to_vec());
         let (read_half, write_half) = tokio::io::split(stream);
         Self {
             inner: TlsSocketInner {
@@ -264,6 +278,7 @@ impl TlsSocketState {
             },
             peer_addr,
             local_addr,
+            alpn_protocol,
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
         }
@@ -277,6 +292,11 @@ impl TlsSocketState {
     /// Return the local address this socket is bound to.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Return the ALPN-negotiated protocol bytes, if any.
+    pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.alpn_protocol.clone()
     }
 
     /// Clone the inner socket handles for async driving outside a `with_value`
