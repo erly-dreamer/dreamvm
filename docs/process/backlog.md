@@ -95,32 +95,6 @@ scope-doc updates.
   installed at daemon/test startup. Phase 4 follow-up test
   `phase4_user_handler_fires_on_log_call` green.
 
-- **`maps:fold/3` HO intercept removal exposes a different
-  failure mode -- NOT the throw-out-of-fold hypothesis.** The
-  prior session's hypothesis (throw-out-of-fold through
-  `supervisor:find_child_by_pid/2` was the wedge) was tested with
-  the standalone fixture at
-  `crates/dreamvm-test-fixtures/sources/maps_fold_throw_probe.erl`
-  + integration test at `crates/dreamvm/tests/maps_fold_throw_probe.rs`.
-  With maps.beam preloaded and the intercept DROPPED, the probe
-  returns `{found, b, 2}` correctly. **Throw-out-of-fold works.**
-  The supervisor regression with the intercept dropped now
-  presents as:
-  `Exit { value: { {undef, [{gen_server, terminate, 9, []},
-   {proc_lib, init_p_do_apply, 3, []}]},
-   {gen_server, call, [Pid, which_children, infinity]} }}`
-  -- a `gen_server:terminate/9` undef on the termination path. The
-  `terminate/9` clause exists in `lib/stdlib/src/gen_server.erl`
-  but is NOT exported. Some path is calling it externally
-  (`Module:Fun`) rather than internally. The intercept was masking
-  this. The wedge is in the gen_server termination / proc_lib
-  trampoline interaction with the maps.beam fold path, not the
-  throw mechanism. **Next step:** trace how `gen_server:terminate`
-  is reached (a hot reload? an autoload after the fold? a different
-  gen_server.beam between intercept-on and intercept-off?). Could
-  be a real bug or a fixture mismatch. **Keep the intercept until
-  this is diagnosed** -- the new failure mode is more specific and
-  may yield a real fix.
 
 ## Performance gaps (wait for profile / Z4 budget miss)
 
@@ -235,15 +209,6 @@ a cold pickup sees them.
   unwinding from JIT-compiled code back into JIT-compiled code,
   so the same data-loss class doesn't apply -- but if the JIT ever
   grows that path, the watermark contract needs porting.
-
-- **`maps:fold/3` wedge -- root cause uninvestigated.** The
-  profile finding above (5000-yield retry still times out) ruled
-  out reduction budget. The throw-out-of-fold pattern in
-  `supervisor:find_child_by_pid/2` is the suspected wedge but is
-  unconfirmed. A small standalone fixture
-  (`maps:fold(Fun, Acc, Map) catch throw:R -> R`) compiled and
-  run against the intercept-dropped path would either reproduce
-  or rule out the throw hypothesis quickly.
 
 ## v0.5 milestone prep (Phase 6 / Phase 7 scheduled work)
 

@@ -31,8 +31,8 @@ use crate::construction::{
 };
 use crate::erts_internal::bif_map_next_inner;
 use crate::higher_order::{
-    maps_filter_ho, maps_filtermap_ho, maps_fold_ho, maps_foreach_ho, maps_map_ho,
-    maps_update_with_3_ho, maps_update_with_4_ho,
+    maps_filter_ho, maps_filtermap_ho, maps_foreach_ho, maps_map_ho, maps_update_with_3_ho,
+    maps_update_with_4_ho,
 };
 use crate::iteration::{maps_keys_inner, maps_values_inner};
 
@@ -297,11 +297,11 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     // --- erts_internal iterator protocol ---
     // Backs maps.beam's iterator/next/to_list and the user-module body of
-    // maps:fold/3. With this BIF in place, the maps:fold/3 HO intercept
-    // can be dropped so the user-module iterator path runs (its
-    // Fun(K, V, Acc) goes through the regular CallFun dispatch path
-    // rather than apply_fun, so funs that park on a receive no longer
-    // trip apply_fun_interp_fault).
+    // maps:fold/3. The maps:fold/3 HO intercept is DROPPED (see
+    // HO_BIF_REGISTRY below) -- the user-module body runs via this
+    // primitive, its Fun(K, V, Acc) calls go through the regular CallFun
+    // dispatch path (not apply_fun), so funs that park on a receive no
+    // longer trip apply_fun_interp_fault.
     BifEntry {
         module: "erts_internal",
         function: "map_next",
@@ -414,13 +414,13 @@ pub struct HoBifEntry {
 
 /// Higher-order `maps:*` BIF registry (v0.4 A4).
 ///
-/// 5 BIFs: `map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2`,
-/// plus `update_with/{3,4}`. `erts_internal:map_next/3` is now native
-/// (see [`crate::erts_internal`]) so a future commit can drop the
-/// `fold/3` intercept to let `maps.beam`'s user-module iterator
-/// protocol win -- but the c4/g1d supervisor fixtures regress at the
-/// reduction-budget layer when the intercept is removed today, so the
-/// drop is deferred until that path is profiled.
+/// 4 BIFs: `map/2`, `filter/2`, `foreach/2`, `filtermap/2`, plus
+/// `update_with/{3,4}`. `fold/3` was dropped from this set: the
+/// user-module body in `maps.beam` runs through
+/// `erts_internal:map_next/3` (native primitive) and its
+/// `Fun(K, V, Acc)` calls go via the regular `CallFun` dispatch path
+/// (not `apply_fun`). The other four HO intercepts remain bound to
+/// `apply_fun` and are blocked on the trap+resume substrate.
 pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
     HoBifEntry {
         module: "maps",
@@ -432,12 +432,6 @@ pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
         module: "maps",
         function: "filter",
         arity: 2,
-        cost: 3,
-    },
-    HoBifEntry {
-        module: "maps",
-        function: "fold",
-        arity: 3,
         cost: 3,
     },
     HoBifEntry {
@@ -532,7 +526,8 @@ impl HoBifTable {
         match (entry.function, entry.arity) {
             ("map", 2) => maps_map_ho(process, ctx, args),
             ("filter", 2) => maps_filter_ho(process, ctx, args),
-            ("fold", 3) => maps_fold_ho(process, ctx, args),
+            // fold/3: intercept dropped, runs through maps.beam's
+            // user-module body via erts_internal:map_next/3.
             ("foreach", 2) => maps_foreach_ho(process, ctx, args),
             ("filtermap", 2) => maps_filtermap_ho(process, ctx, args),
             ("update_with", 3) => maps_update_with_3_ho(process, ctx, args),

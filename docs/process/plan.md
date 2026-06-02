@@ -183,12 +183,15 @@ removal blocked on `apply_fun` trap+resume substrate).
 issues were surfaced after option (a); seven landed as commits, one
 documented as accepted-for-now:
 
-- **`maps:fold/3` wedge root cause investigated.** Probe at
-  `crates/dreamvm/tests/maps_fold_throw_probe.rs` proves throw-out-
-  of-fold WORKS with the intercept dropped. The supervisor
-  regression is a different failure mode -- a `gen_server:terminate/9`
-  undef on the termination path that the intercept was masking.
-  Documented; intercept stays until the wedge is traced.
+- **`maps:fold/3` HO intercept DROPPED.** Final diagnosis: the
+  prior "supervisor wedge" was simply that `maps.beam` wasn't
+  preloaded in `build_supervisor_vm` (the gen_server test fixture),
+  so the autoload fallback after the intercept drop tripped on the
+  missing code path. Once preloaded, the `gen_server:terminate/9`
+  undef cascade disappears and the c4/g1d supervisor tests pass.
+  `maps_fold_ho` is gone from `dreamvm-bif-maps::higher_order`;
+  user funs that park on a receive inside `maps:fold/3` no longer
+  trip `apply_fun_interp_fault`. BEAM-compat win.
 - **`undef` synthetic-frame args list at all raise sites.** Logger
   work fixed 4 of 15; the remaining 5 chain-bypassing sites
   (10 were already correct) now carry the args list too.
@@ -240,23 +243,12 @@ Surface when a phase reaches them. Full detail in `backlog.md`
 
 - `apply_fun` cannot park on closure-side receive (HO BIFs trap
   on `WaitingForTimeout` / `WaitingForMessage`). Substrate fix
-  also unblocks the telemetry intercept removal and the maps:fold/3
-  intercept removal.
+  unblocks the telemetry intercept removal AND the four remaining
+  `maps:*` HO intercepts (`map/2`, `filter/2`, `foreach/2`,
+  `filtermap/2`).
 - `bs_get_integer2` Unaligned deferral on sub-byte boundaries.
 - `telemetry:*` no-op intercepts -- Phoenix handlers silently never
   fire. Blocked on `apply_fun` trap+resume.
-- `maps:fold/3` user-module bypass -- intercept stays in place
-  until a `gen_server:terminate/9` undef on the termination path
-  is diagnosed (the wedge the intercept masks; see backlog for
-  the latest finding -- NOT the throw-out-of-fold hypothesis).
-- `gen_server:terminate/9` external call on the termination path
-  -- surfaced by the maps:fold probe (`crates/dreamvm/tests/
-  maps_fold_throw_probe.rs`). `terminate/9` exists in
-  `lib/stdlib/src/gen_server.erl` but is NOT exported, so some
-  path is calling it via `Module:Fun(...)` (external) rather than
-  locally. Trace where the external call shape comes from
-  (autoload-after-fold? hot reload? a wrong dispatch decision?)
-  to either fix the call site or surface a real OTP-compat gap.
 
 Phase 7 prep (no blocker, just sequencing): cold-start benchmark
 harness for Z4, perf workload definition.

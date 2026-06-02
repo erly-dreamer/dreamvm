@@ -101,37 +101,17 @@ pub fn maps_filter_ho<P: BifProcess + ?Sized>(
 }
 
 // ---------------------------------------------------------------------------
-// maps:fold/3
+// maps:fold/3 -- intercept dropped (BEAM-compat win).
 // ---------------------------------------------------------------------------
-
-/// `maps:fold/3` -- fold over the map's associations.
-///
-/// OTP: `lib/stdlib/src/maps.erl` line 881:
-/// `fold(Fun, Init, Map) when is_map(Map), is_function(Fun, 3) -> fold_1(...)`.
-/// The fun is called as `Fun(Key, Value, AccIn)` and must return `AccOut`.
-/// Returns the final accumulator.
-/// Raises `error:{badmap, Map}` if `Map` is not a map.
-/// Propagates exceptions raised by `Fun`.
-pub fn maps_fold_ho<P: BifProcess + ?Sized>(
-    process: &mut P,
-    mut ctx: Option<&mut P::Ctx<'_>>,
-    args: &[Term],
-) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    let fun_term = &args[0];
-    let mut acc = args[1].clone();
-    let map = &args[2];
-    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    for (k, v) in pairs {
-        process.charge_reductions(1);
-        acc = process.apply_fun(
-            fun_term,
-            &[k.clone(), v.clone(), acc],
-            reborrow_ctx(&mut ctx),
-        )?;
-    }
-    Ok(acc)
-}
+//
+// The native HO intercept was apply_fun-bound: a Fun that parked on a
+// receive inside the fold tripped apply_fun_interp_fault. Dropping it
+// lets maps.beam's user-module body run via erts_internal:map_next/3
+// (native primitive). The Fun(K, V, Acc) call there goes through the
+// regular CallFun dispatch path, which handles park-and-resume the same
+// as any other call site -- no apply_fun barrier. The remaining maps:*
+// HO BIFs (map/2, filter/2, foreach/2, filtermap/2) are still
+// apply_fun-bound and blocked on the trap+resume substrate.
 
 // ---------------------------------------------------------------------------
 // maps:foreach/2
@@ -460,16 +440,11 @@ mod tests {
         assert_eq!(result, make_map(vec![]));
     }
 
-    #[test]
-    fn maps_fold_sums_values() {
-        // maps:fold(fun(_, V, Acc) -> Acc + V end, 0, #{a => 1, b => 2}) = 3
-        let mut proc = StubProcess;
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
-        let result = maps_fold_ho(&mut proc, None, &[int(4), int(0), input]).unwrap();
-        assert_eq!(result, int(3));
-    }
+    // maps_fold_sums_values: removed -- the native maps:fold/3 HO intercept
+    // was dropped. The user-module body runs through
+    // erts_internal:map_next/3 (covered by erts_internal::tests), so the
+    // pure-fold accumulator path is exercised via the .beam fixture path,
+    // not a constructed-input unit test on a deleted function.
 
     #[test]
     fn maps_foreach_returns_ok() {

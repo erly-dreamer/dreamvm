@@ -1,25 +1,26 @@
-//! Probe for the maps:fold/3 intercept-drop wedge.
+//! Regression test for the maps:fold/3 user-module body + throw unwinding.
 //!
 //! supervisor:find_child_by_pid/2 uses a throw-out-of-fold pattern:
 //!   try maps:fold(Fun, error, Db)
 //!   catch throw:Child -> {ok, Child}
 //!   end
+//! and the supervisor's restart machinery depends on it returning correctly.
 //!
-//! Dropping the maps:fold/3 HO intercept regresses the c4/g1d supervisor
-//! tests with `restart_timeout`. The throw-out-of-fold pattern is the
-//! suspected wedge. This test isolates the pattern at the fold level
-//! with no gen_server / supervisor / autoload around it.
+//! The maps:fold/3 HO intercept was dropped in this session (BEAM-compat
+//! win: funs that park on receive inside the fold no longer trip
+//! apply_fun_interp_fault). This test pins the user-module body path:
+//! preload `maps.beam`, call a probe that does a throw-out-of-fold, assert
+//! the throw propagates correctly via the regular CallFun dispatch path
+//! (not apply_fun).
 //!
-//! With the intercept IN PLACE (today's posture): the test runs against
-//! the apply_fun-bound HO BIF. The throw unwinds via the apply_fun
-//! return path. We assert {found, b, 2}.
-//!
-//! Reproducing the wedge: drop the `("fold", 3)` arm from
-//! `crates/dreamvm-bif-maps::HoBifTable::dispatch` (and the matching
-//! HO_BIF_REGISTRY entry), rerun this test. If it returns {found, b, 2}
-//! the wedge is NOT the throw-out-of-fold pattern (look at the
-//! supervisor's broader restart machinery -- crash_report, error
-//! propagation, etc). If it times out / wedges, the throw IS the issue.
+//! Historical context (see the original commit-message body): the prior
+//! session hypothesised that the throw-out-of-fold pattern itself was the
+//! supervisor wedge, blocking intercept removal. This probe (added to
+//! disprove that hypothesis) showed the throw works correctly; the real
+//! cause was that `maps.beam` wasn't preloaded in the supervisor test
+//! fixture's gen_server VM setup, so the autoload fallback after the
+//! intercept drop tripped on the missing code path. Fixed by preloading
+//! `otp/maps.beam` in `build_supervisor_vm`.
 
 use dreamvm::Vm;
 use dreamvm_term::Repr;
@@ -27,9 +28,10 @@ use dreamvm_term::Repr;
 #[test]
 fn maps_fold_with_throwing_fun_returns_thrown_term() {
     let mut vm = Vm::new();
-    // Preload maps.beam from the pinned OTP fixture set so the user-module
-    // body of maps:fold/3 is dispatchable. Without the HO intercept the
-    // call goes to autoload, which fails in a code-path-free Vm.
+    // maps:fold/3 has no HO intercept any more; its body lives in
+    // maps.beam, which runs against the native erts_internal:map_next/3
+    // primitive. Preload the OTP module here so a code-path-free Vm
+    // can still dispatch the call.
     vm.load_bytes(
         dreamvm_test_fixtures::otp_fixture_bytes("maps").expect("otp/maps fixture present"),
     )
