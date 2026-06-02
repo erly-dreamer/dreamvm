@@ -219,14 +219,14 @@ their phase opens.
 
 ### Phase 6 prep
 
-- **Phase 6.0 -- daemon-boot of the Phoenix app.** Each `dreamvm-
-  cli daemon` must boot the acceptance app at startup (today the
-  daemon only stands up cluster substrate). Phase 5's
-  `phase5_phoenix_boot.rs` proves the in-process path; Phase 6.0
-  wires it into the daemon. CLI grows an auto-start declaration
-  (`dream.toml` key or `--start` flag); daemon runs the boot
-  script at startup before entering the cluster run loop. G1a
-  gains an "expect endpoint listens" assertion.
+- **Phase 6.1 -- G1a endpoint-listens assertion + Phoenix Bandit
+  bind.** Phase 6.0 daemon auto-start landed; the daemon boots the
+  acceptance app via `--start dream_acceptance` /
+  `[boot] start_apps`. Phase 6.1 binds Phoenix's Bandit HTTPS
+  endpoint on the per-node port and extends G1a with an "expect
+  endpoint listens" assertion so the acceptance harness verifies
+  the daemon is actually serving HTTPS after boot (not just app
+  booted). Separate step from the app boot tree.
 
 - **G1b live-endpoint assertions.** Four `#[ignore]`-d tests in
   `crates/dreamvm-acceptance/tests/cluster.rs` flip one at a
