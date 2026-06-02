@@ -125,146 +125,67 @@ dropped one by one as the live-endpoint surface comes online.
 
 ## Up next
 
-**Phase 6.0 -- daemon-boot of the Phoenix app.** Before the four G1b
-endpoint assertions can drop their `#[ignore]`, each `dreamvm-cli
-daemon` must boot the acceptance app at startup (today the daemon
-only stands up the cluster substrate -- EPMD + node + TLS mesh -- and
-does NOT run `application:ensure_all_started(dream_acceptance)`).
-Phase 5's `phase5_phoenix_boot.rs` proves the in-process boot path
-works; Phase 6.0 wires the same path into the daemon. Concretely:
-the CLI grows a way to declare an "auto-start app" (probably a
-`dream.toml` key or a `--start` flag), and the daemon runs the Phase
-5-style boot script at startup before entering the cluster run loop.
-Cross-checked by adding an "expect endpoint listens" assertion to
-G1a (no #[ignore]) that connects to the per-node HTTPS port.
+**BEAM-compat bug push.** Per the session's backlog re-classification,
+~14 bounded BEAM-compat bugs (`init:get_argument/1`, `rand:seed/2`,
+`rand:uniform/1`, `nodes/2` InfoMap, `spawn_opt(F)` fun_arity,
+`process_info`/`link`/`monitor`/`unlink`/`exit` Exiting gating,
+`io:setopts` storage, `math:erf`/`erfc`, the `float_to_binary`
+family, `binary_to_integer/1`, error_logger autoload investigation)
+are real divergences that real OTP code observes. Each is a
+single-chunk fix with no substrate prerequisite. Push through them
+before opening Phase 6.0 -- they would surface as G1b assertion
+failures otherwise.
 
-After that lands, the four G1b probes follow the same empirical-loop
-shape as Phase 5 -- one assertion at a time, dropping `#[ignore]` as
-the surface comes online. Expect substrate gaps in: bandit transport
-setup + acceptor pool, websock_adapter upgrade path,
-Phoenix.PubSub.PG2 broadcast over `:pg`, and the cross-node session-
-token handoff. The Phase 5 band-aids (telemetry intercepts,
-re:import never-match) may surface as real correctness issues once a
-live client connects (the Elixir.Float intercepts were dropped this
-session along with the math:* substrate landing -- the loaded body
-wins precedence correctness now).
+**Then Phase 6.0 -- daemon-boot of the Phoenix app.** Each
+`dreamvm-cli daemon` must boot the acceptance app at startup (today
+the daemon only stands up cluster substrate). Phase 5's
+`phase5_phoenix_boot.rs` proves the in-process path; Phase 6.0
+wires it into the daemon (CLI grows an auto-start declaration --
+`dream.toml` key or `--start` flag -- and runs the Phase 5-style
+boot script before entering the cluster run loop). G1a gains an
+"expect endpoint listens" assertion.
+
+After that lands, the four G1b probes follow the Phase 5 shape --
+one assertion at a time, dropping `#[ignore]` as the substrate
+work for telemetry / re:import / logger:macro_log / apply_fun park
+/ raise_exception watermark lands per backlog *substantial
+substrate*.
 
 ## Last completed
 
-**Phase 5 follow-up quality sweep: math:* + BIF gap batch + audit
-self-review.** Session landed several substrate chunks plus a
-second-wave self-audit that caught real bugs in the just-shipped
-code.
+**Backlog re-classification + math:* substrate + bif-gap-sweep
+batch.** Session combined three landings with a hard look at the
+backlog framing.
 
-- **`math:*` BIF surface** (commits `abbecde` + review-fix `524191a`).
-  All 22 non-erf math BIFs land in new `dreamvm-bif-erlang::math_mod`:
-  trig + hyperbolic + exp/log family + pow/sqrt + ceil/floor/fmod.
-  Elixir.Float `{ceil,floor,round}/{1,2}` intercepts dropped (real
-  body wins now bs_get_float2 lowers + math:* substrate exists).
+- **Backlog rewrite.** Re-read `docs/stewardship/scope-and-completeness.
+  md`; many "wait for trigger" entries were BEAM-compat bugs hiding
+  behind "no internal consumer" -- an explicit anti-pattern per the
+  doc. Re-classified: real bugs (bounded + substantial substrate),
+  performance gaps (legit wait-for-profile), engineering blockers
+  (legit), milestone prep (scheduled, not deferred). Deleted ~17
+  DONE-in-place entries (git log is the canonical history).
+- **`math:*` substrate** (commits `abbecde` + `524191a`). 22 of
+  math.erl's 24 NIF entries land natively in
+  `dreamvm-bif-erlang::math_mod`. Elixir.Float ceil/floor/round
+  intercepts dropped -- the loaded body wins precedence correctness.
   Review-fix: BigInt overflow now raises `badarith` *before* the
-  math function runs, mirroring OTP's `big_to_double` returning -1
-  (the original chunk silently returned finite values for
-  `math:tanh(2^2000)` etc.). `math:erf/1` + `erfc/1` deliberately
-  unregistered -- A&S 7.1.26 collapses to 0.0 in the erfc tail;
-  re-land with Chebyshev-rational (Cody 1969) when a consumer
-  surfaces.
-- **bif-gap-sweep batch** (commit `6813438`). 138 erlang:* MFA gaps
-  surfaced; top-cliff four landed: `list_to_binary/1` (121 OTP
-  callers), `iolist_size/1` (45 callers; new `count_iolist` helper),
-  `binary_to_list/1` (116 callers), `is_process_alive/1` (21
-  callers).
-- **Self-audit fixes** (commits `a400898` + `80755fe`). Caught two
-  real bugs in the bif-gap-sweep chunk before they could surface
-  downstream: (1) `is_process_alive/1` returned `true` for Exiting
-  processes; OTP traps to sync with exit and reports `false` for
-  the observer. Now gates on an explicit "alive" state list. (2)
-  `iolist_size/1` cast `u64 -> i64` could wrap to negative for
-  pathological inputs; now uses `bigint_or_int`. Also made
-  `collect_iolist` / `count_iolist` iterative on the cons spine
-  (a flat 100k-element list would previously have overflowed the
-  Rust stack). Discovered that `Repr::Cons`'s auto-derived `Drop`
-  has the same recursive-spine problem (drops 100k cells via 100k
-  stack frames -- documented in *Known bugs (latent)*; real fix
-  is a manual `Drop` in `dreamvm-term`).
-- **macro_log option-(a) spike** (commit `1c52e2f`). Tried dropping
-  the logger:macro_log/{3,4,5} intercepts so the loaded body runs
-  the handler chain. Broke two supervisor restart tests:
-  `proc_lib:crash_report` reaches `error_logger:limit_term/1`
-  which surfaces as undef with an empty stack. Reverted; the
-  backlog now records that (a) needs the proc_lib + error_logger
-  substrate first AND a fix for the autoload-of-error_logger
-  failure the spike exposed.
-- **`prim_file:set_cwd/1` body coverage** (commit `8b09276`). Two
-  state-free tests cover the io-error -> posix mapping and the
-  badarg-for-non-path-input guard.
-- **External-fun autoload audit closed.** All sites that resolve an
-  external fun try autoload before declaring badfun. Documented.
-- **gc_bif3 arity assert** verified in place (lib.rs:7486).
-
-**Phase 5 iter 8 -- `bs_get_integer2` opcode + Phase 5 DoD reached**
-(commit `50fef75`). New `Instruction::BsGetInteger2` IR variant +
-the `bs_get_integer2` (genop 117) lowering arm + opcode helper
-wrapping `BinaryMatchContext::get_integer`. Unblocks `Elixir.URI.
-beam`'s scheme parsing; the `phase5_phoenix_boot.rs` probe
-returned `{ok, [...]}` from
-`application:ensure_all_started(dream_acceptance)` and joined the
-regular preflight gate (`#[ignore]` dropped).
-
-**Phase 5 iters 3-6 -- four cohesive landings that took the probe from
-"undef on `Plug.Upload:child_spec/1`" to "undef in
-`Phoenix.PubSub.PG2`'s partition-supervisor init."** Four commits in
-one session:
-
-- **iter 3** (`8c8a334`): `bs_create_bin` alloc operand accepts
-  `AllocList` (Plug.Upload.beam emits `{alloc,[{words,1},{floats,0},
-  {funs,1}]}`; new `require_u_or_alloc_words` helper unifies the
-  decode with `test_heap`'s already-existing alloc-list path).
-  `application_controller:find_missing_dependency` excludes
-  `opt_apps` from the must-be-running check
-  (websock_adapter listed `plug_cowboy` as optional alongside
-  bandit; OTP's `application_controller.erl:1461` filter).
-- **iter 4** (`242fec8`): `binary:compile_pattern/1` native BIF
-  returns OTP's `{cp, [Bin,...]}` envelope; `extract_patterns`
-  recognises the wrapper alongside the raw-bin / cons forms. Phoenix.
-  Logger.compile_filter calls it twice.
-- **iter 5** (`406f072`): `raise_exception` RESIZES `y_stack` to the
-  catch frame's recorded depth (pads with NIL when expanding)
-  instead of truncate-only. When an INNER catch fires and its
-  handler shrinks y_stack below an OUTER catch's recorded depth
-  (gen_server:call's catch re-raising via exit/1 after deallocate
-  vs master_init's outer catch at depth 6), the outer handler's
-  Y-register writes used to trip `RegisterOutOfBounds` and panic
-  the VM; now they land on NIL and the handler forms a meaningful
-  error term. Pre-catch Y contents that were physically dropped
-  are gone (a logical-size refactor to fully match OTP's
-  E-pointer model is in `backlog.md`). Same commit upgraded the
-  interpreter-fault panic to print
-  `ip / dispatch_module / entry_module / y_stack_len /
-  call_depth / opcode`, no longer reading stale `dispatch_module`
-  (Dispatcher::run now stamps `process.dispatch_module = cur_module`
-  before returning any non-Wait Err so the panic site sees the live
-  module).
-- **iter 6** (`3780d05`): two band-aids around the apply_fun-cannot-
-  park substrate gap. `telemetry:{attach,attach_many,detach,
-  execute/{2,3},list_handlers}` as no-op native BIFs (the handler
-  chain isn't consumed at v0.5 -- DREAM's tracing backend collects
-  events directly, same precedent as `logger:macro_log`). `Elixir.
-  Float:{ceil,floor,round}/{1,2}` as native intercepts because
-  `Elixir.Float.beam` uses opcode 118 (`bs_get_float2`) and can't
-  IR-lower. The telemetry intercepts take the probe past
-  `Phoenix.Logger.install/0`; the Elixir.Float intercepts take it
-  past `Phoenix.PubSub.Supervisor:init/1`'s partition-count math.
-
-**Phase 5 iter 1 + 2 -- probe + binary BIFs (binary:* + dt_* +
-unicode bin + binary first/last/at + +/1).** Probe at
-`phase5_phoenix_boot.rs` mirrors phase4's shape, drives
-`application:ensure_all_started(dream_acceptance)` through the
-transitive dep tree, `#[ignore]`-d. New `crates/dreamvm-bif-erlang/src/
-binary_mod.rs` adds native `binary:{split, match, matches, copy, part,
-bin_to_list}` plus `binary:{first,last,at,longest_common_prefix}`,
-the dt_* / unicode bin / `+/1` BIFs. Multi-pattern scan is naive
-`windows().position()`; fine for short patterns, can switch to
-Aho-Corasick when a perf consumer surfaces.
+  math function runs (`math:tanh(2^2000)` now matches OTP).
+  `math:erf/1` + `erfc/1` un-registered pending Chebyshev-rational
+  impl (queued in backlog *bounded BEAM-compat bugs*).
+- **bif-gap-sweep batch** (commit `6813438`). Top-cliff four:
+  `list_to_binary/1`, `iolist_size/1` (new `count_iolist` helper),
+  `binary_to_list/1`, `is_process_alive/1`.
+- **Self-audit fixes** (commits `a400898` + `80755fe`).
+  `is_process_alive/1` Exiting semantics, `iolist_size/1` overflow,
+  iolist walker spine iterative. Discovered `Repr::Cons`'s
+  recursive auto-derived `Drop` (queued in backlog *substantial
+  substrate*).
+- **macro_log option-(a) spike** (commit `1c52e2f`, reverted).
+  Surfaced `error_logger:limit_term/1` autoload failure (queued in
+  backlog *bounded*).
+- **`prim_file:set_cwd/1` body coverage** (commit `8b09276`).
+- **External-fun autoload audit closed.** All sites that resolve
+  external funs try autoload before badfun.
 
 ## Scope decisions (v0.5, carried)
 
@@ -283,56 +204,27 @@ Aho-Corasick when a perf consumer surfaces.
   cross-node reload is `code:load_file`-style (`relup` / `appup` /
   `release` off the critical path).
 
-## Known landmines (per-phase, surface when the loop reaches them)
+## Known landmines
 
-These are documented bugs and gaps whose trigger is a specific phase.
-A fresh agent should expect them when the named phase opens; full
-detail in `backlog.md`.
+Surface when a phase reaches them. Full detail in `backlog.md`
+*BEAM-compat bugs (substantial substrate)*:
 
-- **Phase 4 -- `logger:macro_log` short-circuits the OTP handler
-  chain.** DREAM's BIF wins precedence and emits to its tracing
-  backend before the configured `:logger_std_h` / Phoenix handler
-  runs. Invisible at iter 12 (when the simple bridge was the only
-  handler); fires the moment `:logger` installs a real handler at
-  Phase 4. See `backlog.md` *Known bugs (latent)* for the fix
-  options.
-- **Phase 5 -- `apply_fun` cannot park on closure-side receive.**
-  HO BIFs (`lists:foldl/3`, `maps:fold/3`, `ets:foldl/3`, plus any
-  other intercept that calls `BifProcess::apply_fun`) run the user
-  fun via a recursive `dispatch_loop` on the Rust stack. When the
-  closure body hits a `WaitingForTimeout` / `WaitingForMessage`
-  (e.g. a `gen_server:call` with finite timeout), the inner loop
-  cannot park; `apply_fun_inner` converts it to an
-  `apply_fun_interp_fault` error. Phoenix.Logger.install/0 surfaced
-  this through a `for/maps:fold` over telemetry handlers. **Worked
-  around at iter 6** via native `telemetry:*` + `Elixir.Float:*`
-  no-op intercepts that bypass the gen_server:call site; the
-  underlying gap is now a v0.6+ substrate item (HO-BIF trap+resume
-  around apply_fun + per-BIF iteration state save). Every Phase 5+
-  surface that hits the same pattern needs either a similar band-
-  aid or the structural fix.
-- **Phase 5 -- `raise_exception` y_stack expand pads with NIL on
-  shrink-then-cross-catch.** OTP's E-pointer model preserves Y-slot
-  contents across intermediate-catch shrinkage; DREAM's Vec model
-  loses the data when an inner catch's handler deallocates below an
-  outer catch's recorded depth. The iter-5 defensive fix RESIZES
-  (rather than only truncating) the y_stack to the outer catch's
-  depth so the handler's Y-register indices are in range, but the
-  expanded slots are NIL -- handlers that read pre-catch Y values
-  on the cross-catch-and-shrink path see NIL instead of the
-  original value. Acceptable for catch-all `Other -> exit(...)`
-  clauses (the master_init case that surfaced this); fundamental
-  fix is a logical-size y_stack refactor (Vec-backed buffer with a
-  separate `y_top` watermark; deallocate moves the watermark and
-  preserves the data). See `backlog.md` *Known bugs (latent)*.
-- **Phase 5 -- `spawn_opt(F, O)` with non-zero `fun_arity`** raises
-  `badarg` synchronously instead of the OTP spawn-then-child-crash
-  shape. Not exercised by current boot path; could surface in
-  Phoenix's worker patterns.
-- **Phase 7 -- cold-start <100ms target has no benchmark harness
-  yet.** Z4 cannot gate the tag until one exists in
-  `crates/dreamvm-acceptance` (or a sibling). See `backlog.md`
-  *Phase 7 readiness*.
+- `apply_fun` cannot park on closure-side receive (HO BIFs trap
+  on `WaitingForTimeout` / `WaitingForMessage`).
+- `raise_exception` y_stack data-lossy across cross-catch shrink.
+- `bs_get_integer2` Unaligned deferral on sub-byte boundaries.
+- `Term::Repr::Cons` recursive auto-derived `Drop` -- ~50k-element
+  list crashes the VM on cleanup.
+- `telemetry:*` no-op intercepts -- Phoenix handlers silently never
+  fire.
+- `logger:macro_log` short-circuit -- Phoenix's `LoggerJSON` /
+  `:logger_std_h` silently never fire.
+- `re:import/1` returns a never-matching `mp()` -- Elixir regex
+  literals fail to match.
+- `maps:fold/3` user-module bypass -- map iterator protocol missing.
+
+Phase 7 prep (no blocker, just sequencing): cold-start benchmark
+harness for Z4, perf workload definition.
 
 ## Task-list reconciliation (the #1-72 map)
 
