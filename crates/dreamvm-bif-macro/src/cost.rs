@@ -48,6 +48,11 @@ pub(crate) enum CostExpr {
     Mul(Box<CostExpr>, Box<CostExpr>),
     /// `left / right` (integer division; result is 0 if divisor is 0 -- "free BIF").
     Div(Box<CostExpr>, Box<CostExpr>),
+    /// A const path (e.g. `SOME_FAMILY_COST`). Lowered verbatim into the
+    /// generated cost fn body, so it must resolve to a `u32` const in scope.
+    /// Lets BIF authors share one `const X: u32 = N` across a BIF family
+    /// rather than repeat the literal at every #[bif(...)] site.
+    Path(syn::Path),
 }
 
 impl CostExpr {
@@ -147,6 +152,7 @@ impl CostExpr {
                     }
                 })
             }
+            CostExpr::Path(path) => Ok(quote! { #path }),
         }
     }
 }

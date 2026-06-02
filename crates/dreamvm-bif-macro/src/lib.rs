@@ -303,6 +303,18 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                     }
                 }
             }
+            // Special path-valued case: `cost = SOME_CONST` (a const ident
+            // rather than a literal). Let authors share a `const X: u32 = N`
+            // across BIFs of the same family rather than copy the literal.
+            // Only `cost` accepts a path; the other keys are fixed-shape
+            // (string / int / bool literals) and stay strict.
+            Meta::NameValue(MetaNameValue {
+                path,
+                value: Expr::Path(expr_path),
+                ..
+            }) if path.get_ident().map(|i| i == "cost").unwrap_or(false) => {
+                cost = Some(CostExpr::Path(expr_path.path.clone()));
+            }
             other => {
                 return Err(syn::Error::new_spanned(
                     other,

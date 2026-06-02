@@ -613,7 +613,7 @@ const SPAWN_OPT4_COST: u32 = 5;
     module = "erlang",
     name = "spawn_opt",
     arity = 4,
-    cost = 5,
+    cost = SPAWN_OPT4_COST,
     wants_process = true
 )]
 fn bif_spawn_opt_4(
@@ -770,7 +770,7 @@ const SPAWN_OPT2_COST: u32 = 5;
     module = "erlang",
     name = "spawn_opt",
     arity = 2,
-    cost = 5,
+    cost = SPAWN_OPT2_COST,
     wants_process = true
 )]
 fn bif_spawn_opt_2(
@@ -909,7 +909,7 @@ const SPAWN_MONITOR_1_COST: u32 = 5;
     module = "erlang",
     name = "spawn_monitor",
     arity = 1,
-    cost = 5,
+    cost = SPAWN_MONITOR_1_COST,
     wants_process = true
 )]
 fn bif_spawn_monitor_1(
@@ -964,7 +964,7 @@ pub const IS_PROCESS_ALIVE_COST: u32 = 1;
     module = "erlang",
     name = "is_process_alive",
     arity = 1,
-    cost = 1,
+    cost = IS_PROCESS_ALIVE_COST,
     wants_process = true
 )]
 fn bif_is_process_alive(

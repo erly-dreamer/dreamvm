@@ -106,6 +106,19 @@ impl EpmdGuard {
                 break;
             }
             if Instant::now() >= deadline {
+                // The daemonised child may have *bound* the port but is not
+                // yet accepting; if we drop here without `-kill`, the daemon
+                // stays alive on the port until the OS reaps it. Make the
+                // failure path symmetric with `Drop`: try to kill any daemon
+                // we may have spawned, even on the give-up branch.
+                let _ = otp_command("epmd")
+                    .arg("-port")
+                    .arg(port.to_string())
+                    .arg("-kill")
+                    .output();
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
             std::thread::sleep(Duration::from_millis(20));
