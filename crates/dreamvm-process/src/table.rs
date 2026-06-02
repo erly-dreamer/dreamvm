@@ -364,22 +364,21 @@ impl ProcessTable {
     /// `erts/emulator/beam/erl_bif_info.c::is_process_alive_1` and
     /// `process_info_aux`.
     ///
-    /// New `ProcessStatus` variants force a deliberate decision via the
-    /// explicit alive-state match (the un-listed variant is treated as
-    /// not-alive by default, but the addition will fail to compile in
-    /// downstream `matches!` callsites that need to know about it).
+    /// New `ProcessStatus` variants force a deliberate decision: the
+    /// exhaustive `match` below refuses to compile when a new variant is
+    /// added without classifying it.
     pub fn is_alive(&self, pid: &ErlPid) -> bool {
-        match self.get(pid) {
-            Some(proc) => matches!(
-                proc.status,
-                ProcessStatus::Created
-                    | ProcessStatus::Runnable
-                    | ProcessStatus::Running
-                    | ProcessStatus::Waiting
-                    | ProcessStatus::TrapWaiting
-                    | ProcessStatus::Hibernated
-            ),
-            None => false,
+        let Some(proc) = self.get(pid) else {
+            return false;
+        };
+        match proc.status {
+            ProcessStatus::Created
+            | ProcessStatus::Runnable
+            | ProcessStatus::Running
+            | ProcessStatus::Waiting
+            | ProcessStatus::TrapWaiting
+            | ProcessStatus::Hibernated => true,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited => false,
         }
     }
 

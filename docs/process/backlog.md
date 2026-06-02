@@ -269,27 +269,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   helper at both `ensure_loaded` and `load_file` would centralise
   the contract.
 
-- **`ProcessTable::is_alive` uses `matches!` instead of exhaustive
-  `match`.** New `ProcessStatus` variants silently default to
-  not-alive. The docstring claims downstream callers would fail
-  to compile -- only true where they themselves do an exhaustive
-  match. The predicate itself doesn't force a decision. Replace
-  with `match proc.status { Created | Runnable | Running |
-  Waiting | TrapWaiting | Hibernated => true, Exiting(_) |
-  Exited => false }` so the compiler refuses to silently
-  classify a new state. Cheap fix; do alongside any future
-  ProcessStatus addition.
-
-- **`bif_spawn_opt_2_inner` interns "erlang" and "apply" via
-  `AtomTable::default()`** (throwaway tables) to build the
-  apply-encoded SpawnIntent. Works because `AtomIndex::eq`
-  compares the canonical `erly_symbols::Atom` only (`ADR 0004`),
-  not the packed bits -- but the resulting AtomIndex carries
-  meaningless packed.index/generation. Cleaner: thread the real
-  AtomTable in, or use `erly_symbols::Atom::from_utf8` +
-  `AtomIndex::pack(atom, 0, 0)` directly (the packed bits are
-  never read off `SpawnIntent`).
-
 - **External-fun closure-resolution duplicate logic** lives in
   three places now (regular CallExt, `prepare_apply2_dispatch`,
   `apply_fun_inner`). Consolidating into a shared resolver is a

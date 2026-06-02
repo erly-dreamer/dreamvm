@@ -860,18 +860,20 @@ fn bif_spawn_opt_2_inner(
             args: env,
         }
     } else {
+        // The packed index/generation bits on the apply-encoded SpawnIntent
+        // are never read (AtomIndex equality is canonical-atom-only per
+        // ADR 0004); construct directly from the canonical atom to avoid
+        // a throwaway AtomTable.
         static ERLANG_ATOM: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
         static APPLY_ATOM: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
         let erlang_idx = ERLANG_ATOM
             .get_or_init(|| {
-                let at = dreamvm_atom_table::AtomTable::default();
-                at.intern("erlang").expect("erlang atom intern")
+                dreamvm_term::AtomIndex::pack(Atom::from_utf8(b"erlang").unwrap(), 0, 0)
             })
             .clone();
         let apply_idx = APPLY_ATOM
             .get_or_init(|| {
-                let at = dreamvm_atom_table::AtomTable::default();
-                at.intern("apply").expect("apply atom intern")
+                dreamvm_term::AtomIndex::pack(Atom::from_utf8(b"apply").unwrap(), 0, 0)
             })
             .clone();
         SpawnIntent {
