@@ -5377,6 +5377,197 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Write `value` to X[0] and finish a single-result intercept. Non-tail
+    /// advances IP and returns `Continue`; tail pops the call stack via
+    /// `tail_return_step`. Shared by the simple-shape intercepts that boil
+    /// down to "BIF returned a Term, charge nothing, advance".
+    fn finish_intercept_value(&mut self, value: Term, is_tail: bool) -> DispatchStep {
+        self.process.x_regs[0] = value;
+        if is_tail {
+            self.tail_return_step()
+        } else {
+            self.process.ip += 1;
+            DispatchStep::Continue
+        }
+    }
+
+    /// Try the `code:*` intercept (D1b). Returns `None` when the module isn't
+    /// `code` or `dispatch_code_bif` doesn't recognise the function (falls
+    /// through to autoload + undef). `is_tail` selects between non-tail
+    /// (ip += 1) and tail (`tail_return_step`).
+    fn try_intercept_code(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "code" {
+            return None;
+        }
+        let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
+            dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
+        })?;
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(match code_result {
+            Ok(v) => Ok(self.finish_intercept_value(v, is_tail)),
+            Err(exc) => Err(InterpError::Exception(exc)),
+        })
+    }
+
+    /// Try the `init:*` intercept (iter 18). DREAM has no init process so the
+    /// OTP request loop cannot run; the dispatcher answers a small subset
+    /// (currently `get_argument/1`) here. `None` falls through so an
+    /// unmodelled `init:*` autoloads `init.beam` and raises undef -- a louder
+    /// signal than a wrong answer.
+    fn try_intercept_init(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "init" {
+            return None;
+        }
+        let init_result = self
+            .proc_ctx
+            .as_mut()
+            .and_then(|ctx| dispatch_init(self.process, ctx, func_name, arity))?;
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(Ok(self.finish_intercept_value(init_result, is_tail)))
+    }
+
+    /// Try the `erl_prim_loader:*` intercept (iter 34). The OTP module sends
+    /// requests to the named `erl_prim_loader` process spawned during
+    /// emulator startup; DREAM doesn't run that process, so calls would
+    /// hang. The intercept resolves the small subset code_server's init
+    /// sequence touches against DREAM's own code_path + file primitives.
+    fn try_intercept_erl_prim_loader(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erl_prim_loader" {
+            return None;
+        }
+        let args: Vec<Term> = (0..arity as usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        let epl_result = self.proc_ctx.as_mut().and_then(|ctx| {
+            dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, arity)
+        })?;
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(Ok(self.finish_intercept_value(epl_result, is_tail)))
+    }
+
+    /// Try the runtime `erlang:*` / `erts_internal:*` intercept (v0.5 Phase 2
+    /// batch 2+5). Covers boot-path BIFs that need scheduler state the pure
+    /// `#[bif]` surface cannot reach. `None` falls through to the pure
+    /// `BifTable` so the bread-and-butter `erlang:*` BIFs registered via
+    /// `#[bif]` continue to dispatch the same way.
+    fn try_intercept_runtime_bif(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang" && module_name != "erts_internal" {
+            return None;
+        }
+        let args: Vec<Term> = (0..arity as usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        let rt_result = self.proc_ctx.as_mut().and_then(|ctx| {
+            dispatch_runtime_bif(module_name, func_name, arity, &args, ctx, self.bif_table)
+        })?;
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(match rt_result {
+            Ok(v) => Ok(self.finish_intercept_value(v, is_tail)),
+            Err(exc) => Err(InterpError::Exception(exc)),
+        })
+    }
+
+    /// Try the `application_controller:*` intercept (B1). Routes into the
+    /// Rust ApplicationController. The Redirect variant jumps into
+    /// `dreamvm_app_master:boot/4`; non-tail pushes a return frame so
+    /// `boot/4`'s result lands back as `start_application/2`'s result,
+    /// tail-form jumps without pushing.
+    fn try_intercept_application_controller(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "application_controller" {
+            return None;
+        }
+        let ac_result = self
+            .proc_ctx
+            .as_mut()
+            .and_then(|ctx| dispatch_application_controller(self.process, ctx, func_name, arity))?;
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(match ac_result {
+            AcOutcome::Value(result) => Ok(self.finish_intercept_value(result, is_tail)),
+            AcOutcome::Raise(exc) => Err(InterpError::Exception(exc)),
+            AcOutcome::Redirect {
+                module: redir_mod,
+                entry_ip,
+                args,
+            } => {
+                if !is_tail {
+                    self.process.call_stack.push(ReturnFrame {
+                        return_ip: self.process.ip + 1,
+                        return_module: Some(Arc::clone(&self.cur_module)),
+                    });
+                }
+                load_redirect_args(self.process, &args);
+                self.cur_module = redir_mod;
+                self.process.ip = entry_ip;
+                Ok(DispatchStep::Continue)
+            }
+        })
+    }
+
     /// Try the `erlang:apply/3` intercept. Returns `None` for non-apply MFAs;
     /// `Some(Ok(step))` when handled (caller returns the step); `Some(Err(_))`
     /// on badarg / undef / BIF failure.
@@ -5903,159 +6094,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_apply3(module_name, func_name, dest.arity, false)
         {
             return res;
-        } else if module_name == "application_controller"
-            && let Some(ac_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                dispatch_application_controller(self.process, ctx, func_name, dest.arity)
-            })
+        } else if let Some(res) = self.try_intercept_application_controller(
+            module_name,
+            func_name,
+            dest_arity,
+            dest.arity,
+            false,
+        ) {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_code(module_name, func_name, dest_arity, dest.arity, false)
         {
-            // application_controller:* interception (B1, call path).
-            // Routes into the Rust ApplicationController held in the
-            // ProcessBifCtx. `None` (unhandled function) falls through
-            // to the module_table path below so OTP's
-            // application_controller.beam clauses still resolve.
-            trace_dispatch(
-                "CallExt",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            match ac_result {
-                AcOutcome::Value(result) => {
-                    self.process.x_regs[0] = result;
-                    self.process.ip += 1;
-                }
-                AcOutcome::Raise(exc) => {
-                    return Err(InterpError::Exception(exc));
-                }
-                AcOutcome::Redirect {
-                    module: redir_mod,
-                    entry_ip,
-                    args,
-                } => {
-                    // B1b: redirect into dreamvm_app_master:boot/4. Push
-                    // a return frame (so boot/4's result lands back here
-                    // as start_application/2's result) and jump.
-                    self.process.call_stack.push(ReturnFrame {
-                        return_ip: self.process.ip + 1,
-                        return_module: Some(Arc::clone(&self.cur_module)),
-                    });
-                    load_redirect_args(self.process, &args);
-                    self.cur_module = redir_mod;
-                    self.process.ip = entry_ip;
-                }
-            }
-        } else if module_name == "code"
-            && let Some(code_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                dispatch_code_bif(self.process, ctx, func_name, dest.arity, self.bif_table)
-            })
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_init(module_name, func_name, dest_arity, dest.arity, false)
         {
-            // code:* interception (D1b, call path). Routes into the
-            // scheduler-owned CodeServer + CodePath. `None` (no code ctx
-            // or unhandled function) falls through; an unhandled `code:*`
-            // then hits the auto-load hook, which fails to find
-            // `code.beam` and raises undef -- the OTP outcome for an
-            // unknown `code` function.
-            trace_dispatch(
-                "CallExt",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            match code_result {
-                Ok(result) => {
-                    self.process.x_regs[0] = result;
-                    self.process.ip += 1;
-                }
-                Err(exc) => {
-                    return Err(InterpError::Exception(exc));
-                }
-            }
-        } else if module_name == "init"
-            && let Some(init_result) = self
-                .proc_ctx
-                .as_mut()
-                .and_then(|ctx| dispatch_init(self.process, ctx, func_name, dest.arity))
+            return res;
+        } else if let Some(res) = self.try_intercept_erl_prim_loader(
+            module_name,
+            func_name,
+            dest_arity,
+            dest.arity,
+            false,
+        ) {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_runtime_bif(module_name, func_name, dest_arity, dest.arity, false)
         {
-            // init:* interception (iter 18, call path). DREAM has no
-            // init self.process so the OTP request loop cannot run; we
-            // answer get_argument/1 (and any sibling we model) here.
-            // `None` falls through to the regular module-dispatch
-            // path so any unmodelled init:* still autoloads init.beam
-            // and raises undef -- a louder signal than a wrong answer.
-            trace_dispatch(
-                "CallExt",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            self.process.x_regs[0] = init_result;
-            self.process.ip += 1;
-        } else if module_name == "erl_prim_loader"
-            && let Some(epl_result) = ({
-                let args: Vec<Term> = (0..dest.arity as usize)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                self.proc_ctx.as_mut().and_then(|ctx| {
-                    dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, dest.arity)
-                })
-            })
-        {
-            // erl_prim_loader:* interception (iter 34, call path). The
-            // OTP module sends requests to the named `erl_prim_loader`
-            // self.process spawned during emulator startup; DREAM doesn't
-            // run that self.process, so calls to its API would hang. The
-            // intercept resolves the small subset code_server's init
-            // sequence touches against DREAM's own code_path /
-            // file primitives.
-            trace_dispatch(
-                "CallExt",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            self.process.x_regs[0] = epl_result;
-            self.process.ip += 1;
-        } else if (module_name == "erlang" || module_name == "erts_internal")
-            && let Some(rt_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                let args: Vec<Term> = (0..dest.arity as usize)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                dispatch_runtime_bif(
-                    module_name,
-                    func_name,
-                    dest.arity,
-                    &args,
-                    ctx,
-                    self.bif_table,
-                )
-            })
-        {
-            // erlang:* / erts_internal:* runtime interception (v0.5
-            // Phase 2 batch 2+5). Covers boot-path BIFs that need
-            // scheduler state the pure `#[bif]` surface cannot reach.
-            // `None` falls through to the pure `BifTable` so the
-            // bread-and-butter `erlang:*` BIFs registered via `#[bif]`
-            // continue to dispatch the same way.
-            trace_dispatch(
-                "CallExt",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            match rt_result {
-                Ok(result) => {
-                    self.process.x_regs[0] = result;
-                    self.process.ip += 1;
-                }
-                Err(exc) => {
-                    return Err(InterpError::Exception(exc));
-                }
-            }
+            return res;
         } else {
             match self.bif_table.lookup(module_name, func_name, dest_arity) {
                 Some(bif_ref) => {
@@ -6584,138 +6650,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_apply3(module_name, func_name, dest.arity, true)
         {
             return res;
-        } else if module_name == "application_controller"
-            && let Some(ac_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                dispatch_application_controller(self.process, ctx, func_name, dest.arity)
-            })
+        } else if let Some(res) = self.try_intercept_application_controller(
+            module_name,
+            func_name,
+            dest_arity,
+            dest.arity,
+            true,
+        ) {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_code(module_name, func_name, dest_arity, dest.arity, true)
         {
-            // application_controller:* interception (B1, tail-call path).
-            // See the call-path arm for the rationale; the difference here
-            // is the tail-return (pop the current frame, no new frame).
-            trace_dispatch(
-                "CallExtOnly",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            match ac_result {
-                AcOutcome::Value(result) => {
-                    self.process.x_regs[0] = result;
-                    return Ok(self.tail_return_step());
-                }
-                AcOutcome::Raise(exc) => {
-                    return Err(InterpError::Exception(exc));
-                }
-                AcOutcome::Redirect {
-                    module: redir_mod,
-                    entry_ip,
-                    args,
-                } => {
-                    // B1b tail-call: jump into dreamvm_app_master:boot/4
-                    // WITHOUT pushing a frame (the caller tail-called
-                    // start_application/2, so boot/4 returns directly to
-                    // start_application's caller).
-                    load_redirect_args(self.process, &args);
-                    self.cur_module = redir_mod;
-                    self.process.ip = entry_ip;
-                }
-            }
-        } else if module_name == "code"
-            && let Some(code_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                dispatch_code_bif(self.process, ctx, func_name, dest.arity, self.bif_table)
-            })
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_init(module_name, func_name, dest_arity, dest.arity, true)
         {
-            // code:* interception (D1b, tail-call path). See the CallExt
-            // arm; the difference is the tail-return (pop the frame, no
-            // new frame).
-            trace_dispatch(
-                "CallExtOnly",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            match code_result {
-                Ok(result) => {
-                    self.process.x_regs[0] = result;
-                    return Ok(self.tail_return_step());
-                }
-                Err(exc) => {
-                    return Err(InterpError::Exception(exc));
-                }
-            }
-        } else if module_name == "init"
-            && let Some(init_result) = self
-                .proc_ctx
-                .as_mut()
-                .and_then(|ctx| dispatch_init(self.process, ctx, func_name, dest.arity))
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_erl_prim_loader(module_name, func_name, dest_arity, dest.arity, true)
         {
-            // init:* interception (iter 18, tail-call path). See the
-            // CallExt arm; the difference is the tail-return.
-            trace_dispatch(
-                "CallExtOnly",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            self.process.x_regs[0] = init_result;
-            return Ok(self.tail_return_step());
-        } else if module_name == "erl_prim_loader"
-            && let Some(epl_result) = ({
-                let args: Vec<Term> = (0..dest.arity as usize)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                self.proc_ctx.as_mut().and_then(|ctx| {
-                    dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, dest.arity)
-                })
-            })
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_runtime_bif(module_name, func_name, dest_arity, dest.arity, true)
         {
-            // erl_prim_loader:* interception (iter 34, tail-call path).
-            // See the CallExt arm.
-            trace_dispatch(
-                "CallExtOnly",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            self.process.x_regs[0] = epl_result;
-            return Ok(self.tail_return_step());
-        } else if (module_name == "erlang" || module_name == "erts_internal")
-            && let Some(rt_result) = self.proc_ctx.as_mut().and_then(|ctx| {
-                let args: Vec<Term> = (0..dest.arity as usize)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                dispatch_runtime_bif(
-                    module_name,
-                    func_name,
-                    dest.arity,
-                    &args,
-                    ctx,
-                    self.bif_table,
-                )
-            })
-        {
-            // erlang:* / erts_internal:* runtime interception,
-            // tail-call path (v0.5 Phase 2 batch 2+5). See CallExt.
-            trace_dispatch(
-                "CallExtOnly",
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
-            match rt_result {
-                Ok(result) => {
-                    self.process.x_regs[0] = result;
-                    return Ok(self.tail_return_step());
-                }
-                Err(exc) => {
-                    return Err(InterpError::Exception(exc));
-                }
-            }
+            return res;
         } else {
             match self.bif_table.lookup(module_name, func_name, dest_arity) {
                 Some(bif_ref) => {
