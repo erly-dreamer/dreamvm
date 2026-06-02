@@ -28,11 +28,12 @@ use crate::arith::{
     bif_unary_plus_inner,
 };
 use crate::binary_mod::{
-    BINARY_COST, bif_binary_at_2_inner, bif_binary_bin_to_list_1_inner, bif_binary_copy_1_inner,
-    bif_binary_copy_2_inner, bif_binary_first_1_inner, bif_binary_last_1_inner,
-    bif_binary_longest_common_prefix_1_inner, bif_binary_match_2_inner, bif_binary_match_3_inner,
-    bif_binary_matches_2_inner, bif_binary_matches_3_inner, bif_binary_part_mod_2_inner,
-    bif_binary_part_mod_3_inner, bif_binary_split_2_inner, bif_binary_split_3_inner,
+    BINARY_COST, bif_binary_at_2_inner, bif_binary_bin_to_list_1_inner,
+    bif_binary_compile_pattern_1_inner, bif_binary_copy_1_inner, bif_binary_copy_2_inner,
+    bif_binary_first_1_inner, bif_binary_last_1_inner, bif_binary_longest_common_prefix_1_inner,
+    bif_binary_match_2_inner, bif_binary_match_3_inner, bif_binary_matches_2_inner,
+    bif_binary_matches_3_inner, bif_binary_part_mod_2_inner, bif_binary_part_mod_3_inner,
+    bif_binary_split_2_inner, bif_binary_split_3_inner,
 };
 use crate::bitwise::{
     BITWISE_COST, bif_band_inner, bif_bnot_inner, bif_bor_inner, bif_bsl_inner, bif_bsr_inner,
@@ -970,6 +971,11 @@ fn shim_binary_mod_last_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_binary_mod_at_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_binary_at_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_binary_mod_compile_pattern_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_binary_compile_pattern_1_inner(args[0].clone())
 }
 
 fn shim_binary_mod_longest_common_prefix_1(args: &[Term]) -> Result<Term, Exception> {
@@ -2256,6 +2262,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: BINARY_COST,
         func: shim_binary_mod_longest_common_prefix_1,
+    },
+    BifEntry {
+        module: "binary",
+        function: "compile_pattern",
+        arity: 1,
+        cost: BINARY_COST,
+        func: shim_binary_mod_compile_pattern_1,
     },
     // --- re:compile / re:run / re:inspect (v0.5 Phase 4 iter 52) ---
     // OTP `re.beam` cannot be IR-lowered (uses bs_get_float2, opcode 118);

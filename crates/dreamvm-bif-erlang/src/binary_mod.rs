@@ -26,32 +26,51 @@ fn atom_named(s: &str) -> Term {
 
 /// Extract the search pattern as one or more byte slices. OTP's `binary`
 /// module accepts a single binary, a list of binaries, or a compiled
-/// pattern (`binary:compile_pattern/1`). DREAM accepts the first two
-/// shapes; compiled patterns return `badarg` until a consumer surfaces
-/// the need.
+/// pattern (`binary:compile_pattern/1`). Compiled patterns are an opaque
+/// `{cp, _}` tuple in OTP (wrapping an Aho-Corasick state); DREAM emits
+/// `{cp, [Bin, ...]}` from `compile_pattern/1` and unwraps it here.
 fn extract_patterns(pattern: &Term) -> Option<Vec<Vec<u8>>> {
     match &pattern.0 {
         Repr::Binary(b) => Some(vec![b.clone()]),
         Repr::Nil => Some(Vec::new()),
-        Repr::Cons(_) => {
-            let mut out = Vec::new();
-            let mut cur = pattern.clone();
-            loop {
-                match cur.0 {
-                    Repr::Nil => return Some(out),
-                    Repr::Cons(cell) => {
-                        let (head, tail) = *cell;
-                        match &head.0 {
-                            Repr::Binary(b) => out.push(b.clone()),
-                            _ => return None,
-                        }
-                        cur = tail;
-                    }
-                    _ => return None,
-                }
+        Repr::Cons(_) => extract_patterns_from_list(pattern),
+        Repr::Tuple(items) if items.len() == 2 => {
+            // OTP's compile_pattern returns {cp, OpaqueBinary}; DREAM wraps
+            // the raw pattern list at compile_pattern/1 (no AC build at v0.5).
+            let head_atom = match &items[0].0 {
+                Repr::Atom(a) => a,
+                _ => return None,
+            };
+            if head_atom.atom().as_str() != "cp" {
+                return None;
+            }
+            match &items[1].0 {
+                Repr::Binary(b) => Some(vec![b.clone()]),
+                Repr::Nil => Some(Vec::new()),
+                Repr::Cons(_) => extract_patterns_from_list(&items[1]),
+                _ => None,
             }
         }
         _ => None,
+    }
+}
+
+fn extract_patterns_from_list(list: &Term) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut cur = list.clone();
+    loop {
+        match cur.0 {
+            Repr::Nil => return Some(out),
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match &head.0 {
+                    Repr::Binary(b) => out.push(b.clone()),
+                    _ => return None,
+                }
+                cur = tail;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -385,4 +404,32 @@ pub fn bif_binary_part_mod_2(subject: Term, pos_len: Term) -> Result<Term, Excep
 #[dreamvm_bif_macro::bif(module = "binary", name = "part", arity = 3, cost = 1)]
 pub fn bif_binary_part_mod_3(subject: Term, start: Term, length: Term) -> Result<Term, Exception> {
     crate::stdlib::bif_binary_part_3_inner(subject, start, length)
+}
+
+// ---------------------------------------------------------------------------
+// binary:compile_pattern/1
+// ---------------------------------------------------------------------------
+//
+// OTP returns an opaque `{cp, AhoCorasickState}` tuple consumed by
+// `binary:split` / `binary:match` / `binary:replace`. At v0.5 DREAM scans
+// naively with `find_subslice`, so the "compiled" pattern is just the input
+// list of binaries wrapped in the OTP-shaped envelope; `extract_patterns`
+// recognises the wrapper. A real Aho-Corasick build lands when the perf
+// matters (the same Phase 4 trajectory the binary_mod doc-comment already
+// names).
+
+/// `binary:compile_pattern(Pattern) -> cp()`.
+#[dreamvm_bif_macro::bif(module = "binary", name = "compile_pattern", arity = 1, cost = 1)]
+pub fn bif_binary_compile_pattern_1(pattern: Term) -> Result<Term, Exception> {
+    // Validate by extracting (raises badarg on a bad shape) then wrap.
+    if extract_patterns(&pattern).is_none() {
+        return Err(Exception::badarg_no_interner());
+    }
+    let inner = match &pattern.0 {
+        // Normalise a single binary to a one-element list so `extract_patterns`
+        // hits the list path on the way out (cheap; keeps the wrapper uniform).
+        Repr::Binary(_) => Term(Repr::Cons(Box::new((pattern.clone(), Term::nil())))),
+        _ => pattern,
+    };
+    Ok(Term(Repr::Tuple(vec![atom_named("cp"), inner])))
 }
