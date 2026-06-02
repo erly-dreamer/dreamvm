@@ -142,55 +142,46 @@ After that lands, the four G1b probes follow the same empirical-loop
 shape as Phase 5 -- one assertion at a time, dropping `#[ignore]` as
 the surface comes online. Expect substrate gaps in: bandit transport
 setup + acceptor pool, websock_adapter upgrade path,
-Phoenix.PubSub.PG2 broadcast over `:pg`, the cross-node session-
-token handoff, and the math:* BIFs (the iter-6 Elixir.Float
-intercepts hide a math:ceil/1 undef that surfaces the moment a real
-HTTPS path computes float-rounding; see backlog *math:* BIF
-surface*). The Phase 5 band-aids (telemetry + Elixir.Float
-intercepts, re:import never-match) may surface as real correctness
-issues once a live client connects.
+Phoenix.PubSub.PG2 broadcast over `:pg`, and the cross-node session-
+token handoff. The Phase 5 band-aids (telemetry intercepts,
+re:import never-match) may surface as real correctness issues once a
+live client connects (the Elixir.Float intercepts were dropped this
+session along with the math:* substrate landing -- the loaded body
+wins precedence correctness now).
 
 ## Last completed
 
-**Backlog sweep + four substrate landings.** Session pass over the
-*Phase 3-5 follow-ups* / *Phase 4 readiness* / *Post iters 47-52* /
-*Phase 5 post-mortem* sections of `backlog.md`. Four real
-landings; ~12 stale entries closed against state already on `main`.
+**Phase 5 follow-up quality sweep: math:* + BIF gap batch.** Session
+landed three substrate chunks plus an autoload-audit closure.
 
-- **`nif_start` opcode no-op lowering** (commit `c637cd6`). New
-  `Instruction::NifStart`; the OTP marker for NIF-stub function
-  heads. Unblocks `prim_file.beam`, `prim_tty.beam`, `user_drv.beam`,
-  and the dev-time `zip` / `elixir_erl` / `Mix.Compilers.*` loads.
-  `prim_file` flipped to `Expect::Ok` in
-  `phase3_otp_module_loadability.rs`.
-- **`bs_get_float2` IR lowering + `erlang:float/1` BIF** (commit
-  `4640a3a`). Sibling of `bs_get_integer2`; new
-  `BinaryMatchContext::get_float` covers binary16/32/64 with
-  endianness (half-precision bit-decomposed in pure Rust per OTP's
-  `bin_to_double_16`). `erlang:float/1` numeric coercion was the
-  *actual* surface blocking `Elixir.Float.beam` autoload (the
-  backlog's "bs_get_float2 is the blocker" diagnosis was outdated
-  -- no module in the pinned OTP 28.3 / Elixir 1.19.4 emits the
-  opcode). `rand.beam` flipped to `Expect::Ok` in
-  `phase3_otp_module_loadability.rs`.
-- **External-fun export-missing-after-autoload -> `undef`** (commit
-  `d5f38a5`). OTP semantics for `fun M:F/A` invoked when M is loaded
-  but F/A is not exported is `error:undef`, not `error:badfun`. Two
-  sites flipped (`prepare_apply2_dispatch` + `apply_fun_inner`).
-  Regular-closure paths stay `badfun` (closure identity depends on
-  module hash). Audit found the rest of the `badfun_no_interner`
-  sites are correct.
-- **Backlog reconciliation** (commits `20eb463` + `3a3c059` +
-  `d5f38a5`). Closed entries that already landed in prior iters but
-  were still flagged: process_flag(async_dist/sensitive/monitor_nodes)
-  per-process storage (iter 57), erlang:system_flag(system_logger)
-  per-VM cell, BootExecutor spawn-rate watchdog, unwrap_regex
-  closure form (iter 54), wrong-type spawn-loop sweep, opcode-name
-  divergence sweep (iter 56), iter 47-52 BIF unit tests, apply/3
-  cross-module dispatch in apply_fun, Logger.Formatter Phase 4
-  close-out, prim_file Known-bugs entry, phase3 probe #[ignore]
-  drop. The "stubs that lie" list shrank to `rand:seed/2` (the
-  boot ignores the return) and `nodes/2` InfoMap.
+- **`math:*` BIF surface** (commits `abbecde` + review-fix `524191a`).
+  All 22 non-erf math BIFs land in new `dreamvm-bif-erlang::math_mod`:
+  trig + hyperbolic + exp/log family + pow/sqrt + ceil/floor/fmod.
+  Elixir.Float `{ceil,floor,round}/{1,2}` intercepts dropped (real
+  body wins now bs_get_float2 lowers + math:* substrate exists).
+  Review-fix: BigInt overflow now raises `badarith` *before* the
+  math function runs, mirroring OTP's `big_to_double` returning -1
+  (the original chunk silently returned finite values for
+  `math:tanh(2^2000)` etc.). `math:erf/1` + `erfc/1` deliberately
+  unregistered -- A&S 7.1.26 collapses to 0.0 in the erfc tail;
+  re-land with Chebyshev-rational (Cody 1969) when a consumer
+  surfaces.
+- **bif-gap-sweep batch** (commit `6813438`). 138 erlang:* MFA gaps
+  surfaced; top-cliff four landed: `list_to_binary/1` (121 OTP
+  callers; iolist_to_binary alias with top-frame list-guard),
+  `iolist_size/1` (45 callers; new `count_iolist` helper),
+  `binary_to_list/1` (116 callers), `is_process_alive/1` (21
+  callers; process BIF gates on `status != Exited`). Remaining gaps
+  are dispatch-level intercepts the sweep doesn't see or deferred
+  port/dist/hibernate work.
+- **External-fun autoload audit closed.** All `badfun_no_interner`
+  sites that resolve an external fun (op_call_fun/op_call_fun2,
+  apply_fun_inner, prepare_apply2_dispatch) try autoload before
+  declaring badfun. The remaining sites (non-Fun input;
+  invalid-label after module loaded) cannot autoload by
+  construction. No iter required; documented closure in backlog.
+- **gc_bif3 arity assert** already in place (verified at
+  lib.rs:7486); parity with gc_bif1/gc_bif2 confirmed.
 
 **Phase 5 iter 8 -- `bs_get_integer2` opcode + Phase 5 DoD reached**
 (commit `50fef75`). New `Instruction::BsGetInteger2` IR variant +

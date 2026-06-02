@@ -96,14 +96,18 @@ schedule.
   + cost + registry slot + wiring test) and can batch. **How:**
   before opening a new BIF chunk, run the sweep, grep for likely
   boot-path consumers (high caller count, called from kernel/
-  stdlib), and queue them together. Latest snapshot (June 2026):
-  163 erlang:* BIFs missing across 1310 OTP modules; high-caller
-  tail includes `erlang:apply/{2,3}`, `binary_to_list/{1,3}`,
-  `atom_to_binary/{1,2}`, `binary_to_integer/{1,2}`, `floor/1`,
-  `ceil/1`, `abs/1`. **Anti-pattern to avoid:** Adding BIFs from
-  the sweep without a known consumer -- the sweep is a forward
-  indicator, not a backlog. Use it to prioritise what's likely
-  to land next, not to pre-emptively implement everything.
+  stdlib), and queue them together. **June 2026 sweep run (this
+  session):** 138 erlang:* MFAs missing across 1309 OTP modules.
+  Top-cliff batch landed: `list_to_binary/1` (121 callers),
+  `binary_to_list/1` (116 callers), `iolist_size/1` (45 callers),
+  `is_process_alive/1` (21 callers). The remaining tail is either
+  dispatch-level intercepts the sweep doesn't see (`apply/{2,3}`,
+  `module_loaded/1`, pdict ops -- false positives) or deferred work
+  (port BIFs, distribution control, hibernate). **Anti-pattern to
+  avoid:** Adding BIFs from the sweep without a known consumer --
+  the sweep is a forward indicator, not a backlog. Use it to
+  prioritise what's likely to land next, not to pre-emptively
+  implement everything.
 
 ### Phase 3 iter-36 follow-up items (raised but not landed)
 
@@ -139,7 +143,12 @@ Still open:
   -- there's duplicate logic in three places now (regular CallExt,
   prepare_apply2_dispatch, apply_fun_inner) -- but no longer a
   latent BEAM-compat bug. Pull when next iter touches closure
-  resolution.
+  resolution. **Autoload audit confirmed (this session):** all
+  external-fun paths in `op_call_fun`/`op_call_fun2` (iter 51) +
+  `apply_fun_inner` (iter 54) + `prepare_apply2_dispatch` (iter 54)
+  try autoload via `Apply2Setup::AutoloadNeeded` before declaring
+  badfun. The remaining badfun_no_interner sites (non-Fun input;
+  invalid-label after module loaded) cannot autoload by construction.
 
 - **`prepare_apply2_dispatch` allocates owned strings on every call**
   for `closure_mod_name` / `closure_fun_name` (used only by
@@ -255,35 +264,28 @@ behaviour the BIF cannot fake.
 
 ### math:* BIF surface (v0.5 Phase 5 substrate gap)
 
-OTP's `math.erl` ships as a NIF module (every entry is
-`erlang:nif_error(undef)` in the .beam); DREAM owns the BIF surface.
-Today NONE of `math:*` is implemented natively. The current
-`Elixir.Float:{ceil,floor,round}/{1,2}` BIF intercepts hide this
-because they short-circuit before reaching `Elixir.Float.beam`'s body
-(which calls `math:ceil/1` and friends for the precision-0 fast path).
-Removing the Elixir.Float intercepts during this session broke
-Phase 5 boot for exactly this reason -- `Elixir.Phoenix.PubSub.
-Supervisor:init/1` calls `Float.ceil/1`, which delegates to
-`math:ceil/1`, which undefs.
-
-The full math.erl export set (28.3 stdlib): acos, acosh, asin, asinh,
-atan, atan2, atanh, ceil, cos, cosh, exp, floor, fmod, log, log10,
-log2, pi, pow, sin, sinh, sqrt, tan, tanh -- 23 BIFs, all
-straightforward Rust `f64` operations on integer/float inputs
-returning float, with `badarith` on NaN inputs per OTP semantics.
-
-**Best design:** land all 23 as native BIFs in a new module
-`dreamvm-bif-erlang::math` and remove the iter-6
-`Elixir.Float:{ceil,floor,round}/{1,2}` intercepts. The real
-Elixir.Float.beam body then runs through and round/2's bit-level
-decomposition algorithm wins -- closes [[task-6]] (`Elixir.Float.
-round/2` precision divergence) without re-implementing the
-bit-decompose in Rust. Closes the "intercepts shadow correct Elixir
-code" design concern.
-
-**Forcing function:** opens before Phase 6's first G1b assertion
-fires, OR when a Phase 5 surface (the band-aided telemetry intercept,
-the never-match re:import) is surfaced by a live HTTPS client.
+**DONE.** Landed in commit `abbecde` + review-fix `524191a`. New
+`crates/dreamvm-bif-erlang/src/math_mod.rs` registers 22 of the 23 BIFs
+natively (sin/cos/tan, asin/acos/atan, atan2/2, sinh/cosh/tanh,
+asinh/acosh/atanh, exp/log/log2/log10, pow/2, sqrt, ceil/floor,
+fmod/2). `pi/0` and `tau/0` stay un-intercepted (loaded math.beam
+runs them as constant returns). `erf/1` and `erfc/1` deliberately
+NOT registered -- A&S 7.1.26 has 1.5e-7 max error but collapses to
+0.0 in the erfc tail; silently-wrong is worse than no answer.
+Calls fall through to `math.beam` body's `nif_error(undef)` ->
+`error:undef`, which is BEAM-compat correct. Re-land with
+Chebyshev-rational impl (Cody 1969 / NR erfcc style) when a real
+consumer surfaces. The Elixir.Float ceil/floor/round intercepts were
+dropped in the same chunk -- Elixir.Float.beam now lowers (bs_get_float2
+is the iter-8 sibling) and its real body delegates to math:* for the
+integer-precision arms. Closes the round/2 precision divergence
+(Elixir's bit-level mantissa decomposition wins, not Rust's
+multiply-then-round) and one instance of the
+"intercept-shadows-real-code" design debt. **BigInt overflow** path
+matches OTP: BigInts of magnitude > ~2^1023 raise `badarith` before
+the math function runs, mirroring OTP's `big_to_double` returning
+`-1` (caught by fresh-eyes review; original chunk silently returned
+finite values for `math:tanh(2^2000)` etc.).
 
 ### Post iters 47-52 issues queue (Phase 4 buildout)
 
@@ -360,14 +362,10 @@ divergence was resolved as part of that close-out.
   missing; `nif_start` is now lowered and `set_tuple_element` is
   dev/compile-time tools off the runtime path.
 
-- **`gc_bif3` lowering accepts the 7-operand form but doesn't
-  enforce `bif` arity == 3.** `op_gc_bif3` dispatches via
-  `bif_table.dispatch(*bif, &[av, bv, cv])` -- if a future BIF with
-  arity != 3 is mistakenly registered as a `gc_bif3` target, the
-  dispatch call will receive the wrong arg count. The
-  `debug_assert!(!is_pdict_bif(*bif))` is a different guardrail.
-  Worth a `debug_assert!(bif_table.arity(*bif) == 3)` for parity
-  with gc_bif1/gc_bif2.
+- **DONE -- `gc_bif3` arity debug_assert.** The
+  `debug_assert!(bif_table.entry_view(*bif).map(|v| v.arity) ==
+  Some(3))` is in place in `op_gc_bif3` (verified this session at
+  lib.rs:7486); parity with gc_bif1/gc_bif2 is maintained.
 
 - **Phase 5 trajectory: substrate-vs-stub.** Each Phase 4 iter
   alternated between *real primitive* (re, binary_part, gc_bif3) and
