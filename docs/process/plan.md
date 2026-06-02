@@ -181,17 +181,25 @@ removal blocked on `apply_fun` trap+resume substrate).
 
 **Retrospective sweep (this session, post-option-(a)).** Eight
 issues were surfaced after option (a); seven landed as commits, one
-documented as accepted-for-now:
+documented as accepted-for-now. Two further sweeps then cascaded
+out from the maps:fold drop:
 
-- **`maps:fold/3` HO intercept DROPPED.** Final diagnosis: the
-  prior "supervisor wedge" was simply that `maps.beam` wasn't
-  preloaded in `build_supervisor_vm` (the gen_server test fixture),
-  so the autoload fallback after the intercept drop tripped on the
-  missing code path. Once preloaded, the `gen_server:terminate/9`
-  undef cascade disappears and the c4/g1d supervisor tests pass.
-  `maps_fold_ho` is gone from `dreamvm-bif-maps::higher_order`;
-  user funs that park on a receive inside `maps:fold/3` no longer
-  trip `apply_fun_interp_fault`. BEAM-compat win.
+- **ALL iterator-shaped `maps:*` + `lists:*` HO intercepts
+  DROPPED** -- 16 BIFs total (`maps:` map/filter/fold/foreach/
+  filtermap + `lists:` map/filter/foldl/foldr/foreach/any/all/
+  takewhile/dropwhile/partition/flatmap). The pattern was the same
+  for every one: the user-module body in maps.beam / lists.beam
+  invokes the fun through the regular `CallFun` dispatch path
+  (not BIF-internal `apply_fun`), so funs that park on a receive
+  inside the iteration unwind cleanly. The maps:fold "supervisor
+  wedge" turned out to be `otp/maps.beam` missing from
+  `build_supervisor_vm` -- the intercept was masking the fixture
+  gap. The same gap surfaced for lists.beam in 4 more places
+  (autoload_code_path / bif_precedence_over_stub / boot_executor
+  tests + the Vm test helper); fixed by hoisting the preload to
+  `build_gen_server_vm` for downstream VMs and adding `otp/lists`
+  + `otp/maps` to `Harness::new`'s baseline. Net BEAM-compat win:
+  every park-on-receive fun inside these 16 HO BIFs now works.
 - **`undef` synthetic-frame args list at all raise sites.** Logger
   work fixed 4 of 15; the remaining 5 chain-bypassing sites
   (10 were already correct) now carry the args list too.
@@ -241,11 +249,12 @@ documented as accepted-for-now:
 Surface when a phase reaches them. Full detail in `backlog.md`
 *BEAM-compat bugs (substantial substrate)*:
 
-- `apply_fun` cannot park on closure-side receive (HO BIFs trap
-  on `WaitingForTimeout` / `WaitingForMessage`). Substrate fix
-  unblocks the telemetry intercept removal AND the four remaining
-  `maps:*` HO intercepts (`map/2`, `filter/2`, `foreach/2`,
-  `filtermap/2`).
+- `apply_fun` cannot park on closure-side receive. All
+  iterator-shaped `lists:*` + `maps:*` HO intercepts have been
+  dropped this round (their `.beam` user-module bodies use the
+  regular CallFun path, no apply_fun barrier). The substrate fix
+  remains needed for `maps:update_with/{3,4}`, `ets:foldl/foldr`,
+  and the telemetry intercept removal.
 - `bs_get_integer2` Unaligned deferral on sub-byte boundaries.
 - `telemetry:*` no-op intercepts -- Phoenix handlers silently never
   fire. Blocked on `apply_fun` trap+resume.
