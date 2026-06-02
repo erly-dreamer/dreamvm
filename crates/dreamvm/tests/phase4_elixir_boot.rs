@@ -1,0 +1,167 @@
+//! v0.5 Phase 4: the empirical-loop instrument for the Elixir + `:logger`
+//! boot leg.
+//!
+//! Phase 4 picks up where Phase 3 closed: kernel is `running`, and the next
+//! gate is `application:ensure_all_started(elixir)` plus a `:logger`
+//! handler-chain check. The model is the same `boot -> observe next blocker ->
+//! implement -> repeat` loop (`docs/process/plan.md`). This integration test
+//! is the Phase 4 instrument: it drives the OTP-path `BootExecutor` against
+//! the real `mise`-pinned OTP 28.3 kernel *and* Elixir 1.19.4 (built for
+//! OTP 28) so each iteration names its own next target.
+//!
+//! Goal: `application:ensure_all_started(elixir)` returns `{ok, _}` and the
+//! controller marks `elixir` as `running`. The same probe will subsequently
+//! drive a `:logger` handler-chain check once the Elixir leg is green (the
+//! known landmine: `logger:macro_log` short-circuits the OTP handler chain;
+//! see `docs/process/backlog.md` *Known bugs (latent)*).
+//!
+//! ## Why `#[ignore]`d
+//!
+//! Until the empirical loop reaches its goal, the probe fails by design.
+//! Mark it `#[ignore]` so `just preflight` stays green while the instrument
+//! is committed and addressable:
+//!
+//! ```sh
+//! DREAMVM_TRACE_DISPATCH=1 cargo test -p dreamvm --test phase4_elixir_boot \
+//!   -- --ignored --nocapture
+//! ```
+//!
+//! When `ensure_all_started(elixir)` returns `{ok, _}` and the controller
+//! reports `elixir` `running`, drop the `#[ignore]` attribute in the same
+//! commit and Phase 4 joins the regular gate.
+//!
+//! ## Skipped when the pinned toolchain is not installed
+//!
+//! `mise install` provisions OTP 28.3 + Elixir 1.19.4-otp-28; when either is
+//! absent the test prints a notice and returns cleanly.
+
+use std::path::{Path, PathBuf};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_sched::{BootExecutor, Scheduler};
+use erly_symbols::Atom;
+
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    root.is_dir().then_some(root)
+}
+
+fn mise_elixir_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    root.is_dir().then_some(root)
+}
+
+fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
+    let lib_dir = otp_root.join("lib");
+    let Ok(read) = std::fs::read_dir(&lib_dir) else {
+        return Vec::new();
+    };
+    let mut ebins: Vec<PathBuf> = read
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+    ebins.sort();
+    ebins
+}
+
+/// Collect the per-app ebin dirs under Elixir's `lib/`. Elixir layouts
+/// `<elixir_root>/lib/<app>/ebin/` for each of {elixir, eex, ex_unit, iex,
+/// logger, mix}; the `.app` files live alongside the `.beam`s. We add them
+/// all so `application:load(elixir)` finds the `.app`.
+fn collect_elixir_ebin_dirs(elixir_root: &Path) -> Vec<PathBuf> {
+    let lib_dir = elixir_root.join("lib");
+    let Ok(read) = std::fs::read_dir(&lib_dir) else {
+        return Vec::new();
+    };
+    let mut ebins: Vec<PathBuf> = read
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("ebin"))
+        .filter(|p| p.is_dir())
+        .collect();
+    ebins.sort();
+    ebins
+}
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("ascii atom")
+}
+
+fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
+    BootScript {
+        name: "phase4_iter".into(),
+        version: "1.0".into(),
+        instructions,
+    }
+}
+
+/// Phase 4 probe: drive `application:ensure_all_started(elixir)` through the
+/// OTP-path boot executor and verify the controller actually marked elixir
+/// as running afterwards. Until the empirical loop reaches its goal, this
+/// panics with the current iteration's surface.
+///
+/// The authoritative current surface lives in `docs/process/plan.md` *Now*.
+#[test]
+#[ignore = "Phase 4 empirical-loop probe; see plan.md *Now*"]
+fn phase4_application_ensure_all_started_elixir() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skipping phase4 probe: mise OTP 28.3 not installed");
+        return;
+    };
+    let Some(elixir_root) = mise_elixir_root() else {
+        eprintln!("skipping phase4 probe: mise Elixir 1.19.4-otp-28 not installed");
+        return;
+    };
+
+    let mut ebins = collect_otp_ebin_dirs(&otp_root);
+    ebins.extend(collect_elixir_ebin_dirs(&elixir_root));
+    assert!(
+        !ebins.is_empty(),
+        "expected at least one ebin dir under {} + {}",
+        otp_root.display(),
+        elixir_root.display()
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    for ebin in &ebins {
+        sched.code_path_mut().add_pathz(ebin.clone());
+    }
+
+    // Mirror the Phase 3 probe: pre-register logger before kernel starts.
+    let script = make_script(vec![
+        BootInstruction::KernelProcess(KernelProcessEntry {
+            name: atom("logger"),
+            module: atom("logger_server"),
+            function: atom("start_link"),
+            args: vec![],
+        }),
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("application"),
+            function: atom("ensure_all_started"),
+            args: vec![erly_etf::Term::Atom(atom("kernel"))],
+        }),
+        BootInstruction::Apply(ApplyEntry {
+            module: atom("application"),
+            function: atom("ensure_all_started"),
+            args: vec![erly_etf::Term::Atom(atom("elixir"))],
+        }),
+    ]);
+
+    let outcome = BootExecutor::new(&mut sched).run(&script);
+
+    if let Err(e) = outcome {
+        panic!("phase4 probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}");
+    }
+
+    let (ctrl, _ets) = sched.application_env_mut();
+    assert!(
+        ctrl.is_running("elixir"),
+        "phase4 probe: apply returned normally but elixir is NOT running. \
+         Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace to \
+         name the new iteration surface; update the probe's panic / iteration \
+         comments to match."
+    );
+}

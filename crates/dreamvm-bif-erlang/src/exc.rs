@@ -90,6 +90,30 @@ pub fn bif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:error/3
+// ---------------------------------------------------------------------------
+
+/// `erlang:error/3` -- raises `error:Reason` with `Args` shaping the
+/// stacktrace's top frame and `Options` carrying EEP-54 metadata.
+///
+/// Identical semantics to [`bif_error_2`] from the perspective of a
+/// `try`/`catch`: the caught reason is `Reason`, the top stacktrace frame
+/// shows `Args`. The `Options` term is an EEP-54 keyword list (currently
+/// `[{error_info, #{...}}]`) carrying static metadata that the runtime
+/// would attach to the top frame's location for richer formatter output.
+/// DREAM does not yet route EEP-54 metadata through its stacktrace
+/// representation -- the option is accepted and discarded. The exception
+/// term reaching `try`/`catch` is identical to `error/2`.
+///
+/// OTP source: `bif.c` line 1492 (`error_3`). Sets
+/// `fvalue = TUPLE2(Reason, Args)` and raises `EXC_ERROR_3` (extending
+/// `EXC_ERROR_2` with the EEP-54 error-info attached at `error.h:128`).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 3, cost = 1)]
+pub fn bif_error_3(reason: Term, call_args: Term, _options: Term) -> Result<Term, Exception> {
+    Err(Exception::error_2(reason, call_args))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:throw/1
 // ---------------------------------------------------------------------------
 

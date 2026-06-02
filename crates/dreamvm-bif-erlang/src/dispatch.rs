@@ -38,7 +38,10 @@ use crate::counters::{
     COUNTERS_COST, bif_counters_add_inner, bif_counters_get_inner, bif_counters_info_inner,
     bif_counters_new_inner, bif_counters_put_inner, bif_counters_sub_inner,
 };
-use crate::exc::{EXC_COST, bif_error_2_inner, bif_error_inner, bif_exit_inner, bif_throw_inner};
+use crate::exc::{
+    EXC_COST, bif_error_2_inner, bif_error_3_inner, bif_error_inner, bif_exit_inner,
+    bif_throw_inner,
+};
 use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_inner, bif_io_format_2_inner, bif_io_format_3_inner,
     bif_io_fwrite_1_inner, bif_io_fwrite_2_inner, bif_io_fwrite_3_inner,
@@ -304,6 +307,11 @@ fn shim_error(args: &[Term]) -> Result<Term, Exception> {
 fn shim_error_2(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 2);
     bif_error_2_inner(args[0].clone(), args[1].clone())
+}
+
+fn shim_error_3(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    bif_error_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
 }
 
 fn shim_throw(args: &[Term]) -> Result<Term, Exception> {
@@ -1105,6 +1113,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: EXC_COST,
         func: shim_error_2,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "error",
+        arity: 3,
+        cost: EXC_COST,
+        func: shim_error_3,
     },
     BifEntry {
         module: "erlang",

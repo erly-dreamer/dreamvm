@@ -4680,6 +4680,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::BsGetUtf8 { fail, ms, dst } => self.op_bs_get_utf8(fail, ms, dst, module),
 
+            Instruction::BsSkipUtf8 { fail, ms } => self.op_bs_skip_utf8(fail, ms, module),
+
             Instruction::BsGetUtf16 {
                 fail,
                 ms,
@@ -9656,6 +9658,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         dispatch::binary::get_utf8(self.process, &self.cur_module, *fail, ms, *dst)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_skip_utf8 {fail, ms} -- decode + discard one UTF-8 code point.
+    /// Mirrors `bs_get_utf8` but does not bind a destination; the OTP rewrite
+    /// at `ops.tab:1287` is `i_bs_get_utf8 Ms Fail x` (scratch X destination).
+    /// Opcode helper for [`Instruction::BsSkipUtf8`].
+    fn op_bs_skip_utf8(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::skip_utf8(self.process, &self.cur_module, *fail, ms)?;
         Ok(DispatchStep::Continue)
     }
 

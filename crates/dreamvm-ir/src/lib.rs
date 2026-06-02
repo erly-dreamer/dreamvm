@@ -1407,6 +1407,26 @@ pub enum Instruction {
         dst: Register,
     },
 
+    /// `bs_skip_utf8 {fail, ms}` -- decode one UTF-8 code point from the
+    /// match context in `ms` and discard the value; advance the context on
+    /// success, branch to `fail` on truncation or a malformed sequence.
+    ///
+    /// OTP's `ops.tab:1287` rewrites `bs_skip_utf8 Fail Ms Live Flags` into
+    /// `i_bs_get_utf8 Ms Fail x` -- i.e. it routes through the same
+    /// `erts_bs_get_utf8` body as `bs_get_utf8` but binds the result into
+    /// the scratch X register. DREAM models the skip explicitly so the IR
+    /// does not need a scratch-register convention: the dispatch helper
+    /// performs the decode and only commits the context advance on success.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1287` and the
+    /// `erts_bs_get_utf8` body at `erts/emulator/beam/erl_bits.c:2115`.
+    BsSkipUtf8 {
+        /// Failure label.
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+    },
+
     /// `bs_init_writable` -- initialise a writable binary in X(0).
     ///
     /// Zero-operand opcode. On entry X(0) holds the desired initial capacity

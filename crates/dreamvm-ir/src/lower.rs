@@ -1856,6 +1856,27 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_skip_utf8/4 -- decode + discard one UTF-8 code point.
+        //
+        // Operands: Fail Ms Live Flags. OTP rewrites this to
+        // `i_bs_get_utf8 Ms Fail x` (`ops.tab:1287`), routing through the
+        // same body as `bs_get_utf8` with the scratch X register as the
+        // destination. DREAM models the skip explicitly to avoid a
+        // scratch-register convention -- the helper decodes, commits the
+        // context advance on success, and never writes a destination.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1287`.
+        // ------------------------------------------------------------------
+        "bs_skip_utf8" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            // args[2] = Live (GC hint); args[3] = Flags (no UTF-8 endianness);
+            // both intentionally dropped.
+            out.push(Instruction::BsSkipUtf8 { fail, ms });
+        }
+
+        // ------------------------------------------------------------------
         // bs_get_utf16/5 -- one UTF-16 code point from a match context.
         //
         // Operands: Fail Ms Live Flags Dst. OTP's `ops.tab:1291` rewrite

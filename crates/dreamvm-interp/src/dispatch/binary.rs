@@ -599,6 +599,45 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_skip_utf8 {fail, ms}` -- decode and discard one UTF-8 code point from
+/// the match context in `ms`. The decoded value is dropped; on success the
+/// advanced context is written back to its register, on truncation or a
+/// malformed sequence control branches to `fail` without committing.
+///
+/// Mirrors `get_utf8` but does not store a destination -- the
+/// `bs_skip_utf*` family discards the decoded code point per OTP's
+/// `bs_instrs.tab:1287` (which routes through `i_bs_get_utf8` with the
+/// scratch X register as the destination).
+pub(crate) fn skip_utf8<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            name: "bs_skip_utf8: source register did not hold a match context",
+        })?;
+
+    match ctx.get_utf8() {
+        Ok(_cp) => {
+            store_register(ms_reg, ctx_term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+            branch_fail(process, module, fail)
+        }
+        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            name: "bs_skip_utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
+        }),
+    }
+}
+
 /// `bs_get_utf16 {fail, ms, flags, dst}` -- decode one UTF-16 code point
 /// (one 16-bit code unit, or a surrogate pair) and bind it as a small
 /// integer in `dst`. The endianness comes from `flags.little`/`native`.
