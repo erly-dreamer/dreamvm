@@ -50,9 +50,53 @@ thread_local! {
 
 /// Set the trace-thread-local pid label. Called by the dispatch loop at
 /// every slot entry; the value lives until the slot returns. Cleared on
-/// slot end via the `Drop`-style guard the dispatch loop installs.
+/// slot end via the [`TracePidGuard`]-style guard the dispatch loop installs.
 pub fn set_current_pid(pid: Option<u64>) {
     CURRENT_PID.with(|c| c.set(pid));
+}
+
+/// Read the current trace-thread-local pid label.
+///
+/// Used by [`TracePidGuard`] to save the prior pid at install time so it
+/// can be restored on drop. Cheap atomic load on the thread-local.
+pub fn current_pid() -> Option<u64> {
+    CURRENT_PID.with(|c| c.get())
+}
+
+/// RAII guard around the trace-pid thread-local.
+///
+/// `TracePidGuard::install(pid)` saves the prior thread-local value and
+/// writes `pid`; the guard's `Drop` restores the prior value. This makes
+/// nested dispatch_loop re-entries (the `apply_fun` recursion path) save
+/// and restore correctly, and -- crucially -- clears the thread-local
+/// when the outermost guard drops, so any post-dispatch trace site fires
+/// with a fresh `None` rather than the stale pid of the last slot that
+/// happened to dispatch on this thread.
+///
+/// Iter-36 follow-up: the bare `set_current_pid` left the thread-local
+/// set forever after the first slot; if a `trace(...)` call ever fired
+/// outside a dispatch slot (a BIF body run from a test, a future code
+/// path) it would mis-attribute to whichever process was the last
+/// dispatcher's pid.
+#[must_use = "TracePidGuard restores the prior thread-local on drop; binding it as `_` would drop immediately"]
+pub struct TracePidGuard {
+    prior: Option<u64>,
+}
+
+impl TracePidGuard {
+    /// Install `pid` as the current trace-thread-local value, returning a
+    /// guard whose drop restores whatever was there before.
+    pub fn install(pid: u64) -> Self {
+        let prior = current_pid();
+        set_current_pid(Some(pid));
+        Self { prior }
+    }
+}
+
+impl Drop for TracePidGuard {
+    fn drop(&mut self) {
+        set_current_pid(self.prior);
+    }
 }
 
 /// Dispatch outcome emitted on a trace line.

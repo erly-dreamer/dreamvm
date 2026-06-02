@@ -29,7 +29,7 @@ use thiserror::Error;
 mod dispatch;
 mod dispatch_trace;
 
-use dispatch_trace::{DispatchOutcome, set_current_pid as set_trace_pid, trace as trace_dispatch};
+use dispatch_trace::{DispatchOutcome, TracePidGuard, trace as trace_dispatch};
 
 pub use dispatch_trace::trace_autoload_error;
 
@@ -4152,6 +4152,13 @@ pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
     bif_table: &'a dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     preemptible: bool,
+    /// RAII guard for the dispatch-trace pid thread-local. Dropped after
+    /// every other field on `Dispatcher` -- struct fields drop in
+    /// declaration order, so listing this last means it tears down last,
+    /// restoring the prior trace-pid only after any side effects from
+    /// trailing dispatcher state are done. The leading underscore tells
+    /// the borrow checker we hold it solely for `Drop`.
+    _trace_pid_guard: TracePidGuard,
 }
 
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
@@ -4184,7 +4191,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             process.module_table = Some(Arc::clone(mt));
         }
 
-        set_trace_pid(Some(process.pid.0.id() as u64));
+        let trace_pid_guard = TracePidGuard::install(process.pid.0.id() as u64);
 
         Self {
             process,
@@ -4192,6 +4199,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             bif_table,
             proc_ctx,
             preemptible: true,
+            _trace_pid_guard: trace_pid_guard,
         }
     }
 
@@ -7139,6 +7147,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        // Defensive: pdict BIFs (`put/2` etc.) are NOT `gcbif` per OTP's
+        // `bif.tab` -- the compiler should never lower them onto this
+        // path. If a future OTP version or an IR-lowering bug ever does
+        // route one here, the BifTable stub silently returns `undefined`
+        // and `proc_lib:init_p`-style `put('$ancestors', ...)` becomes
+        // a no-op again (the iter-43 bug). Catch the misrouting in
+        // debug builds before it silently corrupts a boot.
+        debug_assert!(
+            !self.is_pdict_bif(*bif),
+            "GcBif2 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab; \
+             see Dispatcher::is_pdict_bif + try_pdict_bif_2 (iter 43)"
+        );
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
         match self.bif_table.dispatch(*bif, &[av, bv]) {
@@ -7167,6 +7187,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        // Defensive: pdict BIFs (`get/1`, `erase/1`, `get_keys/1`) are
+        // NOT `gcbif` per OTP's `bif.tab`. See `op_gc_bif2` for the
+        // full rationale and the iter-43 bug class this guards against.
+        debug_assert!(
+            !self.is_pdict_bif(*bif),
+            "GcBif1 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab; \
+             see Dispatcher::is_pdict_bif + try_pdict_bif_1 (iter 43)"
+        );
         let av = eval_operand(a, self.process)?;
         match self.bif_table.dispatch(*bif, &[av]) {
             Ok(result) => {
@@ -7307,6 +7335,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         Some(self.process.pdict_put(key.clone(), val.clone()))
+    }
+
+    /// Non-mutating "is this a pdict BIF?" check.
+    ///
+    /// Pdict BIFs (`erlang:get/{0,1}`, `put/2`, `erase/{0,1}`,
+    /// `get_keys/{0,1}`) need `&mut Process` access that the BifTable
+    /// stubs can't carry; the `op_bif{0,1,2}` paths route them through
+    /// `self.process.pdict_*` via `try_pdict_bif_{0,1,2}`. This
+    /// classifier exists to debug_assert that `op_gc_bif{1,2}` NEVER
+    /// see one: OTP's `bif.tab` classifies no pdict op as `gcbif`, so
+    /// the compiler should not emit `gc_bif{1,2}` for them; an
+    /// assertion catches any future OTP bump or IR-lowering bug that
+    /// silently misroutes a pdict call to the stub. Defensive.
+    fn is_pdict_bif(&self, bif: BifRef) -> bool {
+        self.bif_table.entry_view(bif).is_some_and(|e| {
+            e.module == "erlang" && matches!(e.function, "get" | "put" | "erase" | "get_keys")
+        })
     }
 
     /// Float-arithmetic family (v0.5 A3).

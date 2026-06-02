@@ -521,30 +521,81 @@ pub fn bif_nodes_0() -> Result<Term, Exception> {
 
 /// `erlang:nodes/1` -- connected nodes of the given type(s).
 ///
-/// Accepts `visible | connected | hidden | this | known` or a list thereof.
-/// DREAM at v0.5 is a single-node VM; all variants return `[]`.
-/// Raises `badarg` for values that are neither a valid atom nor a list.
+/// Accepts `visible | connected | hidden | this | known` or a list of
+/// those atoms. DREAM at v0.5 is a single-node VM:
+///
+/// - `visible | connected | hidden` -- no connected peers; returns `[]`.
+/// - `this | known` -- includes the local node; returns `[node()]`
+///   (i.e. `[nonode@nohost]` in non-distributed mode). BEAM-compat:
+///   OTP's `bif.c::nodes_1` always includes `erts_this_node` in the
+///   `this` and `known` results; iter-46 returning `[]` for these was
+///   a real divergence (`global_group`, `net_kernel`, `auth`, and
+///   several Phoenix release-mode paths walk `nodes(this)` to discover
+///   self -- empty result misleads them).
+///
+/// List form: union of the per-atom results (each variant contributes
+/// its set, deduped). Raises `badarg` for any non-recognised atom in
+/// the list or for non-atom / non-list inputs.
 ///
 /// OTP source: `bif.c` `nodes_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 1, cost = 1)]
 pub fn bif_nodes_1(arg: Term) -> Result<Term, Exception> {
-    // Validate the argument is a recognised atom or a list.
     match &arg.0 {
         Repr::Atom(a) => {
-            let name = a.atom().as_str();
-            if matches!(name, "visible" | "connected" | "hidden" | "this" | "known") {
-                Ok(Term::nil())
+            let include_self = classify_node_type(a.atom().as_str())?;
+            Ok(if include_self {
+                cons_self()
             } else {
-                Err(Exception::badarg_no_interner())
-            }
+                Term::nil()
+            })
         }
         Repr::Nil => Ok(Term::nil()),
         Repr::Cons(_) => {
-            // List of type atoms: accept (we are always empty anyway).
-            Ok(Term::nil())
+            // Walk the list, classifying each atom; any non-recognised
+            // entry (or non-atom) is badarg.
+            let mut include_self = false;
+            let mut cur = &arg;
+            loop {
+                match &cur.0 {
+                    Repr::Nil => break,
+                    Repr::Cons(pair) => {
+                        let head_atom = match &pair.0.0 {
+                            Repr::Atom(a) => a.atom().as_str(),
+                            _ => return Err(Exception::badarg_no_interner()),
+                        };
+                        if classify_node_type(head_atom)? {
+                            include_self = true;
+                        }
+                        cur = &pair.1;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            }
+            Ok(if include_self {
+                cons_self()
+            } else {
+                Term::nil()
+            })
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Returns `true` if the node-type atom includes the local node in its
+/// result set (`this` and `known` do; `visible | connected | hidden`
+/// don't). Errors on unrecognised atoms.
+fn classify_node_type(name: &str) -> Result<bool, Exception> {
+    match name {
+        "visible" | "connected" | "hidden" => Ok(false),
+        "this" | "known" => Ok(true),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `[node()]` -- a one-element list containing the local node atom.
+/// Used by the `this` / `known` arms of `nodes/{1,2}`.
+fn cons_self() -> Term {
+    Term(Repr::Cons(Box::new((atom_nonode(), Term::nil()))))
 }
 
 /// `erlang:nodes/2` -- connected nodes with per-node info.
@@ -552,12 +603,46 @@ pub fn bif_nodes_1(arg: Term) -> Result<Term, Exception> {
 /// `nodes(Type, InfoOpts)` returns `[{Node, InfoMap}]` where `InfoOpts` is a
 /// map with optional boolean keys `connection_id`, `node_type`,
 /// `nodedown_reason`. DREAM at v0.5 has no connected peers; returns `[]`
-/// regardless of `Type` and `InfoOpts`.
+/// regardless of `Type` and `InfoOpts` for `visible | connected | hidden`.
+/// For `this | known`, returns `[{node(), #{}}]` -- the local node with
+/// an empty info map (DREAM's single-node has no per-connection info to
+/// populate). `InfoOpts` validity is enforced (must be a map) but
+/// requested keys (`connection_id`, `node_type`, `nodedown_reason`) are
+/// not currently included in the info map -- a v0.5 honest gap. Real
+/// per-key info lands when distribution adds per-connection metadata.
 ///
 /// OTP source: `bif.c` `nodes_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 2, cost = 1)]
-pub fn bif_nodes_2(_arg: Term, _opts: Term) -> Result<Term, Exception> {
-    Ok(Term::nil())
+pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
+    // Enforce InfoOpts is a map (the OTP-faithful badarg shape).
+    if !matches!(&opts.0, Repr::Map(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    // Reuse the nodes/1 classification, then wrap each included node in
+    // `{Node, #{}}` per the nodes/2 return shape.
+    let nodes = bif_nodes_1_inner(arg)?;
+    // Wrap each list element in {Node, #{}}. For DREAM single-node this
+    // is either `[]` (visible/connected/hidden) or `[{nonode@nohost, #{}}]`
+    // (this/known) -- both small. Build the wrapped list inline.
+    let mut wrapped = Term::nil();
+    let mut cur = nodes;
+    let mut elements: Vec<Term> = Vec::new();
+    loop {
+        match cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let (head, tail) = *pair;
+                let info_map = Term(Repr::Map(Default::default()));
+                elements.push(Term(Repr::Tuple(vec![head, info_map])));
+                cur = tail;
+            }
+            _ => unreachable!("nodes/1 always returns a proper list"),
+        }
+    }
+    for entry in elements.into_iter().rev() {
+        wrapped = Term(Repr::Cons(Box::new((entry, wrapped))));
+    }
+    Ok(wrapped)
 }
 
 // ---------------------------------------------------------------------------
