@@ -141,45 +141,22 @@ diagnostic landing + this iter's follow-up sweep:
 
 Still open:
 
-- **`set_trace_pid(Some(_))` never gets a clearing call.** The
-  thread-local pid set at `dispatch_loop` entry persists across the
-  loop's exit. If a test or non-dispatch code path later calls
-  `trace_dispatch(...)` (e.g. from a BIF body invoked outside a
-  scheduler slot), the wrong pid attaches to the line. Fix: wrap the
-  `set_trace_pid(Some(...))` in a `DispatchTraceGuard` struct whose
-  `Drop` calls `set_trace_pid(None)`, and hold one for the loop body.
-  Cosmetic at v0.5 (the only `trace_dispatch` callers ARE inside the
-  dispatch loop); becomes a real bug if/when traces fire outside it.
+- **DONE (post-Phase-3 hardening commit `3d44613`)** --
+  `set_trace_pid` guard. `TracePidGuard` in `dispatch_trace.rs`
+  save/restores the prior pid on drop; `Dispatcher` holds one as
+  a field so the outermost drop clears the thread-local. Nested
+  `apply_fun` re-entries save-and-restore correctly.
 
-- **External fun → BIF mis-routes through the user-module body.** A
-  `make_fun(erlang, +, 2)` invoked via `erlang:apply/2` (or any
-  closure with `fun_label == u32::MAX` whose target is a registered
-  BIF) currently looks up `module_table` and dispatches into the
-  auto-loaded `.beam` body. For BIFs that body is
-  `erlang:nif_error(undef)` (the stub OTP compiles for C-BIF
-  declarations). The fast-path **BIF table lookup** that the regular
-  CallExt arm does ahead of user-module dispatch is missing from the
-  external-fun path in both the `apply_fun_inner` external-fun arm
-  and `prepare_apply2_dispatch`'s external-fun arm. Latent (no
-  Phase 3 surface has hit this yet -- closures-to-BIFs are common in
-  `lists:map(fun erlang:atom_to_list/1, Atoms)`-style code that DREAM
-  hasn't reached) but the fix is mechanical: add a `bif_table.lookup`
-  pass before the module-table lookup in both sites, matching the
-  Phase 0 BEAM-faithful BIF priority (task #71). The same logic is
-  already present in the regular `CallExt` / `CallExtOnly` arms;
-  consolidating into a shared "resolve a closure target" helper would
-  also fix iter-32's apply/2 module-swap divergence as a class.
-
-  **Suspected relation to iter-38 wedge:** the iter-3 strip_path
-  crash lands at `erlang.beam:989` (FuncInfo of fun_info_mfa/1).
-  The synthetic top frame names `erlang:fun_info_mfa(<charlist>)`,
-  suggesting *something* invoked fun_info_mfa with a charlist arg.
-  An external fun targeting fun_info_mfa/1 via apply_fun would
-  route through the user-module body (per this latent bug) and
-  could surface this shape via a different control-flow path than
-  any direct CallExt. Worth pulling forward as iter 39 -- the fix
-  is mechanical, and even if it doesn't resolve the wedge, it
-  closes a Phase 0 BEAM-faithfulness gap on the path to Phoenix.
+- **External fun → BIF mis-routes** -- BOTH sites now fixed.
+  `prepare_apply2_dispatch` got the `Apply2Setup::BifResult` branch
+  in iter 42 Stage 3 (`b59945c`); `apply_fun_inner`'s external-fun
+  arm already had the `bif_table.lookup` ahead of module-table
+  dispatch (lib.rs:3572-3574). Consolidating the two into a shared
+  "resolve a closure target" helper is still a worthwhile cleanup
+  -- there's duplicate logic in three places now (regular CallExt,
+  prepare_apply2_dispatch, apply_fun_inner) -- but no longer a
+  latent BEAM-compat bug. Pull when next iter touches closure
+  resolution.
 
 - **`prepare_apply2_dispatch` allocates owned strings on every call**
   for `closure_mod_name` / `closure_fun_name` (used only by
@@ -226,13 +203,50 @@ Known surfaces to watch for:
   Erlang-wrapper layer on top. Expect a batch of numeric +
   binary/atom-conversion BIFs to surface early (`abs/1`, `floor/1`,
   `ceil/1`, `binary_to_list/{1,3}`, `atom_to_binary/{1,2}`,
-  `binary_to_integer/{1,2}`). The bif-gap-sweep process note above
-  describes how to batch them rather than land one per iter.
+  `binary_to_integer/{1,2}`). (Iter 44 landed the numeric trio
+  `abs/1` / `ceil/1` / `floor/1`; the bif-gap-sweep is the right
+  next-tool when Phase 4 surfaces another batch.)
 - **`:elixir` application start invokes `:code.ensure_loaded` for
   a swath of modules at once.** Currently each autoload is
   individually serviced; profile the boot time once we get there
   and decide whether bulk-load fast-path is needed (probably not
   for v0.5; it is a Z4-perf-tail item).
+- **`prim_tty.beam` and `user_drv.beam` cannot be IR-lowered.**
+  Phase 3 sidestepped by adding `{nouser, []}` to the synthesised
+  `init:get_arguments/0` answer in iter 46, so `user_sup` chose
+  the no-tty boot path. `prim_tty` uses `nif_start` (opcode 179)
+  -- same KnownGap as `prim_file` -- and `user_drv` uses opcode
+  139 (`bs_skip_utf8`) which DREAM does not lower. Elixir's `IO`
+  surface may want a real user driver; Phoenix probably doesn't
+  until the CLI tools layer (`mix release` etc.). Pinned by
+  `crates/dreamvm/tests/phase3_otp_module_loadability.rs`.
+- **iter-46 stubs that lie if anyone reads back.** Captured here
+  so the next iter that surfaces a re-read knows to fix-not-stub:
+  - `rand:seed/2` returns `ok` (real return is a `state()` tuple);
+    `rand:uniform/1` always returns `1`. global:init's
+    `_ = rand:seed(...)` and the `CreX` derivation work because
+    the boot path doesn't pattern-match the result or require
+    distinct random values. Any Phase 4+ consumer that needs
+    actual randomness (load-distribution, jittered timeouts,
+    random keys) will silently get the same answer every call --
+    surface, then implement the real `rand` BIFs (rand.beam
+    can't be lowered: opcode 118 `bs_get_float2`).
+  - `process_flag/2` silent-accept for `async_dist` / `sensitive`
+    / `monitor_nodes` (iter 45a) always returns prior-value
+    `false`, regardless of what was actually stored. If a Phase
+    4+ caller toggles a flag and reads the prior to make a
+    decision, they get a wrong answer. Fix: add per-process
+    storage for the flag (a `HashMap<&'static str, Term>` or
+    explicit bools on `ProcessImpl`) when a real consumer
+    surfaces.
+  - `erlang:system_flag/2` `system_logger` returns the C-BEAM
+    initial `undefined` regardless of what was set. Real OTP
+    semantics: it stores per-VM and returns the prior pid /
+    atom on subsequent calls.
+  - `nodes/2`'s InfoMap is always `#{}` -- the requested keys
+    (`connection_id`, `node_type`, `nodedown_reason`) are
+    deliberately not populated. Surface a consumer that
+    pattern-matches the map and implement the key set then.
 
 ### Phase 6 / 7 readiness items
 
@@ -313,6 +327,24 @@ iter 11; it unblocks it. Subsequent iterations name the next gap.
   arms), iter-38 `DREAMVM_TRACE_RETURN` + iter-39
   `Apply2Setup::BifResult` BIF-priority fix landed cleanly on
   top. See plan.md *Last completed* for the full narrative.
+
+- **`op_call_ext` and `op_call_ext_only` are each ~1000 lines** with
+  12+ intercept families inline (hibernate intercept, pdict pass-
+  through, `process_info(self, ...)` shortcut, `apply/{2,3}` intercept,
+  `application_controller:*` intercept, `code:*` intercept,
+  `erts_internal:*` intercept, scheduler-state `erlang:*` intercept,
+  `ets:*` intercept, lists-HO / maps-HO / ets-HO intercepts, and
+  the user-module fallback). Iter 42 made per-opcode methods cheap;
+  sub-extracting each intercept family into its own helper
+  (`intercept_hibernate`, `intercept_apply2`, `intercept_ac`,
+  `intercept_code`, ...) would collapse the two giant methods into
+  a clean "try-intercept-then-fallback" cascade. Not blocking; pull
+  when next iter touches CallExt for a real reason. The pattern is
+  already mature -- the intercept helpers exist as free functions
+  (`dispatch_application_controller`, `dispatch_code_bif`,
+  `dispatch_erts_internal_bif`, etc.); the extraction work is
+  threading `&mut self` into each call site rather than passing
+  `process / proc_ctx / bif_table` as separate args.
 
 - **`dreamvm-term::float_fmt` retirement is blocked by a layer cycle.**
   The Phase 1 scope doc called for retiring `float_fmt` on contact with
