@@ -58,18 +58,6 @@ Bounded = single chunk of work, no substrate prerequisites.
   thin wrapper that calls `logger:log/3`). Same shape as logger
   option (a). Bounded once that pattern is established.
 
-- **`undef` synthetic-top-frame carries arity (not args list) at
-  11 of 15 raise sites.** The logger work fixed
-  `CallExt` / `CallExtOnly` / `Apply` (4 sites) to pass the args
-  LIST in `Exception::undef_with_mfa_no_interner`'s third element
-  via `args_list_for_undef(arity)`, so OTP pattern-matchers
-  expecting `[{Mod, Fun, [Args], _}|_]` see what they expect. The
-  remaining 11 sites (CallFun arms, apply_fun arms, ApplyLast
-  arms, autoload-failure arms) still pass arity. OTP would put the
-  args list at all 15. Bounded: pull args from `x_regs[0..arity]`
-  the same way `args_list_for_undef` does, at each remaining raise
-  site. Grep `undef_with_mfa_no_interner` in
-  `crates/dreamvm-interp/src/lib.rs`.
 
 ## BEAM-compat bugs (substantial substrate)
 
