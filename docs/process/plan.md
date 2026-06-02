@@ -62,8 +62,8 @@ canonical reference an agent reads BEFORE starting that phase.
 | 1 -- File I/O (erly-first) | DONE | `file:consult` of a real `.app` works end-to-end; `prim_file:*` + `file:*` registered; erly-host adopted (task #70) | `docs/stewardship/erly-boundary.md` |
 | 2 -- Dual-impl + BIF gap-fill | DONE | OTP `.boot` executor + dual-AC selector (ADR 0011); survey-driven BIF gap-fill batches 1-5 | `docs/decisions/0011-dual-application-controller.md` |
 | 3 -- OTP kernel/stdlib boot | DONE | `application:ensure_all_started(kernel)` reports kernel `running` on the probe at `crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]` flag dropped in the same commit when it goes green) | `docs/process/loop.md` + `docs/crates/dreamvm-interp.md` for dispatch arms |
-| 4 -- Elixir + `:logger` boot | IN FLIGHT | `application:ensure_all_started(elixir)` runs and `:logger`'s handler chain accepts a `log/2` call -- known landmine: `logger:macro_log` short-circuits the OTP handler chain, see `backlog.md` | the iter trace + Elixir source under `~/github/elixir-lang/elixir/lib/elixir/` |
-| 5 -- Phoenix + bandit boot | after | the acceptance app at `acceptance/phoenix_app/` boots; the HTTPS endpoint listens on the per-node port; PubSub + Presence are registered cross-node | the acceptance app source + `acceptance/phoenix_app/lib/` |
+| 4 -- Elixir + `:logger` boot | DONE | `application:ensure_all_started(elixir)` returns `{ok, _}`, the Elixir `:logger` application boots, and `logger:log(info, _)` runs through the handler chain. Probe at `crates/dreamvm/tests/phase4_elixir_boot.rs` runs on the regular gate (`#[ignore]` dropped at iter 53). | iter 53 commit + `docs/crates/dreamvm-bif-erlang.md` *v0.5 Phase 4 BIF expansion* |
+| 5 -- Phoenix + bandit boot | IN FLIGHT | the acceptance app at `acceptance/phoenix_app/` boots; the HTTPS endpoint listens on the per-node port; PubSub + Presence are registered cross-node | the acceptance app source + `acceptance/phoenix_app/lib/` |
 | 6 -- G1b assertions | gate | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) flip from `#[ignore]`-d to passing (task #25) | `crates/dreamvm-acceptance/tests/cluster.rs` |
 | 7 -- close-out (tag) | gate | G2 smoke personas (#26) green; Z4 perf <=1.5x C BEAM + cold start <100ms (#31, gates the tag); Z5 release-readiness walks (#32); Z6 tag cut (#33) | `docs/process/smoke-test-discipline.md` + `~/projects/dreamvm-docs/roadmap/discussion.md` for the perf bar |
 
@@ -108,46 +108,63 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 4 mid-iter -- diagnose `Elixir.Enum:drop/2` function_clause
-inside Logger.Formatter:compile/1 list comprehension.** The probe at
-`crates/dreamvm/tests/phase4_elixir_boot.rs` reaches
-`application:ensure_all_started(elixir) == {ok, _}` (iter 50 close-out)
-and starts the Elixir `:logger` application's boot. `Logger.App:start/2`
-runs through `Keyword.put_new_lazy(:formatter, &Logger.default_formatter/0)`,
-the closure resolves to Logger.default_formatter/0, which calls
-Logger.Formatter.new/1 -> compile/1 -> `for part <- Regex.split(...) do
-case part of ... end end`.
+**Phase 5 open -- Phoenix + bandit boot.** Phase 4 closed at iter 53
+with `application:ensure_all_started(elixir)` + the Elixir `:logger`
+application both `running` and `logger:log(info, _)` exercising the
+handler chain. The probe at
+`crates/dreamvm/tests/phase4_elixir_boot.rs` runs on the regular gate.
 
-Inside the list comprehension Elixir's `Enum.map/2` dispatches into
-`Enum.drop/2` with args `[Binary("\n"), Fun(-compile/1-fun-0-/1)]`,
-which has no matching clause (Enum.drop expects `(enumerable, integer)`).
-The closure is the comprehension body itself. The wrong-args call
-strongly suggests Regex.split returned a non-list shape that pushes
-Enum.map into its non-list fallback clause whose internal reducer
-mis-dispatches into Enum.drop. Real Elixir at the same input returns
-the expected list; the divergence is DREAM-side -- likely in
-`re:run/3`'s output shape for `[:global, capture: [head, tail]]` or in
-how Elixir's `%Regex{}` struct literal decodes from the .beam file.
+Phase 5 boots the committed acceptance Phoenix app at
+`acceptance/phoenix_app/` (counter + PubSub + Presence; see ADR 0010).
+The first iter wires a Phase 5 probe analogous to phase4: load the
+app's ebin onto the code path, drive
+`application:ensure_all_started(phoenix_app)`, observe the first
+surface, fix, iterate.
 
-**Definition of done:** `application:ensure_all_started(elixir)` returns
-`{ok, _}` AND the Elixir `:logger` application boots AND a
-`logger:log/2` call routes through the configured handler chain;
-`#[ignore]` flag dropped on the Phase 4 probe.
+**Definition of done:** the acceptance app boots, the HTTPS endpoint
+listens on the per-node port, PubSub + Presence are registered. The
+4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` flip from
+`#[ignore]` to passing.
 
 ## Up next
 
-**Diagnose Regex.split divergence then continue.** The next iter
-runs a small `:re.run(Pattern, Subject, [:global, capture: [head, tail]])`
-through DREAM in isolation and compares the result Term against real
-OTP. Likely fixes once the divergence is named:
-- re:run/3 output shape (named-capture global path is most suspect)
-- The `%Regex{}` struct literal decoding
-- One of Elixir.Regex's other helper functions
-After Logger.Formatter:compile/1 is green, the next surface is
-`logger:add_handler` integration and the `:logger.log/2` handler-chain
-test at the end of the probe.
+**Phase 5 first iter: wire the probe.** Mirror `phase4_elixir_boot.rs`'s
+shape -- add Elixir app + Phoenix app ebins to the code path, drive
+`application:ensure_all_started(phoenix_app)` through the
+`BootExecutor`. Run with the trace knobs to surface the first blocker.
+
+**Pre-Phase-5 substrate inventory (queued in backlog).** Before
+opening Phase 5, audit the iter-47-52 substrate-vs-stub decisions
+(`io:setopts` lies on read-back, `monitor_nodes` lies, etc.) and
+decide which need real implementations before Phoenix exercises
+them. See `backlog.md` *Post iters 47-52 issues queue*.
 
 ## Last completed
+
+**iter 53 -- Phase 4 close-out: cross-module closure dispatch + binary_to_atom.**
+Two fixes together unblocked the Elixir Logger boot, closing the
+Phase 4 DoD. Probe at `phase4_elixir_boot.rs` drops `#[ignore]` and
+joins the regular gate.
+
+1. **`op_call_fun` / `op_call_fun2` regular-closure dispatch was
+   one-module wrong.** The label resolved against `self.cur_module`
+   -- the caller's module, not the closure's defining module. When
+   `:lists.map` invoked a fun defined in `Logger.Formatter`, the
+   label landed on a random offset of `lists.beam` and executed
+   whatever bytecode lived there -- the `@deprecated` literal of
+   `Elixir.Enum`, returned for every input element. Diagnosed via
+   the step-by-step isolation probe at
+   `crates/dreamvm/tests/phase4_regex_split_diag.rs` which proved
+   `re:run` and `Elixir.Regex.split` were correct in isolation;
+   only `Enum.map` + closure showed the divergence. The fix mirrors
+   `apply_fun_inner`'s already-correct arm: prefer `cur_module` if
+   the names match, else `process.module_table.get(closure.module)`.
+
+2. **`erlang:binary_to_atom/{1,2}` + `binary_to_existing_atom/{1,2}`
+   + `atom_to_binary/{1,2}` BIFs.** The
+   `Elixir.Logger.Formatter:compile/1` comprehension's case body
+   does `binary_to_atom(Code, utf8)` to convert format-pattern keys.
+   The user-module body raised `nif_error(undefined)`.
 
 **iters 47-52 -- Phase 4 buildout: substrate for the Elixir boot.**
 Six iters added the BIF surface and IR features that took the probe from
