@@ -213,28 +213,19 @@ Known surfaces to watch for:
     random keys) will silently get the same answer every call --
     surface, then implement the real `rand` BIFs (rand.beam
     can't be lowered: opcode 118 `bs_get_float2`).
-  - `process_flag/2` silent-accept for `async_dist` / `sensitive`
-    (iter 45a) always returns prior-value `false`, regardless of
-    what was actually stored. If a Phase 4+ caller toggles a flag
-    and reads the prior to make a decision, they get a wrong
-    answer. Fix: add per-process storage for the flag (a
-    `HashMap<&'static str, Term>` or explicit bools on
-    `ProcessImpl`) when a real consumer surfaces.
-  - `process_flag(monitor_nodes, Bool)` (iter 49) returns `0`
-    (integer) regardless of actual subscription state. The
-    integer is required for `net_kernel:monitor_nodes/1`'s
-    `is_integer(N) -> ok` guard, but the value lies if anyone
-    reads it back. Real C BEAM tracks the count in the
-    `MONITOR_NODES(c_p)` counter on the process control block.
-    Fix: add a `monitor_nodes_count: u32` field to `ProcessImpl`,
-    increment / decrement on `true` / `false` respectively, and
-    return the previous value. Trigger: a Phase 5+ consumer (e.g.
-    a library that subscribes via this flag, reads the prior to
-    decide between "first subscription" and "already counted").
-  - `erlang:system_flag/2` `system_logger` returns the C-BEAM
-    initial `undefined` regardless of what was set. Real OTP
-    semantics: it stores per-VM and returns the prior pid /
-    atom on subsequent calls.
+  - **DONE (iter 57)** -- `process_flag/2` for `async_dist` /
+    `sensitive` reads back the value it just set
+    (`ProcessFlags.async_dist` / `.sensitive`). Same pattern as
+    monitor_nodes; the flag has no functional effect yet, just
+    honest round-trip.
+  - **DONE (iter 57)** -- `process_flag(monitor_nodes, Bool)`
+    uses the real per-process subscription counter
+    (`ProcessFlags.monitor_nodes_count`). Increments on `true`,
+    decrements on `false`, returns the prior count.
+  - **DONE** -- `erlang:system_flag/2` `system_logger` stores
+    per-VM in a OnceLock<Mutex<Term>> cell and returns the prior
+    pid / atom (atom `undefined` on first call). See
+    `dreamvm-bif-erlang::stdlib::bif_system_flag_2`.
   - `nodes/2`'s InfoMap is always `#{}` -- the requested keys
     (`connection_id`, `node_type`, `nodedown_reason`) are
     deliberately not populated. Surface a consumer that
@@ -855,17 +846,14 @@ Carried from plan.md; off the v0.5 boot critical path.
   shape, or before the v0.5 close-out smoke runs against
   third-party libraries.
 
-- **`erlang:apply/3` inside `apply_fun`-spawned dispatch loops cannot
-  cross-dispatch into user modules.** The iter-6 apply/3 intercept's
-  "no `proc_ctx`" path (the recursive `dispatch_loop` spawned by
-  `apply_fun`) handles BIF-table dispatch but falls back to
-  `process.module_table` for user-module dispatch. A closure body
-  that calls `apply(M, F, [...])` for a module M other than its own
-  defining module would dead-end with `badarg`. Latent because no
-  closure body in the boot path does cross-module apply via apply/3
-  -- but the moment one does, it's a silent gap. Fix is to thread
-  the cross-module dispatch path the same way the closure's defining
-  module is.
+- **DONE -- `erlang:apply/3` cross-module dispatch in apply_fun.**
+  The apply/3 intercept (lib.rs:5530-5540) does a two-source lookup
+  `proc_ctx.module_table.or_else(process.module_table)`. The
+  "no proc_ctx" path -- recursive dispatch_loop spawned by
+  apply_fun -- falls back to the closure's saved process.module_table
+  so a closure body calling `apply(M, F, [...])` for any loaded M
+  dispatches correctly. The same two-source pattern is used for the
+  autoload presence check, so autoload signals fire when needed.
 
 - **`#[bif]` macro requires hand-written registry entries in
   `dispatch.rs`.** Every BIF is added in two places (the `#[bif]`
