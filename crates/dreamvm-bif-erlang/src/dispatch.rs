@@ -81,6 +81,7 @@ use crate::stdlib::{
     bif_display_string_2_shim, bif_dt_append_vm_tag_data_1_shim, bif_dt_get_tag_0_shim,
     bif_dt_get_tag_data_0_shim, bif_dt_prepend_vm_tag_data_1_shim, bif_dt_put_tag_1_shim,
     bif_dt_restore_tag_1_shim, bif_dt_spread_tag_1_shim, bif_element_shim,
+    bif_erlang_pid_to_list_1_shim, bif_erlang_port_to_list_1_shim,
     bif_erlang_posixtime_to_universaltime_1_shim, bif_erlang_pre_loaded_0_shim,
     bif_erlang_ref_to_list_1_shim, bif_erlang_universaltime_to_localtime_1_shim,
     bif_erts_internal_list_to_integer_shim, bif_float_to_binary_1_shim, bif_float_to_binary_2_shim,
@@ -890,6 +891,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: STDLIB_COST,
         func: bif_erlang_ref_to_list_1_shim,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "pid_to_list",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: bif_erlang_pid_to_list_1_shim,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "port_to_list",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: bif_erlang_port_to_list_1_shim,
     },
     BifEntry {
         module: "erlang",

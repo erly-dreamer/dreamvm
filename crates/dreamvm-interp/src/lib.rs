@@ -6305,6 +6305,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .and_then(|t| t.lookup(func_name, dest.arity));
                             if let Some(ets_idx) = ets_idx {
                                 if let Some(ets) = ctx.ets_registry.as_mut() {
+                                    trace_dispatch(
+                                        "CallExt",
+                                        module_name,
+                                        func_name,
+                                        dest_arity,
+                                        DispatchOutcome::Bif,
+                                    );
                                     let args: Vec<Term> = (0..arg_count)
                                         .map(|i| self.process.x_regs[i].clone())
                                         .collect();
@@ -6928,6 +6935,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .and_then(|t| t.lookup(func_name, dest.arity));
                             if let Some(ets_idx) = ets_idx {
                                 if let Some(ets) = ctx.ets_registry.as_mut() {
+                                    trace_dispatch(
+                                        "CallExtOnly",
+                                        module_name,
+                                        func_name,
+                                        dest_arity,
+                                        DispatchOutcome::Bif,
+                                    );
                                     let args: Vec<Term> = (0..arg_count)
                                         .map(|i| self.process.x_regs[i].clone())
                                         .collect();

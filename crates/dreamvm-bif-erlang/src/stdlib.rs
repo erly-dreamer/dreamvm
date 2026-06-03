@@ -1244,6 +1244,33 @@ pub fn bif_erlang_ref_to_list_1(reference: Term) -> Result<Term, Exception> {
     Ok(string_to_charlist(&s))
 }
 
+/// `erlang:pid_to_list/1` -- format a pid as the Erlang shell string.
+///
+/// OTP NIF stub (`erts/preloaded/src/erlang.erl`); same shape as
+/// `ref_to_list/1`. Phoenix log formatters and Elixir's
+/// `Inspect.Pid:inspect/2` invoke it; OTP's crash-report formatter
+/// uses it for every `pid()` it prints.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "pid_to_list", arity = 1, cost = 1)]
+pub fn bif_erlang_pid_to_list_1(pid: Term) -> Result<Term, Exception> {
+    let Repr::Pid(p) = &pid.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let s = format!("{}", p.inner());
+    Ok(string_to_charlist(&s))
+}
+
+/// `erlang:port_to_list/1` -- format a port as the Erlang shell string.
+///
+/// OTP NIF stub; same shape as `pid_to_list/1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "port_to_list", arity = 1, cost = 1)]
+pub fn bif_erlang_port_to_list_1(port: Term) -> Result<Term, Exception> {
+    let Repr::Port(p) = &port.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let s = format!("{}", p.inner());
+    Ok(string_to_charlist(&s))
+}
+
 /// `erlang:universaltime_to_localtime/1` -- convert a UTC calendar tuple
 /// `{{Y,M,D},{H,Mi,S}}` to local time per the host's timezone offset.
 ///
