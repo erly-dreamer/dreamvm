@@ -208,6 +208,16 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     //    on a tokio runtime until a shutdown signal arrives.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // 32 MiB tokio worker stack: the dist-enabled path drives
+        // `scheduler.run_one()` inside `tokio::task::block_in_place(...)` on
+        // a worker thread (see `run_until_signal`). The interpreter's
+        // recursion through apply_fun (Phoenix.Logger / Inspect.Algebra)
+        // overflows the tokio default 2 MiB stack on the same code paths
+        // the in-process tests work around. Apply the same 32 MiB margin
+        // here so the worker thread that ends up running the scheduler
+        // has the headroom. Apply_fun trap+resume is the proper fix; this
+        // is the working margin until then.
+        .thread_stack_size(32 * 1024 * 1024)
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
 
@@ -838,8 +848,18 @@ async fn drive_scheduler_until_signal(mut scheduler: Scheduler) {
     let stop_drive = Arc::clone(&stop);
     let handle = tokio::runtime::Handle::current();
 
+    // 32 MiB stack: debug-build interpreter recursion through apply_fun
+    // on the Rust stack (Phoenix.Logger / Inspect.Algebra path) exhausts
+    // the default 2 MiB tokio worker stack. Same workaround as the
+    // phase6_* in-process probes. Release builds collapse frames enough
+    // to fit in the default; we set the size unconditionally so the
+    // dev `just preflight` daemon test doesn't crash on the same
+    // landmine the in-process tests already document. Until apply_fun
+    // trap+resume lands (see backlog *BEAM-compat bugs (substantial
+    // substrate)*), this is the working margin.
     let drive_handle = std::thread::Builder::new()
         .name("dreamvm-scheduler".into())
+        .stack_size(32 * 1024 * 1024)
         .spawn(move || {
             let _guard = handle.enter();
             while !stop_drive.load(Ordering::Relaxed) {

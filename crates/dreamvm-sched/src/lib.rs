@@ -839,22 +839,36 @@ impl Scheduler {
         // check. This is the resume half of the BIF trapping convention.
         self.resume_completed_traps();
 
-        let erl_pid = match self.pool.dequeue() {
-            Some(pid) => pid,
-            None => {
-                // No runnable processes. Check for spawn intents from
-                // prior slots that haven't been drained yet (defensive).
-                self.drain_spawn_intents();
-                return RunResult::Drained;
+        // Loop past any ghost pids: a pid is "ghost" when it is in the run
+        // queue but its task is already gone (the exit cleanup path removed
+        // the task without scrubbing the run queue, since PriorityQueue has
+        // no remove-by-pid op). Hit at multi-daemon cluster scale where a
+        // signal-wake races a concurrent exit. Skipping the pid and
+        // dequeuing the next is OTP-faithful: a dead pid in the run queue
+        // is a no-op for scheduling. The alternative would be to scrub the
+        // queue at remove_task time, but that is O(n) per exit and gives no
+        // better invariant in practice.
+        let (erl_pid, task) = loop {
+            let candidate = match self.pool.dequeue() {
+                Some(pid) => pid,
+                None => {
+                    // No runnable processes. Check for spawn intents from
+                    // prior slots that haven't been drained yet (defensive).
+                    self.drain_spawn_intents();
+                    return RunResult::Drained;
+                }
+            };
+            if self.pool.get_task_mut(&candidate).is_some() {
+                // Re-borrow now that the existence check passed: the
+                // earlier `if let Some(...)` is the right shape for the
+                // existence check, but we want the mutable borrow here.
+                let task = self
+                    .pool
+                    .get_task_mut(&candidate)
+                    .expect("just verified task present");
+                break (candidate, task);
             }
-        };
-
-        let task = match self.pool.get_task_mut(&erl_pid) {
-            Some(t) => t,
-            None => panic!(
-                "scheduler invariant: pid {:?} in run queue but not in task map",
-                erl_pid
-            ),
+            // Ghost pid: skip and pull the next one.
         };
 
         // Mark process as Running in the lifecycle table.
