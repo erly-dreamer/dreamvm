@@ -78,8 +78,10 @@ pub struct App {
     /// OTP spec: `pos_integer | infinity` (default `infinity`).
     pub max_p: Option<MaxLimit>,
 
-    /// Maximum restart intensity time window in seconds.
+    /// Maximum time, in milliseconds, that the application is allowed to run.
+    /// After the specified time the application terminates automatically.
     /// OTP spec: `pos_integer | infinity` (default `infinity`).
+    /// Ref: OTP `app(5)` -- `maxT` definition.
     pub max_t: Option<MaxLimit>,
 
     /// Minimum-version runtime dependency strings (OTP-26+ `runtime_dependencies`

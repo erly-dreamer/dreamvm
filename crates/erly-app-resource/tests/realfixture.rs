@@ -271,3 +271,32 @@ fn all_otp_fixtures_depend_on_kernel_or_are_kernel() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Guard: no unresolved OTP build-system macros in runtime_dependencies
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_unresolved_otp_macros_in_runtime_dependencies() {
+    // Fixtures copied from OTP source (.app.src) before `make` substitution
+    // contain literal `@OTP-NNNNN@` placeholders.  Released .app files have
+    // these replaced with concrete version strings.  This test ensures our
+    // committed fixtures mirror the released form.
+    for name in &[
+        "kernel.app.src",
+        "stdlib.app.src",
+        "sasl.app.src",
+        "runtime_tools.app.src",
+    ] {
+        let bytes = fixture(name);
+        let app = from_source_bytes(&bytes).unwrap_or_else(|e| panic!("{name} must parse: {e}"));
+        for dep in &app.runtime_dependencies {
+            assert!(
+                !dep.contains("@OTP-"),
+                "{name}: runtime_dependency {dep:?} contains an unresolved \
+                 OTP build-system macro (@OTP-NNNNN@); fixture must mirror \
+                 the released .app, not the .app.src build source"
+            );
+        }
+    }
+}
