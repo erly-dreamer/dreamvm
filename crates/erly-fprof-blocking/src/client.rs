@@ -386,12 +386,13 @@ impl<A: Adapter> FprofClient<A> {
 ///
 /// fprof's `trace/1` and `profile/0,1` are specified as
 /// `ok | {error, Reason} | {'EXIT', Pid, Reason}` (`fprof.erl`).
-/// `{badrpc, Reason}` (including the `{'EXIT', _}` leg, which `rpc:call/4`
-/// wraps) is surfaced as `BadRpc` before any other pattern match so remote
-/// crashes are not conflated with legitimate reply shapes. The documented
-/// `{error, Reason}` contract leg becomes `OperationFailed` rather than
-/// being lumped in with malformed shapes; only genuinely unexpected terms
-/// are `UnexpectedReply`.
+/// `{badrpc, Reason}` is surfaced as `BadRpc` before any other pattern
+/// match so remote crashes are not conflated with legitimate reply shapes.
+/// The documented `{error, Reason}` contract leg becomes `OperationFailed`.
+/// The `{'EXIT', Pid, Reason}` leg becomes `ServerDown` -- it is a plain
+/// return value from `fprof:just_call/2` (`fprof.erl` lines 1547-1574),
+/// not an Erlang exception, so `rpc:call/4` passes it through unwrapped.
+/// Only genuinely unexpected terms are `UnexpectedReply`.
 fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
         return Err(FprofClientError::BadRpc {
@@ -405,6 +406,12 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
             [Term::Atom(tag), reason] if tag.as_str() == "error" => {
                 Err(FprofClientError::OperationFailed {
                     call,
+                    reason: Box::new(reason.clone()),
+                })
+            }
+            [Term::Atom(tag), Term::Pid(pid), reason] if tag.as_str() == "EXIT" => {
+                Err(FprofClientError::ServerDown {
+                    server_pid: Box::new(pid.clone()),
                     reason: Box::new(reason.clone()),
                 })
             }
@@ -490,5 +497,94 @@ pub fn duration_to_ms(d: Duration) -> u64 {
         u64::MAX
     } else {
         ms_u128 as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    use super::*;
+
+    fn known_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    fn test_pid() -> Pid {
+        Pid::new(known_atom("testnode@localhost"), 42, 0, 1)
+    }
+
+    /// `{'EXIT', Pid, noproc}` -- the plain return value from
+    /// `fprof:just_call/2` when the server is not registered
+    /// (`fprof.erl` line 1547-1548) -- must surface as `ServerDown`,
+    /// not `UnexpectedReply`.
+    #[test]
+    fn exit_tuple_surfaces_as_server_down_not_unexpected_reply() {
+        let pid = test_pid();
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("EXIT")),
+            Term::Pid(pid.clone()),
+            Term::Atom(known_atom("noproc")),
+        ]);
+        let err =
+            expect_ok(reply, "fprof:trace/1 start").expect_err("expected Err from EXIT tuple");
+        match err {
+            FprofClientError::ServerDown { server_pid, reason } => {
+                assert_eq!(
+                    *server_pid, pid,
+                    "server_pid should match the pid in the tuple"
+                );
+                assert!(
+                    matches!(*reason, Term::Atom(ref a) if a.as_str() == "noproc"),
+                    "reason should be noproc, got {reason:?}"
+                );
+            }
+            other => panic!("expected ServerDown, got {other:?}"),
+        }
+    }
+
+    /// `{'EXIT', Pid, killed}` -- server died during the call
+    /// (`fprof.erl` lines 1572-1574) -- surfaces as `ServerDown`.
+    #[test]
+    fn exit_tuple_killed_surfaces_as_server_down() {
+        let pid = test_pid();
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("EXIT")),
+            Term::Pid(pid.clone()),
+            Term::Atom(known_atom("killed")),
+        ]);
+        let err =
+            expect_ok(reply, "fprof:profile/1").expect_err("expected Err from EXIT killed tuple");
+        assert!(
+            matches!(err, FprofClientError::ServerDown { .. }),
+            "expected ServerDown, got {err:?}"
+        );
+    }
+
+    /// `ok` atom still succeeds.
+    #[test]
+    fn ok_atom_succeeds() {
+        let reply = Term::Atom(known_atom("ok"));
+        assert!(expect_ok(reply, "fprof:trace/1 stop").is_ok());
+    }
+
+    /// `{error, already_tracing}` still surfaces as `OperationFailed`.
+    #[test]
+    fn error_tuple_surfaces_as_operation_failed() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("error")),
+            Term::Atom(known_atom("already_tracing")),
+        ]);
+        let err =
+            expect_ok(reply, "fprof:trace/1 start").expect_err("expected Err from error tuple");
+        assert!(
+            matches!(err, FprofClientError::OperationFailed { .. }),
+            "expected OperationFailed, got {err:?}"
+        );
     }
 }

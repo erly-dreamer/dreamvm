@@ -130,7 +130,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_system_info_otp_release(),
         );
         send_msg(adapter, msg)?;
-        let release_reply = drive_pending(adapter, rpc, pending_id, timeout)?;
+        let release_reply = drive_pending(
+            adapter,
+            rpc,
+            pending_id,
+            timeout,
+            "erlang:system_info(otp_release)",
+        )?;
 
         let beams = erly_companion_beams::all();
         let supported_range = otp_range(beams);
@@ -169,7 +175,8 @@ impl<'a, A: Adapter> Anchor<'a, A> {
                     args_load_binary(companion_beam.bytes),
                 );
                 send_msg(adapter, msg)?;
-                let load_reply = drive_pending(adapter, rpc, pending_id, timeout)?;
+                let load_reply =
+                    drive_pending(adapter, rpc, pending_id, timeout, "code:load_binary")?;
                 decode_load_binary(load_reply)?;
 
                 // Re-probe; if still wrong the binary IS loaded but we
@@ -240,7 +247,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_update_anchor(&self.anchor_pid, actions),
         );
         send_msg(self.adapter, msg)?;
-        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
+        let reply = drive_pending(
+            self.adapter,
+            self.rpc,
+            pending_id,
+            timeout,
+            "erly_companion:update_anchor",
+        )?;
         decode_update_anchor(reply)?;
         // Update the tracked count only after the peer acknowledges the new list.
         self.action_count = new_count;
@@ -255,7 +268,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_ping_anchor(&self.anchor_pid),
         );
         send_msg(self.adapter, msg)?;
-        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
+        let reply = drive_pending(
+            self.adapter,
+            self.rpc,
+            pending_id,
+            timeout,
+            "erly_companion:ping_anchor",
+        )?;
         decode_ping_anchor(reply)
     }
 
@@ -287,7 +306,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             .call(atom("erly_companion"), atom("cleanup_anchor"), args);
         send_msg(self.adapter, msg)?;
         let start = Instant::now();
-        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
+        let reply = drive_pending(
+            self.adapter,
+            self.rpc,
+            pending_id,
+            timeout,
+            "erly_companion:cleanup_anchor",
+        )?;
         let elapsed = start.elapsed();
         decode_cleanup_anchor(reply, elapsed)
     }
@@ -314,7 +339,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_dismiss_anchor(&anchor_pid),
         );
         send_msg(self.adapter, msg)?;
-        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
+        let reply = drive_pending(
+            self.adapter,
+            self.rpc,
+            pending_id,
+            timeout,
+            "erly_companion:dismiss_anchor",
+        )?;
         decode_dismiss_anchor(reply)
     }
 
@@ -352,25 +383,25 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), AnchorE
 
 /// Drive a pending RPC to completion within `timeout`.
 ///
+/// `call` is the companion function label used in the `Timeout` variant
+/// so callers can see which RPC timed out.
+///
 /// Returns:
 /// - `Ok(Term)` on `Status::Ready`.
 /// - `Err(AnchorError::Rpc(Status::Unknown))` when the dist channel
-///   closes (`Status::Unknown` after `Closed` event).
-/// - `Err(AnchorError::Rpc(Status::Pending))` on timeout (Status::Pending
-///   when deadline expires).
+///   closes before the reply arrives.
+/// - `Err(AnchorError::Timeout { call })` when the caller-side deadline
+///   expires. The pending entry is a `Cancelled` tombstone at this point;
+///   `Status::Pending` is no longer the right description.
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
     pending_id: PendingId,
     timeout: Duration,
+    call: &'static str,
 ) -> Result<Term, AnchorError<A::Error>> {
-    // Plain (non-install) drive uses the shared loop; only the orphan-aware
-    // `drive_install_pending` below keeps its own loop. The timeout and
-    // node-down outcomes map back onto the `Rpc(Status::_)` shape this crate's
-    // callers already match (Pending == budget elapsed, Unknown == channel
-    // dropped); the typed adapter error is preserved unboxed.
     erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        erly_rpc_blocking::DriveError::Timeout => AnchorError::Rpc(Status::Pending),
+        erly_rpc_blocking::DriveError::Timeout => AnchorError::Timeout { call },
         erly_rpc_blocking::DriveError::NodeDown => AnchorError::Rpc(Status::Unknown),
         erly_rpc_blocking::DriveError::Adapter(e) => AnchorError::Adapter(e),
     })
@@ -493,7 +524,7 @@ fn probe_companion_version<A: Adapter>(
 ) -> Result<ProbeOutcome, AnchorError<A::Error>> {
     let (pending_id, msg) = rpc.call(atom("erly_companion"), atom("version"), args_version());
     send_msg(adapter, msg)?;
-    let reply = drive_pending(adapter, rpc, pending_id, timeout)?;
+    let reply = drive_pending(adapter, rpc, pending_id, timeout, "erly_companion:version")?;
     match decode_version::<A::Error>(reply) {
         Ok(peer_vsn) => Ok(ProbeOutcome::Loaded { peer_vsn }),
         Err(AnchorError::BadRpc { call, reason }) => {

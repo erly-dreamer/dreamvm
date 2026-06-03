@@ -6,6 +6,7 @@ use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
 use erly_fprof::FprofError;
 use erly_rpc::SpawnNotNegotiated;
+use erly_symbols::Pid;
 
 /// Errors returned by [`FprofClient`](crate::FprofClient).
 #[derive(Debug, thiserror::Error)]
@@ -48,16 +49,38 @@ pub enum FprofClientError {
     /// `profiling_file`, `not_profiling`, `not_supported`, `empty_trace`,
     /// `unknown_request`, and file-open failures -- these are the
     /// function's contract, not malformed replies, so they get their own
-    /// variant rather than collapsing into [`UnexpectedReply`](Self::UnexpectedReply). The reason
-    /// stays a [`Term`] because fprof's reason set is open (`result/1`
-    /// wraps arbitrary reasons). The `{'EXIT', _}` leg is surfaced as
-    /// [`BadRpc`](Self::BadRpc) by `rpc:call/4`'s exit wrapping.
+    /// variant rather than collapsing into
+    /// [`UnexpectedReply`](Self::UnexpectedReply). The reason stays a
+    /// [`Term`] because fprof's reason set is open (`result/1` wraps
+    /// arbitrary reasons). The `{'EXIT', Pid, Reason}` leg is surfaced as
+    /// [`ServerDown`](Self::ServerDown); it is a plain return value from
+    /// `fprof:just_call/2`, not an Erlang exception, so `rpc:call/4` does
+    /// NOT wrap it in `{badrpc, _}`.
     #[error("fprof operation {call} failed: {reason:?}")]
     OperationFailed {
         /// The call site name (e.g. "fprof:trace/1 start").
         call: &'static str,
         /// The documented `{error, Reason}` reason term. Boxed so this
         /// variant stays the same size as the others.
+        reason: Box<Term>,
+    },
+
+    /// The fprof server process was down when the call was made.
+    ///
+    /// `fprof:just_call/2` returns `{'EXIT', ServerPid, noproc}` when the
+    /// server is not registered (`fprof.erl` line 1547-1548), and
+    /// `{'EXIT', Pid, Reason}` when the server dies during the call (lines
+    /// 1572-1574). This is a plain return value, not an Erlang exception,
+    /// so `rpc:call/4` passes it through unwrapped -- `{badrpc, _}` is not
+    /// involved. Consumers should attempt to restart the fprof server before
+    /// retrying.
+    #[error("fprof server {server_pid:?} is down: {reason:?}")]
+    ServerDown {
+        /// The pid of the fprof server process (or the atom
+        /// `fprof_server` when the server was never registered).
+        server_pid: Box<Pid>,
+        /// The reason for the server being unavailable (e.g. `noproc`,
+        /// `killed`, `normal`). Boxed so this variant stays small.
         reason: Box<Term>,
     },
 

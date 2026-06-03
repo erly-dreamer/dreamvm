@@ -88,11 +88,29 @@ pub enum AnchorError<E: std::error::Error + 'static> {
         reason: Box<Term>,
     },
 
-    /// `erly-rpc` did not complete cleanly (badrpc, timeout,
-    /// node-not-connected). Carries the final [`erly_rpc::Status`]
-    /// at the point the RPC was abandoned.
+    /// `erly-rpc` did not complete cleanly (badrpc or node-not-connected).
+    /// Carries the final [`erly_rpc::Status`] at the point the RPC was
+    /// abandoned. `Status::Unknown` means the dist channel closed before
+    /// the reply arrived.
+    ///
+    /// NOTE: a timeout is no longer represented here; it surfaces as
+    /// [`AnchorError::Timeout`] instead, with the call label attached.
     #[error("rpc did not complete: {0:?}")]
     Rpc(erly_rpc::Status),
+
+    /// The caller-side deadline expired before the companion replied.
+    ///
+    /// The RPC was cancelled and the pending entry is a `Cancelled`
+    /// tombstone after this error is returned; the entry is no longer
+    /// `Pending`. Consumers can distinguish "still waiting" from "gave
+    /// up waiting" by matching this variant instead of
+    /// `Rpc(Status::Pending)`.
+    #[error("rpc timed out waiting for reply to {call}")]
+    Timeout {
+        /// The companion function whose reply did not arrive in time
+        /// (e.g. `erly_companion:ping_anchor`).
+        call: &'static str,
+    },
 
     /// Adapter-level transport failure surfaced verbatim.
     #[error("adapter transport failed: {0}")]
@@ -233,11 +251,17 @@ pub enum CompanionError {
     },
 
     /// A `CleanupAction` shape passed the Rust-side type check but
-    /// failed the companion's validation (`{error, {bad_action, _}}`).
-    #[error("companion rejected action: {reason}")]
+    /// failed the companion's validation (`{error, {bad_action, Action}}`).
+    /// The offending action term is preserved verbatim so consumers can
+    /// correlate it against their registered action list.
+    #[error("companion rejected action: {reason} (offending: {offending_action:?})")]
     InvalidAction {
         /// Human-readable description of why the action was rejected.
         reason: &'static str,
+        /// The offending action term from `{bad_action, Action}` --
+        /// the second element of the 2-tuple the companion returned.
+        /// Boxed to keep the variant the same size as its siblings.
+        offending_action: Box<Term>,
     },
 
     /// Companion returned `{error, Reason}` with a reason term we

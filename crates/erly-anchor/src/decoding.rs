@@ -349,13 +349,17 @@ pub fn decode_dismiss_anchor<E: std::error::Error + 'static>(
 /// - `{bad_action, _}` -> `CompanionError::InvalidAction`
 /// - anything else -> `CompanionError::PeerError` (forwarded verbatim)
 fn map_companion_error<E: std::error::Error + 'static>(reason: Term) -> AnchorError<E> {
-    // {bad_action, _} -- companion validation rejected the action list
+    // {bad_action, Action} -- companion validation rejected the action list.
+    // Capture elems[1] (the offending action term) so consumers can correlate
+    // the rejection with their registered action list.
     if let Term::Tuple(elems) = &reason
         && elems.len() == 2
         && atom_eq(&elems[0], "bad_action")
     {
+        let offending_action = Box::new(elems[1].clone());
         return AnchorError::Companion(CompanionError::InvalidAction {
             reason: "companion rejected action shape (bad_action)",
+            offending_action,
         });
     }
     AnchorError::Companion(CompanionError::PeerError { reason })
@@ -517,6 +521,37 @@ mod tests {
             result.unwrap_err(),
             AnchorError::Companion(CompanionError::InvalidAction { .. })
         ));
+    }
+
+    /// The offending action term (`{bad_action, Action}` second element)
+    /// must be preserved verbatim in `InvalidAction::offending_action`.
+    ///
+    /// A multi-action install might register several actions; the consumer
+    /// needs the actual offending term to correlate the rejection with the
+    /// list they registered. Discarding it (the pre-fix behaviour) forced
+    /// consumers to guess which action was rejected.
+    #[test]
+    fn decode_install_anchor_bad_action_captures_offending_term() {
+        // Use a distinctive tuple as the offending action so we can
+        // assert the captured value is exactly what the companion returned.
+        let offending = Term::Tuple(vec![
+            atom_term("delete_ets_table"),
+            atom_term("my_weird_table"),
+        ]);
+        let reason = Term::Tuple(vec![atom_term("bad_action"), offending.clone()]);
+        let reply = error_tuple(reason);
+        let result: Result<Pid, AnchorError<std::io::Error>> = decode_install_anchor(reply);
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::InvalidAction {
+                offending_action, ..
+            }) => {
+                assert_eq!(
+                    *offending_action, offending,
+                    "offending_action must be the exact term from {{bad_action, Action}}"
+                );
+            }
+            other => panic!("expected InvalidAction, got {other:?}"),
+        }
     }
 
     #[test]

@@ -320,11 +320,19 @@ fn mid_install_timeout_surfaces_orphaned_install_unknown() {
 // Companion-side error variants
 // ---------------------------------------------------------------------------
 
-/// install_anchor with `{error, {bad_action, _}}` -> CompanionError::InvalidAction.
+/// install_anchor with `{error, {bad_action, Action}}` surfaces as
+/// `CompanionError::InvalidAction` and preserves the offending action
+/// term verbatim.
+///
+/// Pre-fix `InvalidAction` carried only a `&'static str`; the offending
+/// action term from `{bad_action, Action}` was discarded. A consumer
+/// with multiple registered actions had no way to identify which one
+/// was rejected.
 #[test]
-fn install_bad_action_reply_surfaces_invalid_action() {
-    let bad_action_reason =
-        Term::Tuple(vec![atom_term("bad_action"), atom_term("unknown_variant")]);
+fn install_bad_action_reply_surfaces_invalid_action_with_offending_term() {
+    // Use a distinctive atom so we can assert it lands in offending_action.
+    let offending_atom = atom_term("unknown_variant");
+    let bad_action_reason = Term::Tuple(vec![atom_term("bad_action"), offending_atom.clone()]);
     let replies = vec![
         charlist("27"),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
@@ -335,13 +343,18 @@ fn install_bad_action_reply_surfaces_invalid_action() {
     let mut adapter = adapter;
 
     let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
-    assert!(
-        matches!(
-            result,
-            Err(AnchorError::Companion(CompanionError::InvalidAction { .. }))
-        ),
-        "expected InvalidAction"
-    );
+    match result {
+        Err(AnchorError::Companion(CompanionError::InvalidAction {
+            offending_action, ..
+        })) => {
+            assert_eq!(
+                *offending_action, offending_atom,
+                "offending_action must carry the exact term from {{bad_action, Action}}"
+            );
+        }
+        Err(other) => panic!("expected InvalidAction, got {other:?}"),
+        Ok(_) => panic!("expected Err, got Ok"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +504,75 @@ fn cleanup_now_action_failures_surfaces_cleanup_failed() {
         other => panic!("expected CleanupFailed, got {other:?}"),
     }
     let _ = known_atom; // silence unused-import lint
+}
+
+// ---------------------------------------------------------------------------
+// RPC timeout surfaces as AnchorError::Timeout
+// ---------------------------------------------------------------------------
+
+/// When the caller-side deadline expires (no reply arrives) the error
+/// must be `AnchorError::Timeout`, NOT `AnchorError::Rpc(Status::Pending)`.
+///
+/// Pre-fix: `drive_pending` mapped `DriveError::Timeout` to
+/// `Rpc(Status::Pending)`, which told consumers the entry was still
+/// in-flight. Post-cancellation the entry is a `Cancelled` tombstone;
+/// `Timeout { call }` is the correct shape, and it carries the call label
+/// so consumers can tell which RPC expired.
+#[test]
+fn rpc_timeout_on_ping_surfaces_anchor_error_timeout() {
+    let pid = make_pid();
+    // Install succeeds (3 replies); no reply scripted for ping so drive
+    // exhausts its budget and returns DriveError::Timeout.
+    let replies = vec![
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid.clone())),
+        // No ping reply.
+    ];
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let mut anchor =
+        Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT).expect("install");
+
+    let result = anchor.ping(TIMEOUT);
+    match result.unwrap_err() {
+        AnchorError::Timeout { call } => {
+            assert_eq!(
+                call, "erly_companion:ping_anchor",
+                "Timeout must carry the call label"
+            );
+        }
+        other => panic!("expected AnchorError::Timeout, got {other:?}"),
+    }
+}
+
+/// Same discipline for `update`: a withheld reply must surface as
+/// `AnchorError::Timeout { call: "erly_companion:update_anchor" }`.
+#[test]
+fn rpc_timeout_on_update_surfaces_anchor_error_timeout() {
+    let pid = make_pid();
+    let replies = vec![
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid.clone())),
+        // No update reply.
+    ];
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let mut anchor =
+        Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT).expect("install");
+
+    let result = anchor.update(vec![], TIMEOUT);
+    match result.unwrap_err() {
+        AnchorError::Timeout { call } => {
+            assert_eq!(call, "erly_companion:update_anchor");
+        }
+        other => panic!("expected AnchorError::Timeout, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
