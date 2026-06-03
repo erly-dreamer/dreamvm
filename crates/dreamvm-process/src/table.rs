@@ -377,6 +377,18 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_dist_sends)
     }
 
+    /// The atom name a pid is registered under, if any.
+    ///
+    /// Returns `None` for unregistered pids. Used by diagnostic traces
+    /// (`DREAMVM_TRACE_EXIT_TO`) that want to surface a human-readable
+    /// label for a target process.
+    pub fn registered_name(&self, pid: &ErlPid) -> Option<erly_symbols::Atom> {
+        self.id_to_name
+            .get(&RegName::Pid(pid.clone()))
+            .and_then(|idx| self.atom_table.by_index(idx.clone()))
+            .and_then(|s| erly_symbols::Atom::from_utf8(s.as_bytes()).ok())
+    }
+
     /// The shared `AtomTable` this table was constructed with.
     ///
     /// `bif_send` consults it to map the local node's atom name into an

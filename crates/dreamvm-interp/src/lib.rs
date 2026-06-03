@@ -9339,8 +9339,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
                     Arc::clone(&self.cur_module)
                 } else {
-                    let ctx = self.proc_ctx.as_ref().unwrap();
-                    Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
+                    let ctx = self.proc_ctx.as_ref().expect(
+                        "Apply: in_module_table is only true with a proc_ctx + module_table",
+                    );
+                    let mt = ctx
+                        .module_table
+                        .as_ref()
+                        .expect("Apply: in_module_table check passed, so ctx.module_table is Some");
+                    let m = mt
+                        .get(&mod_idx)
+                        .expect("Apply: in_module_table check passed, so mod_idx is present in mt");
+                    Arc::clone(m)
                 };
                 let func_ir = target_mod_arc
                     .functions
@@ -9573,8 +9582,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
                 Arc::clone(&self.cur_module)
             } else {
-                let ctx = self.proc_ctx.as_ref().unwrap();
-                Arc::clone(ctx.module_table.as_ref().unwrap().get(&mod_idx).unwrap())
+                let ctx = self.proc_ctx.as_ref().expect(
+                    "ApplyLast: in_module_table is only true with a proc_ctx + module_table",
+                );
+                let mt = ctx
+                    .module_table
+                    .as_ref()
+                    .expect("ApplyLast: in_module_table check passed, so ctx.module_table is Some");
+                let m = mt
+                    .get(&mod_idx)
+                    .expect("ApplyLast: in_module_table check passed, so mod_idx is present in mt");
+                Arc::clone(m)
             };
             let func_ir = target_mod_arc
                 .functions

@@ -1115,6 +1115,28 @@ pub fn do_exit_2(
     // self-exit case here.
     let normal_kills = caller.inner() == target;
 
+    // DREAMVM_TRACE_EXIT_TO matches the registered name of the *target*
+    // process and emits a line whenever an exit signal lands on it. The
+    // link-propagation site in `ProcessTable::exit_process` has its own
+    // copy of this trace (it walks links rather than a single target);
+    // this site is the `exit/2` BIF leg. Together they cover the two
+    // ways a process gets a non-self exit signal in v0.5.
+    if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+        let to_label = table
+            .registered_name(target)
+            .map(|atom| atom.as_str().to_string());
+        if to_label.as_deref() == Some(target_name.as_str()) {
+            let from_label = table
+                .registered_name(caller.inner())
+                .map(|atom| format!("{:?}:{}", caller.inner(), atom.as_str()))
+                .unwrap_or_else(|| format!("{:?}", caller.inner()));
+            eprintln!(
+                "dreamvm-exit-to from={from_label} to={:?}:{} reason={exit_reason:?} via=exit/2",
+                target, target_name,
+            );
+        }
+    }
+
     // Push the exit signal into the target's signal queue. Gate on
     // `is_alive` so an Exiting target observably matches the dead-target
     // path -- an exit signal queued onto a corpse is OTP-equivalent to
