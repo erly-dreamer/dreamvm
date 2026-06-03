@@ -121,41 +121,6 @@ discoveries surfaced.
 
 ## Recent discoveries
 
-Routed from audit-followup waves:
-
-- **"Defensive tombstone" patterns often aren't load-bearing.**
-  `erly-rpc`'s `Cancelled` tombstone was kept "to prevent late
-  replies from resurrecting cancelled entries," but every
-  resolver function ALREADY had a defensive `None` arm that
-  safely dropped late replies without resurrection -- the
-  tombstone was belt-and-suspenders, accumulating ~40 bytes per
-  cancelled call indefinitely. Pattern to watch elsewhere:
-  defensive "stays around to catch X" state that adds memory
-  cost AND duplicates a safety arm that already covers the
-  case. The leak class isn't catastrophic but compounds over
-  long-running consumers.
-
-- **Documented design intent can hide a broken implementation.**
-  The `NodeDownReason` doc said "typed cause rides on the next
-  poll Err" -- accurate-looking, plausible, and false. The
-  first `signal_closed_or_err` call returned `Ok(events)` and
-  dropped the typed source. Wave #1's fix surfaces the typed
-  cause at event-emission time, eliminating the "call again"
-  dance. Lesson: when a doc promises a typed source via a
-  "follow-up call" pattern, verify the follow-up actually
-  happens; consider whether the doc documents the desired
-  design or the actual implementation.
-
-- **Scope-doc-table updates aren't reflexive for audit fixes.**
-  ~40% of the wave #1 scope-doc-vs-code drift sweep was from
-  the very audit fixes that landed the round before: agents
-  widening variants ship the code change but don't sync the
-  scope-doc enum block. `check-scope-docs` xtask catches error-
-  table drift but not other-enum drift. Audit-fix briefs should
-  include "if you widen a variant, update the scope-doc enum
-  block"; worth either teaching the gate or making the brief
-  rule explicit.
-
 Routed from the audit-round close (still relevant):
 
 - **Audit-snapshot drift is real.** ~30% of the round's findings were
