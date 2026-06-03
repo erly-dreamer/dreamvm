@@ -746,6 +746,14 @@ pub enum NodeEvent {
         context: HandlerContext,
         payload: String,
     },
+    /// Inbound `DOP_GROUP_LEADER` arrived from a peer: a remote call to
+    /// `erlang:group_leader/2` targeted a local pid. erly-node-blocking
+    /// does not maintain per-process group_leader state internally;
+    /// surfaces here so the consumer can update its own process state.
+    IncomingGroupLeader {
+        from: Pid, // new group leader pid
+        to: Pid,   // process whose group leader is being updated
+    },
 }
 
 pub enum HandlerKind {

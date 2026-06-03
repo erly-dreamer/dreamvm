@@ -516,7 +516,8 @@ pub enum SessionError<E> {
     Timeout,
     BadReply { reason: ReplyParseError },
     BadRpc(Term), // OTP's {badrpc, _} payload
-    NodeDown,     // Rpc returned Status::Unknown after a disconnect
+    // ADR 0026: NodeDownReason payload added when Closed event is visible.
+    NodeDown { reason: Option<NodeDownReason> }, // Status::Unknown after disconnect
 }
 
 pub enum ReplyParseError {

@@ -218,6 +218,7 @@ pub enum EprofClientError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
     Decode { call: &'static str, source: EprofError },
     FileRead(#[source] FileError),
+    FileReadUtf8,   // file:read_file returned ok but binary is not valid UTF-8
     NothingToAnalyze,
     AlreadyProfiling,
     SetProcessTraceFailed { failed_pid: Pid },
@@ -225,12 +226,14 @@ pub enum EprofClientError {
     SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str },
+    ZeroCreation(erly_rpc::ZeroCreation), // HandshakeIdentity had creation == 0 (ADR 0012)
 }
 ```
 
 `From<EprofError>` implemented (maps to `Decode { call: "eprof:analyze/2", source }`).
 `From<FileError>` implemented (maps to `FileRead`).
 `From<SpawnNotNegotiated>` implemented.
+`From<ZeroCreation>` implemented (maps to `ZeroCreation`).
 
 ### Behavioural guarantees
 

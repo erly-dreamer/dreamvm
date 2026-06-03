@@ -244,8 +244,13 @@ pub enum AnchorError<E> {
     /// returned its own error.
     Companion(CompanionError),
     /// `erly-rpc` did not complete cleanly (badrpc,
-    /// timeout, node-not-connected).
+    /// node-not-connected). Caller-side deadline expiry
+    /// surfaces as `Timeout`, not here.
     Rpc(erly_rpc::Status),
+    /// The caller-side deadline elapsed before the companion replied.
+    /// Distinct from `Rpc`: the RPC was issued but the local timeout
+    /// fired before a reply arrived.
+    Timeout { call: &'static str },
     /// Adapter-level transport failure surfaced verbatim.
     Adapter(E),
     /// Argument-encoding failure when building the
@@ -318,7 +323,12 @@ pub enum CompanionError {
     /// A `CleanupAction` shape passed the Rust-side type
     /// check but failed the companion's validation
     /// (e.g. a malformed `Apply` body).
-    InvalidAction { reason: &'static str },
+    InvalidAction {
+        reason: &'static str,
+        /// The action term the companion sent back; preserved
+        /// for multi-action call diagnostics.
+        offending_action: Box<Term>,
+    },
     /// Companion returned `{error, Reason}` with a
     /// reason term we forward verbatim.
     PeerError { reason: Term },
