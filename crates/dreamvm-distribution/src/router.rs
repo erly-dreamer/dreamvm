@@ -36,6 +36,147 @@ use erly_symbols::Pid as ErlPid;
 
 use crate::term_conv::etf_to_dream;
 
+/// Trace pg / data_publisher protocol payloads at the router boundary.
+/// Gated on `DREAMVM_TRACE_PG_PAYLOAD`. Default off; no-op when unset.
+///
+/// Prints the tag (first tuple element atom), the Peer pid (second element
+/// for sync/local_data/update/join/leave), and a one-line summary of the
+/// body (group memberships for sync/local_data; group + pids for join/leave).
+///
+/// Unwraps `$gen_cast` wrappers so handle_cast-shaped payloads surface
+/// at the inner tag. See `docs/process/plan.md` Phase 6.3 narrative for the
+/// diagnostic role: this trace localised the broadcast-wedge cause to the
+/// receiver-side `handle_sync` substrate gap.
+pub(crate) fn trace_pg_payload(
+    msg: &erly_etf::Term,
+    kind: &str,
+    target_label: &str,
+    target_id: u32,
+) {
+    use erly_etf::Term as EtfTerm;
+    if std::env::var_os("DREAMVM_TRACE_PG_PAYLOAD").is_none() {
+        return;
+    }
+    let EtfTerm::Tuple(fields) = msg else {
+        return;
+    };
+    if fields.is_empty() {
+        return;
+    }
+    let EtfTerm::Atom(tag) = &fields[0] else {
+        return;
+    };
+    let tag_str = tag.as_str();
+    if !matches!(
+        tag_str,
+        "sync" | "local_data" | "update" | "join" | "leave" | "discover" | "$gen_cast"
+    ) {
+        return;
+    }
+    let (effective_tag, payload_fields): (String, &[EtfTerm]) =
+        if tag_str == "$gen_cast" && fields.len() >= 2 {
+            if let EtfTerm::Tuple(inner) = &fields[1]
+                && let Some(EtfTerm::Atom(inner_tag)) = inner.first()
+            {
+                (inner_tag.as_str().to_owned(), inner.as_slice())
+            } else {
+                return;
+            }
+        } else {
+            (tag_str.to_owned(), fields.as_slice())
+        };
+    if !matches!(
+        effective_tag.as_str(),
+        "sync" | "local_data" | "update" | "join" | "leave" | "discover"
+    ) {
+        return;
+    }
+    let peer = if payload_fields.len() >= 2 {
+        match &payload_fields[1] {
+            EtfTerm::Pid(p) => format!("pid({}@{})", p.id(), p.node().as_str()),
+            _ => "?".to_owned(),
+        }
+    } else {
+        "-".to_owned()
+    };
+    let body = summarize_pg_body(&effective_tag, &payload_fields[2..]);
+    eprintln!(
+        "dreamvm-pg-payload kind={kind} target={target_label}/{target_id} \
+         tag={effective_tag} peer={peer} {body}"
+    );
+}
+
+fn summarize_pg_body(tag: &str, body: &[erly_etf::Term]) -> String {
+    use erly_etf::Term as EtfTerm;
+    match tag {
+        "sync" | "local_data" => match body.first() {
+            Some(EtfTerm::List { elements, .. }) => {
+                let pairs: Vec<String> = elements
+                    .iter()
+                    .filter_map(|e| {
+                        let EtfTerm::Tuple(t) = e else { return None };
+                        if t.len() < 2 {
+                            return None;
+                        }
+                        let name = match &t[0] {
+                            EtfTerm::Atom(a) => a.as_str().to_owned(),
+                            EtfTerm::Binary(b) => format!("<<{}bytes>>", b.len()),
+                            _ => "?".to_owned(),
+                        };
+                        let pids = pids_from_etf(&t[1]);
+                        Some(format!("{name}=[{}]", pids.join(",")))
+                    })
+                    .collect();
+                if pairs.is_empty() {
+                    "groups=[]".to_owned()
+                } else {
+                    format!("groups=[{}]", pairs.join("; "))
+                }
+            }
+            Some(EtfTerm::Nil) => "groups=[]".to_owned(),
+            _ => "groups=?".to_owned(),
+        },
+        "join" => {
+            let group = match body.first() {
+                Some(EtfTerm::Atom(a)) => a.as_str().to_owned(),
+                _ => "?".to_owned(),
+            };
+            let pids = if let Some(pid_term) = body.get(1) {
+                pids_from_etf(pid_term)
+            } else {
+                vec![]
+            };
+            format!("group={group} pids=[{}]", pids.join(","))
+        }
+        "leave" => {
+            let pids = if let Some(pid_term) = body.first() {
+                pids_from_etf(pid_term)
+            } else {
+                vec![]
+            };
+            format!("pids=[{}]", pids.join(","))
+        }
+        _ => String::new(),
+    }
+}
+
+fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
+    use erly_etf::Term as EtfTerm;
+    let mut out = Vec::new();
+    match t {
+        EtfTerm::Pid(p) => out.push(format!("{}@{}", p.id(), p.node().as_str())),
+        EtfTerm::List { elements, .. } => {
+            for e in elements {
+                if let EtfTerm::Pid(p) = e {
+                    out.push(format!("{}@{}", p.id(), p.node().as_str()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// The outcome of routing a single incoming distribution message.
 ///
 /// Callers inspect this to decide whether a signal wakeup is needed (a process
@@ -133,6 +274,7 @@ pub fn route_message(
         // OTP: `dist.c case DOP_SEND` (line 2519) -- `erts_proc_lookup` + `erts_queue_message`.
         // -----------------------------------------------------------------------
         DistMessage::Send { to, message, .. } => {
+            trace_pg_payload(&message, "SEND", to.node().as_str(), to.id());
             match etf_to_dream(&message, atom_table) {
                 Ok(dream_msg) => {
                     let target = to.clone();
@@ -163,19 +305,22 @@ pub fn route_message(
         // OTP: `dist.c case DOP_SEND_SENDER` (line 2518) -- same queue path as SEND; sender pid is
         // used for tracing only and is not surfaced to the receiver.
         // -----------------------------------------------------------------------
-        DistMessage::SendSender { to, message, .. } => match etf_to_dream(&message, atom_table) {
-            Ok(dream_msg) => {
-                let target = to.clone();
-                if table.deliver_external(&target, dream_msg) {
-                    RouteOutcome::Delivered { to: target }
-                } else {
-                    RouteOutcome::Dropped
+        DistMessage::SendSender { to, message, .. } => {
+            trace_pg_payload(&message, "SEND_SENDER", to.node().as_str(), to.id());
+            match etf_to_dream(&message, atom_table) {
+                Ok(dream_msg) => {
+                    let target = to.clone();
+                    if table.deliver_external(&target, dream_msg) {
+                        RouteOutcome::Delivered { to: target }
+                    } else {
+                        RouteOutcome::Dropped
+                    }
                 }
+                Err(_) => RouteOutcome::Skipped {
+                    reason: "SEND_SENDER payload contains unsupported ETF shape at v0.3",
+                },
             }
-            Err(_) => RouteOutcome::Skipped {
-                reason: "SEND_SENDER payload contains unsupported ETF shape at v0.3",
-            },
-        },
+        }
 
         // -----------------------------------------------------------------------
         // REG_SEND (op 6 / 16) -- deliver a message to a process registered
@@ -196,6 +341,7 @@ pub fn route_message(
         DistMessage::RegSend {
             to_name, message, ..
         } => {
+            trace_pg_payload(&message, "REG_SEND", to_name.as_str(), 0);
             let Some(name_idx) = atom_table.by_name(to_name.as_str()) else {
                 // Name never interned locally -> no such registered process.
                 return RouteOutcome::Dropped;

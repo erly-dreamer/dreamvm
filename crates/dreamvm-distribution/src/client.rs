@@ -458,6 +458,7 @@ impl PeerConnection {
         atom_table: &Arc<AtomTable>,
     ) -> Result<(), DistError> {
         let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
+        crate::router::trace_pg_payload(&etf_msg, "send_term", to.node().as_str(), to.id());
 
         let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
             && let Some(from_pid) = from
@@ -504,6 +505,7 @@ impl PeerConnection {
         atom_table: &Arc<AtomTable>,
     ) -> Result<(), DistError> {
         let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
+        crate::router::trace_pg_payload(&etf_msg, "send_reg", to_name, 0);
         let name_atom: erly_symbols::Atom = to_name.parse().map_err(|_| {
             DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
                 name: to_name.to_string(),
