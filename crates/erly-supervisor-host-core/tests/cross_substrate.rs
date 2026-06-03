@@ -711,22 +711,17 @@ fn apply_start_outcome_ignored_retains_non_temporary_spec_on_restart() {
 /// child drops the spec (OTP `start_children` line 1006: temporary `{ok,
 /// undefined}` -> `remove`).
 #[test]
-fn apply_start_outcome_ignored_drops_temporary_spec_on_restart() {
+fn apply_start_outcome_ignored_retains_transient_spec_on_restart() {
     let mut stub = StubSubstrate::new("sup@stub");
     let mut sup =
         Sup::with_substrate(&mut stub, RestartStrategy::OneForOne, 5, 60).expect("supervisor");
     let mut starters = Starters::new();
 
     let starts = Arc::new(Mutex::new(0u32));
-    // Temporary child: never restarted by strategy, but on_child_down does NOT
-    // queue a restart for temporaries (should_restart returns false). So the
-    // apply_start_outcome Ignored path for temporaries on restart is
-    // exercised during the initial start path, not via pending_starts.
-    // Instead, call apply_start_outcome directly with a manually-staged
-    // scenario: start a permanent child, crash it, then feed Ignored.
-    // The temporary-drop semantics are validated via register_ignored_child
-    // test above. For the restart path (apply_start_outcome), exercise it
-    // by adding a transient child to reach the remove branch via Ignored.
+    // Pairs with apply_start_outcome_ignored_drops_temporary_spec_on_restart
+    // below: this exercises the non-temporary branch (Transient counts as
+    // non-temporary per OTP supervisor:1006), the other exercises the
+    // Temporary branch at host.rs:597-598.
     let _ = starts; // not used in this path
     let spec = ChildSpec {
         id: atom("transient_child"),
