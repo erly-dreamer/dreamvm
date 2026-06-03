@@ -47,6 +47,18 @@ Rules:
   not carry any lifetime that ties them to a database or a
   parse session.
 
+The discipline extends to `pub type` aliases for closure /
+function-pointer types shared across crates: if two sibling
+crates would otherwise each define an identical
+`pub type Assigner = Arc<dyn Fn(...) -> ... + Send + Sync>`,
+the alias lives at the lowest common dependency and the
+siblings `pub use` it. A `pub type` is a name -- consumers
+that import two parallel names must coerce between identical
+shapes at every boundary, which is the same cost the
+identity-type discipline exists to eliminate. The
+`erly-erldist-{tokio,tls-tokio}` `DynamicNameAssigner`
+consolidation is the canonical worked example.
+
 ## Consequences
 
 - Crates compose cleanly: a `Term` from `erly-etf` carrying an
