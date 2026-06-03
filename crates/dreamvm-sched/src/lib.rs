@@ -1202,6 +1202,31 @@ impl Scheduler {
                 RunResult::Waiting(erl_pid)
             }
             Err(InterpError::Exception(exc)) => {
+                // Env-gated uncaught-exception trace. Surfaces the failing
+                // path's class + reason + first stack frame -- the diagnostic
+                // info a dispatch-only trace loses. Enable with
+                // `DREAMVM_TRACE_EXCEPTIONS=1` (sibling to
+                // `DREAMVM_TRACE_DISPATCH` / `DREAMVM_TRACE_TRAPS`). Reads the
+                // env var on every call (cold path; once per uncaught
+                // exception), so the gate is observable mid-process without a
+                // restart -- this site is rare enough that the var lookup is
+                // free.
+                if std::env::var("DREAMVM_TRACE_EXCEPTIONS").is_ok() {
+                    let frame0 = exc.captured_stack.as_deref().and_then(|s| {
+                        if let dreamvm_term::Repr::Cons(pair) = &s.0 {
+                            Some(format!("{:?}", pair.0))
+                        } else {
+                            None
+                        }
+                    });
+                    eprintln!(
+                        "dreamvm-exception pid={:?} class={:?} reason={:?} frame0={}",
+                        erl_pid,
+                        exc.class,
+                        exc.value,
+                        frame0.as_deref().unwrap_or("none"),
+                    );
+                }
                 // Uncaught exception: extract the reason term and determine exit kind.
                 //
                 // BEAM semantics: `erlang:exit(normal)` is a normal exit -- no
