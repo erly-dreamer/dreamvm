@@ -388,7 +388,7 @@ impl PeerConnection {
                         erly_erldist::NodeDownReason::NetTickTimeout => {
                             NodeDownCause::NetTickTimeout
                         }
-                        erly_erldist::NodeDownReason::SendNetTickFailed => {
+                        erly_erldist::NodeDownReason::SendNetTickFailed { .. } => {
                             NodeDownCause::SendNetTickFailed
                         }
                     };
