@@ -7,6 +7,7 @@ use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
 use erly_file::FileError;
 use erly_rpc::SpawnNotNegotiated;
+use erly_symbols::Pid;
 
 /// Errors returned by [`EprofClient`](crate::EprofClient).
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +93,32 @@ pub enum EprofClientError {
     /// function was called during the measurement window.
     #[error("nothing_to_analyze: profiling window produced no data")]
     NothingToAnalyze,
+
+    /// `eprof:start_profiling/2` returned `{error, already_profiling}`.
+    ///
+    /// The eprof gen_server is already running a profiling session.
+    /// OTP `eprof.erl:424-425`: `handle_call({profile_start, ...},
+    /// _From, #state{ profiling = true } = S)` returns this.
+    ///
+    /// Fine-grained callers can retry after calling `stop_profiling/0`.
+    #[error("eprof:start_profiling/2 rejected: already profiling")]
+    AlreadyProfiling,
+
+    /// `eprof:start_profiling/2` returned
+    /// `{error, {set_process_trace_failed, FailedPid}}`.
+    ///
+    /// `erlang:trace/3` could not be set on `failed_pid` during the
+    /// rootset trace-setup sweep. OTP `eprof.erl:449-451, 470-474`:
+    /// `set_process_trace/3` returns `{false, FailedPid}` when a pid
+    /// in the rootset exits between the start call and the trace-set.
+    ///
+    /// The failed pid is preserved so callers can decide whether to
+    /// retry with an updated rootset or abort.
+    #[error("eprof:start_profiling/2 failed: could not set trace on {failed_pid:?}")]
+    SetProcessTraceFailed {
+        /// The pid that `erlang:trace/3` could not be applied to.
+        failed_pid: Pid,
+    },
 
     /// Caller passed a `duration` of zero to `sample`; the BIF would
     /// accept it but the profiling window would capture nothing useful.
@@ -298,5 +325,24 @@ mod tests {
         };
         let err = EprofClientError::from(fe);
         assert!(matches!(err, EprofClientError::FileRead(_)));
+    }
+
+    #[test]
+    fn already_profiling_displays() {
+        let err = EprofClientError::AlreadyProfiling;
+        assert!(err.to_string().contains("already profiling"), "{}", err);
+    }
+
+    #[test]
+    fn set_process_trace_failed_displays_pid() {
+        let pid = Pid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+            0,
+        );
+        let err = EprofClientError::SetProcessTraceFailed { failed_pid: pid };
+        let msg = err.to_string();
+        assert!(msg.contains("set trace"), "{msg}");
     }
 }

@@ -105,6 +105,7 @@ an `EprofPattern` type, one `sample` sugar method, and a typed error.
 pub enum EprofScope {
     Empty,
     Named(Vec<Atom>),
+    Pids(Vec<Pid>),
     AllProcesses,
 }
 
@@ -216,8 +217,10 @@ pub enum EprofClientError {
     BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     Decode { call: &'static str, source: EprofError },
-    FileRead { path: String, reason: String },
+    FileRead(#[source] FileError),
     NothingToAnalyze,
+    AlreadyProfiling,
+    SetProcessTraceFailed { failed_pid: Pid },
     InvalidWindow(&'static str),
     SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
@@ -226,20 +229,21 @@ pub enum EprofClientError {
 ```
 
 `From<EprofError>` implemented (maps to `Decode { call: "eprof:analyze/2", source }`).
+`From<FileError>` implemented (maps to `FileRead`).
 `From<SpawnNotNegotiated>` implemented.
 
 ### Behavioural guarantees
 
 1. **`sample` drives a complete lifecycle sequence.** `stop_profiling`
    is attempted if `start_profiling` succeeded. `eprof:stop/0` is
-   attempted only if the sleep step also succeeded. If
+   always attempted after any post-step-1 failure so the gen_server
+   does not leak (`client.rs`: "always attempted"). If
    `start_profiling` itself fails (including mid-way through the
-   `AllProcesses` pid-expansion step), no tracing was installed;
-   `stop_profiling` and `stop` are not called and the gen_server is
-   left running (idempotent for subsequent sessions: `already_started`
-   is treated as Ok). On sleep failure, the gen_server is similarly
-   left running. The first failure is returned; cleanup errors are
-   dropped. See `docs/by-design.md` ->
+   `AllProcesses` pid-expansion step), no tracing was installed and
+   `stop_profiling` is not called, but `eprof:stop/0` is. The
+   `already_started` is treated as Ok for subsequent sessions.
+   The first failure is returned; cleanup errors are dropped. See
+   `docs/by-design.md` ->
    "Why do `-live` `sample()` wrappers silently discard cleanup
    errors?" for the family-wide rationale.
 2. **`start_profiling` / `stop_profiling` return unit.** eprof's
@@ -266,7 +270,14 @@ pub enum EprofClientError {
 8. **No Drop cleanup RPC.** `eprof:stop/0` is only called explicitly
    (by the consumer or by `sample`'s cleanup step). Drop closes the
    dist socket.
-9. **Temp file path is fixed.** `/tmp/erly_eprof_blocking_<peer>.log` is used
+9. **`eprof:stop/0` uses a finite timeout vs OTP's `infinity`.**
+   OTP `eprof.erl:97` calls `gen_server:call(?MODULE, stop, infinity)`.
+   This crate uses `DEFAULT_RPC_TIMEOUT` (5s). The stop handler is
+   instantaneous but a backlogged gen_server mailbox (e.g. an
+   `analyze` call ahead of `stop`) could exhaust the 5s window where
+   OTP would wait indefinitely. Fine-grained callers who need longer
+   can call `set_rpc_timeout(Duration::from_secs(60))` before `stop()`.
+10. **Temp file path is fixed.** `/tmp/erly_eprof_blocking_<peer>.log` is used
    for `eprof:log/1` and `file:read_file/1`. Tool builders run one
    profiling pass at a time; concurrent sessions are not supported.
 
@@ -310,11 +321,13 @@ pub enum EprofClientError {
   (procs mode -- per-process attribution via `EprofMode::Procs`),
   `EprofClient::stop`, `EprofClient::sample`, `EprofClient::peer`,
   `EprofClient::close` implemented as documented.
-- `EprofScope` enum with `Empty`, `Named`, and `AllProcesses` variants.
+- `EprofScope` enum with `Empty`, `Named`, `Pids`, and `AllProcesses` variants.
 - `EprofPattern` struct with `PatternPart` and `PatternArity` enums;
   `ANY`, `module`, `module_function`, and `mfa` constructors.
-- `EprofClientError` defined with all listed variants.
-- `From<EprofError>` and `From<SpawnNotNegotiated>` implemented.
+- `EprofClientError` defined with all listed variants including
+  `AlreadyProfiling` and `SetProcessTraceFailed`.
+- `From<EprofError>`, `From<FileError>`, and `From<SpawnNotNegotiated>`
+  implemented.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:
@@ -325,18 +338,20 @@ pub enum EprofClientError {
     file:delete, timer:sleep). Small/Integer boundary verified for
     sleep args.
   - `tests/lifecycle.rs`: mock-adapter sequencing -- fine-grained
-    sequence records eight envelopes in order; sample records nine;
-    drop sends nothing; UnexpectedReply leaves connection usable;
-    zero-duration sample short-circuits; channel close -> NodeDown;
-    failing adapter -> Adapter; peer() roundtrip;
-    stop_profiling already-stopped is Ok;
+    sequence records nine envelopes in order (start_profiling includes
+    self-heal start); sample records nine; drop sends nothing;
+    UnexpectedReply leaves connection usable; zero-duration sample
+    short-circuits; channel close -> NodeDown; failing adapter ->
+    Adapter; peer() roundtrip; stop_profiling already-stopped is Ok;
     eprof:start already-started is Ok.
   - `tests/reply_unwrapping.rs`: start/stop/log/start_profiling/
-    stop_profiling happy + error paths; analyze ok + nothing_to_analyze
-    + unexpected + FileRead + Decode; analyze_procs ok (procs-mode text
-    -> `EprofMode::Procs`, two process blocks) + nothing_to_analyze;
-    stop happy + error; sample happy flow; zero-duration InvalidWindow;
-    error-then-success connection reuse.
+    stop_profiling happy + error paths; `AlreadyProfiling` +
+    `SetProcessTraceFailed` typed errors; `eprof:log/1` posix error ->
+    `FileRead`; analyze ok + nothing_to_analyze + unexpected + FileRead
+    + Decode; analyze_procs ok (procs-mode text -> `EprofMode::Procs`,
+    two process blocks) + nothing_to_analyze; stop happy + error;
+    sample happy flow; zero-duration InvalidWindow; error-then-success
+    connection reuse.
   - `src/error.rs` inline unit tests: per-variant display, From impls.
 - Real-OTP integration tests (`tests/realotp.rs`; self-skip when
   toolchain absent): sample lifecycle; manual fine-grained sequence
@@ -471,9 +486,11 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
   variant. `file:read_file/1` on the remote is the standard OTP
   idiom for retrieving a remote file's content over distribution.
 - **`EprofScope` over raw arities.** `Named(Vec<Atom>)` covers the
-  most common non-trivial rootset. Pids are not directly
-  constructable in Rust without knowledge of remote pid IDs;
-  `Named` uses registered process names which are stable handles.
+  most common non-trivial rootset. `Pids(Vec<Pid>)` supports callers
+  that already hold remote pid handles (e.g. from a prior
+  `erlang:processes/0` call). `Named` uses registered process names
+  which are stable handles; `AllProcesses` expands the live process
+  list server-side via `erlang:processes/0` before profiling begins.
 - **`start` and `stop` return unit.** eprof does not return function
   counts; the profiling API is process-scoped. There is nothing
   analogous to cprof's breakpoint count to surface.

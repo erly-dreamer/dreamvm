@@ -7,7 +7,7 @@ use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
-use erly_file::encode_read_file_call;
+use erly_file::{FileError, PosixError, encode_read_file_call};
 use erly_rpc::{Rpc, is_badrpc};
 use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{Atom, NodeName, Pid};
@@ -100,8 +100,8 @@ fn sanitize_for_path(s: &str) -> String {
 ///
 /// eprof is a singleton gen_server: calling `start_profiling` while
 /// already profiling returns `{error, already_profiling}` (surfaced
-/// as `UnexpectedReply`). The caller is responsible for ensuring the
-/// correct sequence.
+/// as [`EprofClientError::AlreadyProfiling`]). The caller is
+/// responsible for ensuring the correct sequence.
 ///
 /// [`start`]: EprofClient::start
 /// [`start_profiling`]: EprofClient::start_profiling
@@ -246,8 +246,12 @@ impl<A: Adapter> EprofClient<A> {
 
     /// Start the eprof gen_server via `eprof:start/0`.
     ///
-    /// Must be called before `start_profiling` and `log`. Returns `Ok(())`
-    /// when the server started or was already running.
+    /// Optional before `start_profiling` -- `start_profiling` calls this
+    /// implicitly (mirroring OTP's `start_internal()` in
+    /// `eprof:start_profiling/3`).  Call it explicitly before `log` if the
+    /// log path must be set before any profiling call, or as a no-op
+    /// liveness check.  Returns `Ok(())` when the server started or was
+    /// already running.
     ///
     /// OTP returns `{ok, Pid}` on fresh start or
     /// `{error, {already_started, Pid}}` when already running. Both
@@ -269,7 +273,7 @@ impl<A: Adapter> EprofClient<A> {
     pub fn log(&mut self) -> Result<(), EprofClientError> {
         let path = self.log_path();
         let reply = self.0.run_rpc(encode_log_call(path.as_bytes()))?;
-        extract_ok_reply(reply, "eprof:log/1")
+        extract_log_reply(reply)
     }
 
     /// Enable call-time tracing via `eprof:start_profiling(Rootset, Pattern)`.
@@ -281,19 +285,38 @@ impl<A: Adapter> EprofClient<A> {
     /// - `AllProcesses`   -> pre-calls `erlang:processes/0` then
     ///   `eprof:start_profiling(pids, Pattern)`.
     ///
-    /// Returns `Ok(())` when profiling started (`profiling` atom).
-    /// Returns `UnexpectedReply` when OTP responds with an error tuple
-    /// (e.g. `{error, already_profiling}`).
+    /// Mirrors OTP's `eprof:start_profiling/3` (eprof.erl:375-377) which calls
+    /// `start_internal()` before the gen_server call.  This method does the
+    /// same: `eprof:start/0` is called first and `already_started` is treated
+    /// as success, so `start_profiling` is self-healing -- callers do not need
+    /// a separate `start()` call.
     ///
-    /// Reference: `eprof.erl` `start_profiling/2` (line 345).
+    /// Returns `Ok(())` when profiling started (`profiling` atom).
+    /// Returns [`EprofClientError::AlreadyProfiling`] when the gen_server is
+    /// already running a profiling session.
+    /// Returns [`EprofClientError::SetProcessTraceFailed`] when
+    /// `erlang:trace/3` could not be set on a pid in the rootset.
+    ///
+    /// Reference: `eprof.erl` `start_profiling/3` (line 375),
+    /// `start_internal/0` (line 798).
     pub fn start_profiling(
         &mut self,
         scope: &EprofScope,
         pattern: &EprofPattern,
     ) -> Result<(), EprofClientError> {
+        // OTP's start_profiling/3 calls start_internal() before the gen_server
+        // call (eprof.erl:375-377).  start_internal() treats already_started as
+        // success (eprof.erl:798-803), making the public API self-healing.
+        let start_reply = self.0.run_rpc(encode_eprof_start_call())?;
+        extract_start_reply(start_reply)?;
         self.start_profiling_inner(scope, pattern)
     }
 
+    /// Issue the `eprof:start_profiling/2` RPC (and the preceding
+    /// `erlang:processes/0` for `AllProcesses`). Does not call
+    /// `eprof:start/0` first; callers that require the server to be
+    /// running are responsible for that (either via an explicit `start()`
+    /// call or through the public `start_profiling()` wrapper above).
     fn start_profiling_inner(
         &mut self,
         scope: &EprofScope,
@@ -481,7 +504,7 @@ impl<A: Adapter> EprofClient<A> {
         let path = self.log_path();
         self.0
             .run_rpc(encode_log_call(path.as_bytes()))?
-            .pipe(|r| extract_ok_reply(r, "eprof:log/1"))?;
+            .pipe(extract_log_reply)?;
 
         // Step 3: start profiling (expands AllProcesses if needed).
         self.start_profiling_inner(scope, pattern)?;
@@ -672,18 +695,43 @@ fn extract_stopped_reply(reply: Term) -> Result<(), EprofClientError> {
     }
 }
 
-/// Decode a reply that must be the atom `ok`.
-fn extract_ok_reply(reply: Term, call: &'static str) -> Result<(), EprofClientError> {
+/// Decode an `eprof:log/1` reply.
+///
+/// OTP returns `ok` on success.  On failure it relays whatever
+/// `file:open/2` returned (eprof.erl:496-506): `{error, posix()}`.
+/// Common cases: `eacces` (permission denied), `enoent` (missing
+/// directory component), `enospc` (no space).
+///
+/// Posix errors are surfaced as `EprofClientError::FileRead` so callers
+/// can match on typed variants -- consistent with how `read_and_parse_log`
+/// handles `file:read_file/1` failures on the same path.
+fn extract_log_reply(reply: Term) -> Result<(), EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
         return Err(EprofClientError::BadRpc {
-            call,
+            call: "eprof:log/1",
             reason: Box::new(reason.clone()),
         });
     }
-    match &reply {
-        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+    match reply {
+        Term::Atom(ref a) if a.as_str() == "ok" => Ok(()),
+        // {error, posix_atom} -- eprof.erl:504-505: `{reply, Error, S}`
+        // where Error is whatever file:open/2 returned.
+        Term::Tuple(ref elems)
+            if elems.len() == 2
+                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "error")
+                && matches!(&elems[1], Term::Atom(_)) =>
+        {
+            let posix_str = match &elems[1] {
+                Term::Atom(a) => a.as_str().to_owned(),
+                _ => unreachable!(),
+            };
+            Err(EprofClientError::FileRead(FileError::Posix {
+                call: "eprof:log/1",
+                reason: PosixError::from_atom_str(&posix_str),
+            }))
+        }
         _ => Err(EprofClientError::UnexpectedReply {
-            call,
+            call: "eprof:log/1",
             term: Box::new(reply),
         }),
     }
@@ -732,7 +780,16 @@ fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofClientError> {
 
 /// Decode an `eprof:start_profiling/2` reply.
 ///
-/// OTP returns `profiling` on success or `{error, Reason}` on failure.
+/// OTP returns the atom `profiling` on success.  On failure it returns one
+/// of two distinct error tuples (eprof.erl:424-425, 449-451, 470-474):
+///
+/// - `{error, already_profiling}` -- a session is already active.
+/// - `{error, {set_process_trace_failed, FailedPid}}` -- `erlang:trace/3`
+///   failed for a pid in the rootset (the pid exited before the sweep).
+///
+/// These are surfaced as typed variants so callers can distinguish a
+/// retriable condition (`AlreadyProfiling`) from a root-set staleness hint
+/// (`SetProcessTraceFailed`).
 fn extract_profiling_reply(reply: Term) -> Result<(), EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
         return Err(EprofClientError::BadRpc {
@@ -740,8 +797,35 @@ fn extract_profiling_reply(reply: Term) -> Result<(), EprofClientError> {
             reason: Box::new(reason.clone()),
         });
     }
-    match &reply {
-        Term::Atom(a) if a.as_str() == "profiling" => Ok(()),
+    match reply {
+        Term::Atom(ref a) if a.as_str() == "profiling" => Ok(()),
+        // {error, already_profiling} -- eprof.erl:424-425
+        Term::Tuple(ref elems)
+            if elems.len() == 2
+                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "error")
+                && matches!(&elems[1], Term::Atom(a) if a.as_str() == "already_profiling") =>
+        {
+            Err(EprofClientError::AlreadyProfiling)
+        }
+        // {error, {set_process_trace_failed, Pid}} -- eprof.erl:449-451, 470-474
+        Term::Tuple(ref elems)
+            if elems.len() == 2
+                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "error")
+                && matches!(&elems[1], Term::Tuple(inner)
+                    if inner.len() == 2
+                        && matches!(&inner[0], Term::Atom(a) if a.as_str() == "set_process_trace_failed")
+                        && matches!(&inner[1], Term::Pid(_))) =>
+        {
+            // Safe: we matched the exact shape above.
+            let failed_pid = match &elems[1] {
+                Term::Tuple(inner) => match &inner[1] {
+                    Term::Pid(p) => p.clone(),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            Err(EprofClientError::SetProcessTraceFailed { failed_pid })
+        }
         _ => Err(EprofClientError::UnexpectedReply {
             call: "eprof:start_profiling/2",
             term: Box::new(reply),

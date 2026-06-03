@@ -90,13 +90,22 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
 // ---------------------------------------------------------------------------
 
 /// `start -> log -> start_profiling -> stop_profiling -> analyze -> stop`
-/// records six envelopes in the correct order.
+/// records nine envelopes in the correct order.
+///
+/// `start_profiling` (public) mirrors OTP's `start_profiling/3` which calls
+/// `start_internal()` first (eprof.erl:375-377).  The self-heal call is
+/// envelope #2; start_profiling itself is #3.
 #[test]
 fn fine_grained_sequence_sends_envelopes_in_order() {
     let replies = vec![
-        // start: {ok, Pid} -- use a simple {ok, ok} to avoid pid construction
+        // start: {ok, Pid} -- use {ok, ok} to avoid pid construction
         Term::Tuple(vec![atom_term("ok"), atom_term("ok")]),
-        atom_term("ok"),                // log -> ok
+        atom_term("ok"), // log -> ok
+        // start_profiling: self-heal start first (already_started ok), then profiling.
+        Term::Tuple(vec![
+            atom_term("error"),
+            Term::Tuple(vec![atom_term("already_started"), atom_term("ok")]),
+        ]),
         atom_term("profiling"),         // start_profiling -> profiling
         atom_term("profiling_stopped"), // stop_profiling
         atom_term("ok"),                // analyze -> ok (data written)
@@ -117,42 +126,27 @@ fn fine_grained_sequence_sends_envelopes_in_order() {
     let messages = sent.borrow();
     assert_eq!(
         messages.len(),
-        8,
-        "expected 8 envelopes, got {}",
+        9,
+        "expected 9 envelopes, got {}",
         messages.len()
     );
 
-    let (m0, f0) = extract_call_target(&messages[0]);
-    assert_eq!(m0, "eprof");
-    assert_eq!(f0, "start");
-
-    let (m1, f1) = extract_call_target(&messages[1]);
-    assert_eq!(m1, "eprof");
-    assert_eq!(f1, "log");
-
-    let (m2, f2) = extract_call_target(&messages[2]);
-    assert_eq!(m2, "eprof");
-    assert_eq!(f2, "start_profiling");
-
-    let (m3, f3) = extract_call_target(&messages[3]);
-    assert_eq!(m3, "eprof");
-    assert_eq!(f3, "stop_profiling");
-
-    let (m4, f4) = extract_call_target(&messages[4]);
-    assert_eq!(m4, "eprof");
-    assert_eq!(f4, "analyze");
-
-    let (m5, f5) = extract_call_target(&messages[5]);
-    assert_eq!(m5, "file");
-    assert_eq!(f5, "read_file");
-
-    let (m6, f6) = extract_call_target(&messages[6]);
-    assert_eq!(m6, "file");
-    assert_eq!(f6, "delete");
-
-    let (m7, f7) = extract_call_target(&messages[7]);
-    assert_eq!(m7, "eprof");
-    assert_eq!(f7, "stop");
+    let steps: &[(&str, &str)] = &[
+        ("eprof", "start"),           // [0] explicit start()
+        ("eprof", "log"),             // [1]
+        ("eprof", "start"),           // [2] self-heal in start_profiling()
+        ("eprof", "start_profiling"), // [3]
+        ("eprof", "stop_profiling"),  // [4]
+        ("eprof", "analyze"),         // [5]
+        ("file", "read_file"),        // [6]
+        ("file", "delete"),           // [7]
+        ("eprof", "stop"),            // [8]
+    ];
+    for (i, (exp_m, exp_f)) in steps.iter().enumerate() {
+        let (m, f) = extract_call_target(&messages[i]);
+        assert_eq!(&m, exp_m, "step {i}: wrong module");
+        assert_eq!(&f, exp_f, "step {i}: wrong function");
+    }
 }
 
 /// `sample` records nine envelopes: start, log, start_profiling, sleep,
@@ -216,11 +210,18 @@ fn drop_sends_no_envelope() {
 /// After an `UnexpectedReply` error, the connection remains usable.
 #[test]
 fn unexpected_reply_connection_remains_usable() {
-    // First start_profiling gets an error tuple -> UnexpectedReply.
-    // Subsequent call to start_profiling succeeds.
+    // start_profiling (public) sends eprof:start/0 first (self-heal), so
+    // each call uses 2 reply slots: one for start, one for start_profiling.
+    // First call: start ok, start_profiling -> nope -> UnexpectedReply.
+    // Second call: start already_started ok, start_profiling -> profiling.
     let replies = vec![
-        atom_term("nope"),      // start_profiling -> UnexpectedReply
-        atom_term("profiling"), // start_profiling -> ok
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // call 1: start ok
+        atom_term("nope"), // call 1: start_profiling -> UnexpectedReply
+        Term::Tuple(vec![
+            atom_term("error"),
+            Term::Tuple(vec![atom_term("already_started"), atom_term("ok")]),
+        ]), // call 2: start already_started
+        atom_term("profiling"), // call 2: start_profiling -> ok
     ];
     let (mut live, sent) = build_live(replies);
 
@@ -236,7 +237,7 @@ fn unexpected_reply_connection_remains_usable() {
         "start_profiling after error should succeed; got {second:?}"
     );
 
-    assert_eq!(sent.borrow().len(), 2, "two envelopes sent (one per call)");
+    assert_eq!(sent.borrow().len(), 4, "four envelopes sent (two per call)");
 }
 
 /// `sample(Duration::ZERO)` short-circuits without sending any RPC.
@@ -290,18 +291,35 @@ fn peer_returns_constructed_peer_info() {
 }
 
 /// `start_profiling` with a named scope sends the correct call target.
+///
+/// The public `start_profiling()` sends eprof:start/0 first (self-heal),
+/// so two envelopes are produced: [0] eprof:start, [1] eprof:start_profiling.
 #[test]
 fn named_scope_sends_correct_call_target() {
     let names = vec![atom("my_app"), atom("my_server")];
-    let (mut live, sent) = build_live(vec![atom_term("profiling")]);
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // self-heal start
+        atom_term("profiling"),                              // start_profiling
+    ];
+    let (mut live, sent) = build_live(replies);
     live.start_profiling(&EprofScope::Named(names.clone()), &EprofPattern::ANY)
         .expect("start_profiling");
     let messages = sent.borrow();
-    assert_eq!(messages.len(), 1);
-    // Just verify the envelope was sent to start_profiling.
-    let (m, f) = extract_call_target(&messages[0]);
-    assert_eq!(m, "eprof");
-    assert_eq!(f, "start_profiling");
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected 2 envelopes (start + start_profiling)"
+    );
+    // Verify envelopes in order.
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "eprof");
+    assert_eq!(
+        f0, "start",
+        "first envelope must be eprof:start (self-heal)"
+    );
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "eprof");
+    assert_eq!(f1, "start_profiling");
 }
 
 /// `sample` propagates `NodeDown` when the channel drops mid-sleep

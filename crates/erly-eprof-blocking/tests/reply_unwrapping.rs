@@ -9,8 +9,11 @@
 //! - `start` returns `{error, {already_started, _}}` -> `Ok(())`.
 //! - `start` returns unexpected shape -> `UnexpectedReply`.
 //! - `log` returns `ok` -> `Ok(())`.
+//! - `log` returns `{error, posix_atom}` -> `FileRead(FileError::Posix)`.
 //! - `log` returns unexpected shape -> `UnexpectedReply`.
 //! - `start_profiling` returns `profiling` -> `Ok(())`.
+//! - `start_profiling` returns `{error, already_profiling}` -> `AlreadyProfiling`.
+//! - `start_profiling` returns `{error, {set_process_trace_failed, Pid}}` -> `SetProcessTraceFailed`.
 //! - `start_profiling` returns non-`profiling` -> `UnexpectedReply`.
 //! - `stop_profiling` returns `profiling_stopped` -> `Ok(())`.
 //! - `stop_profiling` returns `profiling_already_stopped` -> `Ok(())`.
@@ -160,8 +163,22 @@ fn log_ok_reply_returns_unit() {
 }
 
 #[test]
+fn log_posix_error_returns_file_read() {
+    // OTP eprof.erl:504-505: {reply, Error, S} where Error is {error, posix()}.
+    let posix_reply = Term::Tuple(vec![atom_term("error"), atom_term("eacces")]);
+    let (mut live, _) = build_live(vec![posix_reply]);
+    let err = live.log().unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::FileRead(_)),
+        "expected FileRead for eprof:log/1 posix error, got {err:?}"
+    );
+}
+
+#[test]
 fn log_error_reply_is_unexpected() {
-    let (mut live, _) = build_live(vec![atom_term("bad_reply")]);
+    // A non-atom in the error position is UnexpectedReply.
+    let bad_reply = Term::Tuple(vec![atom_term("error"), Term::Integer(42)]);
+    let (mut live, _) = build_live(vec![bad_reply]);
     let err = live.log().unwrap_err();
     assert!(
         matches!(
@@ -171,37 +188,66 @@ fn log_error_reply_is_unexpected() {
                 ..
             }
         ),
-        "expected UnexpectedReply for log, got {err:?}"
+        "expected UnexpectedReply for non-posix log error, got {err:?}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// eprof:start_profiling/1 reply paths
+// eprof:start_profiling/2 reply paths
+//
+// start_profiling calls eprof:start/0 first (mirroring OTP's start_internal),
+// so two replies must be queued: one for eprof:start and one for
+// eprof:start_profiling.
 // ---------------------------------------------------------------------------
+
+/// `{ok, fake_pid}` start reply -- used to prime the implicit start/0 call.
+fn start_ok_reply() -> Term {
+    Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")])
+}
 
 #[test]
 fn start_profiling_profiling_reply_returns_unit() {
-    let (mut live, _) = build_live(vec![atom_term("profiling")]);
+    // start_profiling calls eprof:start/0 first (self-heal).
+    let (mut live, _) = build_live(vec![start_ok_reply(), atom_term("profiling")]);
     let result = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(result.is_ok(), "expected Ok(()), got {result:?}");
 }
 
 #[test]
-fn start_profiling_error_tuple_is_unexpected() {
+fn start_profiling_already_profiling_returns_typed_error() {
+    // OTP eprof.erl:424-425: {error, already_profiling} when already running.
+    // start() succeeds; start_profiling reply is the typed error tuple.
     let err_reply = Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]);
-    let (mut live, _) = build_live(vec![err_reply]);
+    let (mut live, _) = build_live(vec![start_ok_reply(), err_reply]);
     let err = live
         .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
         .unwrap_err();
     assert!(
-        matches!(err, EprofClientError::UnexpectedReply { .. }),
-        "expected UnexpectedReply, got {err:?}"
+        matches!(err, EprofClientError::AlreadyProfiling),
+        "expected AlreadyProfiling, got {err:?}"
+    );
+}
+
+#[test]
+fn start_profiling_set_process_trace_failed_returns_typed_error() {
+    // OTP eprof.erl:449-451, 470-474: {error, {set_process_trace_failed, Pid}}.
+    let pid = erly_symbols::Pid::new(Atom::from_utf8(b"nonode@nohost").unwrap(), 1, 0, 0);
+    let inner = Term::Tuple(vec![atom_term("set_process_trace_failed"), Term::Pid(pid)]);
+    let err_reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let (mut live, _) = build_live(vec![start_ok_reply(), err_reply]);
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofClientError::SetProcessTraceFailed { .. }),
+        "expected SetProcessTraceFailed, got {err:?}"
     );
 }
 
 #[test]
 fn start_profiling_atom_error_is_unexpected() {
-    let (mut live, _) = build_live(vec![atom_term("error")]);
+    // An unrecognised reply shape is UnexpectedReply.
+    let (mut live, _) = build_live(vec![start_ok_reply(), atom_term("error")]);
     let err = live
         .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
         .unwrap_err();
@@ -416,16 +462,18 @@ fn stop_unexpected_reply_is_unexpected() {
 
 #[test]
 fn sample_valid_flow_returns_analysis() {
+    // sample() calls start_profiling_inner directly (not the public
+    // start_profiling), so no self-heal start RPC is issued. Nine envelopes.
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
-        atom_term("ok"),                                     // eprof:log
-        atom_term("profiling"),                              // start_profiling
-        atom_term("ok"),                                     // timer:sleep
-        atom_term("profiling_stopped"),                      // stop_profiling
-        atom_term("ok"),                                     // analyze
-        read_file_ok_reply(),                                // file:read_file
-        atom_term("ok"),                                     // file:delete
-        atom_term("stopped"),                                // eprof:stop
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // step 1: eprof:start
+        atom_term("ok"),                                     // step 2: eprof:log
+        atom_term("profiling"),                              // step 3: start_profiling
+        atom_term("ok"),                                     // step 4: timer:sleep
+        atom_term("profiling_stopped"),                      // step 5: stop_profiling
+        atom_term("ok"),                                     // step 6: analyze
+        read_file_ok_reply(),                                // step 7: file:read_file
+        atom_term("ok"),                                     // step 8: file:delete
+        atom_term("stopped"),                                // step 9: eprof:stop
     ];
     let (mut live, _) = build_live(replies);
     let result = live.sample(
@@ -461,9 +509,14 @@ fn sample_zero_duration_is_invalid_window() {
 
 #[test]
 fn unexpected_reply_does_not_prevent_subsequent_call() {
-    // First start_profiling: unexpected atom -> UnexpectedReply.
-    // Second start_profiling: -> Ok.
-    let replies = vec![atom_term("nope"), atom_term("profiling")];
+    // First start_profiling: start/0 ok, start_profiling -> nope -> UnexpectedReply.
+    // Second start_profiling: start/0 ok, start_profiling -> profiling -> Ok.
+    let replies = vec![
+        start_ok_reply(),       // first call: eprof:start/0
+        atom_term("nope"),      // first call: start_profiling -> UnexpectedReply
+        start_ok_reply(),       // second call: eprof:start/0
+        atom_term("profiling"), // second call: start_profiling -> Ok
+    ];
     let (mut live, _) = build_live(replies);
 
     let first = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
@@ -489,7 +542,8 @@ fn start_profiling_named_scope_sends_correctly() {
         Atom::from_utf8(b"worker").unwrap(),
         Atom::from_utf8(b"scheduler").unwrap(),
     ];
-    let (mut live, _sent) = build_live(vec![atom_term("profiling")]);
+    // start_profiling calls eprof:start/0 first (self-heal).
+    let (mut live, _sent) = build_live(vec![start_ok_reply(), atom_term("profiling")]);
     let result = live.start_profiling(&EprofScope::Named(names), &EprofPattern::ANY);
     assert!(result.is_ok(), "expected Ok, got {result:?}");
 }
@@ -527,14 +581,14 @@ fn start_badrpc_surfaces_typed_error() {
 #[test]
 fn start_profiling_badrpc_surfaces_typed_error() {
     // {badrpc, {'EXIT', {undef, _}}} injected as the reply to
-    // eprof:start_profiling/2.  Before this fix the atom-guard fell through
-    // and surfaced UnexpectedReply; now it must be BadRpc.
+    // eprof:start_profiling/2.  start() succeeds; the badrpc arrives for the
+    // start_profiling gen_server call.
     let reason = Term::Tuple(vec![
         atom_term("EXIT"),
         Term::Tuple(vec![atom_term("undef"), Term::Nil]),
     ]);
     let reply = badrpc(reason);
-    let (mut live, _) = build_live(vec![reply]);
+    let (mut live, _) = build_live(vec![start_ok_reply(), reply]);
     let err = live
         .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
         .unwrap_err();
@@ -636,16 +690,14 @@ fn probe_badrpc_surfaces_typed_error() {
 
 #[test]
 fn sample_sleep_badrpc_surfaces_typed_error() {
-    // sample() sequence: start -> {ok, pid}, log -> ok,
-    // start_profiling -> profiling, timer:sleep -> {badrpc, nodedown}.
-    // Before this fix the sleep_result? arm silently dropped the badrpc
-    // reply; now it must short-circuit as BadRpc.
+    // sample() calls start_profiling_inner directly (no self-heal start).
+    // The sleep failure is propagated after stop_profiling cleanup.
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")]), // eprof:start
-        atom_term("ok"),                                           // eprof:log
-        atom_term("profiling"),                                    // start_profiling
-        badrpc(atom_term("nodedown")),                             // timer:sleep badrpc
-        atom_term("profiling_stopped"), // stop_profiling (cleanup attempted)
+        Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")]), // step 1: eprof:start
+        atom_term("ok"),                                           // step 2: eprof:log
+        atom_term("profiling"),                                    // step 3: start_profiling
+        badrpc(atom_term("nodedown")),                             // step 4: timer:sleep badrpc
+        atom_term("profiling_stopped"), // step 5: stop_profiling (cleanup attempted)
     ];
     let (mut live, _) = build_live(replies);
     let err = live
