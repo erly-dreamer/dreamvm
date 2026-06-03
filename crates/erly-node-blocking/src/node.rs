@@ -2829,9 +2829,36 @@ impl NodeCore {
                         };
                         let _ = self.reply_gen_call(&gen_call_env, reply);
                     }
-                    NetKernelQuery::GetStatus(gen_call_env) => {
-                        let started = Atom::from_utf8(b"started").expect("valid atom");
-                        let reply = Term::Atom(started);
+                    NetKernelQuery::GetState(gen_call_env) => {
+                        // OTP reply: #{started => Started, name_type => NameType,
+                        //              name => Name, name_domain => NameDomain}
+                        // (net_kernel.erl:1322-1343).
+                        //
+                        // erly-node-blocking is always started directly, not via
+                        // net_sup, so `started = dynamic`. The node name is static
+                        // (not a dynamic ERTS node-name), so `name_type = static`.
+                        // `name_domain` is derived from the host part of our node
+                        // name: FQDN (contains a dot) => longnames, bare hostname
+                        // => shortnames. This matches OTP's `-name` / `-sname`
+                        // convention (net_kernel.erl create_name/3, line 2405).
+                        let name_str = self.name.as_str();
+                        let name_atom = Atom::from_utf8(name_str.as_bytes())
+                            .expect("NodeName already validated UTF-8");
+                        let host_part = self.name.host();
+                        let name_domain = if host_part.contains('.') {
+                            "longnames"
+                        } else {
+                            "shortnames"
+                        };
+                        let a = |s: &str| {
+                            Term::Atom(Atom::from_utf8(s.as_bytes()).expect("static atom literal"))
+                        };
+                        let reply = Term::Map(vec![
+                            (a("started"), a("dynamic")),
+                            (a("name_type"), a("static")),
+                            (a("name"), Term::Atom(name_atom)),
+                            (a("name_domain"), a(name_domain)),
+                        ]);
                         let _ = self.reply_gen_call(&gen_call_env, reply);
                     }
                     NetKernelQuery::MonitorNodes { .. } | NetKernelQuery::Other(_) => {
@@ -3646,7 +3673,11 @@ enum GlobalAction {
 
 enum NetKernelQuery {
     Nodes(GenCallEnvelope),
-    GetStatus(GenCallEnvelope),
+    // OTP: net_kernel:get_state/0 sends gen_server:call(net_kernel, get_state)
+    // (net_kernel.erl:338), producing {'$gen_call', {Pid, Tag}, get_state} on
+    // the wire. The handle_call clause at net_kernel.erl:1322 matches the bare
+    // atom get_state (not a tuple).
+    GetState(GenCallEnvelope),
     MonitorNodes { enabled: bool, options: Term },
     Other(Term),
 }
@@ -3655,7 +3686,7 @@ impl NetKernelQuery {
     fn classify_kind(&self) -> NetKernelQueryKind {
         match self {
             Self::Nodes(_) => NetKernelQueryKind::Nodes,
-            Self::GetStatus(_) => NetKernelQueryKind::GetStatus,
+            Self::GetState(_) => NetKernelQueryKind::GetState,
             Self::MonitorNodes { enabled, options } => NetKernelQueryKind::MonitorNodes {
                 enabled: *enabled,
                 options: options.clone(),
@@ -3676,12 +3707,10 @@ fn classify_net_kernel_query(message: &Term) -> NetKernelQuery {
         {
             return NetKernelQuery::Nodes(env);
         }
-        // {get_status}
-        if let Term::Tuple(els) = req
-            && els.len() == 1
-            && matches!(&els[0], Term::Atom(a) if a.as_str() == "get_status")
-        {
-            return NetKernelQuery::GetStatus(env);
+        // get_state: bare atom (net_kernel.erl:338 -> gen_server:call(net_kernel,
+        // get_state); handler at net_kernel.erl:1322 is handle_call(get_state, ...)).
+        if matches!(req, Term::Atom(a) if a.as_str() == "get_state") {
+            return NetKernelQuery::GetState(env);
         }
         // monitor_nodes: {monitor_nodes, Flag} or {monitor_nodes, Flag, Options}
         if let Term::Tuple(els) = req

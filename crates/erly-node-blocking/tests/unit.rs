@@ -56,6 +56,8 @@
 //! - `DistMessage::AltactSigSend` (DOP op 37) pid-targeted send delivers to mailbox [F-0011]
 //! - `DistMessage::AltactSigSend` (DOP op 37) name-targeted send delivers via named registry [F-0012]
 //! - `DistMessage::AltactSigSend` (DOP op 37) pid-targeted exit delivers as exit signal [F-0013]
+//! - `net_kernel:get_state/0` bare-atom '$gen_call' classifies as `GetState` and
+//!   receives the OTP map reply (net_kernel.erl:338, net_kernel.erl:1322-1343).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -74,8 +76,8 @@ use erly_node_blocking::identity::ProcessRegistry;
 use erly_node_blocking::names::NamedProcessRegistry;
 use erly_node_blocking::{
     GenCallEnvelope, GenCallTag, GlobalStrategy, MailboxError, MailboxEvent, MailboxOverflowPolicy,
-    NetKernelStrategy, Node, NodeConfig, NodeError, NodeEvent, NodeMode, PeerDirection, SendTarget,
-    SpawnResponse,
+    NetKernelQueryKind, NetKernelStrategy, Node, NodeConfig, NodeError, NodeEvent, NodeMode,
+    PeerDirection, SendTarget, SpawnResponse,
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
@@ -4425,6 +4427,270 @@ fn link_exit_outbound_uses_plain_exit_when_dflag_unset() {
     assert!(
         got_plain_exit,
         "peer without DFlag::ExitPayload must receive DistMessage::Exit (op 3)"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// net_kernel:get_state/0 classification and reply shape
+//
+// OTP: net_kernel:get_state/0 calls gen_server:call(net_kernel, get_state)
+// (net_kernel.erl:338). The wire message is {'$gen_call', {FromPid, Tag},
+// get_state} -- the request payload is the BARE ATOM get_state, not a tuple.
+// OTP's handle_call(get_state, ...) clause (net_kernel.erl:1322) replies with
+// #{started => ..., name_type => ..., name => ..., name_domain => ...}.
+//
+// Before the fix: the classifier matched {get_status} (a 1-tuple); the bare
+// atom fell through to Other; the peer's gen_server:call hung until connection
+// drop.
+// ---------------------------------------------------------------------------
+
+fn make_config_participate(node_name_str: &str, cookie: &str) -> NodeConfig {
+    NodeConfig {
+        name: NodeName::parse(node_name_str).expect("valid node name"),
+        cookie: cookie.to_string(),
+        mode: NodeMode::Hidden,
+        bind: "127.0.0.1:0".parse().expect("valid addr"),
+        creation: 1,
+        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Participate,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
+        tls: None,
+        tls_connect: None,
+    }
+}
+
+/// A bare-atom `get_state` request inside a `'$gen_call'` envelope sent to the
+/// `net_kernel` registered name must classify as `NetKernelQueryKind::GetState`
+/// (not `Other`). Before the fix the classifier matched `{get_status}` and the
+/// real bare-atom shape fell through.
+#[test]
+fn net_kernel_get_state_classifies_as_get_state() {
+    let cookie = "gks_class_cookie";
+    let node_name_str = "gksnode@127.0.0.1";
+    let peer_name_str = "gkspeer@127.0.0.1";
+
+    let mut node =
+        Node::start_no_epmd(make_config_participate(node_name_str, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Build {'$gen_call', {FromPid, TagRef}, get_state} sent to 'net_kernel'.
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let tag_ref = make_ref_for_peer(peer_name_str);
+    let gen_call = Term::Tuple(vec![
+        Term::Atom(atom("$gen_call")),
+        Term::Tuple(vec![
+            Term::Pid(from_pid.clone()),
+            Term::Reference(tag_ref.clone()),
+        ]),
+        Term::Atom(atom("get_state")),
+    ]);
+    peer_conn
+        .send(DistMessage::RegSend {
+            from: from_pid.clone(),
+            to_name: atom("net_kernel"),
+            message: gen_call,
+            trace_token: None,
+        })
+        .expect("send");
+
+    let events = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::NetKernelQuery { .. }),
+        500,
+    );
+
+    let got_get_state = events.iter().any(|e| {
+        matches!(
+            e,
+            NodeEvent::NetKernelQuery {
+                query: NetKernelQueryKind::GetState,
+                ..
+            }
+        )
+    });
+    assert!(
+        got_get_state,
+        "bare-atom get_state must classify as NetKernelQueryKind::GetState"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// A bare-atom `get_state` `'$gen_call'` to `net_kernel` must receive a reply
+/// map `#{started => dynamic, name_type => static, name => NodeAtom,
+/// name_domain => shortnames | longnames}` (net_kernel.erl:1322-1343).
+///
+/// Shortnames variant: node name `gksreply@localhost` (no dot in host).
+#[test]
+fn net_kernel_get_state_reply_shape_shortnames() {
+    let cookie = "gks_reply_short_cookie";
+    let node_name_str = "gksreply@localhost";
+    let peer_name_str = "gksreplypeer@localhost";
+
+    let mut node =
+        Node::start_no_epmd(make_config_participate(node_name_str, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let tag_ref = make_ref_for_peer(peer_name_str);
+    let gen_call = Term::Tuple(vec![
+        Term::Atom(atom("$gen_call")),
+        Term::Tuple(vec![
+            Term::Pid(from_pid.clone()),
+            Term::Reference(tag_ref.clone()),
+        ]),
+        Term::Atom(atom("get_state")),
+    ]);
+    peer_conn
+        .send(DistMessage::RegSend {
+            from: from_pid.clone(),
+            to_name: atom("net_kernel"),
+            message: gen_call,
+            trace_token: None,
+        })
+        .expect("send");
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut reply_map: Option<Vec<(Term, Term)>> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in peer_events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev
+                && let DistMessage::Send { message, .. } = *boxed
+                && let Term::Tuple(parts) = &message
+                && parts.len() == 2
+                && matches!(&parts[0], Term::Reference(r) if *r == tag_ref)
+                && let Term::Map(pairs) = &parts[1]
+            {
+                reply_map = Some(pairs.clone());
+            }
+        }
+        if reply_map.is_some() {
+            break;
+        }
+    }
+
+    let pairs = reply_map.expect("expected a map reply to get_state");
+
+    let get_key = |key: &str| -> Option<Term> {
+        pairs
+            .iter()
+            .find(|(k, _)| matches!(k, Term::Atom(a) if a.as_str() == key))
+            .map(|(_, v)| v.clone())
+    };
+
+    assert!(
+        matches!(get_key("started"), Some(Term::Atom(a)) if a.as_str() == "dynamic"),
+        "started must be dynamic"
+    );
+    assert!(
+        matches!(get_key("name_type"), Some(Term::Atom(a)) if a.as_str() == "static"),
+        "name_type must be static"
+    );
+    assert!(
+        matches!(get_key("name"), Some(Term::Atom(a)) if a.as_str() == node_name_str),
+        "name must be the node atom"
+    );
+    assert!(
+        matches!(get_key("name_domain"), Some(Term::Atom(a)) if a.as_str() == "shortnames"),
+        "name_domain must be shortnames for host 'localhost' (no dot)"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// Longnames variant: host part contains a dot -- `name_domain` must be
+/// `longnames`.
+#[test]
+fn net_kernel_get_state_reply_shape_longnames() {
+    let cookie = "gks_reply_long_cookie";
+    let node_name_str = "gksreply@node.example.com";
+    let peer_name_str = "gksreplypeer@node.example.com";
+
+    let mut node =
+        Node::start_no_epmd(make_config_participate(node_name_str, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let tag_ref = make_ref_for_peer(peer_name_str);
+    let gen_call = Term::Tuple(vec![
+        Term::Atom(atom("$gen_call")),
+        Term::Tuple(vec![
+            Term::Pid(from_pid.clone()),
+            Term::Reference(tag_ref.clone()),
+        ]),
+        Term::Atom(atom("get_state")),
+    ]);
+    peer_conn
+        .send(DistMessage::RegSend {
+            from: from_pid.clone(),
+            to_name: atom("net_kernel"),
+            message: gen_call,
+            trace_token: None,
+        })
+        .expect("send");
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut reply_map: Option<Vec<(Term, Term)>> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in peer_events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev
+                && let DistMessage::Send { message, .. } = *boxed
+                && let Term::Tuple(parts) = &message
+                && parts.len() == 2
+                && matches!(&parts[0], Term::Reference(r) if *r == tag_ref)
+                && let Term::Map(pairs) = &parts[1]
+            {
+                reply_map = Some(pairs.clone());
+            }
+        }
+        if reply_map.is_some() {
+            break;
+        }
+    }
+
+    let pairs = reply_map.expect("expected a map reply to get_state");
+
+    let get_key = |key: &str| -> Option<Term> {
+        pairs
+            .iter()
+            .find(|(k, _)| matches!(k, Term::Atom(a) if a.as_str() == key))
+            .map(|(_, v)| v.clone())
+    };
+
+    assert!(
+        matches!(get_key("name_domain"), Some(Term::Atom(a)) if a.as_str() == "longnames"),
+        "name_domain must be longnames for host containing a dot"
     );
 
     node.shutdown().unwrap();

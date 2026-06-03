@@ -125,8 +125,11 @@ pub enum NetKernelQueryKind {
         /// Options term.
         options: erly_etf::Term,
     },
-    /// Status query.
-    GetStatus,
+    /// `net_kernel:get_state/0` query (bare atom `get_state` inside `'$gen_call'`).
+    ///
+    /// OTP replies with a map `#{started => ..., name_type => ..., name => ...,
+    /// name_domain => ...}` (`net_kernel.erl:1322-1343`).
+    GetState,
     /// Any net_kernel message shape not recognised by erly-node-blocking.
     Other(erly_etf::Term),
 }
