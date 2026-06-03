@@ -192,26 +192,53 @@ proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-Close the daemon-vs-probe scheduler-drive gap:
+Close the daemon-vs-probe scheduler-drive gap. This session attempted
+option 2 (move scheduler off the tokio runtime) and surfaced two
+additional substrate observations that the next session should chase:
 
-1. **Time the gap between trap-complete and trap-drain.** The
-   `[trap_io] tx.send Ok` print fires immediately when the future
-   completes. The next `[sched-resume] draining trap for owner=...`
-   should fire within ~1ms (daemon loops every 1ms via active_wait).
-   Measure: do they actually pair up? If there's a long gap, the
-   scheduler isn't being driven during that window.
-2. **Move scheduler.run_one off the tokio runtime.** The in-process
-   probe drives `sched.run_one()` on a `std::thread::spawn`'d thread
-   that calls `handle.enter()`. The daemon drives it inside
-   `runtime.block_on(run_node)` on a tokio worker. Try the in-
-   process probe's shape: spawn a dedicated OS thread for the
-   scheduler drive loop; main thread handles dist polling via tokio.
-3. **Verify the IO driver actually fires futures.** The TLS-accept
-   future's `l.accept().await` is parked on a tokio mio readiness.
-   When the OS notifies, the future's waker is scheduled. With 32
-   workers, this should be near-instant. If empirically it's slow,
-   either the IO driver is constrained or our trap_io spawn is
-   landing on a starved queue.
+1. **Move scheduler.run_one off the tokio runtime (attempted, did
+   not close the gap).** Refactored `daemon_cmd::run_until_signal` to
+   own scheduler in an `Arc<tokio::sync::Mutex<Scheduler>>` and drive
+   `run_one()` from a dedicated `std::thread` with `handle.enter()`
+   (mirroring the working in-process probe). The single-daemon path
+   no longer hangs the dist coordinator: the drive thread iterates
+   freely (60k+ run_one calls in ~1s of the GET wait window). The
+   TLS handshake on the curl side completes; the trap_io future for
+   the parked acceptor process runs to completion on a tokio worker
+   (verified end-to-end with `[trap-future]` instrumentation). YET
+   the trap-result never reaches a `[trap-drain]` resume: drain
+   never observes the value on the drive thread. Reverted at session
+   end (stashed; reference the stash for the architectural shape).
+2. **`std::sync::mpsc` may be the failure mode (or my misunderstanding).**
+   With the trap registry using `std::sync::mpsc::channel`, the
+   worker thread's `tx.send(result)` returns `Ok` (verified by
+   `send_result.is_ok()` print), yet the drive thread's
+   `rx.try_recv()` continuously returns `Empty` for the same owner.
+   Same registry, same rx instance (pointer-verified by address-of
+   prints), distinct registry entries per pid (no HashMap collision).
+   No process-exit path reaches `async_bif::cancel`. Switched to
+   `Arc<std::sync::Mutex<Option<TrapResult>>>` as the trap-result
+   slot: the same arm/drain mismatch persisted, ruling out the
+   channel implementation as the sole cause. Next session: verify
+   the BEAM-side acceptor process actually resumes after drain
+   `take()`s the slot, or whether the resume path runs but the
+   acceptor then hangs in its next BIF call. Suspicion: the
+   resumed acceptor exits to its spawn-handler path, which calls a
+   BIF (likely a port or HTTP/Bandit-specific BIF) that wedges the
+   drive thread via `tokio::task::block_in_place` from a non-worker
+   thread (the drive thread is in `handle.enter()` but is NOT a
+   tokio worker, and `block_in_place` documentation says it requires
+   a worker context).
+3. **Time the gap between trap-complete and trap-drain.** (Original
+   candidate -- not chased this session.) The `[trap_io] tx.send Ok`
+   print fires immediately when the future completes. The next
+   `[sched-resume] draining trap for owner=...` should fire within
+   ~1ms. Measure: do they actually pair up?
+4. **Verify the IO driver actually fires futures.** (Original
+   candidate -- not chased this session.) The TLS-accept future's
+   `l.accept().await` is parked on a tokio mio readiness. When the
+   OS notifies, the future's waker is scheduled. With 32 workers,
+   this should be near-instant.
 
 When the daemon GET returns 200, drop the `#[ignore]` from both
 `g1b_single_daemon_get_returns_liveview_html` and
