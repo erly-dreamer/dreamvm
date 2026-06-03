@@ -73,6 +73,8 @@ mod spec;
 
 pub use error::SupervisorHostError;
 pub use event::SupervisorEvent;
-pub use host::{ChildCounts, ChildStatus, PendingAwait, SupervisorHost, WhichChild, killed_term};
+pub use host::{
+    ChildCounts, ChildStatus, PendingAwait, StartOutcome, SupervisorHost, WhichChild, killed_term,
+};
 pub use restart::{AutoShutdown, RestartStrategy};
 pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown};

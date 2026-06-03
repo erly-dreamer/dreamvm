@@ -79,9 +79,19 @@ enum GroupKind {
 /// The non-blocking action a termination sequence runs once every child in it
 /// is confirmed dead.
 enum Completion {
-    /// `terminate_child`: remove the entry at this index. No restart.
+    /// `terminate_child` on a **temporary** child: remove the entry. No
+    /// restart, no spec retention (OTP `del_child/2` line 1832: temporary
+    /// children are dropped from the map via `maps:remove`).
     RemoveEntry {
         /// The index to remove (stable across the single-child wait).
+        idx: usize,
+    },
+    /// `terminate_child` on a **non-temporary** child: keep the spec with
+    /// `pid = undefined` so the child can be restarted later via
+    /// `restart_child/2`. OTP `del_child/2` line 1835:
+    /// `{Ids, Db#{Id=>Child#child{pid=undefined}}}`.
+    RetainEntry {
+        /// The index whose spec to retain (pid cleared, `restarting` cleared).
         idx: usize,
     },
     /// A group restart: drop temporaries, then restart survivors.
@@ -382,14 +392,33 @@ impl<M> SupervisorHost<M> {
             .ok_or_else(|| SupervisorHostError::ChildNotFound { id: id.clone() })?;
 
         if self.children[idx].pid.is_none() {
-            self.remove_child_at(substrate, idx);
+            // Child is not running: apply the retention / removal rule
+            // immediately (no DOWN to wait for).
+            match self.children[idx].spec.restart_type {
+                RestartType::Temporary => self.remove_child_at(substrate, idx),
+                _ => {
+                    // Non-temporary: keep spec, clear any leftover restarting
+                    // flag and cancel any queued restart (OTP del_child/2,
+                    // supervisor.erl:1835). The user explicitly terminated
+                    // the child; a pending restart would re-spawn it against
+                    // the user's intent.
+                    self.children[idx].restarting = false;
+                    self.pending_starts.retain(|&q_idx| q_idx != idx);
+                }
+            }
             return Ok(());
         }
 
+        // Choose the completion based on restart type (OTP del_child/2):
+        // temporary -> remove the spec; non-temporary -> retain with pid=None.
+        let completion = match self.children[idx].spec.restart_type {
+            RestartType::Temporary => Completion::RemoveEntry { idx },
+            _ => Completion::RetainEntry { idx },
+        };
         self.pending_termination = Some(PendingTermination {
             awaiting: None,
             remaining: VecDeque::from([idx]),
-            completion: Completion::RemoveEntry { idx },
+            completion,
         });
         self.pump_next(substrate)
     }
@@ -502,38 +531,47 @@ impl<M> SupervisorHost<M> {
         self.children.len()
     }
 
-    /// Feed the result of a bridge-invoked start closure back into the core.
+    /// Feed the outcome of a bridge-invoked start closure back into the core
+    /// during a (re-)start.
     ///
-    /// On `Ok(pid)`: install the pid, set the monitor, emit `ChildRestarted`.
-    /// (Initial named/dynamic starts go via
+    /// This is the restart-path callback (initial named/dynamic starts go via
     /// [`register_started_child`](Self::register_started_child) /
-    /// [`register_dynamic_started_child`](Self::register_dynamic_started_child),
-    /// which emit `ChildStarted`. `apply_start_result` is the restart-path
-    /// callback, so its success event is always `ChildRestarted`.)
+    /// [`register_dynamic_started_child`](Self::register_dynamic_started_child)).
     ///
-    /// On `Err(_)`: emit `ChildStartError` + `RestartRetryScheduled`, set the
-    /// `restarting` flag for `idx`, and clear the rest of the pending-start
-    /// queue -- OTP's `start_children` (`supervisor.erl:1550-1561`) stops at
-    /// the first failure; the remaining children are picked up by the next
+    /// ## Outcomes
+    ///
+    /// - [`StartOutcome::Started(pid)`]: install the pid, set the monitor,
+    ///   emit `ChildRestarted`.
+    /// - [`StartOutcome::Ignored`]: retain the spec with `pid = undefined`
+    ///   (OTP `start_children` line 1006: non-temporary `{ok, undefined}` ->
+    ///   `{update, Child#child{pid=undefined}}`). The child is visible as
+    ///   `NotRunning` in `which_children`.
+    ///
+    /// ## On error
+    ///
+    /// Emit `ChildStartError` + `RestartRetryScheduled`, set the `restarting`
+    /// flag for `idx`, and clear the rest of the pending-start queue -- OTP's
+    /// `start_children` (`supervisor.erl:1550-1561`) stops at the first
+    /// failure; the remaining children are picked up by the next
     /// [`drive_retries`](Self::drive_retries) tick.
-    pub fn apply_start_result<S>(
+    pub fn apply_start_outcome<S>(
         &mut self,
         substrate: &mut S,
         idx: usize,
-        result: Result<Pid, SubErr<S>>,
+        outcome: Result<StartOutcome, SubErr<S>>,
     ) -> Result<(), SubErr<S>>
     where
         S: NodeSubstrate<Mailbox = M>,
     {
         // Fail fast on framework invariant: pending_starts is only filled by
-        // run_completion / on_child_down (idle paths), so apply_start_result
+        // run_completion / on_child_down (idle paths), so apply_start_outcome
         // is unreachable while a termination is in flight. Enforce rather
         // than rely on the call-graph (cheap defense; the path is a bridge
         // contract that future evolutions could break silently).
         self.ensure_idle()?;
         let id = self.children[idx].spec.id.clone();
-        match result {
-            Ok(pid) => {
+        match outcome {
+            Ok(StartOutcome::Started(pid)) => {
                 // Acquire the monitor BEFORE mutating self.children: a
                 // substrate.monitor failure must leave the child entry in
                 // its pre-call state (pid=None, restarting flag preserved)
@@ -550,6 +588,20 @@ impl<M> SupervisorHost<M> {
                     .push(SupervisorEvent::ChildRestarted { id, pid });
                 Ok(())
             }
+            Ok(StartOutcome::Ignored) => {
+                // OTP `start_children` line 1006: `{ok, undefined}` for a
+                // non-temporary child -> `{update, Child#child{pid=undefined}}`.
+                // The spec is retained; pid stays None; restarting cleared.
+                // A temporary child that returns ignore is removed
+                // (`supervisor.erl:1006-1007`).
+                if self.children[idx].spec.restart_type == RestartType::Temporary {
+                    self.remove_child_at(substrate, idx);
+                } else {
+                    self.children[idx].restarting = false;
+                    // pid is already None (the child was not running).
+                }
+                Ok(())
+            }
             Err(_) => {
                 // OTP `?report_error(start_error, ...)` + `{try_again, Id}`
                 // (`supervisor.erl:1538-1539`).
@@ -564,6 +616,69 @@ impl<M> SupervisorHost<M> {
                 Ok(())
             }
         }
+    }
+
+    /// Feed the result of a bridge-invoked start closure back into the core
+    /// during a (re-)start.
+    ///
+    /// Thin wrapper over [`apply_start_outcome`](Self::apply_start_outcome):
+    /// converts `Ok(pid)` to `Ok(StartOutcome::Started(pid))`.
+    ///
+    /// Use [`apply_start_outcome`](Self::apply_start_outcome) directly when the
+    /// closure can return `ignore` (OTP's `{ok, undefined}` semantics).
+    pub fn apply_start_result<S>(
+        &mut self,
+        substrate: &mut S,
+        idx: usize,
+        result: Result<Pid, SubErr<S>>,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        self.apply_start_outcome(substrate, idx, result.map(StartOutcome::Started))
+    }
+
+    /// Record that the initial start of the child at `idx` returned `ignore`.
+    ///
+    /// OTP semantics (`handle_start_child`, `supervisor.erl:1395-1396`):
+    /// when the start function returns `ignore` (`{ok, undefined}`) for a
+    /// non-temporary child, the spec is retained with `pid = undefined` so
+    /// the child can be restarted later via `restart_child/2`. For a temporary
+    /// child, `ignore` is treated as a clean exit and the spec is dropped.
+    ///
+    /// This is the initial-start counterpart to
+    /// [`apply_start_outcome`](Self::apply_start_outcome) (which handles the
+    /// restart path). It operates on a **spec** rather than an index: the spec
+    /// was just validated by [`validate_for_start`](Self::validate_for_start)
+    /// but the bridge's start closure returned `ignore` before a pid was
+    /// allocated, so there is no pid and no monitor to install.
+    pub fn register_ignored_child<S>(
+        &mut self,
+        _substrate: &mut S,
+        spec: ChildSpec,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        self.ensure_idle()?;
+        match spec.restart_type {
+            RestartType::Temporary => {
+                // Temporary + ignore: drop the spec.
+                // (OTP handle_start_child line 1396: `{{ok, undefined}, State}`
+                // -- the State is unchanged, meaning the spec was never added.)
+                // Since we're at the initial-start path (the spec is not yet
+                // in self.children), there's nothing to remove.
+            }
+            _ => {
+                // Non-temporary + ignore: store spec with pid=None.
+                self.children.push(ChildEntry {
+                    spec,
+                    pid: None,
+                    restarting: false,
+                });
+            }
+        }
+        Ok(())
     }
 
     // ---- Event handling ----
@@ -909,6 +1024,29 @@ impl<M> SupervisorHost<M> {
                 self.remove_child_at(substrate, idx);
                 Ok(())
             }
+            Completion::RetainEntry { idx } => {
+                // Retain the spec (pid already cleared in advance_termination).
+                // Remove the monitor entry (the child is dead) and clear the
+                // restarting flag. The child is now visible as NotRunning in
+                // which_children (OTP del_child/2, supervisor.erl:1835:
+                // `Child#child{pid=undefined}`).
+                let demonitor_ref = self
+                    .monitor_map
+                    .iter()
+                    .find(|&(_, &i)| i == idx)
+                    .map(|(r, _)| r.clone());
+                if let Some(ref_) = demonitor_ref {
+                    self.monitor_map.remove(&ref_);
+                    let _ = substrate.demonitor(self.self_pid.clone(), ref_);
+                }
+                // pid was already set to None by advance_termination.
+                self.children[idx].restarting = false;
+                // Shift pending_starts entries for any indices > idx (the Vec
+                // was NOT shrunk, so no shifts needed here -- but guard the
+                // pending_starts queue in case a stale entry crept in).
+                self.pending_starts.retain(|&q_idx| q_idx != idx);
+                Ok(())
+            }
             Completion::GroupRestart { kind, failed_idx } => {
                 let len = self.children.len();
                 let range_from = match kind {
@@ -1069,6 +1207,44 @@ impl<M> SupervisorHost<M> {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Public start-outcome type
+// ---------------------------------------------------------------------------
+
+/// The outcome of a start closure invoked by the bridge during a (re-)start.
+///
+/// Mirrors OTP `supervisor`'s `handle_do_start_child_i_result/1`
+/// (`supervisor.erl:1049-1057`):
+///
+/// ```text
+/// handle_do_start_child_i_result({ok, Pid}) -> {ok, Pid}
+/// handle_do_start_child_i_result(ignore)    -> {ok, undefined}
+/// handle_do_start_child_i_result({error,_}) -> {error, _}
+/// ```
+///
+/// `Started(Pid)` maps to `{ok, Pid}`; `Ignored` maps to `{ok, undefined}`
+/// (OTP's `ignore` return). The error case is represented by the enclosing
+/// `Result`'s `Err` variant.
+///
+/// # Choosing `Ignored`
+///
+/// Return `Ignored` when the child process cannot (or need not) be started
+/// for a transient reason, but the spec should be retained so the child can
+/// be restarted later via `restart_child/2`. For a **temporary** child,
+/// `Ignored` drops the spec (OTP `start_children` line 1006 -- the remove
+/// arm). For **permanent** and **transient** children, `Ignored` retains the
+/// spec with `pid = undefined`, visible as
+/// [`ChildStatus::NotRunning`](crate::ChildStatus) in
+/// [`SupervisorHost::which_children`].
+#[derive(Debug, Clone)]
+pub enum StartOutcome {
+    /// The child was started successfully with the given pid.
+    Started(Pid),
+    /// The child returned `ignore`: the spec is retained (unless temporary),
+    /// and no pid is installed. Equivalent to OTP's `{ok, undefined}`.
+    Ignored,
 }
 
 // ---------------------------------------------------------------------------

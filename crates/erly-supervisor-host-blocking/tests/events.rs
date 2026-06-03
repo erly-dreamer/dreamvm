@@ -18,9 +18,9 @@ use erly_node_blocking::{
 };
 use erly_supervisor_host_blocking::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown, StartFn,
-    SupervisorEvent, SupervisorHost, SupervisorHostError, handle_node_event,
+    StartOutcome, SupervisorEvent, SupervisorHost, SupervisorHostError, handle_node_event,
 };
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_symbols::{Atom, NodeName};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -65,12 +65,12 @@ fn with_node(
 }
 
 /// Start fn that allocates a subscribed pid (dies on exit signal).
-fn subscribed_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
+fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostError<NodeError>> {
     let pid = node.local_pid();
     let _mb = node
         .subscribe(pid.clone())
         .expect("fresh pid subscribes cleanly");
-    Ok(pid)
+    Ok(StartOutcome::Started(pid))
 }
 
 fn test_modules() -> Modules {
@@ -137,7 +137,8 @@ fn start_child_produces_child_started_event() {
 
     let pid = sup
         .start_child(&mut node, permanent_subscribed_spec("worker"))
-        .unwrap();
+        .unwrap()
+        .expect("start succeeded");
 
     let events = sup.take_events();
     assert_eq!(
@@ -169,7 +170,10 @@ fn start_dynamic_child_produces_child_started_event() {
     };
     let mut sup = SupervisorHost::with_substrate_dynamic(&mut node, 5, 60, shared)
         .expect("Node spawn is infallible");
-    let pid = sup.start_dynamic_child(&mut node).unwrap();
+    let pid = sup
+        .start_dynamic_child(&mut node)
+        .unwrap()
+        .expect("start succeeded");
 
     let events = sup.take_events();
     assert_eq!(events.len(), 1);
@@ -213,7 +217,8 @@ fn child_crash_produces_terminated_then_restarted() {
 
     let pid = sup
         .start_child(&mut node, permanent_subscribed_spec("worker"))
-        .unwrap();
+        .unwrap()
+        .expect("start succeeded");
     // Drain the ChildStarted event so take_events after the crash is clean.
     sup.take_events();
 
@@ -260,7 +265,8 @@ fn transient_normal_exit_produces_no_terminated_event() {
 
     let pid = sup
         .start_child(&mut node, transient_subscribed_spec("worker"))
-        .unwrap();
+        .unwrap()
+        .expect("start succeeded");
     sup.take_events(); // clear ChildStarted
 
     // Simulate the child *completing normally* via `node.terminate_local` --
@@ -327,7 +333,10 @@ fn start_failure_during_restart_produces_start_error_and_retry_scheduled() {
         modules: test_modules(),
         significant: false,
     };
-    let pid = sup.start_child(&mut node, spec).unwrap();
+    let pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
     sup.take_events(); // clear ChildStarted
 
     // Kill the child; the restart attempt fails once.
@@ -369,7 +378,10 @@ fn successful_drive_retries_produces_child_restarted() {
         modules: test_modules(),
         significant: false,
     };
-    let pid = sup.start_child(&mut node, spec).unwrap();
+    let pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
     sup.take_events();
 
     node.exit(pid, Term::Atom(atom("crash"))).unwrap();
@@ -425,7 +437,10 @@ fn do_terminate_one_unexpected_exit_reason_produces_shutdown_error() {
         modules: test_modules(),
         significant: false,
     };
-    let child_pid = sup.start_child(&mut node, spec).unwrap();
+    let child_pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
     sup.take_events(); // clear ChildStarted
 
     // Kill the child directly with an abnormal reason. Since the child is
@@ -474,7 +489,8 @@ fn any_significant_exit_produces_auto_shutdown_triggered_event() {
 
     let sig_pid = sup
         .start_child(&mut node, significant_transient_spec("sig"))
-        .unwrap();
+        .unwrap()
+        .expect("start succeeded");
     sup.take_events();
 
     // Normal completion via the OTP-faithful mechanism (see the note in
@@ -587,7 +603,10 @@ fn drive_retries_intensity_exceeded_produces_event() {
         modules: test_modules(),
         significant: false,
     };
-    let pid = sup.start_child(&mut node, spec).unwrap();
+    let pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
     sup.take_events();
 
     // First crash: restart fails -> Restarting, records 1 restart (within limit).

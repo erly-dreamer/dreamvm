@@ -100,7 +100,7 @@ use erly_symbols::{Atom, Pid, Ref};
 
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildStatus, ChildType, Modules, PendingAwait, RestartStrategy,
-    RestartType, Shutdown, SupervisorEvent, WhichChild,
+    RestartType, Shutdown, StartOutcome, SupervisorEvent, WhichChild,
 };
 
 /// Crate error specialised to the tokio node's substrate error.
@@ -109,13 +109,16 @@ pub type SupervisorHostError = erly_supervisor_host_core::SupervisorHostError<No
 /// Boxed async future returned by a [`StartFn`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// User-facing async start closure: `Arc<dyn Fn(&Node) -> BoxFuture<Result<Pid, _>>>`.
+/// User-facing async start closure:
+/// `Arc<dyn Fn(&Node) -> BoxFuture<Result<StartOutcome, _>>>`.
 ///
-/// The closure receives `&Node` and must allocate + subscribe a local pid
-/// (typically via `Node::spawn_local_named` or `Node::spawn_local`) and return
-/// it. The supervisor invokes this on every start and restart.
+/// The closure receives `&Node` and must either allocate + subscribe a local
+/// pid (returning [`StartOutcome::Started(pid)`]) or return
+/// [`StartOutcome::Ignored`] (OTP's `ignore` return: spec retained for
+/// non-temporary children). The supervisor invokes this on every start and
+/// restart.
 pub type StartFn = Arc<
-    dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<Pid, SupervisorHostError>>
+    dyn for<'a> Fn(&'a Node) -> BoxFuture<'a, Result<StartOutcome, SupervisorHostError>>
         + Send
         + Sync
         + 'static,
@@ -338,34 +341,58 @@ impl SupervisorHost {
     /// a global channel). Best-effort cleanup. Reachable only for foreign
     /// substrates whose `monitor` can fail; the shipped `erly-node-tokio`
     /// `Node` is infallible here.
+    /// Add a child to the supervisor and start it immediately.
+    ///
+    /// Returns `Ok(Some(pid))` when the child started successfully, or
+    /// `Ok(None)` when the start function returned
+    /// [`StartOutcome::Ignored`] and the child spec was retained (or dropped
+    /// if the child is `Temporary`).
     pub async fn start_child(
         &mut self,
         node: &Node,
         spec: ChildSpec,
-    ) -> Result<Pid, SupervisorHostError> {
+    ) -> Result<Option<Pid>, SupervisorHostError> {
         let core_spec = spec.to_core();
         self.core.validate_for_start(&core_spec)?;
         let id = core_spec.id.clone();
         let start_fn = spec.start_fn;
-        let pid = invoke_starter(&start_fn, node, &id).await?;
-        // Register with core BEFORE stashing the starter so a failure does
-        // not leave a stale starter entry. On `register_started_child`
-        // failure (substrate.monitor errored -- foreign-substrate only, the
-        // shipped nodes are infallible), terminate the just-spawned pid so
-        // it does not linger as a substrate-side orphan; the user never
-        // sees it (start_child returns the error, no pid).
-        let register_outcome = {
-            let mut sub = node.substrate().await;
-            self.core
-                .register_started_child(&mut sub, core_spec, pid.clone())
-        };
-        if let Err(e) = register_outcome {
-            node.terminate_local(&pid).await;
-            return Err(e);
+        let outcome = invoke_starter(&start_fn, node, &id).await?;
+        match outcome {
+            StartOutcome::Started(pid) => {
+                // Register with core BEFORE stashing the starter so a
+                // failure does not leave a stale starter entry. On
+                // `register_started_child` failure (substrate.monitor
+                // errored -- foreign-substrate only, the shipped nodes are
+                // infallible), terminate the just-spawned pid so it does
+                // not linger as a substrate-side orphan; the user never
+                // sees it (start_child returns the error, no pid).
+                let register_outcome = {
+                    let mut sub = node.substrate().await;
+                    self.core
+                        .register_started_child(&mut sub, core_spec, pid.clone())
+                };
+                if let Err(e) = register_outcome {
+                    node.terminate_local(&pid).await;
+                    return Err(e);
+                }
+                self.starters.insert(id, start_fn);
+                self.drain_pending_starts(node).await?;
+                Ok(Some(pid))
+            }
+            StartOutcome::Ignored => {
+                // OTP handle_start_child line 1395-1396: `{ok, undefined}`
+                // when the child is temporary -> State unchanged (spec not
+                // added). For non-temporary the spec is saved with
+                // `pid=undefined`.
+                {
+                    let mut sub = node.substrate().await;
+                    self.core.register_ignored_child(&mut sub, core_spec)?;
+                }
+                self.starters.insert(id, start_fn);
+                self.drain_pending_starts(node).await?;
+                Ok(None)
+            }
         }
-        self.starters.insert(id, start_fn);
-        self.drain_pending_starts(node).await?;
-        Ok(pid)
     }
 
     /// Spawn a fresh dynamic child instance under a `SimpleOneForOne`
@@ -379,7 +406,19 @@ impl SupervisorHost {
     /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
     /// this supervisor was constructed via [`Self::with_node`] (not
     /// `with_node_dynamic`), because no shared spec is stored.
-    pub async fn start_dynamic_child(&mut self, node: &Node) -> Result<Pid, SupervisorHostError> {
+    /// Spawn a fresh dynamic child instance under a `SimpleOneForOne`
+    /// supervisor.
+    ///
+    /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the start function
+    /// returned [`StartOutcome::Ignored`] (OTP's dynamic `{ok, undefined}` --
+    /// in the `simple_one_for_one` case the child is NOT tracked;
+    /// `supervisor.erl:1079-1080` returns `{ok, undefined}` and discards the
+    /// entry). Returns an error if the start function failed or the supervisor
+    /// was constructed without a shared spec.
+    pub async fn start_dynamic_child(
+        &mut self,
+        node: &Node,
+    ) -> Result<Option<Pid>, SupervisorHostError> {
         let (core_spec, start_fn) = self
             .dynamic_spec
             .as_ref()
@@ -387,14 +426,24 @@ impl SupervisorHost {
             .clone();
         self.core.validate_for_dynamic_start(&core_spec)?;
         let id = core_spec.id.clone();
-        let pid = invoke_starter(&start_fn, node, &id).await?;
-        {
-            let mut sub = node.substrate().await;
-            self.core
-                .register_dynamic_started_child(&mut sub, core_spec, pid.clone())?;
+        let outcome = invoke_starter(&start_fn, node, &id).await?;
+        match outcome {
+            StartOutcome::Started(pid) => {
+                {
+                    let mut sub = node.substrate().await;
+                    self.core
+                        .register_dynamic_started_child(&mut sub, core_spec, pid.clone())?;
+                }
+                self.drain_pending_starts(node).await?;
+                Ok(Some(pid))
+            }
+            StartOutcome::Ignored => {
+                // OTP simple_one_for_one + {ok, undefined}: reply {ok, undefined}
+                // and do not track the child (supervisor.erl:1079-1080).
+                self.drain_pending_starts(node).await?;
+                Ok(None)
+            }
         }
-        self.drain_pending_starts(node).await?;
-        Ok(pid)
     }
 
     /// Request termination of a child by id. Returns once the exit signal has
@@ -598,9 +647,9 @@ impl SupervisorHost {
             let starter = self
                 .lookup_starter(&id)
                 .unwrap_or_else(|| panic!("no starter for restart of child '{id}'"));
-            let result = invoke_starter(&starter, node, &id).await;
+            let outcome = invoke_starter(&starter, node, &id).await;
             let mut sub = node.substrate().await;
-            self.core.apply_start_result(&mut sub, idx, result)?;
+            self.core.apply_start_outcome(&mut sub, idx, outcome)?;
         }
         self.reconcile_starters();
         Ok(())
@@ -703,7 +752,7 @@ async fn invoke_starter(
     start_fn: &StartFn,
     node: &Node,
     id: &Atom,
-) -> Result<Pid, SupervisorHostError> {
+) -> Result<StartOutcome, SupervisorHostError> {
     start_fn(node).await.map_err(|e| {
         erly_supervisor_host_core::SupervisorHostError::ChildStartFailed {
             id: id.clone(),

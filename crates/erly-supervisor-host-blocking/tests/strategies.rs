@@ -30,9 +30,9 @@ use erly_node_blocking::{
 };
 use erly_supervisor_host_blocking::{
     AutoShutdown, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType,
-    Shutdown, StartFn, SupervisorHost, SupervisorHostError,
+    Shutdown, StartFn, StartOutcome, SupervisorHost, SupervisorHostError,
 };
-use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
+use erly_symbols::{Atom, MonitorTarget, Ref};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -91,16 +91,15 @@ fn with_dynamic_node(
 }
 
 /// A `start_fn` that allocates a local pid and returns it.
-fn simple_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
-    let pid = node.local_pid();
-    Ok(pid)
+fn simple_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostError<NodeError>> {
+    Ok(StartOutcome::Started(node.local_pid()))
 }
 
 /// A `start_fn` that increments a shared counter, then allocates a local pid.
 fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn<Node> {
     Arc::new(move |node: &mut Node| {
         *counter.lock().unwrap() += 1;
-        Ok(node.local_pid())
+        Ok(StartOutcome::Started(node.local_pid()))
     })
 }
 
@@ -108,19 +107,19 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn<Node> {
 /// `Node::exit` delivers real DOWN signals. The mailbox handle is dropped (the
 /// node's manager keeps the subscription alive), so the child stays a live,
 /// non-trapping process that dies on `shutdown` or `kill`.
-fn subscribed_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
+fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostError<NodeError>> {
     let pid = node.local_pid();
     let _mb = node
         .subscribe(pid.clone())
         .expect("fresh pid subscribes cleanly");
-    Ok(pid)
+    Ok(StartOutcome::Started(pid))
 }
 
 /// A `start_fn` that subscribes a `trap_exit: true` mailbox. A trapping child
 /// SURVIVES `exit(pid, shutdown)` (delivered as a trappable `Exit`); only
 /// `exit(pid, kill)` terminates it. Used to exercise the timeout -> kill
 /// escalation path.
-fn trap_exit_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeError>> {
+fn trap_exit_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostError<NodeError>> {
     let pid = node.local_pid();
     let options = MailboxOptions {
         policy: MailboxOverflowPolicy::Unbounded,
@@ -129,7 +128,7 @@ fn trap_exit_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError<NodeEr
     let _mb = node
         .subscribe_with_options(pid.clone(), options)
         .expect("fresh pid subscribes cleanly");
-    Ok(pid)
+    Ok(StartOutcome::Started(pid))
 }
 
 /// Modules list used by the test specs (single placeholder module).
@@ -660,9 +659,10 @@ fn intensity_exceeded_stops_supervisor() {
 // terminate_child
 // ---------------------------------------------------------------------------
 
-/// `terminate_child` removes the child from the supervisor.
+/// `terminate_child` on a permanent child retains the spec with pid=undefined
+/// (OTP `del_child/2`, `supervisor.erl:1835`). The temporary variant removes.
 #[test]
-fn terminate_child_removes_entry() {
+fn terminate_child_retains_spec_for_permanent_child() {
     let mut node = test_node();
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
     sup.start_child(&mut node, permanent_spec("worker_a"))
@@ -672,10 +672,53 @@ fn terminate_child_removes_entry() {
 
     sup.terminate_child(&mut node, &atom("worker_a")).unwrap();
 
+    // Non-temporary spec retained: both entries still present.
     let counts = sup.count_children();
-    assert_eq!(counts.specs, 1);
+    assert_eq!(
+        counts.specs, 2,
+        "permanent spec must be retained after terminate_child"
+    );
+    // Active count drops: the process is dead.
+    assert_eq!(counts.active, 1, "only worker_b still running");
     let which = sup.which_children();
-    assert_eq!(which[0].id, atom("worker_b"));
+    let wa = which
+        .iter()
+        .find(|c| c.id == atom("worker_a"))
+        .expect("worker_a spec retained");
+    assert_eq!(
+        wa.status,
+        ChildStatus::NotRunning,
+        "terminated permanent child appears as NotRunning in which_children"
+    );
+}
+
+/// `terminate_child` on a temporary child removes the spec entirely.
+#[test]
+fn terminate_child_removes_temporary_spec() {
+    let mut node = test_node();
+    let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let tmp_spec = ChildSpec {
+        id: atom("tmp"),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Temporary,
+        shutdown: Shutdown::BrutalKill,
+        child_type: ChildType::Worker,
+        modules: test_modules(),
+        significant: false,
+    };
+    sup.start_child(&mut node, tmp_spec).unwrap();
+    sup.start_child(&mut node, permanent_spec("perm")).unwrap();
+
+    // Terminate the temporary child -- spec must be dropped.
+    sup.terminate_child(&mut node, &atom("tmp")).unwrap();
+
+    let counts = sup.count_children();
+    assert_eq!(
+        counts.specs, 1,
+        "temporary spec dropped after terminate_child"
+    );
+    let which = sup.which_children();
+    assert_eq!(which[0].id, atom("perm"));
 }
 
 /// `terminate_child` for unknown id returns `ChildNotFound`.
@@ -1055,10 +1098,20 @@ fn terminate_child_waits_for_down_and_consumes_it() {
 
     sup.terminate_child(&mut node, &atom("worker")).unwrap();
 
-    // Entry removed, and no leftover DOWN sits in the supervisor mailbox: the
-    // synchronous wait consumed it. Under fire-and-forget the DOWN would still
-    // be sitting unconsumed in the supervisor mailbox.
-    assert_eq!(sup.which_children().len(), 0);
+    // Permanent spec retained (pid=undefined), and no leftover DOWN sits in
+    // the supervisor mailbox: the synchronous wait consumed it. Under
+    // fire-and-forget the DOWN would still be sitting unconsumed.
+    let which = sup.which_children();
+    assert_eq!(
+        which.len(),
+        1,
+        "permanent spec retained after synchronous terminate"
+    );
+    assert_eq!(
+        which[0].status,
+        ChildStatus::NotRunning,
+        "terminated permanent child must appear as NotRunning"
+    );
     assert!(
         matches!(sup.mailbox().try_recv(), Ok(None)),
         "the child's DOWN must have been consumed by the synchronous wait"
@@ -1084,7 +1137,10 @@ fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
         modules: test_modules(),
         significant: false,
     };
-    let trapper_pid = sup.start_child(&mut node, spec).unwrap();
+    let trapper_pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
 
     // Independent test-side observer monitor: it fires DOWN iff the child is
     // actually terminated. With fire-and-forget `shutdown` a trapping child
@@ -1097,7 +1153,14 @@ fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
         .unwrap();
 
     sup.terminate_child(&mut node, &atom("trapper")).unwrap();
-    assert_eq!(sup.which_children().len(), 0);
+    // Permanent spec retained as NotRunning (OTP del_child/2 semantics).
+    let which = sup.which_children();
+    assert_eq!(which.len(), 1);
+    assert_eq!(
+        which[0].status,
+        ChildStatus::NotRunning,
+        "trapper retained as NotRunning"
+    );
 
     let down = obs_mb.recv(Duration::from_secs(1)).unwrap();
     assert!(
@@ -1122,7 +1185,10 @@ fn brutal_kill_terminates_trapping_child() {
         modules: test_modules(),
         significant: false,
     };
-    let pid = sup.start_child(&mut node, spec).unwrap();
+    let pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
 
     let observer = node.local_pid();
     let mut obs_mb = node.subscribe(observer.clone()).unwrap();
@@ -1131,7 +1197,14 @@ fn brutal_kill_terminates_trapping_child() {
         .unwrap();
 
     sup.terminate_child(&mut node, &atom("trapper")).unwrap();
-    assert_eq!(sup.which_children().len(), 0);
+    // Permanent spec retained as NotRunning (OTP del_child/2 semantics).
+    let which = sup.which_children();
+    assert_eq!(which.len(), 1);
+    assert_eq!(
+        which[0].status,
+        ChildStatus::NotRunning,
+        "trapper retained as NotRunning"
+    );
 
     let down = obs_mb.recv(Duration::from_secs(1)).unwrap();
     assert!(
@@ -1147,7 +1220,7 @@ fn brutal_kill_terminates_trapping_child() {
 fn one_for_all_group_restart_waits_for_each_death() {
     let restart_count = Arc::new(Mutex::new(0u32));
     let counter = Arc::clone(&restart_count);
-    let start = move |node: &mut Node| -> Result<Pid, SupervisorHostError<NodeError>> {
+    let start = move |node: &mut Node| -> Result<StartOutcome, SupervisorHostError<NodeError>> {
         *counter.lock().unwrap() += 1;
         subscribed_start_fn(node)
     };
@@ -1238,7 +1311,10 @@ fn start_failure_defers_retry_instead_of_collapsing() {
         modules: test_modules(),
         significant: false,
     };
-    let pid = sup.start_child(&mut node, spec).unwrap();
+    let pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
 
     // Crash the child: the restart attempt fails once. The supervisor must NOT
     // return Err (no collapse); the child enters Restarting.
@@ -1286,7 +1362,10 @@ fn repeated_retry_failures_trip_intensity() {
         modules: test_modules(),
         significant: false,
     };
-    let pid = sup.start_child(&mut node, spec).unwrap();
+    let pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
 
     node.exit(pid, Term::Atom(atom("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
@@ -1391,7 +1470,10 @@ fn never_policy_does_not_trigger_shutdown() {
         modules: test_modules(),
         significant: false,
     };
-    let pid = sup.start_child(&mut node, spec).unwrap();
+    let pid = sup
+        .start_child(&mut node, spec)
+        .unwrap()
+        .expect("start succeeded");
     node.terminate_local(&pid); // child completes normally (fires DOWN(normal))
     drain_one(&mut sup, &mut node).expect("never policy must not auto-shut-down");
 }
@@ -1413,7 +1495,10 @@ fn any_significant_triggers_on_first_significant_down() {
         },
     )
     .unwrap();
-    let sig_pid = sup.start_child(&mut node, significant_spec("sig")).unwrap();
+    let sig_pid = sup
+        .start_child(&mut node, significant_spec("sig"))
+        .unwrap()
+        .expect("start succeeded");
 
     // Significant child completes normally (transient -> not restarted).
     node.terminate_local(&sig_pid);
@@ -1435,10 +1520,12 @@ fn all_significant_triggers_only_on_last_significant_down() {
 
     let sig_a = sup
         .start_child(&mut node, significant_spec("sig_a"))
-        .unwrap();
+        .unwrap()
+        .expect("start succeeded");
     let sig_b = sup
         .start_child(&mut node, significant_spec("sig_b"))
-        .unwrap();
+        .unwrap()
+        .expect("start succeeded");
 
     // First significant down: sig_b is still alive, so NO shutdown.
     node.terminate_local(&sig_a);

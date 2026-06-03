@@ -22,7 +22,7 @@ use erly_etf::Term;
 use erly_node_tokio::{MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
 use erly_supervisor_host_tokio::{
     AutoShutdown, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy, RestartType,
-    Shutdown, StartFn, SupervisorEvent, SupervisorHost, SupervisorHostError,
+    Shutdown, StartFn, StartOutcome, SupervisorEvent, SupervisorHost, SupervisorHostError,
 };
 use erly_symbols::{Atom, NodeName};
 
@@ -60,7 +60,7 @@ fn simple_start_fn() -> StartFn {
                     trap_exit: false,
                 })
                 .await;
-            Ok(pid)
+            Ok(StartOutcome::Started(pid))
         })
     })
 }
@@ -76,7 +76,7 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
                     trap_exit: false,
                 })
                 .await;
-            Ok(pid)
+            Ok(StartOutcome::Started(pid))
         })
     })
 }
@@ -124,7 +124,8 @@ async fn start_child_registers_and_returns_pid() {
             child_spec("worker", simple_start_fn(), RestartType::Permanent),
         )
         .await
-        .expect("start_child");
+        .expect("start_child")
+        .expect("started");
 
     let children = sup.which_children();
     assert_eq!(children.len(), 1);
@@ -212,7 +213,8 @@ async fn one_for_one_restarts_on_async_down() {
             ),
         )
         .await
-        .expect("start a");
+        .expect("start a")
+        .expect("started a");
     let pid_b = sup
         .start_child(
             &node,
@@ -223,7 +225,8 @@ async fn one_for_one_restarts_on_async_down() {
             ),
         )
         .await
-        .expect("start b");
+        .expect("start b")
+        .expect("started b");
     let _ = sup.take_events();
     assert_eq!(*counter_a.lock().unwrap(), 1);
     assert_eq!(*counter_b.lock().unwrap(), 1);
@@ -295,7 +298,8 @@ async fn temporary_child_not_restarted_on_async_exit() {
             ),
         )
         .await
-        .expect("start");
+        .expect("start")
+        .expect("started");
     assert_eq!(*counter.lock().unwrap(), 1);
 
     node.exit(pid, abnormal_reason()).await.expect("exit");
@@ -387,21 +391,24 @@ async fn killed_during_one_for_all_group_restart_drains_cleanly() {
             child_spec("a", simple_start_fn(), RestartType::Permanent),
         )
         .await
-        .expect("start a");
+        .expect("start a")
+        .expect("started a");
     let pid_b = sup
         .start_child(
             &node,
             child_spec("b", simple_start_fn(), RestartType::Permanent),
         )
         .await
-        .expect("start b");
+        .expect("start b")
+        .expect("started b");
     let pid_c = sup
         .start_child(
             &node,
             child_spec("c", simple_start_fn(), RestartType::Permanent),
         )
         .await
-        .expect("start c");
+        .expect("start c")
+        .expect("started c");
     let _ = sup.take_events();
 
     // Trigger group restart via A's exit. The supervisor terminates the
@@ -477,9 +484,17 @@ async fn terminate_child_completes_synchronously_via_drive_pending() {
         .expect("terminate completes");
 
     assert!(!sup.has_pending_termination(), "termination complete");
-    assert!(
-        sup.which_children().is_empty(),
-        "child removed by terminate_child"
+    // Permanent spec retained as NotRunning (OTP del_child/2 semantics).
+    let which = sup.which_children();
+    assert_eq!(
+        which.len(),
+        1,
+        "permanent spec retained after terminate_child"
+    );
+    assert_eq!(
+        which[0].status,
+        ChildStatus::NotRunning,
+        "terminated permanent child appears as NotRunning"
     );
 }
 
@@ -504,7 +519,11 @@ async fn auto_shutdown_any_significant_triggers_on_significant_down() {
 
     let mut spec = child_spec("sig", simple_start_fn(), RestartType::Transient);
     spec.significant = true;
-    let pid = sup.start_child(&node, spec).await.expect("start sig");
+    let pid = sup
+        .start_child(&node, spec)
+        .await
+        .expect("start sig")
+        .expect("started");
 
     // A second, non-significant child must NOT trigger anything.
     sup.start_child(
@@ -609,7 +628,7 @@ async fn start_failure_defers_retry_via_drive_retries() {
                         trap_exit: false,
                     })
                     .await;
-                Ok(pid)
+                Ok(StartOutcome::Started(pid))
             } else {
                 Err(SupervisorHostError::InvalidChildSpec {
                     reason: "test-only failure on restart",
@@ -620,7 +639,8 @@ async fn start_failure_defers_retry_via_drive_retries() {
     let pid = sup
         .start_child(&node, child_spec("retry", one_shot, RestartType::Permanent))
         .await
-        .expect("initial start succeeds");
+        .expect("initial start succeeds")
+        .expect("started");
     let _ = sup.take_events();
 
     // Crash the child; the restart attempt will fail; child enters Restarting.

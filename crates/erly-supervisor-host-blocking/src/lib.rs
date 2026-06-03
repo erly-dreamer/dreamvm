@@ -83,20 +83,24 @@ use erly_symbols::{Atom, Pid, Ref};
 
 pub use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildStatus, ChildType, Modules, PendingAwait, RestartStrategy,
-    RestartType, Shutdown, SupervisorEvent, SupervisorHostError, WhichChild,
+    RestartType, Shutdown, StartOutcome, SupervisorEvent, SupervisorHostError, WhichChild,
 };
 
 /// Shorthand for the crate error specialised to a substrate's error type.
 type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;
 
-/// The user-facing start closure: `Arc<dyn Fn(&mut S) -> Result<Pid, _>>`.
+/// The user-facing start closure: `Arc<dyn Fn(&mut S) -> Result<StartOutcome, _>>`.
 ///
 /// Generic over the substrate `S` (`NodeSubstrate`, ADR 0034): the closure
 /// spawns the child on whatever substrate hosts the supervisor (the blocking
-/// `Node`, the spike's `StubSubstrate`, or any other foreign substrate). Aliased
-/// to satisfy `clippy::type_complexity`.
+/// `Node`, the spike's `StubSubstrate`, or any other foreign substrate).
+///
+/// Return [`StartOutcome::Started(pid)`] when the child started successfully,
+/// or [`StartOutcome::Ignored`] when the child should be skipped without
+/// treating it as a failure (OTP's `ignore` return: spec retained for
+/// non-temporary children). Aliased to satisfy `clippy::type_complexity`.
 pub type StartFn<S> = Arc<
-    dyn Fn(&mut S) -> Result<Pid, SupervisorHostError<<S as NodeSubstrate>::Error>>
+    dyn Fn(&mut S) -> Result<StartOutcome, SupervisorHostError<<S as NodeSubstrate>::Error>>
         + Send
         + Sync
         + 'static,
@@ -311,6 +315,11 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
 
     /// Add a child to the supervisor and start it immediately.
     ///
+    /// Returns `Ok(Some(pid))` when the child started successfully, or
+    /// `Ok(None)` when the start function returned
+    /// [`StartOutcome::Ignored`] and the child spec was retained (or dropped
+    /// if the child is `Temporary`).
+    ///
     /// On a `register_started_child` failure the bridge calls
     /// `substrate.terminate_local(&pid)` to tear down the just-spawned pid;
     /// **any side effects the `start_fn` closure performed beyond
@@ -319,28 +328,47 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// added to a global channel). Best-effort cleanup. Reachable only for
     /// foreign substrates whose `monitor` can fail; the shipped
     /// `erly-node-blocking` `Node` is infallible here.
-    pub fn start_child(&mut self, substrate: &mut S, spec: ChildSpec<S>) -> Result<Pid, SubErr<S>> {
+    pub fn start_child(
+        &mut self,
+        substrate: &mut S,
+        spec: ChildSpec<S>,
+    ) -> Result<Option<Pid>, SubErr<S>> {
         let core_spec = spec.to_core();
         self.core.validate_for_start(&core_spec)?;
         let id = core_spec.id.clone();
         let start_fn = spec.start_fn;
-        let pid = invoke_starter::<S>(&start_fn, substrate, &id)?;
-        // Register with core BEFORE stashing the starter so a failure does
-        // not leave a stale starter entry. On `register_started_child`
-        // failure (substrate.monitor errored -- foreign-substrate only, the
-        // shipped nodes are infallible), terminate the just-spawned pid so
-        // it does not linger as a substrate-side orphan; the user never
-        // sees it (start_child returns the error, no pid).
-        if let Err(e) = self
-            .core
-            .register_started_child(substrate, core_spec, pid.clone())
-        {
-            substrate.terminate_local(&pid);
-            return Err(e);
+        let outcome = invoke_starter::<S>(&start_fn, substrate, &id)?;
+        match outcome {
+            StartOutcome::Started(pid) => {
+                // Register with core BEFORE stashing the starter so a
+                // failure does not leave a stale starter entry. On
+                // `register_started_child` failure (substrate.monitor
+                // errored -- foreign-substrate only, the shipped nodes are
+                // infallible), terminate the just-spawned pid so it does
+                // not linger as a substrate-side orphan; the user never
+                // sees it (start_child returns the error, no pid).
+                if let Err(e) = self
+                    .core
+                    .register_started_child(substrate, core_spec, pid.clone())
+                {
+                    substrate.terminate_local(&pid);
+                    return Err(e);
+                }
+                self.starters.insert(id, start_fn);
+                self.drain_pending_starts(substrate)?;
+                Ok(Some(pid))
+            }
+            StartOutcome::Ignored => {
+                // OTP `handle_start_child` line 1395-1396: `{ok, undefined}`
+                // when the child is temporary -> the State is unchanged (spec
+                // not added). For non-temporary the spec is saved with
+                // `pid=undefined`.
+                self.core.register_ignored_child(substrate, core_spec)?;
+                self.starters.insert(id, start_fn);
+                self.drain_pending_starts(substrate)?;
+                Ok(None)
+            }
         }
-        self.starters.insert(id, start_fn);
-        self.drain_pending_starts(substrate)?;
-        Ok(pid)
     }
 
     /// Spawn a fresh dynamic child instance under a `SimpleOneForOne`
@@ -356,7 +384,16 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// this supervisor was constructed via
     /// [`with_substrate`](Self::with_substrate) (not `with_substrate_dynamic`),
     /// because no shared spec is stored.
-    pub fn start_dynamic_child(&mut self, substrate: &mut S) -> Result<Pid, SubErr<S>> {
+    /// Spawn a fresh dynamic child instance under a `SimpleOneForOne`
+    /// supervisor.
+    ///
+    /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the start function
+    /// returned [`StartOutcome::Ignored`] (OTP's dynamic `{ok, undefined}` --
+    /// in the `simple_one_for_one` case the child is NOT tracked;
+    /// `supervisor.erl:1079-1080` returns `{ok, undefined}` and discards the
+    /// entry). Returns an error if the start function failed or the supervisor
+    /// was constructed without a shared spec.
+    pub fn start_dynamic_child(&mut self, substrate: &mut S) -> Result<Option<Pid>, SubErr<S>> {
         let (core_spec, start_fn) = self
             .dynamic_spec
             .as_ref()
@@ -364,11 +401,21 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
             .clone();
         self.core.validate_for_dynamic_start(&core_spec)?;
         let id = core_spec.id.clone();
-        let pid = invoke_starter::<S>(&start_fn, substrate, &id)?;
-        self.core
-            .register_dynamic_started_child(substrate, core_spec, pid.clone())?;
-        self.drain_pending_starts(substrate)?;
-        Ok(pid)
+        let outcome = invoke_starter::<S>(&start_fn, substrate, &id)?;
+        match outcome {
+            StartOutcome::Started(pid) => {
+                self.core
+                    .register_dynamic_started_child(substrate, core_spec, pid.clone())?;
+                self.drain_pending_starts(substrate)?;
+                Ok(Some(pid))
+            }
+            StartOutcome::Ignored => {
+                // OTP simple_one_for_one + {ok, undefined}: reply {ok, undefined}
+                // and do not track the child (supervisor.erl:1079-1080).
+                self.drain_pending_starts(substrate)?;
+                Ok(None)
+            }
+        }
     }
 
     /// Request termination of a child by id. Returns once the exit signal has
@@ -418,10 +465,10 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
             // The closure has its own error path; we wrap into ChildStartFailed
             // inside invoke_starter so the event the core emits carries the
             // typed source consistently.
-            let result = starter
+            let outcome = starter
                 .map(|s| invoke_starter::<S>(&s, substrate, &id))
                 .unwrap_or_else(|| panic!("no starter for restart of child '{id}'"));
-            self.core.apply_start_result(substrate, idx, result)?;
+            self.core.apply_start_outcome(substrate, idx, outcome)?;
         }
         self.reconcile_starters();
         Ok(())
@@ -516,7 +563,7 @@ fn invoke_starter<S: NodeSubstrate>(
     start_fn: &StartFn<S>,
     substrate: &mut S,
     id: &Atom,
-) -> Result<Pid, SubErr<S>> {
+) -> Result<StartOutcome, SubErr<S>> {
     start_fn(substrate).map_err(|e| SupervisorHostError::ChildStartFailed {
         id: id.clone(),
         source: Box::new(e),
