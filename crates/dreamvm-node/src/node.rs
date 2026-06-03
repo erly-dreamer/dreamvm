@@ -1847,10 +1847,20 @@ impl DreamNode {
                 })
                 .collect();
             if trace {
+                let labels: Vec<String> = subscribers
+                    .iter()
+                    .map(|pid| {
+                        proc_table
+                            .registered_name(pid)
+                            .map(|a| format!("{}({})", a.as_str(), pid.id()))
+                            .unwrap_or_else(|| format!("?({})", pid.id()))
+                    })
+                    .collect();
                 eprintln!(
-                    "dreamvm-nodeup node={} subscribers={}",
+                    "dreamvm-nodeup node={} subscribers={} ({})",
                     node_name,
-                    subscribers.len()
+                    subscribers.len(),
+                    labels.join(", ")
                 );
             }
             for pid in subscribers {

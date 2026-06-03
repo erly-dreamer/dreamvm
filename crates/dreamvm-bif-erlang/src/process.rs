@@ -1646,19 +1646,29 @@ fn bif_process_flag(
         // OTP source: `erts/emulator/beam/bif.c` `process_flag_2` --
         // `am_monitor_nodes` arm; the prior count comes from
         // `MONITOR_NODES(c_p)`.
-        match &value.0 {
+        let prev_count = proc.flags.monitor_nodes_count;
+        let result = match &value.0 {
             Repr::Atom(a) if is_atom_named_idx(a, "true") => {
-                let prev = proc.flags.monitor_nodes_count;
-                proc.flags.monitor_nodes_count = prev.saturating_add(1);
-                Ok(Term::from(prev as i64))
+                proc.flags.monitor_nodes_count = prev_count.saturating_add(1);
+                Ok(Term::from(prev_count as i64))
             }
             Repr::Atom(a) if is_atom_named_idx(a, "false") => {
-                let prev = proc.flags.monitor_nodes_count;
-                proc.flags.monitor_nodes_count = prev.saturating_sub(1);
-                Ok(Term::from(prev as i64))
+                proc.flags.monitor_nodes_count = prev_count.saturating_sub(1);
+                Ok(Term::from(prev_count as i64))
             }
             _ => Err(Exception::badarg_no_interner()),
+        };
+        if result.is_ok() && std::env::var_os("DREAMVM_TRACE_MONITOR_NODES").is_some() {
+            let label = table
+                .registered_name(caller.inner())
+                .map(|a| a.as_str().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            eprintln!(
+                "dreamvm-monitor-nodes pid={} name={label} prev={prev_count}",
+                caller.inner().id()
+            );
         }
+        result
     } else if is_atom_named(&flag, "message_queue_data") {
         // Iter 46: silent-accept `message_queue_data`.
         //
