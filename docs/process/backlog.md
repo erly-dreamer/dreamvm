@@ -362,17 +362,6 @@ In-DREAM cleanup blocked on concrete dependencies.
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
-- **ETS BIF dispatch bypasses `dispatch_trace::trace`.** The
-  fast-path in `dreamvm-interp/src/lib.rs` (the `module_name ==
-  "ets"` arm around line 6300) routes through `EtsBifTable::
-  dispatch` without emitting a `dreamvm-dispatch` trace line.
-  Result: `DREAMVM_TRACE_DISPATCH=1` shows zero `ets:*` calls,
-  which makes ETS-related root-cause hunting harder than it
-  should be (this session burned cycles inferring that
-  `:ets.new` had been called by NOT seeing it). **Fix:** add
-  one `trace_dispatch` call in the `module_name == "ets"`
-  arm, with site = "CallExt", outcome = `DispatchOutcome::Bif`.
-
 - **`trap-driver task aborted on listener-close` is silent in
   trace.** When `tls_listener_close` (or any other listener
   teardown path) drops the listener `Mutex`, the parked
@@ -386,29 +375,33 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **`pid_to_list/1` / `port_to_list/1` not implemented.** OTP
-  NIF stubs in `erts/preloaded/src/erlang.erl`. Phoenix log
-  formatters and Elixir's `Inspect.Pid` / `Inspect.Port`
-  invoke them; absent BIFs raise `undefined`, which OTP's
-  logger catches and turns into "DEFAULT FORMATTER CRASHED"
-  noise. Pattern: same shape as `erlang:ref_to_list/1` (this
-  session), using `Display` on the inner term. Low-effort fix
-  next time crash reports surface either undefined.
+- **3-daemon `g1b_liveview_mounts_over_https` GET flakiness.**
+  Single-daemon variants (with and without dist) reliably return
+  200 OK with the LiveView mount markup. The 3-daemon cluster
+  test returns 0-byte GET responses ~2/3 of the time. The TLS
+  handshake completes (per `tls_client::https_get`) but the
+  Bandit acceptor never produces a response. Multi-daemon CPU
+  contention timing is the open hypothesis. When the GET does
+  succeed, the WS upgrade + phx_join is the next blocker (see
+  below). Task #16.
 
-- **`logger_server` exits "normal" during daemon boot, taking
-  the `logger` ETS table with it (now via wired owner-exit
-  cleanup).** Surfaced this session: pid 3 = logger_server
-  runs `init/1` cleanly, then sometime mid-boot (no prior
-  pid 3 dispatch lines for ~5645 lines) runs `terminate/2`
-  with `Exit normal`. Something is sending it a stop signal
-  -- either a misfiring `application_controller` intercept
-  (the dual OTP/Rust-AC), an explicit `:logger.stop()` call,
-  or supervisor cascade from another tree. **Effect:** every
-  subsequent `logger_config:get/2` raises `badarg`
-  (`ets:lookup(logger, _) -> badarg`), turning every log call
-  into a process death. The cascade then runs the request-
-  handling supervisors down. Phase 6.3 GET-still-hangs lives
-  here. See plan.md *Up next*.
+- **3-daemon WS phx_reply early EOF.** When the 3-daemon GET
+  does succeed, the next leg (WS upgrade to `/live/websocket`,
+  then `phx_join` for the `lv:<topic>` channel) returns `ws
+  read header: early eof`. Either the WS upgrade itself failed
+  silently or the channel join handler never replied before the
+  connection was closed. Investigate after GET stabilises.
+  Task #17.
+
+- **Scheduler ghost-pid: skip-instead-of-panic.** When
+  `remove_task` runs ahead of a pending wake (multi-daemon
+  signal race), a pid stays in `PriorityQueue` with no backing
+  Task. The prior code panicked on the "scheduler invariant"
+  message; closed this session by converting to skip-and-
+  redequeue. The proper fix is to scrub the run queue at
+  `remove_task` time (PriorityQueue currently has no remove-
+  by-pid op); skip works today because a dead pid in the queue
+  is an OTP-faithful no-op for scheduling.
 
 - **Inspect.Algebra / Macro.inspect_atom recursion bombs the
   debug-test stack.** Worked around in

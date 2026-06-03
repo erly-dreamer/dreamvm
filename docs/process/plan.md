@@ -111,241 +111,162 @@ the acceptance app. The pattern stays; the entry point shifts.
 ## Now
 
 **Phase 6.3 -- G1b LiveView mount over HTTPS (request-handling
-substrate program).** Seven iters landed this session. The in-process
-probe at `crates/dreamvm/tests/phase6_3_liveview_mount.rs` returns a
-real 200 OK with the rendered Phoenix LiveView HTML
-(`<div id="counter">0</div>` + increment button + present-list) after
-all seven. The 3-daemon cluster path still has one open blocker
-(below). Each iter unblocked the next stop on Bandit's HTTP/1.1
-request-handler path:
+substrate program).** Both single-daemon variants
+(`g1b_single_daemon_no_dist_get_returns_liveview_html` -- dist-less,
+runs on the regular gate -- and `g1b_single_daemon_get_returns_liveview_html`
+-- dist-enabled) return real 200 OK responses with the rendered
+LiveView mount markup (`<div id="counter">0</div>` + increment
+button + present-list).
 
-- iter 1: `ssl:peername/1` + `ssl:negotiated_protocol/1` native
-  shims. Bandit's `DelegatingHandler:init/1` calls peername
-  immediately; the initial-handler's ALPN dispatch calls
-  negotiated_protocol. Both OTP impls route through
-  `ssl_gen_statem`, which DREAM's Resource-backed socket cannot
-  match. `TlsSocketState` now captures the ALPN bytes at
-  handshake-complete time.
-- iter 2: `erlang:decode_packet/3` for `:http_bin` + `:httph_bin`.
-  Bandit's HTTP/1.1 socket reader uses these packet types to parse
-  the request line and each header. OTP exposes only a NIF; the
-  autoloaded body raises `nif_error`. DREAM ships a native parser
-  covering the four return shapes (`{ok, packet, rest}`,
-  `{more, undefined}`, `{error, invalid}`, `{ok, :http_eoh, rest}`).
-- iter 3 + 4 + 5: `bs_match_string/4` end to end --
-  `BinaryMatchContext::match_bytes` + IR `Instruction::BsMatchString`
-  + the interp dispatch arm. Phoenix.Controller's Accept-header
-  parser uses bit-string matching; without this opcode the entire
-  `Phoenix.Controller` module failed to lower at autoload and any
-  router that dispatched through it crashed.
-- iter 6: wire `Plug.Session` + `:fetch_session` into the acceptance
-  app's `:browser` pipeline so the LiveView static-render path's
-  `get_session/1` does not raise `ArgumentError`.
-- iter 7: `crypto:pbkdf2_hmac/5` natively (RFC 8018 §5.2 over the
-  same 14 HMAC digests as `crypto:mac/4`). Plug.Crypto.KeyGenerator
-  derives the LiveView mount-token signing key via this BIF;
-  without it Phoenix.LiveView.Static crashes when signing the mount
-  payload.
+The in-process probe at `crates/dreamvm/tests/phase6_3_liveview_mount.rs`
+also returns a real 200 with the LiveView markup; flaky (empty
+response on some runs) but reliably-correct when it returns.
 
-The probe is also instrumented with autoload entry/exit + per-load
-parse+lower timings (`dreamvm-autoload-entry`,
-`dreamvm-autoload-exit`, `dreamvm-load`) so the next iter has a
-durable diagnostic surface for any autoload-park or slow-lowering
-question.
-
-**Cluster path still ignored.** Bisection finding (this session):
-the cluster G1b failure is NOT cluster contention. A new
-single-daemon variant `g1b_single_daemon_get_returns_liveview_html`
-(at `crates/dreamvm-acceptance/tests/cluster.rs`) reproduces the
-same failure mode -- the daemon-vs-in-process-probe gap is the
-substrate issue, regardless of clustering.
-
-Empirical findings from instrumenting the daemon path:
-- TLS handshake completes in microseconds when polled (timestamp
-  trace shows `starting TLS handshake` -> `TLS handshake OK` span
-  ~916 microseconds wall-clock).
-- The trap_io spawned future runs OK on a worker; tx.send returns
-  Ok (verified by per-trap diagnostic prints).
-- The scheduler's `resume_completed_traps` IS being called
-  repeatedly (sched-resume "has_pending after retain, calling
-  drain" fires continuously while traps are queued).
-- BUT after the daemon's TLS handshake completes, the BEAM-side
-  bandit handler never starts. The acceptor process's trap result
-  is sent but appears not picked up by drain within the test
-  budget. The test process eventually times out and SIGTERMs the
-  daemon; the listener begins terminating; pid_x's trap fires
-  *during* shutdown so its result is dropped (process already
-  reaped by retain).
-
-The G1b cluster test body is fully wired for when this closes:
-- `get_with_retry` helper (settle + bounded retry; tuned to avoid
-  pounding the daemon's acceptor pool past max_restarts);
-- `extract_phx_id` + `extract_phx_attr` helpers to pull the
-  LiveView mount credentials (id, session, static) from the
-  rendered HTML;
-- the `phx_join` message interpolates the extracted topic and
-  signed tokens so the LiveView channel mount can verify them.
+**3-daemon cluster path is flaky.** `g1b_liveview_mounts_over_https`
+(the headline G1b test) reaches GET success roughly 1-in-3 runs.
+When GET succeeds, the next leg (WS upgrade + phx_join) fails with
+"early eof" (separate substrate gap). When GET fails it returns
+0 bytes -- the TLS handshake completes but no response is produced.
+Multi-daemon CPU contention timing is the open hypothesis; the
+substrate gap is real but does not reproduce reliably enough for
+a tight empirical loop on the daemon trace alone. Single-daemon
+(with dist enabled) consistently succeeds, so the gap is in the
+3-daemon contention pattern, not in dist itself. Tracked at task
+#16 (GET flakiness investigation) + task #17 (WS phx_reply gap).
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
-`#[ignore]` to passing under `just acceptance`. The in-process probe
-proves the substrate; the cluster path is the next-iter target.
+`#[ignore]` to passing under `just acceptance`. The single-daemon
+variants prove the substrate works end-to-end; the 3-daemon path
+is the remaining work.
 
 ## Up next
 
-**This session's substrate progress:** the daemon's `io:put_chars`
-badarg cascade was the root cause that took the boot tree down
-before the test client connected. Fixed by native shims for
-`io:put_chars/{1,2,3}` (write directly to host stdio, mirroring the
-existing `io:format` intercept). Plus three more NIF-stub BIFs the
-boot path hits: `erlang:posixtime_to_universaltime/1` (Howard
-Hinnant's days-from-civil algorithm), `erlang:
-universaltime_to_localtime/1` (identity at v0.5; single-tenant has
-no user timezone), `erlang:ref_to_list/1` (charlist of
-`Ref::Display`), `io:printable_range/0` (returns `unicode`).
-After these, the dist-less daemon trace shows:
+**This session's substrate progress:** the daemon's `logger_server`
+exit-normal mystery is **closed**. Root cause: `dreamvm_boot_driver.erl`
+was missing the `unlink(Pid)` step that OTP's `init.erl::
+start_in_kernel/5` runs after each kernelProcess starts. Without
+it, every kernelProcess gen_server (logger, application_controller,
+...) stayed linked to the boot driver. When the driver finished
+its script and exited NORMALLY, the link propagated `{'EXIT',
+Driver, normal}` into each gen_server's mailbox. gen_server's
+`decode_msg` (`stdlib/gen_server.erl:2378`) explicitly matches that
+shape and calls `terminate/2` with Reason=normal. logger_server's
+named ETS table `logger` was freed when the process exited -- and
+every subsequent `logger_config:get/2` call raised `badarg`
+(`ets:lookup(logger, _) -> badarg`), cascading every Phoenix +
+Presence supervisor under it. Single-line `.erl` fix; `.beam`
+fixture regenerated.
+
+Confirmed empirically via a new env-gated trace,
+`DREAMVM_TRACE_EXIT_TO=name`, at `ProcessTable::exit_process`'s
+link-iteration site -- one diff:
 
 ```
-13:13:43.613 [info] Running DreamAcceptanceWeb.Endpoint with Bandit at 0.0.0.0:NNNNN (https)
-dreamvm daemon: started application dream_acceptance
-13:13:43.617 [info] Access DreamAcceptanceWeb.Endpoint at https://localhost:NNNNN
+BEFORE:
+  dreamvm-exit-to from=Pid(2) to=Pid(3):logger reason=Normal is_normal=true
+  dreamvm-exception pid=Pid(3):logger class=Exit reason=Atom("normal") frame0=none
+AFTER (post-fix):
+  (no exit-to-logger line; logger_server runs the full VM lifetime)
 ```
 
-The Phoenix + Bandit endpoint binds, the daemon prints the URL.
-The test client's TLS handshake completes:
-`dreamvm-tls-accept tcp ok` + `dreamvm-tls-accept tls ok` for the
-acceptor pid, then `dreamvm-trap-drain owner=... -> ok` resumes
-that pid with the real `{ok, sslsocket}`. **But the GET still
-times out**: the acceptor resumes but the response never reaches
-the test client. The 4 sibling acceptor traps go to DISCONNECTED
-in the same drain (the listener is being torn down at the same
-time), which suggests an internal cascade is still in flight when
-the connection arrives.
+After the unlink fix, the in-process probe reaches "Running
+DreamAcceptanceWeb.Endpoint with Bandit at 0.0.0.0:N (https)"
+cleanly, then a GET / returns 200 with the rendered LiveView mount
+HTML. Both single-daemon cluster variants now pass.
 
-**Remaining failure path (smaller now):** seven
-`logger_config:get/2 badarg` exceptions per boot, originating from
-`logger_server` (pid 3 in the trace) exiting `Exit normal` mid-boot
--- which destroys the named `logger` ETS table it owns, then every
-process that subsequently logs hits `ets:lookup(logger, _) ->
-badarg`. Why logger_server exits normally during DREAM's daemon
-boot (it should live the whole VM lifetime in OTP) is the open
-question; needs registered-name labeling in the exception trace to
-confirm the supervisor that's sending the stop signal.
+**Substrate-fix outcrops** (each landed this session):
 
-**One substrate root cause closed this session.** `EtsRegistry::
-handle_owner_exit` (`crates/dreamvm-ets/src/registry.rs`) was fully
-implemented but never invoked. Wiring it into the scheduler's
-process-exit path (`Scheduler::cleanup_owned_ets_tables`) collapsed
-the secondary cascade: before the fix, `Phoenix.Tracker:init/1` ran
-**7 times** in the dispatch trace as the parent supervisor kept
-restarting it (each retry's `:ets.new(name, [:set, :named_table,
-...])` raised `:badarg` because the prior pid's table still lived).
-After the fix, `Tracker:init/1` runs once. The Shard-broadcast crash
-is the same one without an ETS leak repeating it.
+- **Ghost-pid skip in `Scheduler::run_one`.** A pid that ends up
+  in the run queue with no backing Task (signal-wake races a
+  concurrent exit at multi-daemon scale) used to panic with the
+  "scheduler invariant" message. Convert to a skip-and-redequeue
+  loop -- OTP-faithful no-op for a dead pid in the queue.
+- **32 MiB stack on the daemon's scheduler-drive threads.** Both
+  `drive_scheduler_until_signal` (no-dist path) and the tokio
+  multi-thread runtime workers (dist-enabled path) now run with
+  a 32 MiB stack so the apply_fun-on-Rust-stack recursion through
+  Phoenix.Logger / Inspect.Algebra does not overflow. Apply_fun
+  trap+resume is the proper fix; this is the working margin.
+  Same workaround as the phase6_endpoint_bind* probes.
+- **Registered-name labels in traces.** `Scheduler::fmt_pid`
+  renders `Pid(N):name` for any process holding a registered
+  name; used by `dreamvm-exception` and `dreamvm-trap-resume`
+  trace lines so logger_server / application_controller / etc.
+  are self-identifying. (Anonymous pids stay anonymous.)
 
 **Next-iter targets** (ordered by leverage):
 
-1. **Diagnose why `logger_server` exits "normal" during boot.** Pid
-   3 in the dispatch trace is logger_server; it runs init/1
-   successfully, then later `Apply logger_server:terminate/2 ->
-   user_module` followed by `Exit normal`. Something is sending it
-   a `{system, _, stop}` (or its supervisor is shutting it down).
-   Trace its mailbox or the supervisor's `which_children/1`
-   immediately before. Could be a misfire in DREAM's
-   `application_controller` intercept tearing down kernel mid-
-   boot, or an OTP-side cascade we haven't surfaced yet.
-2. **Add registered-name labeling to the exception trace** so we
-   don't have to grep dispatch lines to identify which pid is
-   logger_server / dream_acceptance_sup / etc. The trace's pid is
-   numeric; adding the registered name (where set) would make the
-   exception trace self-describing for future iters.
-3. **Map the GET request handler dispatch.** Even with the residual
-   logger badarg, the Bandit acceptor pid is resuming with a real
-   TLS socket; the request handling SHOULD work for that one
-   connection. Add `DREAMVM_TRACE_DISPATCH=1` to a GET-only run
-   and follow the resumed acceptor pid past the trap-resume point
-   to see exactly what it dispatches next (or where it parks).
+1. **Diagnose the 3-daemon GET flakiness (task #16).** The GET
+   sometimes returns 0 bytes on the 3-daemon path; single-daemon
+   (with and without dist) consistently succeeds. Run the trace
+   under multi-daemon contention and find what the slow daemon
+   is doing when its acceptor never produces a response. Likely
+   candidates: supervisor cascade tearing down the listener,
+   trap-resume race under CPU contention, acceptor-pool exhaustion.
+2. **Map the WS phx_reply path (task #17).** When the GET does
+   succeed on the 3-daemon test, the WS upgrade returns "ws read
+   header: early eof". Need a focused WS-only trace once the GET
+   leg is stable.
+3. **`g1b_pubsub_broadcast_crosses_nodes` + Presence + rolling
+   reload** -- the three remaining G1b assertions; gated on the
+   WS leg.
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
+`DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name`,
 `dreamvm-tls-accept`, `dreamvm-trap-drain ... -> DISCONNECTED`,
-`dreamvm-trap-resume pid=... -> wake|drop`,
-`DREAMVM_TRACE_EXCEPTIONS=1 -> dreamvm-exception pid=... class=...
-reason=... frame0=...`) + the dist-less single-daemon variant +
-`drive_scheduler_until_signal` + `cleanup_owned_ets_tables` are
-durable infra; they stay on `main` to keep the next iter cheap.
-The `g1b_single_daemon_no_dist_get_returns_liveview_html` test is
-the focused empirical-loop probe.
+`dreamvm-trap-resume pid=... -> wake|drop`) + the single-daemon
+no-dist variant + `cleanup_owned_ets_tables` are durable infra;
+they stay on `main` to keep the next iter cheap.
 
-When the daemon GET returns 200, drop the `#[ignore]` from both
-`g1b_single_daemon_get_returns_liveview_html` and
-`g1b_liveview_mounts_over_https`. Then move on to
-`g1b_pubsub_broadcast_crosses_nodes`,
-`g1b_presence_diff_crosses_nodes`, and
-`g1b_rolling_reload_keeps_sessions`.
+When the 3-daemon GET is reliable, drop the `#[ignore]` from
+`g1b_liveview_mounts_over_https`. Then PubSub broadcast, Presence
+diff, rolling reload.
 
 ## Last completed
 
-**Phase 6.3 ETS owner-exit cleanup + diff-based root-cause naming.**
-`EtsRegistry::handle_owner_exit` was wired into the scheduler's
-process-exit path via `cleanup_owned_ets_tables`, mirroring
-`close_owned_ports`. Without it, a supervisor that creates a named
-ETS table in `init/1` and later dies leaks the table; the parent
-supervisor's restart re-runs `init/1`, which raises `:badarg` on
-`:ets.new(name, [:named_table, ...])` because the prior table is
-still live. Phoenix.Tracker is the load-bearing case: this fix
-collapsed `Tracker:init/1` retries from 7 to 1 on the dist-less
-daemon trace. (The Shard-broadcast crash that triggers the FIRST
-Tracker death is the still-open primary gap; see *Up next*.)
+**Phase 6.3 boot-driver unlink + single-daemon GET green.** The
+single root cause behind logger_server's "Exit normal" mid-boot
+was `dreamvm_boot_driver.erl` missing the `unlink(Pid)` that OTP's
+`init.erl::start_in_kernel/5` runs after each kernelProcess starts.
+With the unlink in place, every kernelProcess gen_server (logger,
+application_controller, ...) is no longer linked to the boot
+driver, so its eventual normal exit no longer cascades into a
+gen_server `{'EXIT', Parent, normal}` -> terminate -> named ETS
+drop -> system-wide logger_config badarg storm. The `.erl` change
+is one line per success arm of `handle_kernel_process`; the `.beam`
+was regenerated against the pinned OTP. Confirmed via the new
+`DREAMVM_TRACE_EXIT_TO=name` trace at `ProcessTable::exit_process`
+showing the link-propagated exit AND showing the absence post-fix.
 
-Two trace-substrate diagnostics also landed:
+Substrate outcrops landed alongside:
 
-- `dreamvm-trap-resume pid=... -> wake|drop` on the scheduler's
-  resume_completed_traps path (gated on `DREAMVM_TRACE_TRAPS`).
-- `dreamvm-trap-drain owner=... -> DISCONNECTED` on the drain's
-  `TryRecvError::Disconnected` branch (a tokio driver task that
-  dropped its sender without producing a result; surfaces
-  daemon-shutdown-induced trap cancellation that would otherwise be
-  silent).
+- **Scheduler ghost-pid skip.** A pid in the run queue with no
+  backing Task used to panic with `scheduler invariant: pid X in
+  run queue but not in task map`. Convert to skip-and-redequeue:
+  a dead pid in the queue is an OTP-faithful no-op.
+- **32 MiB stack on daemon scheduler threads.** Both `drive_
+  scheduler_until_signal` (no-dist) and the tokio multi-thread
+  runtime workers (dist-enabled) now run with 32 MiB so the
+  apply_fun-on-Rust-stack recursion through Phoenix.Logger /
+  Inspect.Algebra does not overflow. Mirrors the workaround the
+  in-process probes already use.
+- **Registered-name labels in env-gated traces.** `Scheduler::
+  fmt_pid` renders `Pid(N):registered_name` when set; used by
+  `dreamvm-exception` and `dreamvm-trap-resume` so logger_server
+  / application_controller / etc. are self-identifying in trace
+  output.
+- **32 MiB stack on the in-process `phase6_3_liveview_mount.rs`
+  probe** (both the BootExecutor and the driver threads), since
+  the test's GET path also recurses through Inspect.Algebra.
 
-**Phase 6.3 substrate-gap re-diagnosis (prior round).** Two rounds
-of diagnostic work this session; the second round inverted findings
-from the first. End state of the prior round:
-
-- The trap drain works (`dreamvm-trap-drain owner=... -> ok`
-  proven for pid 119 end to end).
-- Dist is NOT the cause (a new dist-less single-daemon variant,
-  `g1b_single_daemon_no_dist_get_returns_liveview_html`, hits the
-  same hang).
-- The actual gap is between the acceptor's resume from
-  `ssl:transport_accept/1` and the synchronous `gen_server.call`
-  chain `Connection.start` issues
-  (`DynamicSupervisor.start_child` -> `:ssl.controlling_process/2`
-  -> `send/2`). Pid 119 disappears from the trace at that boundary.
-- The harness's `tcp_connectable` pre-flight probe permanently
-  removed ThousandIsland acceptors (their `:transient` restart +
-  `{:error, :closed}` normal-exit branch) -- removed it from the
-  single-daemon GET tests so the pool isn't drained out from under
-  the test.
-- The dist-less daemon `run_node` no-node-name path now drives the
-  scheduler on a dedicated `std::thread::spawn` thread (mirroring
-  the working in-process probe), `drive_scheduler_until_signal`.
-  Previously it just parked on `wait_for_shutdown()` with the
-  scheduler never advanced.
-- `op_raise` no longer panics in debug builds on non-class X[0]
-  (it now silently coerces to `error`, matching OTP's
-  `erts_sanitize_freason`); the in-process probe
-  `phase6_3_liveview_mount.rs` now returns 200 OK in release.
-- New durable instrumentation: `DREAMVM_TRACE_TRAPS=1` emits
-  `dreamvm-trap-{arm,future,drain,retain}` on the trap substrate
-  and `dreamvm-tls-accept` on TLS handshake completion. The
-  daemon's batch driver was rewritten with `block_in_place` +
-  larger batches; the dist-enabled path retains `tokio::task::
-  block_in_place` over the batches (no longer relevant for the
-  no-dist path which uses the std::thread split).
-
-The four G1b tests stay `#[ignore]`d; the new
-`g1b_single_daemon_no_dist_*` variant is **not** `#[ignore]`d but
-fails -- it is the focused empirical-loop probe for the substrate
-gap; *Up next* names the next-iter targets.
+Net result: `g1b_single_daemon_no_dist_get_returns_liveview_html`
+(dist-less daemon, regular gate) and `g1b_single_daemon_get_returns
+_liveview_html` (dist-enabled, acceptance gate) both pass with a
+real 200 LiveView response. The in-process probe is reliably
+correct when it returns; flaky on empty-response runs (substrate
+race in trap-resume window). The 3-daemon `g1b_liveview_mounts_
+over_https` is the remaining work -- it passes GET ~1-in-3 runs
+and the WS upgrade is the next blocker after GET stabilises.
 
 **Phase 6.2 -- HTTPS endpoint bind + G1a TLS handshake.** Phase 6.1
 closed the plain-HTTP daemon endpoint bind; Phase 6.2 lifts the
@@ -449,83 +370,64 @@ chunk.
 
 ## Recent discoveries
 
-This session's diff (probe vs dist-less daemon
-`DREAMVM_TRACE_DISPATCH` streams) named the root cause as the
-`io:put_chars` badarg cascade -- `whereis(standard_io)` /
-`whereis(standard_error)` returned undefined (DREAM has no
-io_server at v0.5), OTP turned that into `badarg`, every log line
-killed the calling process, the whole supervision tree unwound
-before the test client connected. Closed by native shims for
-`io:put_chars/{1,2,3}` plus four other NIF-stub BIFs the boot path
-hits (`erlang:posixtime_to_universaltime/1`,
-`erlang:universaltime_to_localtime/1`, `erlang:ref_to_list/1`,
-`erlang:pid_to_list/1`, `erlang:port_to_list/1`,
-`io:printable_range/0`). After these the dist-less daemon trace
-shows the Bandit endpoint print its URL and the TLS handshake
-complete cleanly.
+Distilled to the durable points; older arcs pruned (the git log is
+the canonical narrative).
 
-Two earlier hypotheses inverted along the way: the trap drain is
-fine; dist is not the cause; the "Phoenix.Tracker.Shard broadcast
-crash" we thought was the root cause was actually a downstream
-effect of the io:put_chars cascade collapsing the logger surface.
+- **logger_server "Exit normal" mystery closed.** Root cause was
+  `dreamvm_boot_driver.erl` missing `unlink(Pid)` after each
+  kernelProcess `start_link` -- the OTP `init.erl::start_in_kernel/5`
+  shape DREAM hadn't fully copied. The link stayed live, the driver's
+  eventual normal exit propagated `{'EXIT', Driver, normal}` into
+  every gen_server-kernelProcess's mailbox, gen_server's `decode_msg`
+  matched the parent-exit shape and ran terminate -> the named
+  `logger` ETS table was freed -> every `logger_config:get/2` after
+  raised badarg. One `.erl` line per success arm; `.beam` fixture
+  regenerated. The trace `DREAMVM_TRACE_EXIT_TO=name` (added this
+  session) was the diff-isolation tool.
 
-Substrate housekeeping that landed alongside:
+- **Single-daemon variants are now green.** Both
+  `g1b_single_daemon_no_dist_get_returns_liveview_html` (regular
+  gate, dist-less) and `g1b_single_daemon_get_returns_liveview_html`
+  (acceptance gate, dist-enabled) return real 200 OK with the
+  LiveView mount markup. The substrate works for one daemon end to
+  end -- request handling, autoload, IR lowering, Plug pipeline,
+  Phoenix.LiveView.Static render. The remaining gap is multi-daemon
+  contention; see *Now* + task #16.
 
-- `EtsRegistry::handle_owner_exit` wired into the scheduler's
-  process-exit path (`cleanup_owned_ets_tables`); supervisor-
-  restart loops no longer leak named ETS tables. Phoenix.Tracker:
-  init/1 retries dropped from 7 to 1.
-- ETS BIF dispatch now emits `dreamvm-dispatch` lines (the
-  `module_name == "ets"` arm bypassed the trace previously; the
-  silent calls were a diagnostic gap that burned cycles this
-  session).
-- New env-gated diagnostics: `DREAMVM_TRACE_EXCEPTIONS=1` emits
-  class + reason + first stack frame at every uncaught
-  exception; `DREAMVM_TRACE_TRAPS=1` already emitted arm/future/
-  drain; this session added `dreamvm-trap-resume` (pid wake/drop)
-  and `dreamvm-trap-drain owner=... -> DISCONNECTED` (silent
-  task abortion).
-- The `phase6_endpoint_bind{,_https}.rs` tests run BootExecutor
-  on a 32 MiB scoped thread to avoid the debug-build stack
-  exhaustion from OTP-side Inspect.Algebra recursion through
-  apply_fun (substrate gap per CLAUDE.md). Future Phase 6.x
-  in-process tests need the same workaround until the apply_fun
-  trap+resume substrate lands.
+- **Scheduler ghost-pid skip.** Defensive panic at
+  `Scheduler::run_one`'s "pid in run queue, no Task" path converted
+  to a skip-and-redequeue loop. Hit at multi-daemon scale when a
+  signal-wake races a concurrent exit; OTP-faithful to no-op a dead
+  pid in the queue. Scrubbing the queue at `remove_task` time would
+  be O(n) per exit; the skip is O(1).
+
+- **Daemon scheduler threads now run with 32 MiB stacks.** Both the
+  no-dist path (`drive_scheduler_until_signal`) and the dist-enabled
+  path (tokio multi-thread runtime workers) hit apply_fun-on-Rust-
+  stack recursion through Phoenix.Logger / Inspect.Algebra; the
+  default 2 MiB tokio worker stack overflows in debug builds.
+  Working margin until `apply_fun` trap+resume substrate lands.
+  Mirrors the in-process probe workaround.
 
 Implications for the architectural-debt list in `backlog.md`:
 
 - The "Move trap state onto Process" cleanup (backlog cleanups #2)
   remains demoted -- no primary justification.
-- The "telemetry:* no-op intercepts" landmine is NOT the G1b
-  blocker; demote back to its original substrate-cleanup tier.
-- The ETS owner-exit wire-up (this session) is one of the v0.3
-  post-mortem latent bugs cleared; the matching `port owner-EOL`
-  is now in `close_owned_ports` (confirmed wired); the
-  `ResourceDropHook always None` (v0.3 post-mortem) is the
-  remaining one in this class.
-- New backlog *Known issues (latent)* entries: ETS dispatch trace
-  gap (fixed), pid_to_list/port_to_list missing (fixed),
-  trap-driver task abortion silent on listener close,
-  logger_server exits "normal" mid-boot (open), Inspect.Algebra
-  debug-stack workaround in tests.
+- The "telemetry:* no-op intercepts" landmine is NOT a critical-path
+  blocker for G1b; demote back to its original substrate-cleanup tier.
+- New *Known issues (latent)* entry: 3-daemon GET flakiness (#16) +
+  WS phx_reply early EOF (#17).
 
-The other top cleanups (eliminate sync `block_on` in BIFs,
-event-queue dist→scheduler, sunset Rust-AC) remain valid
-substrate-hardening chunks but are NO LONGER on the critical path
-to closing 6.3. They land as separate, dispatchable cleanups
-behind the empirical loop.
-
-ADR 0012 (Rust-AC sunset) was attempted at session start; the
-actual scope turned out substantially larger than the ADR's
-"purely subtractive" framing. The Rust `ApplicationController` is
-plumbed unconditionally into `ProcessBifCtx::application`
-(`sched/lib.rs:875`) and `dispatch_application_controller`
+ADR 0012 (Rust-AC sunset) remains parked; the original "purely
+subtractive" framing was too optimistic because the Rust
+`ApplicationController` is plumbed unconditionally into
+`ProcessBifCtx::application` and `dispatch_application_controller`
 intercepts `application_controller:*` regardless of the OTP/Rust
-selector. A real sunset needs to: remove the intercept, repoint
+selector. A real sunset needs to remove the intercept, repoint
 `seed_sys_config` / `seed_app_env` to write into OTP's `ac_tab`
-via `ets:*` directly, and ensure `application_controller.beam` end-
-to-end owns the gen_server protocol. Park ADR 0012 implementation
-until the work is sequenced behind closing G1b.
+via `ets:*` directly, and ensure `application_controller.beam`
+end-to-end owns the gen_server protocol. Sequence behind closing
+G1b.
 
 ## Open questions
 
