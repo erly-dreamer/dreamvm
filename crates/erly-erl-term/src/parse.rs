@@ -275,9 +275,10 @@ impl<'a> Parser<'a> {
         };
         // OTP erl_parse.yrl:619-621: adjacent whitespace-separated string
         // literals concatenate into one (`"abc" "def"` -> `"abcdef"`).
-        // erl_scan.erl:1502-1505 rejects whitespace-LESS adjacency
-        // (`"abc""def"`), which our tokenizer already handles correctly --
-        // two back-to-back StringLit tokens only arise after whitespace.
+        // Whitespace-less adjacency (`"abc""def"`) is rejected by the
+        // tokenizer (erl_scan.erl:1502-1505, scan_string_concat/6), so any
+        // StringLit token reached here is guaranteed to be
+        // whitespace-separated from its predecessor.
         while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::StringLit(_))) {
             let next = self.advance().unwrap();
             if let TokenKind::StringLit(cps) = next.kind.clone() {
@@ -722,8 +723,7 @@ impl<'a> Parser<'a> {
                     for i in (0..n_bytes).rev() {
                         out.push(((unsigned >> (i * 8)) & 0xFF) as u8);
                     }
-                    // Check for type specifier after the size (we accept but
-                    // only support the default big-endian integer type).
+                    // Check for type specifier after the size.
                     if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Slash)) {
                         self.advance(); // consume '/'
                         let spec_tok = self.expect("type specifier")?;
@@ -731,7 +731,42 @@ impl<'a> Parser<'a> {
                             TokenKind::Atom(s)
                                 if s == "big" || s == "unsigned" || s == "integer" =>
                             {
-                                // Acceptable, matches the default we emitted.
+                                // Acceptable; matches the default big-endian integer
+                                // encoding we already emitted above.
+                            }
+                            TokenKind::Atom(s) if s == "float" => {
+                                // OTP erl_bits.erl:155-156 (apply_defaults): float
+                                // with an explicit size uses unit 1, so the effective
+                                // bit-width is size_bits.  OTP eval_bits.erl:167-168
+                                // (eval_exp_field/6): `<<Val:(Size*Unit)/float>>`.
+                                // Supported widths that map to IEEE 754 formats:
+                                // 16-bit (half), 32-bit (single), 64-bit (double).
+                                // We already wrote integer bytes above; overwrite out
+                                // by draining those bytes and rewriting as float.
+                                let float_val = value as f64;
+                                let new_bytes: Vec<u8> = match size_bits {
+                                    16 => (float_val as f32 as u16).to_be_bytes().to_vec(),
+                                    32 => (float_val as f32).to_bits().to_be_bytes().to_vec(),
+                                    64 => float_val.to_bits().to_be_bytes().to_vec(),
+                                    _ => {
+                                        let (l, c) = (spec_tok.line, spec_tok.col);
+                                        return Err(ParseError {
+                                            line: l,
+                                            col: c,
+                                            kind: ParseErrorKind::BadBinarySegment {
+                                                detail: format!(
+                                                    "/float requires size 16, 32, or 64 \
+                                                     (got {size_bits})"
+                                                ),
+                                            },
+                                        });
+                                    }
+                                };
+                                // Replace the integer bytes written above with the
+                                // correct float bytes.
+                                let drain_start = out.len() - n_bytes;
+                                out.truncate(drain_start);
+                                out.extend_from_slice(&new_bytes);
                             }
                             TokenKind::Atom(s) => {
                                 let (l, c) = (spec_tok.line, spec_tok.col);
@@ -739,9 +774,7 @@ impl<'a> Parser<'a> {
                                     line: l,
                                     col: c,
                                     kind: ParseErrorKind::BadBinarySegment {
-                                        detail: format!(
-                                            "unsupported binary type specifier '/{s}' at v0.1"
-                                        ),
+                                        detail: format!("unsupported binary type specifier '/{s}'"),
                                     },
                                 });
                             }
@@ -787,11 +820,21 @@ impl<'a> Parser<'a> {
                             }
                         }
                         TokenKind::Atom(s) if s == "binary" || s == "bits" || s == "bitstring" => {
-                            // Default is "all remaining bits" (rest segment).
-                            // In a literal context there is no preceding binary to
-                            // take the rest of, so this produces 0 bytes. This
-                            // matches OTP's behaviour for a rest-segment literal
-                            // that has no preceding bytes to consume.
+                            // OTP eval_bits.erl:169-175 (eval_exp_field/6):
+                            // `eval_exp_field(Val, all, Unit, binary, _, _)` calls
+                            // `bit_size(Val)`.  When Val is an integer, `bit_size/1`
+                            // raises `error(badarg)`.  Silently emitting 0 bytes
+                            // would fabricate a value from malformed input.
+                            return Err(ParseError {
+                                line: sl,
+                                col: sc,
+                                kind: ParseErrorKind::BadBinarySegment {
+                                    detail: format!(
+                                        "/{s} requires a bitstring value, not an integer; \
+                                         OTP eval_bits.erl:169-175 raises badarg here"
+                                    ),
+                                },
+                            });
                         }
                         TokenKind::Atom(s) if s == "utf8" => {
                             // UTF-8 encode the integer value as a Unicode codepoint.

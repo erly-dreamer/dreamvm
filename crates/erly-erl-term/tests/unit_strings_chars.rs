@@ -231,6 +231,106 @@ fn string_adjacent_empty_lhs() {
 }
 
 // ---------------------------------------------------------------------------
+// Adjacent string literals WITHOUT whitespace: OTP scan error (F-0001)
+// OTP erl_scan.erl:1502-1505 (scan_string_concat/6): rejects `"abc""def"`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn adjacent_string_literals_no_whitespace_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let err = parse_term(b"\"abc\"\"def\".").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::AdjacentStringLiterals),
+        "expected AdjacentStringLiterals, got {err:?}"
+    );
+}
+
+#[test]
+fn adjacent_string_literals_with_whitespace_accepted() {
+    // Whitespace-separated adjacency is valid OTP syntax.
+    assert_eq!(
+        parse_term(b"\"abc\" \"def\"."),
+        Ok(list_of_bytes(b"abcdef"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// \x{...} UNICODE filter: OTP rejects 0xFFFE, 0xFFFF, surrogates (F-0004)
+// OTP erl_scan.erl:464-468 (?UNICODE macro), erl_scan.erl:1782-1786
+// (scan_hex_end).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hex_escape_fffe_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let err = parse_term(b"\"\\x{FFFE}\".").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadStringEscape { .. }),
+        "expected BadStringEscape for \\x{{FFFE}}, got {err:?}"
+    );
+}
+
+#[test]
+fn hex_escape_ffff_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let err = parse_term(b"\"\\x{FFFF}\".").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadStringEscape { .. }),
+        "expected BadStringEscape for \\x{{FFFF}}, got {err:?}"
+    );
+}
+
+#[test]
+fn hex_escape_surrogate_d800_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let err = parse_term(b"\"\\x{D800}\".").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadStringEscape { .. }),
+        "expected BadStringEscape for surrogate \\x{{D800}}, got {err:?}"
+    );
+}
+
+#[test]
+fn hex_escape_surrogate_dfff_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let err = parse_term(b"\"\\x{DFFF}\".").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadStringEscape { .. }),
+        "expected BadStringEscape for surrogate \\x{{DFFF}}, got {err:?}"
+    );
+}
+
+#[test]
+fn hex_escape_above_10ffff_rejected() {
+    use erly_erl_term::ParseErrorKind;
+    let err = parse_term(b"\"\\x{110000}\".").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadStringEscape { .. }),
+        "expected BadStringEscape for \\x{{110000}}, got {err:?}"
+    );
+}
+
+#[test]
+fn hex_escape_10ffff_accepted() {
+    // 0x10FFFF is the last valid Unicode scalar value.
+    let result = parse_term(b"\"\\x{10FFFF}\".");
+    assert!(
+        result.is_ok(),
+        "\\x{{10FFFF}} should be accepted, got {result:?}"
+    );
+}
+
+#[test]
+fn hex_escape_dfff_plus_one_accepted() {
+    // 0xE000 is the first code point after the surrogate range.
+    let result = parse_term(b"\"\\x{E000}\".");
+    assert!(
+        result.is_ok(),
+        "\\x{{E000}} should be accepted, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Control character escapes: \^X
 // ---------------------------------------------------------------------------
 

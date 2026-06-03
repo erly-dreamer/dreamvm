@@ -170,6 +170,14 @@ impl Lexer {
             let Some(c) = self.peek() else { break };
             let (line, col) = self.cur_pos();
             let kind = self.lex_one(c)?;
+            // OTP erl_scan.erl:1502-1505 (scan_string_concat/6): after a
+            // string token closes, if the very next character (with no
+            // intervening whitespace) is `"`, that is a scan error.  We
+            // detect this here, before the next iteration would call
+            // skip_whitespace_and_comments and mask the adjacency.
+            if matches!(kind, TokenKind::StringLit(_)) && self.peek() == Some('"') {
+                return Err(self.err(ParseErrorKind::AdjacentStringLiterals));
+            }
             tokens.push(Token { kind, line, col });
         }
         Ok(tokens)
@@ -667,15 +675,38 @@ impl Lexer {
                                 },
                             ));
                         }
-                        u32::from_str_radix(&hex, 16).map_err(|_| {
-                            self.err_at(
-                                line,
-                                col,
-                                ParseErrorKind::BadStringEscape {
-                                    detail: format!("\\x{{{hex}}} is not a valid codepoint"),
-                                },
-                            )
-                        })
+                        u32::from_str_radix(&hex, 16)
+                            .map_err(|_| {
+                                self.err_at(
+                                    line,
+                                    col,
+                                    ParseErrorKind::BadStringEscape {
+                                        detail: format!("\\x{{{hex}}} is not a valid codepoint"),
+                                    },
+                                )
+                            })
+                            .and_then(|val| {
+                                // OTP erl_scan.erl:464-468 (?UNICODE macro) and
+                                // erl_scan.erl:1782-1786 (scan_hex_end): reject
+                                // surrogates (0xD800-0xDFFF), non-characters
+                                // (0xFFFE, 0xFFFF), and values above 0x10FFFF.
+                                let is_unicode = (val < 0xD800)
+                                    || (val > 0xDFFF && val < 0xFFFE)
+                                    || (val > 0xFFFF && val <= 0x10FFFF);
+                                if is_unicode {
+                                    Ok(val)
+                                } else {
+                                    Err(self.err_at(
+                                        line,
+                                        col,
+                                        ParseErrorKind::BadStringEscape {
+                                            detail: format!(
+                                                "\\x{{{hex}}} (0x{val:X}) is not a valid Unicode scalar value"
+                                            ),
+                                        },
+                                    ))
+                                }
+                            })
                     }
                     _ => {
                         // \xhh -- exactly 2 hex digits

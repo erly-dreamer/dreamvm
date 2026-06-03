@@ -111,4 +111,13 @@ pub enum ParseErrorKind {
     /// An atom name exceeds OTP's 255-byte limit.
     #[error("atom too long: {detail}")]
     AtomTooLong { detail: String },
+
+    /// Two adjacent double-quoted string literals with no intervening
+    /// whitespace (e.g. `"abc""def"`).
+    ///
+    /// OTP `erl_scan.erl:1502-1505` (`scan_string_concat/6`) rejects this
+    /// with `format_error(string_concat)` -> "adjacent string literals
+    /// without intervening white space".
+    #[error("adjacent string literals without intervening white space")]
+    AdjacentStringLiterals,
 }

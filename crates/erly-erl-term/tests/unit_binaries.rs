@@ -158,3 +158,84 @@ fn unterminated_binary() {
         "expected binary error, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0002: /binary, /bits, /bitstring on an integer is a badarg in OTP
+// OTP eval_bits.erl:169-175: bit_size(Val) raises badarg for integer Val.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_integer_slash_binary_rejected() {
+    // <<1/binary>> -- OTP raises badarg; we must surface a typed error.
+    let err = parse_term(b"<<1/binary>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<1/binary>>, got {err:?}"
+    );
+}
+
+#[test]
+fn binary_integer_slash_bits_rejected() {
+    let err = parse_term(b"<<1/bits>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<1/bits>>, got {err:?}"
+    );
+}
+
+#[test]
+fn binary_integer_slash_bitstring_rejected() {
+    let err = parse_term(b"<<1/bitstring>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<1/bitstring>>, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0003: <<V:N/float>> -- integer value with explicit size and /float type
+// OTP erl_bits.erl:155-156, eval_bits.erl:167-168.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_integer_explicit_32_float() {
+    // <<1:32/float>> -> 4 bytes, 32-bit big-endian IEEE 754 float for 1.0
+    let expected = (1.0_f32).to_bits().to_be_bytes().to_vec();
+    assert_eq!(
+        parse_term(b"<<1:32/float>>."),
+        Ok(Term::Binary(expected)),
+        "<<1:32/float>> should produce 4 bytes of 32-bit IEEE 754 float"
+    );
+}
+
+#[test]
+fn binary_integer_explicit_64_float() {
+    // <<1:64/float>> -> 8 bytes, 64-bit big-endian IEEE 754 float for 1.0
+    let expected = (1.0_f64).to_bits().to_be_bytes().to_vec();
+    assert_eq!(
+        parse_term(b"<<1:64/float>>."),
+        Ok(Term::Binary(expected)),
+        "<<1:64/float>> should produce 8 bytes of 64-bit IEEE 754 float"
+    );
+}
+
+#[test]
+fn binary_integer_explicit_64_float_zero() {
+    // <<0:64/float>> -> 8 zero bytes
+    let expected = vec![0u8; 8];
+    assert_eq!(
+        parse_term(b"<<0:64/float>>."),
+        Ok(Term::Binary(expected)),
+        "<<0:64/float>> should produce 8 zero bytes"
+    );
+}
+
+#[test]
+fn binary_float_explicit_bad_size_rejected() {
+    // <<1:24/float>> -- 24 bits is not a valid IEEE 754 width.
+    let err = parse_term(b"<<1:24/float>>.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment for <<1:24/float>>, got {err:?}"
+    );
+}
