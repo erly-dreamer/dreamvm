@@ -202,6 +202,21 @@ In-DREAM cleanup blocked on concrete dependencies.
   `maps:get/2` lookups. Real BEAM-compat hazard; the cost is one
   small constructor + a deprecation sweep of raw construction.
 
+- **`run_blocking_io` duplicated across `dreamvm-bif-inet` +
+  `dreamvm-bif-ssl`.** The Phase 6.1/6.2 fixes for the
+  nested-block_on panic landed as identical 6-line helpers in
+  `crates/dreamvm-bif-inet/src/tcp.rs:309` and
+  `crates/dreamvm-bif-ssl/src/tls.rs:220` (the latter explicitly
+  documents itself as a mirror). Pattern is "MultiThread runtime ->
+  `block_in_place` + `block_on`; current-thread -> plain
+  `block_on`". A third bif crate that needs the same blocking-IO
+  pattern (likely `dreamvm-bif-file`-async-paths or a future
+  blocking BIF) will copy it again. Promote when a third copy
+  appears, or land proactively as a tiny `dreamvm-bif-runtime`-style
+  layer-5 helper if the layer rules allow (bif-inet + bif-ssl are
+  layer 6). Acceptable two-place duplication for now; tracked here
+  so it doesn't go feral.
+
 ## Known issues (latent)
 
 Test infra glitches and design characteristics worth recording so
@@ -311,6 +326,35 @@ Discovery batch (open):
   never fire). Watch the in-process probe trace: any test that
   fails because a telemetry-driven handler didn't fire is the
   trigger to land the trap+resume substrate fix.
+- **Daemon-vs-probe scheduler-drive divergence (THE current G1b
+  cluster-path blocker).** The in-process Phase 6.3 probe drives
+  `sched.run_one()` on a `std::thread::spawn`'d thread that calls
+  `runtime.handle().enter()`; it returns 200 OK with the rendered
+  LiveView HTML reliably. The daemon drives `sched.run_one()`
+  inside `runtime.block_on(run_node)` on a tokio worker; the same
+  GET against a daemon-spawned cluster returns 0 bytes / times
+  out (single-daemon bisection variant
+  `g1b_single_daemon_get_returns_liveview_html` reproduces, so it
+  is NOT cluster contention). Trace shows the TLS handshake
+  completes in ~916us and the trap_io `tx.send` returns Ok, but
+  the next `resume_completed_traps` does not pick up the trap
+  before the test SIGTERMs the daemon. Fix shape: drive the
+  scheduler on a dedicated OS thread; main thread runs
+  `runtime.block_on(...)` for dist polling. Substantial because
+  `poll_all` also borrows `&mut scheduler`; needs an ownership
+  split. See plan.md *Now* + *Up next* for the bisection plan and
+  three concrete next-iter candidates.
+- **Phoenix.Logger crash-flood under failed requests.** Whenever
+  a request fails (e.g. during empirical-loop iters before a BIF
+  gap is filled), Phoenix's plug-stop telemetry handler chain
+  attempts to log a crash report. The handler chain takes the
+  `erlang:raise/3` + `logger:log/3` fan-out path many times per
+  failed request, flooding the trace and slowing the loop. Two
+  things to chase once `apply_fun` trap+resume lands: (a) the
+  handler chain firing too eagerly (a real BEAM-faithful
+  characterisation), (b) `error_logger`-side filtering that OTP
+  applies under handler-failure that DREAM may not yet honour.
+  Investigate as part of the next telemetry-related iter.
 - **WebSocket-upgrade surface (g1b test 1's second leg).**
   Bandit accepts the WS upgrade via `ThousandIsland`'s
   upgrade-on-the-same-process pattern. Once GET / works, the WS
