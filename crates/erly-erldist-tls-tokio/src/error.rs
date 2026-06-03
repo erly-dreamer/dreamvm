@@ -63,10 +63,6 @@ pub enum TlsDistTokioError {
     #[error("socket read failed: {0}")]
     Read(#[source] std::io::Error),
 
-    /// The TLS handshake failed.
-    #[error("TLS handshake failed: {0}")]
-    TlsHandshake(#[source] rustls::Error),
-
     /// A socket I/O error or TLS protocol error surfaced during the TLS handshake.
     #[error("TLS handshake I/O failed: {0}")]
     TlsHandshakeIo(#[source] std::io::Error),
@@ -196,4 +192,16 @@ pub enum TlsDistTokioError {
         /// The raw bytes received.
         got: Vec<u8>,
     },
+
+    /// The inbound `DFLAG_NAME_ME` peer was rejected: no `dynamic_name_assigner`
+    /// is configured on `TlsAcceptOptions`, or the assigner returned `None`.
+    ///
+    /// OTP equivalent: the acceptor sends status `"snot_allowed"` and closes.
+    /// Reference: `dist_util.erl:recv_name/1` DFLAG_NAME_ME handling,
+    /// `dist_util.erl:1246-1270`.
+    #[error(
+        "dynamic-name peer rejected: no dynamic_name_assigner configured, \
+         or assigner returned None"
+    )]
+    DynamicPeerNameNotAllowed,
 }

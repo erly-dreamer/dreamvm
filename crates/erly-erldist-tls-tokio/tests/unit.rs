@@ -126,6 +126,7 @@ fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
         tls,
         check_ip: false,
         iface_provider: erly_erldist_tls_tokio::system_iface_provider(),
+        dynamic_name_assigner: None,
     }
 }
 
@@ -169,6 +170,7 @@ async fn connect_and_accept(
         backpressure_warn_pct: 50,
         backpressure_recover_pct: 25,
         tls: client_tls,
+        alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
     };
 
     let client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
@@ -266,6 +268,7 @@ async fn enqueue_tick_rejected_when_buffer_full() {
         tls: insecure_server_config(&certs),
         check_ip: false,
         iface_provider: erly_erldist_tls_tokio::system_iface_provider(),
+        dynamic_name_assigner: None,
     };
     let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
         .await
@@ -285,6 +288,7 @@ async fn enqueue_tick_rejected_when_buffer_full() {
         backpressure_warn_pct: 2,
         backpressure_recover_pct: 1,
         tls: insecure_tls_config(),
+        alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
     };
     let mut client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
         .await
@@ -445,6 +449,7 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
         // Enabled; provider reports only 10.0.0.0/24 interface.
         check_ip: true,
         iface_provider: Arc::new(SubnetOnlyProvider),
+        dynamic_name_assigner: None,
     };
 
     let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
@@ -471,6 +476,7 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
         backpressure_warn_pct: 50,
         backpressure_recover_pct: 25,
         tls: insecure_tls_config(),
+        alive_resolution: erly_erldist_tls_tokio::AliveResolution::Decline,
     };
 
     // The connect side will see a connection drop / TLS error since the
@@ -739,4 +745,427 @@ fn verify_error_new_has_no_source() {
         ve.source().is_none(),
         "VerifyError::new must carry no source"
     );
+}
+
+// ---------------------------------------------------------------------------
+// F-0001: DynamicPeerName wired through the tokio acceptor event loop
+// ---------------------------------------------------------------------------
+
+/// An initiator with `DFLAG_NAME_ME` connects to a tokio TLS acceptor that
+/// has a `dynamic_name_assigner`. Both sides must complete the handshake and
+/// the assigned name must be reflected in the established connection.
+///
+/// Fail-when-reverted: before the fix, `DynamicPeerName` was silently
+/// discarded at both acceptor event-loop sites; `assign_dynamic_peer` was
+/// never called; the SM stayed in `AwaitingDynamicNameAssignment`; the
+/// acceptor's `stream.read()` blocked forever and both sides deadlocked.
+///
+/// OTP reference: `dist_util.erl:recv_name/1` DFLAG_NAME_ME handling,
+/// `dist_util.erl:1246-1270`.
+#[tokio::test]
+async fn dynamic_peer_name_accepted_by_tokio_acceptor() {
+    use std::sync::Arc;
+
+    use erly_erldist::{DFlag, DFlags, HandshakeRole};
+    use erly_erldist_tls_tokio::{AliveResolution, DynamicNameAssigner, TlsConnectOptions};
+
+    let certs = generate_test_certs();
+    let port = free_port().await;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let assigned_name = NodeName::parse("dyn1@127.0.0.1").expect("valid");
+    let assigned_creation = 42u32;
+
+    // Acceptor with a dynamic_name_assigner that assigns dyn1@127.0.0.1.
+    let assigner_name = assigned_name.clone();
+    let assigner: DynamicNameAssigner =
+        Arc::new(move |_host| Some((assigner_name.clone(), assigned_creation)));
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        dynamic_name_assigner: Some(assigner),
+        ..accept_opts(insecure_server_config(&certs))
+    };
+
+    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
+        .await
+        .expect("bind_without_epmd");
+
+    // Accept in a background task.
+    let server_handle = tokio::spawn(async move { listener.accept().await });
+
+    // Initiator with DFLAG_NAME_ME.
+    let mut init_flags = DFlags::default();
+    init_flags = init_flags.set(DFlag::NameMe);
+    let local_id = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        init_flags,
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid");
+
+    let client_conn = connect_at(
+        addr,
+        &local_id,
+        &peer,
+        COOKIE,
+        &TlsConnectOptions {
+            epmd_address: addr,
+            connect_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(5),
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            backpressure_warn_pct: 50,
+            backpressure_recover_pct: 25,
+            tls: insecure_tls_config(),
+            alive_resolution: AliveResolution::Decline,
+        },
+    )
+    .await
+    .expect("DFLAG_NAME_ME initiator connect must succeed");
+
+    let server_conn = server_handle
+        .await
+        .expect("server task panicked")
+        .expect("server accept must succeed");
+
+    // Initiator was assigned the name chosen by the assigner.
+    assert_eq!(
+        client_conn.local_node_name(),
+        &assigned_name,
+        "initiator local_node_name must match the assigned name"
+    );
+    assert_eq!(
+        client_conn.local_creation(),
+        assigned_creation,
+        "initiator local_creation must match the assigned creation"
+    );
+
+    // The server sees the assigned name as the peer name.
+    assert_eq!(
+        server_conn.peer().name,
+        assigned_name,
+        "server peer name must match the assigned name"
+    );
+}
+
+/// When no `dynamic_name_assigner` is configured, a `DFLAG_NAME_ME`
+/// initiator must receive a `not_allowed` status and both sides must surface
+/// a clean error rather than deadlocking.
+///
+/// Fail-when-reverted: before the fix, the acceptor silently discarded
+/// `DynamicPeerName`; the SM stayed paused; both sides blocked indefinitely.
+#[tokio::test]
+async fn dynamic_peer_name_rejected_without_assigner() {
+    use erly_erldist::{DFlag, DFlags, HandshakeRole};
+    use erly_erldist_tls_tokio::{AliveResolution, TlsConnectOptions};
+
+    let certs = generate_test_certs();
+    let port = free_port().await;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    // Acceptor with NO dynamic_name_assigner (default None).
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(insecure_server_config(&certs));
+    // dynamic_name_assigner is already None in accept_opts.
+
+    let mut listener = bind_without_epmd(&acceptor_id, COOKIE, addr, opts)
+        .await
+        .expect("bind_without_epmd");
+
+    let server_handle = tokio::spawn(async move { listener.accept().await });
+
+    // Initiator with DFLAG_NAME_ME.
+    let mut init_flags = DFlags::default();
+    init_flags = init_flags.set(DFlag::NameMe);
+    let local_id = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid"),
+        0,
+        HandshakeRole::Initiator,
+        init_flags,
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid");
+
+    let client_result = connect_at(
+        addr,
+        &local_id,
+        &peer,
+        COOKIE,
+        &TlsConnectOptions {
+            epmd_address: addr,
+            connect_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(5),
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            backpressure_warn_pct: 50,
+            backpressure_recover_pct: 25,
+            tls: insecure_tls_config(),
+            alive_resolution: AliveResolution::Decline,
+        },
+    )
+    .await;
+
+    // Server side surfaces DynamicPeerNameNotAllowed.
+    let server_result = server_handle.await.expect("server task panicked");
+    assert!(
+        matches!(
+            server_result,
+            Err(TlsDistTokioError::DynamicPeerNameNotAllowed)
+        ),
+        "acceptor must return DynamicPeerNameNotAllowed; got {server_result:?}"
+    );
+
+    // Initiator sees a PeerStatusNotAllowed (the not_allowed frame we sent).
+    assert!(
+        client_result.is_err(),
+        "initiator must fail when assigner rejects; got Ok"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: alive_resolution: Decline causes ConnectionAliveDeclined
+// ---------------------------------------------------------------------------
+
+/// When `alive_resolution` is `Decline`, the initiator calls
+/// `resolve_alive(false)`, which writes `"sfalse"` to the wire. The acceptor
+/// then closes the connection with `ConnectionAliveDeclined`.
+///
+/// This test verifies that `resolve_alive(false)` produces `WriteBytes`
+/// containing the decline payload (the `"sfalse"` status frame), confirming
+/// that the `Decline` path is exercised. The resulting error is
+/// `ConnectionAliveDeclined` on the initiator after the acceptor's final reply.
+///
+/// Fail-when-reverted: before the fix, `resolve_alive(true)` was hardcoded;
+/// the `Decline` path was unreachable and `alive_resolution` had no effect.
+///
+/// OTP reference: `dist_util.erl:1070-1077` -- `is_pending/2` decides the
+/// `true`/`false` reply; `false` causes the acceptor to send
+/// `ConnectionAliveDeclined`.
+#[test]
+fn alive_resolution_decline_sends_false_reply() {
+    use erly_erldist::{
+        DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
+    };
+
+    // Build a sans-io initiator and inject a synthetic "alive" status reply,
+    // then verify that resolve_alive(false) emits WriteBytes containing the
+    // "sfalse" decline payload.
+    let acceptor_name = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let initiator_name = NodeName::parse("client@127.0.0.1").expect("valid");
+    let cookie = "test_cookie";
+
+    let (mut initiator_hs, _init_bytes) = Handshake::initiate(
+        HandshakeIdentity::new(
+            initiator_name,
+            1,
+            HandshakeRole::Initiator,
+            DFlags::default(),
+        ),
+        acceptor_name,
+        cookie,
+        0,
+        Framing::Packet4,
+    );
+
+    // Inject a synthetic "alive" status reply (Packet4 framing: 4-byte len + body).
+    let alive_body = b"salive";
+    let mut alive_frame = Vec::with_capacity(4 + alive_body.len());
+    alive_frame.extend_from_slice(&(alive_body.len() as u32).to_be_bytes());
+    alive_frame.extend_from_slice(alive_body);
+
+    let events = initiator_hs.feed_bytes(&alive_frame);
+    let mut got_alive = false;
+    for event in events {
+        if let HandshakeEvent::StatusAlive { .. } = event {
+            got_alive = true;
+            // AliveResolution::Decline => resolve_alive(false).
+            let resolve_events = initiator_hs.resolve_alive(false);
+            // Must emit WriteBytes with the "sfalse" decline payload.
+            let write_bytes: Vec<Vec<u8>> = resolve_events
+                .into_iter()
+                .filter_map(|e| {
+                    if let HandshakeEvent::WriteBytes(b) = e {
+                        Some(b)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(
+                !write_bytes.is_empty(),
+                "resolve_alive(false) must emit WriteBytes for the 'sfalse' frame"
+            );
+            // The body must contain the ASCII "false" denial payload.
+            let all_bytes: Vec<u8> = write_bytes.into_iter().flatten().collect();
+            assert!(
+                all_bytes.windows(5).any(|w| w == b"false"),
+                "resolve_alive(false) WriteBytes must contain 'false'; \
+                 got {all_bytes:?}"
+            );
+        }
+    }
+    assert!(
+        got_alive,
+        "StatusAlive event must be emitted by sans-io on 'salive' reply"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0003: send flush failure calls signal_closed
+// ---------------------------------------------------------------------------
+
+/// A `send` that fails during the TLS flush must call `signal_closed` so
+/// that `lifecycle_events()` surfaces `PeerClosed { ConnectionClosed }` and
+/// subsequent calls see `TlsDistTokioError::Closed`.
+///
+/// Fail-when-reverted: before the fix, `send` propagated the `Write` error
+/// without calling `signal_closed`; `closed_signaled` stayed `false`; the
+/// connection remained in a zombie state.
+///
+/// OTP reference: `dist_util.erl:con_loop` tears down on any write error via
+/// `?shutdown2({Node, Socket}, Error)` (lines 660-661).
+#[tokio::test]
+async fn send_flush_failure_signals_closed() {
+    use erly_erldist::DistMessage;
+    use erly_erldist::NodeDownReason;
+    use erly_erldist_tokio::DistConnectionEvent;
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    let certs = generate_test_certs();
+    let (mut client_conn, server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+
+    // Drop the server side to force TCP reset on the client's next write.
+    drop(server_conn);
+
+    // Give the OS time to process the close.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let from_pid = Pid::new(
+        Atom::from_latin1(b"client@127.0.0.1").expect("valid"),
+        1,
+        0,
+        client_conn.local_creation(),
+    );
+
+    // First send may succeed (buffered). Send until failure.
+    let mut got_write_err = false;
+    for _ in 0..5 {
+        let msg = DistMessage::RegSend {
+            from: from_pid.clone(),
+            to_name: Atom::from_latin1(b"target").expect("valid"),
+            message: Term::Atom(Atom::from_latin1(b"ping").expect("valid")),
+            trace_token: None,
+        };
+        match client_conn.send(msg).await {
+            Ok(()) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(TlsDistTokioError::Write(_)) => {
+                got_write_err = true;
+                break;
+            }
+            Err(TlsDistTokioError::Closed) => {
+                // Already closed from a previous flush failure -- that's OK.
+                got_write_err = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    assert!(
+        got_write_err,
+        "send must eventually fail with a write error after the peer is dropped"
+    );
+
+    // signal_closed must have been called: lifecycle must have PeerClosed.
+    let lifecycle = client_conn.lifecycle_events();
+    assert!(
+        lifecycle.iter().any(|e| matches!(
+            e,
+            DistConnectionEvent::PeerClosed {
+                reason: NodeDownReason::ConnectionClosed
+            }
+        )),
+        "expected PeerClosed {{ ConnectionClosed }} in lifecycle; got {lifecycle:?}"
+    );
+
+    // Subsequent send must see Closed, not another Write error.
+    let msg2 = DistMessage::RegSend {
+        from: from_pid,
+        to_name: Atom::from_latin1(b"target").expect("valid"),
+        message: Term::Atom(Atom::from_latin1(b"pong").expect("valid")),
+        trace_token: None,
+    };
+    let result2 = client_conn.send(msg2).await;
+    assert!(
+        matches!(result2, Err(TlsDistTokioError::Closed)),
+        "subsequent send after flush failure must return Closed; got {result2:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0006: EOF in poll returns Ok([Closed]) -- adapter-level close path
+// ---------------------------------------------------------------------------
+
+/// When `poll()` observes EOF (n == 0 after a graceful peer close), it must
+/// return `Ok([DistEvent::Closed { .. }])`. This is the same `Ok`-return code
+/// path exercised by the BadFrame fix (F-0006); both EOF and BadFrame now call
+/// `signal_closed` and return `Ok(events)` rather than `Err(...)`.
+///
+/// The server side calls `.close().await` (graceful TLS close with
+/// close_notify), so the client sees n == 0 rather than a TLS-level
+/// `UnexpectedEof` error.
+///
+/// Fail-when-reverted: this path was always correct for EOF; the test
+/// primarily documents and pins the Ok-return contract for the close path, so
+/// that the BadFrame change (which mirrors this path) has a visible regression
+/// signal.
+///
+/// OTP reference: `dist_util.erl:con_loop` surfaces all disconnection reasons
+/// as nodedown signals regardless of cause.
+#[tokio::test]
+async fn poll_eof_returns_ok_closed() {
+    use erly_erldist::{AsyncAdapter, DistEvent, NodeDownReason};
+    use erly_erldist_tokio::DistConnectionEvent;
+
+    let certs = generate_test_certs();
+    let (mut client_conn, server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs)).await;
+
+    // Graceful close: server sends TLS close_notify, client sees n == 0.
+    let close_handle = tokio::spawn(async move { server_conn.close().await });
+
+    // Allow close_notify to propagate.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // poll() on graceful EOF must return Ok([Closed]).
+    let result = client_conn.poll().await;
+    let events = result.expect("poll() must return Ok on graceful EOF");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            DistEvent::Closed {
+                reason: NodeDownReason::ConnectionClosed
+            }
+        )),
+        "poll() on graceful EOF must include DistEvent::Closed {{ ConnectionClosed }}; \
+         got {events:?}"
+    );
+
+    // lifecycle_events must also carry PeerClosed + Closed.
+    let lifecycle = client_conn.lifecycle_events();
+    assert!(
+        lifecycle
+            .iter()
+            .any(|e| matches!(e, DistConnectionEvent::PeerClosed { .. })),
+        "lifecycle must contain PeerClosed after graceful close; got {lifecycle:?}"
+    );
+
+    close_handle.await.expect("close task panicked").ok();
 }

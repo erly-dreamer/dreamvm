@@ -40,8 +40,8 @@ pub use erly_erldist::{
 
 // Per-module public surface.
 pub use config::{
-    ClientCertVerifier, ConfigError, ServerCertVerifier, TlsClientMode, TlsConfig,
-    TlsConnectOptions, TlsServerConfig, TlsServerMode, VerifyError,
+    AliveResolution, ClientCertVerifier, ConfigError, DynamicNameAssigner, ServerCertVerifier,
+    TlsClientMode, TlsConfig, TlsConnectOptions, TlsServerConfig, TlsServerMode, VerifyError,
 };
 pub use connection::TlsDistConnection;
 pub use error::TlsDistTokioError;
@@ -51,3 +51,7 @@ pub use listener::{
 };
 // Re-export check_ip helpers so consumers can customise the iface provider.
 pub use erly_erldist_blocking::{IfaceProvider, SharedIfaceProvider, system_iface_provider};
+// Re-export erly-erldist-tokio lifecycle types so consumers do not need it as a
+// direct dependency; `TlsDistConnection::lifecycle_events` and `::stats` return
+// these types.
+pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};

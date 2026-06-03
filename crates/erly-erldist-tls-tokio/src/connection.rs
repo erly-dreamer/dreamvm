@@ -547,7 +547,19 @@ impl AsyncAdapter for TlsDistConnection {
         self.state.enqueue_message(msg)?;
 
         let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
-        flush_tls_write_buf(stream, &mut self.state).await
+        // F-0003: on flush failure, signal the connection closed so that
+        // lifecycle_events() surfaces PeerClosed+Closed and subsequent calls
+        // see TlsDistTokioError::Closed. OTP's dist_util.erl:con_loop tears
+        // down on any write error (?shutdown2, lines 660-661).
+        match flush_tls_write_buf(stream, &mut self.state).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = self
+                    .state
+                    .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                Err(e)
+            }
+        }
     }
 
     /// Receive available events, waiting until at least one arrives.
@@ -627,8 +639,18 @@ impl AsyncAdapter for TlsDistConnection {
         let mut out = Vec::with_capacity(raw_events.len());
         for event in raw_events {
             match event {
-                DistEvent::BadFrame { source } => {
-                    return Err(self.state.signal_bad_frame(source));
+                // F-0006: BadFrame must surface DistEvent::Closed (via
+                // signal_closed) in the Ok return, mirroring the EOF and
+                // NetTickTimeout paths. OTP's dist_util.erl:con_loop surfaces
+                // all disconnection reasons as nodedown signals regardless of
+                // cause (connection_closed reason per NodeDownReason docs).
+                // Consumers matching Ok(events) for DistEvent::Closed missed
+                // BadFrame-originated closures before this fix.
+                DistEvent::BadFrame { .. } => {
+                    let events = self
+                        .state
+                        .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                    return Ok(events);
                 }
                 DistEvent::Tick => {
                     self.state.ticks_received += 1;

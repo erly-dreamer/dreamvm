@@ -14,6 +14,22 @@ use rustls_pki_types::pem::PemObject;
 
 use erly_symbols::NodeName;
 
+/// Assigns a concrete node identity to an inbound `DFLAG_NAME_ME` peer.
+///
+/// Mirrors `erly_erldist_blocking::DynamicNameAssigner` and
+/// `erly_erldist_tokio::options::DynamicNameAssigner` for the TLS adapter.
+/// The closure receives the `host` string from the initiator's `send_name`
+/// frame and returns `Some((name, creation))` to accept the connection, or
+/// `None` to reject with `not_allowed`.
+///
+/// Reference: `dist_util.erl` `recv_name/1` DFLAG_NAME_ME handling,
+/// `dist_util.erl:1246-1270`.
+pub type DynamicNameAssigner =
+    std::sync::Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
+
+// Re-export AliveResolution so consumers do not need a direct erly-erldist-tokio dep.
+pub use erly_erldist_tokio::AliveResolution;
+
 // ---------------------------------------------------------------------------
 // VerifyError
 // ---------------------------------------------------------------------------
@@ -307,6 +323,18 @@ pub struct TlsConnectOptions {
     pub backpressure_recover_pct: u8,
     /// TLS configuration.
     pub tls: TlsConfig,
+    /// How the initiator resolves a simultaneous-connect `"alive"` status reply.
+    ///
+    /// OTP's `dist_util.erl:1070-1077` consults `is_pending(Kernel, Node)` to
+    /// decide whether to accept (`true`) or decline (`false`) the takeover.
+    /// This field exposes that decision to the caller.
+    ///
+    /// Default: [`AliveResolution::Decline`] (reject the simultaneous connect,
+    /// producing [`TlsDistTokioError::ConnectionAliveDeclined`]).
+    ///
+    /// Set to [`AliveResolution::Replace`] to accept the takeover when the
+    /// caller's connection tracker confirms the old connection is gone.
+    pub alive_resolution: AliveResolution,
 }
 
 impl Default for TlsConnectOptions {
@@ -326,6 +354,7 @@ impl Default for TlsConnectOptions {
                 allowed_versions: vec![&rustls::version::TLS12],
                 require_ocsp_staple: false,
             },
+            alive_resolution: AliveResolution::Decline,
         }
     }
 }

@@ -15,14 +15,14 @@ use tokio::net::TcpStream;
 use tokio::time;
 use tokio_rustls::TlsStream;
 
-use erly_epmd_tokio::{EpmdClient, PortResponse};
+use erly_epmd_tokio::{EpmdClient, PortResponse, TimeoutStage};
 use erly_erldist::{
     CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
     PeerInfo,
 };
 use erly_symbols::NodeName;
 
-use crate::config::{TlsConnectOptions, build_client_config};
+use crate::config::{AliveResolution, DynamicNameAssigner, TlsConnectOptions, build_client_config};
 use crate::connection::{TlsDistConnection, TlsDistState, flush_tls_write_buf};
 use crate::error::TlsDistTokioError;
 use crate::verifier::try_extract_verify_error;
@@ -51,11 +51,18 @@ pub async fn connect(
 
     // Step 1: EPMD lookup.
     let epmd = EpmdClient::new(options.epmd_address);
+    // F-0004: EPMD timeout is an `EpmdLookup` failure, not a `Connect`
+    // failure.  `Connect` describes a TCP connect to the *peer* node;
+    // `EpmdLookup` describes all EPMD-client failures including timeouts.
+    // OTP's `erl_epmd.erl` surfaces EPMD failures as distinct error atoms
+    // (`{error, address}`, `{error, nxdomain}`) separate from TCP connect
+    // errors.  Using `EpmdTokioError::Timeout` preserves that distinction.
     let port_response = time::timeout(options.connect_timeout, epmd.port_please(peer.name()))
         .await
-        .map_err(|_| TlsDistTokioError::Connect {
-            addr: options.epmd_address,
-            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "EPMD lookup timed out"),
+        .map_err(|_| {
+            TlsDistTokioError::EpmdLookup(erly_epmd_tokio::EpmdTokioError::Timeout {
+                stage: TimeoutStage::Read,
+            })
         })?
         .map_err(TlsDistTokioError::EpmdLookup)?;
 
@@ -277,12 +284,14 @@ async fn run_initiator_dist_handshake(
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
                 }
-                // StatusAlive: Per OTP's dist_util.erl::recv_status, status "alive"
-                // means simultaneous-connect. The TLS initiator always accepts
-                // (resolve_alive(true) -> "strue" -> AwaitingChallenge).
-                // Mirrors erly-erldist-tls-blocking's initiator handling.
+                // StatusAlive: Per OTP's dist_util.erl:recv_status (lines 1041-1050),
+                // status "alive" means simultaneous-connect. OTP consults
+                // is_pending(Kernel, Node) at dist_util.erl:1070-1077 to decide
+                // whether to accept (`true`) or decline (`false`) the takeover.
+                // The caller expresses that decision via `alive_resolution`.
                 HandshakeEvent::StatusAlive { .. } => {
-                    let resolve_events = handshake.resolve_alive(true);
+                    let accept = matches!(options.alive_resolution, AliveResolution::Replace);
+                    let resolve_events = handshake.resolve_alive(accept);
                     for rev in resolve_events {
                         match rev {
                             HandshakeEvent::WriteBytes(bytes) => {
@@ -300,8 +309,9 @@ async fn run_initiator_dist_handshake(
                                 return Err(map_close_reason(reason));
                             }
                             other => unreachable!(
-                                "resolve_alive(true) cannot emit {other:?}; \
-                                 sans-io contract: only WriteBytes"
+                                "resolve_alive cannot emit {other:?}; \
+                                 sans-io contract: WriteBytes, Closed, or \
+                                 ConnectionAliveDeclined only"
                             ),
                         }
                     }
@@ -346,12 +356,15 @@ async fn run_initiator_dist_handshake(
 /// Run the dist acceptor handshake over an already-established TLS stream.
 ///
 /// `initial_bytes` is the pre-read `send_name` frame (length prefix + body).
+/// `dynamic_name_assigner` is consulted when the initiator sends
+/// `DFLAG_NAME_ME`; pass `None` to reject all dynamic-name peers.
 pub(crate) async fn run_acceptor_dist_handshake(
     mut stream: TlsStream<TcpStream>,
     local: &HandshakeIdentity,
     cookie: &str,
     hs_timeout: std::time::Duration,
     options: &TlsConnectOptions,
+    dynamic_name_assigner: Option<&DynamicNameAssigner>,
 ) -> Result<TlsDistConnection, TlsDistTokioError> {
     // TLS dist uses Packet4 per inet_tls_dist.erl:367 (acceptor).
     let framing = Framing::Packet4;
@@ -436,7 +449,21 @@ pub(crate) async fn run_acceptor_dist_handshake(
             HandshakeEvent::WaitPending { .. } => {
                 unreachable!("WaitPending cannot fire from AwaitingName")
             }
-            HandshakeEvent::DynamicPeerName { .. } => {}
+            // F-0001: DynamicPeerName fires from AwaitingName when the
+            // initiator sets DFLAG_NAME_ME. The SM pauses in
+            // AwaitingDynamicNameAssignment until assign_dynamic_peer is
+            // called. Silently discarding the event leaves the SM permanently
+            // paused and the stream.read() below blocks forever.
+            HandshakeEvent::DynamicPeerName { host, .. } => {
+                handle_dynamic_peer_name_tls(
+                    &mut stream,
+                    &mut handshake,
+                    hs_timeout,
+                    dynamic_name_assigner,
+                    host,
+                )
+                .await?;
+            }
         }
     }
 
@@ -500,7 +527,18 @@ pub(crate) async fn run_acceptor_dist_handshake(
                                  up_pending is not wired into run_acceptor_dist_handshake",
                     });
                 }
-                HandshakeEvent::DynamicPeerName { .. } => {}
+                // F-0001: same as above -- assign_dynamic_peer must be called
+                // or the SM stays paused and the next read blocks forever.
+                HandshakeEvent::DynamicPeerName { host, .. } => {
+                    handle_dynamic_peer_name_tls(
+                        &mut stream,
+                        &mut handshake,
+                        hs_timeout,
+                        dynamic_name_assigner,
+                        host,
+                    )
+                    .await?;
+                }
             }
         }
     };
@@ -623,6 +661,10 @@ fn get_cipher_suite(stream: &TlsStream<TcpStream>) -> Option<rustls::SupportedCi
 
 /// A `TlsConnectOptions` built from `AcceptOptions` for the shared
 /// `build_tls_connection` call on the acceptor path.
+///
+/// `alive_resolution` is set to `Decline` on the acceptor path: the
+/// simultaneous-connect `StatusAlive` event is initiator-only and can never
+/// fire here, so the value does not matter in practice.
 pub(crate) fn accept_opts_as_connect_opts(
     accept_opts: &crate::listener::TlsAcceptOptions,
 ) -> TlsConnectOptions {
@@ -641,5 +683,99 @@ pub(crate) fn accept_opts_as_connect_opts(
             allowed_versions: vec![&rustls::version::TLS12],
             require_ocsp_staple: false,
         },
+        alive_resolution: AliveResolution::Decline,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Assign a dynamic name to a connecting `DFLAG_NAME_ME` peer.
+///
+/// Called from both event loops in `run_acceptor_dist_handshake` when the
+/// sans-io `Handshake` emits `HandshakeEvent::DynamicPeerName { host }` and
+/// enters the `AwaitingDynamicNameAssignment` pause state. The SM will not
+/// advance (`feed_bytes` produces no events) until
+/// `handshake.assign_dynamic_peer(name, creation)` is called.
+///
+/// If no `dynamic_name_assigner` is configured or it returns `None`, sends a
+/// `not_allowed` status frame (Packet4 framing) and returns
+/// `Err(DynamicPeerNameNotAllowed)`.
+///
+/// Reference: `dist_util.erl:recv_name/1` DFLAG_NAME_ME handling,
+/// `dist_util.erl:1246-1270`. Mirrors `handle_dynamic_peer_name_tls` in
+/// `erly-erldist-tls-blocking`.
+async fn handle_dynamic_peer_name_tls(
+    stream: &mut TlsStream<TcpStream>,
+    handshake: &mut erly_erldist::Handshake,
+    hs_timeout: std::time::Duration,
+    assigner: Option<&DynamicNameAssigner>,
+    host: String,
+) -> Result<(), TlsDistTokioError> {
+    let Some(assigner) = assigner else {
+        // No assigner: reject with not_allowed status (Packet4 framing).
+        let frame = encode_not_allowed_frame();
+        stream.write_all(&frame).await.ok();
+        return Err(TlsDistTokioError::DynamicPeerNameNotAllowed);
+    };
+    let Some((name, creation)) = assigner(&host) else {
+        let frame = encode_not_allowed_frame();
+        stream.write_all(&frame).await.ok();
+        return Err(TlsDistTokioError::DynamicPeerNameNotAllowed);
+    };
+
+    // Feed the assignment back into the SM. assign_dynamic_peer transitions
+    // from AwaitingDynamicNameAssignment and emits the WriteBytes frames the
+    // acceptor must send to the initiator.
+    for event in handshake.assign_dynamic_peer(name, creation) {
+        match event {
+            HandshakeEvent::WriteBytes(bytes) => {
+                time::timeout(hs_timeout, stream.write_all(&bytes))
+                    .await
+                    .map_err(|_| {
+                        TlsDistTokioError::Write(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "acceptor handshake write timed out",
+                        ))
+                    })?
+                    .map_err(TlsDistTokioError::Write)?;
+            }
+            HandshakeEvent::Closed { reason } => {
+                return Err(map_close_reason(reason));
+            }
+            HandshakeEvent::AuthFailed { stage } => {
+                return Err(TlsDistTokioError::AuthFailed { stage });
+            }
+            HandshakeEvent::MissingMandatoryFlag { flag } => {
+                return Err(TlsDistTokioError::MissingMandatoryFlags {
+                    missing: DFlags::from_bits(flag.bits()),
+                });
+            }
+            HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
+            }
+            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            other => unreachable!(
+                "assign_dynamic_peer cannot emit {other:?}; \
+                 sans-io contract: WriteBytes or terminal errors only"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Encode a dist-handshake `not_allowed` status frame using Packet4
+/// (4-byte big-endian length prefix): `[len:4][b's']b"not_allowed"`.
+///
+/// TLS dist uses `{packet, 4}` throughout (`inet_tls_dist.erl:367` acceptor,
+/// `:657` initiator), so the status frame prefix must be 4 bytes.
+fn encode_not_allowed_frame() -> Vec<u8> {
+    // Status frame body: b's' followed by the status string.
+    let status = b"snot_allowed";
+    let mut frame = Vec::with_capacity(4 + status.len());
+    let len = status.len() as u32;
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(status);
+    frame
 }

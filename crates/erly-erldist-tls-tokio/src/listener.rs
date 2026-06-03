@@ -19,7 +19,7 @@ use erly_erldist_blocking::{
     SharedIfaceProvider, check_ip_for_peer_with_provider, system_iface_provider,
 };
 
-use crate::config::{TlsServerConfig, build_server_config};
+use crate::config::{DynamicNameAssigner, TlsServerConfig, build_server_config};
 use crate::connection::TlsDistConnection;
 use crate::error::TlsDistTokioError;
 use crate::handshake::{accept_opts_as_connect_opts, run_acceptor_dist_handshake};
@@ -66,6 +66,19 @@ pub struct TlsAcceptOptions {
     /// scripted fake provider to exercise the rejection path without having
     /// to spoof the kernel's peer IP.  Ignored when `check_ip == false`.
     pub iface_provider: SharedIfaceProvider,
+    /// Assign a concrete node identity to an inbound `DFLAG_NAME_ME` peer.
+    ///
+    /// Called when the connecting initiator sends `DFLAG_NAME_ME` (its local
+    /// node name is anonymous). The closure receives the `host` string from
+    /// the initiator's `send_name` frame and returns `Some((name, creation))`
+    /// to accept, or `None` to reject with `not_allowed`.
+    ///
+    /// Default: `None`, which rejects all dynamic-name inbound peers with
+    /// [`TlsDistTokioError::DynamicPeerNameNotAllowed`].
+    ///
+    /// Reference: `dist_util.erl:recv_name/1` DFLAG_NAME_ME handling,
+    /// `dist_util.erl:1246-1270`.
+    pub dynamic_name_assigner: Option<DynamicNameAssigner>,
 }
 
 impl fmt::Debug for TlsAcceptOptions {
@@ -80,6 +93,10 @@ impl fmt::Debug for TlsAcceptOptions {
             .field("backpressure_recover_pct", &self.backpressure_recover_pct)
             .field("tls", &self.tls)
             .field("check_ip", &self.check_ip)
+            .field(
+                "dynamic_name_assigner",
+                &self.dynamic_name_assigner.as_ref().map(|_| "<assigner>"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -105,6 +122,7 @@ impl Default for TlsAcceptOptions {
             },
             check_ip: false,
             iface_provider: system_iface_provider(),
+            dynamic_name_assigner: None,
         }
     }
 }
@@ -236,6 +254,7 @@ impl TlsDistListener {
             &self.cookie,
             self.options.handshake_timeout,
             &connect_opts,
+            self.options.dynamic_name_assigner.as_ref(),
         )
         .await
     }
@@ -325,6 +344,7 @@ impl TlsDistListenerNoEpmd {
             &self.cookie,
             self.options.handshake_timeout,
             &connect_opts,
+            self.options.dynamic_name_assigner.as_ref(),
         )
         .await
     }
