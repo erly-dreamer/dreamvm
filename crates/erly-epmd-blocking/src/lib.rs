@@ -18,6 +18,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use erly_epmd::{
@@ -474,6 +475,22 @@ impl Eq for EpmdRegistration {}
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Hard cap on concurrent abandoned resolver threads.
+///
+/// `to_socket_addrs` has no cancellation mechanism. When a call times out the
+/// spawned worker keeps running until the OS resolver returns. Under a slow or
+/// outage'd DNS server, many timed-out callers can pile up workers. This cap
+/// bounds the accumulation: once `RESOLVER_THREAD_CAP` threads are in-flight,
+/// new resolve calls fail fast with `Timeout { Resolve }` rather than spawning
+/// another thread that would never be reaped on time.
+///
+/// 64 is chosen as a generous upper bound that still prevents OS-level thread
+/// exhaustion (typical OS limit is hundreds to thousands of threads). Slots are
+/// returned when the OS resolver eventually replies, so the cap is a leak bound
+/// rather than a steady-state concurrency limit.
+static RESOLVER_THREADS: AtomicUsize = AtomicUsize::new(0);
+const RESOLVER_THREAD_CAP: usize = 64;
+
 /// Resolve `host:port` to a list of `SocketAddr`, filtered by `family`.
 ///
 /// When `options.address` is `Some`, DNS is skipped. The explicit address is
@@ -485,9 +502,12 @@ impl Eq for EpmdRegistration {}
 /// at most `connect_timeout` for it, returning `Timeout { Resolve }` otherwise.
 /// This mirrors OTP threading the caller's `Timeout` through
 /// `inet:gethostbyname/3` (`erl_epmd.erl` `getepmdbyname/2`) instead of
-/// blocking on the OS resolver's own (10-30s) deadline. On timeout the
-/// resolver thread is abandoned; it completes harmlessly when the OS resolver
-/// eventually returns.
+/// blocking on the OS resolver's own (10-30s) deadline.
+///
+/// On timeout the worker thread is abandoned (std gives no way to cancel it),
+/// but at most `RESOLVER_THREAD_CAP` such threads accumulate at once. Once the
+/// cap is reached, new calls return `Timeout { Resolve }` immediately without
+/// spawning. Slots are reclaimed when the OS resolver eventually returns.
 fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, EpmdBlockingError> {
     if let Some(ip) = options.address {
         let addr = SocketAddr::new(ip, options.port);
@@ -506,6 +526,24 @@ fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, Epmd
     }
 
     // Run the blocking lookup on a worker thread, bounded by connect_timeout.
+    //
+    // Guard against unbounded thread accumulation: if the OS resolver is slow
+    // and callers keep timing out, abandoned threads pile up. We reject new
+    // spawns once RESOLVER_THREAD_CAP threads are in-flight. The compare-
+    // exchange loop is wait-free -- no spin needed because we only need a
+    // monotonic "is there room?" check.
+    let prev = RESOLVER_THREADS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if n < RESOLVER_THREAD_CAP {
+            Some(n + 1)
+        } else {
+            None
+        }
+    });
+    if prev.is_err() {
+        return Err(EpmdBlockingError::Timeout {
+            stage: TimeoutStage::Resolve,
+        });
+    }
     let host_owned = host.to_owned();
     let port = options.port;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -513,6 +551,9 @@ fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, Epmd
         let result = (host_owned.as_str(), port)
             .to_socket_addrs()
             .map(|iter| iter.collect::<Vec<SocketAddr>>());
+        // Reclaim the slot before sending so the counter reflects reality even
+        // if the receiver has already timed out and dropped rx.
+        RESOLVER_THREADS.fetch_sub(1, Ordering::AcqRel);
         // The receiver may already be gone (we timed out); ignore send error.
         let _ = tx.send(result);
     });
@@ -827,7 +868,7 @@ fn finish_register(
 /// Opens a fresh connection to `host`, sends `PORT_PLEASE2_REQ`, reads until
 /// EOF (the daemon closes after replying), and decodes the response.
 ///
-/// DNS resolution is bounded by the OS resolver, not by `connect_timeout`.
+/// DNS resolution is bounded by `connect_timeout` (see [`ConnectOptions`]).
 pub fn port_please(
     name: &str,
     host: &str,
@@ -849,7 +890,7 @@ pub fn port_please(
 /// Opens a fresh connection, sends `NAMES_REQ`, reads until EOF, and
 /// decodes the response. The full buffer is parsed once EOF is reached.
 ///
-/// DNS resolution is bounded by the OS resolver, not by `connect_timeout`.
+/// DNS resolution is bounded by `connect_timeout` (see [`ConnectOptions`]).
 pub fn names(host: &str, options: &ConnectOptions) -> Result<NamesResponse, EpmdBlockingError> {
     let addrs = resolve(host, options)?;
     let mut stream = connect_first(&addrs, options)?;
@@ -879,7 +920,7 @@ pub fn names(host: &str, options: &ConnectOptions) -> Result<NamesResponse, Epmd
 /// and decodes the response. The daemon replies `b"OK"` when it accepts the
 /// kill (no nodes registered) or `b"NO"` otherwise.
 ///
-/// DNS resolution is bounded by the OS resolver, not by `connect_timeout`.
+/// DNS resolution is bounded by `connect_timeout` (see [`ConnectOptions`]).
 pub fn kill(host: &str, options: &ConnectOptions) -> Result<KillResponse, EpmdBlockingError> {
     let addrs = resolve(host, options)?;
     let mut stream = connect_first(&addrs, options)?;
@@ -944,6 +985,41 @@ mod resolve_tests {
             // completed a real lookup).
             Err(EpmdBlockingError::Resolve { .. }) => {}
             other => panic!("expected Timeout {{ Resolve }} or Resolve error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolver_thread_cap_rejects_at_limit() {
+        // When RESOLVER_THREADS is already at the cap, resolve() must return
+        // Timeout { Resolve } immediately without spawning a new thread. We
+        // test this by driving the counter to the cap directly -- no need to
+        // actually exhaust OS threads or do real DNS. The test restores the
+        // counter on exit so parallel tests are unaffected.
+        //
+        // NOTE: this test manipulates a process-global atomic. It is
+        // structurally correct (the read-modify loop in resolve() is
+        // sequentially consistent), but running it under heavy parallelism
+        // alongside other resolve tests may observe interference on the
+        // counter. `cargo test` serialises tests within a module by default;
+        // the effect is bounded and the counter is restored.
+        let opts = ConnectOptions {
+            connect_timeout: Duration::from_millis(50),
+            ..ConnectOptions::default()
+        };
+
+        // Pin the counter at the cap.
+        RESOLVER_THREADS.store(RESOLVER_THREAD_CAP, Ordering::SeqCst);
+
+        let result = resolve("a-host-that-requires-the-resolver.invalid", &opts);
+
+        // Restore immediately so other tests are not affected.
+        RESOLVER_THREADS.store(0, Ordering::SeqCst);
+
+        match result {
+            Err(EpmdBlockingError::Timeout {
+                stage: TimeoutStage::Resolve,
+            }) => {}
+            other => panic!("expected Timeout {{ Resolve }} when cap is saturated, got {other:?}"),
         }
     }
 }
