@@ -336,30 +336,96 @@ fn error_atom() -> Term {
     Term::Atom(Atom::from_utf8(b"error").expect("static atom"))
 }
 
-/// Encode a [`std::path::Path`] as an OTP charlist (list of codepoint integers).
+/// Encode a [`std::path::Path`] as an OTP charlist (list of byte integers).
 ///
-/// OTP `code_server` returns `file:filename()` which over dist is a charlist.
-/// Reference: `code_server.erl` / `code.erl`; `file:filename()` uses charlists
-/// for legacy reasons. See `erly-code`'s `decode_charlist_path` for the inverse.
+/// OTP `code_server` treats filesystem paths as raw byte sequences (Latin-1 /
+/// arbitrary filesystem bytes). `file:filename()` is a charlist where each
+/// integer is a raw byte, not a Unicode codepoint. The inverse is
+/// `erly-code`'s `decode_charlist_path`.
+///
+/// Using `to_string_lossy().chars()` is wrong: it operates on Unicode
+/// codepoints and corrupts non-UTF-8 byte sequences (U+FFFD substitution),
+/// and maps multi-byte UTF-8 sequences to a single codepoint instead of the
+/// raw bytes OTP would transmit. For example, `é` (UTF-8: 0xC3 0xA9) must
+/// yield two `SmallInteger`s (0xC3, 0xA9), not one (0xE9).
+///
+/// Reference: `code_server.erl` `do_stick_dir`, `add_path`, and related
+/// functions pass paths through `filename:absname/1` and `filename:join/1`,
+/// which produce charlists whose integers are raw bytes.
 fn path_to_charlist(path: &std::path::Path) -> Term {
-    let s = path.to_string_lossy();
-    let elements: Vec<Term> = s
-        .chars()
-        .map(|c| {
-            let n = c as u32;
-            if n <= u8::MAX as u32 {
-                Term::SmallInteger(n as u8)
-            } else {
-                Term::Integer(n as i32)
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return Term::Nil;
+    }
+    let elements: Vec<Term> = bytes.iter().map(|&b| Term::SmallInteger(b)).collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn charlist_bytes(term: &Term) -> Vec<u8> {
+        match term {
+            Term::Nil => vec![],
+            Term::List { elements, tail } => {
+                assert!(
+                    matches!(tail.as_ref(), Term::Nil),
+                    "expected proper list tail"
+                );
+                elements
+                    .iter()
+                    .map(|e| match e {
+                        Term::SmallInteger(b) => *b,
+                        other => panic!("expected SmallInteger, got {:?}", other),
+                    })
+                    .collect()
             }
-        })
-        .collect();
-    if elements.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements,
-            tail: Box::new(Term::Nil),
+            other => panic!("expected list or nil, got {:?}", other),
         }
+    }
+
+    /// A path with a non-UTF-8 byte (0xFE) must round-trip as raw bytes,
+    /// not be corrupted by UTF-8 decoding.
+    #[cfg(unix)]
+    #[test]
+    fn path_to_charlist_non_utf8_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // /a<0xFE>b -- contains a byte that is not valid UTF-8.
+        let raw: &[u8] = &[b'/', b'a', 0xFE, b'b'];
+        let path = PathBuf::from(OsStr::from_bytes(raw));
+        let term = path_to_charlist(&path);
+        let got = charlist_bytes(&term);
+        assert_eq!(
+            got,
+            vec![b'/', b'a', 0xFE, b'b'],
+            "non-UTF-8 byte must be preserved as-is"
+        );
+    }
+
+    /// A path containing `é` (UTF-8: 0xC3 0xA9) must yield two SmallIntegers
+    /// (0xC3, 0xA9), not the single Unicode codepoint 0xE9.
+    #[test]
+    fn path_to_charlist_multibyte_utf8_yields_bytes_not_codepoints() {
+        // PathBuf::from accepts a &str, so this is valid UTF-8.
+        let path = PathBuf::from("/lib/\u{00E9}rl");
+        let term = path_to_charlist(&path);
+        let got = charlist_bytes(&term);
+        // "/lib/" is 5 ASCII bytes; "é" is 2 UTF-8 bytes (0xC3 0xA9); "rl" is 2.
+        let expected: Vec<u8> = b"/lib/\xC3\xA9rl".to_vec();
+        assert_eq!(
+            got, expected,
+            "é must encode as UTF-8 bytes 0xC3 0xA9, not codepoint 0xE9"
+        );
     }
 }
