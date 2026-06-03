@@ -535,39 +535,30 @@ this doc becomes a graveyard.
   parity with the blocking sibling's `crossbeam::bounded(1024)`.
   `build_with_reply_channel_capacity` exposes the tunable.
 
-- **`erly-supervisor-host-core::apply_start_outcome` Temporary branch
-  has no natural trigger path.** The branch at host.rs:597-598 is
-  defensive: temporary children don't enter `pending_starts` via
-  normal flow (they aren't restarted), so a Temporary spec reaching
-  `apply_start_outcome(idx, Ok(Ignored))` is by construction
-  unreachable. The natural Temporary + Ignored path is via
-  `register_ignored_child` which IS tested. The fresh-eyes review
-  on 2026-06-03 caught a misnamed test claiming to cover the branch;
-  test was renamed (the rename is honest; the branch is still
-  uncovered). Either delete the branch pre-1.0 (simplicity.md dead-
-  code rule) or add a `pub(crate)` test seam to exercise it. Defer
-  to the next time this code is opened.
+- ~~**`erly-supervisor-host-core::apply_start_outcome` Temporary branch
+  has no natural trigger path.**~~ RESOLVED: branch deleted; replaced
+  with a `debug_assert!` that catches any future bug violating the
+  invariant. The unreachable code is gone; the misnamed test that
+  claimed to cover it (renamed earlier in the round) now honestly
+  reflects its actual Transient coverage. Per simplicity.md "dead
+  variants and unused fields deleted pre-1.0."
 
-- **`Status::Pending` semantic-meaning sweep across the
-  RPC-using fleet.** The `erly-anchor` F-0003 fix replaced
-  `AnchorError::Rpc(Status::Pending)` with a dedicated
-  `AnchorError::Timeout { call }` because after a deadline fires
-  and `rpc.cancel()` runs, the entry is a `Cancelled` tombstone --
-  matching `Status::Pending` against a dead entry tells the
-  caller "still in flight" when it isn't. The same shape may
-  exist in every other crate that consumes `erly_rpc::Status` in
-  a drive loop: today that's `erly-cluster` (3 sites in `lib.rs`),
-  `erly-cluster-tokio` (2 sites in `client.rs`), `erly-cluster-fanout`
-  (1 site in `session.rs`), `erly-fprof-tokio` (1 site in
-  `client.rs`), and `erly-anchor` itself still matches at
-  `anchor.rs:473` (likely the pre-timeout-cancel branch, which is
-  fine). Per `feedback_review_grep_for_antipattern`, sweep the
-  siblings when an antipattern surfaces in one. Each site needs
-  one-question analysis: does this match see a `Status::Pending`
-  only on still-in-flight calls (correct), or can it see one on a
-  just-cancelled-by-timeout entry (lying)? Defer until a real
-  consumer hits the wrong-status, or pick up as a one-axis
-  periodic-audit sweep.
+- ~~**`Status::Pending` semantic-meaning sweep across the
+  RPC-using fleet.**~~ RESOLVED (investigation): all 8 sites verified
+  CORRECT against the `erly-anchor` F-0003 lying-Pending shape. The
+  structural reason is consistent across every drive loop -- a
+  pre-`rpc.poll` cancel path (either a `remaining.is_zero()` top-of-
+  loop guard or a `tokio::time::timeout` map_err) returns before the
+  `rpc.poll` call is reached, so the `Status::Pending` arm only fires
+  on genuinely in-flight entries. Non-drive-loop sites (the
+  `erly-cluster-fanout/session.rs:506` test assertion; the
+  `erly-fprof-tokio` poll loop with no timeout/cancel) are clean for
+  their own reasons. Sweep also surfaced one **incidental** resource
+  leak: `erly-anchor::anchor::drive_install_pending`'s two
+  caller-side deadline return paths did not call
+  `rpc.cancel(pending_id)`, leaving the entry in the Rpc state
+  machine indefinitely after the PendingId dropped out of scope.
+  Fixed in the same wave.
 
 - **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
   default flipped from accept-takeover (`true`) to `Decline`.** The

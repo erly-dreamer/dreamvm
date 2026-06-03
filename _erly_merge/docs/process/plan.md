@@ -66,93 +66,106 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**External-auditor round (2026-05-29 .. 2026-06-03) closed.**
-All 34 findings files in `~/audits/erly/findings/` triaged and
-resolved across ~26 fix commits; preflight green on the merged
-result. The audit was filed against late-May HEAD and several
-finding files described pre-refactor shapes; ALREADY-DONE and
-STALE verdicts dominated `erly-node-tokio` (10/10), the
-post-refactor `net-kernel` family, `erly-supervisor-host-blocking`
-(8/13), and most of `erly-cluster-tokio`.
+**Audit-followup wave: design issues + cross-cutting sweeps from
+the audit-round close (2026-06-03).** Eight commits on the
+`audit-followup` branch addressed every concrete follow-up the
+PM surfaced from the prior wave's discoveries:
 
-Notable cross-cutting closures (the real bugs, not the doc
-drift):
+- **`NodeDownReason::SendNetTickFailed` typed-source widening**
+  (the deferred F-0002 from `dist-pool-blocking`). The variant
+  now carries `source: Arc<dyn Error + Send + Sync + 'static>`,
+  matching OTP's `{send_net_tick_failed, Error}` 2-tuple wire
+  shape; `Copy` dropped from `NodeDownReason` and
+  `PeerDownReason`; manual `PartialEq`/`Eq`/`Hash` on variant
+  discriminant so downstream consumers (`SessionError` etc.)
+  still compile. ~30 sites updated across 14 crates. The
+  previously-documented "next poll Err carries the typed cause"
+  path was broken (the first call dropped the source via
+  `Ok(events)`); the new design surfaces the typed cause at
+  event-emission time -- no out-of-band stash.
 
-- **OTP-fidelity ordering**: `erly-genserver-{core,blocking,tokio}`
-  now sends `Outcome::StopWithReply`'s reply AFTER `G::terminate`
-  (gen_server.erl:2511-2516 try/after), via a new
-  `ApplyResult::StopWithReply` returned from `apply_outcome`.
+- **`erly-erpc-host-tokio` reply-channel back-pressure.**
+  Switched from `mpsc::unbounded_channel` (latent unbounded
+  growth) to `mpsc::channel(DEFAULT_REPLY_CHANNEL_CAPACITY)`
+  with `send().await`, matching the blocking sibling's
+  `crossbeam::bounded(1024)` natural back-pressure. Capacity
+  configurable via `build_with_reply_channel_capacity`.
 
-- **Coerce-on-malformed sweep**: `erly-fprof` widened
-  `FprofAnalysis::compute` to `Result<_, InconsistentTrace>` and
-  installed the four OTP-faithful guards; `erly-io-lib` fixed the
-  `write_map` depth-limit off-by-one (renders first pair
-  unconditionally per io_lib.erl:876-893); `erly-erl-term`
-  rejected adjacent string literals, removed the `<<>>`
-  fabrication for `/binary` segments on integer values, added
-  `<<V:N/float>>` support, and installed OTP's `?UNICODE` filter
-  on `\x{...}` codepoints; `erly-disk-log` dropped both
-  hard-error guards that OTP falls through; `erly-code-host-core`
-  encodes paths as raw bytes (not UTF-8 codepoints) in
-  `path_to_charlist`.
+- **`erly-supervisor-host-core::apply_start_outcome` Temporary
+  branch deleted.** The branch was conservative defense against
+  an OTP-impossible state (temporary children never enter
+  `pending_starts`); replaced with `debug_assert!` so a future
+  invariant violation surfaces loudly rather than silently
+  retaining a temp spec. The fresh-eyes review's misnamed-test
+  finding stands: the test now honestly covers Transient only,
+  and the branch the misnamed-name claimed to cover is gone.
 
-- **Resilience.md (typed sources)**: `erly-fprof-blocking` adds
-  `ServerDown { server_pid, reason }` for fprof's plain-return
-  `{'EXIT', Pid, Reason}` 3-tuples; `erly-anchor` widens
-  `CompanionError::InvalidAction` to carry the offending term
-  and surfaces `AnchorError::Timeout { call }` instead of lying
-  with `Status::Pending`; `erly-erpc-host-{blocking,tokio}`
-  surface typed refuse reasons per erts_internal.erl:1065 and
-  widen the `catch_unwind` boundary; `erly-dist-pool-blocking`
-  widens `LivenessProbeFailed` / `AdapterError` / `FanOutError`
-  to carry `Arc<dyn Error>` typed sources (no more `String`
-  flattening); `erly-trace-blocking` adds the missing `is_badrpc`
-  guard on `port_fun`.
+- **`erly-erldist-{tokio,tls-tokio}` `DynamicNameAssigner`
+  consolidation.** The TLS-tokio adapter had a local copy of the
+  closure type alias because the tokio crate's `lib.rs` didn't
+  re-export it. Now `pub use`'d through the single canonical
+  location -- ADR 0004 identity-type discipline extends to
+  `pub type` aliases.
 
-- **Real protocol bugs**: `erly-node-blocking::net_kernel`
-  classifier now handles the bare-atom `get_state` payload
-  (OTP's `net_kernel:get_state/0` sends an atom, not a 1-tuple)
-  and replies with the proper 4-key map -- previously peers hung
-  on `gen_server:call(net_kernel, get_state)`;
-  `erly-erldist-tls-tokio` wired `DynamicPeerName` (previously
-  discarded at all three acceptor sites -- deadlock),
-  `is_pending`-driven `resolve_alive` (was hardcoded `true`),
-  `signal_closed` on flush failure in `send`, EPMD-timeout
-  classification, `BadFrame -> DistEvent::Closed` event emission,
-  and dropped the dead `TlsHandshake(rustls::Error)` variant;
-  `erly-dist-pool-tokio` fixed `connect_peer_inner`'s literal `1`
-  attempt count that defeated `max_attempts > 1` policies.
+- **`Status::Pending` semantic-meaning sweep across the
+  RPC-using fleet.** All 8 sites verified CORRECT against the
+  `erly-anchor` F-0003 lying-Pending shape -- every drive loop
+  has a pre-`rpc.poll` cancel path that returns before Pending
+  could lie. Sweep also surfaced one **incidental** resource
+  leak: `erly-anchor::drive_install_pending`'s two caller-side
+  deadline returns did not call `rpc.cancel(pending_id)`,
+  leaking the Rpc entry. Fixed.
 
-- **In-domain feature gaps**: `erly-erl-ast` accepts `{var, ANNO,
-  '_'}` wildcard record fields and prints `NativeRecord` as
-  OTP-canonical `#Module:Name{...}` (was a fabricated
-  `records:create(...)` call); `erly-supervisor-host-core` retains
-  the spec for non-temporary children on terminate (enables OTP's
-  `restart_child/2`) and adds the `StartOutcome::Ignored`
-  return; `erly-msacc` handles `{perf_counter, state_count}`
-  tuples + the `cnt` state-transition key.
+- **Scope-doc-vs-code coherence sweep (two passes, 9 drifts
+  fixed).** A periodic-audit axis-1 sweep across all 144 scope
+  docs found 9 enum-shape / DoD / behaviour-guarantee
+  divergences. ~40% were direct consequences of the just-landed
+  audit fixes (the implementing agents widened variants without
+  syncing the scope-doc enum tables); the remainder were older
+  drift. All fixed in doc-only commits.
 
-- **Pre-1.0 dead-code**: `erly-spec`'s `builtin_inhabited` drops
-  the spurious `"never"` entry (no OTP source) and surfaces
-  orphaned `-optional_callbacks` MFAs; `erly-crashdump` removes
-  the dead `"CP"` arm.
-
-Declines (~25 stanzas) appended to `~/audits/erly/false-positives.md`
-covering trust-model carve-outs (adversarial daemon hardening,
-DNS-resolver wait-for-close fidelity), simplicity costumes
-(ergonomic sugar with no consumer), and self-acknowledged
-zero-impact OTP-internal-state divergences. Soft declines carry
-explicit `Unlock:` conditions; hard declines none.
-
-The session also caught one fresh-eyes finding (renamed a
-misleading test in `erly-supervisor-host-core` -- a
-`Transient`-using test had been named
-`_drops_temporary_spec_on_restart`).
-
+**Prior chunk -- external-auditor round (2026-05-29 ..
+2026-06-03) closed.** All 34 findings files triaged across ~26
+fix commits; OTP-fidelity ordering (genserver StopWithReply
+ordering), coerce-on-malformed sweep (fprof / io-lib / erl-term
+/ disk-log / code-host-core), resilience.md typed-source
+widenings (fprof-blocking / anchor / erpc-host / dist-pool-blocking
+/ trace-blocking), real protocol bugs (net_kernel:get_state /
+erldist-tls-tokio acceptor wiring / dist-pool-tokio attempt
+counter), in-domain feature gaps (erl-ast wildcard / NativeRecord,
+supervisor-host retain-spec + ignore, msacc tuple counters), pre-1.0
+dead-code (erly-spec never, crashdump CP arm). ~25 decline stanzas
+appended to false-positives.md. Detail in git log; this audit-
+followup wave addressed every concrete follow-up the round's
+discoveries surfaced.
 
 ## Recent discoveries
 
-Routed from the audit-round close:
+Routed from the audit-followup wave:
+
+- **Scope-doc-table updates aren't reflexive for audit fixes.** Of
+  the 9 scope-doc-vs-code drifts surfaced by the periodic-audit
+  sweep, ~40% were from the very audit fixes that landed in the
+  prior round: agents widening variants ship the code change but
+  don't sync the scope-doc enum block. Audit-fix briefs should
+  include a "if you widen a variant, update the scope-doc enum
+  block" line; `check-scope-docs` xtask catches error-table drift
+  but not other-enum drift. Worth either teaching the gate or
+  adding the line to the brief template.
+
+- **Documented design intent can hide a broken implementation.**
+  The `NodeDownReason` doc said "typed cause rides on the next
+  poll Err" -- accurate-looking, plausible, and false. The first
+  `signal_closed_or_err` call returned `Ok(events)` and dropped
+  the typed source; subsequent calls (which never came in normal
+  flow) would have returned Err with the source. The fix
+  surfaces the typed cause at event-emission time, eliminating
+  the need for the "call again" dance. Lesson: when a doc
+  promises a typed source via a "follow-up call" pattern, verify
+  the follow-up actually happens; consider whether the doc is
+  documenting the desired design or the actual implementation.
+
+Routed from the audit-round close (still relevant):
 
 - **Audit-snapshot drift is real.** ~30% of the round's findings were
   ALREADY-DONE / STALE against late-May refactors. Future external rounds
