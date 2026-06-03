@@ -626,6 +626,38 @@ impl ProcessTable {
         // receive loop never observes the EXIT signal from a crashing linked
         // worker. (G1f bug: `exit_process` woke monitor observers but not link
         // recipients.)
+        // Lift name lookup BEFORE the loop: the borrow of `self.id_to_name`
+        // would clash with the per-link `processes.get_mut` in the loop body.
+        let exit_signal_trace_target = std::env::var("DREAMVM_TRACE_EXIT_TO").ok();
+        let trace_match: Option<Vec<ErlPid>> = exit_signal_trace_target.as_deref().map(|target| {
+            links
+                .iter()
+                .filter(|link_pid| {
+                    self.id_to_name
+                        .get(&RegName::Pid((*link_pid).clone()))
+                        .map(|n| n.atom().as_str() == target)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        });
+        if let Some(matches) = &trace_match {
+            let from_label = self
+                .id_to_name
+                .get(&RegName::Pid(pid.clone()))
+                .map(|n| format!("{pid:?}:{}", n.atom().as_str()))
+                .unwrap_or_else(|| format!("{pid:?}"));
+            for link_pid in matches {
+                let to_label = self
+                    .id_to_name
+                    .get(&RegName::Pid(link_pid.clone()))
+                    .map(|n| format!("{link_pid:?}:{}", n.atom().as_str()))
+                    .unwrap_or_else(|| format!("{link_pid:?}"));
+                eprintln!(
+                    "dreamvm-exit-to from={from_label} to={to_label} reason={reason:?} is_normal={is_normal}"
+                );
+            }
+        }
         for link_pid in &links {
             if let Some(linked_proc) = self.processes.get_mut(link_pid) {
                 let signal_reason = if is_normal {

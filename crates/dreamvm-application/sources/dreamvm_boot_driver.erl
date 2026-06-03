@@ -103,10 +103,21 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
     %% gen_server's internal registration and raise `badarg` (already
     %% registered) every time a kernelProcess is a gen_server with
     %% `{local, Name}`.
+    %%
+    %% `unlink(Pid)` mirrors `init.erl::start_in_kernel/5`:
+    %%     Init ! {self(),started,...},
+    %%     receive {Init,ok,Pid} -> unlink(Pid), ok end.
+    %% Without it, the gen_server we just `start_link`'d (e.g. logger_server)
+    %% remains linked to this driver. When the driver finishes the script
+    %% and exits NORMALLY, the link propagates `{'EXIT', Driver, normal}`
+    %% into the gen_server's mailbox -- and gen_server's decode_msg
+    %% explicitly matches `{'EXIT', Parent, Reason}` and calls terminate.
+    %% Result: logger_server stops mid-boot and tears down its named ETS
+    %% table, cascading every later `logger_config:get/2` call into badarg.
     case Res of
-        {ok, P} when is_pid(P) -> ok;
-        {ok, P, _Info} when is_pid(P) -> ok;
-        P when is_pid(P) -> ok;
+        {ok, P} when is_pid(P) -> unlink(P), ok;
+        {ok, P, _Info} when is_pid(P) -> unlink(P), ok;
+        P when is_pid(P) -> unlink(P), ok;
         Other ->
             exit({boot_failed,
                   {kernel_process, Server, Mod, Fun, Arity,
