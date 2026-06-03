@@ -1687,26 +1687,59 @@ fn bif_process_flag(
             _ => Err(Exception::badarg_no_interner()),
         }
     } else if let Repr::Tuple(elems) = &flag.0 {
-        // Iter 46: tuple-form process_flag, e.g. `{monitor_nodes, MapOpts}`.
+        // Tuple-form process_flag, e.g. `{monitor_nodes, MapOpts}`.
         //
         // `net_kernel:monitor_nodes/2` calls
         //   `process_flag({monitor_nodes, MapOpts}, Flag)`
         // and asserts `true = is_integer(Result)`.  In C BEAM this is a
         // kernel primitive that returns the previous subscription count as an
-        // integer.  DREAM has no node-monitor subscription tracking yet;
-        // return 0 (the "no prior subscriptions" case) so the assertion holds
-        // and global_name_server init proceeds.
+        // integer.
         //
-        // Accept any well-formed tuple flag + boolean value; raise badarg for
-        // anything malformed.  This keeps the door open for per-flag
-        // semantics later without a separate case explosion.
+        // Iter 46 returned a hardcoded `0` without actually incrementing the
+        // counter; that satisfied the `is_integer` guard but lied to OTP's
+        // `global` / `global_group` (both call `net_kernel:monitor_nodes(
+        // true, #{connection_id => true})` in their gen_server init) that
+        // they were subscribed. The substrate this session built --
+        // `DreamNode::drain_pending_nodeups` -- delivers `{nodeup, Node}` to
+        // every process with `monitor_nodes_count > 0`; the tuple-form path
+        // was bypassing the counter so global's cross-node name registry
+        // sync silently never fired.
+        //
+        // Fix: treat the tuple form as the bare-atom form for subscription
+        // counting. The MapOpts payload (`#{connection_id => true,
+        // nodedown_reason => true, node_type => visible | hidden}`) selects
+        // *which* shape of nodeup/nodedown message OTP sends. DREAM's drain
+        // emits the plain 2-tuple form today; the per-option payload shapes
+        // (3-tuple with InfoList, node_type filter) are deferred until
+        // global_group or a real consumer needs them.
+        //
+        // OTP source: `erts/emulator/beam/bif.c::process_flag_2`
+        // `am_monitor_nodes` arm; `lib/kernel/src/net_kernel.erl::
+        // monitor_nodes/2`.
         if elems.len() == 2 {
-            match &value.0 {
-                Repr::Atom(a) if is_atom_named_idx(a, "true") || is_atom_named_idx(a, "false") => {
-                    Ok(Term::from(0i64))
+            let prev_count = proc.flags.monitor_nodes_count;
+            let result = match &value.0 {
+                Repr::Atom(a) if is_atom_named_idx(a, "true") => {
+                    proc.flags.monitor_nodes_count = prev_count.saturating_add(1);
+                    Ok(Term::from(prev_count as i64))
+                }
+                Repr::Atom(a) if is_atom_named_idx(a, "false") => {
+                    proc.flags.monitor_nodes_count = prev_count.saturating_sub(1);
+                    Ok(Term::from(prev_count as i64))
                 }
                 _ => Err(Exception::badarg_no_interner()),
+            };
+            if result.is_ok() && std::env::var_os("DREAMVM_TRACE_MONITOR_NODES").is_some() {
+                let label = table
+                    .registered_name(caller.inner())
+                    .map(|a| a.as_str().to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                eprintln!(
+                    "dreamvm-monitor-nodes pid={} name={label} prev={prev_count} via=tuple",
+                    caller.inner().id()
+                );
             }
+            result
         } else {
             Err(Exception::badarg_no_interner())
         }
