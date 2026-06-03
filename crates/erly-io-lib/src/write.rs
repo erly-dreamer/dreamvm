@@ -203,23 +203,40 @@ fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
         out.push_str("#{}");
         return;
     }
-    out.push_str("#{");
+    // Mirrors OTP's write_map/4 + write_map_body/5:
+    // - D0 = D - 1 is the depth at which each key/value is rendered.
+    // - The first pair is rendered unconditionally (write_map renders it
+    //   before entering write_map_body).
+    // - write_map_body decrements a counter from D0; when it reaches 1 it
+    //   emits ",..." and returns WITHOUT checking whether more pairs exist.
+    // - The counter is not re-initialised per pair: one shared countdown.
     let d0 = depth - 1;
+    out.push_str("#{");
+    let (first, rest) = pairs.split_first().expect("non-empty checked above");
+    write_term(out, &first.0, d0, mode);
+    out.push_str(" => ");
+    write_term(out, &first.1, d0, mode);
     let mut d = d0;
-    for (i, (k, v)) in pairs.iter().enumerate() {
+    for (k, v) in rest {
         if d == 1 {
+            // Depth counter hit 1: OTP write_map_body emits ",...".
+            // OTP checks the counter BEFORE the iterator, so ",..." is
+            // emitted regardless of whether more pairs remain.
             out.push_str(",...");
             out.push('}');
             return;
         }
-        if i > 0 {
-            out.push(',');
-        }
-        // Each assoc renders key and value at depth D0 (OTP write_map_assoc).
+        out.push(',');
         write_term(out, k, d0, mode);
         out.push_str(" => ");
         write_term(out, v, d0, mode);
         d -= 1;
+    }
+    // OTP write_map_body checks D == 1 before maps:next/1, so ",...}" is
+    // emitted even when there are no further pairs (the counter ran out
+    // concurrently with the last pair).
+    if d == 1 {
+        out.push_str(",...");
     }
     out.push('}');
 }

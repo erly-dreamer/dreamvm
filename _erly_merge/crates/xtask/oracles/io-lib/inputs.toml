@@ -190,6 +190,30 @@ kind = "format"
 format = "~W"
 args_source = "[{1, [2], [3], [4, 5], 6, 7, 8, 9}, 5]"
 
+[[input]]
+description = "W: depth-limited map depth 1 shows empty"
+kind = "format"
+format = "~W"
+args_source = "[#{a => 1, b => 2, c => 3}, 1]"
+
+[[input]]
+description = "W: depth-limited map depth 2 shows first pair"
+kind = "format"
+format = "~W"
+args_source = "[#{a => 1, b => 2, c => 3}, 2]"
+
+[[input]]
+description = "W: depth-limited map depth 3 shows two pairs"
+kind = "format"
+format = "~W"
+args_source = "[#{a => 1, b => 2, c => 3}, 3]"
+
+[[input]]
+description = "W: depth-limited map depth 4 shows all pairs"
+kind = "format"
+format = "~W"
+args_source = "[#{a => 1, b => 2, c => 3}, 4]"
+
 # ---------------------------------------------------------------------------
 # ~p / ~P pretty (single-line) printable detection
 # ---------------------------------------------------------------------------

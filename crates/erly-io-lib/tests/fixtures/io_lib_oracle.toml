@@ -198,6 +198,34 @@ output_hex = "7B312C5B325D2C5B335D2C5B2E2E2E5D2C2E2E2E7D"
 args_etf_hex = "836C00000002680861016B0001026B0001036B00020405610661076108610961056A"
 
 [[entry]]
+description = "W: depth-limited map depth 1 shows empty"
+kind = "format"
+format = "~W"
+output_hex = "237B7D"
+args_etf_hex = "836C00000002740000000377016361037701616101770162610261016A"
+
+[[entry]]
+description = "W: depth-limited map depth 2 shows first pair"
+kind = "format"
+format = "~W"
+output_hex = "237B63203D3E20332C2E2E2E7D"
+args_etf_hex = "836C00000002740000000377016361037701616101770162610261026A"
+
+[[entry]]
+description = "W: depth-limited map depth 3 shows two pairs"
+kind = "format"
+format = "~W"
+output_hex = "237B63203D3E20332C61203D3E20312C2E2E2E7D"
+args_etf_hex = "836C00000002740000000377016361037701616101770162610261036A"
+
+[[entry]]
+description = "W: depth-limited map depth 4 shows all pairs"
+kind = "format"
+format = "~W"
+output_hex = "237B63203D3E20332C61203D3E20312C62203D3E20322C2E2E2E7D"
+args_etf_hex = "836C00000002740000000377016361037701616101770162610261046A"
+
+[[entry]]
 description = "p: char list as string"
 kind = "format"
 format = "~p"

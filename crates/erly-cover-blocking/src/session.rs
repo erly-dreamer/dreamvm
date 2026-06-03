@@ -69,7 +69,10 @@ pub(crate) fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> Co
         AnchorError::Adapter(inner) => CoverClientError::Adapter(inner.to_string()),
         AnchorError::SpawnNotNegotiated(s) => CoverClientError::SpawnNotNegotiated(s),
         AnchorError::Rpc(_) => CoverClientError::AnchorRequired {
-            reason: "anchor RPC did not complete (timeout or badrpc)",
+            reason: "anchor RPC did not complete (badrpc or node-not-connected)",
+        },
+        AnchorError::Timeout { .. } => CoverClientError::AnchorRequired {
+            reason: "anchor RPC timed out waiting for companion reply",
         },
         AnchorError::UnexpectedReply { context, term } => {
             CoverClientError::UnexpectedReply { context, term }
