@@ -330,7 +330,7 @@ pub struct TlsConnectOptions {
     /// This field exposes that decision to the caller.
     ///
     /// Default: [`AliveResolution::Decline`] (reject the simultaneous connect,
-    /// producing [`TlsDistTokioError::ConnectionAliveDeclined`]).
+    /// producing [`crate::error::TlsDistTokioError::ConnectionAliveDeclined`]).
     ///
     /// Set to [`AliveResolution::Replace`] to accept the takeover when the
     /// caller's connection tracker confirms the old connection is gone.

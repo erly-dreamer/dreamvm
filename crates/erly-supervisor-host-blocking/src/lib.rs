@@ -95,7 +95,7 @@ type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;
 /// spawns the child on whatever substrate hosts the supervisor (the blocking
 /// `Node`, the spike's `StubSubstrate`, or any other foreign substrate).
 ///
-/// Return [`StartOutcome::Started(pid)`] when the child started successfully,
+/// Return [`StartOutcome::Started`] when the child started successfully,
 /// or [`StartOutcome::Ignored`] when the child should be skipped without
 /// treating it as a failure (OTP's `ignore` return: spec retained for
 /// non-temporary children). Aliased to satisfy `clippy::type_complexity`.

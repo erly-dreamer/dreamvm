@@ -540,7 +540,7 @@ impl<M> SupervisorHost<M> {
     ///
     /// ## Outcomes
     ///
-    /// - [`StartOutcome::Started(pid)`]: install the pid, set the monitor,
+    /// - [`StartOutcome::Started`]: install the pid, set the monitor,
     ///   emit `ChildRestarted`.
     /// - [`StartOutcome::Ignored`]: retain the spec with `pid = undefined`
     ///   (OTP `start_children` line 1006: non-temporary `{ok, undefined}` ->

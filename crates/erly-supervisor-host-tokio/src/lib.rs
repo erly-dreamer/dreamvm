@@ -113,7 +113,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// `Arc<dyn Fn(&Node) -> BoxFuture<Result<StartOutcome, _>>>`.
 ///
 /// The closure receives `&Node` and must either allocate + subscribe a local
-/// pid (returning [`StartOutcome::Started(pid)`]) or return
+/// pid (returning [`StartOutcome::Started`]) or return
 /// [`StartOutcome::Ignored`] (OTP's `ignore` return: spec retained for
 /// non-temporary children). The supervisor invokes this on every start and
 /// restart.

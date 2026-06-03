@@ -132,7 +132,6 @@ pub enum TlsDistTokioError {
     Accept(#[source] io::Error),
     Write(#[source] io::Error),
     Read(#[source] io::Error),
-    TlsHandshake(#[source] rustls::Error),
     TlsHandshakeIo(#[source] io::Error),
     InvalidSni { hostname: String },
     TlsCertVerification(#[source] VerifyError),
