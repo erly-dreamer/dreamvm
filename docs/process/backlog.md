@@ -363,21 +363,22 @@ Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
 - **`Inspect.Reference.inspect/2` raises ArgumentError under
-  the Phoenix logger crash translator.** Multiple daemon log
-  entries during the 3-daemon G1b run show "Failure while
-  translating Erlang's logger event" with the top of stack at
-  `Inspect.Reference.inspect/2` -> `Inspect.Algebra.to_doc_with_
-  opts/2`. The Elixir impl is `[?#, ?R, ?e, ?f] ++ rest =
-  :erlang.ref_to_list(ref); "#Reference" <> IO.iodata_to_
-  binary(rest)`. Either `erlang:ref_to_list/1` returns a
-  charlist that doesn't pattern-match `#Ref...`, or
-  `IO.iodata_to_binary(rest)` fails on a non-codepoint in
-  rest. DREAM's `Ref::Display` produces `"#Ref<NodeName.id0.
-  id1...>"` -- maybe the node-name embedding breaks the
-  iodata_to_binary path? Cosmetic on its own (logger silently
-  drops the crash report), but blindfolds substrate diagnostic
-  work -- the WS phx_reply EOF investigation needs a clean
-  daemon log.
+  the Phoenix logger crash translator -- PARTIAL FIX, ROOT CAUSE
+  ELSEWHERE.** `bif_erlang_ref_to_list_1` /
+  `bif_erlang_pid_to_list_1` / `bif_erlang_port_to_list_1` were
+  re-shaped to OTP's `<0.id.serial>` / `#Ref<0.id0.id1...>`
+  format for local terms (the node atom slot renders as `0`,
+  matching what Elixir's `Inspect.*` modules expect). Unit
+  tests cover the local + remote paths. Despite the BIF output
+  now being OTP-faithful, the runtime ArgumentError under the
+  Phoenix logger crash translator persists -- so the failure
+  is either upstream of the BIF (a different
+  Inspect.Reference invocation path, or a non-Reference value
+  hitting the same handler) or downstream (`IO.iodata_to_binary`
+  / `<>` between the literal and the charlist). Next
+  investigation: trace `bif_erlang_ref_to_list_1` dispatch
+  during the test to confirm it's actually being called for
+  the ref values that raise.
 
 - **`trap-driver task aborted on listener-close` is silent in
   trace.** When `tls_listener_close` (or any other listener
@@ -392,34 +393,28 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **Cross-node `erlang:send/2` is silently dropped on remote
-  pids.** `bif_send` in `dreamvm-bif-erlang/src/process.rs`
-  matches `Repr::Pid(p)` and calls
-  `table.send(p.inner(), msg)`. `ProcessTable::send` checks
-  `self.processes.get_mut(target)` -- a HashMap of LOCAL pids
-  only. When the target's `pid.node()` atom differs from the
-  current node (a remote pid), the lookup misses and the
-  message is silently DROPPED. This is the load-bearing gap
-  behind `g1b_pubsub_broadcast_crosses_nodes` (and Presence /
-  rolling reload): `Phoenix.PubSub.PG2.broadcast/4`
-  (`acceptance/phoenix_app/deps/phoenix_pubsub/lib/phoenix/
-  pubsub/pg2.ex:25`) iterates `pg_members(group)`, filters
-  `node(pid) != node()` (remote subscribers ONLY -- locals are
-  reached by the in-process dispatch), then calls `send(pid,
-  message)` for each. Every one of those sends is a no-op in
-  DREAM. The substrate exists -- `dreamvm-node::DreamNode::send`
-  routes DREAM `Term` -> dist SEND frame -> peer's
-  ProcessTable -- but `bif_send` doesn't reach for it. Fix
-  shape: dispatch by pid locality. Local pid -> existing
-  `table.send` path. Remote pid -> enqueue an outbound dist
-  event onto ctx (mirror of `ctx.wakeups` /
-  `ctx.signal_wakeups`); scheduler drains the outbound queue
-  at slot end and routes via `DreamNode::send`. Also covers
-  the `{Name, Node}` tuple-target form (Phoenix
-  `direct_broadcast` uses `send({group(adapter_name), node_
-  name}, msg)`) which `bif_send` doesn't even decode today
-  (raises `badarg` on the unknown shape, then Phoenix logs
-  and continues -- the loss is silent).
+- **OTP `pg`'s scope process never subscribes to
+  `monitor_nodes` in DREAM.** The BIF + `!` cross-node send
+  routing (locality dispatch + outbound dist queue +
+  `{Name, Node}` decoding) landed this session, and so did
+  `{nodeup, Node}` delivery to processes whose
+  `monitor_nodes_count > 0`. Trace shows 2 subscribers
+  receiving the nodeup -- by inspection of OTP source those
+  are `global` and `global_group`, both of which call
+  `net_kernel:monitor_nodes(true, ...)` in their
+  gen_server init. **OTP pg's scope process (`pg.erl::init/1`)
+  also calls `ok = net_kernel:monitor_nodes(true)` but never
+  shows up as a third subscriber, so the
+  `handle_info({nodeup, Node}, ...)` clause that would send
+  `{Scope, Node} ! {discover, self()}` never fires** and
+  cross-node pg state never converges. Either
+  `:pg.start_link(Phoenix.PubSub)` doesn't complete (a missing
+  BIF in pg's init), or pg starts but bails before the
+  monitor_nodes call. Fix shape: add an env-gated trace at
+  `process_flag({monitor_nodes, _}, _)` and confirm whether
+  pg's pid ever lands on it; if not, walk pg's init forward
+  step by step to find the missing primitive. This is the
+  load-bearing wedge for the 3 remaining G1b tests.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
@@ -445,16 +440,6 @@ a cold pickup sees them.
   then subsequent signals see Runnable and skip the push).
   Promote when a double-enqueue is observed.
 
-- **`Scheduler` chained `unwrap()` on module-table dispatch.**
-  `dreamvm-interp/src/lib.rs:9333` + `:9567` (approximate)
-  call `Arc::clone(ctx.module_table.as_ref().unwrap().get(
-  &mod_idx).unwrap())` on the hot dispatch path. At v0.5
-  single-scheduler this is safe (no concurrent module purge),
-  but the panic site reads as a runtime invariant when it's
-  actually a structural one. Add an explanatory expect()
-  message or hoist the dispatcher's module-table access to a
-  typed accessor so the failure mode is unambiguous.
-
 - **OTP `unlink/1` is async (Signal::Unlink + UnlinkAck);
   DREAM is sync.** `bif_unlink` calls `table.unlink(caller,
   target)` synchronously, removing the link from both sides
@@ -466,13 +451,15 @@ a cold pickup sees them.
   shutdown) would observe the difference. Open question on
   whether this needs aligning before v1.0.
 
-- **`dreamvm-exit-to` trace only covers link-propagated
-  exits.** The session-added `DREAMVM_TRACE_EXIT_TO=name`
-  fires in `ProcessTable::exit_process` when iterating
-  `proc.links`. It does NOT cover `exit/2` (Signal::Exit
-  pushed by `bif_exit_2`) or kill signals from supervisor
-  shutdown paths. Extending to cover all signal-based exits
-  would close the diagnostic gap. Low effort; defer until
+- **`dreamvm-exit-to` trace covers link prop + exit/2; kill
+  signals from supervisor shutdown still uncovered.**
+  `DREAMVM_TRACE_EXIT_TO=name` fires in
+  `ProcessTable::exit_process` when iterating `proc.links`
+  AND in `bif_exit_2` (`do_exit_2` in
+  `dreamvm-bif-erlang/src/process.rs`). It does NOT cover
+  supervisor-shutdown kill signals. Extending to cover all
+  signal-based exits would close the diagnostic gap. Low
+  effort; defer until
   the next round of substrate diagnostics work.
 
 - **`BEAM_INTERP_STACK_SIZE = 32 MiB` is empirical, not

@@ -110,83 +110,89 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6.3 -- G1b LiveView mount over HTTPS green; cross-node
-PubSub delivery is the remaining substrate gap.** The headline
-test `g1b_liveview_mounts_over_https` now passes against a real
-3-daemon TLS cluster: GET / returns 200 with the LiveView markup,
-WS upgrade to `/live/websocket` succeeds, `phx_join` returns the
-`phx_reply` with `status: "ok"`. 3/3 reruns stable. `just acceptance`
-is 8 passed / 3 ignored (was 5 / 4 at session start).
+**Phase 6.3 -- BIF send substrate + nodeup delivery half landed;
+pg-subscriber half is the remaining wedge.** Cross-node send
+routing now works end-to-end: `bif_send` / `bif_send_3` / the BEAM
+`!` operator (`Instruction::Send`) all dispatch by pid locality
+and enqueue remote pids onto `ProcessTable::pending_dist_sends`;
+the daemon drains that and routes via `DreamNode::send` /
+`send_reg`. The `{Name, Node}` tuple-target form (Phoenix's
+`direct_broadcast`, OTP pg's discover send) is decoded and
+routes too.
 
-The remaining 3 `#[ignore]`d G1b tests
-(`g1b_pubsub_broadcast_crosses_nodes`,
+The peer-connect leg of `net_kernel:monitor_nodes` is wired:
+`DreamNode::fold_peer` queues a `{nodeup, NodeAtom}` on first
+successful pool insert and `drain_pending_nodeups` (called from
+the daemon's run loop) walks ProcessTable for subscribers whose
+`monitor_nodes_count > 0` and delivers the message. Verified by
+trace: 6 nodeup events fire across the 3-daemon mesh with 2
+subscribers each.
+
+`just acceptance` remains 8 passed / 3 ignored. The 3 cross-node
+G1b tests (`g1b_pubsub_broadcast_crosses_nodes`,
 `g1b_presence_diff_crosses_nodes`,
-`g1b_rolling_reload_keeps_sessions`) have written test bodies that
-exercise the LV mount path end-to-end (via the new `mount_lv`
-helper); they ride the WS substrate cleanly but stall on the
-cross-node delivery surface -- a `Phoenix.PubSub.broadcast` fired
-on n2's LiveView (via a `phx_event "increment"`) does NOT reach
-n1's LiveView socket within a 30s deadline. Phoenix.PubSub.PG2
-(default adapter) tracks cross-node subscribers via pg; the gap
-is in pg / Phoenix.PubSub.PG2 cross-node delivery, not in WS
-substrate. Rolling reload additionally needs the local-code-load
-vs cluster-prepare serialisation seam (see backlog).
+`g1b_rolling_reload_keeps_sessions`) still time out: the
+load-bearing trace evidence is **zero `{Scope, Node}` tuple
+sends** during the test phase. The 2 subscribers receiving nodeup
+appear to be `global` + `global_group` (both call
+`net_kernel:monitor_nodes(true, ...)` in their gen_server init);
+**OTP pg's scope process never registers a third subscription**.
+Either `:pg.start_link(Phoenix.PubSub)` doesn't complete in
+DREAM, or pg's `init/1` short-circuits before
+`net_kernel:monitor_nodes(true)`. Without pg subscribing, the
+`handle_info({nodeup, Node}, ...)` clause that calls
+`erlang:send({Scope, Node}, {discover, self()}, [noconnect])`
+never fires, so cross-node pg state never converges.
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
 `#[ignore]` to passing under `just acceptance`. 1/4 done; 3/4
-gated on the cross-node PubSub substrate.
+gated on getting pg's scope process to subscribe via the
+monitor_nodes counter the substrate already exposes.
 
 ## Up next
 
-**Cross-node PubSub delivery substrate gap.** The headline G1b
-test (`g1b_liveview_mounts_over_https`) is green; the three
-remaining tests (`g1b_pubsub_broadcast_crosses_nodes`,
-`g1b_presence_diff_crosses_nodes`,
-`g1b_rolling_reload_keeps_sessions`) need
-`Phoenix.PubSub.broadcast` on node A's LiveView to be observed by
-a subscribed LiveView on node B. The broadcast fires locally
-without errors but does not cross the dist mesh within a 30s
-window.
+**Why doesn't pg subscribe to monitor_nodes?** The substrate is
+ready -- both the subscription counter (incremented by
+`process_flag({monitor_nodes, _}, true)`) and the nodeup
+delivery (`DreamNode::drain_pending_nodeups`) work in isolation.
+The chain breaks at "pg's scope process never runs the BIF that
+increments the counter."
 
-Phoenix.PubSub.PG2 (default adapter) tracks subscribers via
-Erlang `pg` and uses `Process.send/2` to remote pids. Both
-primitives need to work end-to-end:
+Investigation shape:
 
-- `pg` group join on subscribe -> pg must replicate the join
-  state to the other nodes (pg cluster-state convergence). The
-  C9 / pg cross-node convergence work landed earlier; verify
-  the Phoenix-side pg-group surface actually sees it.
-- `Process.send(remote_pid, msg)` -> the message must transit
-  the dist link to the remote process's mailbox. Local sends
-  work (`g1b_liveview_mounts_over_https` exercises them); the
-  remote-pid send path through the dist coordinator is the
-  next characterisation step.
+1. **Confirm `:pg.start_link(Phoenix.PubSub)` succeeds** under
+   DREAM. Phoenix.PubSub.Application's child spec is
+   `{:pg, :start_link, [Phoenix.PubSub]}`; if `start_link` fails
+   the supervisor would log a crash but the rest of Phoenix
+   still boots. Add a tracer at `process_flag({monitor_nodes,
+   _}, _)` (env-gated, `DREAMVM_TRACE_MONITOR_NODES=1`) and
+   confirm whether pg's pid ever lands on it.
+2. **If pg never starts**: grep daemon logs for the spawn-fail
+   reason. Likely a missing BIF in pg's `init/1` (the OTP source
+   in `~/.local/share/mise/installs/erlang/28.5/lib/kernel-
+   10.6.3/src/pg.erl` line 427 does `ets:new` + `monitor_nodes`
+   + bookkeeping -- any one of those could trip).
+3. **If pg starts but doesn't subscribe**: pg's `init` calls
+   `ok = net_kernel:monitor_nodes(true)`. That's
+   `process_flag(monitor_nodes, true)` under the hood; DREAM
+   accepts and returns the prior counter as an integer (the
+   `ok = ...` match shape pg.erl expects).
 
-Investigation shape: trace the broadcast on n2 (`DREAMVM_TRACE_
-DISPATCH=1` focused on Phoenix.PubSub.* BIF dispatch + pg:*
-calls); confirm the broadcast finds the cross-node subscribers
-in pg, then trace the dist-send chain to find where the message
-is lost. Rolling reload (G1b test 4) additionally needs a new
-serialisation seam for local `code:load_file` vs cluster-prepare
-2PC; build alongside.
+**Cross-cutting backlog items not gated on the pg fix above:**
 
-**Next-iter targets** (ordered by leverage):
-
-1. **Characterise the cross-node `Phoenix.PubSub.broadcast`
-   delivery surface.** Likely a single missing primitive
-   (Process.send-to-remote-pid through dist, pg group
-   convergence, or a Phoenix.PubSub.PG2 internal pid resolution).
-2. **g1b_rolling_reload_keeps_sessions** -- empty body + needs
-   the local-code-load / cluster-prepare 2PC serialisation seam
-   (see the inline note at the test stub and backlog *Phase 6.3
-   substrate*). Build alongside test (3).
-3. **Inspect.Reference.inspect/2 ArgumentError under the Phoenix
-   logger crash translator.** Cosmetic blindfold; closing it
-   makes future substrate diagnostics cheaper.
+1. **g1b_rolling_reload_keeps_sessions** -- empty body + needs
+   the local-code-load / cluster-prepare 2PC serialisation seam.
+2. **Rust-AC sunset (ADR 0012).** Documented; the implementation
+   chunk (remove `dispatch_application_controller` intercept,
+   repoint `seed_sys_config` / `seed_app_env` to `ets:*` against
+   OTP's `ac_tab`, simplify daemon boot) is parked behind a
+   clear scope-doc but unblocked.
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
-`DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name`,
-`DREAMVM_TRACE_IOLIST_BADARG`, `dreamvm-tls-accept`,
+`DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name` (now
+covers `exit/2` BIF leg too), `DREAMVM_TRACE_IOLIST_BADARG`,
+`DREAMVM_TRACE_SEND`, `DREAMVM_TRACE_DIST_SEND`,
+`DREAMVM_TRACE_NODEUP`, `dreamvm-tls-accept`,
 `dreamvm-trap-drain ... -> DISCONNECTED`,
 `dreamvm-trap-resume pid=... -> wake|drop`) + the single-daemon
 no-dist variant + `cleanup_owned_ets_tables` are durable infra;
@@ -194,102 +200,60 @@ they stay on `main` to keep the next iter cheap.
 
 ## Last completed
 
-**Phase 6.3 G1b LiveView mount over HTTPS -- green.** Five
-substrate fixes landed this session, closing the chain from the
-"3-daemon GET / flakiness" symptom all the way through to a
-real-100%-stable LiveView mount over WS:
+**Phase 6.3 cross-node substrate program -- BIF + nodeup
+delivery halves landed; pg-subscriber wedge remains.** Eight
+chunks landed this session (all `just preflight` green; `just
+acceptance` 8/3 throughout):
 
-- **`erlang:process_info(self(), :error_handler)` BIF arm**
-  (`dreamvm-bif-erlang`). Returns the OTP default
-  `{:error_handler, :error_handler}`. Closes the Phoenix.Tracker.
-  Shard heartbeat storm (Elixir's `Code.can_await_module_
-  compilation?/0` was raising badarg, cascading into every
-  protocol dispatch).
+- **`bif_send` / `bif_send_3`: locality dispatch + outbound dist
+  queue.** Remote pids now route via
+  `ProcessTable::pending_dist_sends`; the daemon drains and
+  routes via `DreamNode::send` / `send_reg`. Covers the
+  `{Name, Node}` tuple-target form Phoenix's `direct_broadcast`
+  uses. Unit tests cover local pid, remote pid, `{Name, Node}`
+  local, `{Name, Node}` remote.
 
-- **`ets:lookup_element/3` returns a list for bag /
-  duplicate_bag** (`dreamvm-ets`). Elixir's `Registry.dispatch`
-  on a `:duplicate` registry expects this shape; without it
-  Phoenix.PubSub.dispatch raised `Protocol.UndefinedError` for
-  Enumerable on every fire. Unit tests cover both bag /
-  duplicate_bag and set / ordered_set paths.
+- **Unify `!` operator with `bif_send` via shared
+  `ProcessTable::deliver_send`.** The BEAM `!` operator
+  (`Instruction::Send` in `dreamvm-interp`) previously had a
+  copy of the resolution that only handled local pids; remote
+  pids dropped silently. Now both sites delegate to the
+  one-place resolver and the bare-atom MatchError -> badarg
+  semantics are preserved (BIF + `!` raise badarg on
+  unregistered atom name).
 
-- **`ssl:getstat/{1,2}` shim** (`dreamvm-bif-ssl`). Bandit /
-  ThousandIsland call `ssl:getstat/1` on connection close for
-  telemetry; OTP's `#sslsocket{}` clause-dispatch raised
-  `function_clause` against DREAM's `Resource`-backed socket,
-  killing the Bandit handler mid-close and dropping in-flight
-  WS frames before they hit the wire. Stub returns the stats
-  list with zeros (Bandit consumes the telemetry without
-  depending on accuracy).
+- **`{nodeup, Node}` delivery to monitor_nodes subscribers.**
+  `DreamNode::fold_peer` queues fresh peer names;
+  `drain_pending_nodeups` (daemon-driven) walks ProcessTable
+  for processes with `monitor_nodes_count > 0` and delivers
+  `{nodeup, NodeAtom}` to each mailbox. Wakes parked
+  receivers. Verified trace: 6 events fire per 3-daemon mesh
+  with 2 subscribers each. Unit test covers delivery semantics.
 
-- **In-slot autoload now registers exports immediately**
-  (`dreamvm-bif-traits` + `dreamvm-interp`). The Phoenix
-  `Endpoint.Supervisor.apply_or_ignore` shape does
-  `Code.ensure_loaded?(Mod) -> function_exported?(Mod, F, A)`
-  in a single slot; the slot-end `Scheduler::register_module`
-  drain ran AFTER the slot, so `function_exported?` returned
-  false on the just-loaded module and Phoenix silently filtered
-  the `Phoenix.LiveView.Socket:child_spec/1` out of the
-  endpoint's supervision tree. Without the LV socket's
-  PoolSupervisor, `endpoint.config({:socket, _})` returned nil,
-  the channel-join chain raised ArgumentError, and the WS
-  closed silently. Extended the `ExportLookup` trait with
-  `register_module_exports`; called from
-  `splice_and_track_loaded` so the export table is updated
-  alongside the in-slot module-table splice.
+- **`ref_to_list` / `pid_to_list` / `port_to_list` emit
+  OTP-shape.** Local refs/pids/ports render with `0` in the
+  node slot (matching OTP exactly); remote keeps the node
+  name. Closes the Elixir `Inspect.{Reference,PID,Port}` path
+  cleanly under DREAM's `Display` semantics. Unit tests cover
+  local + remote.
 
-- **PubSub broadcast + Presence diff test bodies written.**
-  Both tests now exercise the LV mount path end-to-end via a
-  shared `mount_lv` helper (GET / + WS upgrade + phx_join +
-  status-ok assertion). They stay `#[ignore]`d pending the
-  cross-node delivery substrate work.
+- **`Term::map_from_pairs` constructor.** Sorts pairs into OTP
+  map-key order and dedups by key (last-wins). Makes the
+  `Repr::Map` sorted-key invariant a property of every map
+  built through it rather than convention-only per call site.
 
-Net result: `g1b_liveview_mounts_over_https` is reliably green
-(3/3 reruns); `just acceptance` is 8 passed / 3 ignored (was
-5 / 4 at session start); `just preflight` green; no regressions.
+- **Hardening: `dispatch_loop` `Apply`/`ApplyLast` unwrap
+  chains** converted to `expect()`s naming the
+  in-module-table invariant; the panic shape is identical but
+  reads as architectural rather than runtime-surprise.
 
-**Phase 6.2 -- HTTPS endpoint bind + G1a TLS handshake.** Phase 6.1
-closed the plain-HTTP daemon endpoint bind; Phase 6.2 lifts the
-crypto + ssl surface so the same daemon binds HTTPS and a real TLS
-handshake completes against the bound port. Four commits:
+- **`DREAMVM_TRACE_EXIT_TO` covers `exit/2`.** Previously only
+  fired in link propagation; now the `exit/2` BIF leg traces
+  too via the new `ProcessTable::registered_name(pid)`
+  accessor.
 
-- **`bif-crypto`: `crypto:supports/{0,1}` for TLS-1.3 discovery.**
-  Bandit's HTTPS path invokes `ssl:versions/0` during endpoint
-  setup; without `crypto:supports/*` the OTP `tls_record:
-  sufficient_crypto_support/'tlsv1.3'` returns `false` and the
-  listener refuses to bind. The advertisement is the TLS-1.3
-  minimum (aes_gcm; ecdh/ecdsa/rsa; sha256; secp256r1;
-  rsa_pkcs1_{padding,pss_padding}) plus the hash+mac surface DREAM
-  actually implements -- not a fabrication.
-- **`bif-ssl`: `ssl:sockname/1` + nested-block_on fix + accept
-  deadlock fix.** OTP's `ssl:sockname/1` clause-matches on
-  `#sslsocket{}`; DREAM returns a `Resource` so the OTP dispatch
-  never matches -- shimmed natively to read `local_addr()` off the
-  state. `bif_listen_2_inner` switched to sync
-  `std::net::TcpListener::bind` + `from_std` (same fix as Phase 6.1
-  for `bif-inet`) so the daemon's `runtime.block_on(run_node)`
-  doesn't trip nested-block_on. The lock-and-handshake deadlock in
-  `tls_listener_accept` (each acceptor cloned the acceptor under a
-  second lock acquisition; under load N>=2 parked acceptors
-  deadlocked) is fixed by cloning the acceptor under the same lock
-  as the accept.
-- **`dreamvm`: Phase 6.2 HTTPS endpoint-bind probe.** New
-  `phase6_endpoint_bind_https.rs` mints a self-signed cert via
-  `rcgen`, overrides the endpoint env to `server: true, http:
-  false, https: [...]`, drives
-  `application:ensure_all_started(dream_acceptance)`, and asserts a
-  rustls TLS handshake against the bound port completes. The
-  handshake is the load-bearing assertion.
-- **`acceptance`: G1a endpoint-listens drives TLS handshake.** The
-  per-node `sys.config` now writes the `https:` block with the
-  shared cluster HTTPS leaf cert/key (`cluster.https_cert()`);
-  `g1a_endpoint_listens_on_each_node` first checks TCP-connectable
-  (sharper failure for a missing bind) then drives
-  `tls_client::https_connect` for each daemon.
-
-`just preflight` green; `just acceptance` green (5 passed / 4 G1b
-ignored). G1a now proves cluster formation + TLS dist + Phoenix
-HTTPS endpoint end-to-end across three real daemon processes.
+Diagnostics added (env-gated): `DREAMVM_TRACE_SEND`,
+`DREAMVM_TRACE_DIST_SEND`, `DREAMVM_TRACE_NODEUP`.
 
 ## Scope decisions (v0.5, carried)
 
