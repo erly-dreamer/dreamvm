@@ -134,3 +134,55 @@ this exactly.
 A crashing **VM** is a DREAM bug. The interpreter has no business
 panicking on valid bytecode. If it does, that is a P1 fix that
 ships before the next release.
+
+## Sync `Handle::block_on` in a BIF body is an anti-pattern
+
+A BIF body that calls `tokio::runtime::Handle::block_on(future)`
+synchronously blocks the scheduler thread for the duration of the
+async call, freezing every other BEAM process. The trap+resume
+substrate (the `Trap` BIF return + scheduler-side polling) exists
+specifically to avoid this. The sync `block_on` pattern shouldn't
+coexist with it.
+
+Most sync-`block_on` BIFs exist because the underlying op uses
+tokio types (`TcpStream`, `TlsListener`) for syscalls that are
+actually synchronous (`close`, `peer_addr`, `local_addr`, `bind`).
+The fix is to use `std::net` types directly -- no runtime needed,
+no scheduler blocked. The existing `bif_listen_2_inner` shim shows
+the pattern (`std::net::TcpListener::bind` + `from_std`).
+
+For BIFs that ARE genuinely async (recv, send, accept, pg query):
+return `BifReturn::Trap(future)` and let the scheduler drive it
+without blocking other processes.
+
+`run_blocking_io` (the `block_in_place` + `Handle::block_on`
+helper) is a stopgap, not a target shape. Each new BIF should
+classify as fake-async (refactor to std) or real-async (use
+trap). The aggregate of `run_blocking_io` callsites is tracked
+in `docs/design/substrate-cleanup-01-no-block-on-in-bifs.md`.
+
+## Substrate decisions get the smoke-test discipline
+
+`docs/process/smoke-test-discipline.md` is for milestone
+acceptance, but substrate refactors deserve the same treatment.
+"If I move trap state onto Process, what does a Phoenix-dev
+persona see differently? What does an embedded operator see?
+What does a security reviewer see?" pulls subtle UX/operator
+concerns up earlier than the empirical loop does. Apply the
+discipline at substrate-decision time, not just at milestone
+acceptance.
+
+## Single-scheduler assumptions accrete silently
+
+v0.5 ships a single-scheduler VM with K1 trapping; multi-scheduler
+is deferred to v0.6+. Each substrate decision today (a global
+trap registry, a thread-local `pending_trap`, a single
+`current_pid`) bakes in a single-scheduler invariant. By v0.6 the
+cost of unwinding them is larger than the cost of designing for
+multi-scheduler from the start.
+
+Bias the simpler refactor that way. "Would this be different if I
+knew multi-scheduler was coming v0.6?" is a real question at every
+substrate-design step. The answer "no" is fine; surface the answer
+"yes, and the multi-scheduler shape costs the same to build now,"
+and prefer it.

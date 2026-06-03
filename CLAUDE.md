@@ -156,6 +156,15 @@ No silent OTP-version drift -- the supported OTP is named in
 - "Add `unsafe` for a perf win" -> decline unless behind a per-crate
   Cargo feature gate (default off) with criterion benchmark evidence
   showing >=20% on a realistic workload (ADR 0009).
+- "Add sync `Handle::block_on` in a BIF body" -> decline; it blocks
+  the scheduler thread, freezing every other BEAM process. For sync
+  syscalls wrapped in tokio types (close, peer_addr, bind), use
+  `std::net` types directly. For genuine async (recv, send, accept,
+  pg query), return `BifReturn::Trap(future)`. See
+  `docs/stewardship/resilience.md` + ADR 0011's amendment in 0012.
+- "Add the Rust-AC back to main" -> decline; superseded by ADR 0012.
+  The Rust-AC shape is preserved on the `rust-ac` branch; a revival
+  needs a fresh ADR with a real trigger.
 - Novel question that does not map -> research, form a judgment, and
   proceed. Document the reasoning in the relevant design doc or plan.
   Only escalate when the question has material consequences beyond
