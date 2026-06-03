@@ -393,28 +393,31 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **OTP `pg`'s scope process never subscribes to
-  `monitor_nodes` in DREAM.** The BIF + `!` cross-node send
-  routing (locality dispatch + outbound dist queue +
-  `{Name, Node}` decoding) landed this session, and so did
-  `{nodeup, Node}` delivery to processes whose
-  `monitor_nodes_count > 0`. Trace shows 2 subscribers
-  receiving the nodeup -- by inspection of OTP source those
-  are `global` and `global_group`, both of which call
-  `net_kernel:monitor_nodes(true, ...)` in their
-  gen_server init. **OTP pg's scope process (`pg.erl::init/1`)
-  also calls `ok = net_kernel:monitor_nodes(true)` but never
-  shows up as a third subscriber, so the
-  `handle_info({nodeup, Node}, ...)` clause that would send
-  `{Scope, Node} ! {discover, self()}` never fires** and
-  cross-node pg state never converges. Either
-  `:pg.start_link(Phoenix.PubSub)` doesn't complete (a missing
-  BIF in pg's init), or pg starts but bails before the
-  monitor_nodes call. Fix shape: add an env-gated trace at
-  `process_flag({monitor_nodes, _}, _)` and confirm whether
-  pg's pid ever lands on it; if not, walk pg's init forward
-  step by step to find the missing primitive. This is the
-  load-bearing wedge for the 3 remaining G1b tests.
+- **pg's `handle_info({nodeup, Node}, ...)` doesn't fire the
+  discover send despite confirmed mailbox delivery.** The BIF
+  + `!` cross-node send routing (locality dispatch, outbound
+  dist queue, `{Name, Node}` decoding) and `{nodeup, Node}`
+  delivery to monitor_nodes subscribers both landed this
+  session and verify end-to-end in isolation. The remaining
+  wedge: pg's scope process (registered as
+  `Elixir.Phoenix.PubSub`, confirmed via
+  `DREAMVM_TRACE_MONITOR_NODES`) does subscribe, does receive
+  the 6 `{nodeup, Node}` events delivered by the drain
+  (confirmed via `DREAMVM_TRACE_NODEUP` with subscriber
+  labels), but never fires `erlang:send({Phoenix.PubSub,
+  Node}, {discover, self()}, [noconnect])` -- zero
+  `{Name, Node}` tuple-target sends across the whole test
+  (confirmed via `DREAMVM_TRACE_SEND` /
+  `DREAMVM_TRACE_DIST_SEND`). Investigation candidates: (a)
+  trace pg's gen_server mailbox entry / handle_info dispatch
+  -- maybe gen_server's `receive` loop is unparked but parks
+  again before processing; (b) check pg's process state --
+  maybe it crashes silently between nodeup arrival and
+  handle_info; (c) verify `node()` returns what pg's guard
+  `Node =:= node()` expects (DREAM hardcodes
+  `nonode@nohost`, so the guard should evaluate false on the
+  peer-named Node and the second clause should fire). Load-
+  bearing for the 3 remaining G1b tests.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
@@ -439,6 +442,25 @@ a cold pickup sees them.
   the `== Waiting` check (a single signal flips to Runnable
   then subsequent signals see Runnable and skip the push).
   Promote when a double-enqueue is observed.
+
+- **`erlang:node/0` returns hardcoded `nonode@nohost` even on
+  a fully distributed node.** `bif_node_0` in
+  `dreamvm-bif-erlang/src/stdlib.rs:503` was written when DREAM
+  had no dist support and never updated for v0.5. The
+  `LocalNodeIdentity` machinery rewrites pids/refs/ports at
+  dist encode time so the wire correctly carries the live node
+  name; but in-VM, `node()` lies about the local identity. Real
+  consumers of `node()` (e.g. `pg.erl`'s `Node =:= node()` guard
+  on its nodeup handler, `global.erl`'s name-server messages,
+  Erlang code that registers with `{Mod, node()}` shapes) see
+  `nonode@nohost`. Worked around in this session's investigation
+  (`pg.erl::handle_info({nodeup, Node}, ...)` second clause
+  still fires because Node = peer name != `nonode@nohost`), but
+  the divergence is a real latent BEAM-compat bug. Fix: thread
+  the live node name from `Scheduler` (which holds the
+  `LocalNodeIdentity` shape) into `bif_node_0` via a process
+  context accessor; same shape `bif_node_1` already needs for
+  remote pid/ref/port arguments. Plumbing only.
 
 - **OTP `unlink/1` is async (Signal::Unlink + UnlinkAck);
   DREAM is sync.** `bif_unlink` calls `table.unlink(caller,
@@ -473,6 +495,38 @@ a cold pickup sees them.
   becomes deletable; until then a periodic perf-pass should
   measure actual worst-case stack depth so the number is
   evidence-backed.
+
+- **`prim_tty:load/0` NIF-stub error storm at every daemon
+  boot.** `standard_error_sup` cascades `gen_server:terminate`
+  6+ times on each daemon's boot because `prim_tty:load/0`
+  calls `erlang:load_nif/2`, which is a NIF stub in DREAM and
+  raises `undefined`. The supervisor restart logic eventually
+  gives up and the boot proceeds (the test setup uses
+  `nouser`, so the failing TTY sub-tree is non-load-bearing),
+  but the log noise blindfolds any real boot-time crash
+  diagnostic. Two fixes possible: (a) stub `erlang:load_nif/2`
+  for `prim_tty` to return `ok` (the NIF is for line-editing
+  which DREAM doesn't need; the stub is acceptably
+  load-bearing wrong); (b) wire the supervision tree to drop
+  `prim_tty` / `standard_error` from the default child set
+  when no user driver is configured. (a) is one-line and
+  closes the noise.
+
+- **`Inspect.Reference.inspect/2` ArgumentError persists
+  despite OTP-shape `ref_to_list/1` output.** This session's
+  fix made the BIF emit `#Ref<0.id0.id1...>` for local refs
+  (Elixir's `Inspect.Reference` pattern-matches `#Ref` prefix
+  and runs the tail through `IO.iodata_to_binary`). Unit tests
+  pass. Yet the runtime ArgumentError continues to appear
+  under the Phoenix logger crash translator with the same
+  stack frame `Inspect.Reference.inspect/2`. Either the BIF
+  isn't being called for the failing values (Elixir might have
+  a separate code path / inline expansion), or
+  `IO.iodata_to_binary` / `<>` between binary and charlist
+  rejects something subtle in the rest. Next investigation:
+  add a trace at `bif_erlang_ref_to_list_1` dispatch entry to
+  confirm whether it ever runs during a failed inspect, then
+  follow from there.
 
 - **Inspect.Algebra / Macro.inspect_atom recursion bombs the
   debug-test stack.** Worked around in
