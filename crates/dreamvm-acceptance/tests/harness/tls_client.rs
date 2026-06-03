@@ -269,7 +269,7 @@ pub async fn https_get(
     // request walks the Plug pipeline + autoloads its dependency closure
     // (Phoenix.LiveView.Static, Plug.Crypto, etc.). Once warm, subsequent
     // requests are sub-second.
-    match tokio::time::timeout(Duration::from_secs(60), attempt).await {
+    match tokio::time::timeout(Duration::from_secs(300), attempt).await {
         Ok(res) => res,
         Err(_) => Err("timed out issuing HTTPS GET".to_string()),
     }

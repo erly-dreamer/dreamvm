@@ -469,6 +469,201 @@ pub fn start_cluster() -> Option<Cluster> {
     start_cluster_inner(None)
 }
 
+/// Spawn a single dist-less daemon with the Phoenix acceptance app
+/// (Phase 6.3 bisection harness). No EPMD registration, no dist
+/// listener, no seed nodes -- the daemon stands up only the Phoenix
+/// supervision tree + the HTTPS endpoint. The cluster behaviour
+/// (3-node TLS mesh, cross-node PubSub, Presence CRDT) is exercised
+/// by `start_cluster_with_acceptance_app`; the single-daemon shape
+/// is for isolating "daemon run-loop / TLS-accept substrate bug" from
+/// "cluster contention".
+///
+/// Returns the daemon (with its `endpoint_port` populated), the
+/// generated HTTPS cert/key paths the harness uses to dial the
+/// endpoint, and the temp dir that owns them.
+pub struct SingleDaemon {
+    pub daemon: DaemonGuard,
+    pub pki: ClusterPki,
+    _dir: TempDir,
+    _epmd: EpmdGuard,
+}
+
+impl SingleDaemon {
+    /// The client-facing HTTPS cert/key paths (shared with the cluster
+    /// PKI so the same `tls_client::https_get` works).
+    pub fn https_cert(&self) -> (&Path, &Path) {
+        (&self.pki.https.cert_pem, &self.pki.https.key_pem)
+    }
+}
+
+/// Spawn a single dist-less daemon serving the Phoenix acceptance app.
+///
+/// Returns `None` when the prerequisite ebins are not built
+/// (`just acceptance-fixtures` provisions them) or the release binary
+/// is not present.
+pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
+    let ebins = match acceptance_ebins() {
+        Some(e) => e,
+        None => {
+            eprintln!(
+                "SKIP: acceptance ebins not built. Run `just acceptance-fixtures` to \
+                 provision OTP / Elixir / dream_acceptance ebin directories."
+            );
+            return None;
+        }
+    };
+    let bin = match dream_cli_bin() {
+        Some(b) => b,
+        None => {
+            eprintln!(
+                "SKIP: `dreamvm-cli` release binary not found. Run \
+                 `cargo build --release -p dreamvm-cli`."
+            );
+            return None;
+        }
+    };
+    // The single-daemon variant gets its own private EPMD so we don't
+    // contend with any other test's port. We give the daemon a node
+    // name + cookie so its run_until_signal scheduler drive loop kicks
+    // in (without a node name, daemon_cmd's run_node skips the loop
+    // and just parks on wait_for_shutdown, which means no one drives
+    // the bandit acceptors).
+    let epmd = EpmdGuard::start()?;
+    let epmd_addr = epmd.address();
+    let pki = ClusterPki::generate("single", 1);
+    let dir = TempDir::new("single");
+
+    // dist-less + no [boot] script + [code] paths + start_apps. The
+    // daemon does still EPMD-register but never seeds peers; the single
+    // daemon's scheduler drive loop is what we want, not the cluster
+    // formation.
+    let toml = write_single_node_toml(
+        dir.path(),
+        &ebins,
+        &["dream_acceptance"],
+        &pki.node_dist[0].cert_pem,
+        &pki.node_dist[0].key_pem,
+        &pki.ca_pem,
+        &epmd_addr,
+    );
+    let https_port = free_port();
+    let sys_config = write_sys_config(
+        dir.path(),
+        0,
+        https_port,
+        &pki.https.cert_pem,
+        &pki.https.key_pem,
+    );
+
+    // Health-gate the binary first (--check).
+    let check = Command::new(&bin)
+        .arg("daemon")
+        .arg("--config")
+        .arg(&toml)
+        .arg("--check")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match check {
+        Ok(status) if status.success() => {}
+        other => {
+            eprintln!("SKIP: `dreamvm-cli daemon --check` did not exit 0: {other:?}");
+            return None;
+        }
+    }
+
+    let child = Command::new(&bin)
+        .arg("daemon")
+        .arg("--config")
+        .arg(&toml)
+        .arg("--sys-config")
+        .arg(&sys_config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .ok()?;
+
+    Some(SingleDaemon {
+        daemon: DaemonGuard {
+            node: SINGLE_NODE_NAME.to_string(),
+            dist_port: 0,
+            endpoint_port: Some(https_port),
+            child: Some(child),
+        },
+        pki,
+        _dir: dir,
+        _epmd: epmd,
+    })
+}
+
+/// Node name used by the single-daemon variant. Hostname matches the
+/// cluster naming so the same TLS leaf certs (with `127.0.0.1` SAN +
+/// `localhost` DNS) are reusable.
+pub const SINGLE_NODE_NAME: &str = "single@127.0.0.1";
+
+/// Write a single-node `dream.toml`: TLS dist material for the node,
+/// but no seed nodes (the daemon is alone). This is the bisection
+/// shape -- the daemon has its scheduler drive loop running
+/// (run_until_signal goes when a node name is configured) but no
+/// cross-node activity.
+#[allow(clippy::too_many_arguments)]
+fn write_single_node_toml(
+    dir: &Path,
+    code_paths: &[PathBuf],
+    start_apps: &[&str],
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+    epmd_addr: &str,
+) -> PathBuf {
+    let path = dir.join("dream-single.toml");
+    let dist_port = free_port();
+    let mut toml = format!(
+        "node = \"{SINGLE_NODE_NAME}\"\n\
+         cookie = \"{COOKIE}\"\n\
+         \n\
+         [dist]\n\
+         port_min = {dist_port}\n\
+         port_max = {dist_port}\n\
+         epmd = \"{epmd_addr}\"\n\
+         tls_cert = \"{cert}\"\n\
+         tls_key = \"{key}\"\n\
+         tls_ca = \"{ca}\"\n\
+         tls_verify = \"mutual\"\n\
+         \n\
+         [cluster]\n\
+         seed_nodes = []\n",
+        cert = cert.display(),
+        key = key.display(),
+        ca = ca.display(),
+    );
+    if !code_paths.is_empty() {
+        toml.push_str("\n[code]\npaths = [");
+        for (i, p) in code_paths.iter().enumerate() {
+            if i > 0 {
+                toml.push_str(", ");
+            }
+            toml.push_str(&format!("\"{}\"", p.display()));
+        }
+        toml.push_str("]\n");
+    }
+    if !start_apps.is_empty() {
+        toml.push_str("\n[boot]\nstart_apps = [");
+        for (i, a) in start_apps.iter().enumerate() {
+            if i > 0 {
+                toml.push_str(", ");
+            }
+            toml.push_str(&format!("\"{a}\""));
+        }
+        toml.push_str("]\n");
+    }
+    let mut f = std::fs::File::create(&path).expect("create dream-single.toml");
+    f.write_all(toml.as_bytes())
+        .expect("write dream-single.toml");
+    path
+}
+
 /// Spawn a 3-node cluster with the Phoenix acceptance app started on each
 /// node (Phase 6.1+). Each daemon's `dream.toml` carries the OTP / Elixir
 /// / `dream_acceptance` ebin paths so cross-module calls auto-load the

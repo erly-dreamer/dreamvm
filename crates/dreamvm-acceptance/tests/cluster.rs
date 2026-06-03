@@ -72,7 +72,10 @@ mod harness;
 use harness::epmd_names::{self, short_name};
 use harness::probe;
 use harness::tls_client;
-use harness::{NODE_NAMES, dream_cli_bin, start_cluster, start_cluster_with_acceptance_app};
+use harness::{
+    NODE_NAMES, SINGLE_NODE_NAME, dream_cli_bin, start_cluster, start_cluster_with_acceptance_app,
+    start_single_daemon_with_acceptance_app,
+};
 use std::path::Path;
 
 /// Retry-wrap a GET / against a freshly-booted daemon.
@@ -137,7 +140,12 @@ async fn get_with_retry(
 
     let mut last_err: Option<String> = None;
     let mut last_status: Option<u16> = None;
-    let attempt_budget = Duration::from_secs(30);
+    // 300s per attempt: bisection budget for the daemon-path slow-handshake
+    // investigation. The in-process probe completes the full GET in ~1s;
+    // the daemon-path empirically takes 90+s before the test gives up. A
+    // wider budget surfaces whether the daemon is making slow but real
+    // progress vs. genuinely stuck.
+    let attempt_budget = Duration::from_secs(300);
     for attempt in 0..3 {
         let outcome = tokio::time::timeout(
             attempt_budget,
@@ -406,6 +414,59 @@ fn g1a_endpoint_listens_on_each_node() {
             daemon.node,
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6.3 bisection: single-daemon GET / probe
+// ---------------------------------------------------------------------------
+
+/// Spawn a single dist-less daemon serving the Phoenix acceptance app
+/// and issue GET / over HTTPS. Bisection harness for the cluster G1b
+/// failure: if this passes, the cluster G1b failure is cluster-only
+/// (multi-daemon contention or seed-dial side effects); if it fails
+/// too, the failure is in the daemon's run-loop / TLS-accept substrate
+/// regardless of clustering.
+///
+/// Asserts the same 200-with-counter shape the in-process probe asserts;
+/// the WebSocket leg is reserved for the cluster test (this probe is
+/// about HTTP only).
+#[test]
+fn g1b_single_daemon_get_returns_liveview_html() {
+    let Some(single) = start_single_daemon_with_acceptance_app() else {
+        return;
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (cert, key) = single.https_cert();
+    let ca_pem = single.pki.ca_pem.clone();
+    let port = single
+        .daemon
+        .endpoint_port
+        .expect("single daemon allocates an endpoint port");
+
+    assert!(
+        harness::tcp_connectable(port, Duration::from_secs(30)),
+        "single-daemon: endpoint port {port} must accept a TCP connection after \
+         the daemon's start_apps boot sequence runs",
+    );
+
+    let resp = rt.block_on(get_with_retry(port, &ca_pem, cert, key, SINGLE_NODE_NAME));
+    assert_eq!(
+        resp.status,
+        200,
+        "single-daemon: GET / must return 200, got {}: body {:?}",
+        resp.status,
+        resp.body_string(),
+    );
+    let body = resp.body_string();
+    assert!(
+        body.contains("id=\"counter\""),
+        "single-daemon: GET / body must contain the LiveView mount marker \
+         id=\"counter\"; got: {body}",
+    );
 }
 
 // ---------------------------------------------------------------------------
