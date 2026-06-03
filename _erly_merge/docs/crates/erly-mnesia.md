@@ -296,7 +296,7 @@ pub struct DirectoryState {
     /// the schema; either the new schema was not yet committed
     /// or the old was not yet replaced.
     pub schema_tmp_present: bool,
-    /// One or more `*.TMP`, `*.RET`, `*.DMP`, or `*.LOGTMP`
+    /// One or more `*.TMP`, `*.BUPTMP`, `*.RET`, or `*.DMP`
     /// staging files exist (mid-operation crash residue).
     pub staging_files: Vec<PathBuf>,
     /// One or more legacy `DECISION.LOG` / `PDECISION.LOG`
@@ -572,10 +572,11 @@ schema-reading boundary. Cross-OTP fixtures cover both eras.
 **`<tab>.DCD` shape.** A `disk_log` halt-log internal-format
 file (parsed by `erly-disk-log`). The first entry is a
 `#log_header{log_kind = dcd_log, log_version = "1.0"}` -- a
-4-tuple `{log_header, dcd_log, "1.0", _Time}` per
-`mnesia_log.erl:209`. Remaining entries are full records, one
-term per entry, in arbitrary order (insertion-order during the
-ets-to-dcd dump).
+6-element tuple `{log_header, LogVersion, LogKind, MnesiaVersion,
+Node, Now}` per the `#log_header{}` record defined in
+`mnesia.hrl:114-118` and constructed by `mnesia_log.erl:202-207`.
+Remaining entries are full records, one term per entry, in
+arbitrary order (insertion-order during the ets-to-dcd dump).
 
 **`<tab>.DCL` shape.** Same disk_log halt-log format. First
 entry is `#log_header{log_kind = dcl_log, log_version = "1.0"}`.
@@ -620,7 +621,7 @@ directory once, classifying entries by suffix:
   matched against schema entries by `<name>`.
 - `LATEST.LOG`, `PREVIOUS.LOG` -> set the corresponding flags.
 - `FALLBACK.BUP` -> set `fallback_bup_present`.
-- `*.TMP`, `*.RET`, `*.DMP`, `*.LOGTMP` -> append to
+- `*.TMP`, `*.BUPTMP`, `*.RET`, `*.DMP` -> append to
   `staging_files`.
 - `DECISION.LOG`, `PDECISION.LOG` -> set
   `legacy_decision_log_present`.
@@ -757,6 +758,16 @@ missing file is interpreted as "no pending replay ops".
   OTP-differential, not merely unit-tested. Close (a) when a
   consumer needs SNMP-backed table introspection; close (b)
   alongside the `external_copies` backend support entry.
+- **Mid-stream `log_header` skip in DCD/DCL readers.** OTP's
+  `disk_log` can write a `log_header` term mid-stream when a
+  wrap-log rolls over to a new segment. `erly-disk-log` surfaces
+  this as a `DiskLogEntry::Header` variant so callers can skip
+  it. *Engineering reason:* DCD and DCL are halt-type disk_logs
+  (not wrap-type); they never roll over, so a mid-stream
+  `log_header` is unreachable under normal operation. The
+  `erly-disk-log` variant is already available if it ever
+  surfaces. Lands when a real corrupted-halt-log corpus
+  demonstrates the need.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern. *Engineering reason:* mnesia reads are a cold path
   (forensic snapshot once per case, migration once per

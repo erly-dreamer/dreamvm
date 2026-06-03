@@ -8,6 +8,8 @@
 //! - `with_substrate` allocates a pid and registers `code_server`.
 //! - `with_substrate` returns `Substrate` error when `code_server` is already
 //!   registered (the stub surfaces a name collision).
+//! - `with_substrate` spawns with `trap_exit: true` (OTP `code_server` sets
+//!   `process_flag(trap_exit, true)` at init; `code_server.erl:92-93`).
 //! - `get_object_code` returns `{Module, Binary, Filename}` for a known module.
 //! - `get_object_code` returns `error` for an unknown module.
 //! - `is_loaded` returns `{file, Filename}` for a known module.
@@ -25,12 +27,16 @@
 //! - `handle_event(Message(...))` silently ignores unrecognised message shapes.
 //! - Empty module table returns `error` / `false` for any query.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use erly_etf::Term;
-use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateEvent};
+use erly_node_substrate::{
+    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
+    SpawnResponse, SubstrateEvent,
+};
 use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use erly_code_host_core::{CodeHost, CodeHostError, ModuleEntry};
 
@@ -355,5 +361,144 @@ fn handle_event_gen_call_is_loaded_sends_no_reply() {
     assert!(
         replies.is_empty(),
         "OTP code_server does not reply to is_loaded over gen_call; got {replies:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: spawn options
+// ---------------------------------------------------------------------------
+
+/// A thin substrate wrapper that captures the `SpawnOptions` passed to
+/// `spawn_local_named` and delegates everything else to the inner
+/// `StubSubstrate`.
+///
+/// Only `spawn_local_named` is wired; the remaining trait methods are
+/// reachable but unused by `CodeHost::with_substrate`, so `unimplemented!()`
+/// is the right posture -- a call to them is a test-design error that should
+/// surface loudly, not silently succeed.
+struct CapturingSubstrate {
+    inner: StubSubstrate,
+    captured_spawn_options: Cell<Option<SpawnOptions>>,
+}
+
+impl CapturingSubstrate {
+    fn new(node: &str) -> Self {
+        Self {
+            inner: StubSubstrate::new(node),
+            captured_spawn_options: Cell::new(None),
+        }
+    }
+
+    fn captured_spawn_options(&self) -> Option<SpawnOptions> {
+        self.captured_spawn_options.take()
+    }
+}
+
+impl NodeSubstrate for CapturingSubstrate {
+    type Mailbox = <StubSubstrate as NodeSubstrate>::Mailbox;
+    type Error = <StubSubstrate as NodeSubstrate>::Error;
+
+    fn local_pid(&mut self) -> Pid {
+        self.inner.local_pid()
+    }
+
+    fn local_ref(&mut self) -> Ref {
+        self.inner.local_ref()
+    }
+
+    fn spawn_local(&mut self, options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error> {
+        self.inner.spawn_local(options)
+    }
+
+    fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        options: SpawnOptions,
+    ) -> Result<(Pid, Self::Mailbox), Self::Error> {
+        self.captured_spawn_options.set(Some(options.clone()));
+        self.inner.spawn_local_named(name, options)
+    }
+
+    fn terminate_local(&mut self, pid: &Pid) {
+        self.inner.terminate_local(pid)
+    }
+
+    fn send(&mut self, target: SendTarget, message: Term) -> Result<(), Self::Error> {
+        self.inner.send(target, message)
+    }
+
+    fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
+        self.inner.monitor(from, target)
+    }
+
+    fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), Self::Error> {
+        self.inner.demonitor(from, ref_)
+    }
+
+    fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
+        self.inner.link(from, to)
+    }
+
+    fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), Self::Error> {
+        self.inner.unlink(from, to)
+    }
+
+    fn exit(&mut self, to: Pid, reason: Term) -> Result<(), Self::Error> {
+        self.inner.exit(to, reason)
+    }
+
+    fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
+        self.inner.register(name, pid)
+    }
+
+    fn unregister(&mut self, name: Atom) -> Result<(), Self::Error> {
+        self.inner.unregister(name)
+    }
+
+    fn whereis(&self, name: &Atom) -> Option<Pid> {
+        self.inner.whereis(name)
+    }
+
+    fn is_process_alive(&self, pid: &Pid) -> bool {
+        self.inner.is_process_alive(pid)
+    }
+
+    fn is_local_pid(&self, pid: &Pid) -> bool {
+        self.inner.is_local_pid(pid)
+    }
+
+    fn reply_gen_call(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: Term,
+    ) -> Result<(), Self::Error> {
+        self.inner.reply_gen_call(envelope, reply)
+    }
+
+    fn reply_spawn_request(
+        &mut self,
+        request_ref: &Ref,
+        response: SpawnResponse,
+    ) -> Result<(), Self::Error> {
+        self.inner.reply_spawn_request(request_ref, response)
+    }
+}
+
+/// `with_substrate` spawns the `code_server` process with `trap_exit: true`.
+///
+/// OTP's `code_server` calls `process_flag(trap_exit, true)` during `init/1`
+/// (`code_server.erl:92-93`) so that supervisor EXIT signals arrive as messages
+/// rather than killing the process unconditionally. Our host must set the same
+/// flag to stay OTP-faithful.
+#[test]
+fn with_substrate_spawns_with_trap_exit_true() {
+    let mut substrate = CapturingSubstrate::new("codehost_core_test@127.0.0.1");
+    let _host = CodeHost::with_substrate(&mut substrate, vec![]).expect("creates ok");
+    let opts = substrate
+        .captured_spawn_options()
+        .expect("spawn_local_named was called exactly once during with_substrate");
+    assert!(
+        opts.trap_exit,
+        "expected trap_exit: true (OTP code_server.erl:92-93); got trap_exit: false"
     );
 }

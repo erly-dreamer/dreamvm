@@ -117,7 +117,7 @@ impl<M> CodeHost<M> {
         substrate: &mut S,
         modules: Vec<ModuleEntry>,
     ) -> Result<Self, CodeHostError<S::Error>> {
-        let options = SpawnOptions { trap_exit: false };
+        let options = SpawnOptions { trap_exit: true };
         let name = code_server_atom();
         let (pid, mailbox) = substrate
             .spawn_local_named(name, options)
