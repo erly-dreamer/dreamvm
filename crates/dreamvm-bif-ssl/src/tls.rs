@@ -576,6 +576,103 @@ pub(crate) fn bif_negotiated_protocol_1_inner(socket_term: Term) -> Result<Term,
     }
 }
 
+// ---------------------------------------------------------------------------
+// ssl:getstat/1, ssl:getstat/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:getstat(SslSocket) -> {ok, OptionValues} | {error, posix()}`
+///
+/// `ssl:getstat(SslSocket, Options) -> {ok, OptionValues} | {error, posix()}`
+///
+/// Returns statistics for the underlying socket. OTP's `ssl:getstat/1`
+/// (`lib/ssl/src/ssl.erl:3273`) delegates to `getstat/2` with
+/// `inet:stats()` as the default option list. `getstat/2` then dispatches
+/// on the `#sslsocket{}` record shape to `tls_socket:getstat/3` or
+/// `dtls_socket:getstat/3`, both of which call `inet:getstat/2` on the
+/// underlying gen_tcp socket.
+///
+/// DREAM stores TLS sockets as `Resource` terms (no `#sslsocket{}`
+/// record), so the OTP clause-based dispatch raises function_clause for
+/// every call -- which Bandit triggers on every connection close via
+/// `Elixir.ThousandIsland.Socket:getstat/1`. The function_clause then
+/// propagates up through Bandit's gen_server `terminate/2` chain and
+/// kills the connection handler, closing the socket abruptly before
+/// in-flight responses (notably WebSocket phx_reply frames) make it to
+/// the wire.
+///
+/// DREAM has no per-socket byte / packet counters at v0.5 -- and Bandit's
+/// telemetry consumes the stats but does not depend on accuracy. The
+/// shim returns `{ok, [{Stat, 0}, ...]}` for each requested stat. If
+/// `Options` is omitted (`getstat/1`), the canonical `inet:stats()` list
+/// is used.
+pub(crate) fn bif_getstat_1_inner(socket_term: Term) -> Result<Term, Exception> {
+    // Validate that the term is a resource we recognise; OTP raises
+    // function_clause on a malformed `#sslsocket{}`, but DREAM accepts
+    // any Resource and returns zero stats.
+    match &socket_term.0 {
+        Repr::Resource(_) => {}
+        _ => return Err(badarg()),
+    };
+    Ok(ok_tuple(default_stats_list()))
+}
+
+pub(crate) fn bif_getstat_2_inner(socket_term: Term, options: Term) -> Result<Term, Exception> {
+    match &socket_term.0 {
+        Repr::Resource(_) => {}
+        _ => return Err(badarg()),
+    };
+    // Walk the option list and build `[{Stat, 0}, ...]`. A non-list
+    // options arg is `badarg` (mirrors OTP's `when is_list(Options)` guard).
+    let mut entries: Vec<Term> = Vec::new();
+    let mut cur = &options;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let (head, tail) = pair.as_ref();
+                // Each option must be an atom; non-atom = badarg.
+                match &head.0 {
+                    Repr::Atom(_) => {
+                        entries.push(Term(Repr::Tuple(vec![head.clone(), Term::int(0)])));
+                    }
+                    _ => return Err(badarg()),
+                }
+                cur = tail;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+    let mut list = Term(Repr::Nil);
+    for entry in entries.into_iter().rev() {
+        list = Term(Repr::Cons(Box::new((entry, list))));
+    }
+    Ok(ok_tuple(list))
+}
+
+/// The canonical `inet:stats()` option list, materialised as a BEAM list of
+/// `{Stat, 0}` tuples for `getstat/1` callers.
+fn default_stats_list() -> Term {
+    let stats = [
+        "recv_oct",
+        "recv_cnt",
+        "recv_max",
+        "recv_avg",
+        "recv_dvi",
+        "send_oct",
+        "send_cnt",
+        "send_max",
+        "send_avg",
+        "send_pend",
+    ];
+    let mut list = Term(Repr::Nil);
+    for name in stats.iter().rev() {
+        let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static ASCII atom");
+        let pair = Term(Repr::Tuple(vec![Term::atom(atom), Term::int(0)]));
+        list = Term(Repr::Cons(Box::new((pair, list))));
+    }
+    list
+}
+
 /// Build the `{Address, Port}` 2-tuple OTP returns from `ssl:sockname/1`.
 /// `Address` is an IPv4 4-tuple or an IPv6 8-tuple of integer Terms.
 fn sockname_term(addr: SocketAddr) -> Term {
@@ -2229,6 +2326,121 @@ mod tests {
         assert_eq!(result, expected);
 
         let _ = bif_close_1_inner(socket_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:getstat -- stub byte/packet stats
+    // -----------------------------------------------------------------------
+
+    /// `ssl:getstat/1` returns the canonical `inet:stats()` set with every
+    /// counter at zero. Bandit calls this on every socket close for
+    /// telemetry; OTP's clause-based dispatch on `#sslsocket{}` raises
+    /// `function_clause` against a `Resource`-backed socket, killing the
+    /// Bandit handler mid-close before in-flight WS frames hit the wire.
+    #[test]
+    fn getstat_1_returns_default_zeroed_stats_list() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-getstat-1", &cert_pem);
+        let key_path = write_temp_pem("key-getstat-1", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let socket_t = rref_term(&listen_result);
+
+        let result = bif_getstat_1_inner(socket_t.clone()).expect("getstat must not raise");
+
+        // {ok, [{recv_oct,0},{recv_cnt,0},...,{send_pend,0}]} -- 10 entries
+        // matching `inet:stats()`.
+        let inner = rref_term(&result);
+        assert!(is_ok_atom(&match &result.0 {
+            Repr::Tuple(t) => t[0].clone(),
+            _ => panic!("expected 2-tuple"),
+        }));
+        let mut count = 0usize;
+        let mut cur = &inner;
+        let expected = [
+            "recv_oct",
+            "recv_cnt",
+            "recv_max",
+            "recv_avg",
+            "recv_dvi",
+            "send_oct",
+            "send_cnt",
+            "send_max",
+            "send_avg",
+            "send_pend",
+        ];
+        while let Repr::Cons(pair) = &cur.0 {
+            let (head, tail) = pair.as_ref();
+            let entry = match &head.0 {
+                Repr::Tuple(t) if t.len() == 2 => t,
+                _ => panic!("expected {{atom, int}} tuple, got {head:?}"),
+            };
+            let name = match &entry[0].0 {
+                Repr::Atom(a) => a.atom().as_str().to_owned(),
+                _ => panic!("expected atom key"),
+            };
+            assert_eq!(name, expected[count], "stat order must match inet:stats()");
+            let value = match &entry[1].0 {
+                Repr::Int(i) => *i,
+                _ => panic!("expected integer value"),
+            };
+            assert_eq!(value, 0, "stub stats must report zero");
+            count += 1;
+            cur = tail;
+        }
+        assert_eq!(count, expected.len(), "must report all 10 default stats");
+
+        let _ = bif_close_1_inner(socket_t);
+    }
+
+    /// `ssl:getstat/2` returns one zero entry per requested option, in the
+    /// order the caller supplied. A non-list options arg raises badarg
+    /// (mirrors OTP's `when is_list(Options)` guard).
+    #[test]
+    fn getstat_2_honours_requested_options_in_order() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-getstat-2", &cert_pem);
+        let key_path = write_temp_pem("key-getstat-2", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let socket_t = rref_term(&listen_result);
+
+        let requested = list(vec![atom_term("recv_cnt"), atom_term("send_oct")]);
+        let result = bif_getstat_2_inner(socket_t.clone(), requested)
+            .expect("getstat/2 must not raise on a known socket");
+
+        let inner = rref_term(&result);
+        let mut names: Vec<String> = Vec::new();
+        let mut cur = &inner;
+        while let Repr::Cons(pair) = &cur.0 {
+            let (head, tail) = pair.as_ref();
+            let t = match &head.0 {
+                Repr::Tuple(t) if t.len() == 2 => t,
+                _ => panic!("expected pair"),
+            };
+            let name = match &t[0].0 {
+                Repr::Atom(a) => a.atom().as_str().to_owned(),
+                _ => panic!("expected atom key"),
+            };
+            names.push(name);
+            cur = tail;
+        }
+        assert_eq!(names, vec!["recv_cnt".to_string(), "send_oct".to_string()]);
+
+        let _ = bif_close_1_inner(socket_t);
+    }
+
+    /// A non-resource socket argument raises badarg (DREAM extension over
+    /// OTP's function_clause; preserves graceful degradation on a malformed
+    /// caller without freezing the scheduler thread).
+    #[test]
+    fn getstat_1_non_resource_socket_raises_badarg() {
+        let result = bif_getstat_1_inner(int(42));
+        assert!(result.is_err(), "non-resource socket must raise");
     }
 
     // -----------------------------------------------------------------------

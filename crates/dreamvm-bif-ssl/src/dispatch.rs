@@ -15,10 +15,10 @@ use erly_symbols::Atom;
 
 use crate::tls::{
     bif_accept_1_inner, bif_accept_2_inner, bif_close_1_inner, bif_controlling_process_2_inner,
-    bif_getopts_2_inner, bif_handshake_1_inner, bif_handshake_2_inner, bif_listen_2_inner,
-    bif_negotiated_protocol_1_inner, bif_peercert_1_inner, bif_peername_1_inner, bif_recv_2_inner,
-    bif_recv_3_inner, bif_send_2_inner, bif_setopts_2_inner, bif_sockname_1_inner,
-    bif_transport_accept_1_inner,
+    bif_getopts_2_inner, bif_getstat_1_inner, bif_getstat_2_inner, bif_handshake_1_inner,
+    bif_handshake_2_inner, bif_listen_2_inner, bif_negotiated_protocol_1_inner,
+    bif_peercert_1_inner, bif_peername_1_inner, bif_recv_2_inner, bif_recv_3_inner,
+    bif_send_2_inner, bif_setopts_2_inner, bif_sockname_1_inner, bif_transport_accept_1_inner,
 };
 
 // ---------------------------------------------------------------------------
@@ -73,6 +73,9 @@ const PEERNAME_COST: u32 = 3;
 
 /// `ssl:negotiated_protocol/1` -- memory read off the resource state.
 const NEGOTIATED_PROTOCOL_COST: u32 = 3;
+
+/// `ssl:getstat/{1,2}` -- builds a stub stats list; pure term construction.
+const GETSTAT_COST: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims
@@ -161,6 +164,16 @@ fn shim_peername_1(args: &[Term]) -> Result<Term, Exception> {
 fn shim_negotiated_protocol_1(args: &[Term]) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
     bif_negotiated_protocol_1_inner(args[0].clone())
+}
+
+fn shim_getstat_1(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    bif_getstat_1_inner(args[0].clone())
+}
+
+fn shim_getstat_2(args: &[Term]) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_getstat_2_inner(args[0].clone(), args[1].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +366,26 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: NEGOTIATED_PROTOCOL_COST,
         func: shim_negotiated_protocol_1,
+    },
+    // ssl:getstat/{1,2} -- stub stats. Bandit / ThousandIsland call this
+    // during socket close for telemetry. OTP dispatches on the
+    // `#sslsocket{}` record shape, which DREAM's Resource-backed socket
+    // can never match -- the resulting function_clause kills the Bandit
+    // handler mid-close and aborts in-flight WS frames. See
+    // `tls::bif_getstat_1_inner` for the full rationale.
+    BifEntry {
+        module: "ssl",
+        function: "getstat",
+        arity: 1,
+        cost: GETSTAT_COST,
+        func: shim_getstat_1,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "getstat",
+        arity: 2,
+        cost: GETSTAT_COST,
+        func: shim_getstat_2,
     },
 ];
 
