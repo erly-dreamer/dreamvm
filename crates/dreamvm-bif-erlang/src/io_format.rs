@@ -239,6 +239,97 @@ pub fn bif_io_fwrite_3(device: Term, format: Term, args: Term) -> Result<Term, E
 }
 
 // ---------------------------------------------------------------------------
+// io:put_chars -- write IoData to a device (without format-string parsing).
+// ---------------------------------------------------------------------------
+//
+// OTP's `io:put_chars/{1,2,3}` (`lib/stdlib/src/io.erl::put_chars/_`) routes
+// through `request(Io, {put_chars, Encoding, Chars})` -- a message-passing
+// round-trip with the io_server registered as `standard_io` / `standard_error`
+// / a user-supplied pid. DREAM has no io_server at v0.5: `whereis(standard_io)`
+// and `whereis(standard_error)` both return `undefined`, so OTP's `io:request`
+// returns `{error, arguments}` and OTP raises `badarg`. The
+// `io:put_chars(standard_error, "Failed to write log message to stdout, trying
+// stderr\n")` fallback in `logger_std_h` then ALSO raises badarg, which crashes
+// the handler -- and a kernel-removed handler shuts down `logger_std_h`'s
+// `?LOGGER_TABLE` indirectly (via cascade on `logger_server`), making every
+// subsequent `logger_config:get/2` raise badarg too. The whole boot-tree
+// unwinds.
+//
+// Intercept `io:put_chars/{1,2,3}` and write directly to the host's stdout /
+// stderr. Matches the existing `io:format` shim's stance: DREAM is
+// single-tenant at v0.5, the io_server protocol is not yet wired, so the
+// shim's "write to host stdio" stands in for the round-trip.
+//
+// Trigger for a real implementation: a Phase 5+ consumer that genuinely
+// relies on `io:get_chars` / `io:get_line` / interactive io-server semantics
+// -- none on the v0.5 critical path; the headless daemon never reads from
+// standard_io and never needs an io_server reply.
+
+/// Render an IoData term (binary, charlist, or nested iolist) to bytes.
+///
+/// Mirrors `erlang:iolist_to_binary/1` -- accepts the same iolist shape and
+/// `badarg`s on any other.
+fn iodata_to_bytes(chars: &Term) -> Result<Vec<u8>, Exception> {
+    let mut buf: Vec<u8> = Vec::new();
+    match &chars.0 {
+        Repr::Binary(bytes) => buf.extend_from_slice(bytes),
+        Repr::Nil | Repr::Cons(_) => crate::stdlib::collect_iolist(chars, &mut buf)?,
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    Ok(buf)
+}
+
+/// Write IoData bytes to the chosen host stdio.
+fn put_chars_to(device: Device, chars: &Term) -> Result<Term, Exception> {
+    let bytes = iodata_to_bytes(chars)?;
+    match device {
+        Device::Stdout => {
+            let _ = std::io::stdout().write_all(&bytes);
+        }
+        Device::Stderr => {
+            let _ = std::io::stderr().write_all(&bytes);
+        }
+    }
+    Ok(atom_ok())
+}
+
+/// `io:put_chars/1` -- write IoData to standard output.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `put_chars/1 -> o_request(put_chars, [Chars])`.
+#[dreamvm_bif_macro::bif(module = "io", name = "put_chars", arity = 1, cost = 1)]
+pub fn bif_io_put_chars_1(chars: Term) -> Result<Term, Exception> {
+    put_chars_to(Device::Stdout, &chars)
+}
+
+/// `io:put_chars/2` -- write IoData to Device.
+///
+/// `standard_error` routes to stderr; all other devices route to stdout.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `put_chars/2 -> o_request(put_chars, [Io, Chars])`.
+#[dreamvm_bif_macro::bif(module = "io", name = "put_chars", arity = 2, cost = 1)]
+pub fn bif_io_put_chars_2(device: Term, chars: Term) -> Result<Term, Exception> {
+    put_chars_to(classify_device(&device), &chars)
+}
+
+/// `io:put_chars/3` -- write IoData to Device with explicit Encoding.
+///
+/// The Encoding argument (`unicode` or `latin1`) is accepted but treated as
+/// `unicode` -- DREAM's host stdio is bytewise and the iolist walker already
+/// matches OTP's byte semantics. Validates the encoding shape so a `.beam`
+/// caller passing a typo'd encoding atom still raises.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `put_chars/3 -> o_request(put_chars,
+/// [Io, Encoding, Chars])`.
+#[dreamvm_bif_macro::bif(module = "io", name = "put_chars", arity = 3, cost = 1)]
+pub fn bif_io_put_chars_3(device: Term, encoding: Term, chars: Term) -> Result<Term, Exception> {
+    match &encoding.0 {
+        Repr::Atom(a) if matches!(a.atom().as_str(), "unicode" | "latin1") => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    put_chars_to(classify_device(&device), &chars)
+}
+
+// ---------------------------------------------------------------------------
 // io:setopts / io:getopts -- io-server option BIFs (per-process storage)
 // ---------------------------------------------------------------------------
 //

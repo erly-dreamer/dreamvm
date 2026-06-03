@@ -2370,7 +2370,7 @@ pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
 /// elements may be bytes (0..=255), binaries, or nested iolists; the
 /// tail may be a binary (the `iodata` extension) or must be Nil for a
 /// strict iolist.
-fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
+pub(crate) fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cur = term;
     loop {
         match &cur.0 {

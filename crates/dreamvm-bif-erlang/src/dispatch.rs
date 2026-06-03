@@ -53,7 +53,8 @@ use crate::exc::{
 };
 use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_shim, bif_io_format_2_shim, bif_io_format_3_shim,
-    bif_io_fwrite_1_shim, bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_prim_tty_isatty_shim,
+    bif_io_fwrite_1_shim, bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_io_put_chars_1_shim,
+    bif_io_put_chars_2_shim, bif_io_put_chars_3_shim, bif_prim_tty_isatty_shim,
 };
 use crate::math_mod::{
     MATH_COST, bif_math_acos_1_shim, bif_math_acosh_1_shim, bif_math_asin_1_shim,
@@ -1083,6 +1084,27 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: IO_FORMAT_COST,
         func: bif_io_fwrite_3_shim,
+    },
+    BifEntry {
+        module: "io",
+        function: "put_chars",
+        arity: 1,
+        cost: IO_FORMAT_COST,
+        func: bif_io_put_chars_1_shim,
+    },
+    BifEntry {
+        module: "io",
+        function: "put_chars",
+        arity: 2,
+        cost: IO_FORMAT_COST,
+        func: bif_io_put_chars_2_shim,
+    },
+    BifEntry {
+        module: "io",
+        function: "put_chars",
+        arity: 3,
+        cost: IO_FORMAT_COST,
+        func: bif_io_put_chars_3_shim,
     },
     // NOTE: `io:setopts/{1,2}` and `io:getopts/{0,1}` moved to
     // `PROCESS_BIF_REGISTRY` so they can store/read per-process opts on
