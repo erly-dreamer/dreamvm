@@ -1,7 +1,50 @@
 # 0030: Blocking pool design (adapter waker + thread-per-peer)
 
-Status: Proposed
+Status: Partially implemented (Phase 1 -- waker pilot landed;
+        Phase 2 -- pool rebuild + consumer migration -- deferred
+        to the trigger in the pool scope doc)
 Date: 2026-05-24
+
+## Implementation status (post-pilot amendment)
+
+**Phase 1 (waker pilot, LANDED).** The `Adapter::Waker`
+associated type and `AdapterWaker` trait shipped to
+`erly-erldist::connection`. Five adapter impls in the
+workspace now provide a `waker()`:
+
+- `erly_erldist_blocking::DistConnection` (plaintext blocking)
+  uses `erly-erldist-blocking::waker::PipeWaker` over a POSIX
+  self-pipe; this is the canonical impl named in the ADR.
+- `erly_erldist_tls_blocking::TlsDistConnection` (TLS blocking)
+  reuses the same `PipeWaker` shape.
+- `erly_otp_harness::mock::MockAdapter` (test harness) ships a
+  `MockWaker` -- in-process state mutation, no descriptor
+  needed.
+- `erly_node_blocking::conn::PeerConn` ships a `PipeWaker`.
+- `erly_node_blocking::client_host::NodePeerHandle` ships a
+  `NodePeerHandleWaker`.
+
+The last two were not anticipated in the original ADR (which
+named three impls); the node-blocking sibling has its own
+adapter shapes for the visible-real-node topology and the
+client-host teardown path, and both legitimately implement
+`Adapter`. The ADR's "every adapter impl updates: blocking,
+TLS-blocking, mock harness" line was incomplete; the actual
+count is five.
+
+**Phase 2 (pool rebuild + consumer migration, DEFERRED).** The
+`erly-dist-pool-blocking::Pool` still ships the tick-loop API
+(`tick`, `get`, `get_or_connect`, single-threaded `fan_out`).
+The thread-per-peer worker, `with_peer`, the API rebuild
+(remove `tick`, add `with_peer` / `fan_out` / `poll_events` /
+`shutdown`), the `PeerDownReason::WorkerPanicked` variant
+addition, and the downstream consumer migration
+(`erly-cluster-fanout`, `erly-cover-blocking`, `erly-anchor`,
+possibly `erly-node-blocking`) all remain. The dist-pool scope
+doc continues to gate this on its trigger ("before promoting
+the blocking pool to `Status: ready`"). `nix` is in the
+workspace from the Phase-1 waker work; `crossbeam-channel`
+is not yet a dist-pool dep.
 
 ## Context
 
