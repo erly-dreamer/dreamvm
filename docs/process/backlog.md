@@ -403,6 +403,62 @@ a cold pickup sees them.
   by-pid op); skip works today because a dead pid in the queue
   is an OTP-faithful no-op for scheduling.
 
+- **`Pool::wake` can double-enqueue a pid.** `PriorityQueue::
+  enqueue` is `push_back` with no dedup, and `Pool::wake` only
+  checks task existence, not queue membership. Two signals
+  landing on the same Waiting process in quick succession,
+  where each path flips status Waiting->Runnable and pushes
+  to `pending_wakeups` before the drain runs, would queue the
+  pid twice. The ghost-pid skip above absorbs the symptom; the
+  proper fix is queue-membership tracking (a `HashSet<ErlPid>`
+  beside the queue, or a per-task `in_queue` bool checked by
+  `wake`). Latent today because the status flip is gated by
+  the `== Waiting` check (a single signal flips to Runnable
+  then subsequent signals see Runnable and skip the push).
+  Promote when a double-enqueue is observed.
+
+- **`Scheduler` chained `unwrap()` on module-table dispatch.**
+  `dreamvm-interp/src/lib.rs:9333` + `:9567` (approximate)
+  call `Arc::clone(ctx.module_table.as_ref().unwrap().get(
+  &mod_idx).unwrap())` on the hot dispatch path. At v0.5
+  single-scheduler this is safe (no concurrent module purge),
+  but the panic site reads as a runtime invariant when it's
+  actually a structural one. Add an explanatory expect()
+  message or hoist the dispatcher's module-table access to a
+  typed accessor so the failure mode is unambiguous.
+
+- **OTP `unlink/1` is async (Signal::Unlink + UnlinkAck);
+  DREAM is sync.** `bif_unlink` calls `table.unlink(caller,
+  target)` synchronously, removing the link from both sides
+  before returning. OTP queues a `Signal::Unlink` and waits
+  for the acknowledgement. The sync path is simpler and
+  passes every test we have today; the divergence is a latent
+  BEAM-compat note. Real-OTP code that relies on the async
+  window (e.g. testing for race conditions in supervisor
+  shutdown) would observe the difference. Open question on
+  whether this needs aligning before v1.0.
+
+- **`dreamvm-exit-to` trace only covers link-propagated
+  exits.** The session-added `DREAMVM_TRACE_EXIT_TO=name`
+  fires in `ProcessTable::exit_process` when iterating
+  `proc.links`. It does NOT cover `exit/2` (Signal::Exit
+  pushed by `bif_exit_2`) or kill signals from supervisor
+  shutdown paths. Extending to cover all signal-based exits
+  would close the diagnostic gap. Low effort; defer until
+  the next round of substrate diagnostics work.
+
+- **`BEAM_INTERP_STACK_SIZE = 32 MiB` is empirical, not
+  justified.** Five call sites (tokio runtime worker, daemon
+  scheduler thread, three test probes) reference this single
+  `dreamvm-sched::BEAM_INTERP_STACK_SIZE` constant (extracted
+  this session). 32 MiB was chosen because debug builds
+  overflow at 16 MiB on the LiveView mount path; it might be
+  too generous, or too tight for a deeper Phoenix request.
+  When apply_fun trap+resume substrate lands the constant
+  becomes deletable; until then a periodic perf-pass should
+  measure actual worst-case stack depth so the number is
+  evidence-backed.
+
 - **Inspect.Algebra / Macro.inspect_atom recursion bombs the
   debug-test stack.** Worked around in
   `phase6_endpoint_bind{,_https}.rs` by running BootExecutor

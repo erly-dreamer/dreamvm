@@ -321,7 +321,7 @@ fn phase6_3_get_root_returns_liveview_html() {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("phase6_3-bootexec".into())
-            .stack_size(32 * 1024 * 1024)
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
                 let _guard = handle.enter();
                 BootExecutor::new(&mut sched)
@@ -365,7 +365,7 @@ fn phase6_3_get_root_returns_liveview_html() {
     // overflows on the GET handler dispatch.
     let drive_handle = std::thread::Builder::new()
         .name("phase6_3-driver".into())
-        .stack_size(32 * 1024 * 1024)
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
             while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {

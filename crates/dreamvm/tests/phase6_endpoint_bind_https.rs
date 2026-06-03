@@ -325,7 +325,7 @@ fn phase6_endpoint_binds_on_https_port() {
     let outcome = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("phase6-https-bootexec".into())
-            .stack_size(32 * 1024 * 1024)
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
                 let _guard = handle.enter();
                 BootExecutor::new(&mut sched).run(&script)

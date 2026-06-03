@@ -54,6 +54,26 @@ pub use pool::Pool;
 pub use queue::Priority;
 pub use task::Task;
 
+/// Recommended stack size for any OS thread that drives `Scheduler::run_one`
+/// against a real-world Phoenix/Elixir workload.
+///
+/// The BEAM interpreter's `apply_fun` runs on the Rust stack (see backlog
+/// *BEAM-compat bugs (substantial substrate)* "`apply_fun` cannot park on
+/// closure-side receive"). User code that recurses through `apply_fun`
+/// -- notably Phoenix.Logger's metadata pipeline calling Inspect.Algebra,
+/// which itself recurses via `Inspect.impl_for/1` -> `Code.ensure_compiled/2`
+/// -> `Inspect.inspect/2` -> back through `apply_fun` for each branch --
+/// exhausts the default 2 MiB tokio worker / 8 MiB OS-default stack on the
+/// first non-trivial request.
+///
+/// 32 MiB is empirically enough for the v0.5 acceptance workload (Phoenix +
+/// LiveView mount + Plug pipeline) on debug builds. Release builds collapse
+/// frames much further; this is sized for the worst case.
+///
+/// When `apply_fun` trap+resume substrate lands, every consumer of this
+/// constant becomes deletable.
+pub const BEAM_INTERP_STACK_SIZE: usize = 32 * 1024 * 1024;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

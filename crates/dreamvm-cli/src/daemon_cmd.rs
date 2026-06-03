@@ -217,7 +217,7 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         // here so the worker thread that ends up running the scheduler
         // has the headroom. Apply_fun trap+resume is the proper fix; this
         // is the working margin until then.
-        .thread_stack_size(32 * 1024 * 1024)
+        .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
 
@@ -859,7 +859,7 @@ async fn drive_scheduler_until_signal(mut scheduler: Scheduler) {
     // substrate)*), this is the working margin.
     let drive_handle = std::thread::Builder::new()
         .name("dreamvm-scheduler".into())
-        .stack_size(32 * 1024 * 1024)
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
             while !stop_drive.load(Ordering::Relaxed) {
