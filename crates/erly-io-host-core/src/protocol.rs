@@ -8,7 +8,7 @@
 //! `kernel/src/group.erl` (receiver side).
 
 use erly_etf::Term;
-use erly_symbols::{Pid, Ref};
+use erly_symbols::{Atom, Pid, Ref};
 
 /// A decoded io_protocol request.
 ///
@@ -18,7 +18,7 @@ use erly_symbols::{Pid, Ref};
 ///
 /// # OTP references
 ///
-/// - `{put_chars, Encoding, Chars}`: `io.erl:175-179`, `group.erl:240-244`
+/// - `{put_chars, Encoding, Chars}`: `io.erl:175-179`, `group.erl:618-647`
 /// - `{get_chars, Encoding, Prompt, N}`: `io.erl:357-360`
 /// - `{requests, RequestList}`: `io.erl:1695-1731` (batch)
 /// - `{get_until, ...}`: `io.erl:1774-1790`
@@ -39,11 +39,38 @@ pub enum IoRequest {
         /// The text to write, decoded from the OTP charlist or binary.
         text: String,
     },
+    /// A `put_chars` request whose chardata or MFA render failed to decode.
+    ///
+    /// OTP replies with a specific error reason rather than the generic
+    /// `{error, request}`:
+    ///
+    /// - Chardata decode failure (`{put_chars, Enc, Chars}` where
+    ///   `unicode:characters_to_binary` would fail): OTP replies
+    ///   `{error, {put_chars, Enc, Chars}}`. `error_reason` carries the
+    ///   3-tuple `{put_chars, Enc, Chars}`.
+    ///   Reference: `group.erl:618-624`.
+    ///
+    /// - MFA render failure (`{put_chars, Enc, M, F, As}` where
+    ///   `apply(M, F, As)` or the subsequent utf8 conversion fails): OTP
+    ///   replies `{error, F}` (the function atom). `error_reason` carries the
+    ///   function atom.
+    ///   Reference: `group.erl:637` and `group.erl:646`.
+    PutCharsFailed {
+        /// The term to use as the error reason in `{error, Reason}`.
+        error_reason: Term,
+    },
     /// `{requests, [Request]}` -- a batch of io requests.
     ///
-    /// The host processes each sub-request in order and replies once to the
-    /// batch. The consumer receives one `Requests` event; individual
-    /// sub-requests are available via the `requests` field.
+    /// The host processes each sub-request individually in order; on the first
+    /// failure it stops and replies with that sub-request's error, never
+    /// attempting any subsequent sub-request. This mirrors OTP's
+    /// `putc_requests/4` short-circuit at `group.erl:669-678`.
+    ///
+    /// The `requests` field holds the decoded sub-requests. The host calls
+    /// `IoSink::handle` for each sub-request individually (not once for the
+    /// `Requests` variant itself) and stops at the first failure. Consumer
+    /// sinks therefore see individual `PutChars` / `Other` events, not a
+    /// single `Requests` event.
     Requests {
         /// The sub-requests (recursively decoded).
         requests: Vec<IoRequest>,
@@ -58,6 +85,7 @@ impl IoRequest {
     pub(crate) fn is_supported(&self) -> bool {
         match self {
             IoRequest::PutChars { .. } => true,
+            IoRequest::PutCharsFailed { .. } => false,
             IoRequest::Requests { requests } => requests.iter().all(IoRequest::is_supported),
             IoRequest::Other(_) => false,
         }
@@ -133,11 +161,16 @@ fn decode_request(term: &Term) -> IoRequest {
 
 fn decode_put_chars(els: &[Term]) -> IoRequest {
     match els.len() {
-        3 => IoRequest::PutChars {
-            encoding: Some(els[1].clone()),
-            text: match chardata_to_string(&els[2]) {
-                Some(text) => text,
-                None => return IoRequest::Other(Term::Tuple(els.to_vec())),
+        3 => match chardata_to_string(&els[2]) {
+            Some(text) => IoRequest::PutChars {
+                encoding: Some(els[1].clone()),
+                text,
+            },
+            // Chardata decode failure: OTP replies
+            // `{error, {put_chars, Enc, Chars}}`.
+            // Reference: `group.erl:618-624`.
+            None => IoRequest::PutCharsFailed {
+                error_reason: Term::Tuple(vec![els[0].clone(), els[1].clone(), els[2].clone()]),
             },
         },
         // Backward-compat 2-tuple: `{put_chars, Binary}`.
@@ -154,6 +187,26 @@ fn decode_put_chars(els: &[Term]) -> IoRequest {
             },
             None => IoRequest::Other(Term::Tuple(els.to_vec())),
         },
+        // Backward-compat 4-tuple: `{put_chars, M, F, As}`.
+        //
+        // When `net_kernel:dflag_unicode_io/1` is false for the requesting
+        // peer, OTP's `bc_req` in `io.erl:1744` strips the encoding field
+        // from a 5-tuple `{put_chars, Enc, M, F, As}`, producing
+        // `{put_chars, M, F, As}`. OTP's `group.erl:656-657` rewrites this
+        // back to `{put_chars, latin1, M, F, As}` before dispatching.
+        4 => {
+            let latin1 = Term::Atom(Atom::from_utf8(b"latin1").expect("static atom"));
+            // Synthesise the canonical 5-tuple [put_chars, latin1, M, F, As]
+            // and delegate to the shared MFA path.
+            let five = [
+                els[0].clone(),
+                latin1,
+                els[1].clone(),
+                els[2].clone(),
+                els[3].clone(),
+            ];
+            decode_put_chars_mfa(&five)
+        }
         5 => decode_put_chars_mfa(els),
         _ => IoRequest::Other(Term::Tuple(els.to_vec())),
     }
@@ -179,10 +232,17 @@ fn decode_put_chars_mfa(els: &[Term]) -> IoRequest {
         // `{put_chars, Enc, io_lib, format|fwrite, [Fmt, Args]}` -- render via
         // the full erly_io_lib control-sequence interpreter.
         "format" | "fwrite" if args.len() == 2 => match format_io_text(&args[0], &args[1]) {
+            // MFA render failure: OTP replies `{error, F}` (the function
+            // atom). Reference: `group.erl:637`.
             Some(text) => text,
-            None => return IoRequest::Other(Term::Tuple(els.to_vec())),
+            None => {
+                return IoRequest::PutCharsFailed {
+                    error_reason: Term::Atom(function.clone()),
+                };
+            }
         },
-        // `{put_chars, Enc, io_lib, write, [Term]}` -- render via io_lib:write.
+        // `{put_chars, Enc, io_lib, write, [Term]}` -- rendered via
+        // io_lib:write; io_lib:write always succeeds (no failure path).
         "write" if args.len() == 1 => erly_io_lib::write(&args[0]),
         _ => return IoRequest::Other(Term::Tuple(els.to_vec())),
     };

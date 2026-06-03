@@ -204,6 +204,7 @@ impl IoSink for SeenSink {
     fn handle(&mut self, req: &IoRequest) {
         let kind = match req {
             IoRequest::PutChars { .. } => "put_chars",
+            IoRequest::PutCharsFailed { .. } => "put_chars_failed",
             IoRequest::Requests { .. } => "requests",
             IoRequest::Other(_) => "other",
         };
@@ -352,6 +353,10 @@ async fn unsupported_nested_request_replies_error_request() {
     };
     let (from, mref, mut mailbox) = reply_mailbox(&node).await;
 
+    // Batch: [put_chars("x"), put_ansi_request (unsupported)].
+    // Host dispatches sub-requests individually and short-circuits on the
+    // first failure (group.erl:669-678). Sink sees the two individual
+    // sub-request events, NOT one `Requests` event.
     let batch = requests_batch(vec![put_chars_binary("x"), put_ansi_request()]);
     let event = io_request_msg_from(from, mref.clone(), batch);
     handle_mailbox_event(&mut io, &node, event)
@@ -359,7 +364,7 @@ async fn unsupported_nested_request_replies_error_request() {
         .expect("handle");
 
     assert_reply(&mut mailbox, &mref, error_request_term());
-    assert_eq!(seen.lock().unwrap().as_slice(), &["requests"]);
+    assert_eq!(seen.lock().unwrap().as_slice(), &["put_chars", "other"]);
 }
 
 #[tokio::test]
@@ -604,4 +609,202 @@ async fn unrecognized_io_request_req_replies_error_request() {
     assert_reply(&mut mailbox, &mref, error_request_term());
     // The sink sees the Other variant.
     assert_eq!(seen.lock().unwrap().as_slice(), &["other"]);
+}
+
+// -----------------------------------------------------------------------
+// Batch short-circuit: sub-requests dispatched individually; sink stops
+// at first error (OTP group.erl:669-678 putc_requests/4 semantics).
+// -----------------------------------------------------------------------
+
+/// Batch with three items: ok, fail, ok.
+/// After fix, sink sees the first two individually; the third is never reached.
+fn requests_three_items_ok_fail_ok() -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("requests")),
+        Term::List {
+            elements: vec![
+                put_chars_binary("first"),
+                put_ansi_request(),
+                put_chars_binary("third"),
+            ],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+#[tokio::test]
+async fn batch_short_circuits_on_first_error() {
+    let node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
+    let (from, mref, mut mailbox) = reply_mailbox(&node).await;
+
+    let event = io_request_msg_from(from, mref.clone(), requests_three_items_ok_fail_ok());
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
+
+    // Reply is the first error.
+    assert_reply(&mut mailbox, &mref, error_request_term());
+    // Sink sees the first two sub-requests individually; the third is never
+    // dispatched because the host short-circuits at the first error
+    // (group.erl:669-678 putc_requests/4 short-circuit semantics).
+    assert_eq!(seen.lock().unwrap().as_slice(), &["put_chars", "other"]);
+}
+
+// -----------------------------------------------------------------------
+// BC 4-tuple: {put_chars, M, F, As} handled as latin1 MFA
+// (io.erl:1744 bc_req + group.erl:656-657).
+// -----------------------------------------------------------------------
+
+/// 4-tuple BC MFA: `{put_chars, io_lib, format, ["~s", ["hello"]]}`.
+/// Produced by bc_req when dflag_unicode_io is false; group.erl rewrites to
+/// `{put_chars, latin1, io_lib, format, [...]}`.
+fn bc_mfa_put_chars() -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Atom(atom("io_lib")),
+        Term::Atom(atom("format")),
+        Term::List {
+            elements: vec![
+                Term::Binary(b"~s".to_vec()),
+                Term::List {
+                    elements: vec![Term::Binary(b"hello bc".to_vec())],
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+#[tokio::test]
+async fn bc_mfa_four_tuple_decoded_and_dispatched() {
+    let node = test_node();
+    let sink = CollectSink::default();
+    let texts = Arc::clone(&sink.texts);
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
+    let (from, mref, mut mailbox) = reply_mailbox(&node).await;
+
+    let event = io_request_msg_from(from, mref.clone(), bc_mfa_put_chars());
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
+
+    // 4-tuple BC MFA is handled and produces ok, not {error, request}.
+    assert_reply(&mut mailbox, &mref, ok_term());
+    assert_eq!(texts.lock().unwrap().as_slice(), &["hello bc"]);
+}
+
+// -----------------------------------------------------------------------
+// MFA failure: {put_chars, Enc, io_lib, format, [bad_args]} replies
+// {error, format} not {error, request} (group.erl:637).
+// -----------------------------------------------------------------------
+
+/// `{put_chars, unicode, io_lib, format, ["~s ~s", ["one_arg"]]}` --
+/// two format positions but one argument list; format render fails.
+fn mfa_format_bad_args() -> Term {
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Atom(atom("unicode")),
+        Term::Atom(atom("io_lib")),
+        Term::Atom(atom("format")),
+        Term::List {
+            elements: vec![
+                // Format string has two ~s positions
+                Term::Binary(b"~s ~s".to_vec()),
+                // Args list has only one element -- arity mismatch
+                Term::List {
+                    elements: vec![Term::Binary(b"only_one".to_vec())],
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+#[tokio::test]
+async fn mfa_format_failure_replies_error_function_atom() {
+    let node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
+    let (from, mref, mut mailbox) = reply_mailbox(&node).await;
+
+    let event = io_request_msg_from(from, mref.clone(), mfa_format_bad_args());
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
+
+    // OTP group.erl:637: failure replies {error, F} where F is the function
+    // atom, not the generic {error, request}.
+    let expected_reply = Term::Tuple(vec![Term::Atom(atom("error")), Term::Atom(atom("format"))]);
+    assert_reply(&mut mailbox, &mref, expected_reply);
+    assert_eq!(seen.lock().unwrap().as_slice(), &["put_chars_failed"]);
+}
+
+// -----------------------------------------------------------------------
+// Chardata failure: {put_chars, unicode, Chars} with bad chardata replies
+// {error, {put_chars, unicode, Chars}} (group.erl:618-624).
+// -----------------------------------------------------------------------
+
+/// `{put_chars, unicode, <invalid_chardata>}` -- an integer codepoint in
+/// the surrogate range (0xD800) is not a valid Unicode scalar value;
+/// char::from_u32 returns None for it.
+fn put_chars_bad_chardata() -> Term {
+    // Surrogate half 0xD800 is not a valid Unicode scalar value.
+    let bad_chars = Term::List {
+        elements: vec![Term::Integer(0xD800)],
+        tail: Box::new(Term::Nil),
+    };
+    Term::Tuple(vec![
+        Term::Atom(atom("put_chars")),
+        Term::Atom(atom("unicode")),
+        bad_chars,
+    ])
+}
+
+#[tokio::test]
+async fn chardata_failure_replies_error_put_chars_tuple() {
+    let node = test_node();
+    let sink = SeenSink::default();
+    let seen = Arc::clone(&sink.seen);
+    let mut io = {
+        let mut sub = node.substrate().await;
+        IoHost::with_substrate(&mut sub, sink).expect("host start")
+    };
+    let (from, mref, mut mailbox) = reply_mailbox(&node).await;
+
+    let event = io_request_msg_from(from, mref.clone(), put_chars_bad_chardata());
+    handle_mailbox_event(&mut io, &node, event)
+        .await
+        .expect("handle");
+
+    // OTP group.erl:618-624: chardata failure replies
+    // {error, {put_chars, unicode, Chars}} not {error, request}.
+    let bad_chars = Term::List {
+        elements: vec![Term::Integer(0xD800)],
+        tail: Box::new(Term::Nil),
+    };
+    let expected_reply = Term::Tuple(vec![
+        Term::Atom(atom("error")),
+        Term::Tuple(vec![
+            Term::Atom(atom("put_chars")),
+            Term::Atom(atom("unicode")),
+            bad_chars,
+        ]),
+    ]);
+    assert_reply(&mut mailbox, &mref, expected_reply);
+    assert_eq!(seen.lock().unwrap().as_slice(), &["put_chars_failed"]);
 }

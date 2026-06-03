@@ -52,8 +52,8 @@ consumer-supplied `IoSink` over any `NodeSubstrate`.
     -- route one event. Acts on `SubstrateEvent::Message` shaped as
     `{io_request, ...}`; silently ignores everything else.
 - `IoSink` trait -- `fn handle(&mut self, req: &IoRequest)`.
-- `IoRequest` enum -- `PutChars { encoding, text }`, `Requests { requests }`,
-  `Other(Term)`.
+- `IoRequest` enum -- `PutChars { encoding, text }`, `PutCharsFailed { error_reason }`,
+  `Requests { requests }`, `Other(Term)`.
 - `IoHostError<E>` -- `Substrate(E)`, `AlreadyRegistered`.
 
 ## Wire protocol
@@ -61,7 +61,13 @@ consumer-supplied `IoSink` over any `NodeSubstrate`.
 Inbound: `{io_request, FromPid, MRef, Request}` -- a plain `!` message.
 This is NOT a `'$gen_call'`; the tokio bridge does not need `decode_gen_call`.
 
-Outbound reply: `{io_reply, MRef, ok | {error, request}}`
+Outbound reply: `{io_reply, MRef, ok | {error, request} | {error, F} | {error, {put_chars, Enc, Chars}}}`
+
+- `{error, request}` -- unrecognized request shape (`IoRequest::Other`).
+- `{error, F}` -- MFA render failure; `F` is the function atom (e.g. `format`).
+  Reference: `group.erl:637` and `group.erl:646`.
+- `{error, {put_chars, Enc, Chars}}` -- chardata decode failure for the
+  3-element `{put_chars, Enc, Chars}` shape. Reference: `group.erl:618-624`.
 
 Reference: `stdlib/src/io.erl:1668-1671` (`execute_request`).
 
@@ -75,9 +81,17 @@ Reference: `stdlib/src/io.erl:1668-1671` (`execute_request`).
   latin1 (each byte is a codepoint), not UTF-8, matching the wire encoding OTP
   sends when `dflag_unicode_io` is false (`stdlib/src/io.erl:1786-1789`).
 - MFA form `{put_chars, Enc, io_lib, format | fwrite, [Fmt, Args]}`: rendered
-  via `erly_io_lib::format` (the full control-sequence set).
+  via `erly_io_lib::format` (the full control-sequence set). Render failure
+  produces `IoRequest::PutCharsFailed { error_reason: function_atom }`.
 - MFA form `{put_chars, Enc, io_lib, write, [Term]}`: rendered via
   `erly_io_lib::write`.
+- 4-element BC form `{put_chars, M, F, As}`: produced by `bc_req` in
+  `io.erl:1744` when `dflag_unicode_io` is false. Rewritten to
+  `{put_chars, latin1, M, F, As}` and dispatched through the MFA path.
+  Reference: `group.erl:656-657`.
+- 3-element chardata decode failure: produces
+  `IoRequest::PutCharsFailed { error_reason: {put_chars, Enc, Chars} }`.
+  Reference: `group.erl:618-624`.
 
 ## Why parameterized by mailbox type `M`, not substrate `S`
 
@@ -107,8 +121,14 @@ the pattern every mailbox-owning substrate-generic host must use; see
   2-element legacy latin1, MFA via io_lib:format / fwrite / write).
 - `IoRequest::Other(Term)` for unrecognised request shapes: preserved for sink
   observability, replied with `{error, request}`.
-- `{requests, [...]}` batch: decoded recursively; sink receives one `Requests`
-  event.
+- `{requests, [...]}` batch: decoded recursively; host dispatches each
+  sub-request to the sink individually and short-circuits on the first failure,
+  never dispatching subsequent sub-requests. Mirrors OTP's `putc_requests/4`
+  short-circuit at `group.erl:669-678`. Sinks see individual sub-request events,
+  not a single `Requests` event.
+- `IoRequest::PutCharsFailed { error_reason }`: produced on chardata decode
+  failure or MFA render failure; carries the OTP-faithful error reason for the
+  reply. Sink observes the failure variant before the host sends the reply.
 
 ## Out of scope
 
@@ -137,7 +157,11 @@ v0.1 ships:
 - **`IoHost<M, S>` and `IoHostError<E>`** public API as declared above.
 - **`IoSink` trait** and **`IoRequest` enum**.
 - **Chardata decoding** for all OTP-standard `put_chars` shapes.
-- **`{requests, [...]}` batch** decoded recursively.
+- **`{requests, [...]}` batch** decoded recursively, dispatched per-sub-request
+  with short-circuit on first error (OTP `putc_requests/4` semantics).
+- **`IoRequest::PutCharsFailed`** with OTP-faithful error reason (chardata decode
+  failure: `{put_chars, Enc, Chars}`; MFA render failure: function atom).
+- **4-tuple BC MFA** `{put_chars, M, F, As}` handled as `latin1` MFA form.
 - **`IoRequest::Other(Term)`** for unrecognised requests (replied `{error, request}`).
 - **Unit tests** covering all request shapes, deep iolists, latin1, shutdown
   and re-registration (tests live in `erly-io-host-blocking` and

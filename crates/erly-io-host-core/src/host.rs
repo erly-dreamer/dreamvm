@@ -205,8 +205,30 @@ impl<M, S: IoSink> IoHost<M, S> {
         substrate: &mut Sub,
         env: IoEnvelope,
     ) -> Result<(), SubErr<Sub>> {
-        let reply = IoReply::for_request(&env.request);
-        self.sink.handle(&env.request);
+        let reply = match &env.request {
+            // Batch: iterate sub-requests sequentially. Call sink.handle for
+            // each sub-request individually and stop at the first failure.
+            // This mirrors OTP's putc_requests/4 short-circuit at
+            // group.erl:669-678: a failure for any sub-request aborts the
+            // batch and the sink never observes subsequent sub-requests.
+            IoRequest::Requests { requests } => {
+                let mut batch_reply = IoReply::Ok;
+                for sub in requests {
+                    let sub_reply = IoReply::for_request(sub);
+                    self.sink.handle(sub);
+                    if sub_reply != IoReply::Ok {
+                        batch_reply = sub_reply;
+                        break;
+                    }
+                }
+                batch_reply
+            }
+            req => {
+                let reply = IoReply::for_request(req);
+                self.sink.handle(req);
+                reply
+            }
+        };
         self.send_io_reply(substrate, &env.from, &env.mref, reply)?;
         Ok(())
     }
@@ -245,28 +267,46 @@ impl<M, S: IoSink> IoHost<M, S> {
 // Internal reply enum
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum IoReply {
     Ok,
+    /// `{error, request}` -- unrecognized request shape.
     ErrorRequest,
+    /// `{error, Reason}` -- OTP-faithful error reason for put_chars failures:
+    /// - chardata decode failure: `{put_chars, Enc, Chars}`
+    /// - MFA render failure: function atom (e.g. `format`, `write`)
+    ErrorTerm(Term),
 }
 
 impl IoReply {
     fn for_request(request: &IoRequest) -> Self {
-        if request.is_supported() {
-            IoReply::Ok
-        } else {
-            IoReply::ErrorRequest
+        match request {
+            IoRequest::PutChars { .. } => IoReply::Ok,
+            IoRequest::PutCharsFailed { error_reason } => IoReply::ErrorTerm(error_reason.clone()),
+            IoRequest::Requests { requests } => {
+                // All-ok check: used only for top-level Requests that bypass
+                // the sequential dispatch path (should not occur at runtime --
+                // dispatch handles Requests specially -- but is used in
+                // is_supported for nested batch detection).
+                if requests.iter().all(IoRequest::is_supported) {
+                    IoReply::Ok
+                } else {
+                    IoReply::ErrorRequest
+                }
+            }
+            IoRequest::Other(_) => IoReply::ErrorRequest,
         }
     }
 
     fn into_term(self) -> Term {
+        let error_atom = || Atom::from_utf8(b"error").expect("static atom");
         match self {
             IoReply::Ok => Term::Atom(Atom::from_utf8(b"ok").expect("static atom")),
             IoReply::ErrorRequest => Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(b"error").expect("static atom")),
+                Term::Atom(error_atom()),
                 Term::Atom(Atom::from_utf8(b"request").expect("static atom")),
             ]),
+            IoReply::ErrorTerm(reason) => Term::Tuple(vec![Term::Atom(error_atom()), reason]),
         }
     }
 }
