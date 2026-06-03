@@ -383,10 +383,55 @@ impl Scheduler {
     /// so atom indices interned by either party are from the same table and
     /// compare correctly. This closes the atom-index disjoint-table bug that
     /// would arise if the two subsystems had separate tables.
+    ///
+    /// The PID generator is initialised with the canonical non-distributed
+    /// node atom `nonode@nohost`. For a distributed node, use
+    /// [`Scheduler::with_node`] to mint PIDs that carry the live node
+    /// identity (so `erlang:node/0` returns it, pid-locality dispatch
+    /// classifies local pids correctly, and the dist wire encode does not
+    /// silently rewrite every local pid).
     pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
+        Self::build(atom_table, bif_table, None)
+    }
+
+    /// Create a scheduler whose PID generator stamps `node_name` onto every
+    /// minted pid.
+    ///
+    /// Daemons with a configured node identity (`config.node = Some(...)`)
+    /// call this instead of [`Scheduler::new`] so:
+    ///
+    /// 1. `erlang:node/0` answers the live name (pg's `Node =:= node()`
+    ///    guard, `global` / `global_group` self-checks, every
+    ///    `{Mod, node()}` shape works correctly).
+    /// 2. Every minted pid carries the live node atom; `bif_send`'s
+    ///    pid-locality classification (`target.node() == local_node()`)
+    ///    routes local-spawned pids as local even though the
+    ///    `LocalNodeIdentity` rewrite on the dist wire would otherwise
+    ///    paper over the wrong stamping.
+    /// 3. `ProcessTable::local_node()` (the source of truth for `bif_send`
+    ///    and `bif_send_3` classification) is the live name, not the
+    ///    sentinel.
+    ///
+    /// Reverts to the [`Scheduler::new`] default if `node_name` is `None`.
+    pub fn with_node(atom_table: AtomTable, bif_table: BifTable, node_name: Option<&str>) -> Self {
+        Self::build(atom_table, bif_table, node_name)
+    }
+
+    fn build(atom_table: AtomTable, bif_table: BifTable, node_name: Option<&str>) -> Self {
         let atom_table = Arc::new(atom_table);
         let export_registry = Arc::new(ExportRegistry::new());
-        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut table = match node_name {
+            Some(name) => {
+                let node = name
+                    .parse::<erly_symbols::Atom>()
+                    .expect("node name is a valid atom");
+                ProcessTable::with_pid_gen(
+                    dreamvm_process::PidGenerator::new(node),
+                    Arc::clone(&atom_table),
+                )
+            }
+            None => ProcessTable::new(Arc::clone(&atom_table)),
+        };
         // Hook the registry up so `erlang:function_exported/3` answers
         // through this Scheduler's view rather than a process-wide static
         // (the prior shape leaked exports across Scheduler instances).

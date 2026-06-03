@@ -168,9 +168,27 @@ fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
                 caller.id()
             );
         }
-        Repr::Atom(_) => eprintln!("dreamvm-deliver-send atom from={}", caller.id()),
+        Repr::Atom(a) => eprintln!(
+            "dreamvm-deliver-send atom name={} from={}",
+            a.atom().as_str(),
+            caller.id()
+        ),
         Repr::Tuple(t) if t.len() == 2 => {
-            eprintln!("dreamvm-deliver-send tuple from={}", caller.id())
+            let name = match &t[0].0 {
+                Repr::Atom(a) => a.atom().as_str().to_owned(),
+                _ => "<non-atom>".to_owned(),
+            };
+            let node = match &t[1].0 {
+                Repr::Atom(a) => a.atom().as_str().to_owned(),
+                _ => "<non-atom>".to_owned(),
+            };
+            eprintln!(
+                "dreamvm-deliver-send tuple name={} node={} local={} from={}",
+                name,
+                node,
+                local_node.as_str(),
+                caller.id()
+            );
         }
         Repr::Ref(_) => eprintln!("dreamvm-deliver-send ref from={}", caller.id()),
         _ => eprintln!("dreamvm-deliver-send other from={}", caller.id()),

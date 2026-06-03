@@ -92,9 +92,9 @@ use crate::stdlib::{
     bif_list_to_atom_shim, bif_list_to_binary_shim, bif_list_to_float_1_shim,
     bif_list_to_tuple_shim, bif_make_fun_3_shim, bif_make_ref_0_shim, bif_map_get_shim,
     bif_map_size_shim, bif_max_shim, bif_min_shim, bif_monotonic_time_0_shim,
-    bif_monotonic_time_1_shim, bif_nif_error_1_shim, bif_nif_error_2_shim, bif_node_0_shim,
-    bif_node_1_shim, bif_nodes_0_shim, bif_nodes_1_shim, bif_nodes_2_shim, bif_not_shim,
-    bif_or_shim, bif_os_getenv_1_shim, bif_os_getenv_2_shim, bif_os_perf_counter_0_shim,
+    bif_monotonic_time_1_shim, bif_nif_error_1_shim, bif_nif_error_2_shim, bif_node_1_shim,
+    bif_nodes_0_shim, bif_nodes_1_shim, bif_nodes_2_shim, bif_not_shim, bif_or_shim,
+    bif_os_getenv_1_shim, bif_os_getenv_2_shim, bif_os_perf_counter_0_shim,
     bif_os_perf_counter_1_shim, bif_os_system_time_0_shim, bif_os_system_time_1_shim,
     bif_prepare_loading_shim, bif_put_2_shim, bif_raise_3_shim, bif_raise_shim, bif_size_shim,
     bif_subtract_op_shim, bif_system_flag_2_shim, bif_system_time_0_shim, bif_system_time_1_shim,
@@ -704,13 +704,8 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_node_1_shim,
     },
     // --- 0-arity erlang BIFs needed by OTP stdlib modules (G1b) ---
-    BifEntry {
-        module: "erlang",
-        function: "node",
-        arity: 0,
-        cost: STDLIB_COST,
-        func: bif_node_0_shim,
-    },
+    // erlang:node/0 lives in PROCESS_BIF_REGISTRY (process.rs); it needs
+    // the per-Scheduler ProcessTable to answer with the live node name.
     BifEntry {
         module: "erlang",
         function: "nodes",

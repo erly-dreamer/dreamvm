@@ -255,6 +255,34 @@ fn bif_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> 
 }
 
 // ---------------------------------------------------------------------------
+// erlang:node/0
+// ---------------------------------------------------------------------------
+
+/// `erlang:node/0` -- return the live node atom for the calling VM.
+///
+/// Reads the per-Scheduler ProcessTable's local node atom, which is
+/// configured at `Scheduler::with_node` time from the daemon's
+/// `config.node`. Returns `nonode@nohost` on a non-distributed VM
+/// (matching OTP), the configured name on a distributed one.
+///
+/// pg.erl's `handle_info({nodeup, Node}, _) when Node =:= node() ->`
+/// guard, `global` / `global_group`'s self-checks, and every
+/// `{Mod, node()}` registered-name shape rely on this being the live
+/// name.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `node_0` / `erts_this_node`.
+#[bif(
+    module = "erlang",
+    name = "node",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_node_0(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    Ok(Term::atom(table.local_node().clone()))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:send/2
 // ---------------------------------------------------------------------------
 
@@ -3234,6 +3262,16 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 0,
         cost: SELF_COST,
         func: bif_self_shim,
+    },
+    // erlang:node/0 reads the live local node atom from ProcessTable; was
+    // previously a plain BIF returning the hardcoded `nonode@nohost`
+    // sentinel, which broke pg/global/global_group cross-node semantics.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "node",
+        arity: 0,
+        cost: 1,
+        func: bif_node_0_shim,
     },
     ProcessBifEntry {
         module: "erlang",

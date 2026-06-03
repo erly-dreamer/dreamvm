@@ -478,31 +478,34 @@ pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, 
 // erlang:node/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:node/1` -- return the node name of a Pid, Port, or Ref.
+/// `erlang:node/1` -- return the node atom for a Pid, Port, or Reference.
 ///
-/// v0.4 stub: returns `nonode@nohost` for all inputs. Real distribution
-/// support lands at v0.5.
+/// Reads the per-term node atom directly: `Repr::Pid` /  `Repr::Port` /
+/// `Repr::Ref` all carry their origin-node atom (set at mint time by the
+/// scheduler's PidGenerator, or by the dist decode path for incoming
+/// terms). Returns `nonode@nohost` for a sentinel/default-stamped term;
+/// returns the live node name for a term minted on a distributed node;
+/// returns the peer node name for an incoming wire-decoded term.
+///
+/// Raises `badarg` for any other input shape (matches OTP).
 ///
 /// OTP source: `bif.c` `node_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "node", arity = 1, cost = 1)]
-pub fn bif_node_1(_pid_or_ref: Term) -> Result<Term, Exception> {
-    Ok(atom_nonode())
+pub fn bif_node_1(term: Term) -> Result<Term, Exception> {
+    match &term.0 {
+        Repr::Pid(p) => Ok(Term::atom(p.inner().node().clone())),
+        Repr::Port(p) => Ok(Term::atom(p.inner().node().clone())),
+        Repr::Ref(r) => Ok(Term::atom(r.inner().node().clone())),
+        _ => Err(Exception::badarg_no_interner()),
+    }
 }
 
-// ---------------------------------------------------------------------------
-// erlang:node/0 -- node name for the current (non-distributed) VM.
-// ---------------------------------------------------------------------------
-
-/// `erlang:node/0` -- return the node name of the current VM.
-///
-/// v0.4: returns `nonode@nohost` (OTP's default for non-distributed nodes).
-/// Real distribution support (v0.5) will return the configured node name.
-///
-/// OTP source: `bif.c` `node_0` / `erts_this_node`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "node", arity = 0, cost = 1)]
-pub fn bif_node_0() -> Result<Term, Exception> {
-    Ok(atom_nonode())
-}
+// erlang:node/0 lives in `process.rs` as a process-BIF so it can consult
+// the live node identity carried by the per-Scheduler ProcessTable's
+// PidGenerator. The previous plain-BIF returned the hardcoded
+// `nonode@nohost` sentinel even on a distributed daemon, which broke
+// pg.erl's `Node =:= node()` guard and every `{Mod, node()}` registered-
+// name shape that Phoenix.PubSub uses for cross-node delivery.
 
 // ---------------------------------------------------------------------------
 // erlang:nodes/{0,1,2} -- list of connected nodes.

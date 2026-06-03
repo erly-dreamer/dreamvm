@@ -370,9 +370,20 @@ fn print_banner(config: &VmConfig) {
 async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError> {
     // The scheduler is the VM substrate: it owns the ProcessTable the node
     // routes incoming dist traffic into and the ac_tab the seeders write.
-    let mut scheduler = Scheduler::new(
+    //
+    // Pass the configured node name so the PID generator stamps the live
+    // identity onto every pid. Without it, `erlang:node/0` would return the
+    // `nonode@nohost` sentinel even on a distributed daemon -- pg.erl's
+    // `Node =:= node()` guard would misfire (the second clause would still
+    // run, but `global`/`global_group` `Node =:= node()` checks would also
+    // be wrong), and `bif_send`'s pid-locality classification would mark
+    // every minted pid as remote relative to the live node atom (or, more
+    // commonly under today's shape, as local relative to the sentinel,
+    // hiding remote-routing bugs behind a silent same-node default).
+    let mut scheduler = Scheduler::with_node(
         dreamvm_atom_table::AtomTable::default(),
         dreamvm::build_bif_table(),
+        config.node.as_deref(),
     );
 
     // Seed the application-environment table at boot order (B2 consumer path):
