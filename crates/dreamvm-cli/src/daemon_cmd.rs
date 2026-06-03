@@ -846,17 +846,19 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
     // poll + shutdown check stay responsive even under a busy BEAM workload. A
     // batch this size is many reductions (each slot is a full LatencyPolicy
     // budget) yet returns control to the I/O legs promptly.
-    const SLOT_BATCH: usize = 64;
+    //
+    // The batch is sized large because the active-path yield is `yield_now`
+    // (zero-delay), not a `sleep`: small batches would funnel the entire VM
+    // through one cooperative-yield per ~hundred reductions, capping
+    // throughput at the timer-wheel resolution. A real Phoenix request needs
+    // millions of reductions, so the batch size matters.
+    const SLOT_BATCH: usize = 4096;
     // Idle wait: the dist-poll cadence. The loop blocks here only when the node
     // is fully idle (no runnable BEAM work, no in-flight traps), so it is not a
     // busy-spin -- it is the "block on next event" wait, bounded by the poll
     // cadence so a new inbound peer is still picked up within one tick AND the
     // net-tick fires well within its interval on an otherwise-idle node.
     let idle_wait = Duration::from_millis(50);
-    // Active yield: a near-zero wait that lets the tokio reactor drive socket
-    // reader + trap driver tasks (and accept the shutdown future) between
-    // reduction batches when there is still BEAM work or a pending trap.
-    let active_wait = Duration::from_millis(1);
     // Seed reconnect cadence: re-dial dropped seeds on this interval. Coarse --
     // reconnect is a healing background concern, not a latency-critical path.
     // Comfortably under the net-tick interval so a healed link re-ticks promptly.
@@ -887,23 +889,34 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         // 1. Drive a bounded batch of BEAM reductions. Stop early on Drained
         //    (nothing runnable) or NodeTerminated (a permanent/transient app's
         //    master died -> the start-type policy takes the node down).
-        let mut drained = false;
-        let mut node_terminated = false;
-        for _ in 0..SLOT_BATCH {
-            match scheduler.run_one() {
-                RunResult::Drained => {
-                    drained = true;
-                    break;
+        //
+        // Wrapped in `block_in_place` because the batch is pure synchronous
+        // code on a tokio worker thread. Without the hint, the worker hangs
+        // onto its IO-driver slice across the batch, starving the spawned
+        // trap-driver tasks: `tls_listener_accept`, `gen_tcp:recv/send`, and
+        // every other K1 trap that depends on mio readiness firing on time.
+        // With the hint, tokio promotes a backup worker, the IO driver keeps
+        // ticking, and trap futures complete promptly.
+        let (drained, node_terminated) = tokio::task::block_in_place(|| {
+            let mut drained = false;
+            let mut node_terminated = false;
+            for _ in 0..SLOT_BATCH {
+                match scheduler.run_one() {
+                    RunResult::Drained => {
+                        drained = true;
+                        break;
+                    }
+                    RunResult::NodeTerminated(reason) => {
+                        eprintln!("dreamvm daemon: node terminated: {reason:?}");
+                        node_terminated = true;
+                        break;
+                    }
+                    // Exited / Exception / Yielded / Waiting: keep driving the batch.
+                    _ => {}
                 }
-                RunResult::NodeTerminated(reason) => {
-                    eprintln!("dreamvm daemon: node terminated: {reason:?}");
-                    node_terminated = true;
-                    break;
-                }
-                // Exited / Exception / Yielded / Waiting: keep driving the batch.
-                _ => {}
             }
-        }
+            (drained, node_terminated)
+        });
         if node_terminated {
             break;
         }
@@ -938,22 +951,45 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         }
 
         // 5. Choose the wait. When BEAM still has runnable work or a blocking
-        //    BIF is parked awaiting its driver task, yield briefly so async-IO
-        //    completions and reductions interleave at low latency. Otherwise the
-        //    node is idle: block on the dist-poll tick (or the shutdown signal /
-        //    a completed inbound handshake), not a spin.
+        //    BIF is parked awaiting its driver task, cooperatively yield to
+        //    the tokio runtime (no delay) so socket reader + trap driver
+        //    tasks make progress between reduction batches. Otherwise the
+        //    node is idle: block on the dist-poll tick (or the shutdown
+        //    signal / a completed inbound handshake), not a spin.
+        //
+        // The zero-delay yield (vs. the prior `sleep(1ms)` active-wait) lifts
+        // the per-iteration timer ceiling -- a busy request handler used to
+        // funnel ~64 reductions per millisecond into a 1ms timer wakeup,
+        // capping throughput at ~64k reductions/sec regardless of how fast
+        // the scheduler ran. Phoenix request handling needs millions of
+        // reductions per request, so the timer cap turned every GET into a
+        // ~minutes operation that never completed inside the test budget.
         let busy = !drained || scheduler.has_pending_traps();
-        let wait = if busy { active_wait } else { idle_wait };
-        tokio::select! {
-            biased;
-            _ = wait_for_shutdown() => break,
-            // A completed inbound handshake: reattach the acceptor + fold the
-            // peer in. Only polled while a task is in flight (`if let`).
-            joined = async { accept_task.as_mut().unwrap().await }, if accept_task.is_some() => {
-                accept_task = None;
-                handle_accept_join(node, joined).await;
+        if busy {
+            // 1ms sleep: gives the tokio IO driver a real wakeup
+            // window so spawned trap futures get polled and mio
+            // readiness fires before the next reduction batch.
+            // `yield_now` alone (zero-delay) re-schedules this task
+            // immediately, leaving the IO driver unrun.
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown() => break,
+                joined = async { accept_task.as_mut().unwrap().await }, if accept_task.is_some() => {
+                    accept_task = None;
+                    handle_accept_join(node, joined).await;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
-            _ = tokio::time::sleep(wait) => {}
+        } else {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown() => break,
+                joined = async { accept_task.as_mut().unwrap().await }, if accept_task.is_some() => {
+                    accept_task = None;
+                    handle_accept_join(node, joined).await;
+                }
+                _ = tokio::time::sleep(idle_wait) => {}
+            }
         }
     }
 

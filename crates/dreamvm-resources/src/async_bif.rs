@@ -175,8 +175,29 @@ pub fn current_pid() -> Option<Pid> {
 /// replacement indicates a stale entry from a prior, abandoned trap and dropping
 /// it is the safe choice).
 pub fn arm(owner: Pid, rx: Receiver<TrapResult>) {
+    if trap_trace_enabled() {
+        eprintln!("dreamvm-trap-arm owner={owner:?}");
+    }
     let mut reg = registry().lock().expect("async-bif registry poisoned");
     reg.pending.insert(owner, PendingTrap { rx });
+}
+
+/// Env-gated trap-substrate instrumentation toggle.
+///
+/// Returns `true` when `DREAMVM_TRACE_TRAPS=1` is set in the
+/// process environment. Tracing emits per-arm and per-drain
+/// diagnostic lines on stderr so an iter loop can see whether a
+/// trap-parked process is alive, completed, or stuck. Off by
+/// default; zero-cost when off.
+///
+/// Sibling to `dreamvm-interp::dispatch_trace::trace_enabled`
+/// (`DREAMVM_TRACE_DISPATCH`). Distinct env var so trap
+/// telemetry can be tuned independently of the per-call dispatch
+/// stream, which is far higher-volume.
+pub fn trap_trace_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DREAMVM_TRACE_TRAPS").is_ok())
 }
 
 /// Drain every trap whose driver task has completed, returning the resumable
@@ -191,13 +212,21 @@ pub fn arm(owner: Pid, rx: Receiver<TrapResult>) {
 pub fn drain() -> Vec<CompletedTrap> {
     use std::sync::mpsc::TryRecvError;
 
+    let trace = trap_trace_enabled();
     let mut out = Vec::new();
     let mut reg = registry().lock().expect("async-bif registry poisoned");
     let mut done: Vec<Pid> = Vec::new();
 
+    if trace && !reg.pending.is_empty() {
+        eprintln!("dreamvm-trap-drain pending={}", reg.pending.len());
+    }
+
     for (owner, trap) in reg.pending.iter() {
         match trap.rx.try_recv() {
             Ok(result) => {
+                if trace {
+                    eprintln!("dreamvm-trap-drain owner={owner:?} -> ok");
+                }
                 out.push(CompletedTrap {
                     owner: owner.clone(),
                     result,

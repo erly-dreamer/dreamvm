@@ -60,12 +60,16 @@ where
             // In a scheduler slot: trap. Spawn the driver task, arm the channel,
             // flag the park.
             let (tx, rx) = std::sync::mpsc::channel();
+            let owner_for_trace = owner.clone();
             handle.spawn(async move {
                 let result = fut.await;
-                // The receiver may already be gone (the process exited and the
-                // scheduler cancelled the trap); dropping the result then is
-                // harmless.
-                let _ = tx.send(result);
+                let send_result = tx.send(result);
+                if async_bif::trap_trace_enabled() {
+                    eprintln!(
+                        "dreamvm-trap-future owner={owner_for_trace:?} send_ok={}",
+                        send_result.is_ok()
+                    );
+                }
             });
             async_bif::arm(owner, rx);
             async_bif::set_pending_trap();
