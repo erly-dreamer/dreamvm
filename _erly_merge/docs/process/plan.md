@@ -66,63 +66,43 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Audit-followup wave: design issues + cross-cutting sweeps from
-the audit-round close (2026-06-03).** Eight commits on the
-`audit-followup` branch addressed every concrete follow-up the
-PM surfaced from the prior wave's discoveries:
+**Audit-followup wave #2 -- `erly-rpc` Cancelled-tombstone leak
+removal + ADR 0004 pub-type-alias amendment + downstream doc
+scrub.** Three commits on `audit-followup-2`:
 
-- **`NodeDownReason::SendNetTickFailed` typed-source widening**
-  (the deferred F-0002 from `dist-pool-blocking`). The variant
-  now carries `source: Arc<dyn Error + Send + Sync + 'static>`,
-  matching OTP's `{send_net_tick_failed, Error}` 2-tuple wire
-  shape; `Copy` dropped from `NodeDownReason` and
-  `PeerDownReason`; manual `PartialEq`/`Eq`/`Hash` on variant
-  discriminant so downstream consumers (`SessionError` etc.)
-  still compile. ~30 sites updated across 14 crates. The
-  previously-documented "next poll Err carries the typed cause"
-  path was broken (the first call dropped the source via
-  `Ok(events)`); the new design surfaces the typed cause at
-  event-emission time -- no out-of-band stash.
+- **`erly-rpc::PendingEntry::Cancelled` variant removed.** Every
+  `cancel()` previously left a tombstone in `self.pending`
+  (~40 bytes per cancelled call) with no reaper but
+  `on_disconnect`; a long-running consumer with frequent
+  timeouts grew memory unboundedly. The defensive `None` arms
+  in the resolver functions (`resolve_if_not_cancelled`,
+  `handle_monitor_exit`, etc.) had always been safe -- the
+  tombstone was belt-and-suspenders, not load-bearing.
+  `cancel()` now cleans the alias / spawn index entries and
+  removes the pending entry; late replies short-circuit via
+  index-miss. Two new regression tests assert
+  `_test_pending_count() == 0` after N cancels. ~170 lines
+  in `state.rs`, +132 −68 in `rpc_unit.rs`.
 
-- **`erly-erpc-host-tokio` reply-channel back-pressure.**
-  Switched from `mpsc::unbounded_channel` (latent unbounded
-  growth) to `mpsc::channel(DEFAULT_REPLY_CHANNEL_CAPACITY)`
-  with `send().await`, matching the blocking sibling's
-  `crossbeam::bounded(1024)` natural back-pressure. Capacity
-  configurable via `build_with_reply_channel_capacity`.
+- **ADR 0004 amended** to spell out that the identity-type
+  discipline extends to `pub type` aliases for shared closure
+  types (the `DynamicNameAssigner` consolidation worked
+  example).
 
-- **`erly-supervisor-host-core::apply_start_outcome` Temporary
-  branch deleted.** The branch was conservative defense against
-  an OTP-impossible state (temporary children never enter
-  `pending_starts`); replaced with `debug_assert!` so a future
-  invariant violation surfaces loudly rather than silently
-  retaining a temp spec. The fresh-eyes review's misnamed-test
-  finding stands: the test now honestly covers Transient only,
-  and the branch the misnamed-name claimed to cover is gone.
+- **Four downstream doc-string scrubs** caught by fresh-eyes
+  review on the rpc refactor: `erly-anchor::AnchorError::Timeout`
+  / `drive_pending` / a test doc, plus a `erly-rpc-blocking`
+  test comment that attributed `Status::Unknown` from a
+  second cancel to "hitting the tombstone arm" (correct
+  observable result, wrong causal explanation post-refactor).
 
-- **`erly-erldist-{tokio,tls-tokio}` `DynamicNameAssigner`
-  consolidation.** The TLS-tokio adapter had a local copy of the
-  closure type alias because the tokio crate's `lib.rs` didn't
-  re-export it. Now `pub use`'d through the single canonical
-  location -- ADR 0004 identity-type discipline extends to
-  `pub type` aliases.
-
-- **`Status::Pending` semantic-meaning sweep across the
-  RPC-using fleet.** All 8 sites verified CORRECT against the
-  `erly-anchor` F-0003 lying-Pending shape -- every drive loop
-  has a pre-`rpc.poll` cancel path that returns before Pending
-  could lie. Sweep also surfaced one **incidental** resource
-  leak: `erly-anchor::drive_install_pending`'s two caller-side
-  deadline returns did not call `rpc.cancel(pending_id)`,
-  leaking the Rpc entry. Fixed.
-
-- **Scope-doc-vs-code coherence sweep (two passes, 9 drifts
-  fixed).** A periodic-audit axis-1 sweep across all 144 scope
-  docs found 9 enum-shape / DoD / behaviour-guarantee
-  divergences. ~40% were direct consequences of the just-landed
-  audit fixes (the implementing agents widened variants without
-  syncing the scope-doc enum tables); the remainder were older
-  drift. All fixed in doc-only commits.
+**Prior chunk -- audit-followup wave #1 (2026-06-03).**
+SendNetTickFailed typed-source widening (~30 sites, 14 crates,
+dropped Copy); erpc-host-tokio bounded reply channel;
+supervisor-host Temporary branch deletion; DynamicNameAssigner
+consolidation; Status::Pending sweep (all CORRECT + incidental
+drive_install_pending leak fixed); two-pass scope-doc-vs-code
+coherence sweep (9 drifts fixed). Detail in git log.
 
 **Prior chunk -- external-auditor round (2026-05-29 ..
 2026-06-03) closed.** All 34 findings files triaged across ~26
@@ -141,29 +121,40 @@ discoveries surfaced.
 
 ## Recent discoveries
 
-Routed from the audit-followup wave:
+Routed from audit-followup waves:
 
-- **Scope-doc-table updates aren't reflexive for audit fixes.** Of
-  the 9 scope-doc-vs-code drifts surfaced by the periodic-audit
-  sweep, ~40% were from the very audit fixes that landed in the
-  prior round: agents widening variants ship the code change but
-  don't sync the scope-doc enum block. Audit-fix briefs should
-  include a "if you widen a variant, update the scope-doc enum
-  block" line; `check-scope-docs` xtask catches error-table drift
-  but not other-enum drift. Worth either teaching the gate or
-  adding the line to the brief template.
+- **"Defensive tombstone" patterns often aren't load-bearing.**
+  `erly-rpc`'s `Cancelled` tombstone was kept "to prevent late
+  replies from resurrecting cancelled entries," but every
+  resolver function ALREADY had a defensive `None` arm that
+  safely dropped late replies without resurrection -- the
+  tombstone was belt-and-suspenders, accumulating ~40 bytes per
+  cancelled call indefinitely. Pattern to watch elsewhere:
+  defensive "stays around to catch X" state that adds memory
+  cost AND duplicates a safety arm that already covers the
+  case. The leak class isn't catastrophic but compounds over
+  long-running consumers.
 
 - **Documented design intent can hide a broken implementation.**
   The `NodeDownReason` doc said "typed cause rides on the next
-  poll Err" -- accurate-looking, plausible, and false. The first
-  `signal_closed_or_err` call returned `Ok(events)` and dropped
-  the typed source; subsequent calls (which never came in normal
-  flow) would have returned Err with the source. The fix
-  surfaces the typed cause at event-emission time, eliminating
-  the need for the "call again" dance. Lesson: when a doc
-  promises a typed source via a "follow-up call" pattern, verify
-  the follow-up actually happens; consider whether the doc is
-  documenting the desired design or the actual implementation.
+  poll Err" -- accurate-looking, plausible, and false. The
+  first `signal_closed_or_err` call returned `Ok(events)` and
+  dropped the typed source. Wave #1's fix surfaces the typed
+  cause at event-emission time, eliminating the "call again"
+  dance. Lesson: when a doc promises a typed source via a
+  "follow-up call" pattern, verify the follow-up actually
+  happens; consider whether the doc documents the desired
+  design or the actual implementation.
+
+- **Scope-doc-table updates aren't reflexive for audit fixes.**
+  ~40% of the wave #1 scope-doc-vs-code drift sweep was from
+  the very audit fixes that landed the round before: agents
+  widening variants ship the code change but don't sync the
+  scope-doc enum block. `check-scope-docs` xtask catches error-
+  table drift but not other-enum drift. Audit-fix briefs should
+  include "if you widen a variant, update the scope-doc enum
+  block"; worth either teaching the gate or making the brief
+  rule explicit.
 
 Routed from the audit-round close (still relevant):
 
