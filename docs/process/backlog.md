@@ -437,27 +437,43 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **Phoenix-layer broadcast wedge -- the 3 remaining G1b tests
-  panic on n1 WS read frame timeout.** The pg-mesh substrate
-  is fully converged (verified: 36k+ remote-pid sends from pg
-  per test run, with the discover/sync round-trip observed
-  end-to-end). Extended-deadline experiment: 120s overall
-  budget + 60s per read_frame still panics on the first
-  `read_frame` returning `Err(timeout)` after 60s of no frame
-  activity at all. So the wedge is NOT "broadcast slow" --
-  n1's WS connection is silent for 60+ seconds, including for
-  pings/keepalives. Strong evidence the WS connection itself
-  has died or n1's bandit handler / WebSocket transport
-  process is wedged or crashed. Open hypotheses: (a) the
-  Inspect.Reference ArgumentError cascade crashes the LV
-  process (cascading through the channel transport, taking
-  the WS down); (b) the WS process is alive but blocked on
-  something pg-storm-related (the 36k sends per node might
-  starve the WS write loop); (c) the WS connection was
-  closed by an upstream supervisor restart we don't see in
-  the trace. Next probe: instrument n1's WS-write path -- if
-  no writes happen for 60s but WS is alive, it's a Phoenix
-  layer wedge; if WS is closed, find the close source.
+- **Phoenix-layer broadcast wedge -- precisely localised to a
+  pg `handle_sync` substrate gap on the receiver side.** Earlier
+  framings (WS-dead, LV-crashed, pg-storm-starvation) ruled out
+  by the `DREAMVM_TRACE_PG_PAYLOAD` agent investigation:
+  - n2 ships sync casts to n1 and n3 carrying its own LOCAL
+    PG2Worker pid (6 sync outbounds verified across 3-node mesh).
+  - Each peer's `SEND_SENDER` arm receives the sync payload
+    intact (6 inbounds verified, contents match outbounds).
+  - Receiver's `handle_cast({sync, Peer, Groups}, _)` should
+    run `handle_sync` -> `sync_groups` -> `join_remote_update_
+    ets` -> `ets:insert(Scope, {Group, [Pid | All], Local})`.
+    **The ETS insert NEVER fires on the receive side.** Local
+    pg ETS tables hold only the local PG2Worker on every node;
+    `PG2.broadcast`'s `for pid <- pids, node(pid) != node()`
+    returns empty; no cross-node `{:forward_to_local, ...}`
+    send ever reaches the remote PG2Worker. The 36k+ remote-pid
+    sends are cluster pg discover / sync / monitor chatter, not
+    broadcasts.
+
+  Three hypotheses (each a single-chunk fix):
+  - (a) `gen_server` cast-dispatch fails to pattern-match
+    `handle_cast({sync, Peer, Groups}, _)` for cross-node Pid
+    keys -- could be a subtle Pid-equality / `is_pid` predicate
+    gap when the Pid carries a non-local node atom.
+  - (b) `notify_group` raises inside `join_remote_update_ets`
+    and the failure silently crashes the receiver scope
+    process (no crash log surfaces).
+  - (c) the `ets:lookup` at the start of `join_remote_update_
+    ets` fails for a substrate-side reason (table type, key
+    shape, atom-interner mismatch on the Group key).
+
+  Next probe path: trace `ets:lookup` on the `Phoenix.PubSub`
+  table paired with the existing `ets:insert` trace; or patch
+  `pg.beam` (`~/.local/share/mise/installs/erlang/28.3/lib/
+  kernel-10.5/`) with a `?LOG_NOTICE` at `join_remote_update_
+  ets` entry to confirm whether the function is reached. See
+  task #37.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon

@@ -144,44 +144,53 @@ nodes. Trace shows 36k+ remote-pid sends from pg per test run
 (versus 0 before the fix), confirming the mesh is alive.
 
 `just acceptance` remains 8 passed / 3 ignored. The 3 cross-node
-G1b tests still time out on `n1 WS read frame failed` -- but the
-shape is now different: pg's mesh has converged, but
-**Phoenix.PubSub's actual broadcast path
-(`{:bump, 1}` from n2 -> n1's LV) is not reaching the subscriber's
-WS frame within the test budget**. Either the LV-side
-`handle_info({:bump, 1}, socket)` doesn't fire, or it does and
-the resulting `diff` frame is starved by pg-mesh storming
-(35k+ messages observed in a 48s window points at a
-heartbeat / sync loop that consumes scheduler slots).
+G1b tests time out on `n1 WS read frame failed`. The blocker is
+**precisely localised** by the `DREAMVM_TRACE_PG_PAYLOAD` agent
+investigation: pg sync casts ship the LOCAL PG2Worker pid n2 ->
+n1 / n3 (6 outbound + 6 inbound observed across the 3-node mesh,
+contents verified by the payload trace). The receiver `handle_
+cast({sync, Peer, Groups}, _)` -> `handle_sync` -> `sync_groups`
+-> `join_remote_update_ets` -> `ets:insert(Scope, {Group,
+[Pid | All], Local})` is the OTP path. **The ETS insert NEVER
+runs on the receive side.** Pg's local ETS table on every node
+holds only the local PG2Worker, so `PG2.broadcast`'s `for pid
+<- pids, node(pid) != node()` filter returns empty and no cross-
+node `{:forward_to_local, ...}` send ever fires. The 36k+
+remote-pid sends are the cluster's pg discover / sync / monitor
+chatter, NOT broadcasts.
+
+Three hypotheses to verify next (each is a single-chunk fix):
+(a) `gen_server` cast-dispatch fails to pattern-match
+`handle_cast({sync, Peer, Groups}, _)` for cross-node Pid keys;
+(b) `notify_group` raises inside `join_remote_update_ets` and
+the failure silently crashes the receiver scope process;
+(c) the `ets:lookup` at the start of `join_remote_update_ets`
+fails for some substrate reason (table type, key shape).
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
 `#[ignore]` to passing under `just acceptance`. 1/4 done; 3/4
-gated on closing the Phoenix-layer broadcast wedge above.
+gated on the pg `handle_sync` substrate gap above.
 
 ## Up next
 
-**Trace the broadcast path under load.** The mesh converges but
-the broadcast doesn't reach the LV WS subscriber within 30s.
-Investigation shape:
+**Isolate the pg `handle_sync` substrate gap (task #37).** Next
+probe path:
 
-1. **Confirm n1's LV process receives `{:bump, 1}` at all.**
-   Add a focused trace at `Process::mailbox.push` for a specific
-   registered name (or arg) to see if the message lands in n1's
-   LV mailbox. If yes, the wedge is the LV->WS push leg; if no,
-   the broadcast (PG2.broadcast -> remote PG2Worker
-   `{:forward_to_local, ...}` -> local subscriber send) is
-   silently breaking.
-2. **Characterise the 36k pg-send storm.** What's the message
-   shape? If it's Phoenix.Tracker.Shard heartbeats, that's
-   expected baseline and the storm is benign. If it's a
-   discover<->sync ping-pong, pg's Remote map is failing to
-   converge (race in the `case maps:is_key(Peer, Remote)`
-   guard?). The per-second send rate from one pg should be
-   bounded.
-3. **Increase the test WS budget** as a smoke test: if the diff
-   eventually arrives at 60s/90s, the wedge is starvation and
-   the fix is fairness / dist-queue draining; if it never
-   arrives, the broadcast itself is broken.
+1. **Trace `ets:lookup` calls** on the Phoenix.PubSub table
+   paired with the existing `ets:insert` trace. If `join_remote_
+   update_ets` runs, both fire; if it never runs, neither fires.
+2. **Patch the on-disk `pg.beam`** (under
+   `~/.local/share/mise/installs/erlang/28.3/lib/kernel-10.5/`)
+   to add a `?LOG_NOTICE` at `join_remote_update_ets` entry.
+   That definitively answers "is the function ever reached" --
+   if no, hypothesis (a) wins; if yes, follow the body to find
+   where it derails.
+3. **Re-add the `DREAMVM_TRACE_PG_PAYLOAD` helper** the agent
+   prototyped (was reverted at end of investigation). The
+   helper trace_pg_payload(msg, kind, target_label, target_id)
+   in `dreamvm-distribution::router` (and the mirror
+   `trace_pg_payload_outbound` in `dreamvm-distribution::
+   client`) is durable diagnostic infra worth landing.
 
 **Cross-cutting backlog items not gated on the broadcast wedge:**
 
