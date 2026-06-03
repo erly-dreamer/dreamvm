@@ -283,6 +283,18 @@ parser does not range-check them.
   spellings are pinned to `erl_msacc.h` via the exhaustive
   mapping test, so the fidelity risk is covered. *Unblock
   trigger:* a custom-OTP fixture-generation path.
+- **`ERTS_MSACC_STATE_COUNTERS` differential oracle.** When OTP is
+  compiled with `ERTS_MSACC_STATE_COUNTERS` defined
+  (`erl_msacc.c:190-194`), each Data counter becomes a
+  `{PerfCount, StateCount}` 2-tuple and each Stats counter gains a
+  `cnt` key (`msacc.erl:427-434`).  The parser handles both shapes
+  (producing `MsaccCounter::MicrosecondsWithCount` and
+  `MsaccCounter::PercentWithCount`), validated via constructed-input
+  unit tests.  *Engineering reason:* a differential oracle fixture
+  requires a custom OTP build (separate from the
+  `ERTS_ENABLE_MSACC=2` gate); same unblock trigger: a
+  custom-OTP fixture-generation path that can target both compile
+  flags together.
 
 ## Definition of done for v0.1
 

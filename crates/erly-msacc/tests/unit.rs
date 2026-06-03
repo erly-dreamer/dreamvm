@@ -370,6 +370,112 @@ fn improper_top_list_rejected() {
     assert!(matches!(err, MsaccError::InvalidShape { .. }));
 }
 
+// --- Failing tests (to be made passing by the fixes) ---
+
+// Fix: ERTS_MSACC_STATE_COUNTERS builds emit {PerfCount, StateCount} 2-tuples
+// for each counter in a Data map (erl_msacc.c:188-195).  The OTP stdlib
+// handles both shapes in msacc.erl:308-312.  decode_data_counter must accept
+// this 2-tuple and produce MsaccCounter::MicrosecondsWithCount.
+#[test]
+fn data_counter_perf_counter_tuple_decodes() {
+    // {12345, 67} -- microseconds and state-transition count.
+    let tuple_term = Term::Tuple(vec![Term::Integer(12345), Term::Integer(67)]);
+    let counter_pairs = vec![(Term::Atom(atom("emulator")), tuple_term)];
+    let term = proper_list(vec![map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
+        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
+        (Term::Atom(atom("id")), Term::Integer(0)),
+        (Term::Atom(atom("counters")), Term::Map(counter_pairs)),
+    ])]);
+    let data = erly_msacc::parse_term(term).unwrap();
+    let t = &data.threads()[0];
+    match &t.counters[0].1 {
+        MsaccCounter::MicrosecondsWithCount { us, count } => {
+            assert_eq!(*us, 12345, "microseconds mismatch");
+            assert_eq!(*count, 67, "state-transition count mismatch");
+        }
+        other => panic!("expected MicrosecondsWithCount, got {other:?}"),
+    }
+}
+
+// Fix: ERTS_MSACC_STATE_COUNTERS adds a `cnt` key to each stats counter map
+// (msacc.erl:427-434).  decode_stats_counter must accept `cnt` and produce
+// MsaccCounter::PercentWithCount.
+#[test]
+fn stats_counter_cnt_key_decodes() {
+    let counter_map = map(vec![
+        (
+            Term::Atom(atom("thread")),
+            Term::Float(EtfFloat::try_from(50.0).unwrap()),
+        ),
+        (
+            Term::Atom(atom("system")),
+            Term::Float(EtfFloat::try_from(25.0).unwrap()),
+        ),
+        (Term::Atom(atom("cnt")), Term::Integer(42)),
+    ]);
+    let counter_pairs = vec![(Term::Atom(atom("emulator")), counter_map)];
+    let term = proper_list(vec![map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_stats"))),
+        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
+        (Term::Atom(atom("id")), Term::Integer(0)),
+        (
+            Term::Atom(atom("system")),
+            Term::Float(EtfFloat::try_from(25.0).unwrap()),
+        ),
+        (Term::Atom(atom("counters")), Term::Map(counter_pairs)),
+    ])]);
+    let data = erly_msacc::parse_term(term).unwrap();
+    let t = &data.threads()[0];
+    match &t.counters[0].1 {
+        MsaccCounter::PercentWithCount {
+            thread,
+            system,
+            count,
+        } => {
+            assert_eq!(*thread, 50.0, "thread percent mismatch");
+            assert_eq!(*system, 25.0, "system percent mismatch");
+            assert_eq!(*count, 42, "cnt mismatch");
+        }
+        other => panic!("expected PercentWithCount, got {other:?}"),
+    }
+}
+
+// A genuinely unknown key in a stats counter map must still surface as a
+// typed error rather than being silently dropped.
+#[test]
+fn stats_counter_unknown_key_returns_error() {
+    let counter_map = map(vec![
+        (
+            Term::Atom(atom("thread")),
+            Term::Float(EtfFloat::try_from(50.0).unwrap()),
+        ),
+        (
+            Term::Atom(atom("system")),
+            Term::Float(EtfFloat::try_from(25.0).unwrap()),
+        ),
+        (Term::Atom(atom("future_key_xyz")), Term::Integer(99)),
+    ]);
+    let counter_pairs = vec![(Term::Atom(atom("emulator")), counter_map)];
+    let term = proper_list(vec![map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_stats"))),
+        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
+        (Term::Atom(atom("id")), Term::Integer(0)),
+        (
+            Term::Atom(atom("system")),
+            Term::Float(EtfFloat::try_from(25.0).unwrap()),
+        ),
+        (Term::Atom(atom("counters")), Term::Map(counter_pairs)),
+    ])]);
+    let err = erly_msacc::parse_term(term).unwrap_err();
+    match err {
+        MsaccError::InvalidShape { ref detail } => {
+            assert!(detail.contains("future_key_xyz"), "detail: {detail}");
+        }
+        other => panic!("expected InvalidShape, got {other:?}"),
+    }
+}
+
 mod prop {
     use proptest::prelude::*;
 

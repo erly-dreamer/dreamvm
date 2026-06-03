@@ -136,13 +136,33 @@ pub enum MsaccState {
 
 /// One counter cell. The variant carried matches the surrounding
 /// [`MsaccData::kind`].
+///
+/// The `WithCount` variants appear only when OTP is compiled with
+/// `ERTS_MSACC_STATE_COUNTERS` defined (`erl_msacc.c:190-194`). Standard
+/// `ERTS_ENABLE_MSACC=1` builds emit `Microseconds` / `Percent`; the
+/// `mise.toml`-pinned toolchain uses the standard build. The `WithCount`
+/// variants are decoded from constructed-input tests because they require
+/// a custom OTP build (see the "Deferred" section in the scope doc).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccCounter {
     /// Raw microseconds-since-reset for the state, from
-    /// `erlang:statistics(microstate_accounting)`.
+    /// `erlang:statistics(microstate_accounting)`. Standard build shape.
     Microseconds(u64),
-    /// `(thread_percent, system_percent)` from `msacc:stats/2`.
+    /// Raw microseconds plus a state-transition count, from
+    /// `erlang:statistics(microstate_accounting)` on an OTP build with
+    /// `ERTS_MSACC_STATE_COUNTERS` defined. The ERTS C layer emits a
+    /// `{PerfCount, StateCount}` 2-tuple (`erl_msacc.c:191-194`);
+    /// `msacc:stats/0` converts `PerfCount` to microseconds before wrapping
+    /// (`msacc.erl:308-312`).
+    MicrosecondsWithCount {
+        /// Microseconds-since-reset for the state.
+        us: u64,
+        /// State-transition count for the state.
+        count: u64,
+    },
+    /// `(thread_percent, system_percent)` from `msacc:stats/2`. Standard
+    /// build shape.
     Percent {
         /// Percent of the thread's accounted time spent in the
         /// state.
@@ -150,5 +170,18 @@ pub enum MsaccCounter {
         /// Percent of the entire system's accounted time spent in
         /// the state on this thread.
         system: f64,
+    },
+    /// `(thread_percent, system_percent, state_transition_count)` from
+    /// `msacc:stats/2` on an OTP build with `ERTS_MSACC_STATE_COUNTERS`
+    /// defined. `msacc.erl:427-434` adds a `cnt` key to the stats counter
+    /// map when the raw counter carried a `{Val, C}` tuple.
+    PercentWithCount {
+        /// Percent of the thread's accounted time spent in the state.
+        thread: f64,
+        /// Percent of the entire system's accounted time spent in
+        /// the state on this thread.
+        system: f64,
+        /// State-transition count for the state.
+        count: u64,
     },
 }

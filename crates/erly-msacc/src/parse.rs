@@ -224,11 +224,35 @@ fn decode_state(atom: Atom) -> Result<MsaccState, MsaccError> {
 }
 
 fn decode_data_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
-    let n = term_to_u64(&term).ok_or_else(|| MsaccError::InvalidInteger {
-        field: "counter.us",
-        detail: format!("not a non-negative integer: {term:?}"),
-    })?;
-    Ok(MsaccCounter::Microseconds(n))
+    // Standard build: bare integer (microseconds-since-reset).
+    // ERTS_MSACC_STATE_COUNTERS build: {PerfCount, StateCount} 2-tuple
+    // (erl_msacc.c:191-194; OTP converts PerfCount to us at msacc.erl:308-312).
+    match term {
+        Term::Tuple(ref elems) if elems.len() == 2 => {
+            let us = term_to_u64(&elems[0]).ok_or_else(|| MsaccError::InvalidInteger {
+                field: "counter.us",
+                detail: format!(
+                    "perf_counter tuple: first element not a non-negative integer: {:?}",
+                    elems[0]
+                ),
+            })?;
+            let count = term_to_u64(&elems[1]).ok_or_else(|| MsaccError::InvalidInteger {
+                field: "counter.count",
+                detail: format!(
+                    "perf_counter tuple: second element not a non-negative integer: {:?}",
+                    elems[1]
+                ),
+            })?;
+            Ok(MsaccCounter::MicrosecondsWithCount { us, count })
+        }
+        ref bare => {
+            let n = term_to_u64(bare).ok_or_else(|| MsaccError::InvalidInteger {
+                field: "counter.us",
+                detail: format!("not a non-negative integer: {bare:?}"),
+            })?;
+            Ok(MsaccCounter::Microseconds(n))
+        }
+    }
 }
 
 fn decode_stats_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
@@ -243,6 +267,9 @@ fn decode_stats_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
 
     let mut thread: Option<f64> = None;
     let mut system: Option<f64> = None;
+    // `cnt` is a state-transition count emitted when OTP is compiled with
+    // ERTS_MSACC_STATE_COUNTERS (msacc.erl:427-434).  Standard builds omit it.
+    let mut cnt: Option<u64> = None;
     for (k, v) in pairs {
         let Term::Atom(key_atom) = k else {
             return Err(MsaccError::InvalidShape {
@@ -252,8 +279,16 @@ fn decode_stats_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
         match key_atom.as_str() {
             "thread" => thread = Some(decode_float(&v, "counter.thread")?),
             "system" => system = Some(decode_float(&v, "counter.system")?),
-            _ => {
-                // Forward-compat: ignore unknown keys.
+            "cnt" => {
+                cnt = Some(term_to_u64(&v).ok_or_else(|| MsaccError::InvalidInteger {
+                    field: "counter.cnt",
+                    detail: format!("cnt value is not a non-negative integer: {v:?}"),
+                })?);
+            }
+            other => {
+                return Err(MsaccError::InvalidShape {
+                    detail: format!("stats counter map contains unknown key: {other}"),
+                });
             }
         }
     }
@@ -264,7 +299,14 @@ fn decode_stats_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
     let system = system.ok_or_else(|| MsaccError::InvalidShape {
         detail: "stats counter missing `system` key".to_string(),
     })?;
-    Ok(MsaccCounter::Percent { thread, system })
+    match cnt {
+        Some(count) => Ok(MsaccCounter::PercentWithCount {
+            thread,
+            system,
+            count,
+        }),
+        None => Ok(MsaccCounter::Percent { thread, system }),
+    }
 }
 
 fn atom_or_err(term: Term, field: &str) -> Result<Atom, MsaccError> {
