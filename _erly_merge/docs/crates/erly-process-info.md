@@ -6,8 +6,9 @@ Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`,
 `erly-erldist`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md`
 default; items `parent` (OTP 25+), `async_dist` (OTP 25.3+),
-`label` (OTP 27.2+), and `priority_messages` (OTP 28+) raise
-`badarg` on older peers and surface as `UnexpectedReply`)
+`DictionaryKey` (OTP 26.2+), `label` (OTP 27.2+), and
+`priority_messages` (OTP 28+) raise `badarg` on older peers
+and surface as `UnexpectedReply`)
 
 ## What this crate is
 

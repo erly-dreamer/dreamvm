@@ -88,7 +88,8 @@ pub enum Item {
     MessageQueueData,
     /// `garbage_collection_info` -- proplist (raw `Term` in v0.1; deferred typed).
     GarbageCollectionInfo,
-    /// `magic_ref` -- `[binary()]` (opaque NIF reference terms; deferred typed).
+    /// `magic_ref` -- `[{Val, OrigSize, RefC}]` (list of 3-tuples built by
+    /// `bld_magic_ref_bin_list` in `erl_bif_info.c:196,222`; deferred typed).
     MagicRef,
     /// `fullsweep_after` -- `non_neg_integer()`.
     FullsweepAfter,
