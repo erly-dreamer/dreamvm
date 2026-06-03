@@ -283,6 +283,119 @@ fn bif_node_0(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception
 }
 
 // ---------------------------------------------------------------------------
+// erlang:ref_to_list/1 / pid_to_list/1 / port_to_list/1
+//
+// These format identity terms (Pid / Port / Ref) into the OTP shell-charlist
+// shape. The "local vs remote" test reads the *live* local node atom from
+// the per-Scheduler ProcessTable: a term whose `node()` equals the local
+// node renders with `0` in the node slot (matching OTP exactly), otherwise
+// the node name is interpolated.
+//
+// Elixir's `Inspect.{Reference, PID, Port}` pattern-matches the leading
+// prefix and runs the tail through `IO.iodata_to_binary`. The tail must
+// only contain valid codepoints; the `@` in a node name like
+// `n1@127.0.0.1` is fine, but OTP-faithful inspect output depends on the
+// `0` slot for any term minted on the local VM. With the
+// `Scheduler::with_node` plumbing in place, locally-minted terms carry
+// the live node atom (not the `nonode@nohost` sentinel), so the local
+// check has to compare against `ProcessTable::local_node()`, not a
+// hardcoded sentinel string.
+// ---------------------------------------------------------------------------
+
+/// Format the node slot for the OTP shell shape: `0` for local, name for
+/// remote. The "local" test compares the term's own node atom against the
+/// per-Scheduler ProcessTable's live local atom.
+fn ref_node_slot(term_node: &erly_symbols::Atom, local_node: &erly_symbols::Atom) -> String {
+    if term_node == local_node {
+        "0".to_string()
+    } else {
+        term_node.as_str().to_string()
+    }
+}
+
+/// `erlang:ref_to_list/1` -- format a reference as the Erlang shell charlist
+/// `#Ref<NodeIdx.id0.id1...>` where `NodeIdx` is `0` for a local ref and
+/// the node name otherwise.
+///
+/// Elixir's `Inspect.Reference.inspect/2` pattern-matches `#Ref` and runs
+/// the tail through `IO.iodata_to_binary`; the OTP-shape format is what
+/// Phoenix's logger crash-translator expects.
+#[bif(
+    module = "erlang",
+    name = "ref_to_list",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_ref_to_list_proc(
+    _caller: &Pid,
+    reference: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let Repr::Ref(r) = &reference.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let inner = r.inner();
+    let mut s = String::with_capacity(32);
+    s.push_str("#Ref<");
+    s.push_str(&ref_node_slot(inner.node(), table.local_node()));
+    for word in inner.ids() {
+        use std::fmt::Write;
+        let _ = write!(s, ".{word}");
+    }
+    s.push('>');
+    Ok(crate::stdlib::string_to_charlist(&s))
+}
+
+/// `erlang:pid_to_list/1` -- format a pid as the Erlang shell charlist
+/// `<NodeIdx.id.serial>`. `NodeIdx` follows the same OTP `0`-for-local
+/// rule as `ref_to_list/1`.
+#[bif(
+    module = "erlang",
+    name = "pid_to_list",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_pid_to_list_proc(
+    _caller: &Pid,
+    pid: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let Repr::Pid(p) = &pid.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let inner = p.inner();
+    let slot = ref_node_slot(inner.node(), table.local_node());
+    let s = format!("<{}.{}.{}>", slot, inner.id(), inner.serial());
+    Ok(crate::stdlib::string_to_charlist(&s))
+}
+
+/// `erlang:port_to_list/1` -- format a port as the Erlang shell charlist
+/// `#Port<NodeIdx.id>` where `NodeIdx` follows the same OTP `0`-for-local
+/// rule as `ref_to_list/1`.
+#[bif(
+    module = "erlang",
+    name = "port_to_list",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_port_to_list_proc(
+    _caller: &Pid,
+    port: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let Repr::Port(p) = &port.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let inner = p.inner();
+    let slot = ref_node_slot(inner.node(), table.local_node());
+    let s = format!("#Port<{}.{}>", slot, inner.id());
+    Ok(crate::stdlib::string_to_charlist(&s))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:send/2
 // ---------------------------------------------------------------------------
 
@@ -3273,6 +3386,32 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: 1,
         func: bif_node_0_shim,
     },
+    // ref_to_list / pid_to_list / port_to_list read the local node atom
+    // for the OTP `0`-for-local-slot rule. Were plain BIFs comparing
+    // against the hardcoded `nonode@nohost` sentinel, which broke
+    // Inspect.{Reference, PID, Port} on a real cluster (locally-minted
+    // terms carry the live node name).
+    ProcessBifEntry {
+        module: "erlang",
+        function: "ref_to_list",
+        arity: 1,
+        cost: 1,
+        func: bif_ref_to_list_proc_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "pid_to_list",
+        arity: 1,
+        cost: 1,
+        func: bif_pid_to_list_proc_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "port_to_list",
+        arity: 1,
+        cost: 1,
+        func: bif_port_to_list_proc_shim,
+    },
     ProcessBifEntry {
         module: "erlang",
         function: "send",
@@ -3684,6 +3823,101 @@ mod tests {
             matches!(&result.0, Repr::Pid(p) if p == &caller),
             "self/0 must return the caller's pid"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:ref_to_list/1, pid_to_list/1, port_to_list/1
+    // -----------------------------------------------------------------------
+
+    fn charlist_to_string(term: &Term) -> String {
+        let mut s = String::new();
+        let mut cur = term;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    if let Repr::Int(n) = cell.0.0 {
+                        s.push(char::from_u32(n as u32).expect("valid codepoint"));
+                    } else {
+                        panic!("non-int element in charlist");
+                    }
+                    cur = &cell.1;
+                }
+                _ => panic!("improper charlist"),
+            }
+        }
+        s
+    }
+
+    fn make_named_table(node: &str) -> ProcessTable {
+        let atom: erly_symbols::Atom = node.parse().unwrap();
+        ProcessTable::with_pid_gen(PidGenerator::new(atom), Arc::new(AtomTable::default()))
+    }
+
+    #[test]
+    fn ref_to_list_local_uses_zero_node_index() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
+        let ref_val = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("valid ref");
+        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
+        let caller = make_pid();
+        let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
+        assert_eq!(charlist_to_string(&result), "#Ref<0.1.2.3>");
+    }
+
+    #[test]
+    fn ref_to_list_remote_keeps_node_name() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let node: erly_symbols::Atom = "n2@127.0.0.1".parse().unwrap();
+        let ref_val = erly_symbols::Ref::new(node, 7, &[4, 5]).expect("valid ref");
+        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
+        let caller = make_pid();
+        let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
+        assert_eq!(charlist_to_string(&result), "#Ref<n2@127.0.0.1.4.5>");
+    }
+
+    #[test]
+    fn pid_to_list_local_uses_zero_node_index() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
+        let pid = erly_symbols::Pid::new(node, 42, 0, 0);
+        let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
+        let caller = make_pid();
+        let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
+        assert_eq!(charlist_to_string(&result), "<0.42.0>");
+    }
+
+    #[test]
+    fn pid_to_list_remote_keeps_node_name() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let node: erly_symbols::Atom = "n3@127.0.0.1".parse().unwrap();
+        let pid = erly_symbols::Pid::new(node, 7, 1, 1);
+        let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
+        let caller = make_pid();
+        let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
+        assert_eq!(charlist_to_string(&result), "<n3@127.0.0.1.7.1>");
+    }
+
+    #[test]
+    fn port_to_list_local_uses_zero_node_index() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
+        let port = erly_symbols::Port::new(node, 3, 0);
+        let term = Term(Repr::Port(dreamvm_term::Port::new(port)));
+        let caller = make_pid();
+        let result = bif_port_to_list_proc_inner(&caller, term, &mut pt).unwrap();
+        assert_eq!(charlist_to_string(&result), "#Port<0.3>");
+    }
+
+    #[test]
+    fn pid_to_list_default_table_treats_sentinel_as_local() {
+        let mut pt = make_table();
+        let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
+        let pid = erly_symbols::Pid::new(node, 5, 0, 0);
+        let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
+        let caller = make_pid();
+        let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
+        assert_eq!(charlist_to_string(&result), "<0.5.0>");
     }
 
     // -----------------------------------------------------------------------

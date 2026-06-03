@@ -1224,99 +1224,16 @@ pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Ex
     Ok(Term(Repr::Tuple(vec![date, time])))
 }
 
-/// `erlang:ref_to_list/1` -- format a reference as the Erlang shell string.
-///
-/// OTP exposes this as a NIF stub
-/// (`erts/preloaded/src/erlang.erl:5868`,
-/// `ref_to_list(_Ref) -> erlang:nif_error(undefined).`). Returns the
-/// shell-format charlist with shape `#Ref<NodeIdx.id0.id1...>` where
-/// `NodeIdx` is `0` for a local reference and the live distribution
-/// node index otherwise. Elixir's `Inspect.Reference:inspect/2`
-/// formatter (`elixir/lib/inspect.ex:657`) pattern-matches
-/// `[?#, ?R, ?e, ?f] ++ rest` and then does
-/// `IO.iodata_to_binary(rest)` -- both halves require the standard
-/// OTP shape; substituting the node *name* (`erly_symbols::Ref::
-/// Display`'s default) for the numeric index breaks
-/// `IO.iodata_to_binary` on the `@` codepoint in non-distributed
-/// contexts that the Elixir logger crash translator hits, and the
-/// inspected output becomes an ArgumentError that masks the real
-/// crash.
-///
-/// We therefore format here rather than delegating to the canonical
-/// `Display` impl: local refs render as `#Ref<0.id0.id1...>` (matching
-/// OTP exactly for the inspect happy-path), and remote refs keep the
-/// node name (no OTP-equivalent in a distributed-only deployment but
-/// the same shape Phoenix logs already accept).
-#[dreamvm_bif_macro::bif(module = "erlang", name = "ref_to_list", arity = 1, cost = 1)]
-pub fn bif_erlang_ref_to_list_1(reference: Term) -> Result<Term, Exception> {
-    let Repr::Ref(r) = &reference.0 else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let inner = r.inner();
-    let mut s = String::with_capacity(32);
-    s.push_str("#Ref<");
-    // Local refs (the encoder rewrites `nonode@nohost` -> the live node
-    // name on dist send; locally they still carry the sentinel) render
-    // with OTP's `0` node index. Remote refs keep the node name.
-    if inner.node().as_str() == "nonode@nohost" {
-        s.push('0');
-    } else {
-        s.push_str(inner.node().as_str());
-    }
-    for word in inner.ids() {
-        use std::fmt::Write;
-        let _ = write!(s, ".{word}");
-    }
-    s.push('>');
-    Ok(string_to_charlist(&s))
-}
+// erlang:ref_to_list/1 lives in `process.rs` as a process-BIF so it
+// can compare the ref's node atom against the live local node atom
+// (post-v0.5, local-minted refs carry the configured node name, not
+// the `nonode@nohost` sentinel; the OTP-shape format requires the
+// `0` slot for local refs regardless).
 
-/// `erlang:pid_to_list/1` -- format a pid as the Erlang shell string.
-///
-/// OTP NIF stub (`erts/preloaded/src/erlang.erl`); same shape as
-/// `ref_to_list/1`. Phoenix log formatters and Elixir's
-/// `Inspect.PID:inspect/2` (`elixir/lib/inspect.ex`) invoke it as
-/// `"#PID" <> IO.iodata_to_binary(:erlang.pid_to_list(pid))`. OTP's
-/// shape is `<NodeIdx.id.serial>` (`0` for local pids). `erly_symbols::
-/// Pid::Display` emits `<nodename.id.serial>` for human-friendly
-/// debugging; that leaks the `@` codepoint into the Elixir
-/// crash-translator path and surfaces as ArgumentError in the
-/// logger. We mirror the OTP shape here so Elixir's inspect chain
-/// is happy: local pids render `0` in the node slot, remote keep
-/// the node name (same scheme as `ref_to_list/1` above).
-#[dreamvm_bif_macro::bif(module = "erlang", name = "pid_to_list", arity = 1, cost = 1)]
-pub fn bif_erlang_pid_to_list_1(pid: Term) -> Result<Term, Exception> {
-    let Repr::Pid(p) = &pid.0 else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let inner = p.inner();
-    let node_slot = if inner.node().as_str() == "nonode@nohost" {
-        "0".to_string()
-    } else {
-        inner.node().as_str().to_string()
-    };
-    let s = format!("<{}.{}.{}>", node_slot, inner.id(), inner.serial());
-    Ok(string_to_charlist(&s))
-}
-
-/// `erlang:port_to_list/1` -- format a port as the Erlang shell string.
-///
-/// OTP NIF stub; same OTP-aligned shape as `pid_to_list/1` above:
-/// local ports render `0` in the node slot, remote keep the node name.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "port_to_list", arity = 1, cost = 1)]
-pub fn bif_erlang_port_to_list_1(port: Term) -> Result<Term, Exception> {
-    let Repr::Port(p) = &port.0 else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let inner = p.inner();
-    let node_slot = if inner.node().as_str() == "nonode@nohost" {
-        "0".to_string()
-    } else {
-        inner.node().as_str().to_string()
-    };
-    let s = format!("#Port<{}.{}>", node_slot, inner.id());
-    Ok(string_to_charlist(&s))
-}
+// erlang:pid_to_list/1 and erlang:port_to_list/1 live in `process.rs`
+// alongside ref_to_list/1 for the same reason: locally-minted terms
+// carry the live node atom; the OTP shape demands a `0` slot for
+// any term whose node equals the local node.
 
 /// `erlang:universaltime_to_localtime/1` -- convert a UTC calendar tuple
 /// `{{Y,M,D},{H,Mi,S}}` to local time per the host's timezone offset.
@@ -2979,7 +2896,7 @@ fn term_to_env_name(name: &Term) -> Result<String, Exception> {
 /// Build a charlist (proper list of small integers, one per Unicode
 /// codepoint) from a Rust string. The same construction OTP uses for
 /// `os:getenv` results in `os_drv.c`.
-fn string_to_charlist(s: &str) -> Term {
+pub(crate) fn string_to_charlist(s: &str) -> Term {
     let mut list = Term(Repr::Nil);
     for ch in s.chars().rev() {
         let codepoint = Term(Repr::Int(ch as i64));
@@ -4044,58 +3961,7 @@ mod phase4_iter_tests {
         }
     }
 
-    #[test]
-    fn ref_to_list_local_uses_zero_node_index() {
-        // OTP shape: `#Ref<0.id0.id1.id2>` for refs minted on the
-        // local (un-distributed) node. Elixir's `Inspect.Reference`
-        // patterns on the `#Ref` prefix and runs the tail through
-        // `IO.iodata_to_binary`; a non-ASCII node-name leakage there
-        // is what raises the ArgumentError under the Phoenix logger
-        // crash translator.
-        let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let ref_val = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("valid ref");
-        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
-        let result = bif_erlang_ref_to_list_1_inner(term).unwrap();
-        assert_eq!(charlist_to_string(&result), "#Ref<0.1.2.3>");
-    }
-
-    #[test]
-    fn ref_to_list_remote_keeps_node_name() {
-        let node: erly_symbols::Atom = "n2@127.0.0.1".parse().unwrap();
-        let ref_val = erly_symbols::Ref::new(node, 7, &[4, 5]).expect("valid ref");
-        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
-        let result = bif_erlang_ref_to_list_1_inner(term).unwrap();
-        assert_eq!(charlist_to_string(&result), "#Ref<n2@127.0.0.1.4.5>");
-    }
-
-    #[test]
-    fn pid_to_list_local_uses_zero_node_index() {
-        // Same OTP-shape rule as ref_to_list: local pids render `0`
-        // in the node slot so Elixir's `Inspect.PID` (which runs the
-        // tail through `IO.iodata_to_binary`) doesn't trip on the
-        // `@` codepoint via the Phoenix logger crash translator.
-        let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let pid = erly_symbols::Pid::new(node, 42, 0, 0);
-        let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
-        let result = bif_erlang_pid_to_list_1_inner(term).unwrap();
-        assert_eq!(charlist_to_string(&result), "<0.42.0>");
-    }
-
-    #[test]
-    fn pid_to_list_remote_keeps_node_name() {
-        let node: erly_symbols::Atom = "n3@127.0.0.1".parse().unwrap();
-        let pid = erly_symbols::Pid::new(node, 7, 1, 1);
-        let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
-        let result = bif_erlang_pid_to_list_1_inner(term).unwrap();
-        assert_eq!(charlist_to_string(&result), "<n3@127.0.0.1.7.1>");
-    }
-
-    #[test]
-    fn port_to_list_local_uses_zero_node_index() {
-        let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let port = erly_symbols::Port::new(node, 3, 0);
-        let term = Term(Repr::Port(dreamvm_term::Port::new(port)));
-        let result = bif_erlang_port_to_list_1_inner(term).unwrap();
-        assert_eq!(charlist_to_string(&result), "#Port<0.3>");
-    }
+    // ref_to_list / pid_to_list / port_to_list moved to process.rs and
+    // are now process-BIFs reading the local node atom from
+    // ProcessTable. Their tests live alongside in process.rs.
 }
