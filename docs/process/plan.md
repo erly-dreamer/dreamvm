@@ -110,75 +110,80 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6.3 -- BIF send substrate + nodeup delivery half landed;
-pg-subscriber half is the remaining wedge.** Cross-node send
-routing now works end-to-end: `bif_send` / `bif_send_3` / the BEAM
-`!` operator (`Instruction::Send`) all dispatch by pid locality
-and enqueue remote pids onto `ProcessTable::pending_dist_sends`;
-the daemon drains that and routes via `DreamNode::send` /
-`send_reg`. The `{Name, Node}` tuple-target form (Phoenix's
-`direct_broadcast`, OTP pg's discover send) is decoded and
-routes too.
+**Phase 6.3 -- cross-node delivery substrate fully wired;
+remaining wedge is Phoenix-layer broadcast, not pg-mesh
+convergence.** The trio of substrate fixes that close the
+nodeup -> pg discover round-trip:
 
-The peer-connect leg of `net_kernel:monitor_nodes` is wired:
-`DreamNode::fold_peer` queues a `{nodeup, NodeAtom}` on first
-successful pool insert and `drain_pending_nodeups` (called from
-the daemon's run loop) walks ProcessTable for subscribers whose
-`monitor_nodes_count > 0` and delivers the message. Verified by
-trace: 6 nodeup events fire across the 3-daemon mesh with 2
-subscribers each.
+- **Live node identity** is now stamped onto every pid at mint
+  time via `Scheduler::with_node`. `bif_node_0` is a process-BIF
+  reading `ProcessTable::local_node()`; `bif_node_1` reads the
+  per-term node atom. `erlang:node/0` returned `nonode@nohost`
+  on a fully distributed daemon -- pg.erl's
+  `Node =:= node()` guard would fire on the wrong clause if it
+  ever ran.
+- **External-delivery contract** consolidated via
+  `ProcessTable::deliver_external`. The three sites that
+  delivered messages from outside the slot dispatch
+  (`DistMessage::Send` / `SendSender` / `RegSend` in
+  `dreamvm-distribution::router`, plus
+  `DreamNode::drain_pending_nodeups`) all had the same broken
+  pattern: enqueue + push to `pending_wakeups` without flipping
+  the target's status. The scheduler's signal-wakeup drain only
+  wakes Runnable/Exiting processes -- pg stayed parked on
+  `receive` and never processed nodeup. The helper now flips
+  `Waiting -> Runnable` atomically with the mailbox push, mirroring
+  the in-slot `op_send` path's `ctx.wakeups` shape.
+
+Verified end-to-end: pg's `handle_info({nodeup, Node}, _)` fires,
+emits the discover send to `{Phoenix.PubSub, PeerNode}` over the
+dist queue, the remote pg receives it via `RegSend`, fires
+`handle_discover` which casts `{sync, ...}` and sends the
+return-discover, and the Remote map converges across all 3
+nodes. Trace shows 36k+ remote-pid sends from pg per test run
+(versus 0 before the fix), confirming the mesh is alive.
 
 `just acceptance` remains 8 passed / 3 ignored. The 3 cross-node
-G1b tests (`g1b_pubsub_broadcast_crosses_nodes`,
-`g1b_presence_diff_crosses_nodes`,
-`g1b_rolling_reload_keeps_sessions`) still time out: the
-load-bearing trace evidence is **zero `{Scope, Node}` tuple
-sends** during the test phase. The 2 subscribers receiving nodeup
-appear to be `global` + `global_group` (both call
-`net_kernel:monitor_nodes(true, ...)` in their gen_server init);
-**OTP pg's scope process never registers a third subscription**.
-Either `:pg.start_link(Phoenix.PubSub)` doesn't complete in
-DREAM, or pg's `init/1` short-circuits before
-`net_kernel:monitor_nodes(true)`. Without pg subscribing, the
-`handle_info({nodeup, Node}, ...)` clause that calls
-`erlang:send({Scope, Node}, {discover, self()}, [noconnect])`
-never fires, so cross-node pg state never converges.
+G1b tests still time out on `n1 WS read frame failed` -- but the
+shape is now different: pg's mesh has converged, but
+**Phoenix.PubSub's actual broadcast path
+(`{:bump, 1}` from n2 -> n1's LV) is not reaching the subscriber's
+WS frame within the test budget**. Either the LV-side
+`handle_info({:bump, 1}, socket)` doesn't fire, or it does and
+the resulting `diff` frame is starved by pg-mesh storming
+(35k+ messages observed in a 48s window points at a
+heartbeat / sync loop that consumes scheduler slots).
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
 `#[ignore]` to passing under `just acceptance`. 1/4 done; 3/4
-gated on getting pg's scope process to subscribe via the
-monitor_nodes counter the substrate already exposes.
+gated on closing the Phoenix-layer broadcast wedge above.
 
 ## Up next
 
-**Why doesn't pg subscribe to monitor_nodes?** The substrate is
-ready -- both the subscription counter (incremented by
-`process_flag({monitor_nodes, _}, true)`) and the nodeup
-delivery (`DreamNode::drain_pending_nodeups`) work in isolation.
-The chain breaks at "pg's scope process never runs the BIF that
-increments the counter."
-
+**Trace the broadcast path under load.** The mesh converges but
+the broadcast doesn't reach the LV WS subscriber within 30s.
 Investigation shape:
 
-1. **Confirm `:pg.start_link(Phoenix.PubSub)` succeeds** under
-   DREAM. Phoenix.PubSub.Application's child spec is
-   `{:pg, :start_link, [Phoenix.PubSub]}`; if `start_link` fails
-   the supervisor would log a crash but the rest of Phoenix
-   still boots. Add a tracer at `process_flag({monitor_nodes,
-   _}, _)` (env-gated, `DREAMVM_TRACE_MONITOR_NODES=1`) and
-   confirm whether pg's pid ever lands on it.
-2. **If pg never starts**: grep daemon logs for the spawn-fail
-   reason. Likely a missing BIF in pg's `init/1` (the OTP source
-   in `~/.local/share/mise/installs/erlang/28.5/lib/kernel-
-   10.6.3/src/pg.erl` line 427 does `ets:new` + `monitor_nodes`
-   + bookkeeping -- any one of those could trip).
-3. **If pg starts but doesn't subscribe**: pg's `init` calls
-   `ok = net_kernel:monitor_nodes(true)`. That's
-   `process_flag(monitor_nodes, true)` under the hood; DREAM
-   accepts and returns the prior counter as an integer (the
-   `ok = ...` match shape pg.erl expects).
+1. **Confirm n1's LV process receives `{:bump, 1}` at all.**
+   Add a focused trace at `Process::mailbox.push` for a specific
+   registered name (or arg) to see if the message lands in n1's
+   LV mailbox. If yes, the wedge is the LV->WS push leg; if no,
+   the broadcast (PG2.broadcast -> remote PG2Worker
+   `{:forward_to_local, ...}` -> local subscriber send) is
+   silently breaking.
+2. **Characterise the 36k pg-send storm.** What's the message
+   shape? If it's Phoenix.Tracker.Shard heartbeats, that's
+   expected baseline and the storm is benign. If it's a
+   discover<->sync ping-pong, pg's Remote map is failing to
+   converge (race in the `case maps:is_key(Peer, Remote)`
+   guard?). The per-second send rate from one pg should be
+   bounded.
+3. **Increase the test WS budget** as a smoke test: if the diff
+   eventually arrives at 60s/90s, the wedge is starvation and
+   the fix is fairness / dist-queue draining; if it never
+   arrives, the broadcast itself is broken.
 
-**Cross-cutting backlog items not gated on the pg fix above:**
+**Cross-cutting backlog items not gated on the broadcast wedge:**
 
 1. **g1b_rolling_reload_keeps_sessions** -- empty body + needs
    the local-code-load / cluster-prepare 2PC serialisation seam.
@@ -200,60 +205,48 @@ they stay on `main` to keep the next iter cheap.
 
 ## Last completed
 
-**Phase 6.3 cross-node substrate program -- BIF + nodeup
-delivery halves landed; pg-subscriber wedge remains.** Eight
-chunks landed this session (all `just preflight` green; `just
-acceptance` 8/3 throughout):
+**Phase 6.3 cross-node delivery substrate: live node identity +
+external-delivery contract.** Three chunks landed this session
+(all `just preflight` green; `just acceptance` 8/3 throughout):
 
-- **`bif_send` / `bif_send_3`: locality dispatch + outbound dist
-  queue.** Remote pids now route via
-  `ProcessTable::pending_dist_sends`; the daemon drains and
-  routes via `DreamNode::send` / `send_reg`. Covers the
-  `{Name, Node}` tuple-target form Phoenix's `direct_broadcast`
-  uses. Unit tests cover local pid, remote pid, `{Name, Node}`
-  local, `{Name, Node}` remote.
+- **Live node identity** -- `Scheduler::with_node` (new ctor;
+  `Scheduler::new` keeps the `nonode@nohost` default) accepts a
+  configured node name, builds the `ProcessTable` with
+  `PidGenerator::new(node)`, and stamps the live atom onto every
+  pid the VM mints. `erlang:node/0` moves to
+  `PROCESS_BIF_REGISTRY` and reads `ProcessTable::local_node()`;
+  `erlang:node/1` reads the per-term node atom (pid / port / ref).
+  The daemon plumbs `config.node` through. Without this, pg's
+  `Node =:= node()` guard and every `{Mod, node()}` registered-
+  name shape would fire on the wrong clause on a real cluster.
 
-- **Unify `!` operator with `bif_send` via shared
-  `ProcessTable::deliver_send`.** The BEAM `!` operator
-  (`Instruction::Send` in `dreamvm-interp`) previously had a
-  copy of the resolution that only handled local pids; remote
-  pids dropped silently. Now both sites delegate to the
-  one-place resolver and the bare-atom MatchError -> badarg
-  semantics are preserved (BIF + `!` raise badarg on
-  unregistered atom name).
+- **External-delivery contract via
+  `ProcessTable::deliver_external`** -- three call sites in
+  `dreamvm-distribution::router` (`Send` / `SendSender` /
+  `RegSend`) plus `DreamNode::drain_pending_nodeups` all had the
+  same broken shape: `table.send(target, msg)` + push to
+  `pending_wakeups`, never flipping the target's status. The
+  scheduler's signal-wakeup drain only wakes `Runnable`/`Exiting`
+  processes -- a parked pg receiver stayed `Waiting` and the
+  nodeup / discover / sync message rotted in its mailbox. The
+  helper now enqueues + flips `Waiting -> Runnable` + queues the
+  wakeup, mirroring the in-slot `op_send` `ctx.wakeups` shape
+  and the existing `Scheduler::deliver_to_mailbox` pattern for
+  socket / port deliveries. OTP analogue:
+  `erts_queue_message` raises `ERTS_PROC_LOCKS_NEED_WRITE`
+  atomically with the mailbox push.
 
-- **`{nodeup, Node}` delivery to monitor_nodes subscribers.**
-  `DreamNode::fold_peer` queues fresh peer names;
-  `drain_pending_nodeups` (daemon-driven) walks ProcessTable
-  for processes with `monitor_nodes_count > 0` and delivers
-  `{nodeup, NodeAtom}` to each mailbox. Wakes parked
-  receivers. Verified trace: 6 events fire per 3-daemon mesh
-  with 2 subscribers each. Unit test covers delivery semantics.
+- **`distribution`: accommodate erly `NodeDownReason::
+  SendNetTickFailed`** which upstream changed from a unit variant
+  to a struct variant. Pattern matches `{ .. }` and keeps the
+  existing `NodeDownCause` mapping intact.
 
-- **`ref_to_list` / `pid_to_list` / `port_to_list` emit
-  OTP-shape.** Local refs/pids/ports render with `0` in the
-  node slot (matching OTP exactly); remote keeps the node
-  name. Closes the Elixir `Inspect.{Reference,PID,Port}` path
-  cleanly under DREAM's `Display` semantics. Unit tests cover
-  local + remote.
-
-- **`Term::map_from_pairs` constructor.** Sorts pairs into OTP
-  map-key order and dedups by key (last-wins). Makes the
-  `Repr::Map` sorted-key invariant a property of every map
-  built through it rather than convention-only per call site.
-
-- **Hardening: `dispatch_loop` `Apply`/`ApplyLast` unwrap
-  chains** converted to `expect()`s naming the
-  in-module-table invariant; the panic shape is identical but
-  reads as architectural rather than runtime-surprise.
-
-- **`DREAMVM_TRACE_EXIT_TO` covers `exit/2`.** Previously only
-  fired in link propagation; now the `exit/2` BIF leg traces
-  too via the new `ProcessTable::registered_name(pid)`
-  accessor.
-
-Diagnostics added (env-gated): `DREAMVM_TRACE_SEND`,
-`DREAMVM_TRACE_DIST_SEND`, `DREAMVM_TRACE_NODEUP`.
+Verified: pg's `handle_info({nodeup, Node}, _)` now fires the
+discover send; the discover travels via dist, the remote pg
+receives via `RegSend`, fires `handle_discover`, casts
+`{sync, ...}` back. The Remote map converges across the 3-daemon
+mesh. 36k+ remote-pid sends from pg per test run (versus 0
+before), confirming the mesh is alive end-to-end.
 
 ## Scope decisions (v0.5, carried)
 
