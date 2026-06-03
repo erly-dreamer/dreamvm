@@ -546,6 +546,10 @@ proptest! {
         let (new_snap, outcome) = would_atomic_load(&snap, &ops);
 
         match &outcome {
+            AtomicLoadOutcome::Duplicated { .. } => {
+                prop_assert_eq!(new_snap, snap,
+                    "Duplicated: snapshot must be identical to input (no partial application)");
+            }
             AtomicLoadOutcome::NotPurged { .. } => {
                 prop_assert_eq!(new_snap, snap,
                     "NotPurged: snapshot must be identical to input (no partial application)");

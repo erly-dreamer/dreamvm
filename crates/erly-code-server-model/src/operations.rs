@@ -67,8 +67,12 @@ pub enum LoadOutcome {
 /// (matching `code:load_binary/3` or a force-load workflow).
 ///
 /// `code:load_file/1` differs in that it returns `not_purged` when both slots
-/// are full; consumers wanting strict load_file semantics should call
-/// `would_load` only after verifying [`is_safe_to_load`](crate::is_safe_to_load) is true.
+/// are occupied, checked by slot occupancy alone (not holder count) per
+/// `finish_loading_1`'s guard `curr.code_hdr && old.code_hdr`
+/// (`beam_bif_load.c:446`). Consumers predicting `code:load_file/1` outcomes
+/// should gate on [`is_safe_to_load_file`](crate::is_safe_to_load_file), not
+/// [`is_safe_to_load`](crate::is_safe_to_load). The latter is holder-aware and
+/// appropriate for auto-purging load paths such as `code:load_binary/3`.
 ///
 /// Returns the new snapshot and a [`LoadOutcome`] describing what the OTP
 /// code server would do:
@@ -379,6 +383,20 @@ pub enum AtomicLoadOutcome {
         outcomes: Vec<(Atom, LoadOutcome)>,
     },
 
+    /// Aborted: at least one module appears more than once in the input list.
+    /// `erlang:finish_loading/1` runs a `seen`-flag pre-pass
+    /// (`beam_bif_load.c:429-441`) before the `not_purged` pass, resets each
+    /// module's `seen` flag to 0, then on each entry checks `seen` and sets it
+    /// to 1; any module hit twice is flagged `duplicated` and the whole batch
+    /// is rejected with `{error, [{M, duplicated}]}`.
+    ///
+    /// The whole batch is rejected and the snapshot is unchanged. Lists the
+    /// modules that appeared more than once.
+    Duplicated {
+        /// Modules that appeared more than once in the input list.
+        modules: BTreeSet<Atom>,
+    },
+
     /// Aborted: at least one module has both version slots occupied
     /// (`current=Some, old=Some`), so loading a new version would require
     /// purging the existing old. `erlang:finish_loading/1`'s `not_purged`
@@ -404,30 +422,57 @@ pub enum AtomicLoadOutcome {
 /// Predict the outcome of `code:atomic_load(Modules)` -- the all-or-nothing
 /// multi-module loader (OTP-21+, the relup-safe load mechanism).
 ///
-/// Atomic-load semantics differ from [`would_load`] in one way that this
-/// version-slot model can represent: it is **strict**, not auto-purging. A
-/// module that already has old code present (both version slots occupied)
-/// fails with `not_purged` rather than auto-purging the old version. That is
-/// precisely the case [`would_load`] reports as
-/// [`LoadOutcome::LoadedWithAutoPurge`], so the check reduces to: run
-/// `would_load` for each module; if any would auto-purge, abort the whole
-/// batch ([`AtomicLoadOutcome::NotPurged`], snapshot unchanged); otherwise
-/// apply every load and report the per-module sub-outcomes
-/// ([`AtomicLoadOutcome::Loaded`]).
+/// Two pre-passes mirror `erlang:finish_loading/1` exactly:
 ///
-/// Modules are independent (distinct atoms touch distinct slots), so "no
-/// module observes the others mid-load" holds; duplicates in `modules` are
-/// processed in order. Failure conditions outside the version-slot model
-/// (`sticky_directory`, `pending_on_load`, `badfile`) are not represented --
-/// the same boundary [`would_load`] draws.
+/// 1. **Duplicate-module check** (`beam_bif_load.c:429-441`): a `seen`-flag
+///    sweep detects any module that appears more than once in the input list
+///    and rejects the entire batch with
+///    [`AtomicLoadOutcome::Duplicated`].
+///
+/// 2. **Slot-occupancy check** (`beam_bif_load.c:443-455`): a module that
+///    already has both version slots occupied (`current=Some, old=Some`)
+///    fails with `not_purged` rather than auto-purging the old version. That
+///    is precisely the case [`would_load`] reports as
+///    [`LoadOutcome::LoadedWithAutoPurge`]. A module in the deleted state
+///    (`current=None, old=Some`) does NOT abort: `curr.code_hdr` is NULL so
+///    the guard short-circuits and the load succeeds
+///    ([`LoadOutcome::LoadedIntoDeletedSlot`]).
+///
+/// If neither pre-pass fires, every load is applied and per-module
+/// sub-outcomes are returned ([`AtomicLoadOutcome::Loaded`]).
+///
+/// Failure conditions outside the version-slot model (`sticky_directory`,
+/// `pending_on_load`, `badfile`) are not represented -- the same boundary
+/// [`would_load`] draws.
 ///
 /// Reference: `lib/kernel/src/code_server.erl::finish_loading/3` and
-/// `do_finish_loading/2`; the atomicity and `not_purged` reason originate in
-/// the `erlang:finish_loading/1` BIF.
+/// `do_finish_loading/2`; the atomicity, `duplicated`, and `not_purged`
+/// reasons originate in the `erlang:finish_loading/1` BIF.
 pub fn would_atomic_load(
     snap: &Snapshot,
     modules: &[(Atom, ModuleVersion)],
 ) -> (Snapshot, AtomicLoadOutcome) {
+    // Pre-pass 1: seen-flag duplicate detection (beam_bif_load.c:429-441).
+    // OTP resets each module's seen flag, then on each entry checks it and
+    // sets it to 1; any module encountered a second time is flagged duplicated
+    // and the whole batch is rejected.
+    let mut seen: BTreeSet<Atom> = BTreeSet::new();
+    let mut duplicated: BTreeSet<Atom> = BTreeSet::new();
+    for (module, _) in modules {
+        if !seen.insert(module.clone()) {
+            duplicated.insert(module.clone());
+        }
+    }
+    if !duplicated.is_empty() {
+        return (
+            snap.clone(),
+            AtomicLoadOutcome::Duplicated {
+                modules: duplicated,
+            },
+        );
+    }
+
+    // Pre-pass 2 + application: not_purged check (beam_bif_load.c:443-455).
     let mut acc = snap.clone();
     let mut outcomes: Vec<(Atom, LoadOutcome)> = Vec::new();
     let mut not_purged: BTreeSet<Atom> = BTreeSet::new();

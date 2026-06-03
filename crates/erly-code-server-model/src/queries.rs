@@ -10,7 +10,8 @@ use erly_symbols::{Atom, Pid};
 
 use crate::model::{ModuleVersion, Snapshot};
 
-/// Is loading a new version of `module` safe under the current snapshot?
+/// Is loading a new version of `module` safe under **auto-purge** semantics
+/// (`code:load_binary/3` and related force-load workflows)?
 ///
 /// "Safe" means the load would not kill any running processes via an
 /// automatic purge. Specifically, a load is safe when:
@@ -27,6 +28,10 @@ use crate::model::{ModuleVersion, Snapshot};
 /// even when `holders_of_old` is non-empty. Auto-purge in the OTP code
 /// server is conditioned on `erlang:module_loaded(Mod)` being true; in the
 /// deleted state the module is not loaded, so no purge can occur on load.
+///
+/// For `code:load_file/1` semantics -- where OTP's `finish_loading_1` checks
+/// slot occupancy alone, not holder count -- use
+/// [`is_safe_to_load_file`] instead.
 pub fn is_safe_to_load(snap: &Snapshot, module: &Atom) -> bool {
     match snap.modules.get(module) {
         None => true,
@@ -39,6 +44,40 @@ pub fn is_safe_to_load(snap: &Snapshot, module: &Atom) -> bool {
             // Deleted state (current=None, old=Some): module is not loaded,
             // so erlang:module_loaded returns false and no auto-purge occurs.
             (None, Some(_)) => true,
+        },
+    }
+}
+
+/// Is loading a new version of `module` safe under **`code:load_file/1`**
+/// semantics?
+///
+/// `code:load_file/1` delegates to `erlang:finish_loading/1`, whose
+/// `not_purged` guard is `curr.code_hdr && old.code_hdr`
+/// (`beam_bif_load.c:446`). The guard fires on slot occupancy alone: if both
+/// the `current` slot and the `old` slot are occupied, the load returns
+/// `{error, not_purged}` regardless of how many processes hold old code.
+///
+/// This predicate returns `false` whenever both version slots are occupied
+/// (`current=Some(_)` **and** `old=Some(_)`). It does **not** inspect
+/// `holders_of_old`. Compare with [`is_safe_to_load`], which is the
+/// holder-aware check appropriate for auto-purging load paths such as
+/// `code:load_binary/3`.
+///
+/// The deleted state (`current=None, old=Some(v)`) is always safe: `curr.code_hdr`
+/// is NULL there, so the guard short-circuits and the load succeeds
+/// unconditionally (yielding [`crate::LoadOutcome::LoadedIntoDeletedSlot`]).
+///
+/// Consumers predicting `code:load_file/1` outcomes should gate on this
+/// predicate rather than on [`is_safe_to_load`].
+pub fn is_safe_to_load_file(snap: &Snapshot, module: &Atom) -> bool {
+    match snap.modules.get(module) {
+        None => true,
+        Some(s) => match (&s.current, &s.old) {
+            // Both slots occupied: finish_loading_1's not_purged guard fires.
+            (Some(_), Some(_)) => false,
+            // All other states: current slot, old slot, or neither is absent.
+            // The guard does not fire and the load proceeds.
+            _ => true,
         },
     }
 }

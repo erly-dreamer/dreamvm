@@ -12,8 +12,8 @@ use erly_symbols::{Atom, Pid};
 use erly_code_server_model::{
     AtomicLoadOutcome, CodeServerModelError, DeleteOutcome, LoadOutcome, ModuleState,
     ModuleVersion, PurgeOutcome, Snapshot, SoftPurgeOutcome, is_holding_old, is_safe_to_load,
-    processes_holding_old, versions_present, would_atomic_load, would_delete, would_load,
-    would_purge, would_soft_purge,
+    is_safe_to_load_file, processes_holding_old, versions_present, would_atomic_load, would_delete,
+    would_load, would_purge, would_soft_purge,
 };
 
 // ---------------------------------------------------------------------------
@@ -773,4 +773,151 @@ fn atomic_load_already_current_is_not_a_failure() {
         new_snap, original,
         "no-op load leaves the snapshot unchanged"
     );
+}
+
+// ---------------------------------------------------------------------------
+// is_safe_to_load_file -- slot-occupancy predicate for load_file/1 semantics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_safe_to_load_file_not_loaded() {
+    // Module absent: no slots occupied, safe to load.
+    assert!(is_safe_to_load_file(&empty_snap(), &atom("myapp")));
+}
+
+#[test]
+fn is_safe_to_load_file_current_only() {
+    // Only current slot filled: old slot empty, safe to load.
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_only("1.0.0"));
+    assert!(is_safe_to_load_file(&snap, &module));
+}
+
+#[test]
+fn is_safe_to_load_file_both_slots_no_holders_is_unsafe() {
+    // Both slots occupied, no holders. Under load_binary/3 auto-purge semantics
+    // this is "safe" (no processes killed). Under load_file/1 semantics it is
+    // UNSAFE: finish_loading_1's not_purged guard fires on `curr.code_hdr &&
+    // old.code_hdr` (beam_bif_load.c:446), slot-occupancy only, and returns
+    // not_purged. is_safe_to_load_file must return false here regardless of
+    // holders.
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    assert!(
+        !is_safe_to_load_file(&snap, &module),
+        "both slots occupied with no holders must be unsafe for load_file/1"
+    );
+}
+
+#[test]
+fn is_safe_to_load_file_both_slots_with_holders_is_unsafe() {
+    // Both slots occupied, holders present. Unsafe under both semantics; must
+    // stay false.
+    let module = atom("myapp");
+    let holder = pid("node@host", 5, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder);
+    let snap = snap_with(
+        module.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", holders),
+    );
+    assert!(!is_safe_to_load_file(&snap, &module));
+}
+
+#[test]
+fn is_safe_to_load_file_deleted_state_with_holders_is_safe() {
+    // current=None, old=Some, holders present. curr.code_hdr is NULL so
+    // finish_loading_1's guard short-circuits: load_file/1 SUCCEEDS regardless
+    // of holder count. is_safe_to_load_file returns true.
+    let module = atom("myapp");
+    let holder = pid("node@host", 7, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder);
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: holders,
+    };
+    let snap = snap_with(module.clone(), state);
+    assert!(is_safe_to_load_file(&snap, &module));
+}
+
+// ---------------------------------------------------------------------------
+// would_atomic_load -- duplicate-module detection (seen-flag pre-pass)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn atomic_load_rejects_duplicate_module() {
+    // OTP's finish_loading_1 runs a seen-flag pre-pass (beam_bif_load.c:429-441)
+    // before the not_purged pass and rejects the entire batch with
+    // {error, [{M, duplicated}]} on any duplicate module. The model must do the
+    // same: the first time a module appears is fine; the second occurrence
+    // triggers Duplicated for that atom and the whole batch is rejected.
+    let a = atom("mod_a");
+    let b = atom("mod_b");
+    let snap = empty_snap();
+
+    let (_new_snap, outcome) = would_atomic_load(
+        &snap,
+        &[
+            (a.clone(), ver("1.0.0")),
+            (b.clone(), ver("1.0.0")),
+            (a.clone(), ver("2.0.0")), // duplicate
+        ],
+    );
+
+    match outcome {
+        AtomicLoadOutcome::Duplicated { modules } => {
+            assert!(modules.contains(&a), "mod_a is the duplicate");
+            assert!(!modules.contains(&b), "mod_b appears only once");
+            assert_eq!(modules.len(), 1);
+        }
+        other => panic!("expected Duplicated, got {other:?}"),
+    }
+}
+
+#[test]
+fn atomic_load_duplicate_does_not_apply_any_loads() {
+    // Atomicity: a Duplicated result must leave the snapshot unchanged.
+    let a = atom("mod_a");
+    let original = empty_snap();
+
+    let (new_snap, outcome) = would_atomic_load(
+        &original,
+        &[(a.clone(), ver("1.0.0")), (a.clone(), ver("2.0.0"))],
+    );
+
+    assert!(
+        matches!(outcome, AtomicLoadOutcome::Duplicated { .. }),
+        "expected Duplicated"
+    );
+    assert_eq!(
+        new_snap, original,
+        "snapshot must be unchanged when batch is rejected for duplicates"
+    );
+}
+
+#[test]
+fn atomic_load_duplicate_reported_once_even_if_appears_three_times() {
+    // The Duplicated set contains the module atom once regardless of how many
+    // times it appears beyond the first.
+    let a = atom("mod_a");
+    let snap = empty_snap();
+
+    let (_snap, outcome) = would_atomic_load(
+        &snap,
+        &[
+            (a.clone(), ver("1.0.0")),
+            (a.clone(), ver("2.0.0")),
+            (a.clone(), ver("3.0.0")),
+        ],
+    );
+
+    match outcome {
+        AtomicLoadOutcome::Duplicated { modules } => {
+            assert_eq!(modules.len(), 1, "mod_a reported once in the set");
+            assert!(modules.contains(&a));
+        }
+        other => panic!("expected Duplicated, got {other:?}"),
+    }
 }

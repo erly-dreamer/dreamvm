@@ -34,4 +34,6 @@ pub use operations::{
     AtomicLoadOutcome, DeleteOutcome, LoadOutcome, PurgeOutcome, SoftPurgeOutcome,
     would_atomic_load, would_delete, would_load, would_purge, would_soft_purge,
 };
-pub use queries::{is_holding_old, is_safe_to_load, processes_holding_old, versions_present};
+pub use queries::{
+    is_holding_old, is_safe_to_load, is_safe_to_load_file, processes_holding_old, versions_present,
+};
