@@ -50,15 +50,32 @@ double-subscribe OTP-fidelity tightening. Pull the next item into
 
 Items in `backlog.md`, in priority order:
 
+- **Tokio sibling-tier readiness fleet pass.** Analogous to the
+  host-tier pass that closed last wave. The 2026-06 scope-doc sweep
+  surfaced ~12 tokio sibling crates whose `Status: anticipated`
+  framing is stale against substantial shipped `src/`. Same shape as
+  the host-tier pass: per-crate ADR-0005 walk (DoD, scope-doc
+  accuracy, oracle posture, Performance budget), coherent `Status`
+  flip; NOT a bulk edit. Detail in `backlog.md` Cross-cutting work.
+- **Weak-deferral tool-builder-test sweep.** Pre-1.0 discipline pass
+  across ~12 *Deferred* entries whose reasoning ("no consumer yet",
+  "earns its place when") violates `scope-and-completeness.md`. Per
+  site: run the tool-builder test, then promote / reclassify /
+  document the engineering blocker. Detail in `backlog.md`
+  Cross-cutting work.
+- **`erly-otp-harness` pending-implementation backlog.** Five
+  MockAdapter modes + four OtpFixture extensions + MultiMockAdapter,
+  each blocking specific consumer-tier tests. Detail in `backlog.md`
+  Cross-cutting work.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
-  ready`). Now the highest-priority remaining queue item, but a real
-  re-architecture and not a casual pickup.
-- **Small follow-ups group** (xtask block-comment edge case is the
-  only remaining open item -- it has no instances in the tree and is
-  parked-with-trigger; the `erly-io-lib` consolidation sweep and the
-  realotp false-pass sweep both closed this session, see
-  `backlog.md` for the closure rationale).
+  ready`). The big-engineering remaining item, gated.
+- **Small per-crate scope-doc fixes** (sweep tail): `erly-fprof`
+  oracle-flip Deferred->DoD, `erly-spec` Nominal-types mislabeling,
+  `erly-erpc-host-blocking` deferral-framing consolidation,
+  `erly-trace-events` streaming-iterator tests in DoD,
+  `erly-eprof-blocking` upstream-footguns entry. Each XS, batch
+  together. Detail in `backlog.md` Per-crate deferrals.
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,

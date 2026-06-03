@@ -116,6 +116,88 @@ this doc becomes a graveyard.
   `erly-node-blocking`. **Trigger:** before promoting the blocking pool to
   `Status: ready`.
 
+- **Tokio sibling-tier readiness fleet pass** (analogous to the
+  host-tier pass that closed in the last wave). The 2026-06 scope-doc
+  sweep surfaced ~12 tokio sibling crates with `Status: anticipated`
+  framing on substantial shipped `src/`: `erly-code-tokio`,
+  `erly-global-tokio`, `erly-instrument-tokio`, `erly-msacc-tokio`,
+  `erly-persistent-term-tokio`, `erly-pg-tokio`, `erly-process-info-tokio`,
+  `erly-supervisor-tokio`, `erly-app-control` (DREAM consumer surfaced),
+  `erly-cover` (parser shipped; BIF codec genuinely deferred -- split-status
+  question), `erly-fprof` (aggregation oracle shipped but flagged
+  Deferred), and the three Wave-2 in-progress crates the prior wave
+  already flipped to `in progress` (`erly-erldist-tokio`,
+  `erly-erldist-tls-tokio`, `erly-rpc-tokio`) whose DoD walks are
+  still pending. Same shape as the host-tier pass: per-crate ADR-0005
+  readiness walk (DoD, scope-doc accuracy, oracle posture, Performance
+  budget), coherent `Status` flip; NOT a bulk status edit. The
+  short-doc tokio siblings (`instrument-tokio`, `msacc-tokio`,
+  `persistent-term-tokio`, `process-info-tokio`) need scope-doc
+  fill-in mirroring their blocking siblings before the flip.
+  CI-gate enhancement (cross-check `Status: anticipated` against
+  non-stub `src/`) would catch the starting condition; queued behind
+  the readiness walk so the gate doesn't fire on in-flight work.
+  **Trigger:** maintainer-pulled chunk; the host-tier-pass shape is
+  proven and DREAM consumes most of these.
+
+- **Weak-deferral tool-builder-test sweep.** The 2026-06 sweep found
+  ~12 scope-doc *Deferred* entries with soft reasoning ("no consumer
+  yet", "earns its place when", "shape uncertain") that violates the
+  scope-and-completeness discipline. Each needs a tool-builder-test
+  run; outcomes are either (a) in-domain -> ship pre-1.0, (b)
+  out-of-domain -> reclassify with principled reason, or (c) a real
+  engineering blocker -> name it. Sites: `erly-node-blocking` Open Q11
+  (spawn_request RPC responder), `erly-rpc` oracle reply-match
+  coverage, `erly-supervisor` typed ChildSpec builder,
+  `erly-supervisor-blocking` `which_children` streaming, `erly-sys`
+  four typed-sub-shape entries (`pdict`/`debug`/`misc`/`DateTime`),
+  `erly-sys-blocking` batched `get_status`, `erly-system-info-blocking`
+  streaming `nodes_with_info`, `erly-tracer-client` connect/read
+  timeouts (likely in-domain -- networked tool builders expect them),
+  `erly-ttb` pid-info enrichment (likely in-domain -- forensic-tool
+  case incomplete without it), `erly-trace-blocking` match-spec
+  helpers, `erly-instrument-blocking` streaming snapshots,
+  `erly-etf` structural-atom substitution in identity-type
+  positions. Pre-1.0 discipline cleanup; per-site the work is XS-S.
+  **Trigger:** maintainer-pulled chunk; mostly per-scope-doc edits
+  with a small number of "yes, ship it" promotions to in-scope.
+
+- **`erly-otp-harness` pending-implementation backlog.** The harness
+  scope doc carries a "Pending implementation (foundation buildout)"
+  list whose entries block real consumer tests:
+  - **MockAdapter modes:** `with_exit`, `with_inbound_call`,
+    `with_fanout`, `with_slow_drain`, `with_lifecycle_script` --
+    each unblocks specific consumer test suites that currently work
+    around the gap with hand-rolled mocks.
+  - **OtpFixture extensions:** `with_companion_library()`,
+    `with_tls()`, `start_cluster()`, `with_coverage_support()` --
+    named consumer crates wait on these (e.g. `erly-anchor` needs
+    companion_library; TLS-tier integration tests need with_tls;
+    cluster-fanout needs start_cluster; cover-blocking needs
+    coverage_support).
+  - **`MultiMockAdapter` / `pair(n_peers)`:** blocks
+    `erly-dist-pool-blocking` multi-peer unit tests.
+
+  These are foundation test infra. Adding them is bounded engineering;
+  the gap perpetuates the local-mock-per-crate pattern the harness
+  exists to eliminate. **Trigger:** maintainer-pulled, ideally
+  ahead of any test-discipline tightening on the consumer crates.
+
+- **Multi-toolchain fixture regeneration infrastructure.** The
+  workspace pins one OTP version in `mise.toml`; per-row fixture
+  regeneration across OTP-version rows is deferred consistently
+  across `erly-beam-format` (Open Q5: pre-OTP-28 compressed `LitT`),
+  `erly-beam-diff` (Deferred: compiler-version-bump fixture pair),
+  `erly-appup` (multi-OTP fixture coverage), and individual scope
+  docs scattered through the workspace. The infrastructure piece
+  (`otp-matrix.toml` + `just preflight-matrix`) is already wired
+  per the Standing-background-threads entry; per-crate adoption
+  awaits a fixture family that genuinely needs row-specific
+  artifacts. The 2026-06 sweep confirms three crates share the
+  same blocker -- the gap is workspace-level test-coverage debt,
+  not a per-crate gap. **Trigger:** when an OTP-version-drift
+  finding lands that the single-version fixtures cannot reproduce.
+
 ## Known bugs (latent)
 
 - **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
@@ -222,6 +304,42 @@ this doc becomes a graveyard.
   -blocked (need the `snmp` app configured at table creation / a committed
   backend plugin module), not authoring-effort gaps. Detail:
   `docs/crates/erly-mnesia.md` Deferred.
+- **`erly-fprof`:** the analysis-tier `FprofAnalysis::compute` differential
+  oracle is implemented and tested (`tests/oracle.rs` against
+  `fprof_oracle.toml`) but the scope doc still lists it under
+  *Deferred (with engineering reason)*. XS scope-doc edit: flip the
+  entry to *Definition of done*, name the oracle file + test.
+- **`erly-spec`:** the OTP-28 *Nominal types* entry is listed under
+  *Deferred* but the entry text says "Already covered: TypeDeclKind::Nominal
+  is a v0.1 variant. Not deferred -- in scope." Doc structure bug; the
+  entry is mislabeled. Move to *Out-of-domain* or delete (the variant
+  ships at v0.1).
+- **`erly-erpc-host-blocking`:** the pool-death deferral has two different
+  framings in the scope doc -- *Out of scope* (trigger: consumer reporting
+  pool collapse) and *Open questions* (PoolShutdown is the current signal,
+  not a v0.1 blocker). Consolidate to one reason; PoolShutdown shipped so
+  there is nothing left for v0.1.
+- **`erly-trace-events`:** ADR-0020 streaming-resync iterators
+  (`iter_frames`, `event_stream`) defined in scope but DoD lists tests
+  only for the eager `frames()` / `events()` variants. Add streaming-
+  iterator tests to DoD covering `Corruption::bytes_skipped` (framing
+  recovery) and gap detection. XS.
+- **`erly-eprof-blocking`:** the `eprof:analyze/2` dual-write hang
+  on `-noshell` nodes (group-leader write blocks forever) is documented
+  as Open Q5 with the recommendation "real upstream finding; worth a
+  `docs/upstream-footguns.md` entry," but the entry has not been
+  authored. Land the footgun entry; revisit whether the four `#[ignore]`d
+  tests can move onto a redirected group_leader sink.
+- **`erly-etf`:** `Term::AtomCacheRef` forces non-dist consumers to write
+  match arms for a distribution-only artifact (Open Q1). Pre-1.0 decision:
+  either commit to the shape, or refactor (separate `DistTerm` /
+  cache-resolving decoder) before 1.0 stabilises it as a backcompat
+  hazard. Trigger: 1.0 readiness review.
+- **`erly-cluster-mutate`:** explicit stub scope doc; the *Open questions*
+  block names four unresolved design decisions (full vs curated mutation
+  surface; flag set; application start type; etc.). Not implementable
+  until a scope-doc design session resolves the open questions. Trigger:
+  pull when a cluster-mutating consumer surfaces a concrete need.
 
 ## Standing background threads
 
