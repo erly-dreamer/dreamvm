@@ -969,18 +969,19 @@ where
     A: AsyncAdapter + Send + 'static,
     A::Error: Send + Sync + 'static,
 {
-    let (connector_fut, reconnect_policy) = {
+    let (connector_fut, reconnect_policy, attempt) = {
         let inner_g = inner.lock().unwrap();
         let Some(entry) = inner_g.peers.get(&node) else {
             return;
         };
-        match &entry.state {
-            PeerInternalState::Connecting | PeerInternalState::Reconnecting { .. } => {}
+        let attempt = match &entry.state {
+            PeerInternalState::Connecting => 1,
+            PeerInternalState::Reconnecting { attempt, .. } => *attempt,
             _ => return,
-        }
+        };
         let fut = (inner_g.connector)(&node);
         let policy = entry.reconnect.clone();
-        (fut, policy)
+        (fut, policy, attempt)
     };
 
     match connector_fut.await {
@@ -988,7 +989,7 @@ where
             spawn_peer_task_inner(inner, node, adapter, reconnect_policy).await;
         }
         Err(e) => {
-            on_connect_failure_inner(inner, &node, e, 1, &reconnect_policy);
+            on_connect_failure_inner(inner, &node, e, attempt, &reconnect_policy);
         }
     }
 }

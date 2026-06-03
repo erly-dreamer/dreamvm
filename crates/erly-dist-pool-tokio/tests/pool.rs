@@ -1064,6 +1064,49 @@ async fn connect_failure_emits_reconnect_events() {
 }
 
 // ---------------------------------------------------------------------------
+// Regression: connect_peer_inner passed literal `1` to on_connect_failure_inner
+// instead of the stored attempt number, so max_attempts > 1 never produced
+// ReconnectGaveUp -- the cap check always saw attempt=1 and kept scheduling.
+// ---------------------------------------------------------------------------
+
+/// A permanently-failing connector with `max_attempts = 3` must exhaust and
+/// emit `ReconnectGaveUp` after the third failure, not retry indefinitely.
+#[tokio::test]
+async fn gave_up_fires_when_max_attempts_greater_than_one() {
+    let pool = Pool::with_connector(
+        PoolConfig {
+            reconnect: ReconnectPolicy::FixedDelay {
+                delay: Duration::from_millis(10),
+                max_attempts: Some(3),
+            },
+            ..Default::default()
+        },
+        test_local_caller(),
+        PoolLayout::TaskPerPeer,
+        |_node| {
+            futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
+                ConnectError::Underlying("permanent failure".into()),
+            ))
+        },
+    );
+
+    let node = test_node("exhaust@localhost");
+    pool.add_peer(node.clone()).await;
+
+    // Allow enough time for 3 attempts at 10ms each with room to spare.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let events = pool.poll_events(Duration::from_millis(10)).await;
+    let gave_up = events
+        .iter()
+        .any(|e| matches!(e, PoolEvent::ReconnectGaveUp { .. }));
+    assert!(
+        gave_up,
+        "expected ReconnectGaveUp after max_attempts=3; got: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Regression (F-0015): PeerState::Reconnecting exposes last_error, parity with
 // Failed. A consumer can observe why a peer is mid-backoff, not only why it
 // gave up.
