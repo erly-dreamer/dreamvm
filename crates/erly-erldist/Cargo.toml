@@ -18,6 +18,12 @@ rand = { workspace = true }
 # source definition (ADR 0028). Type-only macro; no runtime.
 trait-variant = { workspace = true }
 
+[features]
+# Expose test-construction helpers (e.g. `NodeDownReason::send_net_tick_failed_for_test`)
+# for downstream test code that needs to construct mock `NodeDownReason` values
+# without a real transport error.
+test-helpers = []
+
 [dev-dependencies]
 proptest = "1"
 serde = { version = "1", features = ["derive"] }

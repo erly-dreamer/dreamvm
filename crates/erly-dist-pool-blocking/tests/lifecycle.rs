@@ -246,7 +246,10 @@ fn tick_timeout_adapter() -> MockAdapter {
 
 /// Build a `MockAdapter` that emits `DistEvent::Closed { SendNetTickFailed }`.
 fn send_tick_failed_adapter() -> MockAdapter {
-    MockAdapter::closing_with_reason(erly_erldist::NodeDownReason::SendNetTickFailed).0
+    MockAdapter::closing_with_reason(erly_erldist::NodeDownReason::send_net_tick_failed_for_test(
+        "tick write failed",
+    ))
+    .0
 }
 
 /// PeerDown fires before any ReconnectAttempt when a poll Closed event arrives.
@@ -818,7 +821,7 @@ fn peer_down_reason_send_net_tick_failed_maps_to_send_net_tick_failed() {
     assert!(down.is_some(), "expected PeerDown: {e2:?}");
     if let Some(PoolEvent::PeerDown { reason, .. }) = down {
         assert!(
-            matches!(reason, PeerDownReason::SendNetTickFailed),
+            matches!(reason, PeerDownReason::SendNetTickFailed { .. }),
             "send net tick failed should map to SendNetTickFailed, got {reason:?}"
         );
     }

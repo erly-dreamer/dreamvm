@@ -155,17 +155,19 @@ impl DistConnection {
             Ok(()) => Ok(()),
             Err(source) => {
                 let reason = if tick_was_idle {
-                    NodeDownReason::SendNetTickFailed
+                    // Thread the typed transport error into the variant so
+                    // consumers see the cause at event-emission time. The
+                    // connection is now closed; Err(Closed) is the correct
+                    // follow-up since subsequent calls also return Err(Closed).
+                    NodeDownReason::SendNetTickFailed {
+                        source: std::sync::Arc::new(source),
+                    }
                 } else {
+                    drop(source);
                     NodeDownReason::ConnectionClosed
                 };
-                // Record the attributed close on the lifecycle stream (a
-                // `PeerClosed { reason }` then `Closed`, observable via
-                // `lifecycle_events()`); the typed transport error still rides
-                // on the returned `Err`. A subsequent `poll()` returns
-                // `Err(Closed)` once `closed_signaled` is set.
                 let _ = self.state.signal_closed(reason, vec![]);
-                Err(source)
+                Err(DistTokioError::Closed)
             }
         }
     }
@@ -244,18 +246,23 @@ impl DistConnection {
         }
 
         // Flush any pending writes (user data and/or the tick just enqueued).
-        if !self.state.write_buf.is_empty()
-            && flush_write_buf(stream, &mut self.state).await.is_err()
-        {
+        let flush_result = if !self.state.write_buf.is_empty() {
+            Some(flush_write_buf(stream, &mut self.state).await)
+        } else {
+            None
+        };
+        if let Some(Err(flush_err)) = flush_result {
             // The flush failed. Attribute the cause: a tick-only buffer
-            // (idle connection) folds to `SendNetTickFailed`; anything else
+            // (idle connection, flush_err attributable to the tick) folds
+            // to `SendNetTickFailed` with the typed source; anything else
             // (user data, possibly mixed with a tick) folds to
-            // `ConnectionClosed`, as OTP does. The typed transport error is
-            // not surfaced here, matching the EOF and net-tick-timeout close
-            // paths above.
+            // `ConnectionClosed`, as OTP does.
             let reason = if tick_sent && tick_was_idle {
-                NodeDownReason::SendNetTickFailed
+                NodeDownReason::SendNetTickFailed {
+                    source: std::sync::Arc::new(flush_err),
+                }
             } else {
+                drop(flush_err);
                 NodeDownReason::ConnectionClosed
             };
             let events = self.state.signal_closed(reason, vec![]);

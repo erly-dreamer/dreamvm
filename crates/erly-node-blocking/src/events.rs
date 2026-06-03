@@ -48,20 +48,9 @@ impl From<erly_erldist::NodeDownReason> for NodeDownCause {
         match reason {
             Wire::ConnectionClosed => NodeDownCause::Closed,
             Wire::NetTickTimeout => NodeDownCause::TickTimeout,
-            // SendNetTickFailed is a transport-write failure. Wrap the OTP
-            // reason name as a static string error so the Arc<dyn Error>
-            // source chain carries the cause without losing the typed shape.
-            Wire::SendNetTickFailed => {
-                #[derive(Debug)]
-                struct SendNetTickFailed;
-                impl std::fmt::Display for SendNetTickFailed {
-                    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("send_net_tick_failed")
-                    }
-                }
-                impl std::error::Error for SendNetTickFailed {}
-                NodeDownCause::Error(Arc::new(SendNetTickFailed))
-            }
+            // The typed transport error rides on the variant payload; thread
+            // it through directly rather than fabricating a stub.
+            Wire::SendNetTickFailed { source } => NodeDownCause::Error(source),
         }
     }
 }
@@ -251,9 +240,11 @@ mod node_down_reason_tests {
             NodeDownCause::from(Wire::NetTickTimeout),
             NodeDownCause::TickTimeout
         ));
-        let r = NodeDownCause::from(Wire::SendNetTickFailed);
+        // SendNetTickFailed threads the typed source through; verify that the
+        // variant maps to NodeDownCause::Error and the source string is preserved.
+        let r = NodeDownCause::from(Wire::send_net_tick_failed_for_test("tick write failure"));
         if let NodeDownCause::Error(arc) = r {
-            assert_eq!(arc.to_string(), "send_net_tick_failed");
+            assert_eq!(arc.to_string(), "tick write failure");
         } else {
             panic!("expected NodeDownCause::Error for SendNetTickFailed");
         }

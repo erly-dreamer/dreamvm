@@ -234,7 +234,9 @@ impl AsyncDistState {
     ) -> Vec<DistEvent> {
         if !self.closed_signaled {
             self.closed_signaled = true;
-            self.push_lifecycle(DistConnectionEvent::PeerClosed { reason });
+            self.push_lifecycle(DistConnectionEvent::PeerClosed {
+                reason: reason.clone(),
+            });
             self.push_lifecycle(DistConnectionEvent::Closed);
             events.push(DistEvent::Closed { reason });
         }

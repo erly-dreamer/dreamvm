@@ -35,6 +35,7 @@ thiserror.workspace = true
 [dev-dependencies]
 erly-node-substrate-conformance = { path = "../erly-node-substrate-conformance" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-erldist = { path = "../erly-erldist", features = ["test-helpers"] }
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }

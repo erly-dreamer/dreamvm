@@ -515,19 +515,18 @@ this doc becomes a graveyard.
 
 ## Known bugs (latent)
 
-- **`NodeDownReason::SendNetTickFailed` flattens its transport error.**
-  Surfaced in the 2026-06-03 audit round (`dist-pool-blocking` F-0002),
-  deferred during that close. The variant is `Copy` and used in ~30
-  call sites across `erly-erldist` / `erly-dist-pool-*` / `erly-rpc` /
-  `erly-cluster`. Widening it to carry the typed source loses `Copy`
-  and ripples through `erly-erldist::signal_closed_or_err`, which today
-  returns the event batch via `Ok(events)` and discards the
-  `DriverError` before it reaches the pool. Resilience.md gap (typed
-  source flattened to a unit variant); revisit as a coordinated
-  `Copy`-removal sweep + driver lift, OR widen `NodeDownReason` /
-  `PeerDownReason` independently if `Copy` is dropped for unrelated
-  reasons (no current ergonomic cost is documented as load-bearing).
-  Documented Deferred entry in `docs/crates/erly-dist-pool-blocking.md`.
+- ~~**`NodeDownReason::SendNetTickFailed` flattens its transport error.**~~
+  RESOLVED: `SendNetTickFailed` now carries
+  `source: Arc<dyn Error + Send + Sync + 'static>` at event-emission
+  time. `Copy` dropped from `NodeDownReason`; `Clone` + variant-level
+  `PartialEq`/`Eq`/`Hash` added. Source threads through
+  `signal_closed_or_err` (blocking) and `signal_closed` (tokio) at
+  every construction site. `PeerDownReason::SendNetTickFailed` widened
+  to match; pool map functions thread the `Arc` through. ~30 call sites
+  updated across `erly-erldist`, `erly-dist-pool-*`, `erly-rpc-tokio`,
+  `erly-rpc`, `erly-node-{blocking,tokio}`, `erly-cluster`,
+  `erly-otp-harness`. Deferred entry in
+  `docs/crates/erly-dist-pool-blocking.md` updated.
 
 - ~~**`erly-erpc-host-tokio` reply channel is `mpsc::unbounded`, so a
   producer outpacing the consumer grows memory unbounded.**~~ RESOLVED:

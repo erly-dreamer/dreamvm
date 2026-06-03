@@ -312,7 +312,9 @@ impl AsyncAdapter for MockAsyncAdapter {
             } => {
                 if !*closed_emitted {
                     *closed_emitted = true;
-                    Ok(vec![DistEvent::Closed { reason: *reason }])
+                    Ok(vec![DistEvent::Closed {
+                        reason: reason.clone(),
+                    }])
                 } else {
                     Ok(vec![])
                 }

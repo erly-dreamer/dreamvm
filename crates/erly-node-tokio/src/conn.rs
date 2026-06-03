@@ -144,7 +144,7 @@ fn should_stop(events: &[DistEvent]) -> bool {
 fn extract_close_reason(events: &[DistEvent]) -> NodeDownCause {
     for e in events {
         if let DistEvent::Closed { reason } = e {
-            return NodeDownCause::from(*reason);
+            return NodeDownCause::from(reason.clone());
         }
     }
     NodeDownCause::Closed

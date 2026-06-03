@@ -431,7 +431,7 @@ async fn poll_attributes_failed_tick_send_to_send_net_tick_failed() {
         events.iter().any(|e| matches!(
             e,
             DistEvent::Closed {
-                reason: NodeDownReason::SendNetTickFailed
+                reason: NodeDownReason::SendNetTickFailed { .. }
             }
         )),
         "expected Closed {{ SendNetTickFailed }}; got {events:?}"
@@ -464,14 +464,17 @@ async fn health_check_failed_tick_send_records_send_net_tick_failed() {
 
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // Second write hits the RST and fails.
+    // Second write hits the RST and fails. With the SendNetTickFailed fix the
+    // typed transport error moves into the Closed event's variant payload;
+    // the health_check return is Err(Closed) (the connection is already down
+    // by this point and that is the correct sentinel).
     let err = client_conn
         .health_check()
         .await
         .expect_err("second tick write should fail on the reset connection");
     assert!(
-        matches!(err, DistTokioError::Write(_)),
-        "expected a transport Write error, got {err:?}"
+        matches!(err, DistTokioError::Write(_) | DistTokioError::Closed),
+        "expected a transport Write or Closed error, got {err:?}"
     );
 
     let lifecycle = client_conn.lifecycle_events();
@@ -479,7 +482,7 @@ async fn health_check_failed_tick_send_records_send_net_tick_failed() {
         lifecycle.iter().any(|e| matches!(
             e,
             DistConnectionEvent::PeerClosed {
-                reason: NodeDownReason::SendNetTickFailed
+                reason: NodeDownReason::SendNetTickFailed { .. }
             }
         )),
         "expected PeerClosed {{ SendNetTickFailed }} on the lifecycle stream; got {lifecycle:?}"

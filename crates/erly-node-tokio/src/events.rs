@@ -42,17 +42,9 @@ impl From<erly_erldist::NodeDownReason> for NodeDownCause {
         match reason {
             Wire::ConnectionClosed => NodeDownCause::Closed,
             Wire::NetTickTimeout => NodeDownCause::TickTimeout,
-            Wire::SendNetTickFailed => {
-                #[derive(Debug)]
-                struct SendNetTickFailed;
-                impl std::fmt::Display for SendNetTickFailed {
-                    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("send_net_tick_failed")
-                    }
-                }
-                impl std::error::Error for SendNetTickFailed {}
-                NodeDownCause::Error(Arc::new(SendNetTickFailed))
-            }
+            // The typed transport error rides on the variant payload; thread
+            // it through directly rather than fabricating a stub.
+            Wire::SendNetTickFailed { source } => NodeDownCause::Error(source),
         }
     }
 }

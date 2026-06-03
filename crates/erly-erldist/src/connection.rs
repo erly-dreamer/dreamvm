@@ -44,7 +44,7 @@ const TAG_FRAG_CONT: u8 = b'F'; // 70
 /// Carried by [`DistEvent::Closed`]. Handshake-phase closure has its own,
 /// transport-shaped [`CloseReason`](crate::CloseReason) -- this type is for an
 /// already-established link going down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub enum NodeDownReason {
     /// The connection was closed: the peer sent EOF, the transport failed
     /// (reset / broken pipe), or a post-handshake frame failed to decode and
@@ -59,8 +59,69 @@ pub enum NodeDownReason {
     NetTickTimeout,
     /// Sending a keepalive tick to the peer failed (the transport write
     /// errored). OTP `nodedown_reason`: `{send_net_tick_failed, Error}` (a
-    /// 2-tuple in OTP; this variant is the erly-side flattening of it).
-    SendNetTickFailed,
+    /// 2-tuple in OTP; this variant carries the typed cause matching the OTP
+    /// wire shape).
+    ///
+    /// The typed cause rides on the variant payload at event-emission time,
+    /// so a consumer does not need a second `poll` to learn why the channel
+    /// went down. `Arc` permits `Clone` on the enum.
+    SendNetTickFailed {
+        /// The typed transport error that prevented the tick from being sent.
+        source: std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>,
+    },
+}
+
+impl NodeDownReason {
+    /// Construct a `SendNetTickFailed` reason for tests and mock adapters
+    /// where no real transport error is available.
+    ///
+    /// Production code should always supply the real typed source from the
+    /// transport write failure. Enable the `test-helpers` feature of
+    /// `erly-erldist` (or just use `cfg(test)` within the same crate) to
+    /// access this constructor in downstream test code.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn send_net_tick_failed_for_test(msg: impl Into<String>) -> Self {
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct StaticMsg(String);
+        impl fmt::Display for StaticMsg {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for StaticMsg {}
+
+        Self::SendNetTickFailed {
+            source: std::sync::Arc::new(StaticMsg(msg.into())),
+        }
+    }
+}
+
+impl PartialEq for NodeDownReason {
+    /// Variant-level equality: two `NodeDownReason` values are equal iff they
+    /// are the same variant. The `SendNetTickFailed` source is excluded from
+    /// comparison because `Arc<dyn Error>` does not implement `PartialEq`.
+    fn eq(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::ConnectionClosed, Self::ConnectionClosed)
+                | (Self::NetTickTimeout, Self::NetTickTimeout)
+                | (
+                    Self::SendNetTickFailed { .. },
+                    Self::SendNetTickFailed { .. }
+                )
+        )
+    }
+}
+
+impl Eq for NodeDownReason {}
+
+impl std::hash::Hash for NodeDownReason {
+    /// Variant-level hash, consistent with the variant-level `PartialEq`.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+    }
 }
 
 /// Events emitted by [`Connection::feed_bytes`].

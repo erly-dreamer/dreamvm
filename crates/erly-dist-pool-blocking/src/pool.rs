@@ -596,7 +596,7 @@ impl<A: Adapter> Pool<A> {
                         // survives the pool boundary (see
                         // `map_nodedown_reason`). The detail string is a
                         // separate human-readable diagnostic.
-                        let detail = String::from(nodedown_detail(reason));
+                        let detail = String::from(nodedown_detail(&reason));
                         let peer_reason = map_nodedown_reason(reason);
                         self.transition_peer_down(node, peer_reason, now, detail);
                         return;
@@ -1054,17 +1054,19 @@ fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
     match reason {
         NodeDownReason::NetTickTimeout => PeerDownReason::PeerNotResponding,
         NodeDownReason::ConnectionClosed => PeerDownReason::Closed,
-        NodeDownReason::SendNetTickFailed => PeerDownReason::SendNetTickFailed,
+        NodeDownReason::SendNetTickFailed { source } => {
+            PeerDownReason::SendNetTickFailed { source }
+        }
     }
 }
 
 /// Human-readable diagnostic for a [`NodeDownReason`], passed alongside the
 /// mapped [`PeerDownReason`] as the peer-down detail string.
-fn nodedown_detail(reason: NodeDownReason) -> &'static str {
+fn nodedown_detail(reason: &NodeDownReason) -> &'static str {
     match reason {
         NodeDownReason::NetTickTimeout => "net tick timeout",
         NodeDownReason::ConnectionClosed => "connection closed",
-        NodeDownReason::SendNetTickFailed => "send net tick failed",
+        NodeDownReason::SendNetTickFailed { .. } => "send net tick failed",
     }
 }
 
@@ -1112,8 +1114,8 @@ mod tests {
             PeerDownReason::Closed
         ));
         assert!(matches!(
-            map_nodedown_reason(NodeDownReason::SendNetTickFailed),
-            PeerDownReason::SendNetTickFailed
+            map_nodedown_reason(NodeDownReason::send_net_tick_failed_for_test("test")),
+            PeerDownReason::SendNetTickFailed { .. }
         ));
     }
 }

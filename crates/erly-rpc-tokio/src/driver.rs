@@ -258,7 +258,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
                 self.dispatch_waker(pending_id);
             }
             if let DistEvent::Closed { reason } = ev {
-                closed_reason = Some(ClosedReason::from(*reason));
+                closed_reason = Some(ClosedReason::from(reason.clone()));
             }
         }
 
@@ -332,7 +332,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         let reason = self
             .rpc
             .close_reason()
-            .map(|r| ClosedReason::from(*r))
+            .map(|r| ClosedReason::from(r.clone()))
             .unwrap_or(ClosedReason::ConnectionClosed);
         let _ = self.rpc.on_disconnect();
         self.drain_wakers_closed(reason);
@@ -435,7 +435,7 @@ pub async fn drive_loop<A: AsyncAdapter>(
                             // call, then tear the loop down with the reason.
                             driver.close_and_drain_wakers();
                             let reason = driver.rpc.close_reason()
-                                .map(|r| ClosedReason::from(*r))
+                                .map(|r| ClosedReason::from(r.clone()))
                                 .unwrap_or(ClosedReason::ConnectionClosed);
                             emit_closed(&events_tx, reason);
                             return;
@@ -456,7 +456,7 @@ pub async fn drive_loop<A: AsyncAdapter>(
                     }
                     StepResult::AdapterError(_) => {
                         let reason = driver.rpc.close_reason()
-                            .map(|r| ClosedReason::from(*r))
+                            .map(|r| ClosedReason::from(r.clone()))
                             .unwrap_or(ClosedReason::ConnectionClosed);
                         emit_closed(&events_tx, reason);
                         return;

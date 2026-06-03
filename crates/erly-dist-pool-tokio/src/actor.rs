@@ -176,7 +176,7 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
         for ev in &events {
             self.rpc.on_event(ev);
             if let DistEvent::Closed { reason } = ev {
-                closed_reason = Some(map_nodedown_reason(*reason));
+                closed_reason = Some(map_nodedown_reason(reason.clone()));
             }
         }
 
@@ -219,7 +219,9 @@ fn map_nodedown_reason(reason: NodeDownReason) -> PeerDownReason {
     match reason {
         NodeDownReason::NetTickTimeout => PeerDownReason::PeerNotResponding,
         NodeDownReason::ConnectionClosed => PeerDownReason::Closed,
-        NodeDownReason::SendNetTickFailed => PeerDownReason::SendNetTickFailed,
+        NodeDownReason::SendNetTickFailed { source } => {
+            PeerDownReason::SendNetTickFailed { source }
+        }
     }
 }
 
@@ -241,8 +243,8 @@ mod tests {
             PeerDownReason::Closed
         ));
         assert!(matches!(
-            map_nodedown_reason(NodeDownReason::SendNetTickFailed),
-            PeerDownReason::SendNetTickFailed
+            map_nodedown_reason(NodeDownReason::send_net_tick_failed_for_test("test")),
+            PeerDownReason::SendNetTickFailed { .. }
         ));
     }
 }

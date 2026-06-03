@@ -271,11 +271,14 @@ pub enum PeerDownReason {
     /// write itself failed.
     ///
     /// Matches OTP `net_kernel`'s `nodedown_reason => {send_net_tick_failed,
-    /// Error}` (a 2-tuple in OTP; see `kernel/src/dist_util.erl`). This
-    /// variant carries no payload because the underlying transport error is
-    /// on the `Err(..)` the adapter returned on the operation that detected
-    /// the failed send; the reason here mirrors OTP's coarse vocabulary.
-    SendNetTickFailed,
+    /// Error}` (a 2-tuple in OTP; see `kernel/src/dist_util.erl`). The
+    /// typed transport error rides on `source` at event-emission time,
+    /// mirroring the OTP wire shape. `Arc` permits `Clone` on the outer
+    /// event type.
+    SendNetTickFailed {
+        /// The typed transport error that prevented the tick from being sent.
+        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
+    },
     /// The peer's actor panicked. Carries the panic payload as a string
     /// (`&'static str` and `String` payloads are extracted; other payload
     /// types render as `<non-string panic payload>`). The pool catches the
@@ -321,7 +324,9 @@ impl fmt::Display for PeerDownReason {
             Self::Closed => write!(f, "peer closed the connection"),
             Self::LivenessProbeFailed { source } => write!(f, "liveness probe failed: {source}"),
             Self::AdapterError { source } => write!(f, "adapter error: {source}"),
-            Self::SendNetTickFailed => write!(f, "failed to send keepalive tick to peer"),
+            Self::SendNetTickFailed { source } => {
+                write!(f, "failed to send keepalive tick to peer: {source}")
+            }
             Self::Panicked(payload) => write!(f, "actor panicked: {payload}"),
             Self::Disconnect => write!(f, "local pool initiated disconnect"),
         }

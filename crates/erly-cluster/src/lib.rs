@@ -174,7 +174,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         // closed error and the consumer would see `Adapter(_)` for every
         // call after the first, breaking reconnect logic that matches on
         // `NodeDown`. See `erly-rpc::Rpc::close_reason`.
-        if let Some(reason) = self.rpc.close_reason().copied() {
+        if let Some(reason) = self.rpc.close_reason().cloned() {
             self.rpc.cancel(pending_id);
             return Err(SessionError::NodeDown {
                 reason: Some(reason),
@@ -858,7 +858,7 @@ impl<'a, A: Adapter> Session<'a, A> {
 /// events on a closed connection.
 fn observe_close_reason(events: &[DistEvent]) -> Option<erly_erldist::NodeDownReason> {
     events.iter().rev().find_map(|e| match e {
-        DistEvent::Closed { reason } => Some(*reason),
+        DistEvent::Closed { reason } => Some(reason.clone()),
         _ => None,
     })
 }

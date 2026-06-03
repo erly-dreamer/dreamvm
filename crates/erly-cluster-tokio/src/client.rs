@@ -870,7 +870,7 @@ where
 /// one wins.
 fn observe_close_reason(events: &[DistEvent]) -> Option<NodeDownReason> {
     events.iter().rev().find_map(|e| match e {
-        DistEvent::Closed { reason } => Some(*reason),
+        DistEvent::Closed { reason } => Some(reason.clone()),
         _ => None,
     })
 }

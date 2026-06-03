@@ -343,18 +343,15 @@ The following items require the thread-per-peer architecture
 - **Topology consensus**: surfaced to the consumer via
   per-peer state. First-class consensus reconciliation is
   consumer-policy. Trigger: a consumer requires it.
-- **`SendNetTickFailed` typed transport error**: OTP's
-  `{send_net_tick_failed, Error}` is always a 2-tuple carrying
-  the transport-level error. The pool discards it because
-  `DistEvent::Closed { reason: SendNetTickFailed }` is
-  returned via the `Ok(events)` path from the adapter, after
-  `signal_closed_or_err` has already consumed the `DriverError`.
-  Threading the error through requires either changing
-  `NodeDownReason::SendNetTickFailed` in `erly-erldist` (breaks
-  `Copy` on that enum and touches many consumers) or changing
-  `DistEvent::Closed` to carry an optional error. Deferred
-  until the erldist / adapter layer is ready. Trigger: an
-  erldist-layer change that threads the error through.
+- **`SendNetTickFailed` typed transport error**: Delivered.
+  `NodeDownReason::SendNetTickFailed` now carries
+  `source: Arc<dyn Error + Send + Sync + 'static>` at
+  event-emission time, matching OTP's
+  `{send_net_tick_failed, Error}` 2-tuple. `PeerDownReason::
+  SendNetTickFailed` mirrors the same shape and threads the
+  source through the pool boundary. `Copy` was dropped from
+  `NodeDownReason` (one variant carries `Arc`); `Clone` and
+  variant-level `PartialEq`/`Eq`/`Hash` are implemented.
 
 #### Out-of-domain (permanent)
 

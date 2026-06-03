@@ -998,7 +998,7 @@ impl Rpc {
             // Keep the first reason if we somehow see multiple closes -- the
             // first one is the genuine cause.
             if self.close_reason.is_none() {
-                self.close_reason = Some(*reason);
+                self.close_reason = Some(reason.clone());
             }
             let _ = self.on_disconnect();
             return None;

@@ -1516,7 +1516,7 @@ impl NodeCore {
                 // surface the original `Closed` to the client's drive loop
                 // (-> Rpc Status::Unknown), preserving its reason payload.
                 DistEvent::Closed { reason } => {
-                    self.peer_down_cleanup(peer, (*reason).into());
+                    self.peer_down_cleanup(peer, reason.clone().into());
                     for_client.push(ev);
                 }
                 DistEvent::BadFrame { .. } => {

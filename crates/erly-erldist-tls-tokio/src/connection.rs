@@ -238,7 +238,9 @@ impl TlsDistState {
     ) -> Vec<DistEvent> {
         if !self.closed_signaled {
             self.closed_signaled = true;
-            self.push_lifecycle(DistConnectionEvent::PeerClosed { reason });
+            self.push_lifecycle(DistConnectionEvent::PeerClosed {
+                reason: reason.clone(),
+            });
             self.push_lifecycle(DistConnectionEvent::Closed);
             events.push(DistEvent::Closed { reason });
         }
@@ -490,16 +492,21 @@ impl TlsDistConnection {
             Ok(()) => Ok(()),
             Err(source) => {
                 let reason = if tick_was_idle {
-                    NodeDownReason::SendNetTickFailed
+                    // Thread the typed transport error into the variant so
+                    // consumers see the cause at event-emission time.
+                    NodeDownReason::SendNetTickFailed {
+                        source: std::sync::Arc::new(source),
+                    }
                 } else {
+                    drop(source);
                     NodeDownReason::ConnectionClosed
                 };
                 // Record the attributed close on the lifecycle stream (a
                 // `PeerClosed { reason }` then `Closed`, observable via
-                // `lifecycle_events()`); the typed transport error still rides
-                // on the returned `Err`.
+                // `lifecycle_events()`). The connection is now closed;
+                // Err(Closed) is correct since subsequent calls also return it.
                 let _ = self.state.signal_closed(reason, vec![]);
-                Err(source)
+                Err(TlsDistTokioError::Closed)
             }
         }
     }
@@ -598,18 +605,23 @@ impl AsyncAdapter for TlsDistConnection {
             self.state.enqueue_tick()?;
         }
 
-        if !self.state.write_buf.is_empty()
-            && flush_tls_write_buf(stream, &mut self.state).await.is_err()
-        {
+        let flush_result = if !self.state.write_buf.is_empty() {
+            Some(flush_tls_write_buf(stream, &mut self.state).await)
+        } else {
+            None
+        };
+        if let Some(Err(flush_err)) = flush_result {
             // The flush failed. Attribute the cause: a tick-only buffer
-            // (idle connection) folds to `SendNetTickFailed`; anything else
+            // (idle connection, flush_err attributable to the tick) folds
+            // to `SendNetTickFailed` with the typed source; anything else
             // (user data, possibly mixed with a tick) folds to
-            // `ConnectionClosed`, as OTP does. The typed transport error is
-            // not surfaced here, matching the EOF and net-tick-timeout close
-            // paths.
+            // `ConnectionClosed`, as OTP does.
             let reason = if tick_sent && tick_was_idle {
-                NodeDownReason::SendNetTickFailed
+                NodeDownReason::SendNetTickFailed {
+                    source: std::sync::Arc::new(flush_err),
+                }
             } else {
+                drop(flush_err);
                 NodeDownReason::ConnectionClosed
             };
             let events = self.state.signal_closed(reason, vec![]);

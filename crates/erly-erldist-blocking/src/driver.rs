@@ -646,10 +646,23 @@ pub fn poll<T: BlockingTransport>(
                     state.bytes_received_at_last_tick = state.bytes_received;
                 }
                 Err(e) => {
-                    // A dedicated keepalive-tick send failed.
+                    // A dedicated keepalive-tick send failed. Thread the typed
+                    // io::Error into the variant so consumers see the cause at
+                    // event-emission time (the Closed event) rather than having
+                    // to poll a second time for a follow-up Err. The follow-up
+                    // Err path (signal_closed_or_err's second parameter) records
+                    // a synthesized sentinel; the variant source is the
+                    // authoritative cause per ADR 0026.
+                    let source: std::sync::Arc<dyn std::error::Error + Send + Sync + 'static> =
+                        std::sync::Arc::new(e);
+                    let follow_up = DriverError::Write {
+                        source: io::Error::other(
+                            "tick write failed; typed cause in NodeDownReason::SendNetTickFailed.source",
+                        ),
+                    };
                     return state.signal_closed_or_err(
-                        NodeDownReason::SendNetTickFailed,
-                        DriverError::Write { source: e },
+                        NodeDownReason::SendNetTickFailed { source },
+                        follow_up,
                     );
                 }
             }

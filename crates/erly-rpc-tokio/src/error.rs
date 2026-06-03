@@ -26,7 +26,7 @@ impl From<erly_erldist::NodeDownReason> for ClosedReason {
         match r {
             NodeDownReason::ConnectionClosed => ClosedReason::ConnectionClosed,
             NodeDownReason::NetTickTimeout => ClosedReason::NetTickTimeout,
-            NodeDownReason::SendNetTickFailed => ClosedReason::SendNetTickFailed,
+            NodeDownReason::SendNetTickFailed { .. } => ClosedReason::SendNetTickFailed,
         }
     }
 }

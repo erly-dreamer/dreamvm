@@ -21,4 +21,5 @@ rand = { workspace = true }
 
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
+erly-erldist = { path = "../erly-erldist", features = ["test-helpers"] }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
