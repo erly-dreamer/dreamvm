@@ -24,6 +24,25 @@ this doc becomes a graveyard.
 
 ## Cross-cutting work
 
+- **Scope-doc-vs-code coherence sweep (post-audit follow-up).** The
+  2026-06-03 audit round surfaced scope-doc-vs-code drift in eight
+  crates as incidental finds (eprof-blocking's Pids variant + behaviour
+  guarantee + FileRead shape, erldist-tls-tokio's dropped
+  `TlsHandshake(rustls::Error)` variant still in the scope-doc error
+  table, mnesia's dcd_log header shape + temp-file extensions,
+  process-info's missing `DictionaryKey (OTP 26.2+)` Peer-OTP entry,
+  io-host-core's batch contract claim, supervisor-host-core/blocking
+  scope/code divergence on `Completion::RetainEntry` / `StartOutcome`,
+  dist-pool-blocking's public-surface ADR 0030 leakage). All eight
+  closed in the round, but each was found by the auditor reading one
+  crate at a time. Per `feedback_periodic_cross_cutting_audits`: when a
+  pattern surfaces in N siblings, sweep all siblings. ADR 0005 + the
+  `check-scope-docs` / `check-roadmap-status` xtask gates cover error-
+  table coherence and ready/must-build coherence but not the wider
+  "scope doc claims X behaviour, code does Y" axis. Worth a single
+  cross-cutting sweep pass via `docs/process/periodic-audit.md` -- one
+  iteration per crate, axis-1 (claims vs code state) only.
+
 - **Cross-substrate behavioural differential -- DONE (battery landed).** Built
   as `erly-node-substrate-conformance`'s conformance battery (`run_all` over a
   `ConformanceSubject`): identity/registry + the full exit/link/monitor/terminate
@@ -495,6 +514,54 @@ this doc becomes a graveyard.
   the deleted handler install.
 
 ## Known bugs (latent)
+
+- **`NodeDownReason::SendNetTickFailed` flattens its transport error.**
+  Surfaced in the 2026-06-03 audit round (`dist-pool-blocking` F-0002),
+  deferred during that close. The variant is `Copy` and used in ~30
+  call sites across `erly-erldist` / `erly-dist-pool-*` / `erly-rpc` /
+  `erly-cluster`. Widening it to carry the typed source loses `Copy`
+  and ripples through `erly-erldist::signal_closed_or_err`, which today
+  returns the event batch via `Ok(events)` and discards the
+  `DriverError` before it reaches the pool. Resilience.md gap (typed
+  source flattened to a unit variant); revisit as a coordinated
+  `Copy`-removal sweep + driver lift, OR widen `NodeDownReason` /
+  `PeerDownReason` independently if `Copy` is dropped for unrelated
+  reasons (no current ergonomic cost is documented as load-bearing).
+  Documented Deferred entry in `docs/crates/erly-dist-pool-blocking.md`.
+
+- **`erly-erpc-host-tokio` reply channel is `mpsc::unbounded`, so a
+  producer outpacing the consumer grows memory unbounded.** Surfaced
+  in the 2026-06-03 audit (F-0002) under the "channel-full back-signal"
+  framing; the audit's specific framing didn't apply (no `Full` case
+  on unbounded channels), but the underlying back-pressure concern is
+  real. The blocking sibling uses `crossbeam::bounded` and blocks until
+  space is available -- different shape, no growth. Latent; revisit
+  when a deployment shape calls for bounded back-pressure on the
+  tokio adapter (typically: high-fanout erpc producers, slow consumer).
+
+- **`erly-supervisor-host-core::apply_start_outcome` Temporary branch
+  has no natural trigger path.** The branch at host.rs:597-598 is
+  defensive: temporary children don't enter `pending_starts` via
+  normal flow (they aren't restarted), so a Temporary spec reaching
+  `apply_start_outcome(idx, Ok(Ignored))` is by construction
+  unreachable. The natural Temporary + Ignored path is via
+  `register_ignored_child` which IS tested. The fresh-eyes review
+  on 2026-06-03 caught a misnamed test claiming to cover the branch;
+  test was renamed (the rename is honest; the branch is still
+  uncovered). Either delete the branch pre-1.0 (simplicity.md dead-
+  code rule) or add a `pub(crate)` test seam to exercise it. Defer
+  to the next time this code is opened.
+
+- **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
+  default flipped from accept-takeover (`true`) to `Decline`.** The
+  2026-06-03 audit fix (F-0002) changed the hardcoded `resolve_alive
+  -> true` to the OTP-faithful `is_pending`-driven decision, exposed
+  via the new `AliveResolution` config. Default is `Decline` so the
+  client rejects simultaneous-connect takeovers unless the consumer
+  explicitly opts in to `Replace`. Behavioural change vs prior
+  semantics; not yet a known regression, but downstream consumers
+  may need to set `AliveResolution::Replace` if they relied on the
+  old accept-by-default behaviour. Documented in the scope doc.
 
 - **`erly-node-blocking` drive loops never poll node events, so node-level
   peer lifecycle never reaches a mailbox-only consumer.**

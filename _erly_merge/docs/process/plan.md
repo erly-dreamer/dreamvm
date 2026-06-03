@@ -66,67 +66,122 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Invariants-bypass audit + `Node::subscribe` OTP-fidelity
-tightening.** A cross-cutting axis sweep (dispatched after the
-prior chunk's `unregister_client_pid` find suggested a class of
-"internal API bypassed the public invariant" bugs) caught two
-real bypasses; the same chunk also closed the
-double-subscribe-overwrites-silently footgun.
+**External-auditor round (2026-05-29 .. 2026-06-03) closed.**
+All 34 findings files in `~/audits/erly/findings/` triaged and
+resolved across ~26 fix commits; preflight green on the merged
+result. The audit was filed against late-May HEAD and several
+finding files described pre-refactor shapes; ALREADY-DONE and
+STALE verdicts dominated `erly-node-tokio` (10/10), the
+post-refactor `net-kernel` family, `erly-supervisor-host-blocking`
+(8/13), and most of `erly-cluster-tokio`.
 
-- `Node::subscribe` / `subscribe_with_policy` /
-  `subscribe_with_options` on both nodes widened from
-  `Option<Mailbox>` to `Result<Mailbox, NodeError>` and now reject
-  a second-subscribe with `NodeError::AlreadySubscribed { pid }`
-  (foreign-pid case `Err(PidNotLocal)`). The freshly-allocated
-  `spawn_local*` paths bypass the gate by construction (they call
-  `mailbox_manager.subscribe` directly, not `Core::subscribe`).
-  Regression tests on both nodes; OTP-fidelity rationale is that a
-  process's mailbox lives once.
+Notable cross-cutting closures (the real bugs, not the doc
+drift):
 
-- Audit finding #1 (tokio): `NodeCore::demonitor` removed the
-  entry from `monitor_registry` but left a stale
-  `name_targeted_by_pid` reverse-index entry on monitor-by-name
-  with a locally-resolved name. Latent memory leak, not a
-  behavioural fault (no spurious DOWN -- `monitor_registry.remove`
-  returned `None` for the stale ref). Mirrored
-  `remove_inbound_monitor`'s cleanup pattern. The blocking node
-  was already correct via its `MonitorRegistry` wrapper. New
-  `_test_name_targeted_by_pid_len` seam; regression test
-  fails-then-greens vs the unfixed code.
+- **OTP-fidelity ordering**: `erly-genserver-{core,blocking,tokio}`
+  now sends `Outcome::StopWithReply`'s reply AFTER `G::terminate`
+  (gen_server.erl:2511-2516 try/after), via a new
+  `ApplyResult::StopWithReply` returned from `apply_outcome`.
 
-- Audit finding #2 (both nodes): `spawn_local_named` called
-  `named_processes.register_name` directly, skipping
-  `NodeCore::register_name`'s `undefined`-name guard AND leaking
-  the allocated pid + mailbox slot on `NameAlreadyRegistered`.
-  Both fail-paths now run BEFORE allocation: explicit
-  `undefined`-check returns `Err(InvalidName)`; `whereis(&name)`
-  probe returns `Err(NameAlreadyRegistered { name, current })`;
-  the post-allocation `register_name` call cannot now fail. New
-  `_test_subscribed_pid_count` seam on tokio (parity with
-  blocking); leak-checked regression tests on both nodes.
+- **Coerce-on-malformed sweep**: `erly-fprof` widened
+  `FprofAnalysis::compute` to `Result<_, InconsistentTrace>` and
+  installed the four OTP-faithful guards; `erly-io-lib` fixed the
+  `write_map` depth-limit off-by-one (renders first pair
+  unconditionally per io_lib.erl:876-893); `erly-erl-term`
+  rejected adjacent string literals, removed the `<<>>`
+  fabrication for `/binary` segments on integer values, added
+  `<<V:N/float>>` support, and installed OTP's `?UNICODE` filter
+  on `\x{...}` codepoints; `erly-disk-log` dropped both
+  hard-error guards that OTP falls through; `erly-code-host-core`
+  encodes paths as raw bytes (not UTF-8 codepoints) in
+  `path_to_charlist`.
 
-- Conformance scope-doc drift fix: the `Deferred (Out of scope)`
-  section listed monitor-by-name as "not yet exercised" while
-  the signal-tier coverage table 50 lines above already named
-  three pinned monitor-by-name scenarios. Periodic-audit axis-1
-  finding (scope-doc claims vs code state).
+- **Resilience.md (typed sources)**: `erly-fprof-blocking` adds
+  `ServerDown { server_pid, reason }` for fprof's plain-return
+  `{'EXIT', Pid, Reason}` 3-tuples; `erly-anchor` widens
+  `CompanionError::InvalidAction` to carry the offending term
+  and surfaces `AnchorError::Timeout { call }` instead of lying
+  with `Status::Pending`; `erly-erpc-host-{blocking,tokio}`
+  surface typed refuse reasons per erts_internal.erl:1065 and
+  widen the `catch_unwind` boundary; `erly-dist-pool-blocking`
+  widens `LivenessProbeFailed` / `AdapterError` / `FanOutError`
+  to carry `Arc<dyn Error>` typed sources (no more `String`
+  flattening); `erly-trace-blocking` adds the missing `is_badrpc`
+  guard on `port_fun`.
 
-**Prior chunks -- `register/2` rule-set completion + conformance
-battery refactor; substrate-tier monitor / register sweep;
-substrate-API monitor-by-name 3-bug class closed; inbound
-MonitorP stale entries; scheduled deep lattice proptest + MSRV
-CI gate; dflag-aware outbound link-EXIT; inbound
-MonitorP/DemonitorP + outbound link-EXIT on local death;
-bridge-tier realotp coverage audit; status-accuracy + readiness
-fleet pass (waves 1-4 + ADR 0036).** Detail in git log; collapsed per the
-overwrite rule.
+- **Real protocol bugs**: `erly-node-blocking::net_kernel`
+  classifier now handles the bare-atom `get_state` payload
+  (OTP's `net_kernel:get_state/0` sends an atom, not a 1-tuple)
+  and replies with the proper 4-key map -- previously peers hung
+  on `gen_server:call(net_kernel, get_state)`;
+  `erly-erldist-tls-tokio` wired `DynamicPeerName` (previously
+  discarded at all three acceptor sites -- deadlock),
+  `is_pending`-driven `resolve_alive` (was hardcoded `true`),
+  `signal_closed` on flush failure in `send`, EPMD-timeout
+  classification, `BadFrame -> DistEvent::Closed` event emission,
+  and dropped the dead `TlsHandshake(rustls::Error)` variant;
+  `erly-dist-pool-tokio` fixed `connect_peer_inner`'s literal `1`
+  attempt count that defeated `max_attempts > 1` policies.
+
+- **In-domain feature gaps**: `erly-erl-ast` accepts `{var, ANNO,
+  '_'}` wildcard record fields and prints `NativeRecord` as
+  OTP-canonical `#Module:Name{...}` (was a fabricated
+  `records:create(...)` call); `erly-supervisor-host-core` retains
+  the spec for non-temporary children on terminate (enables OTP's
+  `restart_child/2`) and adds the `StartOutcome::Ignored`
+  return; `erly-msacc` handles `{perf_counter, state_count}`
+  tuples + the `cnt` state-transition key.
+
+- **Pre-1.0 dead-code**: `erly-spec`'s `builtin_inhabited` drops
+  the spurious `"never"` entry (no OTP source) and surfaces
+  orphaned `-optional_callbacks` MFAs; `erly-crashdump` removes
+  the dead `"CP"` arm.
+
+Declines (~25 stanzas) appended to `~/audits/erly/false-positives.md`
+covering trust-model carve-outs (adversarial daemon hardening,
+DNS-resolver wait-for-close fidelity), simplicity costumes
+(ergonomic sugar with no consumer), and self-acknowledged
+zero-impact OTP-internal-state divergences. Soft declines carry
+explicit `Unlock:` conditions; hard declines none.
+
+The session also caught one fresh-eyes finding (renamed a
+misleading test in `erly-supervisor-host-core` -- a
+`Transient`-using test had been named
+`_drops_temporary_spec_on_restart`).
 
 
 ## Recent discoveries
 
-(empty -- prior discoveries routed to scope docs / by-design / git
-log; see the *Update protocol* note above on the loop's expected
-state for this section.)
+Routed from the audit-round close:
+
+- **Audit-snapshot drift is real.** ~30% of the round's findings were
+  ALREADY-DONE / STALE against late-May refactors. Future external rounds
+  benefit from a clear cutoff SHA or a pre-round "rebase your reading"
+  pass; otherwise PM spends triage cycles on shapes that no longer exist.
+  Surfaced for future audit briefing.
+
+- **Cross-cutting scope-doc-vs-code drift.** Eight crates had scope docs
+  asserting shapes the code no longer matches (`erly-eprof-blocking`'s
+  Pids variant + behaviour guarantee + error shape;
+  `erly-erldist-tls-tokio`'s dropped TlsHandshake variant; mnesia's
+  dcd_log header + temp-file extensions; supervisor-host scope/code
+  divergence; etc). Per `feedback_periodic_cross_cutting_audits`, sweep
+  siblings when a pattern surfaces. Worth a one-axis ADR 0005 release-
+  readiness coherence pass via the periodic audit.
+
+- **badrpc-gate ordering check + Result-match wrappers.** Cleanup-on-
+  transport-failure patterns (start RPC -> on Err best-effort stop ->
+  on Ok keep going) wrap the RPC in a `match Result<Term, _>` whose
+  first branch is the transport-outcome match, not the term-shape
+  match. xtask `check-badrpc-discipline`'s ordering subcheck doesn't
+  follow same-file helpers and flags this as a violation; the project
+  convention is the `// erly-no-badrpc-check:` annotation with a
+  Result-vs-Term reason. `erly-cprof-blocking::client::sample` carries
+  the precedent. Future cleanup-wrapping patterns will hit the same
+  shape -- worth a by-design.md entry if the pattern recurs.
+
+(Prior discoveries pre-audit: routed to scope docs / by-design /
+git log.)
 
 ## Eventually
 
