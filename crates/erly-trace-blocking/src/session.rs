@@ -179,6 +179,18 @@ impl<A: Adapter> TraceClient<A> {
 
         // Step 1: ask the remote node for an ip-port spec fun.
         let port_fun = self.run_rpc(encode_trace_port_spec_call())?;
+        // Guard before step 2: a {badrpc, Reason} from dbg:trace_port/2
+        // (e.g. nodedown during the call, system_limit on spawn) must not
+        // be forwarded as the fun argument to dbg:tracer/2.  Without this
+        // check the badrpc tuple reaches encode_tracer_call and the failure
+        // surfaces as an incorrect "dbg:tracer" call label rather than the
+        // true "dbg:trace_port" origin.
+        if let Some(reason) = is_badrpc(&port_fun) {
+            return Err(TraceClientError::BadRpc {
+                call: "dbg:trace_port",
+                reason: Box::new(reason.clone()),
+            });
+        }
 
         // Step 2: install the tracer using the spec fun. Errors
         // surface as RemoteRefused.
