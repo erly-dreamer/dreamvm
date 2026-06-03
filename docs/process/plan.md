@@ -192,28 +192,27 @@ proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-**Root cause (this session):** the daemon's
-`Phoenix.Tracker.Shard` (pid 108 in the dispatch trace) calls
-`Phoenix.PubSub.broadcast_from!/4 ->
-Phoenix.PubSub.PG2.broadcast/4 -> pg:get_members/2 ->
-Elixir.Registry.dispatch/3 -> ...`, then raises. The Shard's
-`terminate/2` formats the exception with
-`Elixir.Exception.format_stacktrace_entry/1` +
-`Elixir.Macro.inspect_atom/2`, fanning into ~5000 dispatch lines of
-inspect/translator activity, then the parent `Phoenix.Tracker`
-supervisor (pid 107) `erlang:throw/1`s, then the cascade hits
-`supervisor:terminate/2` on pids 99, 100, 103, 105, 109, 111 (the
-whole `dream_acceptance` + Phoenix + ThousandIsland supervision
-tree), then `ThousandIsland.ShutdownListener:terminate/2`. **All of
-this happens BEFORE the test client TCP connection arrives.** The
-test client's TLS handshake later succeeds; the trap drain returns
-the right `{ok, Resource(sslsocket)}` for the parked acceptor pid;
-but the listener-stop has already cancelled the other 4 trap-driver
-tokio tasks (their `tx.send` never fires; their channels go
-`Disconnected`, surfaced this session by the new
-`dreamvm-trap-drain owner=... -> DISCONNECTED` trace line). The
-"awoken" acceptor pid then has nowhere to dispatch to -- its
-supervisor is gone.
+**Root cause (this session, named via `DREAMVM_TRACE_EXCEPTIONS=1`):**
+the daemon's OTP `logger_std_h` (the standard logger handler) calls
+`io:put_chars(standard_io, IoList)` to write a log line and the BIF
+raises `badarg`. The handler then attempts the stderr fallback
+(`io:put_chars(standard_error, "Failed to write log message to
+stdout, trying stderr\n", ...)`) -- which ALSO raises `badarg`. OTP
+removes the handler (`{removed_failing_handler, default}` and
+`{removed_failing_handler, simple}` on stdout). At some point in
+the cascade the `logger` ETS table itself is also lost (the
+trace's first `logger_config:get/2 -> badarg` exceptions appear on
+every post-boot user process: `ets:lookup(logger, ...) -> badarg`
+because the named table no longer exists). Every subsequent
+`logger:macro_log` call raises, killing the calling process. The
+cascade unwinds the whole `dream_acceptance` + Phoenix +
+ThousandIsland supervision tree before the test client TCP
+connection arrives.
+
+The earlier "Phoenix.Tracker.Shard broadcast crash" hypothesis
+(prior commit's plan update) was wrong -- the Shard's
+`terminate/2` was the cleanup path AFTER a `logger_config:get/2
+badarg`, not the root cause.
 
 **One substrate root cause closed this session.** `EtsRegistry::
 handle_owner_exit` (`crates/dreamvm-ets/src/registry.rs`) was fully
@@ -226,46 +225,44 @@ restarting it (each retry's `:ets.new(name, [:set, :named_table,
 After the fix, `Tracker:init/1` runs once. The Shard-broadcast crash
 is the same one without an ETS leak repeating it.
 
-**Remaining gap (the primary one):** the Shard's broadcast raises on
-its first heartbeat / gossip. The dispatch trace just before the
-crash shows `Phoenix.PubSub.PG2.broadcast/4 -> pg:get_members/2 ->
-Elixir.Registry.dispatch/3`. The in-process probe at
-`phase6_3_liveview_mount.rs` does not observe this crash because it
-forces `std::process::exit(0)` on first 200 OK -- the daemon stays
-alive long enough for the broadcast timer to fire.
-
 **Next-iter targets** (ordered by leverage):
 
-1. **Add a `DREAMVM_TRACE_EXCEPTIONS=1` mode** that emits the
-   exception class / reason / first stacktrace entry at every
-   `op_raise` / `op_make_error` / `InterpError::Exception`
-   construction. Right now the dispatch trace shows "process X did
-   N inspect calls" -- we infer there was an exception but the
-   reason is invisible. The Shard crash's reason names the bug
-   directly (probably `:noproc`, `:undef`, or a `Registry`
-   `:badarg`); print it and the diagnosis becomes a one-liner.
-2. **Read the Shard broadcast path in `phoenix_pubsub/lib/
-   phoenix/pubsub/pg2.ex` end to end** and trace which call on
-   that path can't return successfully in DREAM's substrate.
-   Candidates that match `pg:get_members/2 -> Registry.dispatch/3`
-   shape: `Registry.lookup` returning empty when it shouldn't;
-   `pg:get_members` returning a stale pid that fails on send; the
-   `Phoenix.PubSub.PG2:broadcast/4` worker spawn-and-deliver
-   pattern hitting an unimplemented BIF.
+1. **Diagnose `io:put_chars/2` on `standard_io` and `standard_error`
+   in the daemon.** In OTP these are registered names (or device
+   ports) set up by kernel boot. DREAM's daemon hits `badarg` on
+   both. Likely root: the port-table / registered-name surface for
+   `standard_io` / `standard_error` is missing in the daemon path
+   but present in the in-process probe (the probe uses the test
+   process's stdio, which is plumbed through the test runner's
+   io_server). Confirm by tracing the port-table state at the
+   moment of the failure, then provide either: real stdio ports for
+   the daemon (matching OTP's `prim_tty`/`standard_error` server
+   shape), or a stub `io` server intercept that consumes writes
+   into DREAM's tracing backend (parallel to `dream_log_handler`).
+2. **Diagnose `logger` ETS table loss.** Once the io fix lands,
+   most processes survive their log path. If `logger_config:get/2
+   badarg` still appears, the table itself is being destroyed.
+   With the freshly-wired `cleanup_owned_ets_tables`, check
+   whether `logger_server` exits at some point (the trace at
+   `dreamvm-exception pid=24 class=Exit reason=normal` is a
+   suspect; pid 24 may be `logger_server` -- needs registered-name
+   labeling in the exception trace to confirm).
 3. **In-process probe extension** -- add a sleeping loop AFTER the
-   200 OK assertion in `phase6_3_liveview_mount.rs` so the
-   Shard.heartbeat timer fires. If the in-process probe ALSO
-   crashes, the bug is reproducible without the daemon binary at
-   all.
+   200 OK assertion in `phase6_3_liveview_mount.rs` so the boot
+   cascade has time to fire. If the in-process probe ALSO crashes
+   under the same condition, the bug is reproducible without the
+   daemon binary; if it does NOT crash, the daemon-only surface
+   (stdio ports, the std::thread scheduler drive) is the gap.
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
 `dreamvm-tls-accept`, `dreamvm-trap-drain ... -> DISCONNECTED`,
-`dreamvm-trap-resume pid=... -> wake|drop`) + the dist-less
-single-daemon variant + `drive_scheduler_until_signal` +
-`cleanup_owned_ets_tables` are durable infra; they stay on `main`
-to keep the next iter cheap. The
-`g1b_single_daemon_no_dist_get_returns_liveview_html` test is the
-focused empirical-loop probe.
+`dreamvm-trap-resume pid=... -> wake|drop`,
+`DREAMVM_TRACE_EXCEPTIONS=1 -> dreamvm-exception pid=... class=...
+reason=... frame0=...`) + the dist-less single-daemon variant +
+`drive_scheduler_until_signal` + `cleanup_owned_ets_tables` are
+durable infra; they stay on `main` to keep the next iter cheap.
+The `g1b_single_daemon_no_dist_get_returns_liveview_html` test is
+the focused empirical-loop probe.
 
 When the daemon GET returns 200, drop the `#[ignore]` from both
 `g1b_single_daemon_get_returns_liveview_html` and
