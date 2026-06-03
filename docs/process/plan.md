@@ -153,17 +153,29 @@ parse+lower timings (`dreamvm-autoload-entry`,
 durable diagnostic surface for any autoload-park or slow-lowering
 question.
 
-**Cluster path still ignored.** The 3-daemon cluster G1b test
-returns 0-byte responses on every GET attempt. The trace shows
-Bandit's acceptor processes calling `ssl:transport_accept/1`
-repeatedly in a loop, indicating the TLS handshake errors out and
-ThousandIsland's accept loop retries on `econnaborted` / `einval`
-shapes. Eventually `AcceptorPoolSupervisor` hits `max_restarts` and
-the listener goes down (subsequent connects get "Connection
-refused"). This is a different failure mode than the previously-
-suspected Tracker.Shard registration race; the actual issue is in
-the TLS-accept path's error handling under the cluster's load
-pattern (5 acceptors x 3 daemons + cross-node dist seed dials).
+**Cluster path still ignored.** Bisection finding (this session):
+the cluster G1b failure is NOT cluster contention. A new
+single-daemon variant `g1b_single_daemon_get_returns_liveview_html`
+(at `crates/dreamvm-acceptance/tests/cluster.rs`) reproduces the
+same failure mode -- the daemon-vs-in-process-probe gap is the
+substrate issue, regardless of clustering.
+
+Empirical findings from instrumenting the daemon path:
+- TLS handshake completes in microseconds when polled (timestamp
+  trace shows `starting TLS handshake` -> `TLS handshake OK` span
+  ~916 microseconds wall-clock).
+- The trap_io spawned future runs OK on a worker; tx.send returns
+  Ok (verified by per-trap diagnostic prints).
+- The scheduler's `resume_completed_traps` IS being called
+  repeatedly (sched-resume "has_pending after retain, calling
+  drain" fires continuously while traps are queued).
+- BUT after the daemon's TLS handshake completes, the BEAM-side
+  bandit handler never starts. The acceptor process's trap result
+  is sent but appears not picked up by drain within the test
+  budget. The test process eventually times out and SIGTERMs the
+  daemon; the listener begins terminating; pid_x's trap fires
+  *during* shutdown so its result is dropped (process already
+  reaped by retain).
 
 The G1b cluster test body is fully wired for when this closes:
 - `get_with_retry` helper (settle + bounded retry; tuned to avoid
@@ -180,28 +192,33 @@ proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-Bisect the cluster TLS-accept failure mode:
+Close the daemon-vs-probe scheduler-drive gap:
 
-1. Add structured tracing (or temporarily-eprintln) inside
-   `tls_listener_accept` to log the exact `io::Error::kind()` and
-   message for each failed handshake. The acceptor-loop trace
-   shows transport_accept returning quickly with an error; we need
-   to see which error.
-2. Try a single-node daemon variant (no TLS dist, no cross-node
-   seed dials) to bisect: if it works, the cluster contention is
-   the issue; if it still fails, the daemon's run_until_signal
-   loop shape vs the in-process probe's tight run_one loop is the
-   gap.
-3. Verify `io_error_term` mapping: today every IO error kind
-   collapses to `closed`. If a real `econnaborted` or `einval`
-   gets through during a retry-storm, it should map distinctly so
-   ThousandIsland's accept-loop retries correctly.
+1. **Time the gap between trap-complete and trap-drain.** The
+   `[trap_io] tx.send Ok` print fires immediately when the future
+   completes. The next `[sched-resume] draining trap for owner=...`
+   should fire within ~1ms (daemon loops every 1ms via active_wait).
+   Measure: do they actually pair up? If there's a long gap, the
+   scheduler isn't being driven during that window.
+2. **Move scheduler.run_one off the tokio runtime.** The in-process
+   probe drives `sched.run_one()` on a `std::thread::spawn`'d thread
+   that calls `handle.enter()`. The daemon drives it inside
+   `runtime.block_on(run_node)` on a tokio worker. Try the in-
+   process probe's shape: spawn a dedicated OS thread for the
+   scheduler drive loop; main thread handles dist polling via tokio.
+3. **Verify the IO driver actually fires futures.** The TLS-accept
+   future's `l.accept().await` is parked on a tokio mio readiness.
+   When the OS notifies, the future's waker is scheduled. With 32
+   workers, this should be near-instant. If empirically it's slow,
+   either the IO driver is constrained or our trap_io spawn is
+   landing on a starved queue.
 
-Once the cluster GET returns 200, drop the
-`g1b_liveview_mounts_over_https` `#[ignore]` and continue with the
-WebSocket leg (the test body is already wired). Then move on to
-`g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`,
-and `g1b_rolling_reload_keeps_sessions`.
+When the daemon GET returns 200, drop the `#[ignore]` from both
+`g1b_single_daemon_get_returns_liveview_html` and
+`g1b_liveview_mounts_over_https`. Then move on to
+`g1b_pubsub_broadcast_crosses_nodes`,
+`g1b_presence_diff_crosses_nodes`, and
+`g1b_rolling_reload_keeps_sessions`.
 
 ## Last completed
 
