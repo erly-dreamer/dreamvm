@@ -552,6 +552,27 @@ this doc becomes a graveyard.
   code rule) or add a `pub(crate)` test seam to exercise it. Defer
   to the next time this code is opened.
 
+- **`Status::Pending` semantic-meaning sweep across the
+  RPC-using fleet.** The `erly-anchor` F-0003 fix replaced
+  `AnchorError::Rpc(Status::Pending)` with a dedicated
+  `AnchorError::Timeout { call }` because after a deadline fires
+  and `rpc.cancel()` runs, the entry is a `Cancelled` tombstone --
+  matching `Status::Pending` against a dead entry tells the
+  caller "still in flight" when it isn't. The same shape may
+  exist in every other crate that consumes `erly_rpc::Status` in
+  a drive loop: today that's `erly-cluster` (3 sites in `lib.rs`),
+  `erly-cluster-tokio` (2 sites in `client.rs`), `erly-cluster-fanout`
+  (1 site in `session.rs`), `erly-fprof-tokio` (1 site in
+  `client.rs`), and `erly-anchor` itself still matches at
+  `anchor.rs:473` (likely the pre-timeout-cancel branch, which is
+  fine). Per `feedback_review_grep_for_antipattern`, sweep the
+  siblings when an antipattern surfaces in one. Each site needs
+  one-question analysis: does this match see a `Status::Pending`
+  only on still-in-flight calls (correct), or can it see one on a
+  just-cancelled-by-timeout entry (lying)? Defer until a real
+  consumer hits the wrong-status, or pick up as a one-axis
+  periodic-audit sweep.
+
 - **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
   default flipped from accept-takeover (`true`) to `Decline`.** The
   2026-06-03 audit fix (F-0002) changed the hardcoded `resolve_alive

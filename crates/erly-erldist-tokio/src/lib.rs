@@ -43,4 +43,6 @@ pub use handshake::{connect, connect_at};
 pub use listener::{
     AcceptedDistHandshake, DistListener, DistListenerNoEpmd, bind, bind_without_epmd,
 };
-pub use options::{AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions};
+pub use options::{
+    AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions, DynamicNameAssigner,
+};

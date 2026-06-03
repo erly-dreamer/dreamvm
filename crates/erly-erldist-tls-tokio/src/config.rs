@@ -9,26 +9,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use erly_symbols::NodeName;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls_pki_types::pem::PemObject;
 
-use erly_symbols::NodeName;
-
-/// Assigns a concrete node identity to an inbound `DFLAG_NAME_ME` peer.
-///
-/// Mirrors `erly_erldist_blocking::DynamicNameAssigner` and
-/// `erly_erldist_tokio::options::DynamicNameAssigner` for the TLS adapter.
-/// The closure receives the `host` string from the initiator's `send_name`
-/// frame and returns `Some((name, creation))` to accept the connection, or
-/// `None` to reject with `not_allowed`.
-///
-/// Reference: `dist_util.erl` `recv_name/1` DFLAG_NAME_ME handling,
-/// `dist_util.erl:1246-1270`.
-pub type DynamicNameAssigner =
-    std::sync::Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
-
-// Re-export AliveResolution so consumers do not need a direct erly-erldist-tokio dep.
-pub use erly_erldist_tokio::AliveResolution;
+// Re-export AliveResolution + DynamicNameAssigner from erly-erldist-tokio so
+// consumers do not need a direct erly-erldist-tokio dep AND do not get a fork
+// of the type alias (the closure type is identical; identity-type discipline
+// per ADR 0004 applies even to `pub type` aliases).
+pub use erly_erldist_tokio::{AliveResolution, DynamicNameAssigner};
 
 // ---------------------------------------------------------------------------
 // VerifyError
