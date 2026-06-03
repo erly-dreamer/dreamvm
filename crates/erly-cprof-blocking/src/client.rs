@@ -221,6 +221,9 @@ impl<A: Adapter> CprofClient<A> {
     ///   never reached the remote, so no cleanup is needed.
     ///
     /// If the stop call itself also fails, the first error is returned.
+    // erly-no-badrpc-check: the first `match` is on Result<Term, _> (transport
+    // outcome), not on the Term shape. is_badrpc runs inside extract_count and
+    // sample_after_start before any term-shape match.
     pub fn sample(
         &mut self,
         scope: &CprofScope,
