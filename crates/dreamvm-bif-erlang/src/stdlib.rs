@@ -1221,6 +1221,29 @@ pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Ex
     Ok(Term(Repr::Tuple(vec![date, time])))
 }
 
+/// `erlang:ref_to_list/1` -- format a reference as the Erlang shell string.
+///
+/// OTP exposes this as a NIF stub
+/// (`erts/preloaded/src/erlang.erl:5868`,
+/// `ref_to_list(_Ref) -> erlang:nif_error(undefined).`). Returns the
+/// shell-format charlist (`"#Ref<0.0.0.0>"` shape). Elixir's
+/// `Inspect.Reference:inspect/2` formatter invokes it to print a
+/// reference -- which happens on every crash-report / supervisor report
+/// containing a monitor ref; Phoenix's heartbeat crash report hits it.
+///
+/// DREAM's `erly_symbols::Ref::Display` produces `"#Ref<NodeName.id0.
+/// id1...>"` (node name in place of OTP's `0` placeholder for local
+/// refs); the consumer only cares about an inspect-time string, so the
+/// node-name substitution is harmless for v0.5.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "ref_to_list", arity = 1, cost = 1)]
+pub fn bif_erlang_ref_to_list_1(reference: Term) -> Result<Term, Exception> {
+    let Repr::Ref(r) = &reference.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let s = format!("{}", r.0);
+    Ok(string_to_charlist(&s))
+}
+
 /// `erlang:universaltime_to_localtime/1` -- convert a UTC calendar tuple
 /// `{{Y,M,D},{H,Mi,S}}` to local time per the host's timezone offset.
 ///
