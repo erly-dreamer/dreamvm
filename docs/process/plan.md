@@ -174,16 +174,56 @@ LiveView mount markup. The Phoenix.Tracker.Shard storm is gone.
 The Phoenix endpoints boot cleanly on all three daemons. The
 test still fails on the WS phx_reply leg (early EOF).
 
+**This turn (continued):** `ssl:getstat/{1,2}` shim landed
+(`dreamvm-bif-ssl`). Bandit / ThousandIsland call `ssl:getstat/1`
+on every connection close for telemetry; OTP's `#sslsocket{}`
+clause-based dispatch raises function_clause against DREAM's
+Resource-backed socket, killing the Bandit handler mid-close --
+which abruptly drops in-flight WS frames before they hit the
+wire. Stub returns `{ok, [{Stat, 0} ...]}`; Bandit's telemetry
+consumes the stats without depending on accuracy. Confirmed
+empirically by re-running `g1b_liveview_mounts_over_https` with
+`DREAMVM_TRACE_EXCEPTIONS=1`: the GET-handler pid (127) now exits
+with `{shutdown, local_closed}` instead of `{function_clause,
+[gen_server:terminate/9, ...]}`.
+
+**Remaining WS phx_reply blocker (post-getstat):** pid 128 (the
+WS-upgrade handler) still crashes with the same
+`{function_clause, [gen_server:terminate/9, ...]}` shape, but the
+root cause is upstream of getstat. Dispatch trace shows the
+crash chain is:
+
+  `Phoenix.LiveView.Channel:child_spec/1` ->
+  `Phoenix.Socket.PoolSupervisor:start_child/3` ->
+  repeated `Elixir.Kernel:inspect/1` /
+  `Elixir.Inspect.Algebra:to_doc/2` /
+  `Elixir.Inspect.Atom:inspect/2` /
+  `erlang:iolist_to_binary/1` chain ->
+  `Elixir.ArgumentError:exception/1` ->
+  `erlang:error/1` ->
+  `Bandit.DelegatingHandler:terminate/2` ->
+  `Bandit.WebSocket.Handler:handle_error/3`.
+
+So the WS upgrade path itself raises ArgumentError out of an
+Inspect.Algebra chain DURING channel-join supervisor setup,
+before the phx_join handler ever runs. The exact term being
+inspected (and which inspect-protocol or iolist BIF returns
+something off) needs the next iter -- candidates:
+`Elixir.Macro:inspect_atom/2` output, an atom_to_binary /
+atom_to_list shape mismatch, or an iolist_to_binary fed a
+non-iodata branch. The Inspect.Reference cosmetic noise is
+unchanged (still blinds the logger crash report); fixing it
+remains a useful side-quest but no longer the blocker.
+
 **Next-iter targets** (ordered by leverage):
 
-1. **Map the WS phx_reply path.** When the 3-daemon test sends
-   `phx_join`, the server reads/processes then closes the WS
-   without emitting any frame. The daemon log is partially
-   blindfolded by `Inspect.Reference.inspect/2 -> ArgumentError`
-   (Phoenix logger crash translator). Two paths:
-   (a) trace the channel-mount BIF surface and find the gap;
-   (b) fix `Inspect.Reference` first so the log is readable.
-   Likely (b) first -- a clean log makes (a) cheap.
+1. **Trace the inspect-chain ArgumentError on the WS path.** Add a
+   pre-error dispatch dump (the failing iolist_to_binary
+   arguments) or a targeted DREAMVM_TRACE_EXCEPTIONS=1 run
+   focused on the WS upgrade window. The failing path is
+   reproducible 1/1 against the 3-daemon test. Likely a single
+   BIF returning a wrong term shape into the Inspect.Algebra
+   pipeline.
 2. **`g1b_pubsub_broadcast_crosses_nodes` + Presence + rolling
    reload** -- the three remaining G1b assertions, gated on the
    WS leg (test bodies are empty stubs; rolling-reload also
