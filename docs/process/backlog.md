@@ -278,6 +278,52 @@ Each names the trigger that promotes it.
 
 In-DREAM cleanup blocked on concrete dependencies.
 
+- **`cached_atom!` macro allocates a temporary AtomTable per
+  init.** The macro in `dreamvm-bif-erlang/src/process.rs:223`
+  creates a fresh `dreamvm_atom_table::AtomTable::default()`
+  inside the OnceLock init closure, calls `intern`, then drops
+  the table -- 47 call sites and counting. The pattern works
+  because `AtomIndex` equality is on the canonical
+  `erly_symbols::Atom` string (not the per-table index), but
+  the temporary-table dance is fragile and unidiomatic. The
+  cleaner pattern is the one in `cmp.rs` / `type_tests.rs` /
+  `io_format.rs` / `stdlib.rs`: a `OnceLock<erly_symbols::Atom>`
+  built directly via `Atom::from_utf8(b"name")`, wrapped with
+  `Term::atom(a.clone())`. One sweep replaces all sites with
+  the simpler form; no observable behaviour change. Worth doing
+  alongside the next `#[bif]` macro sweep or as a standalone
+  small cleanup.
+
+- **`bif_send_3` opt parser uses the fragile `cached_atom!`
+  pattern for `noconnect` / `nosuspend`.** Same temp-AtomTable
+  allocation per init, comparing against runtime atoms. Works
+  by canonical-string equality but the smell is the same as
+  the macro entry above. Fold into that sweep.
+
+- **More hardcoded `nonode@nohost` checks may exist.** A search
+  in non-test code found one in `dreamvm-bif-pg::term_conv` (the
+  caller passes the live node atom, so it's correctly
+  parameterised), one in `term_to_binary.rs` (test helper),
+  and the legacy sentinel constant in `dreamvm-distribution::
+  local_identity`. Worth a wider audit before v1.0: any check
+  of the form `node.as_str() == "nonode@nohost"` that runs
+  during normal operation (not just non-distributed startup)
+  is a candidate for the live-identity treatment.
+
+- **`BifTable::resolve_bif` only covers `BIF_REGISTRY`, not
+  `PROCESS_BIF_REGISTRY`.** IR lowering's `require_bif` calls
+  `bif_resolver.resolve_bif(...)`. The resolver is implemented
+  only for the static `BifTable`. Today this is fine because
+  the gc_bif / bif1 / bif2 / bif3 opcodes (which use
+  `require_bif`) are never emitted for process-BIFs by OTP --
+  they're for arithmetic, comparison, list ops, etc. The
+  `bif0` opcode uses `require_ext_func` (no resolver
+  requirement) which is why `erlang:node/0` works as a
+  process-BIF. Latent risk: if a future OTP bump emits
+  `gc_bif*` for any process-BIF, the lowering fails with
+  `IrError::UnknownBif`. Worth tracking; the fix is to thread
+  the `ProcessBifTable` through the resolver chain.
+
 - **`#[bif]` macro registry entries still hand-listed.** The macro
   now emits the per-arity `_shim` wrapper (the
   `BifFn = fn(&[Term]) -> Result<Term, Exception>` sibling) so each
@@ -437,24 +483,8 @@ a cold pickup sees them.
   then subsequent signals see Runnable and skip the push).
   Promote when a double-enqueue is observed.
 
-- **`erlang:node/0` returns hardcoded `nonode@nohost` even on
-  a fully distributed node.** `bif_node_0` in
-  `dreamvm-bif-erlang/src/stdlib.rs:503` was written when DREAM
-  had no dist support and never updated for v0.5. The
-  `LocalNodeIdentity` machinery rewrites pids/refs/ports at
-  dist encode time so the wire correctly carries the live node
-  name; but in-VM, `node()` lies about the local identity. Real
-  consumers of `node()` (e.g. `pg.erl`'s `Node =:= node()` guard
-  on its nodeup handler, `global.erl`'s name-server messages,
-  Erlang code that registers with `{Mod, node()}` shapes) see
-  `nonode@nohost`. Worked around in this session's investigation
-  (`pg.erl::handle_info({nodeup, Node}, ...)` second clause
-  still fires because Node = peer name != `nonode@nohost`), but
-  the divergence is a real latent BEAM-compat bug. Fix: thread
-  the live node name from `Scheduler` (which holds the
-  `LocalNodeIdentity` shape) into `bif_node_0` via a process
-  context accessor; same shape `bif_node_1` already needs for
-  remote pid/ref/port arguments. Plumbing only.
+- **`erlang:node/0` returns hardcoded `nonode@nohost` -- CLOSED**
+  by this session's `Scheduler::with_node` plumbing.
 
 - **OTP `unlink/1` is async (Signal::Unlink + UnlinkAck);
   DREAM is sync.** `bif_unlink` calls `table.unlink(caller,
@@ -489,6 +519,19 @@ a cold pickup sees them.
   becomes deletable; until then a periodic perf-pass should
   measure actual worst-case stack depth so the number is
   evidence-backed.
+
+- **`ProcessTable::deliver_external` pushes to `pending_wakeups`
+  unconditionally.** The helper enqueues the wakeup whether the
+  target is `Waiting` (parked, status-flipped to `Runnable`
+  here), `Running` (already in slot, will get its wake via the
+  in-slot `ctx.wakeups` path), or `Runnable` (already on the run
+  queue). The unconditional push amplifies the `Pool::wake`
+  double-enqueue concern already in this doc -- if the target
+  is Runnable / Running, the wakeup is wasted (the scheduler
+  dequeues, finds nothing new to do, re-parks). Today the cost
+  is wasted slots, not correctness. A clean fix bundles with
+  the queue-membership tracking for `Pool::wake`; the same
+  `HashSet<ErlPid>` would gate `deliver_external`'s push too.
 
 - **`prim_tty:load/0` NIF-stub error storm at every daemon
   boot.** `standard_error_sup` cascades `gen_server:terminate`
