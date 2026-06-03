@@ -100,11 +100,11 @@ pub enum AnchorError<E: std::error::Error + 'static> {
 
     /// The caller-side deadline expired before the companion replied.
     ///
-    /// The RPC was cancelled and the pending entry is a `Cancelled`
-    /// tombstone after this error is returned; the entry is no longer
-    /// `Pending`. Consumers can distinguish "still waiting" from "gave
-    /// up waiting" by matching this variant instead of
-    /// `Rpc(Status::Pending)`.
+    /// The RPC was cancelled before this error is returned; `Rpc::cancel`
+    /// removes the pending entry and its alias-index entry, so a
+    /// subsequent `poll` on the same id returns `Status::Unknown` (not
+    /// `Status::Pending`). Consumers distinguish "still waiting" from
+    /// "gave up waiting" by matching this variant.
     #[error("rpc timed out waiting for reply to {call}")]
     Timeout {
         /// The companion function whose reply did not arrive in time

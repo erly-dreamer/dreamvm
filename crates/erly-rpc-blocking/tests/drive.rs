@@ -54,14 +54,15 @@ fn times_out_when_no_reply_arrives() {
 #[test]
 fn timeout_cancels_pending_entry() {
     // After a timeout, `drive` must cancel the pending slot so that any
-    // late-arriving reply is silently dropped instead of accumulating in
+    // late-arriving reply finds no index entry and is silently dropped,
+    // instead of leaving an Awaiting entry that accumulates in
     // `Rpc::pending` indefinitely (entry leak on every timed-out call).
     //
-    // Verification: `Rpc::cancel` is idempotent -- calling it on an
-    // already-Cancelled entry inserts the tombstone again and returns
-    // `Status::Unknown`.  Calling it on a still-Awaiting entry returns
-    // `Status::Pending`.  So a second `cancel` returning `Status::Unknown`
-    // proves that `drive` already cancelled the slot before returning.
+    // Verification: a fresh `cancel` on a still-Awaiting entry returns
+    // `Status::Pending`; on an absent entry (already cancelled and removed)
+    // it returns `Status::Unknown`. So a second `cancel` returning
+    // `Status::Unknown` proves that `drive` already cancelled the slot
+    // before returning.
     let (mut adapter, _sent) = MockAdapter::new(vec![]);
     let mut rpc = mock_rpc();
     let pending_id = start_call(&mut adapter, &mut rpc);
@@ -76,12 +77,13 @@ fn timeout_cancels_pending_entry() {
     assert!(matches!(err, DriveError::Timeout), "got {err:?}");
 
     // A second cancel on the same id must return Status::Unknown, proving
-    // drive already inserted the Cancelled tombstone.
+    // drive already cancelled the slot (entry no longer in the pending
+    // table).
     use erly_rpc::Status;
     let second_cancel = rpc.cancel(pending_id);
     assert!(
         matches!(second_cancel, Status::Unknown),
-        "expected Status::Unknown (entry already Cancelled by drive), got {second_cancel:?}"
+        "expected Status::Unknown (entry cleaned by drive's cancel), got {second_cancel:?}"
     );
 }
 

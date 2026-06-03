@@ -391,8 +391,9 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), AnchorE
 /// - `Err(AnchorError::Rpc(Status::Unknown))` when the dist channel
 ///   closes before the reply arrives.
 /// - `Err(AnchorError::Timeout { call })` when the caller-side deadline
-///   expires. The pending entry is a `Cancelled` tombstone at this point;
-///   `Status::Pending` is no longer the right description.
+///   expires. `Rpc::cancel` runs before the error is returned, so the
+///   pending entry and its alias-index entry are gone -- a follow-up
+///   `poll` returns `Status::Unknown`, not `Status::Pending`.
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,

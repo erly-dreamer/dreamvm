@@ -515,7 +515,8 @@ fn cleanup_now_action_failures_surfaces_cleanup_failed() {
 ///
 /// Pre-fix: `drive_pending` mapped `DriveError::Timeout` to
 /// `Rpc(Status::Pending)`, which told consumers the entry was still
-/// in-flight. Post-cancellation the entry is a `Cancelled` tombstone;
+/// in-flight. `Rpc::cancel` runs before the error returns, so the
+/// pending entry is gone (Status::Unknown on a follow-up poll);
 /// `Timeout { call }` is the correct shape, and it carries the call label
 /// so consumers can tell which RPC expired.
 #[test]
