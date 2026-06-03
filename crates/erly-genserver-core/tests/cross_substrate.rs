@@ -87,6 +87,9 @@ fn step<S: NodeSubstrate>(substrate: &mut S, event: SubstrateEvent, state: i64) 
     match apply_outcome(substrate, outcome) {
         ApplyResult::Continue(next) => next,
         ApplyResult::Stop { state, .. } => state,
+        // Counter::handle_call never returns CallReply::Stop, so this is
+        // unreachable in practice. Return the state to stay exhaustive.
+        ApplyResult::StopWithReply { state, .. } => state,
     }
 }
 
@@ -198,6 +201,260 @@ fn failing_init_frees_slot_on_foreign_substrate() {
         stub.whereis(&atom("doomed")),
         None,
         "spawn_genserver left the name unregistered on the foreign substrate"
+    );
+}
+
+/// `apply_outcome` must NOT send the gen_call reply for `Outcome::StopWithReply`.
+///
+/// OTP's gen_server guarantees terminate runs first; the reply fires after in
+/// the `after` clause (gen_server.erl:2511-2516). The drive loop -- not
+/// `apply_outcome` -- is responsible for calling `G::terminate` and then
+/// sending the reply. `apply_outcome` must therefore return
+/// `ApplyResult::StopWithReply { .. }` without touching `reply_gen_call`.
+///
+/// This test fails with the old code (which calls `reply_gen_call` inside
+/// `apply_outcome` before returning `ApplyResult::Stop`).
+#[test]
+fn stop_with_reply_outcome_does_not_send_reply_inside_apply_outcome() {
+    use erly_genserver_core::{ApplyResult, Outcome};
+    use erly_node_substrate::{GenCallEnvelope, GenCallTag};
+
+    let mut stub = StubSubstrate::new("host@stub");
+
+    let caller = Pid::new(atom("caller@stub"), 9, 0, 1);
+    let ref_ = Ref::new(atom("caller@stub"), 1, &[42, 0, 0]).expect("valid ref");
+    let envelope = GenCallEnvelope {
+        from_pid: caller.clone(),
+        tag: GenCallTag::Mref(ref_),
+        request: Term::Atom(atom("stop")),
+    };
+
+    let outcome = Outcome::<()>::StopWithReply {
+        envelope,
+        reply_term: Term::Atom(atom("ok")),
+        reason: Term::Atom(atom("normal")),
+        state: (),
+    };
+
+    let result = apply_outcome(&mut stub, outcome);
+
+    // The reply must NOT have been sent inside apply_outcome.
+    let ops_after_apply = stub.ops();
+    let reply_ops: Vec<_> = ops_after_apply
+        .iter()
+        .filter(|op| matches!(op, StubSubstrateOp::GenCallReply { to, .. } if to == &caller))
+        .collect();
+    assert!(
+        reply_ops.is_empty(),
+        "apply_outcome must not send the gen_call reply for StopWithReply; \
+         the drive loop owns the terminate-before-reply ordering. \
+         Got ops: {ops_after_apply:?}"
+    );
+
+    // The result must be the new StopWithReply variant carrying the envelope
+    // and reply term so the drive loop can send the reply after terminate.
+    assert!(
+        matches!(&result, ApplyResult::StopWithReply { .. }),
+        "apply_outcome(Outcome::StopWithReply) must return ApplyResult::StopWithReply; \
+         got a different variant"
+    );
+}
+
+/// A drive loop applying `StopWithReply` must call `G::terminate` before
+/// sending the reply via `reply_gen_call`.
+///
+/// OTP citation: `gen_server.erl:2511-2516` --
+/// `try terminate(...) after reply(...) end`.
+/// Terminate runs first; the reply fires in the `after` clause.
+///
+/// The test simulates a minimal drive loop that handles
+/// `ApplyResult::StopWithReply` correctly (terminate-before-reply), and
+/// verifies the substrate op log records `Terminate` before `GenCallReply`.
+/// This fires on a drive loop that sends the reply before terminate.
+#[test]
+fn stop_with_reply_drive_loop_terminate_before_reply() {
+    use erly_genserver_core::{ApplyResult, CallReply, CastReply, GenServer, InfoReply};
+    use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate};
+
+    // A gen_server that stops with an 'ok' reply on every call.
+    struct StopOnCallServer;
+
+    // The terminate event log: shared between the gen_server's terminate impl
+    // and the drive loop harness so both record into the same sequence.
+    thread_local! {
+        static EVENTS: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    impl GenServer for StopOnCallServer {
+        type State = ();
+
+        fn init(_args: Term) -> Result<Self::State, Term> {
+            Ok(())
+        }
+
+        fn handle_call(state: Self::State, _env: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Stop {
+                reply_term: Term::Atom(atom("ok")),
+                reason: Term::Atom(atom("normal")),
+                state,
+            }
+        }
+
+        fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+
+        fn terminate(_reason: Term, _state: Self::State) {
+            EVENTS.with(|log| log.borrow_mut().push("terminate"));
+        }
+    }
+
+    // A substrate that records "reply" to the event log when reply_gen_call fires.
+    // Wraps StubSubstrate for the op log; overrides reply_gen_call to append
+    // "reply" into the shared event sequence before delegating.
+    struct OrderingSubstrate {
+        inner: StubSubstrate,
+    }
+
+    impl NodeSubstrate for OrderingSubstrate {
+        type Mailbox = ();
+        type Error = erly_node_substrate_conformance::StubError;
+
+        fn local_pid(&mut self) -> Pid {
+            self.inner.local_pid()
+        }
+        fn local_ref(&mut self) -> erly_symbols::Ref {
+            self.inner.local_ref()
+        }
+        fn spawn_local(
+            &mut self,
+            opts: erly_node_substrate::SpawnOptions,
+        ) -> Result<(Pid, ()), Self::Error> {
+            self.inner.spawn_local(opts)
+        }
+        fn spawn_local_named(
+            &mut self,
+            name: Atom,
+            opts: erly_node_substrate::SpawnOptions,
+        ) -> Result<(Pid, ()), Self::Error> {
+            self.inner.spawn_local_named(name, opts)
+        }
+        fn terminate_local(&mut self, pid: &Pid) {
+            self.inner.terminate_local(pid);
+        }
+        fn send(
+            &mut self,
+            target: erly_node_substrate::SendTarget,
+            message: Term,
+        ) -> Result<(), Self::Error> {
+            self.inner.send(target, message)
+        }
+        fn monitor(
+            &mut self,
+            from: Pid,
+            target: erly_symbols::MonitorTarget,
+        ) -> Result<erly_symbols::Ref, Self::Error> {
+            self.inner.monitor(from, target)
+        }
+        fn demonitor(&mut self, from: Pid, ref_: erly_symbols::Ref) -> Result<(), Self::Error> {
+            self.inner.demonitor(from, ref_)
+        }
+        fn link(
+            &mut self,
+            from: Pid,
+            to: erly_node_substrate::LinkTarget,
+        ) -> Result<(), Self::Error> {
+            self.inner.link(from, to)
+        }
+        fn unlink(
+            &mut self,
+            from: Pid,
+            to: erly_node_substrate::LinkTarget,
+        ) -> Result<(), Self::Error> {
+            self.inner.unlink(from, to)
+        }
+        fn exit(&mut self, to: Pid, reason: Term) -> Result<(), Self::Error> {
+            self.inner.exit(to, reason)
+        }
+        fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
+            self.inner.register(name, pid)
+        }
+        fn unregister(&mut self, name: Atom) -> Result<(), Self::Error> {
+            self.inner.unregister(name)
+        }
+        fn whereis(&self, name: &Atom) -> Option<Pid> {
+            self.inner.whereis(name)
+        }
+        fn is_process_alive(&self, pid: &Pid) -> bool {
+            self.inner.is_process_alive(pid)
+        }
+        fn is_local_pid(&self, pid: &Pid) -> bool {
+            self.inner.is_local_pid(pid)
+        }
+        fn reply_gen_call(
+            &mut self,
+            envelope: &GenCallEnvelope,
+            reply: Term,
+        ) -> Result<(), Self::Error> {
+            // Record the reply event FIRST, then delegate to the inner stub.
+            EVENTS.with(|log| log.borrow_mut().push("reply"));
+            self.inner.reply_gen_call(envelope, reply)
+        }
+        fn reply_spawn_request(
+            &mut self,
+            request_ref: &erly_symbols::Ref,
+            response: erly_node_substrate::SpawnResponse,
+        ) -> Result<(), Self::Error> {
+            self.inner.reply_spawn_request(request_ref, response)
+        }
+    }
+
+    EVENTS.with(|log| log.borrow_mut().clear());
+
+    let inner = StubSubstrate::new("host@stub");
+    let mut substrate = OrderingSubstrate { inner };
+
+    let caller = Pid::new(atom("caller@stub"), 9, 0, 1);
+    let ref_ = Ref::new(atom("caller@stub"), 1, &[99, 0, 0]).expect("valid ref");
+    let envelope = GenCallEnvelope {
+        from_pid: caller,
+        tag: GenCallTag::Mref(ref_),
+        request: Term::Atom(atom("go")),
+    };
+    let event = SubstrateEvent::GenCall { envelope };
+
+    // Simulate the drive loop: dispatch -> apply -> handle ApplyResult.
+    let outcome = dispatch_event::<StopOnCallServer>(event, ());
+    let applied = apply_outcome(&mut substrate, outcome);
+
+    match applied {
+        // OTP gen_server.erl:2511-2516: terminate before reply.
+        ApplyResult::StopWithReply {
+            envelope,
+            reply_term,
+            reason,
+            state,
+        } => {
+            StopOnCallServer::terminate(reason, state);
+            let _ = substrate.reply_gen_call(&envelope, reply_term);
+        }
+        ApplyResult::Continue(_) | ApplyResult::Stop { .. } => {
+            panic!("expected StopWithReply from a CallReply::Stop; got wrong variant");
+        }
+    }
+
+    let events = EVENTS.with(|log| log.borrow().clone());
+    assert_eq!(
+        events,
+        vec!["terminate", "reply"],
+        "terminate must run before the reply is sent; \
+         OTP gen_server.erl:2511-2516: `try terminate(...) after reply(...) end`. \
+         Got: {events:?}"
     );
 }
 

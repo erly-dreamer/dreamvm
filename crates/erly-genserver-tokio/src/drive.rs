@@ -8,7 +8,7 @@ use erly_genserver_core::{
     apply_outcome, classify, outcome_from_call_reply, outcome_from_cast_reply,
     outcome_from_info_reply, outcome_from_sys_reply,
 };
-use erly_node_substrate::{GenCallEnvelope, SubstrateEvent, SystemMessage};
+use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SubstrateEvent, SystemMessage};
 use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeEvent, node_down_reason_term};
 use erly_symbols::{Atom, Pid};
 
@@ -308,6 +308,14 @@ async fn run_drive_loop<G: AsyncGenServer>(
                     G::terminate(reason, stopped).await;
                     return;
                 }
+                ApplyResult::StopWithReply { .. } => {
+                    // NodeUp / NodeDown events never yield StopWithReply
+                    // (they route to handle_info, which returns InfoReply --
+                    // neither cast nor info replies carry a gen_call envelope).
+                    // This arm is unreachable in practice; treat it as a
+                    // plain stop to stay exhaustive and safe.
+                    return;
+                }
             }
         }
 
@@ -350,6 +358,21 @@ async fn run_drive_loop<G: AsyncGenServer>(
                         state: stopped,
                     } => {
                         G::terminate(reason, stopped).await;
+                        return;
+                    }
+                    // OTP gen_server.erl:2511-2516:
+                    //   try terminate(Reason, ...) after reply(From, Reply, ...) end
+                    // Terminate runs first; the reply fires in the `after`
+                    // clause whether or not terminate raises.
+                    ApplyResult::StopWithReply {
+                        envelope,
+                        reply_term,
+                        reason,
+                        state: stopped,
+                    } => {
+                        G::terminate(reason, stopped).await;
+                        let mut sub = node.substrate().await;
+                        let _ = sub.reply_gen_call(&envelope, reply_term);
                         return;
                     }
                 }

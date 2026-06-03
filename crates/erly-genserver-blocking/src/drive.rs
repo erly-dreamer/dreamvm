@@ -65,6 +65,14 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
                     G::terminate(reason, state);
                     return;
                 }
+                ApplyResult::StopWithReply { .. } => {
+                    // NodeUp / NodeDown events never yield StopWithReply
+                    // (they route to handle_info, which returns CastReply /
+                    // InfoReply -- neither can carry a gen_call reply).
+                    // This arm is unreachable in practice; treat it as a
+                    // plain stop to stay exhaustive and safe.
+                    return;
+                }
             }
         }
 
@@ -86,6 +94,20 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
                     ApplyResult::Continue(next) => state = next,
                     ApplyResult::Stop { reason, state } => {
                         G::terminate(reason, state);
+                        return;
+                    }
+                    // OTP gen_server.erl:2511-2516:
+                    //   try terminate(Reason, ...) after reply(From, Reply, ...) end
+                    // Terminate runs first; the reply fires in the `after`
+                    // clause whether or not terminate raises.
+                    ApplyResult::StopWithReply {
+                        envelope,
+                        reply_term,
+                        reason,
+                        state,
+                    } => {
+                        G::terminate(reason, state);
+                        let _ = node.reply_gen_call(&envelope, reply_term);
                         return;
                     }
                 }

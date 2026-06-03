@@ -365,15 +365,55 @@ pub enum Outcome<S> {
 /// The result of applying an [`Outcome`]'s reply I/O.
 ///
 /// [`apply_outcome`] returns this so the driver knows whether to keep looping
-/// (`Continue`) or run [`GenServer::terminate`] and exit (`Stop`).
+/// (`Continue`) or run [`GenServer::terminate`] and exit (`Stop` /
+/// `StopWithReply`).
+///
+/// The `StopWithReply` variant carries the deferred reply: the drive loop is
+/// responsible for calling `G::terminate` FIRST and then sending the reply via
+/// [`NodeSubstrate::reply_gen_call`]. This matches OTP's guaranteed ordering in
+/// `gen_server.erl:2511-2516`:
+///
+/// ```erlang
+/// try terminate(Reason, NName, From, Msg, Mod, State, Debug)
+/// after reply(From, Reply, Debug, SName)
+/// end
+/// ```
+///
+/// `apply_outcome` intentionally does NOT send the reply for
+/// `Outcome::StopWithReply`; it defers that to the drive loop so both the
+/// sync and async drive loops inherit the correct terminate-before-reply order.
 pub enum ApplyResult<S> {
     /// The loop continues with this state.
     Continue(S),
-    /// The loop stops; `reason` goes to [`GenServer::terminate`].
+    /// The loop stops with no pending reply; `reason` goes to
+    /// [`GenServer::terminate`].
     Stop {
         /// The exit reason.
         reason: Term,
         /// The final state to hand to [`GenServer::terminate`].
+        state: S,
+    },
+    /// The loop stops and must send a deferred reply after terminate.
+    ///
+    /// Drive loop contract:
+    /// 1. Call `G::terminate(reason, state)`.
+    /// 2. Call `substrate.reply_gen_call(&envelope, reply_term)`.
+    ///
+    /// This ordering mirrors OTP's `try terminate(...) after reply(...) end`
+    /// (gen_server.erl:2511-2516).
+    ///
+    /// `envelope` is boxed to keep the variant size comparable to `Stop`
+    /// (`GenCallEnvelope` is large; the boxing indirection is negligible since
+    /// `ApplyResult` is consumed immediately in the drive loop's match arm).
+    StopWithReply {
+        /// The envelope to reply to (after terminate completes). Boxed to
+        /// reduce the enum's stack footprint.
+        envelope: Box<GenCallEnvelope>,
+        /// The reply term to send.
+        reply_term: Term,
+        /// The exit reason for [`GenServer::terminate`].
+        reason: Term,
+        /// The final state for [`GenServer::terminate`].
         state: S,
     },
 }
@@ -411,8 +451,20 @@ pub fn apply_outcome<St, S: NodeSubstrate>(
             reason,
             state,
         } => {
-            let _ = substrate.reply_gen_call(&envelope, reply_term);
-            ApplyResult::Stop { reason, state }
+            // Do NOT send the reply here. OTP's gen_server guarantees
+            // terminate runs first; the reply fires in the `after` clause
+            // (gen_server.erl:2511-2516):
+            //
+            //   try terminate(Reason, ...) after reply(From, Reply, ...) end
+            //
+            // Return StopWithReply so the drive loop can call G::terminate
+            // first and then send the reply.
+            ApplyResult::StopWithReply {
+                envelope: Box::new(envelope),
+                reply_term,
+                reason,
+                state,
+            }
         }
         Outcome::SysReply {
             envelope,
