@@ -641,9 +641,10 @@ pub struct ProcessSummary<'a> {
 /// A monitor target extracted from a process's Link list.
 ///
 /// OTP encodes monitors in the same `Link list` field as links.
-/// `{to,<pid>,#Ref<...>}` entries become `Pid`; `{to_atom,name,#Ref<...>}`
+/// `{to,<pid>,#Ref<...>}` entries become `Pid`; `{to,{name,node},#Ref<...>}`
 /// entries become `Name` (the pid is unavailable without querying the live
-/// node's name table).
+/// node's name table). The nested-tuple form is emitted by OTP break.c:220
+/// when `ERTS_ML_FLG_NAME` is set on the monitor.
 ///
 /// Defined once in `erly-symbols` per ADR 0004; re-exported here for
 /// consumers of this crate.
@@ -680,8 +681,6 @@ pub struct ProcessEntry<'a> {
     /// Program counter, verbatim from the `Program counter:` line
     /// (e.g. `"0x... (mod:fun/arity + offset)"`).
     pub program_counter: Option<String>,
-    /// Continuation pointer, verbatim from the `CP:` line.
-    pub cp: Option<String>,
     /// Pid of the process that spawned this one, verbatim from the
     /// `Spawned by:` line. Carried as a string because OTP emits
     /// non-pid sentinels here for system processes (e.g. `"<>"`).
@@ -825,10 +824,16 @@ pub struct MemoryInfo {
     pub total: Option<u64>,
     /// Memory attributed to processes in bytes.
     pub processes: Option<u64>,
+    /// Memory actually used by processes in bytes (a subset of `processes`).
+    /// OTP emits this as `processes_used` in the `=memory` section.
+    pub processes_used: Option<u64>,
     /// System memory in bytes.
     pub system: Option<u64>,
     /// Memory attributed to atoms in bytes.
     pub atom: Option<u64>,
+    /// Memory actually used by atoms in bytes (a subset of `atom`).
+    /// OTP emits this as `atom_used` in the `=memory` section.
+    pub atom_used: Option<u64>,
     /// Memory attributed to binary heap in bytes.
     pub binary: Option<u64>,
     /// Memory attributed to loaded code in bytes.

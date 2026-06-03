@@ -65,8 +65,8 @@ pub fn parse_pid_list_space_separated(raw: &str, local_node: &Atom) -> Vec<Pid> 
 /// - `<0.42.0>` -- plain link to a pid
 /// - `#Port<0.5>` -- link to a port (skipped; ports track their own links)
 /// - `{to,<pid>,#Ref<...>}` -- this process monitors `pid`
-/// - `{to_atom,name,node,#Ref<...>}` -- this process monitors a registered
-///   name; pid is unavailable from the dump alone
+/// - `{to,{name,node},#Ref<...>}` -- this process monitors a registered
+///   name; pid is unavailable from the dump alone (OTP break.c:220)
 /// - `{from,<pid>,#Ref<...>}` -- `pid` monitors this process (mon_by)
 ///
 /// Returns `(links, monitors)`. `{from,...}` entries are silently dropped;
@@ -97,20 +97,26 @@ pub fn parse_link_list(raw: &str, local_node: &Atom) -> (Vec<Pid>, Vec<MonitorTa
                 links.push(pid);
             }
         } else if let Some(rest) = entry.strip_prefix("{to,") {
-            // `{to,<pid>,#Ref<...>}` -- monitor by pid.
-            // Take everything up to the first comma after the pid.
-            let pid_end = rest.find(',').unwrap_or(rest.len());
-            let pid_str = &rest[..pid_end];
-            if let Some(pid) = parse_pid(pid_str, local_node) {
-                monitors.push(MonitorTarget::Pid(pid));
-            }
-        } else if let Some(rest) = entry.strip_prefix("{to_atom,") {
-            // `{to_atom,name,node,#Ref<...>}` -- monitor by registered name.
-            // The name is the first comma-separated token.
-            let name_end = rest.find(',').unwrap_or(rest.len());
-            let name_str = &rest[..name_end];
-            if let Ok(atom) = Atom::from_str(name_str) {
-                monitors.push(MonitorTarget::Name(atom));
+            if rest.starts_with('{') {
+                // `{to,{Name,Node},#Ref<...>}` -- monitor by registered name.
+                // OTP break.c:220: ERTS_ML_FLG_NAME set; emits the nested
+                // `{Name,Node}` tuple rather than a pid.
+                // Strip the leading `{`, then take up to the first comma.
+                if let Some(inner) = rest.strip_prefix('{') {
+                    let name_end = inner.find(',').unwrap_or(inner.len());
+                    let name_str = &inner[..name_end];
+                    if let Ok(atom) = Atom::from_str(name_str) {
+                        monitors.push(MonitorTarget::Name(atom));
+                    }
+                }
+            } else {
+                // `{to,<pid>,#Ref<...>}` -- monitor by pid.
+                // Take everything up to the first comma after the pid.
+                let pid_end = rest.find(',').unwrap_or(rest.len());
+                let pid_str = &rest[..pid_end];
+                if let Some(pid) = parse_pid(pid_str, local_node) {
+                    monitors.push(MonitorTarget::Pid(pid));
+                }
             }
         }
         // `{from,...}` entries and port links are intentionally ignored.
@@ -224,9 +230,27 @@ mod tests {
 
     #[test]
     fn parse_link_list_monitor_by_name() {
+        // OTP break.c:220 emits `{to,{Name,Node},Ref}` for named-process
+        // monitors (ERTS_ML_FLG_NAME set). The old `{to_atom,...}` shape
+        // is fabricated and never appears in real crash dumps.
         let node = local_node();
         let (links, monitors) =
-            parse_link_list("[{to_atom,my_server,nonode@nohost,#Ref<0.0.0.1>}]", &node);
+            parse_link_list("[{to,{my_server,nonode@nohost},#Ref<0.0.0.1>}]", &node);
+        assert!(links.is_empty());
+        assert_eq!(monitors.len(), 1);
+        match &monitors[0] {
+            MonitorTarget::Name(atom) => assert_eq!(atom.as_str(), "my_server"),
+            other => panic!("expected Name monitor, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_link_list_monitor_by_name_remote_node() {
+        // Named-process monitor targeting a process on a remote node.
+        // OTP emits `{to,{Name,RemoteNode},Ref}` with mdep->dist->nodename.
+        let node = local_node();
+        let (links, monitors) =
+            parse_link_list("[{to,{my_server,remotenode@host},#Ref<0.0.0.5>}]", &node);
         assert!(links.is_empty());
         assert_eq!(monitors.len(), 1);
         match &monitors[0] {

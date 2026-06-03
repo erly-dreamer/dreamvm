@@ -469,6 +469,49 @@ fn minimal_dump_memory_info() {
 }
 
 #[test]
+fn memory_processes_used_and_atom_used_populate() {
+    // processes_used and atom_used are always emitted by OTP's
+    // erts_memory() (erl_alloc.c:2243-2257). Both must map to typed
+    // fields rather than falling through to MemoryInfo::other.
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =memory\n\
+                 total: 100000\n\
+                 processes: 20000\n\
+                 processes_used: 18000\n\
+                 atom: 1000\n\
+                 atom_used: 900\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 erlang\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("dump with processes_used/atom_used should parse");
+    assert_eq!(
+        cd.memory.processes_used,
+        Some(18000),
+        "processes_used must map to a typed field"
+    );
+    assert_eq!(
+        cd.memory.atom_used,
+        Some(900),
+        "atom_used must map to a typed field"
+    );
+    // Verify neither key fell through to the catch-all bucket.
+    assert!(
+        cd.memory
+            .other
+            .iter()
+            .all(|(k, _)| k != "processes_used" && k != "atom_used"),
+        "processes_used / atom_used must not appear in other: {:?}",
+        cd.memory.other,
+    );
+}
+
+#[test]
 fn minimal_dump_atoms() {
     let dump = minimal_dump();
     let cd = from_bytes(&dump).expect("minimal dump should parse");

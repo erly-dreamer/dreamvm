@@ -37,19 +37,15 @@ pub struct DiskLogIndex {
 pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
     // v2 discriminator: `<<0:8, 0:32, 2:8, CurF:32, [Sz:64 ...]>>`.
     // 6-byte fixed prefix + 4-byte CurF = 10-byte minimum header.
-    // OTP requires `0 < CurF, CurF < ?MAX_FILES`
-    // (`disk_log_1.erl:1253-1255`); a zero CurF falls to the fallback.
+    // OTP's guard is `0 < CurF, CurF < ?MAX_FILES`
+    // (`disk_log_1.erl:1253-1255`). When the guard fails OTP falls
+    // through to the next pattern -- it does NOT error. A CurF that
+    // is zero or >= MAX_FILES causes both conditions below to fail,
+    // letting the v1 and v0 branches (and the final fallback) run.
     if bytes.len() >= 10 && bytes[0] == 0 && bytes[1..5] == [0, 0, 0, 0] && bytes[5] == VERSION_TWO
     {
         let cur_file = read_u32(bytes, 6);
-        if cur_file >= MAX_FILES {
-            return Err(DiskLogError::CurFileExceedsMax {
-                cur_file,
-                max: MAX_FILES,
-                version: 2,
-            });
-        }
-        if cur_file > 0 {
+        if cur_file > 0 && cur_file < MAX_FILES {
             let mut file_counters = Vec::new();
             let mut cursor = 10usize;
             while cursor + 8 <= bytes.len() {
@@ -79,18 +75,12 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
     }
 
     // v1 discriminator: `<<0:8, CurF:32, [Sz:32 ...]>>`. 5 bytes
-    // minimum. OTP requires `0 < CurF, CurF < ?MAX_FILES`
-    // (`disk_log_1.erl:1257-1258`); a zero CurF falls to the fallback.
+    // minimum. OTP's guard is `0 < CurF, CurF < ?MAX_FILES`
+    // (`disk_log_1.erl:1257-1258`). Same fall-through posture as v2:
+    // when the guard fails OTP proceeds to v0, then the fallback.
     if bytes.len() >= 5 && bytes[0] == 0 {
         let cur_file = read_u32(bytes, 1);
-        if cur_file >= MAX_FILES {
-            return Err(DiskLogError::CurFileExceedsMax {
-                cur_file,
-                max: MAX_FILES,
-                version: 1,
-            });
-        }
-        if cur_file > 0 {
+        if cur_file > 0 && cur_file < MAX_FILES {
             let mut file_counters = Vec::new();
             let mut cursor = 5usize;
             while cursor + 4 <= bytes.len() {

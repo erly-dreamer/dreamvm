@@ -354,8 +354,12 @@ pub struct MemoryInfo {
     /// versions omit some).
     pub total: Option<u64>,
     pub processes: Option<u64>,
+    /// Memory actually used by processes (subset of `processes`).
+    pub processes_used: Option<u64>,
     pub system: Option<u64>,
     pub atom: Option<u64>,
+    /// Memory actually used by atoms (subset of `atom`).
+    pub atom_used: Option<u64>,
     pub binary: Option<u64>,
     pub code: Option<u64>,
     pub ets: Option<u64>,

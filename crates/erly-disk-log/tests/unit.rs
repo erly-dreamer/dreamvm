@@ -390,12 +390,6 @@ fn siz_v1_parses() {
     assert_eq!(siz.max_files, 5);
 }
 
-#[test]
-fn siz_wrong_length_errors() {
-    let err = parse_size(&[1, 2, 3]).unwrap_err();
-    assert!(matches!(err, DiskLogError::SizeWrongLength { len: 3 }));
-}
-
 // ---------------------------------------------------------------------------
 // Large-entry MD5 verification (inline during iteration)
 // ---------------------------------------------------------------------------
@@ -470,7 +464,7 @@ fn small_entry_carries_no_digest() {
 }
 
 // ---------------------------------------------------------------------------
-// MAX_FILES enforcement on v1 / v2 .idx (OTP disk_log_1.erl:1248-1269)
+// MAX_FILES guard on v1 / v2 .idx (OTP disk_log_1.erl:1248-1269)
 // ---------------------------------------------------------------------------
 
 /// Helper: build a minimal v2 .idx with the given cur_file value.
@@ -489,24 +483,26 @@ fn v1_idx_bytes(cur_file: u32) -> Vec<u8> {
     bytes
 }
 
-/// v2 with `cur_file == 65000` (== MAX_FILES) is rejected.
+/// OTP's guard is `0 < CurF, CurF < ?MAX_FILES` at
+/// `disk_log_1.erl:1253-1258`. When `CurF >= MAX_FILES` the guard
+/// fails and OTP falls through to the v1, then v0, then `{1,0,0,0}`
+/// fallback -- it does NOT error. For a v2-shaped buffer with
+/// `CurF = 65000` the v1 re-try reads `CurF = 0` (bytes 1-4 are
+/// all zero), which also fails its `0 < CurF` guard, so the overall
+/// result is the OTP default `{cur_file: 1, file_counters: []}`.
 #[test]
-fn idx_v2_cur_file_at_max_files_errors() {
-    let err = parse_index(&v2_idx_bytes(65000)).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            DiskLogError::CurFileExceedsMax {
-                cur_file: 65000,
-                max: 65000,
-                version: 2
-            }
-        ),
-        "expected CurFileExceedsMax, got: {err:?}"
+fn idx_v2_cur_file_at_max_files_falls_through_to_otp_default() {
+    let idx = parse_index(&v2_idx_bytes(65000)).expect("should not error");
+    assert_eq!(
+        idx.cur_file, 1,
+        "v2 CurF >= MAX_FILES must fall through to OTP default \
+         {{1,0,0,0}}, not error"
     );
+    assert!(idx.file_counters.is_empty());
 }
 
-/// v2 with `cur_file == 64999` (== MAX_FILES - 1) is accepted.
+/// v2 with `cur_file == 64999` (== MAX_FILES - 1) is within the guard
+/// and parses as v2.
 #[test]
 fn idx_v2_cur_file_below_max_files_parses() {
     let idx = parse_index(&v2_idx_bytes(64999)).expect("should parse");
@@ -514,27 +510,72 @@ fn idx_v2_cur_file_below_max_files_parses() {
     assert_eq!(idx.cur_file, 64999);
 }
 
-/// v1 with `cur_file == 65000` (== MAX_FILES) is rejected.
+/// OTP falls through for v1 `CurF >= MAX_FILES` for the same reason
+/// as v2: the per-version guard requires `CurF < ?MAX_FILES`. For a
+/// v1-shaped buffer with `CurF = 65000` the v0 re-try reads `CurF = 0`
+/// (first byte is 0), which also fails its `0 < CurF` guard, so the
+/// result is the OTP default.
 #[test]
-fn idx_v1_cur_file_at_max_files_errors() {
-    let err = parse_index(&v1_idx_bytes(65000)).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            DiskLogError::CurFileExceedsMax {
-                cur_file: 65000,
-                max: 65000,
-                version: 1
-            }
-        ),
-        "expected CurFileExceedsMax, got: {err:?}"
+fn idx_v1_cur_file_at_max_files_falls_through_to_otp_default() {
+    let idx = parse_index(&v1_idx_bytes(65000)).expect("should not error");
+    assert_eq!(
+        idx.cur_file, 1,
+        "v1 CurF >= MAX_FILES must fall through to OTP default \
+         {{1,0,0,0}}, not error"
     );
+    assert!(idx.file_counters.is_empty());
 }
 
-/// v1 with `cur_file == 64999` (== MAX_FILES - 1) is accepted.
+/// v1 with `cur_file == 64999` (== MAX_FILES - 1) is within the guard
+/// and parses as v1.
 #[test]
 fn idx_v1_cur_file_below_max_files_parses() {
     let idx = parse_index(&v1_idx_bytes(64999)).expect("should parse");
     assert_eq!(idx.version, 1);
     assert_eq!(idx.cur_file, 64999);
+}
+
+// ---------------------------------------------------------------------------
+// .siz fallback for unrecognised content (OTP disk_log_1.erl:1453-1462)
+// ---------------------------------------------------------------------------
+
+/// OTP's `read_size_file_version/1` (`disk_log_1.erl:1453-1462`) returns
+/// `{{0, 0}, ?VERSION}` (max_size=0, max_files=0, version=2) for any
+/// unrecognised or absent content via its `_ ->` catch-all. The Rust
+/// parser must match that fallback rather than hard-erroring on
+/// unrecognised lengths, so that crash-truncated or missing `.siz` files
+/// are handled the same way OTP handles them.
+#[test]
+fn siz_unrecognised_length_returns_otp_default() {
+    // 3-byte blob: not 8 (v1) or 13 (v2), so unrecognised.
+    let siz = parse_size(&[1, 2, 3]).expect("should not error");
+    assert_eq!(
+        siz.version, 2,
+        "fallback version must be 2 per OTP ?VERSION"
+    );
+    assert_eq!(siz.max_size, 0, "fallback max_size must be 0");
+    assert_eq!(siz.max_files, 0, "fallback max_files must be 0");
+}
+
+/// Empty bytes (crash-truncated or missing file read as empty) also
+/// return the OTP default, not an error.
+#[test]
+fn siz_empty_returns_otp_default() {
+    let siz = parse_size(&[]).expect("empty .siz must not error");
+    assert_eq!(siz.version, 2);
+    assert_eq!(siz.max_size, 0);
+    assert_eq!(siz.max_files, 0);
+}
+
+/// 13-byte blob with wrong version byte (not 0x02) is unrecognised and
+/// falls back to the OTP default.
+#[test]
+fn siz_v2_wrong_version_byte_returns_otp_default() {
+    let mut bytes = vec![0x03u8]; // wrong version byte
+    bytes.extend_from_slice(&512u64.to_be_bytes());
+    bytes.extend_from_slice(&3u32.to_be_bytes());
+    let siz = parse_size(&bytes).expect("unrecognised 13-byte .siz must not error");
+    assert_eq!(siz.version, 2);
+    assert_eq!(siz.max_size, 0);
+    assert_eq!(siz.max_files, 0);
 }

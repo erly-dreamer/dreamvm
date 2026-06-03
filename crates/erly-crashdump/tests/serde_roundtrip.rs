@@ -54,8 +54,10 @@ fn memory_info_roundtrip() {
     let m = MemoryInfo {
         total: Some(1000),
         processes: Some(500),
+        processes_used: Some(450),
         system: None,
         atom: None,
+        atom_used: None,
         binary: None,
         code: None,
         ets: Some(100),

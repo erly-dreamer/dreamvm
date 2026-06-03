@@ -260,10 +260,6 @@ pub enum DiskLogError {
         #[source]
         source: erly_etf::DecodeError,
     },
-    /// `.siz` was the wrong length for either v1 (8 bytes) or
-    /// v2 (13 bytes).
-    #[error("disk_log .siz has unsupported length {len}")]
-    SizeWrongLength { len: usize },
 }
 ```
 
@@ -340,7 +336,10 @@ crate should surface.
 - *Version 1* (8 bytes): `<<MaxSize:32, MaxFiles:32>>`.
 - *Version 2* (13 bytes): `<<2:8, MaxSize:64, MaxFiles:32>>`.
 
-Length disambiguates. Other lengths are `SizeWrongLength`.
+Length disambiguates. Any other content (empty, wrong-length,
+or 13 bytes with a non-`?VERSION` leading byte) returns the OTP
+catch-all default `{max_size=0, max_files=0, version=2}` per
+`disk_log_1.erl:1459-1462` rather than an error.
 
 **External-format files.** OTP's `disk_log:chunk/2` returns
 `{error, {format_external, _}}` for `format = external`
@@ -420,8 +419,9 @@ call `parse_segment` on them.
 - Header parse rejects truncation, bad magic, and invalid
   status; `.idx` is tolerant per OTP's posture (any
   non-empty bytes parse as a best-effort version match);
-  `.siz` rejects unsupported lengths (only 8-byte v1 and
-  13-byte v2 are valid).
+  `.siz` falls back to `{max_size=0, max_files=0, version=2}`
+  for unrecognised content, matching OTP's `_ ->` catch-all
+  in `read_size_file_version/1` (`disk_log_1.erl:1459-1462`).
 - Per-entry iterator yields decoded ETF terms with their
   on-disk offsets; bad magic / size overflow / ETF errors
   surface per-entry without halting.

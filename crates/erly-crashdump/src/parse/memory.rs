@@ -36,8 +36,10 @@ pub fn parse_memory(body: &str, warnings: &mut Vec<ParseWarning>) -> MemoryInfo 
         match key {
             "total" => info.total = Some(val),
             "processes" => info.processes = Some(val),
+            "processes_used" => info.processes_used = Some(val),
             "system" => info.system = Some(val),
             "atom" => info.atom = Some(val),
+            "atom_used" => info.atom_used = Some(val),
             "binary" => info.binary = Some(val),
             "code" => info.code = Some(val),
             "ets" => info.ets = Some(val),

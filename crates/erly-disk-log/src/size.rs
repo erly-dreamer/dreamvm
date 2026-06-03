@@ -21,14 +21,20 @@ pub struct DiskLogSize {
 }
 
 /// Parse a wrap-log `.siz` sidecar.
+///
+/// Matches OTP's `read_size_file_version/1` (`disk_log_1.erl:1453-1462`):
+/// recognised shapes are v2 (13 bytes, leading `?VERSION` byte) and v1
+/// (8 bytes). Any other content -- including empty, wrong-length, or
+/// 13 bytes with a non-`?VERSION` leading byte -- returns the OTP catch-
+/// all default `{{0, 0}, ?VERSION}` (`max_size=0, max_files=0, version=2`)
+/// rather than an error.
 pub fn parse_size(bytes: &[u8]) -> Result<DiskLogSize, DiskLogError> {
     match bytes.len() {
         // v2: <<Version:8, MaxSize:64, MaxFiles:32>>. The leading
         // version-byte guard is forward-compatibility headroom: a
         // future v3 with the same 13-byte length but a different
-        // leading byte would today land in the `len` fallback
-        // (`SizeWrongLength`) rather than being silently decoded
-        // as v2.
+        // leading byte falls through to the OTP default below rather
+        // than being silently decoded as v2.
         13 if bytes[0] == VERSION_TWO => Ok(DiskLogSize {
             version: 2,
             max_size: u64::from_be_bytes([
@@ -42,6 +48,21 @@ pub fn parse_size(bytes: &[u8]) -> Result<DiskLogSize, DiskLogError> {
             max_size: u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
             max_files: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
         }),
-        len => Err(DiskLogError::SizeWrongLength { len }),
+        // OTP's `_ ->` catch-all (`disk_log_1.erl:1459-1462`) returns
+        // `{{0, 0}, ?VERSION}` for any unrecognised or absent content,
+        // including crash-truncated files. Return the same default so
+        // consumers get the same fallback values OTP produces.
+        _ => Ok(default_size()),
+    }
+}
+
+/// OTP's canonical "no usable size" result: `{{0, 0}, ?VERSION}`.
+/// Returned for empty, wrong-length, or otherwise unrecognised `.siz`
+/// content (`disk_log_1.erl:1459-1462`).
+fn default_size() -> DiskLogSize {
+    DiskLogSize {
+        version: 2,
+        max_size: 0,
+        max_files: 0,
     }
 }

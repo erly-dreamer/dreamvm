@@ -68,26 +68,4 @@ pub enum DiskLogError {
         #[source]
         source: erly_etf::DecodeError,
     },
-    /// `.siz` was the wrong length for either v1 (8 bytes) or
-    /// v2 (13 bytes).
-    #[error("disk_log .siz has unsupported length {len}")]
-    SizeWrongLength {
-        /// Observed length in bytes.
-        len: usize,
-    },
-    /// v1 or v2 `.idx` carried a `CurF` value >= `?MAX_FILES` (65000).
-    /// OTP's `read_index_file/1` rejects this at `disk_log_1.erl:1253-1258`.
-    /// A v0 `.idx` has no such bound (byte-wide `CurF` cannot exceed 255).
-    #[error(
-        "disk_log .idx CurF {cur_file} >= MAX_FILES ({max}) in v{version} format; \
-         .idx is corrupt or was written by a non-OTP implementation"
-    )]
-    CurFileExceedsMax {
-        /// Observed `CurF` value.
-        cur_file: u32,
-        /// The OTP cap (`?MAX_FILES = 65000`).
-        max: u32,
-        /// `.idx` format version where the bound applies (1 or 2).
-        version: u8,
-    },
 }
