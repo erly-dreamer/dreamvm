@@ -139,6 +139,37 @@ fn start_mfa_arity_over_255_returns_typed_error() {
 }
 
 // ---------------------------------------------------------------------------
+// start/1 (CprofScope::OnLoad) -- singleton-tuple {on_load} arg
+// ---------------------------------------------------------------------------
+
+/// `CprofScope::OnLoad` encodes `cprof:start({on_load})`.
+///
+/// OTP `cprof.erl:92-93`: `start({FuncSpec}) -> tr(FuncSpec, true)`.
+/// The call is `cprof:start/1` with the singleton tuple `{on_load}` as the
+/// argument. On the RPC wire that becomes an arg list `[{on_load}]`.
+#[test]
+fn start_on_load_encodes_cprof_start_with_singleton_on_load_tuple() {
+    let env = encode_start_call(&CprofScope::OnLoad).unwrap();
+    assert_eq!(env.module.as_str(), "cprof");
+    assert_eq!(env.function.as_str(), "start");
+    assert_eq!(env.label, "cprof:start/1");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 1, "arg list must have one element");
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            match &elements[0] {
+                Term::Tuple(fields) => {
+                    assert_eq!(fields.len(), 1, "arg must be a 1-tuple");
+                    assert_eq!(fields[0], atom_term("on_load"));
+                }
+                other => panic!("expected 1-tuple {{on_load}}, got {other:?}"),
+            }
+        }
+        other => panic!("expected List arg, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // stop/0
 // ---------------------------------------------------------------------------
 

@@ -109,6 +109,7 @@ impl<A: Adapter> CprofClient<A> {
     ///
     /// The scope maps to the appropriate arity:
     /// - `All`              -> `cprof:start/0`: all modules + on_load.
+    /// - `OnLoad`           -> `cprof:start/1`: only modules loaded after this call.
     /// - `Module(m)`        -> `cprof:start/1`: all functions in `m`.
     /// - `Function(m, f)`   -> `cprof:start/2`: all arities of `m:f`.
     /// - `Mfa(m, f, a)`     -> `cprof:start/3`: exact `m:f/a`.
@@ -209,10 +210,17 @@ impl<A: Adapter> CprofClient<A> {
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`CprofClientError::InvalidWindow`] without sending any RPC.
     ///
-    /// If an error occurs after `start` has been sent (during the
-    /// reply decode, sleep, or analyse), `cprof:stop` is still attempted
-    /// before the error is returned. If the stop call itself also fails,
-    /// the first error is returned.
+    /// If an error occurs after `start` has been sent (during the reply
+    /// wait, reply decode, sleep, or analyse), `cprof:stop` is still
+    /// attempted before the error is returned. This covers:
+    /// - Transport failures (`NodeDown`, `RpcTimeout`) after `start`'s
+    ///   message reached the remote: the remote may have installed
+    ///   breakpoints before the failure, so a best-effort stop is sent.
+    /// - Reply decode failures: `stop` is attempted as with the above.
+    /// - Adapter send failures (`Adapter` error): the `start` message
+    ///   never reached the remote, so no cleanup is needed.
+    ///
+    /// If the stop call itself also fails, the first error is returned.
     pub fn sample(
         &mut self,
         scope: &CprofScope,
@@ -230,7 +238,31 @@ impl<A: Adapter> CprofClient<A> {
         // must attempt cprof:stop to avoid leaving breakpoints installed.
         let start_env = encode_start_call(scope)?;
         let start_label = start_env.label;
-        let start_reply = self.0.run_rpc(start_env)?;
+        let start_reply = match self.0.run_rpc(start_env) {
+            Ok(reply) => reply,
+            Err(e) => {
+                // `NodeDown` and `RpcTimeout` mean the start message was
+                // sent (send succeeded) and the remote may have installed
+                // breakpoints before the transport failure. Attempt a
+                // best-effort stop to avoid leaving breakpoints installed
+                // on the remote BEAM.
+                //
+                // `Adapter` errors come from a failed `send` call itself:
+                // the message never reached the remote, so no breakpoints
+                // were installed and no cleanup is needed.
+                //
+                // OTP: `cprof:start/*` installs breakpoints as soon as the
+                // BIF executes on the remote; they persist until
+                // `cprof:stop/0` or BEAM restart.
+                if matches!(
+                    e,
+                    CprofClientError::NodeDown { .. } | CprofClientError::RpcTimeout { .. }
+                ) {
+                    let _ = self.0.run_rpc(encode_stop_call());
+                }
+                return Err(e);
+            }
+        };
         // start/* returns the count of instrumented functions as a non-neg int.
         // Any non-integer reply is unexpected.
         if let Err(e) = extract_count(start_reply, start_label) {

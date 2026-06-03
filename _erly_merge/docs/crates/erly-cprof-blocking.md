@@ -86,6 +86,7 @@ and a typed error.
 ```text
 pub enum CprofScope {
     All,
+    OnLoad,
     Module(Atom),
     Function(Atom, Atom),
     Mfa(Atom, Atom, u32),
@@ -192,8 +193,16 @@ pub enum CprofClientError {
 ### Behavioural guarantees
 
 1. **`sample` drives a complete start-sleep-analyse-stop sequence.**
-   The remote BIF breakpoints are removed regardless of whether
-   analyse succeeds: `stop` is attempted in both branches.
+   The remote BIF breakpoints are removed regardless of whether the
+   start reply arrived. `stop` is attempted in all post-start failure
+   branches:
+   - *Transport failure on start reply (`NodeDown` / `RpcTimeout`):*
+     the start message may have reached the remote and installed
+     breakpoints before the failure. A best-effort `stop` is attempted
+     before returning the error. `Adapter` errors (send failed) are
+     excluded -- no message reached the remote.
+   - *Start reply decode fails:* `stop` is still attempted; the
+     original error is returned.
    - *Analyse fails:* the analyse error is returned; `stop` is
      still attempted; any `stop` error is silently discarded.
    - *Analyse succeeds but `stop` fails:* the analyse result is
@@ -270,21 +279,23 @@ pub enum CprofClientError {
   `CprofClient::analyse_limit`, `CprofClient::analyse_module`,
   `CprofClient::stop`, `CprofClient::restart`, `CprofClient::sample`,
   `CprofClient::peer`, `CprofClient::close` implemented as documented.
-- `CprofScope` enum with `All`, `Module`, `Function`, `Mfa` variants.
+- `CprofScope` enum with `All`, `OnLoad`, `Module`, `Function`, `Mfa` variants.
 - `CprofClientError` defined with all listed variants.
 - `From<CprofError>` and `From<SpawnNotNegotiated>` implemented.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:
-  - `tests/wire_encoding.rs`: argument encoding for all eight
-    envelope encoders (start/0,1,2,3, stop, restart, analyse/0,1,2,
-    sleep). Small/Integer boundary verified for limit and sleep args.
+  - `tests/wire_encoding.rs`: argument encoding for all envelope
+    encoders (start/0 All; start/1 OnLoad singleton-tuple; start/1
+    Module; start/2 Function; start/3 Mfa; stop; restart;
+    analyse/0,1,2; sleep). Small/Integer boundary verified for limit
+    and sleep args.
   - `tests/lifecycle.rs`: mock-adapter sequencing -- start/analyse/stop
     records three envelopes; sample records four (start, sleep,
     analyse, stop); drop sends nothing; decode error leaves connection
     usable; zero-duration sample short-circuits; channel close ->
     NodeDown; failing adapter -> Adapter; peer() roundtrip; restart
-    envelope.
+    envelope; RpcTimeout on start step still attempts cleanup stop.
   - `tests/reply_unwrapping.rs`: start/stop/restart integer/atom paths;
     analyse all-form/mod-form; analyse non-tuple/malformed-tuple;
     analyse_limit/analyse_module happy paths; sample happy flow;

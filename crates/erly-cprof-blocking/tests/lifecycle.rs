@@ -339,6 +339,59 @@ fn sample_step1_decode_failure_still_attempts_cprof_stop() {
     assert_eq!(f1, "stop", "second envelope must be cprof:stop cleanup");
 }
 
+/// When `cprof:start`'s message is sent but the reply times out,
+/// `sample` must attempt a best-effort `cprof:stop` before returning
+/// the error -- the remote may have installed breakpoints before the
+/// timeout expired.
+///
+/// Without the fix, the `?` at the `run_rpc(start_env)` site propagates
+/// immediately with no cleanup. With the fix, a second RPC send (the
+/// stop attempt) is recorded before the error is returned.
+///
+/// Uses a zero-duration RPC timeout so the drive loop returns
+/// `RpcTimeout` immediately after send (without actually waiting),
+/// keeping the test near-instant. The zero timeout is applied to the
+/// whole client so the cleanup stop also completes immediately.
+#[test]
+fn sample_rpc_timeout_on_start_still_attempts_cprof_stop() {
+    // Empty reply queue: no reply ever arrives.
+    let (adapter, sent) = MockAdapter::new(vec![]);
+    let mut live = CprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+    // Zero timeout: `drive` sees `remaining.is_zero()` on the first
+    // iteration and returns Timeout immediately, so each `run_rpc` call
+    // does exactly one send and then fails.
+    live.set_rpc_timeout(Duration::ZERO);
+
+    let result = live.sample(&CprofScope::All, Duration::from_millis(1));
+
+    // The timeout from the start step must propagate to the caller.
+    assert!(
+        matches!(result, Err(CprofClientError::RpcTimeout { .. })),
+        "expected RpcTimeout from zero-timeout start, got {result:?}"
+    );
+
+    // Two send attempts: cprof:start (which the remote received) +
+    // cleanup cprof:stop (best-effort, also times out immediately).
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected 2 sends (start + cleanup stop), got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!((m0.as_str(), f0.as_str()), ("cprof", "start"));
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(
+        (m1.as_str(), f1.as_str()),
+        ("cprof", "stop"),
+        "second send must be the cleanup cprof:stop attempt"
+    );
+}
+
 /// restart records a cprof:restart envelope.
 #[test]
 fn restart_sends_restart_envelope() {

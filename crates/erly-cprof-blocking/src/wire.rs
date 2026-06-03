@@ -16,8 +16,8 @@
 //! - `analyse/2`  (line 373): two args -- `Mod :: module()`, `Limit`.
 //!
 //! The `CprofScope` argument to the start* encoders maps Rust variants to
-//! OTP arities: `All` -> `start/0`; `Module` -> `start/1`; `Function` ->
-//! `start/2`; `Mfa` -> `start/3`.
+//! OTP arities: `All` -> `start/0`; `OnLoad` -> `start/1` (`{on_load}`);
+//! `Module` -> `start/1` (atom); `Function` -> `start/2`; `Mfa` -> `start/3`.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -49,6 +49,7 @@ pub enum WireEncodeError {
 ///
 /// Maps `CprofScope` to the appropriate arity:
 /// - `All`              -> `cprof:start/0`  (no args)
+/// - `OnLoad`           -> `cprof:start/1`  (`[{on_load}]`)
 /// - `Module(m)`        -> `cprof:start/1`  (`[m]`)
 /// - `Function(m, f)`   -> `cprof:start/2`  (`[m, f]`)
 /// - `Mfa(m, f, a)`     -> `cprof:start/3`  (`[m, f, a]`)
@@ -59,6 +60,16 @@ pub fn encode_start_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeEr
             function: atom("start"),
             args: Term::Nil,
             label: "cprof:start/0",
+        },
+        // OTP `cprof.erl:92-93`: `start({FuncSpec}) -> tr(FuncSpec, true)`.
+        // The `{on_load}` singleton tuple is passed as-is: the arg list
+        // is `[{on_load}]`, i.e. a 1-element list whose element is a
+        // 1-tuple containing the atom `on_load`.
+        CprofScope::OnLoad => RpcEnvelope {
+            module: atom("cprof"),
+            function: atom("start"),
+            args: one_arg(Term::Tuple(vec![Term::Atom(atom("on_load"))])),
+            label: "cprof:start/1",
         },
         CprofScope::Module(m) => RpcEnvelope {
             module: atom("cprof"),

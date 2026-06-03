@@ -6,15 +6,18 @@ use erly_symbols::Atom;
 ///
 /// Maps Rust variants to the four OTP arities:
 ///
-/// | Variant            | OTP call                    |
-/// |--------------------|-----------------------------|
-/// | `All`              | `cprof:start/0`             |
-/// | `Module(m)`        | `cprof:start/1` (atom arg)  |
-/// | `Function(m, f)`   | `cprof:start/2`             |
-/// | `Mfa(m, f, a)`     | `cprof:start/3`             |
+/// | Variant            | OTP call                           |
+/// |--------------------|------------------------------------|
+/// | `All`              | `cprof:start/0`                    |
+/// | `OnLoad`           | `cprof:start/1` (`{on_load}` arg)  |
+/// | `Module(m)`        | `cprof:start/1` (atom arg)         |
+/// | `Function(m, f)`   | `cprof:start/2`                    |
+/// | `Mfa(m, f, a)`     | `cprof:start/3`                    |
 ///
 /// `All` and `Module` are the most common. `Function` and `Mfa` allow
 /// surgical scoping when only specific functions need measurement.
+/// `OnLoad` instruments only modules loaded after the call, without
+/// touching currently-loaded modules.
 ///
 /// References (`~/github/erlang/otp/lib/tools/src/cprof.erl`):
 /// - `start/0` line 70; `start/1` line 84; `start/2` line 107;
@@ -23,8 +26,19 @@ use erly_symbols::Atom;
 pub enum CprofScope {
     /// Profile all loaded modules (and modules loaded in future).
     ///
-    /// Maps to `cprof:start/0`.
+    /// Maps to `cprof:start/0`. This instruments all currently-loaded
+    /// modules AND future on-load modules. Use `OnLoad` to instrument
+    /// only modules loaded after this call.
     All,
+
+    /// Profile only modules loaded after this call (on-load hook).
+    ///
+    /// Maps to `cprof:start/1` with the singleton-tuple arg `{on_load}`.
+    /// Instruments only modules to be loaded in the future, without
+    /// adding breakpoints to currently-loaded modules.
+    ///
+    /// OTP: `cprof.erl:92-93` -- `start({FuncSpec}) -> tr(FuncSpec, true)`.
+    OnLoad,
 
     /// Profile all functions in a single module.
     ///
