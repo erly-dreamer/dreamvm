@@ -966,6 +966,14 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
     // Comfortably under the net-tick interval so a healed link re-ticks promptly.
     let reconnect_interval = Duration::from_secs(2);
 
+    // Last-seen dist poll error -- used to dedupe the warning print so a
+    // peer continuously emitting the same close_notify-missing error
+    // (acceptance-test teardown SIGTERMs the daemons; peers see dozens of
+    // identical "peer closed connection without sending TLS close_notify"
+    // messages) doesn't pollute the test output. We still print every
+    // distinct error.
+    let mut last_dist_warning: Option<String> = None;
+
     // C9: dial the configured seeds once on boot, announcing both the seeds we
     // reached and the ones still unreachable (so the operator sees the boot
     // mesh state once). Thereafter the periodic sweep re-dials dropped seeds
@@ -1037,7 +1045,15 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         //    not). Transport errors are logged, not fatal -- a single bad peer
         //    must not down the node.
         if let Err(e) = node.poll_all(scheduler.process_table_mut()).await {
-            eprintln!("warning: dist poll error: {e}");
+            let msg = e.to_string();
+            if last_dist_warning.as_ref() != Some(&msg) {
+                eprintln!("warning: dist poll error: {msg}");
+                last_dist_warning = Some(msg);
+            }
+        } else {
+            // Clear the dedupe cache on a successful poll so a fresh
+            // error after recovery prints again.
+            last_dist_warning = None;
         }
 
         // 4. Periodic seed reconnect (C9): re-dial any seed not in the pool.

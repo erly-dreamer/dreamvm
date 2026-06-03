@@ -280,6 +280,15 @@ pub async fn https_get(
 /// header is present, assumes the body is everything after `\r\n\r\n` (the
 /// `Connection: close` request we issue makes this safe).
 fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
+    if buf.is_empty() {
+        return Err(
+            "server closed TLS stream without writing any bytes (handshake completed, \
+             no HTTP response written -- the daemon's Bandit acceptor accepted the \
+             connection but its handler never produced output; see backlog *Known issues \
+             (latent)* `3-daemon GET flakiness`)"
+                .to_string(),
+        );
+    }
     let header_end = find_subslice(buf, b"\r\n\r\n").ok_or_else(|| {
         format!(
             "no header terminator (\\r\\n\\r\\n) in {}-byte response; head: {:?}",
