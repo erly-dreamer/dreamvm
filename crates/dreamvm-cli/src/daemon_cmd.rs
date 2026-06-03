@@ -1040,6 +1040,15 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
             accept_task = Some(tokio::spawn(acceptor.accept()));
         }
 
+        // 3a. Flush any outbound dist sends accumulated by `bif_send` /
+        //     `bif_send_3` for remote pids or `{Name, Node}` targets. The
+        //     BIF body cannot reach the node (it only sees `&mut
+        //     ProcessTable`), so it parks the request on
+        //     `pending_dist_sends`; we drain it here after the BEAM batch
+        //     and before the inbound poll so a fan-out send is observable
+        //     on the next peer poll.
+        flush_pending_dist_sends(node, scheduler).await;
+
         // 3. Poll every peer once, routing inbound dist traffic into the
         //    ProcessTable. ALSO drives the net-tick (every iteration, idle or
         //    not). Transport errors are logged, not fatal -- a single bad peer
@@ -1175,6 +1184,54 @@ async fn wait_for_shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Drain `pending_dist_sends` accumulated by `bif_send` / `bif_send_3` and
+/// route each entry through the dist mesh.
+///
+/// `bif_send` only sees `&mut ProcessTable`, so a remote-pid or `{Name,
+/// Node}` target gets parked on the table's `pending_dist_sends` queue
+/// instead of dropped. This helper runs once per daemon loop iteration
+/// (between the BEAM batch and the inbound poll) and:
+///
+/// - `DistSendTarget::Pid(p)`  -> `DreamNode::send(&p, &msg, Some(&from))`
+/// - `DistSendTarget::RegName{name, node}` -> resolve the two
+///   `AtomIndex`es into `&str` and call `DreamNode::send_reg(&node_name,
+///   &reg_name, &msg, &from)`.
+///
+/// Routing failures are silenced per BEAM `!`-on-unreachable-peer
+/// semantics: a closed link silently drops the message. Atom-resolution
+/// failures are dropped for the same reason (a `{Name, Node}` target
+/// whose atoms are not in the table cannot identify a real peer).
+async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    use dreamvm_process::DistSendTarget;
+    use dreamvm_term::Pid as DreamPid;
+
+    let pending = scheduler.process_table_mut().take_pending_dist_sends();
+    if pending.is_empty() {
+        return;
+    }
+    let atom_table = scheduler.arc_atom_table();
+    for send in pending {
+        let from = DreamPid::new(send.from);
+        match send.target {
+            DistSendTarget::Pid(target) => {
+                let _ = node.send(&target, &send.msg, Some(&from)).await;
+            }
+            DistSendTarget::RegName {
+                name,
+                node: node_idx,
+            } => {
+                let Some(reg_name) = atom_table.by_index(name) else {
+                    continue;
+                };
+                let Some(peer_node) = atom_table.by_index(node_idx) else {
+                    continue;
+                };
+                let _ = node.send_reg(&peer_node, &reg_name, &send.msg, &from).await;
+            }
+        }
     }
 }
 

@@ -108,6 +108,50 @@ pub enum RegName {
     Port(ErlPort),
 }
 
+/// Target of a pending outbound distribution send.
+///
+/// `bif_send` / `bif_send_3` push one of these onto
+/// [`ProcessTable::pending_dist_sends`] whenever the BEAM-side target lives
+/// on a remote node. The scheduler drains the queue at slot end and the
+/// daemon routes each entry through [`dreamvm_node::DreamNode::send`] /
+/// `send_reg`.
+///
+/// The BIF body only knows term-level identities (`AtomIndex` for atoms,
+/// `ErlPid` for pids). Atom-to-name resolution happens at drain time on
+/// the daemon side, which holds the `AtomTable`.
+#[derive(Debug, Clone)]
+pub enum DistSendTarget {
+    /// A remote process pid: route via `DreamNode::send`.
+    Pid(ErlPid),
+    /// `{Name, Node}` tuple-target: route via `DreamNode::send_reg`.
+    ///
+    /// `name` and `node` are atom indices in the shared `AtomTable`. The
+    /// daemon resolves them to `&str` at drain time.
+    RegName {
+        /// The registered name on the remote node.
+        name: AtomIndex,
+        /// The remote node name.
+        node: AtomIndex,
+    },
+}
+
+/// One pending outbound distribution send.
+///
+/// `from` is the caller pid (the sender's local pid). `DreamNode::send`
+/// uses it as the `From` field of the dist SEND frame so the peer's
+/// `process_info(_, registered_name)` and trace shapes report the correct
+/// sender. `msg` is the term to deliver.
+#[derive(Debug, Clone)]
+pub struct PendingDistSend {
+    /// Routing target on the remote node.
+    pub target: DistSendTarget,
+    /// The caller pid (sender). Forwarded as the `From` field of the dist
+    /// SEND control tuple.
+    pub from: ErlPid,
+    /// The message term being delivered.
+    pub msg: Term,
+}
+
 /// The process registry for a single DREAM node.
 ///
 /// Keyed by the canonical `erly_symbols::Pid` (the globally-unique identifier).
@@ -142,6 +186,20 @@ pub struct ProcessTable {
     /// wake a Waiting process. We approximate this by stashing the PID here so
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
     pub pending_wakeups: Vec<ErlPid>,
+
+    /// Pending outbound distribution sends accumulated by `bif_send` /
+    /// `bif_send_3` when the routed target lives on a remote node.
+    ///
+    /// `erlang:send/2` on a remote pid silently dropped in v0.4 because the
+    /// local `ProcessTable::send` HashMap lookup missed -- a load-bearing gap
+    /// behind cross-node Phoenix.PubSub broadcast (PG2 adapter iterates
+    /// remote pids and calls `Process.send/2` on each).
+    ///
+    /// Drain pattern mirrors `pending_wakeups`: BIF bodies push into the
+    /// queue; the scheduler drains it at slot end via
+    /// [`ProcessTable::take_pending_dist_sends`]; the daemon's run loop
+    /// routes each entry via `DreamNode::send` / `send_reg`.
+    pub pending_dist_sends: Vec<PendingDistSend>,
 
     /// Process alias table.
     ///
@@ -219,6 +277,7 @@ impl ProcessTable {
             pid_gen: PidGenerator::local(),
             atom_table,
             pending_wakeups: Vec::new(),
+            pending_dist_sends: Vec::new(),
             alias_table: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
@@ -234,6 +293,7 @@ impl ProcessTable {
             pid_gen,
             atom_table,
             pending_wakeups: Vec::new(),
+            pending_dist_sends: Vec::new(),
             alias_table: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
@@ -261,6 +321,39 @@ impl ProcessTable {
     /// shim-produced wakeups into `ProcessBifCtx::signal_wakeups`.
     pub fn take_pending_wakeups(&mut self) -> Vec<ErlPid> {
         std::mem::take(&mut self.pending_wakeups)
+    }
+
+    /// Drain pending outbound distribution sends accumulated by `bif_send`
+    /// when the routed target lives on a remote node.
+    ///
+    /// Called by the scheduler at slot end; the daemon routes each entry
+    /// via [`dreamvm_node::DreamNode::send`] / `send_reg`. In-process
+    /// (no-dist) test paths simply drop the entries -- consistent with
+    /// OTP's `!` semantics on an unreachable peer (silent drop, return
+    /// the message).
+    pub fn take_pending_dist_sends(&mut self) -> Vec<PendingDistSend> {
+        std::mem::take(&mut self.pending_dist_sends)
+    }
+
+    /// The shared `AtomTable` this table was constructed with.
+    ///
+    /// `bif_send` consults it to map the local node's atom name into an
+    /// `AtomIndex` for the `{Name, Node}` send-target form. Other call
+    /// sites already hold their own `Arc<AtomTable>`; this accessor avoids
+    /// threading an extra parameter through `&mut ProcessTable`-only BIF
+    /// signatures.
+    pub fn atom_table(&self) -> &AtomTable {
+        &self.atom_table
+    }
+
+    /// The local node atom for this table's PID generator.
+    ///
+    /// `bif_send` consults this to distinguish local vs remote targets: a
+    /// `Repr::Pid(p)` with `p.inner().node() != local_node()` is a remote
+    /// pid and routes via the dist queue instead of the in-table
+    /// HashMap.
+    pub fn local_node(&self) -> &erly_symbols::Atom {
+        self.pid_gen.node()
     }
 
     // -----------------------------------------------------------------------

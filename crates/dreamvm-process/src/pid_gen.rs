@@ -67,6 +67,14 @@ impl PidGenerator {
         Self::new(node)
     }
 
+    /// The canonical node atom this generator stamps onto every PID.
+    ///
+    /// Consumed by `ProcessTable::local_node` so `bif_send` can dispatch by
+    /// pid locality.
+    pub fn node(&self) -> &Atom {
+        &self.node
+    }
+
     /// Issue the next unique PID.
     ///
     /// Atomically increments the id counter. When id overflows past
