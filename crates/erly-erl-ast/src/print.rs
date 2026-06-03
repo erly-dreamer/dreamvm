@@ -511,24 +511,24 @@ impl Printer {
                 self.push_char('}');
             }
             Term::NativeRecord(record) => {
-                self.push("records:create(");
+                // OTP canonical rendering per io_lib.erl:write_record/4:
+                //   #Module:Name{field1 = Value1,field2 = Value2}
+                // This matches `erlang:term_to_string` / `io:write` output
+                // so re-parsed source can round-trip through erl_parse.
+                self.push_char('#');
                 print_atom(self, &record.module);
-                self.push(", ");
+                self.push_char(':');
                 print_atom(self, &record.name);
-                self.push(", [");
+                self.push_char('{');
                 for (i, (field_name, value)) in record.fields.iter().enumerate() {
                     if i > 0 {
-                        self.push(", ");
+                        self.push_char(',');
                     }
-                    self.push_char('{');
                     print_atom(self, field_name);
-                    self.push(", ");
+                    self.push(" = ");
                     self.print_term(value);
-                    self.push_char('}');
                 }
-                self.push("], #{is_exported => ");
-                self.push(if record.is_exported { "true" } else { "false" });
-                self.push("})");
+                self.push_char('}');
             }
             // For Pid, Port, Ref, Export, NewFun, BitBinary: emit a
             // placeholder -- these cannot appear in attribute values

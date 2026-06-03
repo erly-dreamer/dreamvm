@@ -526,6 +526,35 @@ fn expr_wildcard_record_construction() {
     }
 }
 
+/// OTP emits `{var, ANNO, '_'}` for the wildcard field name in a record
+/// field initialiser: `#r{_ = P}`.  See `erl_parse.yrl:490` and
+/// `erl_lint.erl:3690`.
+#[test]
+fn expr_record_field_init_wildcard_var() {
+    // {record, 1, r, [{record_field, 1, {var,1,'_'}, {var,1,'P'}}]}
+    let field = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        var_expr(1, "_"), // OTP emits {var, ANNO, '_'} for the wildcard
+        var_expr(1, "P"),
+    ]);
+    let term = tuple(vec![
+        term_atom("record"),
+        small_int(1),
+        term_atom("r"),
+        list(vec![field]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Record { name, fields, .. } => {
+            assert_eq!(name, RecordName::local(atom_val("r")));
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].name.as_str(), "_");
+        }
+        other => panic!("expected Record with wildcard field, got {other:?}"),
+    }
+}
+
 #[test]
 fn expr_record_update() {
     // {record, 1, {var,1,'P'}, point, [{record_field, 1, {atom,1,x}, {integer,1,5}}]}

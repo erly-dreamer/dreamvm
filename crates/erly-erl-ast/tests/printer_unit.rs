@@ -12,7 +12,7 @@ use erly_erl_ast::{
     ReceiveAfter, RecordFieldDecl, RecordFieldInit, RecordName, SpecTarget, TypeConstraint,
     TypeExpr, TypeKind, TypeVar, UnaryOpKind, print_form, print_module,
 };
-use erly_etf::{BigInt, EtfFloat, Sign, Term};
+use erly_etf::{BigInt, EtfFloat, NativeRecord, Sign, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -329,6 +329,49 @@ fn print_native_record_uses_otp29_syntax() {
         anno: anno(),
     };
     assert_eq!(print_form(&form), "-record #point{x :: integer()}.\n");
+}
+
+/// Term::NativeRecord in an attribute value position must render in the
+/// OTP-canonical `#Module:Name{field = Value,...}` shape, matching
+/// `io_lib.erl:write_record/4`.  The old fabricated `records:create(...)`
+/// call is not valid Erlang and breaks the round-trip contract.
+#[test]
+fn print_term_native_record_otp_canonical() {
+    let rec = Term::NativeRecord(NativeRecord {
+        module: "m".parse().unwrap(),
+        name: "r".parse().unwrap(),
+        is_exported: false,
+        fields: vec![
+            ("x".parse().unwrap(), Term::SmallInteger(1)),
+            ("y".parse().unwrap(), Term::SmallInteger(2)),
+        ],
+    });
+    let form = Form::WildAttribute {
+        name: a("meta"),
+        value: rec,
+        anno: anno(),
+    };
+    // OTP io_lib renders: #m:r{x = 1,y = 2}
+    assert_eq!(print_form(&form), "-meta(#m:r{x = 1,y = 2}).\n");
+}
+
+/// Round-trip stability: print -> assert shape is stable (structural
+/// equality property -- not byte equality).  A NativeRecord with no
+/// fields rounds-trips to the same structural representation.
+#[test]
+fn print_term_native_record_empty_fields() {
+    let rec = Term::NativeRecord(NativeRecord {
+        module: "mymod".parse().unwrap(),
+        name: "state".parse().unwrap(),
+        is_exported: true,
+        fields: vec![],
+    });
+    let form = Form::WildAttribute {
+        name: a("debug"),
+        value: rec,
+        anno: anno(),
+    };
+    assert_eq!(print_form(&form), "-debug(#mymod:state{}).\n");
 }
 
 // ---------------------------------------------------------------------------

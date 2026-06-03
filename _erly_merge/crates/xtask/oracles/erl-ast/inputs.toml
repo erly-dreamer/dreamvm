@@ -1025,3 +1025,45 @@ source = '''
 -export_type([user_id/0]).
 f() -> ok.
 '''
+
+# ---------------------------------------------------------------------------
+# Oracle coverage: four type-expression shapes covered by unit tests but
+# previously absent from the differential oracle (ADR 0008).
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "type: ann_type (annotated variable in spec)"
+source = '''
+-module(type_ann_type).
+-export([f/1]).
+-spec f(X) -> X when X :: integer().
+f(X) -> X.
+'''
+
+[[input]]
+description = "type: nonempty_list predefined type"
+source = '''
+-module(type_nonempty_list).
+-export([f/0]).
+-type t() :: nonempty_list(integer()).
+f() -> ok.
+'''
+
+[[input]]
+description = "type: range type"
+source = '''
+-module(type_range).
+-export([f/0]).
+-type byte() :: 0..255.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: user_type reference"
+source = '''
+-module(type_user_type).
+-export([f/0]).
+-type inner() :: integer().
+-type outer() :: inner().
+f() -> ok.
+'''

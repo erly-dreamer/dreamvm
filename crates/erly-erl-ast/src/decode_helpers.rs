@@ -212,20 +212,36 @@ pub(crate) fn expect_list_proper(term: Term) -> Result<Vec<Term>, ParseError> {
 // Atom-name wrapper
 // ---------------------------------------------------------------------------
 
-/// Extract the atom name from a `{atom, ANNO, Name}` term.
+/// Extract the atom name from a `{atom, ANNO, Name}` or `{var, ANNO, '_'}` term.
 ///
 /// Used wherever the absform wraps a bare name in an `atom` expression
 /// node rather than using an untagged atom: record field names in
 /// `record_field` init / access forms, record names in `record_index`,
 /// and similar positions.
+///
+/// OTP also emits `{var, ANNO, '_'}` for the wildcard field position in
+/// `record_field` init forms (`#r{_ = P}`), per `erl_parse.yrl` line 490
+/// and confirmed by `erl_lint.erl` line 3690.  Both shapes are accepted
+/// here; the `_` atom is returned unchanged.
 pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
-    let mut elems = expect_tuple_arity(term, 3, "atom")?;
+    let mut elems = expect_tuple_arity(term, 3, "atom or var")?;
     let tag = expect_atom(elems.remove(0))?;
-    if tag.as_str() != "atom" {
-        return Err(ParseError::UnknownFormTag { tag });
+    match tag.as_str() {
+        "atom" => {
+            elems.remove(0); // discard ANNO
+            expect_atom(elems.remove(0))
+        }
+        "var" => {
+            elems.remove(0); // discard ANNO
+            let name = expect_atom(elems.remove(0))?;
+            if name.as_str() != "_" {
+                // Only the wildcard var is valid in a name position.
+                return Err(ParseError::UnknownFormTag { tag: name });
+            }
+            Ok(name)
+        }
+        _ => Err(ParseError::UnknownFormTag { tag }),
     }
-    elems.remove(0); // discard ANNO
-    expect_atom(elems.remove(0))
 }
 
 /// Extract a record identity from OTP 29 record-name positions.
