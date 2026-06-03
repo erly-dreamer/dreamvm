@@ -1812,16 +1812,16 @@ fn erpc_cast_arg_list_has_three_elements_no_result_ref() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn cancel_pending_returns_pending_and_tombstones_entry() {
+fn cancel_pending_returns_pending_and_entry_is_gone() {
     let mut r = rpc();
     let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
     assert_eq!(r.cancel(id), Status::Pending);
-    // After cancel, polling returns Unknown (Cancelled tombstone).
+    // After cancel, the entry is removed; polling returns Unknown.
     assert_eq!(r.poll(id), Status::Unknown);
 }
 
 #[test]
-fn cancel_ready_returns_ready_and_tombstones() {
+fn cancel_ready_returns_ready_and_entry_is_gone() {
     let mut r = rpc();
     let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
@@ -1833,7 +1833,7 @@ fn cancel_ready_returns_ready_and_tombstones() {
         matches!(status, Status::Ready(_)),
         "cancel on Ready must return Ready, got {status:?}"
     );
-    // After cancel, polling returns Unknown.
+    // After cancel, the entry is removed; polling returns Unknown.
     assert_eq!(r.poll(id), Status::Unknown);
 }
 
@@ -1841,32 +1841,32 @@ fn cancel_ready_returns_ready_and_tombstones() {
 fn cancel_unknown_id_returns_unknown() {
     let mut r = rpc();
     let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    // Cancel once.
+    // Cancel once: removes the entry.
     r.cancel(id);
-    // Second cancel on the tombstone returns Unknown.
+    // Second cancel: no entry; returns Unknown.
     assert_eq!(r.cancel(id), Status::Unknown);
 }
 
 #[test]
 fn double_cancel_legacy_then_late_reply_is_dropped_not_resurrected() {
-    // Regression: a second cancel that returns Unknown must still leave the
-    // Cancelled tombstone in place; otherwise the alias_index entry survives
-    // and a late inbound Send reply hits the "pending was None" arm and would
-    // resurrect the cancelled call as Ready.
+    // After cancel, the alias_index entry is cleaned. A late inbound reply
+    // for the same alias finds no index entry and is silently dropped via the
+    // `?`-early-return in the correlator. The second cancel is a no-op that
+    // returns Unknown because the entry is already gone.
     let mut r = rpc();
     let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
 
-    // Cancel twice. The second cancel hits the tombstone arm.
+    // Cancel twice. Both calls succeed; the second returns Unknown (no entry).
     r.cancel(id);
     r.cancel(id);
 
-    // Late reply must be silently dropped.
+    // Late reply must be silently dropped (alias_index has no entry for alias).
     let matched = r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("reply"))));
     assert_eq!(
         matched, None,
-        "late reply after double-cancel must be dropped"
+        "late reply after cancel must be dropped (alias index cleaned)"
     );
     assert_eq!(r.poll(id), Status::Unknown);
 }
@@ -1957,7 +1957,10 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
 }
 
 #[test]
-fn cancel_preserves_alias_index_so_inbound_reply_is_silently_dropped() {
+fn cancel_cleans_alias_index_so_inbound_reply_is_silently_dropped() {
+    // cancel() removes both the pending entry and the alias_index entry.
+    // A late inbound reply for the same alias finds no index mapping and is
+    // silently dropped via the `?`-early-return in correlate_alias_reply.
     let mut r = rpc();
     let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
@@ -1970,7 +1973,7 @@ fn cancel_preserves_alias_index_so_inbound_reply_is_silently_dropped() {
     let result = r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("reply"))));
     assert_eq!(result, None, "reply after cancel must be silently dropped");
 
-    // The tombstone is still there; poll returns Unknown.
+    // Entry is gone; poll returns Unknown.
     assert_eq!(r.poll(id), Status::Unknown);
 }
 
@@ -2017,23 +2020,15 @@ fn cancel_erpc_pending_is_silently_dropped_on_monitor_p_exit() {
 }
 
 #[test]
-fn cancelled_erpc_spawned_reply_preserves_tombstone_through_monitor_exit() {
-    // Regression: the SpawnResult::Spawned arm used `if let` to match
-    // AwaitingSpawn. When the pending entry was Cancelled, the `if let` failed
-    // silently and the tombstone was removed without being re-inserted. A later
-    // MonitorPExit for the same pending then hit the defensive "vanished entry"
-    // None arm instead of the Cancelled arm, silently losing the tombstone.
+fn cancelled_erpc_spawned_and_monitor_exit_are_both_dropped() {
+    // cancel() cleans both the pending entry and spawn_index. Subsequent
+    // SpawnReply::Spawned and MonitorPExit events find no spawn_index entry
+    // (the `?`-early-return in each handler fires) and are silently dropped.
+    // Neither resurrects the cancelled call.
     //
-    // Contract (cancel method doc): the Cancelled tombstone must persist so
-    // that all subsequent inbound events for the same pending are silently
-    // dropped. The sibling SpawnResult::Error arm and handle_monitor_exit
-    // already preserve the tombstone; this test pins that Spawned does too.
-    //
-    // Observable consequence of the bug: after cancel + Spawned + MonitorPExit,
-    // the tombstone is gone from the pending map. on_disconnect therefore does
-    // not include the id in the drained set (the Cancelled tombstone is the
-    // only remaining entry for the id at that point). The correct behaviour is
-    // that on_disconnect drains the tombstone and returns the id.
+    // With the old tombstone design, on_disconnect would drain the tombstone
+    // and return the id. With the clean-cancel design the entry is gone, so
+    // on_disconnect does NOT include the id (nothing left to drain).
     let mut r = rpc_with_spawn();
     let (id, msg) = r
         .erpc_call(atom("erlang"), atom("node"), vec![])
@@ -2052,11 +2047,10 @@ fn cancelled_erpc_spawned_reply_preserves_tombstone_through_monitor_exit() {
     };
     let result_ref = elements[0].clone();
 
-    // Cancel before any reply arrives.
+    // Cancel: removes the pending entry and cleans spawn_index.
     assert_eq!(r.cancel(id), Status::Pending);
 
-    // SpawnResult::Spawned arrives (buggy code drops the Cancelled tombstone
-    // here; fixed code re-inserts it).
+    // SpawnResult::Spawned arrives; spawn_index has no entry -> silently dropped.
     use erly_erldist::SpawnReplyFlags;
     let worker_pid = Pid::new(atom("fake_node@host"), 99, 0, 1);
     let spawned_event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
@@ -2072,10 +2066,7 @@ fn cancelled_erpc_spawned_reply_preserves_tombstone_through_monitor_exit() {
         "SpawnReply::Spawned for cancelled erpc must not resolve"
     );
 
-    // MonitorPExit arrives (the worker exit that would normally resolve the
-    // call). On fixed code this hits the Cancelled arm and re-inserts the
-    // tombstone. On buggy code it hits the None arm and the tombstone remains
-    // absent.
+    // MonitorPExit arrives; spawn_index still has no entry -> silently dropped.
     use erly_erldist::MonitorTarget;
     let reason = Term::Tuple(vec![
         result_ref,
@@ -2094,21 +2085,70 @@ fn cancelled_erpc_spawned_reply_preserves_tombstone_through_monitor_exit() {
         "MonitorPExit for cancelled erpc must not resolve"
     );
 
-    // The Cancelled tombstone must have survived through both arms. on_disconnect
-    // drains all pending entries including Cancelled tombstones; the id must
-    // appear in the drained set. Check this before polling -- poll() consumes
-    // the tombstone entry from the map and would hide its presence.
+    // Entry is gone (clean cancel); on_disconnect does NOT include the id.
     let drained = r.on_disconnect();
     assert!(
-        drained.contains(&id),
-        "on_disconnect must include the cancelled id; tombstone was dropped by the Spawned arm"
+        !drained.contains(&id),
+        "cancelled id must not appear in on_disconnect drained set (entry was cleaned at cancel)"
     );
 
-    // After disconnect, poll returns Unknown (tombstone was drained).
+    // poll returns Unknown regardless.
     assert_eq!(
         r.poll(id),
         Status::Unknown,
-        "cancelled pending stays Unknown after disconnect"
+        "cancelled pending stays Unknown"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::cancel -- pending map does not accumulate cancelled entries (leak test)
+// ---------------------------------------------------------------------------
+//
+// The old tombstone design left a Cancelled entry in `self.pending` after
+// every cancel. On a long-running connection with many timed-out calls the map
+// grows without bound; the only reaper was on_disconnect(). The clean-cancel
+// design removes the entry entirely, so the map stays at zero after N cancels.
+
+#[test]
+fn cancel_does_not_leak_pending_entries() {
+    // Failing test under the old design: after N cancels the pending map had N
+    // Cancelled tombstones. Under the new design the map must be empty.
+    let mut r = rpc();
+    let n = 20_usize;
+    let mut ids = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+        ids.push(id);
+    }
+    for id in &ids {
+        r.cancel(*id);
+    }
+    assert_eq!(
+        r._test_pending_count(),
+        0,
+        "pending map must be empty after N cancels (no tombstone accumulation)"
+    );
+}
+
+#[test]
+fn cancel_erpc_does_not_leak_pending_entries() {
+    // Same regression test for the erpc path.
+    let mut r = rpc_with_spawn();
+    let n = 10_usize;
+    let mut ids = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (id, _) = r
+            .erpc_call(atom("erlang"), atom("node"), vec![])
+            .expect("spawn negotiated");
+        ids.push(id);
+    }
+    for id in &ids {
+        r.cancel(*id);
+    }
+    assert_eq!(
+        r._test_pending_count(),
+        0,
+        "pending map must be empty after N erpc cancels"
     );
 }
 

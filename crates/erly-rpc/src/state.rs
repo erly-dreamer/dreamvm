@@ -239,10 +239,6 @@ enum PendingEntry {
         /// For erpc this is the raw exit reason from the `MonitorPExit`.
         reply: Term,
     },
-    /// The consumer cancelled this pending; future inbound replies are dropped
-    /// silently. The tombstone is kept so index lookups can still find the entry
-    /// and discard it without surfacing it to the consumer.
-    Cancelled,
 }
 
 /// Node-global incarnation counter modelling the BEAM runtime's pid/ref
@@ -903,41 +899,41 @@ impl Rpc {
 
     /// Cancel a pending call.
     ///
-    /// Marks the pending entry as `Cancelled` and returns its prior status:
+    /// Removes the pending entry and all corresponding index entries
+    /// (`alias_index`, `spawn_index`). Returns the entry's prior status:
     /// - `Status::Pending` if the call was still in flight.
     /// - `Status::Ready(term)` if a reply had already been queued but not yet
     ///   polled.
-    /// - `Status::Unknown` if the id was never issued or was already cancelled.
+    /// - `Status::Unknown` if the id was never issued or has already been
+    ///   cancelled (both cases are indistinguishable after the first cancel).
     ///
-    /// The alias / spawn / result-ref index entries are intentionally NOT
-    /// removed. Inbound replies that later arrive for a cancelled pending are
-    /// silently dropped when they hit the `Cancelled` tombstone arm.
+    /// Cancellation is clean: the entry is removed entirely. Late inbound
+    /// replies that arrive after cancel will find no index entry and be
+    /// silently ignored by the `?`-early-return in the correlators. The
+    /// defensive `None` arms in `resolve_if_not_cancelled` and
+    /// `handle_monitor_exit` also handle the case where some index entry
+    /// outlives the pending (which cannot happen given clean cancel, but the
+    /// arms remain as future-proof guards).
     pub fn cancel(&mut self, id: PendingId) -> Status {
         match self.pending.remove(&id) {
             None => Status::Unknown,
-            Some(PendingEntry::Awaiting) | Some(PendingEntry::ServerCallAwaiting { .. }) => {
-                self.pending.insert(id, PendingEntry::Cancelled);
+            Some(PendingEntry::Awaiting | PendingEntry::ServerCallAwaiting { .. }) => {
+                // alias_index maps alias_ref -> pending_id; scan and remove.
+                self.alias_index.retain(|_, v| *v != id);
                 Status::Pending
             }
-            Some(PendingEntry::AwaitingSpawn { .. })
-            | Some(PendingEntry::AwaitingExecute { .. }) => {
-                self.pending.insert(id, PendingEntry::Cancelled);
+            Some(PendingEntry::AwaitingSpawn { request_id, .. }) => {
+                self.spawn_index.remove(&request_id);
+                Status::Pending
+            }
+            Some(PendingEntry::AwaitingExecute { request_id, .. }) => {
+                self.spawn_index.remove(&request_id);
                 Status::Pending
             }
             Some(PendingEntry::Ready { reply }) => {
-                self.pending.insert(id, PendingEntry::Cancelled);
+                // Already resolved; no index entries remain (they are cleared
+                // when the reply first matches). Just return the queued reply.
                 Status::Ready(reply)
-            }
-            Some(PendingEntry::Cancelled) => {
-                // Idempotent: re-insert the tombstone so a late inbound reply
-                // whose alias / spawn ref is still in an index continues to
-                // hit the Cancelled arm and gets dropped silently. Without
-                // this re-insert a late reply would `pending.remove` -> None,
-                // fall into the wildcard arm of `resolve_if_not_cancelled` /
-                // `handle_monitor_exit`, and resurrect the cancelled call as
-                // `Ready`.
-                self.pending.insert(id, PendingEntry::Cancelled);
-                Status::Unknown
             }
         }
     }
@@ -1062,12 +1058,11 @@ impl Rpc {
                         self.spawn_index.remove(request_id);
                         let reply = Term::Atom(reason.clone());
                         match self.pending.remove(&pending_id) {
-                            Some(PendingEntry::Cancelled) => {
-                                // Cancelled: drop silently, leave tombstone.
-                                self.pending.insert(pending_id, PendingEntry::Cancelled);
+                            None => {
+                                // Pending vanished (cancelled and index already
+                                // cleaned); drop silently.
                                 None
                             }
-                            None => None,
                             Some(_) => {
                                 self.pending
                                     .insert(pending_id, PendingEntry::Ready { reply });
@@ -1076,31 +1071,25 @@ impl Rpc {
                         }
                     }
                     SpawnResult::Spawned(worker_pid) => {
-                        // Advance AwaitingSpawn -> AwaitingExecute, or preserve
-                        // the Cancelled tombstone if the call was cancelled.
-                        match self.pending.remove(&pending_id) {
-                            Some(PendingEntry::AwaitingSpawn {
-                                request_id: req,
-                                result_ref,
-                            }) => {
-                                self.pending.insert(
-                                    pending_id,
-                                    PendingEntry::AwaitingExecute {
-                                        request_id: req,
-                                        result_ref,
-                                        worker: worker_pid.clone(),
-                                    },
-                                );
-                            }
-                            Some(PendingEntry::Cancelled) => {
-                                // Cancelled: drop the Spawned reply silently and
-                                // re-insert the tombstone so the subsequent
-                                // MonitorPExit hits the Cancelled arm too.
-                                self.pending.insert(pending_id, PendingEntry::Cancelled);
-                            }
-                            // Forward-compat / unexpected: no entry to advance.
-                            _ => {}
+                        // Advance AwaitingSpawn -> AwaitingExecute.
+                        // If the entry is gone (cancelled), spawn_index was
+                        // already cleaned by cancel(); the MonitorPExit lookup
+                        // will also return None via spawn_index.get() -> None.
+                        if let Some(PendingEntry::AwaitingSpawn {
+                            request_id: req,
+                            result_ref,
+                        }) = self.pending.remove(&pending_id)
+                        {
+                            self.pending.insert(
+                                pending_id,
+                                PendingEntry::AwaitingExecute {
+                                    request_id: req,
+                                    result_ref,
+                                    worker: worker_pid.clone(),
+                                },
+                            );
                         }
+                        // Forward-compat / entry already gone: no entry to advance.
                         None // not yet ready
                     }
                     // Forward-compat: ignore unknown SpawnResult variants.
@@ -1150,8 +1139,8 @@ impl Rpc {
     /// - [`Status::Ready`]`(Term)` if a matching reply was observed; the
     ///   pending entry is removed on read so a second `poll` of the same
     ///   id returns [`Status::Unknown`].
-    /// - [`Status::Unknown`] if the id was never issued or has already
-    ///   been polled to completion.
+    /// - [`Status::Unknown`] if the id was never issued, has already been
+    ///   polled to completion, or was cancelled (cancel removes the entry).
     pub fn poll(&mut self, id: PendingId) -> Status {
         match self.pending.remove(&id) {
             None => Status::Unknown,
@@ -1164,10 +1153,6 @@ impl Rpc {
                 Status::Pending
             }
             Some(PendingEntry::Ready { reply }) => Status::Ready(reply),
-            Some(PendingEntry::Cancelled) => {
-                // Cancelled tombstone: treat as Unknown (consumed).
-                Status::Unknown
-            }
         }
     }
 
@@ -1194,16 +1179,19 @@ impl Rpc {
     /// can iterate them and clean up application-side state.
     ///
     /// Entries still awaiting a reply (Awaiting, ServerCallAwaiting,
-    /// AwaitingSpawn, AwaitingExecute) and Cancelled tombstones are drained:
-    /// a call with no reply becomes `NodeDown`. **`Ready` entries are
-    /// preserved**, however -- a reply that has already arrived is still
-    /// delivered to its caller even though the connection then closed in the
-    /// same event batch. This mirrors OTP's `gen:call`: the `do_call` receive
-    /// selects the reply arm before the `{'DOWN', _, _, _, noconnection}`
-    /// arm, and `demonitor(Mref, [flush])` purges the latent DOWN, so a reply
-    /// the remote computed and sent is never lost to a simultaneous nodedown
+    /// AwaitingSpawn, AwaitingExecute) are drained: a call with no reply
+    /// becomes `NodeDown`. **`Ready` entries are preserved**, however -- a
+    /// reply that has already arrived is still delivered to its caller even
+    /// though the connection then closed in the same event batch. This
+    /// mirrors OTP's `gen:call`: the `do_call` receive selects the reply
+    /// arm before the `{'DOWN', _, _, _, noconnection}` arm, and
+    /// `demonitor(Mref, [flush])` purges the latent DOWN, so a reply the
+    /// remote computed and sent is never lost to a simultaneous nodedown
     /// (`gen.erl` do_call). Draining a `Ready` entry here would silently
     /// discard such a reply.
+    ///
+    /// Cancelled calls are not present in the map (cancel removes the entry
+    /// entirely), so they do not appear in the returned ids.
     ///
     /// After this call both indices are empty (a `Ready` entry was already
     /// removed from `alias_index` / `spawn_index` when it matched, so
@@ -1257,6 +1245,15 @@ impl Rpc {
     /// it and no reply has been matched yet.
     pub fn has_pending_alias(&self, alias: &Ref) -> bool {
         self.alias_index.contains_key(alias)
+    }
+
+    /// Number of entries currently in the `pending` map.
+    ///
+    /// Used by unit tests to assert that cancelled calls do not accumulate
+    /// tombstone entries in the map. Not part of the stable public API.
+    #[doc(hidden)]
+    pub fn _test_pending_count(&self) -> usize {
+        self.pending.len()
     }
 
     // -----------------------------------------------------------------------
@@ -1486,17 +1483,11 @@ impl Rpc {
 
         let reply = reason.clone();
         match self.pending.remove(&pending_id) {
-            Some(PendingEntry::Cancelled) => {
-                // Drop silently; leave tombstone.
-                self.pending.insert(pending_id, PendingEntry::Cancelled);
-                None
-            }
             None => {
-                // Pending entry vanished but spawn_index still pointed here.
-                // Treat as Cancelled (defensive: should not happen given the
-                // idempotent tombstone in `cancel`, but the safe shape is to
-                // drop without resurrecting a `Ready` for a non-existent
-                // pending).
+                // Pending entry vanished: either cancelled (cancel cleaned
+                // both the entry and spawn_index) or a defensive case where
+                // spawn_index outlived the entry. Either way, drop without
+                // resurrecting a Ready for a non-existent pending.
                 None
             }
             Some(_) => {
@@ -1509,8 +1500,7 @@ impl Rpc {
 
     /// Fetch the stored `result_ref` for a pending erpc call, if the entry is
     /// still in an `AwaitingSpawn` / `AwaitingExecute` state. Returns `None`
-    /// for Cancelled / Ready / non-erpc entries (validation is skipped in
-    /// those cases; cancel-tombstone routing is handled by the caller).
+    /// for Ready / non-erpc entries (validation is skipped in those cases).
     fn stored_result_ref_for(&self, pending_id: PendingId) -> Option<Ref> {
         match self.pending.get(&pending_id) {
             Some(PendingEntry::AwaitingSpawn { result_ref, .. }) => Some(result_ref.clone()),
@@ -1535,23 +1525,24 @@ impl Rpc {
         None
     }
 
-    /// Transition a pending entry to `Ready`, unless it is cancelled.
+    /// Transition a pending entry to `Ready`.
+    ///
+    /// Returns the pending id on transition, or `None` when the entry is
+    /// absent (cancelled -- cancel cleans the alias index, so the
+    /// `alias_index.remove()` call in the caller already returned `None`
+    /// via `?` and we normally never reach here for a cancelled call; the
+    /// `None` arm is a defensive guard for future refactors).
     fn resolve_if_not_cancelled(
         &mut self,
         pending_id: PendingId,
         reply: Term,
     ) -> Option<PendingId> {
         match self.pending.remove(&pending_id) {
-            Some(PendingEntry::Cancelled) => {
-                // Drop silently; leave tombstone.
-                self.pending.insert(pending_id, PendingEntry::Cancelled);
-                None
-            }
             None => {
-                // Pending entry vanished but an index still pointed here.
-                // Defensive: do not resurrect to Ready for a non-existent
-                // pending. Should not arise given the idempotent tombstone
-                // in `cancel`; the explicit arm guards future refactors.
+                // Pending entry absent: cancelled (alias index was cleaned
+                // by cancel() before the index lookup that led here could
+                // fire) or a defensive future-refactor case. Either way,
+                // do not resurrect a Ready for a non-existent pending.
                 None
             }
             Some(_) => {
