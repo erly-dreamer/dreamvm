@@ -392,23 +392,26 @@ a cold pickup sees them.
   in-flight handshake" races cleanly.
 
 - **Phoenix-layer broadcast wedge -- the 3 remaining G1b tests
-  panic on n1 WS read frame timeout after 30s.** The pg-mesh
-  substrate is fully converged (verified: 36k+ remote-pid
-  sends from pg per test run, with the discover/sync round-trip
-  observed end-to-end). The wedge has shifted from "cross-node
-  delivery doesn't work" to "the Phoenix broadcast layer above
-  pg doesn't get the diff frame to n1 within the test's 30s
-  budget." Open hypotheses: (a) pg storming starves the WS
-  write path (36k sends in 48s = 750/sec/daemon, possibly
-  driven by Phoenix.Tracker.Shard heartbeats; need to
-  characterise the message shape); (b) n1's LV crashes on
-  receiving the broadcast (the Inspect.Reference ArgumentError
-  cascade is still present and may be the trigger); (c) the
-  WS connection itself dies silently (n1's read_frame returns
-  Err with no frames at all -- not even pings). Next probe:
-  add a tracer that fires when n1's LV pid receives a mailbox
-  message tagged `:bump` and when it pushes a WS frame
-  downstream, so we can pinpoint where the diff loop breaks.
+  panic on n1 WS read frame timeout.** The pg-mesh substrate
+  is fully converged (verified: 36k+ remote-pid sends from pg
+  per test run, with the discover/sync round-trip observed
+  end-to-end). Extended-deadline experiment: 120s overall
+  budget + 60s per read_frame still panics on the first
+  `read_frame` returning `Err(timeout)` after 60s of no frame
+  activity at all. So the wedge is NOT "broadcast slow" --
+  n1's WS connection is silent for 60+ seconds, including for
+  pings/keepalives. Strong evidence the WS connection itself
+  has died or n1's bandit handler / WebSocket transport
+  process is wedged or crashed. Open hypotheses: (a) the
+  Inspect.Reference ArgumentError cascade crashes the LV
+  process (cascading through the channel transport, taking
+  the WS down); (b) the WS process is alive but blocked on
+  something pg-storm-related (the 36k sends per node might
+  starve the WS write loop); (c) the WS connection was
+  closed by an upstream supervisor restart we don't see in
+  the trace. Next probe: instrument n1's WS-write path -- if
+  no writes happen for 60s but WS is alive, it's a Phoenix
+  layer wedge; if WS is closed, find the close source.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
