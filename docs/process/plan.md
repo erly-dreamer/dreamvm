@@ -192,27 +192,44 @@ proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-**Root cause (this session, named via `DREAMVM_TRACE_EXCEPTIONS=1`):**
-the daemon's OTP `logger_std_h` (the standard logger handler) calls
-`io:put_chars(standard_io, IoList)` to write a log line and the BIF
-raises `badarg`. The handler then attempts the stderr fallback
-(`io:put_chars(standard_error, "Failed to write log message to
-stdout, trying stderr\n", ...)`) -- which ALSO raises `badarg`. OTP
-removes the handler (`{removed_failing_handler, default}` and
-`{removed_failing_handler, simple}` on stdout). At some point in
-the cascade the `logger` ETS table itself is also lost (the
-trace's first `logger_config:get/2 -> badarg` exceptions appear on
-every post-boot user process: `ets:lookup(logger, ...) -> badarg`
-because the named table no longer exists). Every subsequent
-`logger:macro_log` call raises, killing the calling process. The
-cascade unwinds the whole `dream_acceptance` + Phoenix +
-ThousandIsland supervision tree before the test client TCP
-connection arrives.
+**This session's substrate progress:** the daemon's `io:put_chars`
+badarg cascade was the root cause that took the boot tree down
+before the test client connected. Fixed by native shims for
+`io:put_chars/{1,2,3}` (write directly to host stdio, mirroring the
+existing `io:format` intercept). Plus three more NIF-stub BIFs the
+boot path hits: `erlang:posixtime_to_universaltime/1` (Howard
+Hinnant's days-from-civil algorithm), `erlang:
+universaltime_to_localtime/1` (identity at v0.5; single-tenant has
+no user timezone), `erlang:ref_to_list/1` (charlist of
+`Ref::Display`), `io:printable_range/0` (returns `unicode`).
+After these, the dist-less daemon trace shows:
 
-The earlier "Phoenix.Tracker.Shard broadcast crash" hypothesis
-(prior commit's plan update) was wrong -- the Shard's
-`terminate/2` was the cleanup path AFTER a `logger_config:get/2
-badarg`, not the root cause.
+```
+13:13:43.613 [info] Running DreamAcceptanceWeb.Endpoint with Bandit at 0.0.0.0:NNNNN (https)
+dreamvm daemon: started application dream_acceptance
+13:13:43.617 [info] Access DreamAcceptanceWeb.Endpoint at https://localhost:NNNNN
+```
+
+The Phoenix + Bandit endpoint binds, the daemon prints the URL.
+The test client's TLS handshake completes:
+`dreamvm-tls-accept tcp ok` + `dreamvm-tls-accept tls ok` for the
+acceptor pid, then `dreamvm-trap-drain owner=... -> ok` resumes
+that pid with the real `{ok, sslsocket}`. **But the GET still
+times out**: the acceptor resumes but the response never reaches
+the test client. The 4 sibling acceptor traps go to DISCONNECTED
+in the same drain (the listener is being torn down at the same
+time), which suggests an internal cascade is still in flight when
+the connection arrives.
+
+**Remaining failure path (smaller now):** seven
+`logger_config:get/2 badarg` exceptions per boot, originating from
+`logger_server` (pid 3 in the trace) exiting `Exit normal` mid-boot
+-- which destroys the named `logger` ETS table it owns, then every
+process that subsequently logs hits `ets:lookup(logger, _) ->
+badarg`. Why logger_server exits normally during DREAM's daemon
+boot (it should live the whole VM lifetime in OTP) is the open
+question; needs registered-name labeling in the exception trace to
+confirm the supervisor that's sending the stop signal.
 
 **One substrate root cause closed this session.** `EtsRegistry::
 handle_owner_exit` (`crates/dreamvm-ets/src/registry.rs`) was fully
@@ -227,32 +244,26 @@ is the same one without an ETS leak repeating it.
 
 **Next-iter targets** (ordered by leverage):
 
-1. **Diagnose `io:put_chars/2` on `standard_io` and `standard_error`
-   in the daemon.** In OTP these are registered names (or device
-   ports) set up by kernel boot. DREAM's daemon hits `badarg` on
-   both. Likely root: the port-table / registered-name surface for
-   `standard_io` / `standard_error` is missing in the daemon path
-   but present in the in-process probe (the probe uses the test
-   process's stdio, which is plumbed through the test runner's
-   io_server). Confirm by tracing the port-table state at the
-   moment of the failure, then provide either: real stdio ports for
-   the daemon (matching OTP's `prim_tty`/`standard_error` server
-   shape), or a stub `io` server intercept that consumes writes
-   into DREAM's tracing backend (parallel to `dream_log_handler`).
-2. **Diagnose `logger` ETS table loss.** Once the io fix lands,
-   most processes survive their log path. If `logger_config:get/2
-   badarg` still appears, the table itself is being destroyed.
-   With the freshly-wired `cleanup_owned_ets_tables`, check
-   whether `logger_server` exits at some point (the trace at
-   `dreamvm-exception pid=24 class=Exit reason=normal` is a
-   suspect; pid 24 may be `logger_server` -- needs registered-name
-   labeling in the exception trace to confirm).
-3. **In-process probe extension** -- add a sleeping loop AFTER the
-   200 OK assertion in `phase6_3_liveview_mount.rs` so the boot
-   cascade has time to fire. If the in-process probe ALSO crashes
-   under the same condition, the bug is reproducible without the
-   daemon binary; if it does NOT crash, the daemon-only surface
-   (stdio ports, the std::thread scheduler drive) is the gap.
+1. **Diagnose why `logger_server` exits "normal" during boot.** Pid
+   3 in the dispatch trace is logger_server; it runs init/1
+   successfully, then later `Apply logger_server:terminate/2 ->
+   user_module` followed by `Exit normal`. Something is sending it
+   a `{system, _, stop}` (or its supervisor is shutting it down).
+   Trace its mailbox or the supervisor's `which_children/1`
+   immediately before. Could be a misfire in DREAM's
+   `application_controller` intercept tearing down kernel mid-
+   boot, or an OTP-side cascade we haven't surfaced yet.
+2. **Add registered-name labeling to the exception trace** so we
+   don't have to grep dispatch lines to identify which pid is
+   logger_server / dream_acceptance_sup / etc. The trace's pid is
+   numeric; adding the registered name (where set) would make the
+   exception trace self-describing for future iters.
+3. **Map the GET request handler dispatch.** Even with the residual
+   logger badarg, the Bandit acceptor pid is resuming with a real
+   TLS socket; the request handling SHOULD work for that one
+   connection. Add `DREAMVM_TRACE_DISPATCH=1` to a GET-only run
+   and follow the resumed acceptor pid past the trap-resume point
+   to see exactly what it dispatches next (or where it parks).
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
 `dreamvm-tls-accept`, `dreamvm-trap-drain ... -> DISCONNECTED`,
