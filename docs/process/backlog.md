@@ -392,18 +392,34 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **3-daemon WS phx_reply early EOF.** The 3-daemon `g1b_
-  liveview_mounts_over_https` GET / now succeeds reliably (no
-  longer flaky after the `error_handler` + bag `lookup_element`
-  fixes -- the Phoenix.Tracker.Shard heartbeat storm is closed).
-  WS upgrade to `/live/websocket` completes (101 received); the
-  test sends `phx_join` for the `lv:<topic>` channel; the server
-  reads the join, processes it, then closes the WS without
-  emitting any frame, surfacing as `ws read header: early eof`.
-  Either token verification (session/static HMAC validation)
-  failed silently or the channel join handler raised before
-  replying. The daemon log is partially blindfolded by the
-  `Inspect.Reference.inspect/2` ArgumentError below.
+- **Cross-node `erlang:send/2` is silently dropped on remote
+  pids.** `bif_send` in `dreamvm-bif-erlang/src/process.rs`
+  matches `Repr::Pid(p)` and calls
+  `table.send(p.inner(), msg)`. `ProcessTable::send` checks
+  `self.processes.get_mut(target)` -- a HashMap of LOCAL pids
+  only. When the target's `pid.node()` atom differs from the
+  current node (a remote pid), the lookup misses and the
+  message is silently DROPPED. This is the load-bearing gap
+  behind `g1b_pubsub_broadcast_crosses_nodes` (and Presence /
+  rolling reload): `Phoenix.PubSub.PG2.broadcast/4`
+  (`acceptance/phoenix_app/deps/phoenix_pubsub/lib/phoenix/
+  pubsub/pg2.ex:25`) iterates `pg_members(group)`, filters
+  `node(pid) != node()` (remote subscribers ONLY -- locals are
+  reached by the in-process dispatch), then calls `send(pid,
+  message)` for each. Every one of those sends is a no-op in
+  DREAM. The substrate exists -- `dreamvm-node::DreamNode::send`
+  routes DREAM `Term` -> dist SEND frame -> peer's
+  ProcessTable -- but `bif_send` doesn't reach for it. Fix
+  shape: dispatch by pid locality. Local pid -> existing
+  `table.send` path. Remote pid -> enqueue an outbound dist
+  event onto ctx (mirror of `ctx.wakeups` /
+  `ctx.signal_wakeups`); scheduler drains the outbound queue
+  at slot end and routes via `DreamNode::send`. Also covers
+  the `{Name, Node}` tuple-target form (Phoenix
+  `direct_broadcast` uses `send({group(adapter_name), node_
+  name}, msg)`) which `bif_send` doesn't even decode today
+  (raises `badarg` on the unknown shape, then Phoenix logs
+  and continues -- the loss is silent).
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
