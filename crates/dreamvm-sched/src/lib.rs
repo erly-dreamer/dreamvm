@@ -1053,6 +1053,7 @@ impl Scheduler {
                 // owned port. We close before `exit_process` so the port resources
                 // are freed before monitors/links see the death signal.
                 self.close_owned_ports(&erl_pid);
+                self.cleanup_owned_ets_tables(&erl_pid);
                 // B1b: a master exiting `normal` only takes the node down for a
                 // `permanent` app; check before exit_process consumes the pid.
                 let normal_atom = Term(dreamvm_term::Repr::Atom(
@@ -1232,6 +1233,7 @@ impl Scheduler {
                 self.pool.remove_task(&erl_pid);
                 // Post-mortem #4: close ports owned by this process.
                 self.close_owned_ports(&erl_pid);
+                self.cleanup_owned_ets_tables(&erl_pid);
                 if is_normal_exit {
                     // `exit(normal)` is a clean process termination, not an
                     // exception: C BEAM's `op_normal_exit` calls
@@ -1399,6 +1401,26 @@ impl Scheduler {
         // No tokio runtime: no ports/sockets can have been opened; nothing to do.
 
         async_bif::cancel(&term_pid);
+    }
+
+    /// Drop every ETS table owned by `pid`, or transfer to the configured heir.
+    ///
+    /// Mirrors OTP `db_proc_dead` (`erts/emulator/beam/erl_db.c`): a process exit
+    /// destroys every table it owns unless an `{heir, Pid, Data}` option was set,
+    /// in which case the table transfers to the heir and an
+    /// `{'ETS-TRANSFER', Tid, FromPid, Data}` message is delivered to the heir's
+    /// mailbox.
+    ///
+    /// Without this call, a supervisor that creates a named ETS table during
+    /// `init/1` and later dies (e.g. max_restarts exceeded) leaves the table
+    /// behind; the restarted supervisor's `:ets.new(Name, [named_table, ...])`
+    /// then raises `:badarg` and the cascade repeats. Phoenix.Tracker is the
+    /// load-bearing case at v0.5.
+    fn cleanup_owned_ets_tables(&mut self, pid: &ErlPid) {
+        let transfers = self.ets_registry.handle_owner_exit(pid);
+        for (heir_pid, msg) in transfers {
+            self.deliver_to_mailbox(&heir_pid, msg);
+        }
     }
 
     /// Apply the application start-type exit policy when a process exits (B1b).
@@ -1640,6 +1662,7 @@ impl Scheduler {
                     .unwrap_or(false)
             });
         }
+        let trace = async_bif::trap_trace_enabled();
         for completed in async_bif::drain() {
             let pid: ErlPid = completed.owner.into_inner();
 
@@ -1652,29 +1675,36 @@ impl Scheduler {
             // is the SOLE exit from trap-park: if it is no longer `TrapWaiting`
             // it can only be because it exited (an abnormal kill set `Exiting`
             // and exit cleanup cancelled the trap), so the result is dropped.
-            let is_trap_parked = self
-                .table
-                .get(&pid)
-                .map(|p| p.status == ProcessStatus::TrapWaiting)
-                .unwrap_or(false);
+            let observed_status = self.table.get(&pid).map(|p| p.status.clone());
+            let is_trap_parked = matches!(observed_status, Some(ProcessStatus::TrapWaiting));
             if !is_trap_parked {
+                if trace {
+                    eprintln!(
+                        "dreamvm-trap-resume pid={pid:?} -> drop (status={observed_status:?})"
+                    );
+                }
                 // Exited / killed mid-trap: drop the result (matches OTP -- a
                 // completed trap for a dead process produces nothing).
                 continue;
             }
 
-            if let Some(task) = self.pool.get_task_mut(&pid) {
-                task.interp.x_regs[0] = completed.result;
-            } else {
+            if self.pool.get_task_mut(&pid).is_none() {
+                if trace {
+                    eprintln!("dreamvm-trap-resume pid={pid:?} -> drop (no task)");
+                }
                 // No task: the process exited between parking and resume.
                 continue;
             }
+            self.pool.get_task_mut(&pid).unwrap().interp.x_regs[0] = completed.result;
 
             if let Some(proc) = self.table.get_mut(&pid) {
                 proc.status = ProcessStatus::Runnable;
             }
             self.sync_task_priority(&pid);
-            self.pool.wake(pid);
+            self.pool.wake(pid.clone());
+            if trace {
+                eprintln!("dreamvm-trap-resume pid={pid:?} -> wake");
+            }
         }
     }
 

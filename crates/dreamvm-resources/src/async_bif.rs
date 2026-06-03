@@ -237,6 +237,11 @@ pub fn drain() -> Vec<CompletedTrap> {
                 // Driver task still running; leave the process parked.
             }
             Err(TryRecvError::Disconnected) => {
+                if trace {
+                    eprintln!(
+                        "dreamvm-trap-drain owner={owner:?} -> DISCONNECTED (driver task dropped sender)"
+                    );
+                }
                 // Driver task dropped its sender without producing a result (it
                 // panicked or was cancelled). Resume the process with
                 // `{error, closed}` rather than leak a permanently-parked
