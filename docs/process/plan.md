@@ -110,106 +110,86 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6.3 -- G1b LiveView mount over HTTPS (request-handling
-substrate program).** Both single-daemon variants
+**Phase 6.3 -- G1b LiveView mount over HTTPS (WS phx_reply leg
+remaining).** Both single-daemon variants
 (`g1b_single_daemon_no_dist_get_returns_liveview_html` -- dist-less,
-runs on the regular gate -- and `g1b_single_daemon_get_returns_liveview_html`
--- dist-enabled) return real 200 OK responses with the rendered
-LiveView mount markup (`<div id="counter">0</div>` + increment
-button + present-list).
+regular gate -- and `g1b_single_daemon_get_returns_liveview_html`
+-- dist-enabled, acceptance gate) return real 200 OK responses with
+the rendered LiveView mount markup. The 3-daemon GET / leg is now
+green too: the previous "1-in-3 success" flakiness was a symptom of
+the Phoenix.Tracker.Shard heartbeat storm (closed this turn -- see
+*Up next*); 5/5 reruns return 200 with the LiveView markup.
 
-The in-process probe at `crates/dreamvm/tests/phase6_3_liveview_mount.rs`
-also returns a real 200 with the LiveView markup; flaky (empty
-response on some runs) but reliably-correct when it returns.
-
-**3-daemon cluster path is flaky.** `g1b_liveview_mounts_over_https`
-(the headline G1b test) reaches GET success roughly 1-in-3 runs.
-When GET succeeds, the next leg (WS upgrade + phx_join) fails with
-"early eof" (separate substrate gap). When GET fails it returns
-0 bytes -- the TLS handshake completes but no response is produced.
-Multi-daemon CPU contention timing is the open hypothesis; the
-substrate gap is real but does not reproduce reliably enough for
-a tight empirical loop on the daemon trace alone. Single-daemon
-(with dist enabled) consistently succeeds, so the gap is in the
-3-daemon contention pattern, not in dist itself. Tracked at task
-#16 (GET flakiness investigation) + task #17 (WS phx_reply gap).
+**Remaining blocker: WS phx_reply early EOF (3-daemon path).** WS
+upgrade to `/live/websocket` completes (101 received); the test
+sends `phx_join` for the `lv:<topic>` channel; the server reads,
+processes, then closes the WS without emitting any frame, surfacing
+as `ws read header: early eof`. Either token verification (session
+/ static HMAC) failed silently or the channel-join handler raised
+before replying. The daemon log is partially blindfolded by an
+`Inspect.Reference.inspect/2 -> ArgumentError` (the Phoenix Logger
+translator can't format the crash report -- needs investigation
+alongside).
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
 `#[ignore]` to passing under `just acceptance`. The single-daemon
-variants prove the substrate works end-to-end; the 3-daemon path
-is the remaining work.
+variants prove the substrate works end-to-end; the 3-daemon WS leg
+is the next substrate gap; PubSub broadcast / Presence diff /
+rolling reload tests have empty bodies and pre-wire on the WS leg.
 
 ## Up next
 
-**This session's substrate progress:** the daemon's `logger_server`
-exit-normal mystery is **closed**. Root cause: `dreamvm_boot_driver.erl`
-was missing the `unlink(Pid)` step that OTP's `init.erl::
-start_in_kernel/5` runs after each kernelProcess starts. Without
-it, every kernelProcess gen_server (logger, application_controller,
-...) stayed linked to the boot driver. When the driver finished
-its script and exited NORMALLY, the link propagated `{'EXIT',
-Driver, normal}` into each gen_server's mailbox. gen_server's
-`decode_msg` (`stdlib/gen_server.erl:2378`) explicitly matches that
-shape and calls `terminate/2` with Reason=normal. logger_server's
-named ETS table `logger` was freed when the process exited -- and
-every subsequent `logger_config:get/2` call raised `badarg`
-(`ets:lookup(logger, _) -> badarg`), cascading every Phoenix +
-Presence supervisor under it. Single-line `.erl` fix; `.beam`
-fixture regenerated.
+**This turn's substrate progress:** two Phoenix.Tracker.Shard
+heartbeat-storm root causes closed (the storm was the underlying
+cause of both the 3-daemon GET 0-byte flakiness AND the early
+WS phx_reply gap obscuring the real WS substrate state):
 
-Confirmed empirically via a new env-gated trace,
-`DREAMVM_TRACE_EXIT_TO=name`, at `ProcessTable::exit_process`'s
-link-iteration site -- one diff:
+- **`erlang:process_info(self(), :error_handler)` BIF arm.**
+  Elixir's `Code.can_await_module_compilation?/0` reads this
+  field; it's the trigger downstream of `Inspect.impl_for/1` /
+  `Enumerable.impl_for/1` / `Code.ensure_compiled/2`. The BIF
+  used to raise `badarg` on the unknown key, which cascaded
+  through protocol dispatch in every Elixir-aware process. Add
+  the arm; return the OTP default `{:error_handler, :error_
+  handler}`. No per-process error_handler plumbing needed at
+  v0.5 (no consumer hosts a Mix compiler server). Crate:
+  `dreamvm-bif-erlang`.
 
-```
-BEFORE:
-  dreamvm-exit-to from=Pid(2) to=Pid(3):logger reason=Normal is_normal=true
-  dreamvm-exception pid=Pid(3):logger class=Exit reason=Atom("normal") frame0=none
-AFTER (post-fix):
-  (no exit-to-logger line; logger_server runs the full VM lifetime)
-```
+- **`ets:lookup_element/3` returns a list for bag /
+  duplicate_bag.** OTP returns a list of every matching
+  object's pos-th element on multi-value tables; DREAM used to
+  return a bare term regardless of table type. Elixir's
+  `Registry.dispatch` on `{:duplicate, _}` registries pipes the
+  result straight into `Enum.reduce/3` without `List.wrap()`,
+  so a bare `{pid, value}` tuple raised
+  `Protocol.UndefinedError` for Enumerable inside
+  `Phoenix.PubSub.dispatch`. Differentiate on
+  `TableType::is_bag()`; return a proper Erlang list for bag /
+  duplicate_bag; set / ordered_set keep the single-element
+  shape. Unit tests cover both. Crate: `dreamvm-ets`.
 
-After the unlink fix, the in-process probe reaches "Running
-DreamAcceptanceWeb.Endpoint with Bandit at 0.0.0.0:N (https)"
-cleanly, then a GET / returns 200 with the rendered LiveView mount
-HTML. Both single-daemon cluster variants now pass.
-
-**Substrate-fix outcrops** (each landed this session):
-
-- **Ghost-pid skip in `Scheduler::run_one`.** A pid that ends up
-  in the run queue with no backing Task (signal-wake races a
-  concurrent exit at multi-daemon scale) used to panic with the
-  "scheduler invariant" message. Convert to a skip-and-redequeue
-  loop -- OTP-faithful no-op for a dead pid in the queue.
-- **32 MiB stack on the daemon's scheduler-drive threads.** Both
-  `drive_scheduler_until_signal` (no-dist path) and the tokio
-  multi-thread runtime workers (dist-enabled path) now run with
-  a 32 MiB stack so the apply_fun-on-Rust-stack recursion through
-  Phoenix.Logger / Inspect.Algebra does not overflow. Apply_fun
-  trap+resume is the proper fix; this is the working margin.
-  Same workaround as the phase6_endpoint_bind* probes.
-- **Registered-name labels in traces.** `Scheduler::fmt_pid`
-  renders `Pid(N):name` for any process holding a registered
-  name; used by `dreamvm-exception` and `dreamvm-trap-resume`
-  trace lines so logger_server / application_controller / etc.
-  are self-identifying. (Anonymous pids stay anonymous.)
+Confirmed empirically: the 3-daemon `g1b_liveview_mounts_over_
+https` GET / now succeeds 5/5 reruns and returns 200 with the
+LiveView mount markup. The Phoenix.Tracker.Shard storm is gone.
+The Phoenix endpoints boot cleanly on all three daemons. The
+test still fails on the WS phx_reply leg (early EOF).
 
 **Next-iter targets** (ordered by leverage):
 
-1. **Diagnose the 3-daemon GET flakiness (task #16).** The GET
-   sometimes returns 0 bytes on the 3-daemon path; single-daemon
-   (with and without dist) consistently succeeds. Run the trace
-   under multi-daemon contention and find what the slow daemon
-   is doing when its acceptor never produces a response. Likely
-   candidates: supervisor cascade tearing down the listener,
-   trap-resume race under CPU contention, acceptor-pool exhaustion.
-2. **Map the WS phx_reply path (task #17).** When the GET does
-   succeed on the 3-daemon test, the WS upgrade returns "ws read
-   header: early eof". Need a focused WS-only trace once the GET
-   leg is stable.
-3. **`g1b_pubsub_broadcast_crosses_nodes` + Presence + rolling
-   reload** -- the three remaining G1b assertions; gated on the
-   WS leg.
+1. **Map the WS phx_reply path.** When the 3-daemon test sends
+   `phx_join`, the server reads/processes then closes the WS
+   without emitting any frame. The daemon log is partially
+   blindfolded by `Inspect.Reference.inspect/2 -> ArgumentError`
+   (Phoenix logger crash translator). Two paths:
+   (a) trace the channel-mount BIF surface and find the gap;
+   (b) fix `Inspect.Reference` first so the log is readable.
+   Likely (b) first -- a clean log makes (a) cheap.
+2. **`g1b_pubsub_broadcast_crosses_nodes` + Presence + rolling
+   reload** -- the three remaining G1b assertions, gated on the
+   WS leg (test bodies are empty stubs; rolling-reload also
+   needs the local-code-load vs cluster-prepare serialisation
+   seam, per the in-line note at `g1b_rolling_reload_keeps_
+   sessions`).
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
 `DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name`,
@@ -218,55 +198,40 @@ The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
 no-dist variant + `cleanup_owned_ets_tables` are durable infra;
 they stay on `main` to keep the next iter cheap.
 
-When the 3-daemon GET is reliable, drop the `#[ignore]` from
-`g1b_liveview_mounts_over_https`. Then PubSub broadcast, Presence
-diff, rolling reload.
-
 ## Last completed
 
-**Phase 6.3 boot-driver unlink + single-daemon GET green.** The
-single root cause behind logger_server's "Exit normal" mid-boot
-was `dreamvm_boot_driver.erl` missing the `unlink(Pid)` that OTP's
-`init.erl::start_in_kernel/5` runs after each kernelProcess starts.
-With the unlink in place, every kernelProcess gen_server (logger,
-application_controller, ...) is no longer linked to the boot
-driver, so its eventual normal exit no longer cascades into a
-gen_server `{'EXIT', Parent, normal}` -> terminate -> named ETS
-drop -> system-wide logger_config badarg storm. The `.erl` change
-is one line per success arm of `handle_kernel_process`; the `.beam`
-was regenerated against the pinned OTP. Confirmed via the new
-`DREAMVM_TRACE_EXIT_TO=name` trace at `ProcessTable::exit_process`
-showing the link-propagated exit AND showing the absence post-fix.
+**Two Phoenix.Tracker.Shard heartbeat-storm root causes closed.**
+The 3-daemon `g1b_liveview_mounts_over_https` GET / now succeeds
+reliably (5/5 reruns return 200 with the LiveView mount markup);
+the previous "1-in-3 success" flakiness was a symptom of the
+Phoenix.Tracker.Shard heartbeat storm, not a multi-daemon
+contention timing issue. Two BIF gaps were the root causes:
 
-Substrate outcrops landed alongside:
+- **`erlang:process_info(self(), :error_handler)` returned
+  badarg.** Elixir's `Code.can_await_module_compilation?/0`
+  reads this field; without the arm, every protocol dispatch
+  in any Elixir-aware process raised ArgumentError. The
+  Phoenix.Tracker.Shard heartbeat's `Phoenix.PubSub.dispatch`
+  tripped over `Inspect.impl_for/1` / `Enumerable.impl_for/1`
+  on every fire and stormed under supervisor restart. Add the
+  arm; return the OTP default `{:error_handler, :error_handler}`.
 
-- **Scheduler ghost-pid skip.** A pid in the run queue with no
-  backing Task used to panic with `scheduler invariant: pid X in
-  run queue but not in task map`. Convert to skip-and-redequeue:
-  a dead pid in the queue is an OTP-faithful no-op.
-- **32 MiB stack on daemon scheduler threads.** Both `drive_
-  scheduler_until_signal` (no-dist) and the tokio multi-thread
-  runtime workers (dist-enabled) now run with 32 MiB so the
-  apply_fun-on-Rust-stack recursion through Phoenix.Logger /
-  Inspect.Algebra does not overflow. Mirrors the workaround the
-  in-process probes already use.
-- **Registered-name labels in env-gated traces.** `Scheduler::
-  fmt_pid` renders `Pid(N):registered_name` when set; used by
-  `dreamvm-exception` and `dreamvm-trap-resume` so logger_server
-  / application_controller / etc. are self-identifying in trace
-  output.
-- **32 MiB stack on the in-process `phase6_3_liveview_mount.rs`
-  probe** (both the BootExecutor and the driver threads), since
-  the test's GET path also recurses through Inspect.Algebra.
+- **`ets:lookup_element/3` returned a bare term regardless of
+  table type.** OTP returns a list for bag / duplicate_bag (one
+  element per matching object); Elixir's `Registry.dispatch` on
+  `{:duplicate, _}` registries pipes the result straight into
+  `Enum.reduce/3` without `List.wrap()`. A bare `{pid, value}`
+  tuple raised `Protocol.UndefinedError` for Enumerable inside
+  `Phoenix.PubSub.dispatch`. Differentiate on
+  `TableType::is_bag()`; build a proper Erlang list for bag /
+  duplicate_bag; set / ordered_set keep the single-element
+  return. Unit tests cover both branches.
 
-Net result: `g1b_single_daemon_no_dist_get_returns_liveview_html`
-(dist-less daemon, regular gate) and `g1b_single_daemon_get_returns
-_liveview_html` (dist-enabled, acceptance gate) both pass with a
-real 200 LiveView response. The in-process probe is reliably
-correct when it returns; flaky on empty-response runs (substrate
-race in trap-resume window). The 3-daemon `g1b_liveview_mounts_
-over_https` is the remaining work -- it passes GET ~1-in-3 runs
-and the WS upgrade is the next blocker after GET stabilises.
+Net result post-fix: Phoenix endpoints boot cleanly on all three
+daemons; GET / returns 200 reliably; the remaining test failure
+is at the WS phx_reply leg (a separate channel-mount substrate
+gap, see *Now* + *Up next*). Single-daemon variants continue to
+pass; nothing regressed.
 
 **Phase 6.2 -- HTTPS endpoint bind + G1a TLS handshake.** Phase 6.1
 closed the plain-HTTP daemon endpoint bind; Phase 6.2 lifts the
@@ -373,50 +338,42 @@ chunk.
 Distilled to the durable points; older arcs pruned (the git log is
 the canonical narrative).
 
-- **logger_server "Exit normal" mystery closed.** Root cause was
-  `dreamvm_boot_driver.erl` missing `unlink(Pid)` after each
-  kernelProcess `start_link` -- the OTP `init.erl::start_in_kernel/5`
-  shape DREAM hadn't fully copied. The link stayed live, the driver's
-  eventual normal exit propagated `{'EXIT', Driver, normal}` into
-  every gen_server-kernelProcess's mailbox, gen_server's `decode_msg`
-  matched the parent-exit shape and ran terminate -> the named
-  `logger` ETS table was freed -> every `logger_config:get/2` after
-  raised badarg. One `.erl` line per success arm; `.beam` fixture
-  regenerated. The trace `DREAMVM_TRACE_EXIT_TO=name` (added this
-  session) was the diff-isolation tool.
+- **3-daemon GET / flakiness was a Tracker.Shard storm symptom,
+  not multi-daemon contention.** Two BIF coverage gaps (process_
+  info `error_handler` key + lookup_element on bag/duplicate_bag)
+  caused Phoenix.Tracker.Shard's heartbeat to storm under
+  supervisor restart; the storm produced sporadic 0-byte HTTP
+  responses on the GET / path and obscured the real state of the
+  WS substrate. With both BIFs fixed, GET / is 5/5 reliable; the
+  remaining test failure is the WS phx_reply leg.
 
-- **Single-daemon variants are now green.** Both
-  `g1b_single_daemon_no_dist_get_returns_liveview_html` (regular
-  gate, dist-less) and `g1b_single_daemon_get_returns_liveview_html`
-  (acceptance gate, dist-enabled) return real 200 OK with the
-  LiveView mount markup. The substrate works for one daemon end to
-  end -- request handling, autoload, IR lowering, Plug pipeline,
-  Phoenix.LiveView.Static render. The remaining gap is multi-daemon
-  contention; see *Now* + task #16.
+- **`erlang:process_info(self(), :error_handler)` is on Elixir's
+  hot path.** `Code.can_await_module_compilation?/0` reads this
+  field as the trigger downstream of `Inspect.impl_for/1` /
+  `Enumerable.impl_for/1` / `Code.ensure_compiled/2`. Returning
+  badarg on the unknown key cascades through protocol dispatch
+  in every Elixir-aware process. The OTP default `{:error_
+  handler, :error_handler}` makes the predicate return `false`,
+  which is what runtime processes need (do NOT wait for the
+  compiler).
 
-- **Scheduler ghost-pid skip.** Defensive panic at
-  `Scheduler::run_one`'s "pid in run queue, no Task" path converted
-  to a skip-and-redequeue loop. Hit at multi-daemon scale when a
-  signal-wake races a concurrent exit; OTP-faithful to no-op a dead
-  pid in the queue. Scrubbing the queue at `remove_task` time would
-  be O(n) per exit; the skip is O(1).
+- **`ets:lookup_element/3` shape depends on table type.** OTP
+  returns a single value for set / ordered_set, a LIST for bag /
+  duplicate_bag (one entry per matching object). Elixir's
+  `Registry.dispatch` on `{:duplicate, _}` registries pipes the
+  result straight into `Enum.reduce/3` without `List.wrap()`,
+  so a bare tuple on the duplicate_bag path raised
+  `Protocol.UndefinedError` for Enumerable inside
+  `Phoenix.PubSub.dispatch`.
 
-- **Daemon scheduler threads now run with 32 MiB stacks.** Both the
-  no-dist path (`drive_scheduler_until_signal`) and the dist-enabled
-  path (tokio multi-thread runtime workers) hit apply_fun-on-Rust-
-  stack recursion through Phoenix.Logger / Inspect.Algebra; the
-  default 2 MiB tokio worker stack overflows in debug builds.
-  Working margin until `apply_fun` trap+resume substrate lands.
-  Mirrors the in-process probe workaround.
-
-Implications for the architectural-debt list in `backlog.md`:
-
-- The "Move trap state onto Process" cleanup (backlog cleanups #2)
-  remains demoted -- no primary justification.
-- The "telemetry:* no-op intercepts" landmine is NOT a critical-path
-  blocker for G1b; demote back to its original substrate-cleanup tier.
-- New *Known issues (latent)* entry: 3-daemon GET flakiness (#16) +
-  WS phx_reply early EOF (#17).
+- **`Inspect.Reference.inspect/2` raises ArgumentError under the
+  Phoenix logger crash translator.** Cosmetic on its own (logger
+  drops the crash report), but blindfolds substrate work -- the
+  WS phx_reply EOF investigation needs a clean daemon log.
+  Either DREAM's `Ref::Display` produces something that the
+  Elixir impl's `[?#, ?R, ?e, ?f] ++ rest` pattern-match
+  doesn't accept, or `IO.iodata_to_binary(rest)` fails on a
+  non-codepoint. Investigation queued.
 
 ADR 0012 (Rust-AC sunset) remains parked; the original "purely
 subtractive" framing was too optimistic because the Rust

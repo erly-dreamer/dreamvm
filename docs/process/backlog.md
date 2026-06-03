@@ -362,6 +362,23 @@ In-DREAM cleanup blocked on concrete dependencies.
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
+- **`Inspect.Reference.inspect/2` raises ArgumentError under
+  the Phoenix logger crash translator.** Multiple daemon log
+  entries during the 3-daemon G1b run show "Failure while
+  translating Erlang's logger event" with the top of stack at
+  `Inspect.Reference.inspect/2` -> `Inspect.Algebra.to_doc_with_
+  opts/2`. The Elixir impl is `[?#, ?R, ?e, ?f] ++ rest =
+  :erlang.ref_to_list(ref); "#Reference" <> IO.iodata_to_
+  binary(rest)`. Either `erlang:ref_to_list/1` returns a
+  charlist that doesn't pattern-match `#Ref...`, or
+  `IO.iodata_to_binary(rest)` fails on a non-codepoint in
+  rest. DREAM's `Ref::Display` produces `"#Ref<NodeName.id0.
+  id1...>"` -- maybe the node-name embedding breaks the
+  iodata_to_binary path? Cosmetic on its own (logger silently
+  drops the crash report), but blindfolds substrate diagnostic
+  work -- the WS phx_reply EOF investigation needs a clean
+  daemon log.
+
 - **`trap-driver task aborted on listener-close` is silent in
   trace.** When `tls_listener_close` (or any other listener
   teardown path) drops the listener `Mutex`, the parked
@@ -375,23 +392,18 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **3-daemon `g1b_liveview_mounts_over_https` GET flakiness.**
-  Single-daemon variants (with and without dist) reliably return
-  200 OK with the LiveView mount markup. The 3-daemon cluster
-  test returns 0-byte GET responses ~2/3 of the time. The TLS
-  handshake completes (per `tls_client::https_get`) but the
-  Bandit acceptor never produces a response. Multi-daemon CPU
-  contention timing is the open hypothesis. When the GET does
-  succeed, the WS upgrade + phx_join is the next blocker (see
-  below). Task #16.
-
-- **3-daemon WS phx_reply early EOF.** When the 3-daemon GET
-  does succeed, the next leg (WS upgrade to `/live/websocket`,
-  then `phx_join` for the `lv:<topic>` channel) returns `ws
-  read header: early eof`. Either the WS upgrade itself failed
-  silently or the channel join handler never replied before the
-  connection was closed. Investigate after GET stabilises.
-  Task #17.
+- **3-daemon WS phx_reply early EOF.** The 3-daemon `g1b_
+  liveview_mounts_over_https` GET / now succeeds reliably (no
+  longer flaky after the `error_handler` + bag `lookup_element`
+  fixes -- the Phoenix.Tracker.Shard heartbeat storm is closed).
+  WS upgrade to `/live/websocket` completes (101 received); the
+  test sends `phx_join` for the `lv:<topic>` channel; the server
+  reads the join, processes it, then closes the WS without
+  emitting any frame, surfacing as `ws read header: early eof`.
+  Either token verification (session/static HMAC validation)
+  failed silently or the channel join handler raised before
+  replying. The daemon log is partially blindfolded by the
+  `Inspect.Reference.inspect/2` ArgumentError below.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
