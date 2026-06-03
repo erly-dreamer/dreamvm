@@ -1161,13 +1161,26 @@ removed rather than kept for history.
    effectively unreachable, retained defensively rather than as
    a live signal. A direct real-OTP `health_check` round-trip
    assertion lives in `tests/realotp.rs`.
-5. **Acceptor-side real-OTP integration test.** The
+5. **Post-handshake `DistBlockingError` variant consolidation.**
+   The post-handshake error shapes (`PeerNotResponding`, `Read`,
+   `Write`, `DecodeAfterHandshake`) each carry a typed source and
+   return outside the closure-driven path, so the per-shape
+   variants serve discrimination at the call site. The
+   `DistEvent::Closed` reason-payload half is done (ADR 0026);
+   the variant-collapse on the error side was deliberately not
+   done. Trigger: a consumer surfaces real friction from the
+   variant count (e.g. exhaustive matches that grew unwieldy).
+   Note: the blocking `-live` client path still folds these to a
+   bare `NodeDown`; the async path threads the real
+   `ClosedReason`. Revisit the blocking side if a consumer needs
+   to branch on the reason inside a blocking `-live` call.
+6. **Acceptor-side real-OTP integration test.** The
    `tests/realotp.rs` acceptor half (OTP node initiates
    `net_kernel:connect_node/1` against our `DistListener`) is
    `#[ignore]`-gated and not yet scripted. Trigger: add when
    scheduling the integration test run or when the multi-OTP
    CI matrix lands.
-6. **realotp test migration to `OtpFixture`.** The integration
+7. **realotp test migration to `OtpFixture`.** The integration
    tests predate `OtpFixture` and use a hand-rolled erl spawn +
    `thread::sleep(500ms)` readiness probe. `erly-erldist-blocking`
    sits below `erly-otp-harness` in the layer DAG, so the harness

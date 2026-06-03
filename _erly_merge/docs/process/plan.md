@@ -222,29 +222,17 @@ questions* section.
 - **First foundation crate to hit 1.0.** `erly-etf` is the confirmed leading
   candidate (exercised without surface gaps across phases 3, 6, and 7).
   Trigger: a consumer that wants the SemVer / Hyrum's Law contract ADR 0007
-  names. Revisit when one appears.
-- **Foundation-buildout open question.** `erly-dist-pool-blocking` parallel
-  fan-out trigger (which workload makes the benchmark fair) is the only
-  load-bearing one remaining. (`erly-node-blocking` Mode C concurrency is
-  resolved per ADR 0023; `erly_companion` deployment is resolved via the
-  bundled `.beam` matrix.)
-- **`LowLevelInstruction` consolidation.** `erly-relup` defines a
-  strict-subset enum; `erly-appup` defines a unified enum. Reconciliation
-  earns its place when a downstream consumer confirms which representation
-  consumers prefer.
-- **Post-handshake `DistBlockingError` variant consolidation.** The
-  `DistEvent::Closed` reason-payload half is done (ADR 0026). Collapsing the
-  per-shape post-handshake variants (`PeerNotResponding`, `Read`, `Write`,
-  `DecodeAfterHandshake`) was deliberately not done -- they carry typed
-  sources and return outside the closure path. Revisit only if a consumer
-  surfaces real friction from the variant count. (The blocking `-live` path
-  still folds to a bare `NodeDown`; the async path threads the real
-  `ClosedReason` -- revisit the blocking side if a consumer needs to branch on
-  the reason inside a blocking `-live` call.)
+  names. Revisit when one appears. Workspace-level, not per-crate -- belongs
+  here, not in a scope doc.
 - **`erly-logger-events` shape.** Candidate phase-9 crate for parsing OTP
   `logger` event maps + SASL reports + legacy `error_logger` formats. Earns
   its place when the boundary is settled; add to the roadmap once the scope is
-  named.
-- **erldist oracle residual variance in 4 scenarios.** A known deferred item;
-  detail in `docs/crates/erly-erldist.md` Open Q8 and
-  `crates/xtask/src/oracle/erldist_canon.rs`.
+  named. Genuinely-undecided shape (which formats in one crate vs split
+  per source); not yet routable to a scope doc because no scope doc exists.
+
+Routed out this session (decided-where-they-belong, not undecided):
+`LowLevelInstruction` consolidation lives in `erly-relup.md` (the "eventual
+1.0 sweep" note); post-handshake `DistBlockingError` variant consolidation is
+`erly-erldist-blocking.md` Open Q5; the dist-pool fan-out benchmark workload
+is `erly-dist-pool-blocking.md` Open Q5; erldist oracle residual variance is
+`erly-erldist.md` Open Q8 (already there; plan pointer dropped).

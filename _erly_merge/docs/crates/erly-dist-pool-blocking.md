@@ -501,3 +501,13 @@ that is being torn down.
 3. **Topology consensus**: not in v0.1. Consumer policy.
 4. **PeerReconnected variant**: not in v0.1; consumers
    correlate via `failure_count`.
+5. **`fan_out` parallel benchmark workload.** ADR 0030 names a
+   thread-per-peer `fan_out` whose wall-clock improvement over
+   the tick-loop is workload-dependent. The benchmark that lands
+   alongside the ADR 0030 rebuild needs a workload representative
+   of consumer pain (e.g. `erly-cluster-fanout`'s
+   `rpc:call(Mod, Fun, Args)` against N peers under variable
+   per-peer latency). Trigger: pick the workload during the ADR
+   0030 rebuild; current candidates are `cluster_state_snapshot`
+   (read-heavy, low compute) and a synthetic `sleep(1ms..50ms)`
+   per peer (latency-distribution stress).
