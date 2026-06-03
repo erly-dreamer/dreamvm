@@ -207,7 +207,8 @@ fn assert_analysis(fixture: &str, mfa_timings: &[(String, u64, i64, i64)]) {
             StreamItem::Error(_) | StreamItem::Corruption { .. } => None,
         })
         .collect();
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed fprof trace must not produce inconsistent state");
 
     // Build a sorted list of (mfa_string, (cnt, acc, own)) from our output
     // for error messages.

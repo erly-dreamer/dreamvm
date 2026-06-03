@@ -33,7 +33,7 @@ mod profile;
 mod stream;
 
 pub use analysis::{FprofAnalysis, MfaTiming};
-pub use error::FprofError;
+pub use error::{FprofAnalysisError, FprofError};
 pub use event::{FprofEvent, FprofMfa, FprofMfaArgs, GcKind};
 pub use flags::ObservedFlags;
 pub use profile::{FprofProfile, open, parse};

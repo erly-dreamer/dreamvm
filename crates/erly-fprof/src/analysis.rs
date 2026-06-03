@@ -69,6 +69,7 @@ use std::collections::HashMap;
 use erly_symbols::Pid;
 use erly_trace_events::Timestamp;
 
+use crate::error::FprofAnalysisError;
 use crate::event::{FprofEvent, FprofMfa};
 
 // ---------------------------------------------------------------------------
@@ -131,15 +132,24 @@ impl FprofAnalysis {
     /// Pure: takes the decoded events slice, allocates internal state,
     /// returns the aggregated result.  No I/O.
     ///
+    /// Returns `Err(FprofAnalysisError::InconsistentTrace)` when the event
+    /// stream contains a state that OTP's `fprof:trace_handler/4` would
+    /// throw `{inconsistent_trace_data, ...}` on (e.g. a `Call` event
+    /// arriving while the pid's stack top is `suspend` or `garbage_collect`,
+    /// or an `In` event when the stack top is not `suspend`).  Inputs that
+    /// are well-formed fprof trace files will never trigger this error; it
+    /// fires only for non-fprof trace streams that contain inconsistent
+    /// scheduling / GC / call ordering.
+    ///
     /// Events that cannot contribute timing (non-NowStyle timestamps,
-    /// malformed stack states, `Drop`, `Unknown`) are skipped
-    /// gracefully; CNT is still updated where appropriate.
-    pub fn compute(events: &[FprofEvent]) -> Self {
+    /// `Drop`, `Unknown`) are skipped gracefully; CNT is still updated
+    /// where appropriate.
+    pub fn compute(events: &[FprofEvent]) -> Result<Self, FprofAnalysisError> {
         let mut state = AnalysisState::default();
         for ev in events {
-            state.handle(ev);
+            state.handle(ev)?;
         }
-        state.into_analysis()
+        Ok(state.into_analysis())
     }
 }
 
@@ -226,7 +236,7 @@ impl AnalysisState {
         self.global_last_ts = Some(ts.clone());
     }
 
-    fn handle(&mut self, ev: &FprofEvent) {
+    fn handle(&mut self, ev: &FprofEvent) -> Result<(), FprofAnalysisError> {
         match ev {
             FprofEvent::Call {
                 pid,
@@ -235,7 +245,7 @@ impl AnalysisState {
                 timestamp,
             } => {
                 self.record_ts(pid, timestamp);
-                self.trace_call(pid, callee, caller.as_ref(), timestamp);
+                self.trace_call(pid, callee, caller.as_ref(), timestamp)?;
             }
             FprofEvent::ReturnTo {
                 pid,
@@ -243,7 +253,7 @@ impl AnalysisState {
                 timestamp,
             } => {
                 self.record_ts(pid, timestamp);
-                self.trace_return_to(pid, target.as_ref(), timestamp);
+                self.trace_return_to(pid, target.as_ref(), timestamp)?;
             }
             FprofEvent::Out {
                 pid,
@@ -259,7 +269,7 @@ impl AnalysisState {
                 mfa,
             } => {
                 self.record_ts(pid, timestamp);
-                self.trace_in(pid, mfa.as_ref(), timestamp);
+                self.trace_in(pid, mfa.as_ref(), timestamp)?;
             }
             FprofEvent::GcStart { pid, timestamp, .. } => {
                 self.record_ts(pid, timestamp);
@@ -267,7 +277,7 @@ impl AnalysisState {
             }
             FprofEvent::GcEnd { pid, timestamp, .. } => {
                 self.record_ts(pid, timestamp);
-                self.trace_gc_end(pid, timestamp);
+                self.trace_gc_end(pid, timestamp)?;
             }
             FprofEvent::ExceptionFrom {
                 pid,
@@ -276,15 +286,20 @@ impl AnalysisState {
                 ..
             } => {
                 self.record_ts(pid, timestamp);
-                // Pop the function that raised from the stack, same as ReturnTo to its caller.
-                // We return_to the function that called `mfa`, i.e. the function below it on the
-                // stack. fprof handles exception_from by calling trace_return_to(Pid,
-                // ReturnCaller, TS) which pops back to the function below `mfa` on the stack.
-                // From the Erlang side: exception_from causes fprof to call
-                // trace_return_to with the CP that was recorded at the call site.
-                // In our decoded events, we have `mfa` = the function that raised.
-                // We simulate this as "return to whatever was below mfa on the stack".
-                self.trace_exception(pid, mfa, timestamp);
+                // `exception_from` has no handler in OTP's fprof.erl (the
+                // catch-all at line 2547 throws {incorrect_trace_data} for any
+                // unrecognised tag, including exception_from).  fprof's own
+                // tracer never generates this tag because neither `normal` nor
+                // `verbose` profile mode sets the `exception_trace` match-spec
+                // action (fprof.erl:2140-2148).
+                //
+                // When such an event appears in a non-fprof trace file we apply
+                // a heuristic: treat it as "return to whatever was below mfa on
+                // the stack", mirroring how a ReturnTo would unwind the raising
+                // function.  This is reasonable for the non-fprof-trace use-case
+                // and the comment previously cited OTP behaviour that does not
+                // exist -- that citation is now removed.
+                self.trace_exception(pid, mfa, timestamp)?;
             }
             FprofEvent::Exit { pid, timestamp, .. } => {
                 self.record_ts(pid, timestamp);
@@ -301,6 +316,7 @@ impl AnalysisState {
             // Drop, Unknown: no timing contribution.
             _ => {}
         }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -353,13 +369,35 @@ impl AnalysisState {
         callee: &FprofMfa,
         caller: Option<&FprofMfa>,
         ts: &Timestamp,
-    ) {
+    ) -> Result<(), FprofAnalysisError> {
         let cp = caller.cloned().map(StackEntry::Mfa);
         let new_entry = StackEntry::Mfa(callee.clone());
 
         // We need the current stack to decide push vs. shove.
         // Clone the snapshot to avoid borrow issues.
         let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+
+        // OTP throws {inconsistent_trace_data} when a Call arrives while the
+        // pid's stack top is `suspend` or `garbage_collect`
+        // (fprof.erl:2628-2633).
+        if let Some(top_level) = stack_snapshot.first()
+            && let Some((top_entry, _)) = top_level.first()
+        {
+            if top_entry.is_suspend() {
+                return Err(FprofAnalysisError::InconsistentTrace {
+                    pid: pid.clone(),
+                    context: "trace_call: stack top is suspend",
+                    stack_top: "suspend".to_string(),
+                });
+            }
+            if top_entry.is_gc() {
+                return Err(FprofAnalysisError::InconsistentTrace {
+                    pid: pid.clone(),
+                    context: "trace_call: stack top is garbage_collect",
+                    stack_top: "garbage_collect".to_string(),
+                });
+            }
+        }
 
         // Decrement init_cnt for this pid on every call (mirrors init_log,
         // fprof.erl:3004-3005 for Func).  The init_cnt=2 arm below consumes
@@ -556,6 +594,7 @@ impl AnalysisState {
                 }
             }
         }
+        Ok(())
     }
 
     /// Normal stack push (trace_call_push in fprof.erl:2701-2710).
@@ -712,7 +751,12 @@ impl AnalysisState {
     // trace_return_to: mirrors trace_return_to in fprof.erl:2772-2801
     // ------------------------------------------------------------------
 
-    fn trace_return_to(&mut self, pid: &Pid, target: Option<&FprofMfa>, ts: &Timestamp) {
+    fn trace_return_to(
+        &mut self,
+        pid: &Pid,
+        target: Option<&FprofMfa>,
+        ts: &Timestamp,
+    ) -> Result<(), FprofAnalysisError> {
         let target_entry = target.cloned().map(StackEntry::Mfa);
         let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
 
@@ -721,7 +765,29 @@ impl AnalysisState {
             if let Some(t) = target_entry {
                 self.stacks.insert(pid.clone(), vec![vec![(t, ts.clone())]]);
             }
-            return;
+            return Ok(());
+        }
+
+        // OTP throws {inconsistent_trace_data} when a ReturnTo arrives while
+        // the pid's stack top is `suspend` or `garbage_collect`
+        // (fprof.erl:2777-2781).
+        if let Some(top_level) = stack_snapshot.first()
+            && let Some((top_entry, _)) = top_level.first()
+        {
+            if top_entry.is_suspend() {
+                return Err(FprofAnalysisError::InconsistentTrace {
+                    pid: pid.clone(),
+                    context: "trace_return_to: stack top is suspend",
+                    stack_top: "suspend".to_string(),
+                });
+            }
+            if top_entry.is_gc() {
+                return Err(FprofAnalysisError::InconsistentTrace {
+                    pid: pid.clone(),
+                    context: "trace_return_to: stack top is garbage_collect",
+                    stack_top: "garbage_collect".to_string(),
+                });
+            }
         }
 
         // Clock OWN for the current top (what we just returned FROM).
@@ -731,6 +797,7 @@ impl AnalysisState {
         // until we find the target. Each function gets ACC at most once.
         let new_stack = self.unwind_to(ts, stack_snapshot, target_entry.as_ref());
         self.stacks.insert(pid.clone(), new_stack);
+        Ok(())
     }
 
     /// Unwind stack until `target` is found, charging ACC to each unwound
@@ -933,7 +1000,12 @@ impl AnalysisState {
         self.call_push(pid, StackEntry::Suspend, ts, &mut s);
     }
 
-    fn trace_in(&mut self, pid: &Pid, mfa: Option<&FprofMfa>, ts: &Timestamp) {
+    fn trace_in(
+        &mut self,
+        pid: &Pid,
+        mfa: Option<&FprofMfa>,
+        ts: &Timestamp,
+    ) -> Result<(), FprofAnalysisError> {
         // Return from `suspend`. The function to return to is whatever
         // was below suspend on the stack.
         //
@@ -951,7 +1023,7 @@ impl AnalysisState {
                 self.stacks
                     .insert(pid.clone(), vec![vec![(entry, ts.clone())]]);
             }
-            return;
+            return Ok(());
         }
 
         // Check if top is suspend.
@@ -960,8 +1032,24 @@ impl AnalysisState {
             .map(|(e, _)| e.is_suspend())
             .unwrap_or(false);
 
+        // OTP throws {inconsistent_trace_data} for any stack state that is not
+        // `undefined`, `[]`, or one of the recognised suspend patterns
+        // (fprof.erl:2940-2942).  A non-empty stack whose top is not `suspend`
+        // means an `In` event arrived without a prior matching `Out`.
         if !top_is_suspend {
-            return; // Inconsistent trace state: ignore.
+            let top_name = stack_snapshot[0]
+                .first()
+                .map(|(e, _)| match e {
+                    StackEntry::Suspend => "suspend",
+                    StackEntry::GarbageCollect => "garbage_collect",
+                    StackEntry::Mfa(_) => "mfa",
+                })
+                .unwrap_or("empty");
+            return Err(FprofAnalysisError::InconsistentTrace {
+                pid: pid.clone(),
+                context: "trace_in: stack top is not suspend",
+                stack_top: top_name.to_string(),
+            });
         }
 
         // Double-suspend special case (fprof.erl:2932-2934):
@@ -985,24 +1073,26 @@ impl AnalysisState {
             // Only pop the outer suspend; keep the inner suspend + the rest.
             let new_stack = stack_snapshot[1..].to_vec();
             self.stacks.insert(pid.clone(), new_stack);
-            return;
+            return Ok(());
         }
 
         // Single-suspend (common case): OWN for suspend = 0 (fprof.erl:3036-
         // 3037); pop and return to the function below.
-        let below_entry = if stack_snapshot.len() > 1 {
+        //
+        // OTP calls trace_return_to_int (the internal variant, without the
+        // suspend/gc guard) from trace_in (fprof.erl:2937-2939).  We replicate
+        // that by calling clock_own + unwind_to directly, bypassing the guard
+        // in our public trace_return_to which would incorrectly reject a
+        // suspend-topped stack.
+        let below_entry: Option<StackEntry> = if stack_snapshot.len() > 1 {
             stack_snapshot[1].first().map(|(e, _)| e.clone())
         } else {
             None
         };
-
-        // trace_in calls trace_return_to_int(Table, Pid, Func1, TS, Stack)
-        // where Func1 is the function below suspend.
-        let below: Option<FprofMfa> = below_entry.and_then(|e| match e {
-            StackEntry::Mfa(m) => Some(m),
-            _ => None,
-        });
-        self.trace_return_to(pid, below.as_ref(), ts);
+        self.clock_own(ts, &stack_snapshot);
+        let new_stack = self.unwind_to(ts, stack_snapshot, below_entry.as_ref());
+        self.stacks.insert(pid.clone(), new_stack);
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1015,18 +1105,43 @@ impl AnalysisState {
         self.call_push(pid, StackEntry::GarbageCollect, ts, &mut s);
     }
 
-    fn trace_gc_end(&mut self, pid: &Pid, ts: &Timestamp) {
+    fn trace_gc_end(&mut self, pid: &Pid, ts: &Timestamp) -> Result<(), FprofAnalysisError> {
         // Return from garbage_collect back to whatever was below.
+        //
+        // OTP's trace_gc_end (fprof.erl:2954-2969) has explicit clauses for:
+        //   undefined  -> put(Pid, [])
+        //   []         -> ok
+        //   [[{garbage_collect,_}]]          -> trace_return_to_int(undefined)
+        //   [[{garbage_collect,_}],[{F,_}|_]|_] -> trace_return_to_int(F)
+        //   _          -> throw({inconsistent_trace_data,...})
         let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
         if stack_snapshot.is_empty() {
-            return;
+            // Covers OTP's `undefined` and `[]` clauses: no-op.
+            return Ok(());
         }
+
         let top_is_gc = stack_snapshot[0]
             .first()
             .map(|(e, _)| e.is_gc())
             .unwrap_or(false);
+
+        // OTP throws {inconsistent_trace_data} for any stack state that is
+        // non-empty and does not have garbage_collect at the top
+        // (fprof.erl:2966-2968).
         if !top_is_gc {
-            return;
+            let top_name = stack_snapshot[0]
+                .first()
+                .map(|(e, _)| match e {
+                    StackEntry::Suspend => "suspend",
+                    StackEntry::GarbageCollect => "garbage_collect",
+                    StackEntry::Mfa(_) => "mfa",
+                })
+                .unwrap_or("empty");
+            return Err(FprofAnalysisError::InconsistentTrace {
+                pid: pid.clone(),
+                context: "trace_gc_end: stack top is not garbage_collect",
+                stack_top: top_name.to_string(),
+            });
         }
 
         let below_entry = if stack_snapshot.len() > 1 {
@@ -1034,28 +1149,35 @@ impl AnalysisState {
         } else {
             None
         };
-        let below = below_entry.and_then(|e| match e {
-            StackEntry::Mfa(m) => Some(m),
-            _ => None,
-        });
 
-        // For gc, OWN == ACC (gc always charges itself for own time equal to acc).
-        // We handle this during finalization in into_analysis.
-        self.trace_return_to(pid, below.as_ref(), ts);
+        // OTP calls trace_return_to_int (the internal variant, without the
+        // suspend/gc guard) from trace_gc_end. We replicate that by calling
+        // clock_own + unwind_to directly, bypassing the guard in our public
+        // trace_return_to. For gc, OWN == ACC; we handle that during
+        // finalization in into_analysis.
+        self.clock_own(ts, &stack_snapshot);
+        let new_stack = self.unwind_to(ts, stack_snapshot, below_entry.as_ref());
+        self.stacks.insert(pid.clone(), new_stack);
+        Ok(())
     }
 
     // ------------------------------------------------------------------
     // trace_exception / trace_exit
     // ------------------------------------------------------------------
 
-    fn trace_exception(&mut self, pid: &Pid, mfa: &FprofMfa, ts: &Timestamp) {
+    fn trace_exception(
+        &mut self,
+        pid: &Pid,
+        mfa: &FprofMfa,
+        ts: &Timestamp,
+    ) -> Result<(), FprofAnalysisError> {
         // exception_from: equivalent to return_to the caller of `mfa`.
         // We simulate by popping `mfa` off the stack (return_to its caller).
         // The target is the function that called `mfa`, i.e. whatever is
         // below it on the stack.
         let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
         if stack_snapshot.is_empty() {
-            return;
+            return Ok(());
         }
 
         // Find `mfa` in the stack and determine what's below it.
@@ -1077,7 +1199,7 @@ impl AnalysisState {
         }
 
         // Return to whatever was below mfa (or to nowhere if mfa was the bottom).
-        self.trace_return_to(pid, below.as_ref(), ts);
+        self.trace_return_to(pid, below.as_ref(), ts)
     }
 
     fn trace_exit(&mut self, pid: &Pid, ts: &Timestamp) {

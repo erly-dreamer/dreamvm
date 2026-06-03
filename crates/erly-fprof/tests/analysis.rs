@@ -123,7 +123,8 @@ fn single_function_own_equals_acc() {
     // cnt=1, own=50, acc=50.
     let events = vec![call(mfa("m", "foo", 0), None, 0), return_to(None, 50)];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
     let timing = analysis
         .mfa(&mfa("m", "foo", 0))
         .expect("foo/0 must appear in analysis");
@@ -145,7 +146,8 @@ fn two_call_chain_own_and_acc() {
         return_to(None, 30),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
 
     let foo_t = analysis.mfa(&foo).expect("foo/0 must appear");
     assert_eq!(foo_t.cnt, 1, "foo cnt");
@@ -172,7 +174,8 @@ fn two_sequential_calls_no_nesting() {
         return_to(None, 80),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
 
     let foo_t = analysis.mfa(&foo).expect("foo must appear");
     assert_eq!(foo_t.cnt, 1, "foo cnt");
@@ -197,7 +200,8 @@ fn call_count_increments_per_call() {
         events.push(return_to(None, t));
     }
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
     let timing = analysis.mfa(&foo).expect("foo must appear");
     assert_eq!(timing.cnt, 3, "cnt must be 3");
     assert_eq!(timing.own, 30, "own = 3*10");
@@ -216,7 +220,8 @@ fn unknown_and_drop_events_do_not_contribute() {
         FprofEvent::Drop { dropped: 5 },
         return_to(None, 25),
     ];
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
     let timing = analysis.mfa(&foo).expect("foo must appear");
     assert_eq!(timing.cnt, 1);
     assert_eq!(timing.own, 25);
@@ -226,7 +231,8 @@ fn unknown_and_drop_events_do_not_contribute() {
 #[test]
 fn function_absent_from_empty_trace() {
     let foo = mfa("m", "foo", 0);
-    let analysis = FprofAnalysis::compute(&[]);
+    let analysis = FprofAnalysis::compute(&[])
+        .expect("well-formed trace events must not produce inconsistent state");
     assert!(
         analysis.mfa(&foo).is_none(),
         "foo should not appear in an empty trace"
@@ -250,7 +256,8 @@ fn three_deep_nesting_acc_attribution() {
         return_to(None, 60),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
 
     let a_t = analysis.mfa(&a).expect("a");
     assert_eq!(a_t.cnt, 1, "a cnt");
@@ -286,7 +293,8 @@ fn prime_fold_fixture_yields_expected_call_counts() {
     let profile = erly_fprof::open(&path)
         .unwrap_or_else(|e| panic!("opening prime-fold-typical fixture: {e}"));
 
-    let analysis = FprofAnalysis::compute(profile.events());
+    let analysis = FprofAnalysis::compute(profile.events())
+        .expect("well-formed trace events must not produce inconsistent state");
 
     // From the oracle: fprof_worker:is_prime/2 was called 2207 times.
     let is_prime2 = FprofMfa {
@@ -366,7 +374,8 @@ fn spawned_process_first_call_uses_first_in_ts() {
         return_to_pid(p2.clone(), None, 50),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
 
     let et = analysis.mfa(&ext).expect("ext must appear");
 
@@ -440,7 +449,8 @@ fn trace_call_three_level_collapse_pattern_charges_acc() {
         return_to(None, 20),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
 
     let cp_t = analysis.mfa(&cp).expect("cp must appear");
     let foo_t = analysis.mfa(&foo).expect("foo must appear");
@@ -485,7 +495,8 @@ fn exception_throw_fixture_analysis_runs_without_panic() {
         .collect();
 
     // Must not panic; we just verify the aggregation produces something.
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
     // Some functions must have been called.
     assert!(
         analysis.iter_mfa().count() > 0,
@@ -580,7 +591,8 @@ fn trace_call_multilevel_catchall_with_cp_decrements_init_cnt_twice() {
         return_to_pid(p2.clone(), None, 50),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
 
     // Verify that w appeared in the analysis. If init_cnt was decremented
     // correctly (twice in the catch-all), w's second appearance is a normal
@@ -651,7 +663,8 @@ fn trace_in_double_suspend_pops_only_outer_level() {
         return_to(None, 50),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
 
     let w_t = analysis.mfa(&w).expect("m:w/0 must appear in analysis");
     // cnt=1 (one Call event).
@@ -689,7 +702,8 @@ fn out_first_seeds_running_function_from_mfa() {
         return_to(None, 20),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
     let foo_t = analysis
         .mfa(&foo)
         .expect("foo/0 was running at trace-start; it must appear in the analysis");
@@ -726,7 +740,8 @@ fn return_to_absent_target_preserves_original_stack() {
         return_to(None, 30),
     ];
 
-    let analysis = FprofAnalysis::compute(&events);
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
 
     let foo_t = analysis.mfa(&foo).expect("foo/0 must appear");
     let bar_t = analysis.mfa(&bar).expect("bar/0 must appear");
@@ -735,4 +750,224 @@ fn return_to_absent_target_preserves_original_stack() {
     // because the absent-target return_to no longer truncates them.
     assert_eq!(foo_t.acc, 30, "foo/0 acc (on stack 0..30)");
     assert_eq!(bar_t.acc, 20, "bar/0 acc (on stack 10..30)");
+}
+
+// ---------------------------------------------------------------------------
+// inconsistent_trace_data guards (OTP fprof.erl throw sites)
+// ---------------------------------------------------------------------------
+
+/// F-0002: Call arrives while pid stack top is `suspend`.
+///
+/// OTP's `trace_call` at fprof.erl:2628-2630 throws
+/// `{inconsistent_trace_data,...}` when
+/// `[[{suspend,_}|_]|_]` is the stack on a Call event.
+/// We must surface `FprofAnalysisError::InconsistentTrace` instead of
+/// silently processing the event through the catch-all arms.
+#[test]
+fn call_with_suspend_at_stack_top_returns_inconsistent_trace_error() {
+    use erly_fprof::FprofAnalysisError;
+
+    let foo = mfa("m", "foo", 0);
+    let bar = mfa("m", "bar", 0);
+
+    // Build a suspend-topped stack via an Out event on foo, then send a
+    // Call event -- OTP would throw {inconsistent_trace_data} at this point.
+    let events = vec![
+        call(foo.clone(), None, 0),
+        // Out: stack top becomes Suspend.
+        FprofEvent::Out {
+            pid: pid(),
+            mfa: Some(foo.clone()),
+            timestamp: ts(10),
+        },
+        // Call while suspend is at top: OTP throws; we return Err.
+        call(bar.clone(), Some(foo.clone()), 20),
+    ];
+
+    let result = FprofAnalysis::compute(&events);
+    assert!(
+        matches!(
+            result,
+            Err(FprofAnalysisError::InconsistentTrace { context, .. })
+                if context.contains("suspend")
+        ),
+        "expected InconsistentTrace(suspend) for Call with suspend at stack top, got: {result:?}"
+    );
+}
+
+/// F-0002 (gc variant): Call arrives while pid stack top is `garbage_collect`.
+///
+/// OTP's `trace_call` at fprof.erl:2631-2633 throws
+/// `{inconsistent_trace_data,...}` for `[[{garbage_collect,_}|_]|_]`.
+#[test]
+fn call_with_gc_at_stack_top_returns_inconsistent_trace_error() {
+    use erly_fprof::FprofAnalysisError;
+
+    let foo = mfa("m", "foo", 0);
+    let bar = mfa("m", "bar", 0);
+
+    // GcStart pushes GarbageCollect onto the stack, then a Call arrives.
+    let events = vec![
+        call(foo.clone(), None, 0),
+        FprofEvent::GcStart {
+            pid: pid(),
+            kind: erly_fprof::GcKind::Minor,
+            info: erly_etf::Term::SmallInteger(0),
+            timestamp: ts(10),
+        },
+        // Call while gc is at top: OTP throws; we return Err.
+        call(bar.clone(), Some(foo.clone()), 20),
+    ];
+
+    let result = FprofAnalysis::compute(&events);
+    assert!(
+        matches!(
+            result,
+            Err(FprofAnalysisError::InconsistentTrace { context, .. })
+                if context.contains("garbage_collect")
+        ),
+        "expected InconsistentTrace(garbage_collect) for Call with gc at stack top, \
+         got: {result:?}"
+    );
+}
+
+/// F-0003: ReturnTo arrives while pid stack top is `suspend`.
+///
+/// OTP's `trace_return_to` at fprof.erl:2776-2779 throws
+/// `{inconsistent_trace_data,...}` for `[[{suspend,_}|_]|_]`.
+#[test]
+fn return_to_with_suspend_at_stack_top_returns_inconsistent_trace_error() {
+    use erly_fprof::FprofAnalysisError;
+
+    let foo = mfa("m", "foo", 0);
+
+    let events = vec![
+        call(foo.clone(), None, 0),
+        // Out: stack top becomes Suspend.
+        FprofEvent::Out {
+            pid: pid(),
+            mfa: Some(foo.clone()),
+            timestamp: ts(10),
+        },
+        // ReturnTo while suspend is at top: OTP throws; we return Err.
+        return_to(None, 20),
+    ];
+
+    let result = FprofAnalysis::compute(&events);
+    assert!(
+        matches!(
+            result,
+            Err(FprofAnalysisError::InconsistentTrace { context, .. })
+                if context.contains("suspend")
+        ),
+        "expected InconsistentTrace(suspend) for ReturnTo with suspend at stack top, \
+         got: {result:?}"
+    );
+}
+
+/// F-0003 (gc variant): ReturnTo arrives while pid stack top is `garbage_collect`.
+///
+/// OTP's `trace_return_to` at fprof.erl:2780-2782 throws for
+/// `[[{garbage_collect,_}|_]|_]`.
+#[test]
+fn return_to_with_gc_at_stack_top_returns_inconsistent_trace_error() {
+    use erly_fprof::FprofAnalysisError;
+
+    let foo = mfa("m", "foo", 0);
+
+    let events = vec![
+        call(foo.clone(), None, 0),
+        FprofEvent::GcStart {
+            pid: pid(),
+            kind: erly_fprof::GcKind::Minor,
+            info: erly_etf::Term::SmallInteger(0),
+            timestamp: ts(10),
+        },
+        // ReturnTo while gc is at top: OTP throws; we return Err.
+        return_to(Some(foo.clone()), 20),
+    ];
+
+    let result = FprofAnalysis::compute(&events);
+    assert!(
+        matches!(
+            result,
+            Err(FprofAnalysisError::InconsistentTrace { context, .. })
+                if context.contains("garbage_collect")
+        ),
+        "expected InconsistentTrace(garbage_collect) for ReturnTo with gc at stack top, \
+         got: {result:?}"
+    );
+}
+
+/// F-0004: `In` event arrives while pid stack top is NOT `suspend`.
+///
+/// OTP's `trace_in` at fprof.erl:2940-2942 throws
+/// `{inconsistent_trace_data,...}` for any stack state not matching the
+/// `undefined`, `[]`, or suspend-pattern clauses.  A non-empty, non-suspend
+/// top means an `In` event arrived without a prior matching `Out`.
+#[test]
+fn in_event_with_non_suspend_stack_top_returns_inconsistent_trace_error() {
+    use erly_fprof::FprofAnalysisError;
+
+    let foo = mfa("m", "foo", 0);
+
+    // foo is on the stack (top is Mfa, not Suspend). An In event arrives
+    // without a prior Out -- OTP would throw {inconsistent_trace_data}.
+    let events = vec![
+        call(foo.clone(), None, 0),
+        // In without a preceding Out: top is foo/0 (Mfa), not Suspend.
+        FprofEvent::In {
+            pid: pid(),
+            mfa: Some(foo.clone()),
+            timestamp: ts(10),
+        },
+    ];
+
+    let result = FprofAnalysis::compute(&events);
+    assert!(
+        matches!(
+            result,
+            Err(FprofAnalysisError::InconsistentTrace { context, .. })
+                if context.contains("not suspend")
+        ),
+        "expected InconsistentTrace(not suspend) for In with non-suspend stack top, \
+         got: {result:?}"
+    );
+}
+
+/// F-0005: `GcEnd` event arrives while pid stack top is NOT `garbage_collect`.
+///
+/// OTP's `trace_gc_end` at fprof.erl:2966-2968 throws
+/// `{inconsistent_trace_data,...}` for any non-empty stack whose top is not
+/// `garbage_collect`.  A GcEnd without a prior GcStart (on a non-empty stack)
+/// is the canonical trigger.
+#[test]
+fn gc_end_with_non_gc_stack_top_returns_inconsistent_trace_error() {
+    use erly_fprof::FprofAnalysisError;
+
+    let foo = mfa("m", "foo", 0);
+
+    // foo is on the stack (top is Mfa, not GarbageCollect). A GcEnd event
+    // arrives without a prior GcStart -- OTP would throw {inconsistent_trace_data}.
+    let events = vec![
+        call(foo.clone(), None, 0),
+        // GcEnd without a prior GcStart: stack top is foo/0, not gc.
+        FprofEvent::GcEnd {
+            pid: pid(),
+            kind: erly_fprof::GcKind::Minor,
+            info: erly_etf::Term::SmallInteger(0),
+            timestamp: ts(10),
+        },
+    ];
+
+    let result = FprofAnalysis::compute(&events);
+    assert!(
+        matches!(
+            result,
+            Err(FprofAnalysisError::InconsistentTrace { context, .. })
+                if context.contains("not garbage_collect")
+        ),
+        "expected InconsistentTrace(not garbage_collect) for GcEnd with non-gc stack top, \
+         got: {result:?}"
+    );
 }
