@@ -192,53 +192,73 @@ proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-Close the daemon-vs-probe scheduler-drive gap. This session attempted
-option 2 (move scheduler off the tokio runtime) and surfaced two
-additional substrate observations that the next session should chase:
+**The substrate gap is NOT the trap drain.** This session re-ran the
+empirical loop with the new `DREAMVM_TRACE_TRAPS=1` instrumentation
+(`dreamvm-trap-arm` / `dreamvm-trap-future` / `dreamvm-trap-drain`),
+plus an `op_raise` debug_assert fix that unblocked the in-process
+probe in debug builds, plus a daemon batching change
+(`SLOT_BATCH=4096` + `tokio::task::block_in_place` + restored
+`sleep(1ms)` active-yield over the prior `yield_now`).
 
-1. **Move scheduler.run_one off the tokio runtime (attempted, did
-   not close the gap).** Refactored `daemon_cmd::run_until_signal` to
-   own scheduler in an `Arc<tokio::sync::Mutex<Scheduler>>` and drive
-   `run_one()` from a dedicated `std::thread` with `handle.enter()`
-   (mirroring the working in-process probe). The single-daemon path
-   no longer hangs the dist coordinator: the drive thread iterates
-   freely (60k+ run_one calls in ~1s of the GET wait window). The
-   TLS handshake on the curl side completes; the trap_io future for
-   the parked acceptor process runs to completion on a tokio worker
-   (verified end-to-end with `[trap-future]` instrumentation). YET
-   the trap-result never reaches a `[trap-drain]` resume: drain
-   never observes the value on the drive thread. Reverted at session
-   end (stashed; reference the stash for the architectural shape).
-2. **`std::sync::mpsc` may be the failure mode (or my misunderstanding).**
-   With the trap registry using `std::sync::mpsc::channel`, the
-   worker thread's `tx.send(result)` returns `Ok` (verified by
-   `send_result.is_ok()` print), yet the drive thread's
-   `rx.try_recv()` continuously returns `Empty` for the same owner.
-   Same registry, same rx instance (pointer-verified by address-of
-   prints), distinct registry entries per pid (no HashMap collision).
-   No process-exit path reaches `async_bif::cancel`. Switched to
-   `Arc<std::sync::Mutex<Option<TrapResult>>>` as the trap-result
-   slot: the same arm/drain mismatch persisted, ruling out the
-   channel implementation as the sole cause. Next session: verify
-   the BEAM-side acceptor process actually resumes after drain
-   `take()`s the slot, or whether the resume path runs but the
-   acceptor then hangs in its next BIF call. Suspicion: the
-   resumed acceptor exits to its spawn-handler path, which calls a
-   BIF (likely a port or HTTP/Bandit-specific BIF) that wedges the
-   drive thread via `tokio::task::block_in_place` from a non-worker
-   thread (the drive thread is in `handle.enter()` but is NOT a
-   tokio worker, and `block_in_place` documentation says it requires
-   a worker context).
-3. **Time the gap between trap-complete and trap-drain.** (Original
-   candidate -- not chased this session.) The `[trap_io] tx.send Ok`
-   print fires immediately when the future completes. The next
-   `[sched-resume] draining trap for owner=...` should fire within
-   ~1ms. Measure: do they actually pair up?
-4. **Verify the IO driver actually fires futures.** (Original
-   candidate -- not chased this session.) The TLS-accept future's
-   `l.accept().await` is parked on a tokio mio readiness. When the
-   OS notifies, the future's waker is scheduled. With 32 workers,
-   this should be near-instant.
+Concrete trace finding under `DREAMVM_TRACE_TRAPS=1` against the
+single-daemon variant:
+
+```
+dreamvm-trap-arm   owner=Pid(...id: 119...)   (acceptor)
+dreamvm-trap-future owner=Pid(...id: 119...) send_ok=true  (driver completes)
+dreamvm-trap-drain pending=5
+dreamvm-trap-drain owner=Pid(...id: 119...) -> ok          (drain DOES pick up)
+```
+
+The drain DOES see the trap result. The prior session's
+"drain never observes the value" conclusion was wrong. What actually
+hangs the request:
+
+1. Pid 119 (Bandit acceptor) does `ssl:transport_accept/1`, traps,
+   resumes with the TLS socket -- correct end-to-end.
+2. Pid 119 then dispatches `Elixir.ThousandIsland.Telemetry:stop_span/2`
+   -> `telemetry:execute/3` (a no-op intercept per backlog).
+3. **No further dispatches for pid 119.** It does NOT call `ssl:recv`
+   to read the request bytes; no further `dreamvm-trap-arm` lines.
+4. Concurrent: pid 3 (`logger_server:terminate/2`) calls
+   `erlang:raise/3` twice during boot -- logger appears to be
+   terminating while the system is still serving requests.
+5. Pid 117 hits `maps:fold/3` with an internal `erlang:throw/1`
+   (the controlled-throw fold-exit pattern); after that, no further
+   user-code dispatches occur for any pid. The system is hung with
+   4 acceptors parked on a future `accept` and no process holding
+   the request socket.
+
+**Next-iter targets** for the daemon-vs-probe divergence:
+
+1. **Map the in-process probe's pid-119-equivalent dispatch trace
+   against the daemon's.** Both run the same Bandit acceptor code;
+   the probe (release) returns 200 OK with rendered HTML, the daemon
+   does not. The first divergence in their `DREAMVM_TRACE_DISPATCH`
+   streams names the substrate-relevant op or BIF.
+2. **`telemetry:execute/3` no-op intercept side effects.** Phoenix's
+   acceptor calls `telemetry:execute/3` for `[:thousand_island,
+   :connection, :start | :stop]` events. The no-op returns `ok`
+   without running attached handlers. Some handler may be expected
+   to perform the spawn-connection-process step; without it the
+   acceptor never hands the socket off. Validate by re-enabling the
+   apply_fun trap+resume substrate (the substantial-substrate
+   backlog item) and dropping the telemetry intercept.
+3. **`logger_server:terminate/2` during boot.** The trace shows
+   logger terminating while dist starts up. Trace what initiates
+   the termination (exit signal? supervisor restart? unhandled
+   message?). The in-process probe does NOT show this; whatever
+   triggers it is specific to the daemon's
+   dist-listen/EPMD-register path.
+4. **Map pid 117's `maps:fold + throw` to source.** The trace cuts
+   off after this throw; if it's an uncaught exception in a critical
+   process its supervisor may be restart-rate-limited and shut down,
+   wedging the tree. The dispatch trace + the `dreamvm-autoload-error`
+   stream should localize.
+
+The trap-substrate diagnostics that landed this session
+(`DREAMVM_TRACE_TRAPS`) are durable instrumentation -- they stay
+on `main` to make the next iter cheap.
 
 When the daemon GET returns 200, drop the `#[ignore]` from both
 `g1b_single_daemon_get_returns_liveview_html` and
@@ -249,13 +269,24 @@ When the daemon GET returns 200, drop the `#[ignore]` from both
 
 ## Last completed
 
-**Phase 6.3 substrate-gap discovery (in-flight).** This session laid
-the empirical-loop scaffolding for Phase 6.3 but the four G1b tests
-stay `#[ignore]`d: the substrate gap is real and substantial. The
-in-process probe + harness HTTP/WS helpers landed; a precise blocker
-note explains what's needed next. See *Now* above for the discovery
-details. The previous *Last completed* below remains the most recent
-DoD-reaching chunk.
+**Phase 6.3 substrate-gap re-diagnosis (in-flight).** Re-ran the
+empirical loop with new trap-substrate instrumentation
+(`DREAMVM_TRACE_TRAPS=1`) on `dreamvm-resources/async_bif` +
+`dreamvm-bif-inet/trap`. The drain DOES pick up trap results -- the
+prior session's "drain never observes" conclusion was incorrect.
+The real divergence is downstream: pid 119 accepts the TLS
+connection successfully but does NOT call `ssl:recv` afterwards
+(stops dispatching after `telemetry:execute/3`); `logger_server:
+terminate/2` runs mid-boot; pid 117 throws in `maps:fold/3` and
+the system hangs with all 4 acceptors parked on future accepts.
+Also landed: `op_raise` no longer panics in debug builds on
+non-class X[0] (it now silently coerces to `error`, matching OTP's
+`erts_sanitize_freason`) -- the in-process probe `phase6_3_
+liveview_mount.rs` now returns 200 OK end-to-end in release.
+Daemon `SLOT_BATCH` 64 -> 4096 + `block_in_place` wrapper around
+each batch lifts the per-batch throughput ceiling. The four G1b
+tests stay `#[ignore]`d; *Up next* names the four next-iter
+targets the new diagnostic stream points at.
 
 **Phase 6.2 -- HTTPS endpoint bind + G1a TLS handshake.** Phase 6.1
 closed the plain-HTTP daemon endpoint bind; Phase 6.2 lifts the
@@ -359,15 +390,39 @@ chunk.
 
 ## Recent discoveries
 
-Phase 6.3 surfaced architectural debt that's compounding faster
-than the substrate work was paying it off. New *Substrate
-architecture cleanups* section landed in `backlog.md` ranked by
-unblock-leverage; the top three (eliminate sync `block_on` in
-BIFs, move trap state onto Process, event-queue dist→scheduler)
-are prerequisites for closing Phase 6.3 cleanly and remove a
-whole class of bugs the cluster G1b path would hit anyway.
-Sunsetting the Rust-AC dual-controller is a separate quick win
-landing as its own chunk.
+This session's re-diagnosis (above) inverted the prior conclusion
+about the substrate gap: the trap drain is fine; the daemon's
+Phoenix dispatch stalls after `telemetry:execute/3` (no-op
+intercept) and the in-process probe does not. Two implications for
+the architectural-debt list in `backlog.md`:
+
+- The "Move trap state onto Process" cleanup (backlog cleanups #2)
+  no longer has its primary justification (the cross-thread
+  visibility class was never the actual bug); demote until a real
+  trigger surfaces.
+- The "telemetry:* no-op intercepts" landmine (backlog
+  *BEAM-compat bugs (substantial substrate)*) is now the prime
+  G1b suspect, NOT a "blocked on apply_fun trap+resume" entry.
+  Promote: drop the no-op intercept and watch whether the
+  acceptor's spawn-handler path runs to ssl:recv.
+
+The other top cleanups (eliminate sync `block_on` in BIFs,
+event-queue dist→scheduler, sunset Rust-AC) remain valid
+substrate-hardening chunks but are NO LONGER on the critical path
+to closing 6.3. They land as separate, dispatchable cleanups
+behind the empirical loop.
+
+ADR 0012 (Rust-AC sunset) was attempted at session start; the
+actual scope turned out substantially larger than the ADR's
+"purely subtractive" framing. The Rust `ApplicationController` is
+plumbed unconditionally into `ProcessBifCtx::application`
+(`sched/lib.rs:875`) and `dispatch_application_controller`
+intercepts `application_controller:*` regardless of the OTP/Rust
+selector. A real sunset needs to: remove the intercept, repoint
+`seed_sys_config` / `seed_app_env` to write into OTP's `ac_tab`
+via `ets:*` directly, and ensure `application_controller.beam` end-
+to-end owns the gen_server protocol. Park ADR 0012 implementation
+until the work is sequenced behind closing G1b.
 
 ## Open questions
 
