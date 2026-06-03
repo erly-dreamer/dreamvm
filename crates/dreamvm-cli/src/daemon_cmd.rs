@@ -1212,24 +1212,50 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
     if pending.is_empty() {
         return;
     }
+    let trace = std::env::var_os("DREAMVM_TRACE_DIST_SEND").is_some();
     let atom_table = scheduler.arc_atom_table();
     for send in pending {
         let from = DreamPid::new(send.from);
         match send.target {
             DistSendTarget::Pid(target) => {
-                let _ = node.send(&target, &send.msg, Some(&from)).await;
+                if trace {
+                    eprintln!(
+                        "dreamvm-dist-send pid target={} from={}",
+                        target.id(),
+                        from.inner().id()
+                    );
+                }
+                let res = node.send(&target, &send.msg, Some(&from)).await;
+                if trace && let Err(e) = &res {
+                    eprintln!("dreamvm-dist-send pid -> err: {e}");
+                }
             }
             DistSendTarget::RegName {
                 name,
                 node: node_idx,
             } => {
                 let Some(reg_name) = atom_table.by_index(name) else {
+                    if trace {
+                        eprintln!("dreamvm-dist-send reg_name: name atom not interned, drop");
+                    }
                     continue;
                 };
                 let Some(peer_node) = atom_table.by_index(node_idx) else {
+                    if trace {
+                        eprintln!("dreamvm-dist-send reg_name: node atom not interned, drop");
+                    }
                     continue;
                 };
-                let _ = node.send_reg(&peer_node, &reg_name, &send.msg, &from).await;
+                if trace {
+                    eprintln!(
+                        "dreamvm-dist-send reg_name name={reg_name} node={peer_node} from={}",
+                        from.inner().id()
+                    );
+                }
+                let res = node.send_reg(&peer_node, &reg_name, &send.msg, &from).await;
+                if trace && let Err(e) = &res {
+                    eprintln!("dreamvm-dist-send reg_name -> err: {e}");
+                }
             }
         }
     }

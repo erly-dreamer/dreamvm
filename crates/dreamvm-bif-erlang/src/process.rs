@@ -105,8 +105,8 @@ use crate::rand_mod::{
     bif_rand_seed_1_shim, bif_rand_seed_2_shim, bif_rand_uniform_0_shim, bif_rand_uniform_1_shim,
 };
 use dreamvm_process::{
-    DistSendTarget, ExitReason, MonitorRef, NameRegError, PendingDistSend, ProcessPriority,
-    ProcessStatus, ProcessTable, RegName, Signal, SignalDispatch, SpawnIntent, SpawnOpts,
+    ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
+    Signal, SignalDispatch, SpawnIntent, SpawnOpts,
 };
 use dreamvm_term::{Pid, Port, Ref, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
@@ -292,117 +292,21 @@ fn bif_send(
     Ok(msg)
 }
 
-/// Shared resolution for `erlang:send/{2,3}` and the BEAM `!` operator
-/// path that goes through `bif_send_inner`.
-///
-/// Handles three target shapes the spec recognises:
-///
-/// - `Repr::Pid(p)`: local pid via [`ProcessTable::send`]; remote pid via the
-///   outbound dist queue (`pending_dist_sends`).
-/// - `Repr::Atom(name)`: local registered name (no remote routing -- OTP's
-///   bare-atom-target form is local-only, the `{Name, Node}` tuple covers
-///   the remote case).
-/// - `Repr::Tuple([Repr::Atom(name), Repr::Atom(node)])`: registered name
-///   on a remote node, routed via the outbound dist queue.
-/// - `Repr::Ref(r)`: process alias (local only -- aliases are
-///   process-table identities).
+/// Delegate to [`ProcessTable::deliver_send`] and convert the
+/// shape-error into a `badarg` exception. The shared resolver in
+/// `dreamvm-process` lets the BEAM `!` operator (`Instruction::Send` in
+/// `dreamvm-interp`) call the same logic without crossing a layer
+/// boundary back through this crate.
 fn deliver_send(
     caller: &Pid,
     to: &Term,
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<(), Exception> {
-    match &to.0 {
-        Repr::Pid(p) => {
-            let target = p.inner();
-            if target.node() == table.local_node() {
-                // Local pid: dead PID silently drops per BEAM semantics; still
-                // returns msg from the caller.
-                if table.send(target, msg) {
-                    table.pending_wakeups.push(target.clone());
-                }
-            } else {
-                // Remote pid: enqueue for dist routing; the scheduler drains
-                // and the daemon routes via DreamNode::send. In a no-dist
-                // process (test paths) the queue is drained and silently
-                // dropped, matching OTP's `!`-on-an-unreachable-peer
-                // semantics.
-                table.pending_dist_sends.push(PendingDistSend {
-                    target: DistSendTarget::Pid(target.clone()),
-                    from: caller.inner().clone(),
-                    msg,
-                });
-            }
-        }
-        Repr::Atom(name_idx) => {
-            // Bare atom target: local registry only. The remote
-            // counterpart is the `{Name, Node}` tuple form below.
-            if let Some(RegName::Pid(target_pid)) = table.whereis_name(name_idx)
-                && table.send(&target_pid, msg)
-            {
-                table.pending_wakeups.push(target_pid);
-            }
-            // Unregistered or port-bound: silently drop per BEAM semantics.
-        }
-        Repr::Tuple(fields) if fields.len() == 2 => {
-            // `{Name, Node}` -- registered-name send to a remote node.
-            // Phoenix's `direct_broadcast` uses this shape to address a
-            // PubSub adapter's process on a specific peer node.
-            let (Repr::Atom(name_idx), Repr::Atom(node_idx)) = (&fields[0].0, &fields[1].0) else {
-                return Err(Exception::badarg_no_interner());
-            };
-            // Local node: resolve via the local name registry.
-            if Some(node_idx) == name_idx_for_local_node(table).as_ref() {
-                if let Some(RegName::Pid(target_pid)) = table.whereis_name(name_idx)
-                    && table.send(&target_pid, msg)
-                {
-                    table.pending_wakeups.push(target_pid);
-                }
-            } else {
-                // Remote node: enqueue for dist routing as a REG_SEND.
-                table.pending_dist_sends.push(PendingDistSend {
-                    target: DistSendTarget::RegName {
-                        name: name_idx.clone(),
-                        node: node_idx.clone(),
-                    },
-                    from: caller.inner().clone(),
-                    msg,
-                });
-            }
-        }
-        Repr::Ref(r) => {
-            // Alias send: look up the ref in the alias table and deliver to
-            // the registered owner process. Used by gen_server:call in OTP 24+
-            // where `do_call/4` uses `erlang:monitor/3` with `{alias,demonitor}`.
-            // OTP: `erts_proc_sig_send_to_alias` in `erl_proc_sig_queue.c`.
-            let inner = r.inner().clone();
-            if let Some(owner_pid) = table.alias_table.get(&inner).cloned()
-                && table.send(&owner_pid, msg)
-            {
-                table.pending_wakeups.push(owner_pid);
-            }
-            // Alias not found (already demonitored): silently drop.
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    }
-    Ok(())
-}
-
-/// Resolve the local node's atom name into an `AtomIndex` if it is
-/// interned in the shared `AtomTable`.
-///
-/// The `{Name, Node}` target form needs an atom-indexed comparison: the
-/// `Term`-side `Node` is an `AtomIndex`, but `ProcessTable::local_node`
-/// returns the canonical `erly_symbols::Atom`. We look up the atom by name
-/// in the table's shared `AtomTable`; if it has been interned at any
-/// point the lookup succeeds (which it will be once the dist machinery
-/// has been brought up; pre-dist test paths can omit it -- the comparison
-/// then falls through to the "treat as remote" branch and the message
-/// silently drops via the no-dist drain, which is BEAM-faithful for an
-/// unreachable peer).
-fn name_idx_for_local_node(table: &ProcessTable) -> Option<dreamvm_term::AtomIndex> {
-    let node_name = table.local_node().as_str();
-    table.atom_table().by_name(node_name)
+    table
+        .deliver_send(caller.inner(), to, msg, true)
+        .map(|_| ())
+        .map_err(|_| Exception::badarg_no_interner())
 }
 
 // ---------------------------------------------------------------------------

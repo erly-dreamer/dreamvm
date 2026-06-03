@@ -23,7 +23,7 @@ use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
     Label, Operand, Register,
 };
-use dreamvm_process::{ProcessTable, RegName, Signal, SignalDispatch};
+use dreamvm_process::{ProcessTable, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, BifRef, FunClosure, Pid, Repr, Term};
 use thiserror::Error;
 
@@ -7978,56 +7978,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let msg_term = self.process.x_regs[1].clone();
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            match &to_term.0 {
-                Repr::Pid(p) => {
-                    let erl_pid = p.inner().clone();
-                    // Wake the target if it was waiting.
-                    ctx.table.send(&erl_pid, msg_term.clone());
-                    ctx.wakeups.push(erl_pid);
+            // OTP's `Dest ! Msg` and `erlang:send/2` share `do_send`
+            // (bif.c). For a bare atom target with no registered process
+            // or port, `do_send` returns `SEND_BADARG` (bif.c:2526) --
+            // sending to an unregistered local name is a badarg, NOT a
+            // silent drop. The shared resolver in `dreamvm-process`
+            // returns `Ok(None)` for the unregistered case; we have to
+            // distinguish that here and raise badarg only when the
+            // target was a bare atom with no live registration.
+            //
+            // For Pid / Tuple / Ref shapes, missing-target is BEAM's
+            // silent drop (the inner pid / alias / remote peer is just
+            // gone); we propagate that as a no-op.
+            let caller = self.process.pid.clone();
+            let target_was_atom = matches!(&to_term.0, Repr::Atom(_));
+            let delivered = ctx
+                .table
+                .deliver_send(caller.inner(), &to_term, msg_term.clone(), false)
+                .map_err(|_| {
+                    InterpError::Exception(dreamvm_error::Exception::badarg_no_interner())
+                })?;
+            match delivered {
+                Some(target_pid) => {
+                    // Local hit: mirror the wake on ctx.wakeups so the
+                    // scheduler unparks a Waiting receive at slot end
+                    // (the `op_send` site uses ctx.wakeups; the BIF site
+                    // uses pending_wakeups -- two drains, same shape).
+                    ctx.wakeups.push(target_pid);
                 }
-                Repr::Ref(r) => {
-                    // Alias send: look up the ref in alias_table and
-                    // deliver to the registered owner. Used by
-                    // gen_server:call in OTP 24+ (gen.erl do_call/4).
-                    let inner = r.inner().clone();
-                    if let Some(owner_pid) = ctx.table.alias_table.get(&inner).cloned() {
-                        ctx.table.send(&owner_pid, msg_term.clone());
-                        ctx.wakeups.push(owner_pid);
+                None => {
+                    // Remote enqueue, dead-pid drop, alias-not-found,
+                    // unregistered atom name -- all silent except the
+                    // bare-atom case (BEAM raises badarg there).
+                    if target_was_atom {
+                        return Err(InterpError::Exception(
+                            dreamvm_error::Exception::badarg_no_interner(),
+                        ));
                     }
-                    // Alias not found: silently drop (already demonitored).
-                }
-                Repr::Atom(name) => {
-                    // Send by registered name: `Name ! Msg`. Resolve the
-                    // atom against the local name registry; deliver to the
-                    // registered pid if present.
-                    //
-                    // OTP: `Dest ! Msg` and `erlang:send/2` share `do_send`
-                    // (bif.c). The atom branch (bif.c:2496) calls
-                    // `erts_whereis_name_to_id`; if no live self.process or port
-                    // is registered under the name, `do_send` returns
-                    // `SEND_BADARG` (bif.c:2526) -- sending to an
-                    // unregistered local name is a badarg, NOT a silent drop.
-                    // `whereis_name` resolves to a pid OR a port
-                    // (OTP `erts_register_name` accepts both). Only a
-                    // pid target has a mailbox here; a port-bound name
-                    // has no self.process mailbox in this single-node path.
-                    match ctx.table.whereis_name(name) {
-                        Some(RegName::Pid(target_pid)) => {
-                            ctx.table.send(&target_pid, msg_term.clone());
-                            ctx.wakeups.push(target_pid);
-                        }
-                        Some(RegName::Port(_)) => {}
-                        None => {
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::badarg_no_interner(),
-                            ));
-                        }
-                    }
-                }
-                _ => {
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::badarg_no_interner(),
-                    ));
                 }
             }
         } else {

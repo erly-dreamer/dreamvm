@@ -135,6 +135,48 @@ pub enum DistSendTarget {
     },
 }
 
+/// Reason `ProcessTable::deliver_send` could not route a message.
+///
+/// Only one variant today (the target term wasn't a recognised shape);
+/// callers map it to BEAM's `badarg`. Kept a sum type rather than
+/// `Result<_, ()>` so a future variant (e.g. "target node atom not
+/// interned") can be added without rewriting call sites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendError {
+    /// The target term was not a pid, atom, `{Name, Node}` tuple, or
+    /// alias ref -- BEAM's `!` and `erlang:send/2,3` raise `badarg`.
+    BadTarget,
+}
+
+/// Compile-time-free env-gated trace for `deliver_send` resolution.
+///
+/// Enabled by `DREAMVM_TRACE_SEND=1`. The trace prints the target shape,
+/// the destination node (vs local) for pid targets, and the caller's pid
+/// -- enough to diagnose whether a remote send is routing through the
+/// dist queue. Useful when characterising cross-node pg /
+/// Phoenix.PubSub convergence gaps.
+fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
+    match &to.0 {
+        Repr::Pid(p) => {
+            let t = p.inner();
+            let same = t.node() == local_node;
+            eprintln!(
+                "dreamvm-deliver-send pid target_node={} local={} same={} from={}",
+                t.node().as_str(),
+                local_node.as_str(),
+                same,
+                caller.id()
+            );
+        }
+        Repr::Atom(_) => eprintln!("dreamvm-deliver-send atom from={}", caller.id()),
+        Repr::Tuple(t) if t.len() == 2 => {
+            eprintln!("dreamvm-deliver-send tuple from={}", caller.id())
+        }
+        Repr::Ref(_) => eprintln!("dreamvm-deliver-send ref from={}", caller.id()),
+        _ => eprintln!("dreamvm-deliver-send other from={}", caller.id()),
+    }
+}
+
 /// One pending outbound distribution send.
 ///
 /// `from` is the caller pid (the sender's local pid). `DreamNode::send`
@@ -344,6 +386,120 @@ impl ProcessTable {
     /// signatures.
     pub fn atom_table(&self) -> &AtomTable {
         &self.atom_table
+    }
+
+    /// Resolve a send target and route the message.
+    ///
+    /// Single source of truth for the `erlang:send/{2,3}` BIFs and the
+    /// `!` operator (`Instruction::Send` in `dreamvm-interp`). Handles the
+    /// four target shapes BEAM recognises:
+    ///
+    /// - `Repr::Pid(p)`: local pid via the in-table mailbox; remote pid
+    ///   via the [`Self::pending_dist_sends`] queue.
+    /// - `Repr::Atom(name)`: bare-atom = local registered name (the
+    ///   `{Name, Node}` tuple covers the remote case).
+    /// - `Repr::Tuple([Atom, Atom])`: `{Name, Node}`. Local node routes
+    ///   via the registry; remote node enqueues a REG_SEND.
+    /// - `Repr::Ref(r)`: process alias (local only).
+    ///
+    /// Returns `Ok(())` on a successful resolution (including silently-
+    /// dropped sends to dead pids, unregistered names, demonitored
+    /// aliases, or unreachable peers -- all BEAM-faithful no-error
+    /// semantics). Returns `Err(SendError::BadTarget)` for badly-shaped
+    /// targets so the caller can raise `badarg` (different exception
+    /// shapes are needed in different sites; keeping the error opaque
+    /// here avoids threading the `Exception` type into
+    /// `dreamvm-process`).
+    ///
+    /// `wake_target_on_success`: when `true` (the BIF path), push the
+    /// resolved target onto [`Self::pending_wakeups`] so the scheduler
+    /// re-runs a parked receive. When `false` (the `!` operator path),
+    /// the caller (`op_send` in `dreamvm-interp`) records the wake on
+    /// its own `ctx.wakeups` mirror -- the same shape with a different
+    /// drain.
+    pub fn deliver_send(
+        &mut self,
+        caller: &ErlPid,
+        to: &Term,
+        msg: Term,
+        wake_target_on_success: bool,
+    ) -> Result<Option<ErlPid>, SendError> {
+        if std::env::var_os("DREAMVM_TRACE_SEND").is_some() {
+            trace_send(caller, to, self.local_node());
+        }
+        match &to.0 {
+            Repr::Pid(p) => {
+                let target = p.inner();
+                if target.node() == self.local_node() {
+                    if self.send(target, msg) {
+                        if wake_target_on_success {
+                            self.pending_wakeups.push(target.clone());
+                        }
+                        Ok(Some(target.clone()))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    self.pending_dist_sends.push(PendingDistSend {
+                        target: DistSendTarget::Pid(target.clone()),
+                        from: caller.clone(),
+                        msg,
+                    });
+                    Ok(None)
+                }
+            }
+            Repr::Atom(name_idx) => {
+                if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx)
+                    && self.send(&target_pid, msg)
+                {
+                    if wake_target_on_success {
+                        self.pending_wakeups.push(target_pid.clone());
+                    }
+                    return Ok(Some(target_pid));
+                }
+                Ok(None)
+            }
+            Repr::Tuple(fields) if fields.len() == 2 => {
+                let (Repr::Atom(name_idx), Repr::Atom(node_idx)) = (&fields[0].0, &fields[1].0)
+                else {
+                    return Err(SendError::BadTarget);
+                };
+                let local_node_idx = self.atom_table.by_name(self.local_node().as_str());
+                if Some(node_idx) == local_node_idx.as_ref() {
+                    if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx)
+                        && self.send(&target_pid, msg)
+                    {
+                        if wake_target_on_success {
+                            self.pending_wakeups.push(target_pid.clone());
+                        }
+                        return Ok(Some(target_pid));
+                    }
+                } else {
+                    self.pending_dist_sends.push(PendingDistSend {
+                        target: DistSendTarget::RegName {
+                            name: name_idx.clone(),
+                            node: node_idx.clone(),
+                        },
+                        from: caller.clone(),
+                        msg,
+                    });
+                }
+                Ok(None)
+            }
+            Repr::Ref(r) => {
+                let inner = r.inner().clone();
+                if let Some(owner_pid) = self.alias_table.get(&inner).cloned()
+                    && self.send(&owner_pid, msg)
+                {
+                    if wake_target_on_success {
+                        self.pending_wakeups.push(owner_pid.clone());
+                    }
+                    return Ok(Some(owner_pid));
+                }
+                Ok(None)
+            }
+            _ => Err(SendError::BadTarget),
+        }
     }
 
     /// The local node atom for this table's PID generator.
