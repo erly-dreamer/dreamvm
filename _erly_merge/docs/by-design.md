@@ -166,10 +166,10 @@ via `pub use erly_appup::...` -- no duplication of the
 underlying field shapes, just a strict-subset enum on top.
 
 Future consolidation (splitting `erly-appup::Instruction` into
-`HighLevel` + `LowLevel` + a sum type) is tracked in plan.md
-*Open questions*; it earns its place when a downstream consumer
-(e.g. rizer-hcr-safety in rizer-tools) confirms which
-representation consumers prefer.
+`HighLevel` + `LowLevel` + a sum type) is tracked in
+`erly-relup.md` (the "eventual 1.0 sweep" note); it earns its
+place when a downstream consumer (e.g. `rizer-hcr-safety`)
+confirms which representation consumers prefer.
 
 ## Why is `erly-release` sans-io despite `flate2` and `tar` deps?
 
@@ -1682,8 +1682,8 @@ The same attribute is NOT applied to the `#[cfg_attr(feature =
 "serde", derive(...))]` data-model derives across `erly-symbols`,
 `erly-etf`, `erly-crashdump`, `erly-trace-events`, `erly-eprof`,
 `erly-cprof`, `erly-cover`, `erly-msacc`,
-`rizer-crashdump-diff` (in rizer-tools),
-`rizer-crashdump-resolver` (in rizer-tools), and others, for two reasons:
+`rizer-crashdump-diff`, `rizer-crashdump-resolver`, and others,
+for two reasons:
 
 1. **Zero current production deserializers.** A workspace grep for
    `serde_json::from_*` / `toml::from_*` / `serde::Deserializer` use

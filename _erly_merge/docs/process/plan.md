@@ -172,18 +172,6 @@ Genuinely-undecided items only. Decided-but-not-done work is in
 `backlog.md`; per-crate questions live in each crate's scope-doc *Open
 questions* section.
 
-- **Sibling-repo references in committed docs/rustdoc (POLICY CALL).** ~10
-  `crates/*/src` rustdoc comments and ~11 `docs/` files (ADRs 0010/0011,
-  design 01/02, several scope docs, by-design, companion) name sibling-repo
-  crates as "(in rizer-tools)" -- `rizer-spec-diff`, `rizer-cover-report`,
-  `rizer-hcr-safety` -- against `feedback_no_outside_repo_paths`, in public
-  rustdoc that ships. The clearest instance
-  (`erly-code-server-model::ModuleVersion`) is already reworded as the
-  template. The rest needs a maintainer policy decision on SCOPE before a
-  sweep: src rustdoc + scope docs are clear candidates to scrub; ADRs are
-  arguably historical record and the design/architecture docs may
-  intentionally describe the erly<->rizer ecosystem split. Do not blind-sweep
-  -- it would erase deliberate ecosystem context.
 - **First foundation crate to hit 1.0.** `erly-etf` is the confirmed leading
   candidate (exercised without surface gaps across phases 3, 6, and 7).
   Trigger: a consumer that wants the SemVer / Hyrum's Law contract ADR 0007

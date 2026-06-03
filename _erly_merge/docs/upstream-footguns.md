@@ -452,10 +452,10 @@ lives in our code (or "N/A: documented only").
   assuming the `apply` node always survives; grounding it against the
   default pipeline first would have shown zero apply nodes and led to
   the wrong conclusion that the recovery code was unreachable.
-- **Mitigation:** `rizer-callgraph` (now in rizer-tools) handles
-  apply/3 + make_fun recovery by testing against the `no_copt` oracle
-  corpus; tools building on Core Erlang must account for the same
-  optimised-vs-unoptimised distinction.
+- **Mitigation:** `rizer-callgraph` handles apply/3 + make_fun
+  recovery by testing against the `no_copt` oracle corpus; tools
+  building on Core Erlang must account for the same optimised-vs-
+  unoptimised distinction.
 
 ### `beam_disasm` reverses each function's leading label/line run (after the first)
 
@@ -703,8 +703,8 @@ lives in our code (or "N/A: documented only").
   immediately reconnect under the **same** local node name (e.g. a CLI that
   derives its node name from a fixed seed, or a test that drives many
   one-shot connections from one process so they share a PID-derived name)?
-- **What bit us:** a CLI tool (`rizer-explorer`, now in rizer-tools)
-  synthesised its local node name as `<name>-<pid>@host` and walked ~14
+- **What bit us:** a CLI tool (`rizer-explorer`) synthesised its
+  local node name as `<name>-<pid>@host` and walked ~14
   connecting verbs from a single test process, reusing the same name.
   Measured against a healthy, well-aged peer: reconnecting under one name
   failed ~25% per reconnect with "remote node disconnected during the call",

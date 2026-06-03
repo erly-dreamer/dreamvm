@@ -386,7 +386,9 @@ phase, and its status.
 - **Phase 6.5 -- shared substrate.** `erly-erl-term` factored
   out for sys.config / rebar.lock / cprof consumers.
 - **Phase 7 -- HCR safety analyzer.** `erly-code-server-model`.
-  The HCR safety analyzer (`rizer-hcr-safety`) moved to rizer-tools.
+  The HCR safety analyzer (`rizer-hcr-safety`) consumes erly's
+  foundational inputs; the analyzer itself is downstream and
+  not part of erly's scope.
 - **Phase 7.5 -- focused-toolbox follow-on.**
   `erly-app-resource`, `erly-crashdump`.
 - **Phase 8 -- source analysis foundations.** `erly-source`,
@@ -433,8 +435,9 @@ phase, and its status.
   cross-module dependency analysis). Boundary vs `erly-behaviours`
   (which records *which* modules are supervisors): `erly-childspec`
   is the deeper, init/1-return-shape analysis, ADR 0010
-  oracle-inheriting view crate. `rizer-diagnostics`, `rizer-callgraph`,
-  and `rizer-xref` moved to rizer-tools.
+  oracle-inheriting view crate. `rizer-diagnostics`,
+  `rizer-callgraph`, and `rizer-xref` are downstream analysis
+  consumers, not part of erly's scope.
 
 ### Per-crate at-a-glance
 
@@ -692,8 +695,8 @@ commitment when the relevant work begins.
   for regeneration.
 - ~~`rizer-diagnostics` vs LSP types.~~ Resolved at scope-doc
   time (phase 10): erly-native shape. LSP projection deferred
-  to a future bridge crate. (`rizer-diagnostics` moved to
-  rizer-tools; scope doc lives there.)
+  to a future bridge crate. `rizer-diagnostics` lives
+  downstream as an analysis consumer.
 - ~~Cluster crate granularity.~~ Resolved by Wave 2 widening:
   `erly-cluster` stays single crate with submodules;
   fan-out and pool concerns split into their own crates
