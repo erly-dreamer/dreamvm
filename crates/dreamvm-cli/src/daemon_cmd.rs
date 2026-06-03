@@ -1049,6 +1049,13 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         //     on the next peer poll.
         flush_pending_dist_sends(node, scheduler).await;
 
+        // 3b. Deliver `{nodeup, Node}` to monitor_nodes subscribers for
+        //     any peer that joined since the last drain. Required by
+        //     OTP pg/data_publisher to converge cross-node state: the
+        //     publisher subscribes via `net_kernel:monitor_nodes(true)`
+        //     and on each `{nodeup, Node}` probes the remote scope.
+        let _ = node.drain_pending_nodeups(scheduler.process_table_mut());
+
         // 3. Poll every peer once, routing inbound dist traffic into the
         //    ProcessTable. ALSO drives the net-tick (every iteration, idle or
         //    not). Transport errors are logged, not fatal -- a single bad peer

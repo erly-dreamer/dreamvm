@@ -355,6 +355,28 @@ pub struct DreamNode {
     /// DREAM has no `net_kernel` process, so this set is the coordinator's --
     /// the L9 object that observes peer lifecycle. See [`NodeMonitor`].
     node_monitors: Vec<NodeMonitor>,
+    /// Pending `{nodeup, Node}` deliveries: peer node names that joined the
+    /// pool since the last drain.
+    ///
+    /// `fold_peer` enqueues a name whenever a fresh peer is folded in;
+    /// the daemon drains the queue once per loop iteration via
+    /// [`Self::drain_pending_nodeups`], delivering `{nodeup, NodeAtom}`
+    /// to every local process whose `monitor_nodes_count` is non-zero
+    /// (the BIF-tracked subscription counter that
+    /// `process_flag(monitor_nodes, true)` increments).
+    ///
+    /// Required for OTP `pg`/`data_publisher` cross-node convergence:
+    /// the publisher subscribes via `net_kernel:monitor_nodes(true)`
+    /// (which lands on `process_flag(monitor_nodes, true)` at the
+    /// BIF level) and on each `{nodeup, Node}` sends a `discover` to
+    /// the remote scope. Without this delivery, every cross-node pg
+    /// scope is silent and Phoenix.PubSub.PG2's broadcast iterates
+    /// only local members.
+    ///
+    /// OTP source: `lib/kernel/src/net_kernel.erl` `mark_nodeup_send`
+    /// fans `{nodeup, Node, Info}` to each subscriber after a successful
+    /// dist link establishment.
+    pending_nodeups: std::collections::VecDeque<String>,
     /// The supervised pg host handle, if this node hosts a pg scope (v0.5 C7).
     ///
     /// When set (via [`DreamNode::attach_pg_host`]), the coordinator drives the
@@ -437,6 +459,7 @@ impl DreamNode {
             registered_identity: None,
             tls: None,
             node_monitors: Vec::new(),
+            pending_nodeups: std::collections::VecDeque::new(),
             pg_host: None,
             pg_outbound: None,
         })
@@ -962,6 +985,7 @@ impl DreamNode {
     /// (`MyNode > Node` -> `nok_pending`, else remark to the incoming) +
     /// `lib/kernel/src/dist_util.erl` `mark_pending`/`ok_simultaneous`.
     fn fold_peer(&mut self, node: String, conn: PeerConnection, incoming: PeerDirection) -> bool {
+        let was_present = self.pool.contains_key(&node);
         if let Some(existing) = self.pool.get(&node) {
             // Same direction = stale-socket reconnect: the old connection is dead,
             // the incoming supersedes it (OTP's `state=up` reconnect path). Keep
@@ -974,12 +998,20 @@ impl DreamNode {
             }
         }
         self.pool.insert(
-            node,
+            node.clone(),
             PooledPeer {
                 conn,
                 direction: incoming,
             },
         );
+        // First-time pool entry: queue a `{nodeup, NodeAtom}` delivery
+        // for monitor_nodes subscribers. A stale-socket reconnect
+        // (existing pool entry replaced by an incoming of the same
+        // direction) is NOT a fresh nodeup -- OTP only fires it when
+        // the connection state transitions to up.
+        if !was_present {
+            self.pending_nodeups.push_back(node);
+        }
         true
     }
 
@@ -1759,6 +1791,81 @@ impl DreamNode {
             }
         }
     }
+
+    /// Deliver any queued `{nodeup, Node}` messages to monitor_nodes
+    /// subscribers.
+    ///
+    /// `fold_peer` queues a peer name on the first successful pool
+    /// insert; the daemon drains the queue once per loop iteration.
+    /// Delivery walks `proc_table` for processes whose
+    /// `monitor_nodes_count` is non-zero (the BIF-tracked subscription
+    /// counter that `process_flag(monitor_nodes, true)` increments)
+    /// and pushes `{nodeup, NodeAtom}` to each mailbox.
+    ///
+    /// Required by OTP `pg`/`data_publisher` cross-node convergence:
+    /// the publisher subscribes via `net_kernel:monitor_nodes(true)`
+    /// (which DREAM models via the per-process counter) and on each
+    /// `{nodeup, Node}` sends a `discover` to the remote scope.
+    /// Without this delivery, every cross-node pg scope is silent
+    /// and Phoenix.PubSub.PG2's broadcast iterates only local members.
+    ///
+    /// Returns the number of subscriber deliveries that fired (across
+    /// the drained nodeup events). Zero is the common case on a node
+    /// with no monitor_nodes subscribers.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl::mark_nodeup_send` fans
+    /// `{nodeup, Node, Info}` to each `monitor_nodes/2` subscriber
+    /// after the dist link transitions to `up`.
+    pub fn drain_pending_nodeups(&mut self, proc_table: &mut ProcessTable) -> usize {
+        if self.pending_nodeups.is_empty() {
+            return 0;
+        }
+        let trace = std::env::var_os("DREAMVM_TRACE_NODEUP").is_some();
+        let nodeup_atom_idx = self
+            .atom_table
+            .intern("nodeup")
+            .expect("atom table cap exceeded interning `nodeup`");
+        let mut delivered = 0usize;
+        while let Some(node_name) = self.pending_nodeups.pop_front() {
+            let node_atom_idx = self
+                .atom_table
+                .intern(&node_name)
+                .expect("atom table cap exceeded interning peer node name");
+            // The subscriber set is dynamic (a process can flip its
+            // monitor_nodes_count via `process_flag` in any slot), so
+            // walk the table at delivery time rather than caching a
+            // pid list.
+            let subscribers: Vec<ErlPid> = proc_table
+                .iter_pids()
+                .filter(|pid| {
+                    proc_table
+                        .get(pid)
+                        .map(|p| p.flags.monitor_nodes_count > 0)
+                        .unwrap_or(false)
+                })
+                .collect();
+            if trace {
+                eprintln!(
+                    "dreamvm-nodeup node={} subscribers={}",
+                    node_name,
+                    subscribers.len()
+                );
+            }
+            for pid in subscribers {
+                let msg = Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(nodeup_atom_idx.clone())),
+                    Term(Repr::Atom(node_atom_idx.clone())),
+                ]));
+                if proc_table.send(&pid, msg) {
+                    proc_table.pending_wakeups.push(pid);
+                    delivered += 1;
+                }
+            }
+        }
+        delivered
+    }
 }
 
 /// Build a proper Erlang list term from a vec of elements (`[] = nil`).
@@ -2161,6 +2268,49 @@ mod tests {
 
         node.demonitor_nodes(&sub);
         assert_eq!(node.node_monitor_count(), 0, "demonitor clears all subs");
+    }
+
+    #[test]
+    fn drain_pending_nodeups_delivers_to_monitor_nodes_subscribers() {
+        // `fold_peer` queues a `{nodeup, NodeAtom}` on the first
+        // successful pool insert; `drain_pending_nodeups` walks
+        // ProcessTable for processes whose `monitor_nodes_count` is
+        // non-zero and delivers `{nodeup, Node}` to each.
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let mut pt = process_table(&at);
+
+        // Two subscribers (count > 0) + one non-subscriber. Only the
+        // two with count > 0 should receive `{nodeup, Node}`.
+        let sub_a = spawn_pid(&mut pt);
+        let sub_b = spawn_pid(&mut pt);
+        let other = spawn_pid(&mut pt);
+        pt.get_mut(&sub_a).unwrap().flags.monitor_nodes_count = 1;
+        pt.get_mut(&sub_b).unwrap().flags.monitor_nodes_count = 1;
+
+        // Queue a nodeup directly (fold_peer is exercised at the
+        // connect/accept level by the integration tests; this unit
+        // test asserts the delivery half in isolation).
+        node.pending_nodeups
+            .push_back("dream2@localhost".to_string());
+
+        let delivered = node.drain_pending_nodeups(&mut pt);
+        assert_eq!(delivered, 2, "two subscribers must each receive a nodeup");
+        assert_eq!(
+            pt.get(&sub_a).unwrap().mailbox.len(),
+            1,
+            "subscriber A's mailbox must carry the nodeup"
+        );
+        assert_eq!(pt.get(&sub_b).unwrap().mailbox.len(), 1);
+        assert_eq!(
+            pt.get(&other).unwrap().mailbox.len(),
+            0,
+            "non-subscriber must not receive a nodeup"
+        );
+
+        // Subsequent drain is a no-op (queue is empty).
+        let delivered = node.drain_pending_nodeups(&mut pt);
+        assert_eq!(delivered, 0, "drained queue must not redeliver");
     }
 
     /// `record_local_monitor` returns `false` when the target's node is not in
