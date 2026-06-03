@@ -198,6 +198,18 @@ parsers (deferral with explicit engineering reason allowed). Tests
 as documentation; slow tests = slow code; failing test before
 fix. See `docs/stewardship/test-discipline.md`.
 
+### Substrate conformance
+
+`NodeSubstrate` implementors (`erly-node-blocking`,
+`erly-node-tokio`, DREAM post-v0.5) hand-roll OTP process
+semantics independently. The cross-substrate conformance battery
+in `erly-node-substrate-conformance::run_all` is the executable
+spec; every implementor passes `run_all` from its
+`tests/conformance.rs`. Battery scenarios pin OTP-correct values
+(not cross-substrate agreement), so a shared bug fails the
+battery too -- not only a divergence. See
+`docs/stewardship/substrate-conformance.md`.
+
 ### Simplicity
 
 Clarity = constraint, not aspiration. Reader-cost compounds.

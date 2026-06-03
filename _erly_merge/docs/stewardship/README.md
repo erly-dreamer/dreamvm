@@ -69,6 +69,14 @@ below are the authority on each axis when an axis is in play.
   points, common deps, common out-of-scope, BadRpc lifting, and
   cleanup guarantee classes. Saves each scope doc from re-deriving
   the cross-cutting structure.
+- `substrate-conformance.md` -- the discipline that the
+  cross-substrate conformance battery in
+  `erly-node-substrate-conformance::run_all` is the executable
+  spec of `NodeSubstrate`. Every implementor (`erly-node-blocking`,
+  `erly-node-tokio`, DREAM post-v0.5) passes `run_all`; battery
+  scenarios pin OTP-correct values rather than asserting
+  cross-substrate agreement, so shared bugs fail too, not only
+  divergences.
 - `triage.md` -- consolidated routing logic for evaluating
   proposed work. The underlying docs remain the authority on
   each axis.
