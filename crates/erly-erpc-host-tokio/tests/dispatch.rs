@@ -296,3 +296,37 @@ async fn drain_results_is_noop_when_empty() {
     let mut host = ErpcHost::build(|_: ErpcCall| async { Term::Nil });
     assert_eq!(host.drain_results(&mut stub).expect("drain"), 0);
 }
+
+/// A host built with a custom reply-channel capacity accepts and drains a
+/// request identically to the default constructor. The capacity parameter
+/// wires through without narrowing the happy path.
+#[tokio::test]
+async fn custom_reply_channel_capacity_accepts_and_drains() {
+    let mut stub = StubSubstrate::new("erpchost@stub");
+    let mut host = ErpcHost::build_with_reply_channel_capacity(
+        |_call: ErpcCall| async { Term::Atom(atom("ok")) },
+        4,
+    );
+
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: erpc_spawn_request(),
+        },
+    )
+    .expect("handle_event");
+    assert_eq!(
+        find_reply(&stub),
+        Some(true),
+        "custom-capacity host must accept the erpc request"
+    );
+
+    for _ in 0..50 {
+        let count = host.drain_results(&mut stub).expect("drain");
+        if count == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("custom-capacity host: result was never drained");
+}

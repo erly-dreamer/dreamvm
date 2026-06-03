@@ -21,6 +21,12 @@ type SubErr<S> = ErpcHostError<<S as NodeSubstrate>::Error>;
 type HandlerFuture = Pin<Box<dyn Future<Output = Term> + Send>>;
 type HandlerFn = dyn Fn(ErpcCall) -> HandlerFuture + Send + Sync;
 
+/// Default capacity for the bounded results channel.
+///
+/// 1024 slots is generous for normal workloads and small enough to bound memory
+/// growth. Use [`ErpcHost::build_with_reply_channel_capacity`] to override.
+pub const DEFAULT_REPLY_CHANNEL_CAPACITY: usize = 1024;
+
 // ---------------------------------------------------------------------------
 // ErpcHost
 // ---------------------------------------------------------------------------
@@ -82,13 +88,14 @@ type HandlerFn = dyn Fn(ErpcCall) -> HandlerFuture + Send + Sync;
 /// `erpc:call` requires OTP 23+ (`DFLAG_SPAWN`). See
 /// `docs/crates/erly-erpc-host-tokio.md`.
 pub struct ErpcHost {
-    results_rx: mpsc::UnboundedReceiver<(Pid, Term)>,
-    results_tx: mpsc::UnboundedSender<(Pid, Term)>,
+    results_rx: mpsc::Receiver<(Pid, Term)>,
+    results_tx: mpsc::Sender<(Pid, Term)>,
     handler_fn: Arc<HandlerFn>,
 }
 
 impl ErpcHost {
-    /// Build an `ErpcHost`.
+    /// Build an `ErpcHost` with the default reply-channel capacity
+    /// ([`DEFAULT_REPLY_CHANNEL_CAPACITY`]).
     ///
     /// - `handler_fn`: the async call handler; receives a decoded [`ErpcCall`]
     ///   and returns a `Future<Output = Term>`. Panics (at the closure or
@@ -100,12 +107,45 @@ impl ErpcHost {
     /// [`handle_event`](Self::handle_event) (generic) or
     /// [`handle_node_events`](Self::handle_node_events) (concrete tokio `Node`
     /// bridge).
+    ///
+    /// # Back-pressure
+    ///
+    /// The internal results channel is bounded. A handler task that has
+    /// completed its async work awaits delivery of the result into the channel
+    /// when the channel is full. The channel fills when the drive loop's
+    /// `drain_results` call is not keeping pace with completed tasks. In
+    /// practice, `drain_results` empties the channel on every loop iteration, so
+    /// back-pressure only engages when the drive loop is stalled. This is the
+    /// correct behaviour: it prevents unbounded result queuing when the consumer
+    /// is slow. For deployments with unusually high call rates or stricter memory
+    /// bounds, pass a custom capacity to
+    /// [`build_with_reply_channel_capacity`](Self::build_with_reply_channel_capacity).
     pub fn build<F, Fut>(handler_fn: F) -> Self
     where
         F: Fn(ErpcCall) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Term> + Send + 'static,
     {
-        let (results_tx, results_rx) = mpsc::unbounded_channel::<(Pid, Term)>();
+        Self::build_with_reply_channel_capacity(handler_fn, DEFAULT_REPLY_CHANNEL_CAPACITY)
+    }
+
+    /// Build an `ErpcHost` with a custom reply-channel capacity.
+    ///
+    /// Identical to [`build`](Self::build) except the internal results channel
+    /// is created with `capacity` slots instead of
+    /// [`DEFAULT_REPLY_CHANNEL_CAPACITY`]. A handler task that has completed
+    /// its work awaits delivery into the channel when it is full; `capacity`
+    /// therefore bounds how many completed-but-undelivered results can accumulate
+    /// before back-pressure engages.
+    ///
+    /// Panics if `capacity` is 0 (a zero-capacity `mpsc::channel` is unusable
+    /// as a results buffer).
+    pub fn build_with_reply_channel_capacity<F, Fut>(handler_fn: F, capacity: usize) -> Self
+    where
+        F: Fn(ErpcCall) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Term> + Send + 'static,
+    {
+        assert!(capacity > 0, "reply_channel_capacity must be > 0");
+        let (results_tx, results_rx) = mpsc::channel::<(Pid, Term)>(capacity);
         let handler_fn: Arc<HandlerFn> = Arc::new(move |call: ErpcCall| Box::pin(handler_fn(call)));
         ErpcHost {
             results_rx,
@@ -209,6 +249,12 @@ impl ErpcHost {
         // Dispatch the handler future via tokio::spawn before sending Accepted.
         // tokio::spawn cannot fail inside a running runtime (the drive loop
         // always is), so we always proceed to Accepted for a valid erpc call.
+        //
+        // The results channel is bounded; `.send(...).await` blocks the task
+        // when the channel is full (back-pressure: the drive loop's
+        // drain_results is stalled). `Err` from send means the receiver was
+        // dropped (host teardown); the result is silently discarded in that
+        // case -- nothing to back-signal to the caller.
         let results_tx = self.results_tx.clone();
         let handler_fn = Arc::clone(&self.handler_fn);
         let reply_pid = pid.clone();
@@ -222,7 +268,7 @@ impl ErpcHost {
                 },
                 Err(_) => build_panic_term(&call),
             };
-            let _ = results_tx.send((reply_pid, reply_term));
+            let _ = results_tx.send((reply_pid, reply_term)).await;
         });
 
         substrate

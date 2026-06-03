@@ -529,15 +529,12 @@ this doc becomes a graveyard.
   reasons (no current ergonomic cost is documented as load-bearing).
   Documented Deferred entry in `docs/crates/erly-dist-pool-blocking.md`.
 
-- **`erly-erpc-host-tokio` reply channel is `mpsc::unbounded`, so a
-  producer outpacing the consumer grows memory unbounded.** Surfaced
-  in the 2026-06-03 audit (F-0002) under the "channel-full back-signal"
-  framing; the audit's specific framing didn't apply (no `Full` case
-  on unbounded channels), but the underlying back-pressure concern is
-  real. The blocking sibling uses `crossbeam::bounded` and blocks until
-  space is available -- different shape, no growth. Latent; revisit
-  when a deployment shape calls for bounded back-pressure on the
-  tokio adapter (typically: high-fanout erpc producers, slow consumer).
+- ~~**`erly-erpc-host-tokio` reply channel is `mpsc::unbounded`, so a
+  producer outpacing the consumer grows memory unbounded.**~~ RESOLVED:
+  switched to `mpsc::channel(DEFAULT_REPLY_CHANNEL_CAPACITY)` (bounded,
+  1024 slots); handler tasks await delivery, providing back-pressure
+  parity with the blocking sibling's `crossbeam::bounded(1024)`.
+  `build_with_reply_channel_capacity` exposes the tunable.
 
 - **`erly-supervisor-host-core::apply_start_outcome` Temporary branch
   has no natural trigger path.** The branch at host.rs:597-598 is

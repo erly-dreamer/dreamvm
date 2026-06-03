@@ -23,4 +23,4 @@ mod host;
 
 pub use call::ErpcCall;
 pub use error::ErpcHostError;
-pub use host::ErpcHost;
+pub use host::{DEFAULT_REPLY_CHANNEL_CAPACITY, ErpcHost};

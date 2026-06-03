@@ -25,9 +25,15 @@ for the protocol contract.
 ### In scope
 
 - `ErpcHost::build(handler_fn) -> Self`
-  -- constructs the host. There is **no** `SpawnHandler` to install: the host
-  is driven entirely by `SubstrateEvent::SpawnRequest` events (ADR 0035 event
-  model). Returns just the host.
+  -- constructs the host with the default reply-channel capacity
+  (`DEFAULT_REPLY_CHANNEL_CAPACITY = 1024`). There is **no** `SpawnHandler` to
+  install: the host is driven entirely by `SubstrateEvent::SpawnRequest` events
+  (ADR 0035 event model). Returns just the host.
+- `ErpcHost::build_with_reply_channel_capacity(handler_fn, capacity) -> Self`
+  -- identical to `build` except the internal bounded results channel is
+  created with `capacity` slots. Panics if `capacity` is 0.
+- `DEFAULT_REPLY_CHANNEL_CAPACITY: usize = 1024`
+  -- the default capacity for the bounded results channel.
 - `handler_fn: Fn(ErpcCall) -> Fut + Send + Sync + 'static` with
   `Fut: Future<Output = Term> + Send + 'static` -- the consumer's async call
   handler. Panics inside the handler are caught and translated to the OTP
@@ -89,7 +95,19 @@ for the protocol contract.
 Runtime-specific at the host tier: depends on `erly-node-tokio` for the
 concrete `handle_node_events` bridge, while `handle_event` and `drain_results`
 are generic over `NodeSubstrate`. Task dispatch uses `tokio::spawn`; results
-are delivered over a `tokio::sync::mpsc::UnboundedSender`.
+are delivered over a bounded `tokio::sync::mpsc::Sender` (capacity
+`DEFAULT_REPLY_CHANNEL_CAPACITY` by default).
+
+## Back-pressure
+
+The reply channel is bounded. A handler task awaits delivery of its result into
+the channel when it is full -- this is the back-pressure point. In normal
+operation `drain_results` empties the channel every loop iteration; back-pressure
+only engages when the drive loop is stalled. The bounded channel prevents
+unbounded result accumulation when the consumer is slow, which mirrors the
+blocking sibling's natural back-pressure via `crossbeam::bounded`. Consumers
+that need a different bound pass a custom capacity to
+`build_with_reply_channel_capacity`.
 
 ## Definition of done
 
@@ -146,7 +164,7 @@ Interim pinning (cross-substrate state-machine tests per ADR 0036 criterion
 - `erly-symbols` (layer 1): `Atom`, `Ref`, `Pid`.
 - `erly-etf` (layer 2): `Term` for args decoding and exit-reason construction.
 - `thiserror`: error derive.
-- `tokio`: `sync`, `rt`, `macros`; `mpsc::unbounded_channel` for results.
+- `tokio`: `sync`, `rt`, `macros`; `mpsc::channel` (bounded) for results.
 
 Dev: `tokio` (`rt-multi-thread`, `macros`) for `#[tokio::test]`;
 `erly-otp-harness` (realotp differential).
@@ -208,6 +226,8 @@ and related methods over the foreign `StubSubstrate`:
   translation also yields a completed result for `drain_results`.
 - `drain_results_is_noop_when_empty`: empty result channel returns 0.
 - One additional dispatch test covering the concrete `Node` bridge path.
+- `custom_reply_channel_capacity_accepts_and_drains`: `build_with_reply_channel_capacity`
+  accepts and drains a request identically to the default constructor.
 
 `tests/realotp.rs` covers a real OTP `erpc:call/4` caller reaching a visible
 tokio node and receiving the async handler result. The drive loop uses
