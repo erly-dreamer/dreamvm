@@ -148,12 +148,16 @@ pub async fn tls_listener_accept(
     // accept future, so the TLS handshake driver is in hand BEFORE the TCP
     // accept returns and the lock is released. The `acceptor.accept(...)`
     // call then runs entirely outside the lock.
+    let trace = std::env::var("DREAMVM_TRACE_TRAPS").is_ok();
     let (tcp_stream, peer_addr, acceptor) = {
         let guard = inner.lock().await;
         let acceptor = guard.acceptor.clone();
         match &guard.listener {
             Some(l) => {
                 let (tcp, peer) = l.accept().await?;
+                if trace {
+                    eprintln!("dreamvm-tls-accept tcp ok peer={peer}");
+                }
                 (tcp, peer, acceptor)
             }
             None => {
@@ -168,7 +172,19 @@ pub async fn tls_listener_accept(
     // Drive the TLS handshake outside the listener lock so concurrent accepts
     // (now contending only for the lock itself, not for the acceptor handle)
     // can proceed in parallel.
-    let tls_stream = acceptor.accept(tcp_stream).await?;
+    let tls_result = acceptor.accept(tcp_stream).await;
+    if trace {
+        match &tls_result {
+            Ok(_) => eprintln!("dreamvm-tls-accept tls ok peer={peer_addr}"),
+            Err(e) => {
+                eprintln!(
+                    "dreamvm-tls-accept tls err peer={peer_addr} kind={:?} {e}",
+                    e.kind()
+                )
+            }
+        }
+    }
+    let tls_stream = tls_result?;
     Ok((tls_stream, peer_addr))
 }
 

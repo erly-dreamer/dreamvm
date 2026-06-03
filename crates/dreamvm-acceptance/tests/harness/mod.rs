@@ -602,6 +602,141 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
 /// `localhost` DNS) are reusable.
 pub const SINGLE_NODE_NAME: &str = "single@127.0.0.1";
 
+/// Diagnostic label for the dist-less single-daemon variant. Not a real
+/// node name -- the daemon is configured without one so no dist surface
+/// runs.
+pub const NO_DIST_LABEL: &str = "no-dist";
+
+/// Spawn a SINGLE dist-LESS daemon serving the Phoenix acceptance app.
+///
+/// Identical to [`start_single_daemon_with_acceptance_app`] except the
+/// daemon `dream.toml` carries NO node name (so no EPMD register, no
+/// TLS dist listener, no `net_kernel` / `net_sup` / `inet_dist_util_sup`
+/// supervised processes). The daemon's `run_node` path takes the
+/// no-node-name branch and uses the dist-less `drive_scheduler_until_
+/// signal` loop to drive the scheduler.
+///
+/// This is the Phase 6.3 bisection variant: if `GET /` returns 200 here
+/// but not against the dist-enabled single-daemon variant, dist setup
+/// (more concretely: the dist-side supervised processes that share the
+/// process table with Phoenix) is the cause of the daemon-vs-probe
+/// substrate gap. If it fails too, the gap is independent of dist and
+/// lives somewhere else in the daemon binary path.
+pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon> {
+    let ebins = match acceptance_ebins() {
+        Some(e) => e,
+        None => {
+            eprintln!(
+                "SKIP: acceptance ebins not built. Run `just acceptance-fixtures` to \
+                 provision OTP / Elixir / dream_acceptance ebin directories."
+            );
+            return None;
+        }
+    };
+    let bin = match dream_cli_bin() {
+        Some(b) => b,
+        None => {
+            eprintln!(
+                "SKIP: `dreamvm-cli` release binary not found. Run \
+                 `cargo build --release -p dreamvm-cli`."
+            );
+            return None;
+        }
+    };
+
+    let pki = ClusterPki::generate(NO_DIST_LABEL, 1);
+    let dir = TempDir::new(NO_DIST_LABEL);
+
+    let toml = write_no_dist_node_toml(dir.path(), &ebins, &["dream_acceptance"]);
+    let https_port = free_port();
+    let sys_config = write_sys_config(
+        dir.path(),
+        0,
+        https_port,
+        &pki.https.cert_pem,
+        &pki.https.key_pem,
+    );
+
+    let check = Command::new(&bin)
+        .arg("daemon")
+        .arg("--config")
+        .arg(&toml)
+        .arg("--check")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match check {
+        Ok(status) if status.success() => {}
+        other => {
+            eprintln!("SKIP: `dreamvm-cli daemon --check` did not exit 0: {other:?}");
+            return None;
+        }
+    }
+
+    let child = Command::new(&bin)
+        .arg("daemon")
+        .arg("--config")
+        .arg(&toml)
+        .arg("--sys-config")
+        .arg(&sys_config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .ok()?;
+
+    // EpmdGuard:start() spawns a private epmd, but the no-dist daemon
+    // doesn't need it. Reuse the existing SingleDaemon shape; the
+    // `_epmd` field is `Option`-shaped via the same drop-on-scope
+    // pattern as the dist-enabled variant. To keep the struct
+    // signature aligned, start one EpmdGuard and let it idle.
+    let epmd = EpmdGuard::start()?;
+    Some(SingleDaemon {
+        daemon: DaemonGuard {
+            node: NO_DIST_LABEL.to_string(),
+            dist_port: 0,
+            endpoint_port: Some(https_port),
+            child: Some(child),
+        },
+        pki,
+        _dir: dir,
+        _epmd: epmd,
+    })
+}
+
+/// Write a dist-less single-node `dream.toml`: no `node = "..."` line,
+/// no `[dist]` section, no `[cluster]` section. Just the code path,
+/// the boot start_apps list, and the bare minimum the daemon needs to
+/// come up dist-less.
+fn write_no_dist_node_toml(dir: &Path, code_paths: &[PathBuf], start_apps: &[&str]) -> PathBuf {
+    let path = dir.join("dream-no-dist.toml");
+    let mut toml = String::new();
+    if !code_paths.is_empty() {
+        toml.push_str("[code]\npaths = [");
+        for (i, p) in code_paths.iter().enumerate() {
+            if i > 0 {
+                toml.push_str(", ");
+            }
+            toml.push_str(&format!("\"{}\"", p.display()));
+        }
+        toml.push_str("]\n");
+    }
+    if !start_apps.is_empty() {
+        toml.push_str("\n[boot]\nstart_apps = [");
+        for (i, a) in start_apps.iter().enumerate() {
+            if i > 0 {
+                toml.push_str(", ");
+            }
+            toml.push_str(&format!("\"{a}\""));
+        }
+        toml.push_str("]\n");
+    }
+    let mut f = std::fs::File::create(&path).expect("create dream-no-dist.toml");
+    f.write_all(toml.as_bytes())
+        .expect("write dream-no-dist.toml");
+    path
+}
+
 /// Write a single-node `dream.toml`: TLS dist material for the node,
 /// but no seed nodes (the daemon is alone). This is the bisection
 /// shape -- the daemon has its scheduler drive loop running

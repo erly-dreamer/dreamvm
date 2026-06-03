@@ -291,8 +291,24 @@ pub fn retain<F>(mut keep: F)
 where
     F: FnMut(&Pid) -> bool,
 {
+    let trace = trap_trace_enabled();
     let mut reg = registry().lock().expect("async-bif registry poisoned");
-    reg.pending.retain(|owner, _| keep(owner));
+    if trace {
+        let before = reg.pending.len();
+        reg.pending.retain(|owner, _| {
+            let k = keep(owner);
+            if !k {
+                eprintln!("dreamvm-trap-retain DROP owner={owner:?}");
+            }
+            k
+        });
+        let after = reg.pending.len();
+        if before != after {
+            eprintln!("dreamvm-trap-retain dropped={}", before - after);
+        }
+    } else {
+        reg.pending.retain(|owner, _| keep(owner));
+    }
 }
 
 /// Set by a trapping BIF body to flag that the just-executed BIF parked its

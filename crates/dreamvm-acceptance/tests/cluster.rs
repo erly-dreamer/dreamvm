@@ -73,7 +73,8 @@ use harness::epmd_names::{self, short_name};
 use harness::probe;
 use harness::tls_client;
 use harness::{
-    NODE_NAMES, SINGLE_NODE_NAME, dream_cli_bin, start_cluster, start_cluster_with_acceptance_app,
+    NO_DIST_LABEL, NODE_NAMES, SINGLE_NODE_NAME, dream_cli_bin, start_cluster,
+    start_cluster_with_acceptance_app, start_single_daemon_no_dist_with_acceptance_app,
     start_single_daemon_with_acceptance_app,
 };
 use std::path::Path;
@@ -140,13 +141,14 @@ async fn get_with_retry(
 
     let mut last_err: Option<String> = None;
     let mut last_status: Option<u16> = None;
-    // 300s per attempt: bisection budget for the daemon-path slow-handshake
-    // investigation. The in-process probe completes the full GET in ~1s;
-    // the daemon-path empirically takes 90+s before the test gives up. A
-    // wider budget surfaces whether the daemon is making slow but real
-    // progress vs. genuinely stuck.
+    // 300s per attempt, single attempt: the daemon-binary first-request
+    // path autoloads a long dependency closure (Phoenix.LiveView.Static,
+    // Plug.Crypto.MessageVerifier, etc.) into the freshly-booted VM
+    // and lowers each .beam to IR; warm subsequent requests should be
+    // sub-second. The in-process probe completes the full cycle in
+    // ~1s because most modules are already lowered by Phase 5 boot.
     let attempt_budget = Duration::from_secs(300);
-    for attempt in 0..3 {
+    for attempt in 0..1 {
         let outcome = tokio::time::timeout(
             attempt_budget,
             tls_client::https_get(port, "/", ca_pem, cert, key),
@@ -430,6 +432,70 @@ fn g1a_endpoint_listens_on_each_node() {
 /// Asserts the same 200-with-counter shape the in-process probe asserts;
 /// the WebSocket leg is reserved for the cluster test (this probe is
 /// about HTTP only).
+/// Phase 6.3 bisection: dist-LESS single-daemon GET / probe.
+///
+/// Spawn a single daemon WITHOUT any dist surface (no node name, no
+/// EPMD register, no TLS dist listener, no `net_kernel` /
+/// `inet_dist_util_sup` supervised processes) and issue `GET /` over
+/// HTTPS. If this passes but
+/// [`g1b_single_daemon_get_returns_liveview_html`] (the dist-enabled
+/// single-daemon variant) does not, the daemon-vs-probe substrate gap
+/// is caused by the dist subsystem -- most likely a supervised
+/// dist-side process taking down logger (the trace shows
+/// `logger_server:terminate/2` mid-boot in the dist-enabled run) and
+/// cascading through the kernel supervision tree, killing the bandit
+/// acceptor pool. If this fails too, the gap is in the daemon binary
+/// path independent of dist.
+#[test]
+fn g1b_single_daemon_no_dist_get_returns_liveview_html() {
+    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+        return;
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (cert, key) = single.https_cert();
+    let ca_pem = single.pki.ca_pem.clone();
+    let port = single
+        .daemon
+        .endpoint_port
+        .expect("no-dist daemon allocates an endpoint port");
+
+    // Do NOT call `tcp_connectable` here: that helper opens a TCP socket
+    // and immediately closes it without driving a TLS handshake. The
+    // daemon's Bandit acceptor accepts the TCP, drives the TLS
+    // handshake, and observes `UnexpectedEof`; ThousandIsland.Acceptor
+    // treats `{:error, :closed}` as a NORMAL exit branch (it calls
+    // Telemetry.stop_span and returns from `run/1` without
+    // tail-recursing). The acceptor is supervised `:transient`, so a
+    // normal exit does NOT restart it -- each tcp_connectable call
+    // permanently removes ONE acceptor from the pool. With Bandit
+    // configured for only `num_acceptors: 5`, a handful of stray
+    // connects exhaust the pool and the daemon stops serving.
+    //
+    // The Phase 6.3 substrate work above already settles the daemon
+    // via the harness's start_apps + boot wait; the GET retry helper
+    // tolerates the boot-window race without needing a pre-flight TCP
+    // probe.
+
+    let resp = rt.block_on(get_with_retry(port, &ca_pem, cert, key, NO_DIST_LABEL));
+    assert_eq!(
+        resp.status,
+        200,
+        "no-dist daemon: GET / must return 200, got {}: body {:?}",
+        resp.status,
+        resp.body_string(),
+    );
+    let body = resp.body_string();
+    assert!(
+        body.contains("id=\"counter\""),
+        "no-dist daemon: GET / body must contain the LiveView mount marker \
+         id=\"counter\"; got: {body}",
+    );
+}
+
 #[test]
 fn g1b_single_daemon_get_returns_liveview_html() {
     let Some(single) = start_single_daemon_with_acceptance_app() else {

@@ -408,12 +408,25 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // that `crates/dreamvm/tests/phase5_phoenix_boot.rs` uses.
     run_start_apps(&mut scheduler, &args, &config, boot_script_ran)?;
 
-    // A node without a name is a non-distributed node: boot the substrate, print
-    // the banner (already done), and idle until signalled. With a name, bring up
-    // distribution.
+    // A node without a name is a non-distributed node: skip dist setup but
+    // still drive the scheduler so any BEAM workload that does not require
+    // distribution (a single-node Phoenix endpoint, a CLI script, a Phase 6.3
+    // bisection harness that wants to rule out dist as a confounder) keeps
+    // making progress. With a name, bring up distribution.
+    //
+    // Historical note: the original path here was a bare
+    // `wait_for_shutdown().await`, which froze the scheduler instantly --
+    // no `run_one` calls ran, so any spawned process (e.g. a Bandit
+    // acceptor) sat parked indefinitely. The acceptance harness worked
+    // around this by always supplying a node name in the single-daemon
+    // variant, which forced the dist-driving `run_until_signal` loop to
+    // also drive the scheduler. That coupling hid the daemon-vs-probe
+    // substrate gap behind a "dist is always on" confound; the dist-less
+    // drive loop lets a Phase 6.3 single-daemon test isolate dist as a
+    // variable.
     let Some(node_name) = config.node.clone() else {
-        eprintln!("note: no node name configured; running non-distributed. Signal to stop.");
-        wait_for_shutdown().await;
+        eprintln!("note: no node name configured; running non-distributed");
+        drive_scheduler_until_signal(scheduler).await;
         println!("dreamvm daemon: shutdown complete");
         return Ok(EXIT_SUCCESS);
     };
@@ -781,6 +794,75 @@ fn run_start_apps_inner(
          with the feature enabled or remove the start_apps list (ADR 0011).",
         apps.join(", ")
     )))
+}
+
+/// Drive a non-distributed scheduler-only loop until shutdown.
+///
+/// Used by the dist-less single-daemon configuration: the Phase 6.3
+/// substrate-gap bisection harness uses this to rule out dist as a
+/// confounder.
+///
+/// Architecture: the scheduler is driven on a **dedicated
+/// `std::thread::spawn` thread** (NOT a tokio worker), exactly
+/// mirroring the working in-process probe at
+/// `crates/dreamvm/tests/phase6_3_liveview_mount.rs`. The drive
+/// thread enters the tokio runtime context (`Handle::enter`) so any
+/// trap BIF body called from the scheduler can `Handle::try_current`
+/// and spawn its driver task onto the runtime; the spawned tasks
+/// then run on tokio's worker threads, which stay completely free of
+/// the scheduler's sync workload.
+///
+/// Why the std::thread split (and not `block_in_place` from inside
+/// the async fn driven by `runtime.block_on`): empirically, with the
+/// scheduler on the `block_on` thread + `block_in_place` hints, mio
+/// readiness for the bandit listener socket never fires within the
+/// test budget (300s). Trap futures sit unpolled; the test sees a
+/// late TLS handshake at budget expiry. The probe's pattern works:
+/// non-worker thread drives `run_one`, tokio workers handle the IO
+/// driver + spawned tasks unimpeded.
+///
+/// The main async task is left to wait for the shutdown signal. On
+/// signal, it sets the stop flag; the drive thread observes it and
+/// exits. We do NOT join the drive thread (a stuck scheduler loop
+/// would hang shutdown); the process exit reaps it cleanly.
+///
+/// Takes the scheduler by value to side-step the `&mut`-can't-cross-
+/// thread-boundary friction. The caller no longer needs the scheduler
+/// after the run_node lifecycle ends, so move ownership.
+async fn drive_scheduler_until_signal(mut scheduler: Scheduler) {
+    use dreamvm_sched::RunResult;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_drive = Arc::clone(&stop);
+    let handle = tokio::runtime::Handle::current();
+
+    let drive_handle = std::thread::Builder::new()
+        .name("dreamvm-scheduler".into())
+        .spawn(move || {
+            let _guard = handle.enter();
+            while !stop_drive.load(Ordering::Relaxed) {
+                for _ in 0..1024 {
+                    match scheduler.run_one() {
+                        RunResult::Drained => break,
+                        RunResult::NodeTerminated(reason) => {
+                            eprintln!("dreamvm daemon: node terminated: {reason:?}");
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .expect("spawn scheduler drive thread");
+
+    wait_for_shutdown().await;
+    stop.store(true, Ordering::Relaxed);
+    // Detach the drive thread rather than join. A blocked scheduler
+    // (e.g. a wedged BIF) must not hang shutdown; the process exit
+    // reaps the thread cleanly.
+    drop(drive_handle);
 }
 
 /// Drive the unified single-scheduler node loop until a shutdown signal fires
