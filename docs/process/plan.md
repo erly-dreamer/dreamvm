@@ -192,95 +192,80 @@ proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-**The substrate gap is NOT the trap drain. It is also NOT dist.**
-Two rounds of re-diagnosis this session disproved both prior
-hypotheses. Drain works (proven by `dreamvm-trap-drain owner=... -> ok`
-firing). A new no-dist single-daemon variant
-(`g1b_single_daemon_no_dist_get_returns_liveview_html`) configures a
-daemon with no node name, no [dist] section, no EPMD register, no
-TLS dist listener, no net_kernel/net_sup processes -- and the GET
-still hangs. Dist is not the cause.
+**Root cause (this session):** the daemon's
+`Phoenix.Tracker.Shard` (pid 108 in the dispatch trace) calls
+`Phoenix.PubSub.broadcast_from!/4 ->
+Phoenix.PubSub.PG2.broadcast/4 -> pg:get_members/2 ->
+Elixir.Registry.dispatch/3 -> ...`, then raises. The Shard's
+`terminate/2` formats the exception with
+`Elixir.Exception.format_stacktrace_entry/1` +
+`Elixir.Macro.inspect_atom/2`, fanning into ~5000 dispatch lines of
+inspect/translator activity, then the parent `Phoenix.Tracker`
+supervisor (pid 107) `erlang:throw/1`s, then the cascade hits
+`supervisor:terminate/2` on pids 99, 100, 103, 105, 109, 111 (the
+whole `dream_acceptance` + Phoenix + ThousandIsland supervision
+tree), then `ThousandIsland.ShutdownListener:terminate/2`. **All of
+this happens BEFORE the test client TCP connection arrives.** The
+test client's TLS handshake later succeeds; the trap drain returns
+the right `{ok, Resource(sslsocket)}` for the parked acceptor pid;
+but the listener-stop has already cancelled the other 4 trap-driver
+tokio tasks (their `tx.send` never fires; their channels go
+`Disconnected`, surfaced this session by the new
+`dreamvm-trap-drain owner=... -> DISCONNECTED` trace line). The
+"awoken" acceptor pid then has nowhere to dispatch to -- its
+supervisor is gone.
 
-**Concrete sequence under `DREAMVM_TRACE_TRAPS=1` against the
-dist-less single-daemon variant (release binary, std::thread
-scheduler drive):**
+**One substrate root cause closed this session.** `EtsRegistry::
+handle_owner_exit` (`crates/dreamvm-ets/src/registry.rs`) was fully
+implemented but never invoked. Wiring it into the scheduler's
+process-exit path (`Scheduler::cleanup_owned_ets_tables`) collapsed
+the secondary cascade: before the fix, `Phoenix.Tracker:init/1` ran
+**7 times** in the dispatch trace as the parent supervisor kept
+restarting it (each retry's `:ets.new(name, [:set, :named_table,
+...])` raised `:badarg` because the prior pid's table still lived).
+After the fix, `Tracker:init/1` runs once. The Shard-broadcast crash
+is the same one without an ETS leak repeating it.
 
-1. Boot completes: 5 acceptors armed
-   (`dreamvm-trap-arm owner=Pid(...id: 119|122|125|128|116...)`).
-2. Test client opens TCP at +317us, TLS handshake completes at
-   +2.2ms (verified end-to-end with a client-side `Instant` print
-   in the harness, then removed).
-3. Daemon: `dreamvm-tls-accept tcp ok peer=...` +
-   `dreamvm-tls-accept tls ok peer=...` for pid 119.
-4. `dreamvm-trap-future owner=Pid(...id: 119...) send_ok=true`.
-5. `dreamvm-trap-drain owner=Pid(...id: 119...) -> ok` -- drain
-   correctly resumes pid 119 with `{ok, Resource(sslsocket)}`.
-6. Pid 119 dispatches `Elixir.ThousandIsland.Telemetry:stop_span/2`
-   then `telemetry:execute/3` (no-op intercept) -- the implicit
-   close of the inner accept span. Then disappears from the
-   dispatch trace.
-
-**Per the ThousandIsland source** (1.4.3, fetched into
-`acceptance/phoenix_app/deps/thousand_island`), the acceptor body
-the trace is inside is:
-
-```elixir
-with {:ok, socket} <- server_config.transport_module.accept(listener_socket),
-     :ok <- ThousandIsland.Connection.start(connection_sup_pid, socket, ...)
-do
-  accept(...)  # tail-recurse for the next connection
-end
-```
-
-`Connection.start/5` synchronously calls
-`DynamicSupervisor.start_child(connection_sup_pid, child_spec)` (a
-`gen_server.call`), then `:ssl.controlling_process(raw_socket,
-handler_pid)`, then
-`send(handler_pid, {:thousand_island_ready, ...})`. **The acceptor
-disappearing without dispatching any of these matches a synchronous
-`gen_server.call` that DREAM's process registry / spawn / monitor
-surface answers differently than C BEAM, silently parking the
-call.**
-
-Note: an earlier trace iteration showed the same pid 119 going to
-`Telemetry.stop_span` and the `accept`-error-branch close-span
-because the test harness's `tcp_connectable` probe (now removed
-from the bisection harness) was killing the acceptor with an
-`UnexpectedEof` TLS error. That diagnosis was wrong; the underlying
-substrate gap is what's described here.
+**Remaining gap (the primary one):** the Shard's broadcast raises on
+its first heartbeat / gossip. The dispatch trace just before the
+crash shows `Phoenix.PubSub.PG2.broadcast/4 -> pg:get_members/2 ->
+Elixir.Registry.dispatch/3`. The in-process probe at
+`phase6_3_liveview_mount.rs` does not observe this crash because it
+forces `std::process::exit(0)` on first 200 OK -- the daemon stays
+alive long enough for the broadcast timer to fire.
 
 **Next-iter targets** (ordered by leverage):
 
-1. **Diff the working in-process probe vs the broken dist-less
-   daemon `DREAMVM_TRACE_DISPATCH` streams at the moment of
-   divergence.** Both run the same `ThousandIsland.Acceptor` code.
-   The probe (release) reaches `Connection.start` and serves the
-   GET (verified by `phase6_3_liveview_mount.rs` returning 200 OK);
-   the daemon stops at the boundary. The first instruction the
-   daemon does NOT also dispatch in the probe is the substrate
-   seam to fix. The trace already labels lines by `pid=...` so the
-   acceptor's post-accept dispatch is cheap to grep out.
-2. **Instrument `gen.beam` `gen:call/4`** directly: emit a
-   `dreamvm-gen-call M:F/A target=...` line on entry to `gen:call/4`
-   (or a higher-level wrap) and exit. If pid 119's last activity is
-   a `gen:call` whose reply never arrives, that names the parked
-   call. `Process.whereis(ConnectionSupervisor)` returning `nil`
-   would make `DynamicSupervisor.start_child` raise `:noproc`,
-   which would surface in trace; if it parks instead, the named
-   process is alive but not consuming its mailbox.
-3. **Manually exercise the dist-less daemon with curl.** Bypasses
-   the harness PKI + rustls plumbing entirely; the substrate seam
-   is observable without the test infra in the picture. Attempted
-   this session; the `sys.config` HTTPS block needs more attention
-   to wire correctly without the harness's `write_sys_config`
-   helper.
+1. **Add a `DREAMVM_TRACE_EXCEPTIONS=1` mode** that emits the
+   exception class / reason / first stacktrace entry at every
+   `op_raise` / `op_make_error` / `InterpError::Exception`
+   construction. Right now the dispatch trace shows "process X did
+   N inspect calls" -- we infer there was an exception but the
+   reason is invisible. The Shard crash's reason names the bug
+   directly (probably `:noproc`, `:undef`, or a `Registry`
+   `:badarg`); print it and the diagnosis becomes a one-liner.
+2. **Read the Shard broadcast path in `phoenix_pubsub/lib/
+   phoenix/pubsub/pg2.ex` end to end** and trace which call on
+   that path can't return successfully in DREAM's substrate.
+   Candidates that match `pg:get_members/2 -> Registry.dispatch/3`
+   shape: `Registry.lookup` returning empty when it shouldn't;
+   `pg:get_members` returning a stale pid that fails on send; the
+   `Phoenix.PubSub.PG2:broadcast/4` worker spawn-and-deliver
+   pattern hitting an unimplemented BIF.
+3. **In-process probe extension** -- add a sleeping loop AFTER the
+   200 OK assertion in `phase6_3_liveview_mount.rs` so the
+   Shard.heartbeat timer fires. If the in-process probe ALSO
+   crashes, the bug is reproducible without the daemon binary at
+   all.
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
-`dreamvm-tls-accept`) + the dist-less single-daemon variant +
-`drive_scheduler_until_signal` are durable infra; they stay on
-`main` to keep the next iter cheap. The
+`dreamvm-tls-accept`, `dreamvm-trap-drain ... -> DISCONNECTED`,
+`dreamvm-trap-resume pid=... -> wake|drop`) + the dist-less
+single-daemon variant + `drive_scheduler_until_signal` +
+`cleanup_owned_ets_tables` are durable infra; they stay on `main`
+to keep the next iter cheap. The
 `g1b_single_daemon_no_dist_get_returns_liveview_html` test is the
-focused empirical-loop probe for the substrate gap.
+focused empirical-loop probe.
 
 When the daemon GET returns 200, drop the `#[ignore]` from both
 `g1b_single_daemon_get_returns_liveview_html` and
@@ -291,9 +276,31 @@ When the daemon GET returns 200, drop the `#[ignore]` from both
 
 ## Last completed
 
-**Phase 6.3 substrate-gap re-diagnosis (in-flight).** Two rounds of
-diagnostic work this session; the second round inverted findings
-from the first. End state of the session:
+**Phase 6.3 ETS owner-exit cleanup + diff-based root-cause naming.**
+`EtsRegistry::handle_owner_exit` was wired into the scheduler's
+process-exit path via `cleanup_owned_ets_tables`, mirroring
+`close_owned_ports`. Without it, a supervisor that creates a named
+ETS table in `init/1` and later dies leaks the table; the parent
+supervisor's restart re-runs `init/1`, which raises `:badarg` on
+`:ets.new(name, [:named_table, ...])` because the prior table is
+still live. Phoenix.Tracker is the load-bearing case: this fix
+collapsed `Tracker:init/1` retries from 7 to 1 on the dist-less
+daemon trace. (The Shard-broadcast crash that triggers the FIRST
+Tracker death is the still-open primary gap; see *Up next*.)
+
+Two trace-substrate diagnostics also landed:
+
+- `dreamvm-trap-resume pid=... -> wake|drop` on the scheduler's
+  resume_completed_traps path (gated on `DREAMVM_TRACE_TRAPS`).
+- `dreamvm-trap-drain owner=... -> DISCONNECTED` on the drain's
+  `TryRecvError::Disconnected` branch (a tokio driver task that
+  dropped its sender without producing a result; surfaces
+  daemon-shutdown-induced trap cancellation that would otherwise be
+  silent).
+
+**Phase 6.3 substrate-gap re-diagnosis (prior round).** Two rounds
+of diagnostic work this session; the second round inverted findings
+from the first. End state of the prior round:
 
 - The trap drain works (`dreamvm-trap-drain owner=... -> ok`
   proven for pid 119 end to end).
@@ -434,21 +441,35 @@ chunk.
 
 ## Recent discoveries
 
-This session's re-diagnosis (above) inverted the prior conclusion
-about the substrate gap: the trap drain is fine; the daemon's
-Phoenix dispatch stalls after `telemetry:execute/3` (no-op
-intercept) and the in-process probe does not. Two implications for
-the architectural-debt list in `backlog.md`:
+This session's diff (probe vs dist-less daemon
+`DREAMVM_TRACE_DISPATCH` streams) named the root cause:
+`Phoenix.Tracker.Shard.terminate/2` runs on its first heartbeat /
+gossip in the daemon, taking down the whole `dream_acceptance`
+supervision tree BEFORE the test client connects. The earlier
+"telemetry no-op intercept" + "acceptor parks on gen_server.call"
+hypotheses were wrong -- they came from the trail of acceptor pids
+dispatching their last lines just before the cascade, but those
+dispatches are unrelated to the failing path.
+
+The first substrate gap on the path -- `EtsRegistry::
+handle_owner_exit` never invoked -- was closed this session; the
+secondary cascade (Tracker:init/1 retrying 7 times on a stale
+named ETS table) is gone. The remaining primary failure is the
+Shard broadcast's first call to `Phoenix.PubSub.PG2.broadcast/4`
++ `pg:get_members/2` + `Registry.dispatch/3`. Whatever raises on
+that path is the next iter's target.
+
+Implications for the architectural-debt list in `backlog.md`:
 
 - The "Move trap state onto Process" cleanup (backlog cleanups #2)
-  no longer has its primary justification (the cross-thread
-  visibility class was never the actual bug); demote until a real
-  trigger surfaces.
+  remains demoted -- no primary justification.
 - The "telemetry:* no-op intercepts" landmine (backlog
-  *BEAM-compat bugs (substantial substrate)*) is now the prime
-  G1b suspect, NOT a "blocked on apply_fun trap+resume" entry.
-  Promote: drop the no-op intercept and watch whether the
-  acceptor's spawn-handler path runs to ssl:recv.
+  *BEAM-compat bugs (substantial substrate)*) is NOT the G1b
+  blocker; demote back to its original substrate-cleanup tier.
+- The ETS owner-exit wire-up (this session) is one of the v0.3
+  post-mortem latent bugs cleared; the matching
+  `ResourceDropHook` wire-up + `port owner-EOL` should be the next
+  in line for the same treatment when they surface.
 
 The other top cleanups (eliminate sync `block_on` in BIFs,
 event-queue dist→scheduler, sunset Rust-AC) remain valid
