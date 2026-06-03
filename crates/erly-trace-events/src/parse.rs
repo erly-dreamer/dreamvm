@@ -1,6 +1,6 @@
 //! Event parsing: `erly_etf::Term` -> `TraceEvent`.
 
-use erly_etf::{Term, TermDescription, describe_term, term_to_u64};
+use erly_etf::{Term, TermDescription, describe_term};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::TraceError;
@@ -202,7 +202,9 @@ fn parse_tag_payload(
     match tag.as_str() {
         // -- send group --
         "send" => {
-            // {trace, Pid, send, Msg, To}  -> indices 3=Msg, 4=To
+            // 5-element: {trace, Pid, send, Msg, To}
+            // 6-element: {trace, Pid, send, Msg, To, PamResult}
+            // (OTP erl_trace.c:769-774; send_to_tracer_nif_raw:3252-3278)
             if payload_len < 2 {
                 return Err(TraceError::InvalidTagPayload {
                     tag: "send",
@@ -211,7 +213,13 @@ fn parse_tag_payload(
             }
             let message = el(3).unwrap().clone();
             let to = parse_send_target(el(4).unwrap())?;
-            Ok(TraceEventKind::Send { message, to })
+            // Index 5 is PamResult, present only in the 6-element form.
+            let pam_result = el(5).cloned();
+            Ok(TraceEventKind::Send {
+                message,
+                to,
+                pam_result,
+            })
         }
 
         "send_to_non_existing_process" => {
@@ -1287,49 +1295,115 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
 
     for (key, val) in items {
         match key.as_str() {
-            "heap_size" => match term_to_u64(&val) {
-                Some(n) => heap_size = Some(n),
-                None => extra.push((key, val)),
+            "heap_size" => match term_to_u64_strict(&val) {
+                Ok(n) => heap_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info heap_size",
+                        term: desc,
+                    });
+                }
             },
-            "old_heap_size" => match term_to_u64(&val) {
-                Some(n) => old_heap_size = Some(n),
-                None => extra.push((key, val)),
+            "old_heap_size" => match term_to_u64_strict(&val) {
+                Ok(n) => old_heap_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info old_heap_size",
+                        term: desc,
+                    });
+                }
             },
-            "stack_size" => match term_to_u64(&val) {
-                Some(n) => stack_size = Some(n),
-                None => extra.push((key, val)),
+            "stack_size" => match term_to_u64_strict(&val) {
+                Ok(n) => stack_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info stack_size",
+                        term: desc,
+                    });
+                }
             },
-            "recent_size" => match term_to_u64(&val) {
-                Some(n) => recent_size = Some(n),
-                None => extra.push((key, val)),
+            "recent_size" => match term_to_u64_strict(&val) {
+                Ok(n) => recent_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info recent_size",
+                        term: desc,
+                    });
+                }
             },
-            "mbuf_size" => match term_to_u64(&val) {
-                Some(n) => mbuf_size = Some(n),
-                None => extra.push((key, val)),
+            "mbuf_size" => match term_to_u64_strict(&val) {
+                Ok(n) => mbuf_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info mbuf_size",
+                        term: desc,
+                    });
+                }
             },
-            "heap_block_size" => match term_to_u64(&val) {
-                Some(n) => heap_block_size = Some(n),
-                None => extra.push((key, val)),
+            "heap_block_size" => match term_to_u64_strict(&val) {
+                Ok(n) => heap_block_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info heap_block_size",
+                        term: desc,
+                    });
+                }
             },
-            "old_heap_block_size" => match term_to_u64(&val) {
-                Some(n) => old_heap_block_size = Some(n),
-                None => extra.push((key, val)),
+            "old_heap_block_size" => match term_to_u64_strict(&val) {
+                Ok(n) => old_heap_block_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info old_heap_block_size",
+                        term: desc,
+                    });
+                }
             },
-            "bin_vheap_size" => match term_to_u64(&val) {
-                Some(n) => bin_vheap_size = Some(n),
-                None => extra.push((key, val)),
+            "bin_vheap_size" => match term_to_u64_strict(&val) {
+                Ok(n) => bin_vheap_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info bin_vheap_size",
+                        term: desc,
+                    });
+                }
             },
-            "bin_vheap_block_size" => match term_to_u64(&val) {
-                Some(n) => bin_vheap_block_size = Some(n),
-                None => extra.push((key, val)),
+            "bin_vheap_block_size" => match term_to_u64_strict(&val) {
+                Ok(n) => bin_vheap_block_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info bin_vheap_block_size",
+                        term: desc,
+                    });
+                }
             },
-            "bin_old_vheap_size" => match term_to_u64(&val) {
-                Some(n) => bin_old_vheap_size = Some(n),
-                None => extra.push((key, val)),
+            "bin_old_vheap_size" => match term_to_u64_strict(&val) {
+                Ok(n) => bin_old_vheap_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info bin_old_vheap_size",
+                        term: desc,
+                    });
+                }
             },
-            "bin_old_vheap_block_size" => match term_to_u64(&val) {
-                Some(n) => bin_old_vheap_block_size = Some(n),
-                None => extra.push((key, val)),
+            "bin_old_vheap_block_size" => match term_to_u64_strict(&val) {
+                Ok(n) => bin_old_vheap_block_size = Some(n),
+                Err(TermConvertError::NotInteger) => extra.push((key, val)),
+                Err(TermConvertError::Overflow(desc)) => {
+                    return Err(TraceError::IntegerOverflow {
+                        context: "gc_info bin_old_vheap_block_size",
+                        term: desc,
+                    });
+                }
             },
             "wordsize" => {
                 // The narrowing question is different from the u64 keys: a

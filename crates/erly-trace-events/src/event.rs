@@ -264,12 +264,24 @@ impl TimestampUnit {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TraceEventKind {
     // -- send group --
-    /// `{trace, Pid, send, Msg, To}`.
+    /// `{trace, Pid, send, Msg, To}` or the 6-element form
+    /// `{trace, Pid, send, Msg, To, PamResult}` emitted when a
+    /// `send`-flag match spec is active (`erlang:trace_pattern(send,
+    /// MatchSpec, [])` enables the match spec; OTP's
+    /// `send_to_tracer_nif_raw` at `erl_trace.c:3252-3278` puts
+    /// `pam_result` as the 6th tuple element).
     Send {
         /// The message sent.
         message: Term,
         /// The recipient.
         to: SendTarget,
+        /// PAM (pattern-match spec) result, present when a match spec
+        /// is active on the `send` flag. `None` for the standard
+        /// 5-element form; `Some(term)` for the 6-element form.
+        ///
+        /// OTP source: `erl_trace.c:769-774` documents the
+        /// `{trace, Pid, send, Msg, DestPid, PamResult}` shape.
+        pam_result: Option<Term>,
     },
     /// `{trace, Pid, send_to_non_existing_process, Msg, To}`.
     SendToNonExistingProcess {

@@ -2008,6 +2008,123 @@ fn seq_trace_label_bigint_overflow_is_integer_overflow_not_invalid_payload() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Send PAM result (F-0003 fix)
+// ---------------------------------------------------------------------------
+
+/// 5-element send tuple: no PamResult -- pam_result must be None.
+/// Standard form: {trace, Pid, send, Msg, To}
+#[test]
+fn send_5el_no_pam_result_is_none() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        atom("hello"),
+        pid_term(),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Send { pam_result, .. } => {
+                assert!(
+                    pam_result.is_none(),
+                    "expected pam_result = None for 5-element send, got {pam_result:?}"
+                );
+            }
+            other => panic!("expected Send, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+/// 6-element send tuple: PamResult present -- must be captured.
+/// PAM form: {trace, Pid, send, Msg, To, PamResult}
+/// (OTP erl_trace.c:769-774 / send_to_tracer_nif_raw:3252-3278)
+#[test]
+fn send_6el_pam_result_is_captured() {
+    let pam_val = atom("matched");
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        atom("hello"),
+        pid_term(),
+        pam_val.clone(),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Send { pam_result, .. } => {
+                assert_eq!(
+                    *pam_result,
+                    Some(pam_val),
+                    "expected pam_result = Some(matched) for 6-element send"
+                );
+            }
+            other => panic!("expected Send, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GcInfo u64 strict overflow (F-0005 fix)
+// ---------------------------------------------------------------------------
+
+/// A BigInt exceeding u64 range on a gc_info u64 field must surface
+/// as IntegerOverflow, not silently drop to GcInfo::extra.
+#[test]
+fn gc_info_heap_size_bigint_overflow_surfaces_integer_overflow() {
+    // 9 magnitude bytes: value > u64::MAX.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+    });
+    let proplist = proper_list(vec![tuple(vec![atom("heap_size"), big])]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::IntegerOverflow {
+                context: "gc_info heap_size",
+                ..
+            }
+        ),
+        "expected IntegerOverflow for overflowing gc_info heap_size, got {err:?}"
+    );
+}
+
+/// A non-integer value on a gc_info u64 field still goes to
+/// GcInfo::extra (not an overflow -- field is absent, not corrupted).
+#[test]
+fn gc_info_heap_size_non_integer_goes_to_extra() {
+    let proplist = proper_list(vec![tuple(vec![atom("heap_size"), atom("not_an_integer")])]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMinorStart { info } => {
+                assert!(info.heap_size.is_none(), "heap_size should be None");
+                assert_eq!(info.extra.len(), 1, "non-integer must appear in extra");
+            }
+            other => panic!("expected GcMinorStart, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
 // SeqLabel Display
 // ---------------------------------------------------------------------------
 

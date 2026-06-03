@@ -39,10 +39,14 @@ Op == 0 (term) / Op == 1 (drop) discriminator),
 absent from that type spec but is a real emitter-side tag documented
 in `lib/kernel/src/trace.erl:581-586` and emitted from
 `erl_gc.c:3767`), and
-`~/github/erlang/otp/erts/emulator/beam/erl_trace.c` lines
-1343-1474 and surrounding (canonical reference for the per-tag
-payload shapes -- the comments above each `trace_*` function are
-load-bearing). The OTP `erlang:trace/3` man page documents the
+`~/github/erlang/otp/erts/emulator/beam/erl_trace.c` (canonical
+reference for the per-tag payload shapes; load-bearing emitter
+functions include `trace_send` ~767, `trace_receive` ~846,
+`trace_seq_trace` ~980, `erts_trace_call` ~1158,
+`trace_proc_spawn` ~1383, `trace_gc` ~1439, `trace_port_send`
+~2220, `trace_sched_ports` ~2299 -- comments above each
+`trace_*` function are authoritative). The OTP `erlang:trace/3`
+man page documents the
 external contract; where doc and source disagree, the source
 wins.
 
