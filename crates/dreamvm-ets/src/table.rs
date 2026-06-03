@@ -626,29 +626,59 @@ impl Table {
     // lookup_element
     // -----------------------------------------------------------------------
 
-    /// Return the `pos`-th element (1-based) of the first object matching `key`.
+    /// Return the `pos`-th element (1-based) of object(s) matching `key`.
+    ///
+    /// For `set` / `ordered_set` (at most one object per key): returns the bare
+    /// `pos`-th element of that single object.
+    ///
+    /// For `bag` / `duplicate_bag` (potentially many objects per key): returns
+    /// a proper Erlang list of the `pos`-th element of EVERY matching object,
+    /// in storage order. OTP source: `erts/emulator/beam/erl_db.c::
+    /// ets_lookup_element_3` -- the `db_lookup_dbterm` path for bag-type
+    /// tables iterates the bucket and builds a list of element values.
+    /// (`elixir/lib/registry.ex::safe_lookup_second` calls
+    /// `:ets.lookup_element/3` and pipes the result straight into
+    /// `apply_non_empty_to_mfa_or_fun(entries, mfa)`; without the list
+    /// wrap, a single `{pid, value}` tuple would be passed where the
+    /// dispatcher expects an enumerable, raising `Protocol.UndefinedError`
+    /// inside Phoenix.PubSub.dispatch.)
     ///
     /// Returns `Err(EtsError::ElementNotFound)` if no object matches the key or
-    /// the tuple is shorter than `pos`.
-    ///
-    /// OTP source: `erl_db.c::ets_lookup_element_3`; raises `error:badarg`
-    /// when `Pos > tuple_size(Obj)` or no object matches.
+    /// any matching tuple is shorter than `pos` (OTP raises `error:badarg` in
+    /// either case).
     pub(crate) fn lookup_element(&self, key: &Term, pos: usize) -> Result<Term, EtsError> {
         if pos == 0 {
             return Err(EtsError::ElementNotFound);
         }
         let objects = self.lookup(key);
-        let obj = objects
-            .into_iter()
-            .next()
-            .ok_or(EtsError::ElementNotFound)?;
+        if objects.is_empty() {
+            return Err(EtsError::ElementNotFound);
+        }
+        let idx = pos.wrapping_sub(1);
+        if self.options.table_type.is_bag() {
+            // Bag / duplicate_bag: build a proper Erlang list of pos-th
+            // elements from every matching object, in storage order. If
+            // any object's arity is < pos, raise (OTP: `error:badarg`).
+            let mut elems: Vec<Term> = Vec::with_capacity(objects.len());
+            for obj in &objects {
+                let Repr::Tuple(t) = &obj.0 else {
+                    return Err(EtsError::ElementNotFound);
+                };
+                let el = t.get(idx).ok_or(EtsError::ElementNotFound)?;
+                elems.push(el.clone());
+            }
+            let mut list = Term(Repr::Nil);
+            for el in elems.into_iter().rev() {
+                list = Term(Repr::Cons(Box::new((el, list))));
+            }
+            return Ok(list);
+        }
+        // set / ordered_set: at most one object; return its pos-th element bare.
+        let obj = objects.into_iter().next().unwrap(); // non-empty checked above
         let Repr::Tuple(elems) = &obj.0 else {
             return Err(EtsError::ElementNotFound);
         };
-        elems
-            .get(pos.wrapping_sub(1))
-            .cloned()
-            .ok_or(EtsError::ElementNotFound)
+        elems.get(idx).cloned().ok_or(EtsError::ElementNotFound)
     }
 
     // -----------------------------------------------------------------------
@@ -1346,6 +1376,64 @@ mod tests {
         let t = make_table(TableType::Set);
         t.insert_one(tuple_obj(1, 10)).unwrap();
         let result = t.lookup_element(&key(1), 5);
+        assert_eq!(result, Err(EtsError::ElementNotFound));
+    }
+
+    /// Decode a DREAM Erlang Int-list (`Repr::Cons` chain ending in `Repr::Nil`)
+    /// into a `Vec<i64>` so test assertions can compare to a plain Rust slice.
+    fn decode_int_list(t: &Term) -> Vec<i64> {
+        let mut seen: Vec<i64> = Vec::new();
+        let mut cur = t;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(pair) => {
+                    let (head, tail) = pair.as_ref();
+                    if let Repr::Int(n) = head.0 {
+                        seen.push(n);
+                    } else {
+                        panic!("expected Int in list");
+                    }
+                    cur = tail;
+                }
+                other => panic!("expected list, got {other:?}"),
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn lookup_element_duplicate_bag_returns_list_of_values() {
+        // OTP: on bag / duplicate_bag, `lookup_element/3` returns a LIST of
+        // every matching object's pos-th element. Elixir's Registry expects
+        // this -- `Registry.dispatch` on a `{:duplicate, ...}` registry pipes
+        // the result straight into `Enum.reduce/3` without wrapping it in
+        // `List.wrap()` (see `lib/elixir/lib/registry.ex::dispatch`).
+        let t = make_table(TableType::DuplicateBag);
+        t.insert_one(tuple_obj(42, 11)).unwrap();
+        t.insert_one(tuple_obj(42, 22)).unwrap();
+        t.insert_one(tuple_obj(42, 33)).unwrap();
+        let elem = t.lookup_element(&key(42), 2).unwrap();
+        assert_eq!(decode_int_list(&elem), vec![11, 22, 33]);
+    }
+
+    #[test]
+    fn lookup_element_bag_returns_list_of_values() {
+        // Same OTP shape as duplicate_bag, but `bag` deduplicates identical
+        // objects: inserting (42, 11) twice yields one entry.
+        let t = make_table(TableType::Bag);
+        t.insert_one(tuple_obj(42, 11)).unwrap();
+        t.insert_one(tuple_obj(42, 11)).unwrap(); // duplicate, dropped
+        t.insert_one(tuple_obj(42, 22)).unwrap();
+        let mut seen = decode_int_list(&t.lookup_element(&key(42), 2).unwrap());
+        seen.sort();
+        assert_eq!(seen, vec![11, 22]);
+    }
+
+    #[test]
+    fn lookup_element_duplicate_bag_missing_key_returns_error() {
+        let t = make_table(TableType::DuplicateBag);
+        let result = t.lookup_element(&key(99), 1);
         assert_eq!(result, Err(EtsError::ElementNotFound));
     }
 

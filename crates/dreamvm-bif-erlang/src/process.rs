@@ -1958,6 +1958,32 @@ fn bif_process_info(
         // to the interp-layer counters either. Return 0 as opaque
         // metadata; crash report formatters consume it as an integer.
         Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(0))])))
+    } else if is_atom_named(&key, "error_handler") {
+        // OTP: `{error_handler, Module}` -- the module responsible for
+        // handling `Module:undefined_function/_` traps for this process.
+        // Default is `error_handler` (the OTP stdlib module that loads
+        // a module on demand on first call). Settable via
+        // `process_flag(error_handler, NewModule)`; only Mix/Compiler
+        // bothers (it installs `Kernel.ErrorHandler` so on-disk modules
+        // can be awaited mid-compile).
+        //
+        // Elixir's `Code.can_await_module_compilation?/0` reads this
+        // field and pattern-matches `{:error_handler, Kernel.ErrorHandler}`
+        // to decide whether to wait. For runtime processes (every
+        // Phoenix process), the right answer is the OTP default,
+        // which makes the predicate return `false` -- "do not wait,
+        // load the module via the normal path." Without this arm
+        // the BIF used to raise `badarg`, which cascaded through
+        // `Inspect.impl_for/1` / `Enumerable.impl_for/1` and broke
+        // every protocol dispatch in any Elixir-aware process. The
+        // Phoenix.Tracker.Shard heartbeat storm at G1b boot was the
+        // most visible symptom.
+        //
+        // DREAM has no per-process `error_handler` flag at v0.5
+        // (no consumer needs it -- DREAM doesn't host a Mix compiler
+        // server). When that need arises post-v0.5, plumb the value
+        // through `dreamvm-process::Process::flags`.
+        Ok(Term(Repr::Tuple(vec![key, cached_atom!("error_handler")])))
     } else if let Repr::Cons(_) | Repr::Nil = &key.0 {
         // List-of-keys form: `process_info(Pid, [K1, K2, ...])` returns
         // `[{K1, V1}, {K2, V2}, ...]`. Iterate over the proper list,
