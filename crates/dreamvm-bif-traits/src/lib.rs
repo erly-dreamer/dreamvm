@@ -29,6 +29,23 @@ pub trait ExportLookup: Send + Sync {
     /// interned, pointer-hashed) so lookup neither allocates nor walks a
     /// `String` byte-by-byte.
     fn is_exported(&self, module: &Atom, function: &Atom, arity: u32) -> bool;
+
+    /// Register a newly-loaded module's exports so subsequent
+    /// `function_exported?/3` calls in the SAME scheduler slot see them.
+    ///
+    /// The slot-end path (`Scheduler::register_module`) is the
+    /// canonical registration site, but it runs AFTER the current slot
+    /// completes. The in-slot autoload path (`splice_and_track_loaded`)
+    /// also calls this so an Elixir caller chain that does
+    /// `Code.ensure_loaded?(Mod)` immediately followed by
+    /// `function_exported?(Mod, :fn, arity)` -- a single-slot pattern
+    /// from `Phoenix.Endpoint.Supervisor.apply_or_ignore` -- sees the
+    /// freshly-loaded module's exports before the slot ends. Without
+    /// this hook, `function_exported?` returned `false` on the
+    /// just-loaded module and the Phoenix socket child_spec was
+    /// silently dropped from the supervision tree, leaving the WS
+    /// channel-join with a nil socket-supervisor lookup.
+    fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]);
 }
 
 /// Hooks the `#[bif]`-generated wrapper invokes on the per-process

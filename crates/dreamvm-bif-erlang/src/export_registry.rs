@@ -86,4 +86,14 @@ impl ExportLookup for ExportRegistry {
             .expect("export_registry RwLock poisoned");
         guard.contains(&(module.clone(), function.clone(), arity))
     }
+
+    fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]) {
+        let mut guard = self
+            .entries
+            .write()
+            .expect("export_registry RwLock poisoned");
+        for (function, arity) in exports {
+            guard.insert((module.clone(), function.clone(), *arity));
+        }
+    }
 }

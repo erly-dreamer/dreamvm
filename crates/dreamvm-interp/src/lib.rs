@@ -4205,6 +4205,29 @@ fn splice_module_table(
 /// has surfaced both shapes; the helper documents the contract.
 fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
     splice_module_table(&mut ctx.module_table, Arc::clone(&dm));
+    // Register exports on the per-Scheduler `function_exported?/3` lookup
+    // table immediately, so a same-slot caller chain that does
+    // `Code.ensure_loaded?(Mod) -> function_exported?(Mod, F, A)`
+    // (Phoenix.Endpoint.Supervisor.apply_or_ignore uses exactly this shape)
+    // sees the freshly-loaded module's exports before the slot ends. The
+    // canonical registration in `Scheduler::register_module` (called when
+    // the scheduler drains `ctx.loaded_modules` at slot end) still runs
+    // for cross-slot consumers, but mid-slot we need this hook too --
+    // without it, `function_exported?` returned `false` on the just-
+    // loaded `Phoenix.LiveView.Socket:child_spec/1` and Phoenix silently
+    // filtered the socket child_spec out of the supervision tree, which
+    // left `endpoint.config({:socket, _})` returning nil and the WS
+    // channel-join chain raised ArgumentError -> early EOF.
+    if let Some(lookup) = ctx.table.export_lookup() {
+        let module_atom = dm.name.atom().clone();
+        let exports: Vec<(erly_symbols::Atom, u32)> = dm
+            .metadata
+            .exports
+            .iter()
+            .map(|(f, a)| (f.atom().clone(), *a))
+            .collect();
+        lookup.register_module_exports(&module_atom, &exports);
+    }
     ctx.loaded_modules.push(dm);
 }
 

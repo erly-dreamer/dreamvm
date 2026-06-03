@@ -580,20 +580,6 @@ fn g1b_single_daemon_get_returns_liveview_html() {
 /// has settled; the daemon path needs either a `register_name` wait or a
 /// retry seam in the harness. Tracked at backlog.md *Phase 6.3 substrate*.
 #[test]
-#[ignore = "Phase 6.3 cluster daemon path: the in-process probe at \
-            crates/dreamvm/tests/phase6_3_liveview_mount.rs returns 200 OK \
-            with the LiveView mount markup, but the 3-daemon cluster path \
-            returns 0 bytes on every GET attempt. The daemon's boot path \
-            and the in-process probe call the same BootExecutor; the \
-            divergence is between (a) the daemon's run_until_signal loop \
-            interleaving 64-slot batches with dist polling vs. the probe \
-            driving a tight run_one loop, and (b) something in the cluster \
-            multi-daemon contention pattern. Next: write a single-node \
-            daemon variant of the cluster harness (no TLS dist) to bisect \
-            whether the cluster contention or the daemon's run loop shape \
-            is the gap. The test body + retry helper + phx-id/session/static \
-            extraction + WS phx_join + extract_phx_attr helpers are all \
-            wired for when the daemon-path issue is closed."]
 fn g1b_liveview_mounts_over_https() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
         return;
