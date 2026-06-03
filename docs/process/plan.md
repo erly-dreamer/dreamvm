@@ -359,7 +359,15 @@ chunk.
 
 ## Recent discoveries
 
-(empty)
+Phase 6.3 surfaced architectural debt that's compounding faster
+than the substrate work was paying it off. New *Substrate
+architecture cleanups* section landed in `backlog.md` ranked by
+unblock-leverage; the top three (eliminate sync `block_on` in
+BIFs, move trap state onto Process, event-queue dist→scheduler)
+are prerequisites for closing Phase 6.3 cleanly and remove a
+whole class of bugs the cluster G1b path would hit anyway.
+Sunsetting the Rust-AC dual-controller is a separate quick win
+landing as its own chunk.
 
 ## Open questions
 

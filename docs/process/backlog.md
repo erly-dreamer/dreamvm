@@ -43,6 +43,146 @@ Each is a "OTP returns X, DREAM returns Y" gap. A reasonable
 `.beam` file from real OTP code would observe the divergence.
 Bounded = single chunk of work, no substrate prerequisites.
 
+## Substrate architecture cleanups (high-leverage)
+
+The Phase 6.3 substrate session surfaced patches accumulated to make
+the original substrate model coexist with tokio. The bills are coming
+due. Each item below is "do this and a whole class of bugs goes away"
+rather than "this specific bug needs fixing." Ranked by what unblocks
+the most other work first.
+
+- **Eliminate sync `Handle::block_on` from BIF bodies.** The
+  trap+resume substrate (`async_bif::arm` + scheduler drain) is
+  BEAM-correct: the parked process doesn't block other processes.
+  The parallel sync `block_on` pattern (`run_blocking_io` in
+  `dreamvm-bif-inet/src/tcp.rs`, the listen/close shims, the pg
+  scope `block_on`, `dreamvm-port`'s many call sites) is NOT
+  BEAM-correct: it blocks the scheduler thread for the duration
+  of the async call, freezing every other BEAM process. **Most
+  of these exist because the BIF uses tokio types for syscalls
+  that are actually synchronous** (close, peer_addr,
+  local_addr). The bif_listen shim already shows the cleanup
+  shape: `std::net::TcpListener::bind` + `from_std`. Doing the
+  same for close/peer_addr/local_addr lets us delete
+  `run_blocking_io` entirely. **For genuine async (recv, send,
+  accept, pg queries), use trap_io.** Single chunk of work per
+  BIF crate; total ~6-10 BIF crates. Highest priority because
+  Phase 6.3 specifically hit a deadlock class this would have
+  prevented, and because it removes the deepest tokio/scheduler
+  coexistence friction.
+
+- **Move trap state onto the `Process`; kill the global
+  `async_bif::registry`.** Today the trap registry is a global
+  `HashMap<Pid, PendingTrap>` behind a Mutex. Every `arm` and
+  every `drain` locks it. Cross-thread visibility of the trap
+  slot is fragile (the substrate gap I couldn't fully isolate
+  in Phase 6.3 lives in this seam). The `PENDING_TRAP`
+  thread-local that signals trapped-ness from the BIF body to
+  the dispatcher is also fragile under the scheduler-on-its-own-
+  thread shape. **Fix:** the trap's `Future` + result slot live
+  on the `Process` directly. `BifFn` returns
+  `Result<BifReturn, Exception>` with `BifReturn = Term(t) |
+  Trap(future)`. The dispatcher routes Trap up as `InterpError::
+  Trapped { future }` and the scheduler installs the future on
+  the `Process`. Slot-entry drain polls each trap-parked
+  process's future directly. No global registry, no
+  thread-local signalling. Substantial: touches
+  dreamvm-process, dreamvm-resources, dreamvm-bif-inet,
+  dreamvm-interp, dreamvm-sched, and every BIF that currently
+  calls `arm`/`set_pending_trap` (the ~6 BIF crates above).
+  Second-highest priority -- eliminates the cross-thread
+  visibility class entirely.
+
+- **Event-queue dist→scheduler delivery; kill the
+  `Scheduler` mutex requirement.** Today
+  `node.poll_all(scheduler.process_table_mut())` mutates
+  ProcessTable inline, which is why splitting the scheduler off
+  onto its own thread required wrapping it in a Mutex. **Fix:**
+  collect inbound dist events on the dist side without touching
+  ProcessTable, push them onto a thread-safe inbox (the same
+  pattern `socket_delivery` and `async_bif::drain` already
+  use!), and have the scheduler drain the inbox at slot entry.
+  Then the dist coordinator never needs a scheduler reference
+  -- both threads run independently with no shared mutex.
+  Required precondition for cleanly splitting the scheduler
+  thread (per Phase 6.3 *Up next*); also fixes the
+  active-yield-vs-50ms-poll trade today's daemon makes.
+
+- **Split `Scheduler` from "the rest of the VM environment."**
+  Scheduler currently holds the run-loop state PLUS the
+  application controller, code server, code path, init args,
+  module table, ets registry, atom table, and per-tier BIF
+  tables. Each addition was justified individually; the
+  aggregate is a god object that's hard to reason about and
+  forces the trap+dist refactors above to lock more than they
+  should. **Fix:** Scheduler owns just the run-loop state (pool,
+  table, BIF surface, timers); a parallel `Environment` owns
+  code+atoms+modules+ets; a `ControllerSet` owns the OTP
+  services. The dispatcher takes them as separate args via
+  `ProcessBifCtx`. Each evolves independently. Touches every
+  BIF crate's dispatch wiring; not a single-session chunk, but
+  the right shape post-1.0.
+
+- **Sunset the Rust-AC `ApplicationController` (ADR 0011).**
+  We support OTP-AC (interpret real `application_controller.
+  erl`) AND Rust-AC (`dreamvm-application`). The dual was
+  "temporary pending convergence" but convergence requires
+  erly-side work that may never get prioritized over the
+  BEAM-compat critical path. Two paths means two debug stories
+  and two BIF gap-fill priorities. **Fix:** move
+  `dreamvm-application` to a `rust-ac` branch (preserve the
+  shape for future revival), drop it from `main`, simplify
+  ADR 0011 to "OTP-AC is the boot driver," simplify
+  `dreamvm-cli/daemon_cmd.rs` boot logic to one path. Quick
+  win; no substrate prereqs.
+
+- **Adopt the `tracing` crate for substrate instrumentation.**
+  Today every substrate-debugging session bolts on `eprintln!`
+  guarded by env vars (`DREAMVM_TRACE_DISPATCH`,
+  `DREAMVM_TRACE_TRAPS`). Phase 6.3 burned ~half a session on
+  this. Structured spans + `tracing-subscriber`'s
+  `EnvFilter` would make trap-arm/trap-future/trap-drain
+  timing relationships first-class, and let the existing
+  `dreamvm-logging` ring buffer hook into the same stream.
+  Compounds: every substrate bug in the next year is cheaper
+  by adopting this once.
+
+- **Bias substrate-decision-time toward the smoke-test
+  discipline.** `docs/process/smoke-test-discipline.md` is
+  underused -- we apply it to chunky milestones but not to
+  substrate refactors. "If I move trap state onto Process,
+  what does a Phoenix-dev persona see differently?" pulls
+  subtle UX/operator concerns up earlier than the empirical
+  loop does. Methodology, not a chunk; bake into the loop
+  doc.
+
+- **Multi-scheduler-readiness audit on each substrate
+  change.** v0.5 single-scheduler is deferred to v0.6, but
+  every substrate decision today bakes in single-scheduler
+  assumptions (global trap registry, thread-local
+  pending-trap, single `current_pid`, etc). Each substrate
+  refactor should ask "would this be different if I knew
+  multi-scheduler was coming v0.6?" Bias the simpler
+  refactors that way. Methodology, not a chunk.
+
+- **Bias toward minimal-daemon test rigs alongside the
+  empirical loop.** The Phase 6.3 substrate gap can't be
+  reproduced in a unit test today because it needs the full
+  Phoenix boot. A "minimal-daemon harness" that exercises the
+  run-loop + a single trapping BIF + dist accept without
+  booting LiveView would have caught the bug I chased this
+  session in minutes instead of a full session. Build
+  alongside the next substrate refactor.
+
+- **Re-examine the BIF intercept-vs-auto-load boundary.**
+  We intercept some (ssl:*, gen_tcp:*) and auto-load others
+  (pg, logger). Each intercept is a future divergence risk:
+  OTP changes its BIF, our intercept stays behind. **Fix:**
+  intercept FEWER things; lean harder on auto-load + the
+  trap substrate. Native intercepts for hot paths only, only
+  when measured. Methodology, not a chunk; apply on every
+  proposed new intercept.
+
 ## BEAM-compat bugs (substantial substrate)
 
 Each is a real architecture chunk -- not blocked, just substantial.
@@ -490,6 +630,29 @@ Not work items; design lessons that should bias future decisions.
   audience is `.beam` files compiled by real Erlang / Elixir /
   Gleam, not DREAM's own roadmap. Watch for this anti-pattern
   reappearing.
+
+- **Sync `Handle::block_on` in a BIF body is a substrate smell.**
+  It blocks the scheduler thread for the duration of the async
+  call, freezing every other BEAM process -- the exact thing
+  trap+resume exists to avoid. Phase 6.3 surfaced this at
+  scheduler-thread-placement; the deeper fix is to delete the
+  pattern entirely. For sync syscalls, use `std::net` types; for
+  genuine async, use `trap_io`. Watch for new BIFs accreting
+  this pattern. See *Substrate architecture cleanups* above.
+
+- **Substrate-decision-time smoke tests are underused.**
+  `docs/process/smoke-test-discipline.md` is treated as
+  milestone-only. Apply it to substrate refactors too: "if I
+  move trap state onto Process, what does a Phoenix-dev persona
+  see differently?" Pulls subtle UX/operator concerns up
+  earlier than the empirical loop does.
+
+- **Single-scheduler assumptions accrete silently.** Each
+  substrate refactor today (global trap registry, thread-local
+  `pending_trap`, single `current_pid`) bakes in a single-
+  scheduler invariant. By v0.6 the cost of unwinding them is
+  larger than the cost of designing for multi-scheduler from
+  the start. Bias the simpler refactor that way.
 
 ## Standing background threads
 
