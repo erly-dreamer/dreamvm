@@ -301,6 +301,23 @@ pub fn bif_io_put_chars_1(chars: Term) -> Result<Term, Exception> {
     put_chars_to(Device::Stdout, &chars)
 }
 
+/// `io:printable_range/0` -- return the host's printable-character range,
+/// either `unicode` or `latin1`.
+///
+/// OTP exposes this as a NIF stub (`lib/stdlib/src/io.erl:243`,
+/// `printable_range() -> erlang:nif_error(undefined).`). DREAM is a
+/// UTF-8 host (the BIF crate already treats charlists as Unicode), so
+/// return `unicode`. Consumers: OTP's `io_lib:write_string/2` and
+/// `Elixir.Inspect.Algebra` formatter use the range to decide whether to
+/// quote-escape high code points or print them raw -- crash reports + log
+/// formatting on the Phoenix path call this.
+#[dreamvm_bif_macro::bif(module = "io", name = "printable_range", arity = 0, cost = 1)]
+pub fn bif_io_printable_range_0() -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"unicode").expect("unicode is valid atom"),
+    ))
+}
+
 /// `io:put_chars/2` -- write IoData to Device.
 ///
 /// `standard_error` routes to stderr; all other devices route to stdout.

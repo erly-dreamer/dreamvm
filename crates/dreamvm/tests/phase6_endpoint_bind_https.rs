@@ -316,9 +316,24 @@ fn phase6_endpoint_binds_on_https_port() {
         .enable_all()
         .build()
         .expect("tokio runtime for phase6 https probe");
-    let _guard = runtime.enter();
 
-    let outcome = BootExecutor::new(&mut sched).run(&script);
+    // Run the boot driver on a thread with a generous stack -- same
+    // reason as `phase6_endpoint_bind.rs`: OTP-side Inspect.Algebra
+    // recursion through apply_fun (on the Rust stack at v0.5) exhausts
+    // the default 8 MiB test-thread stack in debug builds.
+    let handle = runtime.handle().clone();
+    let outcome = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("phase6-https-bootexec".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(s, || {
+                let _guard = handle.enter();
+                BootExecutor::new(&mut sched).run(&script)
+            })
+            .expect("spawn boot driver thread")
+            .join()
+            .expect("boot driver thread panic")
+    });
 
     if let Err(e) = outcome {
         panic!("phase6 https probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1):\n  {e}");

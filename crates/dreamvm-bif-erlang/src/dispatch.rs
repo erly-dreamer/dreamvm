@@ -53,8 +53,9 @@ use crate::exc::{
 };
 use crate::io_format::{
     IO_FORMAT_COST, bif_io_format_1_shim, bif_io_format_2_shim, bif_io_format_3_shim,
-    bif_io_fwrite_1_shim, bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_io_put_chars_1_shim,
-    bif_io_put_chars_2_shim, bif_io_put_chars_3_shim, bif_prim_tty_isatty_shim,
+    bif_io_fwrite_1_shim, bif_io_fwrite_2_shim, bif_io_fwrite_3_shim,
+    bif_io_printable_range_0_shim, bif_io_put_chars_1_shim, bif_io_put_chars_2_shim,
+    bif_io_put_chars_3_shim, bif_prim_tty_isatty_shim,
 };
 use crate::math_mod::{
     MATH_COST, bif_math_acos_1_shim, bif_math_acosh_1_shim, bif_math_asin_1_shim,
@@ -80,7 +81,8 @@ use crate::stdlib::{
     bif_display_string_2_shim, bif_dt_append_vm_tag_data_1_shim, bif_dt_get_tag_0_shim,
     bif_dt_get_tag_data_0_shim, bif_dt_prepend_vm_tag_data_1_shim, bif_dt_put_tag_1_shim,
     bif_dt_restore_tag_1_shim, bif_dt_spread_tag_1_shim, bif_element_shim,
-    bif_erlang_pre_loaded_0_shim, bif_erts_internal_list_to_integer_shim,
+    bif_erlang_posixtime_to_universaltime_1_shim, bif_erlang_pre_loaded_0_shim,
+    bif_erlang_universaltime_to_localtime_1_shim, bif_erts_internal_list_to_integer_shim,
     bif_float_to_binary_1_shim, bif_float_to_binary_2_shim, bif_float_to_list_1_shim,
     bif_float_to_list_2_shim, bif_fun_info_2_shim, bif_fun_info_mfa_1_shim, bif_get_1_shim,
     bif_has_prepared_code_on_load_shim, bif_hd_shim, bif_integer_to_binary_1_shim,
@@ -869,6 +871,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     BifEntry {
         module: "erlang",
+        function: "posixtime_to_universaltime",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: bif_erlang_posixtime_to_universaltime_1_shim,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "universaltime_to_localtime",
+        arity: 1,
+        cost: STDLIB_COST,
+        func: bif_erlang_universaltime_to_localtime_1_shim,
+    },
+    BifEntry {
+        module: "erlang",
         function: "pre_loaded",
         arity: 0,
         cost: STDLIB_COST,
@@ -1105,6 +1121,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: IO_FORMAT_COST,
         func: bif_io_put_chars_3_shim,
+    },
+    BifEntry {
+        module: "io",
+        function: "printable_range",
+        arity: 0,
+        cost: IO_FORMAT_COST,
+        func: bif_io_printable_range_0_shim,
     },
     // NOTE: `io:setopts/{1,2}` and `io:getopts/{0,1}` moved to
     // `PROCESS_BIF_REGISTRY` so they can store/read per-process opts on

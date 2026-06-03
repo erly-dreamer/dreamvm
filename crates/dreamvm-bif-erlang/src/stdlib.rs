@@ -1172,6 +1172,130 @@ pub fn bif_os_system_time_1(unit: Term) -> Result<Term, Exception> {
     Ok(Term(Repr::Int(convert_time(ns, NATIVE_TIME_UNIT, hz))))
 }
 
+/// `erlang:posixtime_to_universaltime/1` -- convert POSIX seconds to
+/// `{{Y,M,D},{H,Mi,S}}` UTC calendar tuple.
+///
+/// OTP exposes this as a NIF stub (`erts/preloaded/src/erlang.erl:5089`,
+/// `posixtime_to_universaltime(_P1) -> erlang:nif_error(undefined).`); the
+/// real body lives in the C emulator. Required by
+/// `prim_file:from_posix_seconds/2` (and thence every `file:read_file_info`
+/// path), and by OTP's `calendar:system_time_to_universal_time/2` -- which
+/// `logger_olp` and the Phoenix.LiveView heartbeat path both invoke when
+/// stamping log events and presence timestamps.
+///
+/// Algorithm: Howard Hinnant's days-from-civil inversion -- the
+/// industry-standard branch-free O(1) Gregorian date math used by
+/// `<chrono>` and SQLite's date funcs. Verified against OTP:
+/// `erlang:posixtime_to_universaltime(0) = {{1970,1,1},{0,0,0}}`,
+/// `erlang:posixtime_to_universaltime(1700000000) = {{2023,11,14},{22,13,20}}`.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "posixtime_to_universaltime",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Exception> {
+    let secs = match &seconds.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Split into days-since-epoch and seconds-within-day, with proper
+    // flooring for negative values (pre-1970 timestamps). Rust's `/` and
+    // `%` truncate toward zero; `div_euclid` / `rem_euclid` floor.
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, d) = days_to_civil(days);
+    let h = sod / 3_600;
+    let mi = (sod % 3_600) / 60;
+    let s = sod % 60;
+    let date = Term(Repr::Tuple(vec![
+        Term(Repr::Int(y)),
+        Term(Repr::Int(m as i64)),
+        Term(Repr::Int(d as i64)),
+    ]));
+    let time = Term(Repr::Tuple(vec![
+        Term(Repr::Int(h)),
+        Term(Repr::Int(mi)),
+        Term(Repr::Int(s)),
+    ]));
+    Ok(Term(Repr::Tuple(vec![date, time])))
+}
+
+/// `erlang:universaltime_to_localtime/1` -- convert a UTC calendar tuple
+/// `{{Y,M,D},{H,Mi,S}}` to local time per the host's timezone offset.
+///
+/// At v0.5 DREAM treats `local = UTC` (zero timezone offset) -- the
+/// single-tenant headless daemon has no notion of a user timezone, and
+/// every caller on the v0.5 path (logger timestamps, file mtime
+/// formatters) only uses the output for display / equality. A full libc
+/// `localtime_r` integration is a v0.6 concern (multi-tenant nodes that
+/// span timezones).
+///
+/// OTP exposes this as a NIF stub
+/// (`erts/preloaded/src/erlang.erl:5086`); the real body lives in the C
+/// emulator. Returns the same tuple shape OTP returns: `{Date, Time}`.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "universaltime_to_localtime",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erlang_universaltime_to_localtime_1(dt: Term) -> Result<Term, Exception> {
+    // Validate the {{Y,M,D},{H,Mi,S}} shape at the BIF boundary; otherwise
+    // pass through unchanged (local == UTC at v0.5).
+    let Repr::Tuple(top) = &dt.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if top.len() != 2 {
+        return Err(Exception::badarg_no_interner());
+    }
+    let Repr::Tuple(date) = &top[0].0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let Repr::Tuple(time) = &top[1].0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if date.len() != 3 || time.len() != 3 {
+        return Err(Exception::badarg_no_interner());
+    }
+    for t in date.iter().chain(time.iter()) {
+        if !matches!(&t.0, Repr::Int(_)) {
+            return Err(Exception::badarg_no_interner());
+        }
+    }
+    Ok(dt)
+}
+
+/// Convert days-since-1970-01-01 to (year, month, day) on the proleptic
+/// Gregorian calendar.
+///
+/// Howard Hinnant's algorithm
+/// (<http://howardhinnant.github.io/date_algorithms.html>): branch-free O(1)
+/// math, defined for all i64 days values. The constant `719468` shifts the
+/// epoch from 1970-03-01 (March is the natural year-start that aligns leap-
+/// year math) to the Unix epoch 1970-01-01.
+fn days_to_civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 {
+        z / 146_097
+    } else {
+        (z - 146_096) / 146_097
+    };
+    let doe = (z - era * 146_097) as u64; // [0, 146097)
+    let yoe = (doe
+        .wrapping_sub(doe / 1460)
+        .wrapping_add(doe / 36_524)
+        .wrapping_sub(doe / 146_096))
+        / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d)
+}
+
 /// `os:perf_counter/0` -- OS high-resolution performance counter, native units.
 ///
 /// `os.erl` declares this as a NIF stub. The emulator backs it with whatever
