@@ -190,11 +190,15 @@ impl ErpcHost {
         substrate: &mut S,
         request: SpawnRequest,
     ) -> Result<(), SubErr<S>> {
+        // Only `erpc:execute_call/4` is an erpc call; everything else is
+        // refused. The decode step produces a typed reason so the OTP caller
+        // sees a diagnostic atom that matches what a real OTP node would send
+        // (erts_internal.erl:1065 and spawn_request BIF in erl_process.c).
         let call = match decode_erpc_call(&request) {
-            Some(c) => c,
-            None => {
+            Ok(c) => c,
+            Err(reason) => {
                 substrate
-                    .reply_spawn_request(&request.ref_, SpawnResponse::default_refused())
+                    .reply_spawn_request(&request.ref_, SpawnResponse::Refused { reason })
                     .map_err(ErpcHostError::Substrate)?;
                 return Ok(());
             }
@@ -236,41 +240,54 @@ impl ErpcHost {
 /// Decode an `erpc:execute_call(Ref, M, F, ArgList)` request into an
 /// [`ErpcCall`].
 ///
-/// Returns `None` for a non-`erpc:execute_call/4` MFA or a malformed arg
-/// list. The wire arg shape is a proper list `[Ref, M, F, ArgList]` (4
-/// elements). Reference: `erpc.erl::execute_call/4` lines 1260-1261; the
-/// caller side passes `[Res, M, F, A]` at `erpc.erl:305`.
-fn decode_erpc_call(request: &SpawnRequest) -> Option<ErpcCall> {
+/// Returns `Ok(ErpcCall)` on success.
+///
+/// Returns `Err(reason)` with a typed refuse-reason atom:
+/// - `system_limit` -- MFA is not `erpc:execute_call/4` (this request is not
+///   for us; `system_limit` is the conventional catch-all per `SpawnResponse`).
+/// - `argument_list_decode_failure` -- the MFA matches but the argument list
+///   cannot be decoded (non-list, wrong element count, non-Reference Ref
+///   element, non-Atom module/function). Canonical OTP atom from
+///   `erts_internal.erl:1065`.
+///
+/// The wire arg shape is a proper list `[Ref, M, F, ArgList]` (4 elements).
+/// Reference: `erpc.erl::execute_call/4` lines 1260-1261; caller passes
+/// `[Res, M, F, A]` at `erpc.erl:305`.
+fn decode_erpc_call(request: &SpawnRequest) -> Result<ErpcCall, Atom> {
     let erpc_atom = Atom::from_utf8(b"erpc").expect("static atom");
     let execute_call_atom = Atom::from_utf8(b"execute_call").expect("static atom");
     if request.mfa.module != erpc_atom
         || request.mfa.function != execute_call_atom
         || request.mfa.arity != 4
     {
-        return None;
+        let reason = Atom::from_utf8(b"system_limit").expect("static atom");
+        return Err(reason);
     }
+
+    let arg_decode_failure =
+        || Atom::from_utf8(b"argument_list_decode_failure").expect("static atom");
 
     let elements = match &request.args {
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
-        _ => return None,
+        _ => return Err(arg_decode_failure()),
     };
     if elements.len() != 4 {
-        return None;
+        return Err(arg_decode_failure());
     }
     let ref_ = match &elements[0] {
         Term::Reference(r) => r.clone(),
-        _ => return None,
+        _ => return Err(arg_decode_failure()),
     };
     let module = match &elements[1] {
         Term::Atom(a) => a.clone(),
-        _ => return None,
+        _ => return Err(arg_decode_failure()),
     };
     let function = match &elements[2] {
         Term::Atom(a) => a.clone(),
-        _ => return None,
+        _ => return Err(arg_decode_failure()),
     };
     let args = elements[3].clone();
-    Some(ErpcCall {
+    Ok(ErpcCall {
         ref_,
         module,
         function,
@@ -336,6 +353,7 @@ fn build_error_term(call: &ErpcCall, reason: Atom) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_node_substrate::{SpawnMfa, SpawnOpts};
     use erly_symbols::Pid;
 
     fn atom(s: &str) -> Atom {
@@ -479,6 +497,112 @@ mod tests {
             format!("{:?}", frame[2]),
             format!("{args:?}"),
             "frame args mismatch"
+        );
+    }
+
+    fn erpc_spawn_request_for_decode() -> SpawnRequest {
+        let args = Term::List {
+            elements: vec![
+                Term::Reference(
+                    Ref::new(atom("test@127.0.0.1"), 1, &[2, 0, 0]).expect("valid ref"),
+                ),
+                Term::Atom(atom("mymod")),
+                Term::Atom(atom("my_func")),
+                Term::Nil,
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        SpawnRequest {
+            from: test_pid(),
+            ref_: test_ref(),
+            mfa: SpawnMfa {
+                module: atom("erpc"),
+                function: atom("execute_call"),
+                arity: 4,
+            },
+            args,
+            opts: SpawnOpts {
+                link: false,
+                monitor: true,
+                group_leader: None,
+                other: vec![],
+            },
+            trace_token: None,
+        }
+    }
+
+    /// F-0003: a non-erpc MFA yields `system_limit`.
+    #[test]
+    fn non_erpc_mfa_refuses_with_system_limit() {
+        let mut req = erpc_spawn_request_for_decode();
+        req.mfa.module = atom("rpc");
+        let err = decode_erpc_call(&req).expect_err("non-erpc MFA must be Err");
+        assert_eq!(err.as_str(), "system_limit");
+    }
+
+    /// F-0003: a well-formed erpc request decodes successfully.
+    #[test]
+    fn valid_erpc_request_decodes_ok() {
+        let req = erpc_spawn_request_for_decode();
+        let call = decode_erpc_call(&req).expect("valid erpc request must decode");
+        assert_eq!(call.module.as_str(), "mymod");
+        assert_eq!(call.function.as_str(), "my_func");
+    }
+
+    /// F-0003: wrong element count yields `argument_list_decode_failure`.
+    #[test]
+    fn arg_list_wrong_length_refuses_with_argument_list_decode_failure() {
+        let mut req = erpc_spawn_request_for_decode();
+        req.args = Term::List {
+            elements: vec![
+                Term::Reference(test_ref()),
+                Term::Atom(atom("m")),
+                Term::Atom(atom("f")),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let err = decode_erpc_call(&req).expect_err("wrong arg length must be Err");
+        assert_eq!(
+            err.as_str(),
+            "argument_list_decode_failure",
+            "wrong length should yield argument_list_decode_failure, got: {}",
+            err.as_str()
+        );
+    }
+
+    /// F-0003: non-list args yields `argument_list_decode_failure`.
+    #[test]
+    fn non_list_args_refuses_with_argument_list_decode_failure() {
+        let mut req = erpc_spawn_request_for_decode();
+        req.args = Term::Atom(atom("not_a_list"));
+        let err = decode_erpc_call(&req).expect_err("non-list args must be Err");
+        assert_eq!(
+            err.as_str(),
+            "argument_list_decode_failure",
+            "non-list args should yield argument_list_decode_failure, got: {}",
+            err.as_str()
+        );
+    }
+
+    /// F-0003: non-Ref first element yields `argument_list_decode_failure`.
+    #[test]
+    fn non_ref_first_element_refuses_with_argument_list_decode_failure() {
+        let mut req = erpc_spawn_request_for_decode();
+        req.args = Term::List {
+            elements: vec![
+                Term::Atom(atom("not_a_ref")),
+                Term::Atom(atom("m")),
+                Term::Atom(atom("f")),
+                Term::Nil,
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let err = decode_erpc_call(&req).expect_err("non-Ref first element must be Err");
+        assert_eq!(
+            err.as_str(),
+            "argument_list_decode_failure",
+            "non-Ref first element should yield argument_list_decode_failure, got: {}",
+            err.as_str()
         );
     }
 }
