@@ -363,22 +363,20 @@ Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
 - **`Inspect.Reference.inspect/2` raises ArgumentError under
-  the Phoenix logger crash translator -- PARTIAL FIX, ROOT CAUSE
-  ELSEWHERE.** `bif_erlang_ref_to_list_1` /
-  `bif_erlang_pid_to_list_1` / `bif_erlang_port_to_list_1` were
-  re-shaped to OTP's `<0.id.serial>` / `#Ref<0.id0.id1...>`
-  format for local terms (the node atom slot renders as `0`,
-  matching what Elixir's `Inspect.*` modules expect). Unit
-  tests cover the local + remote paths. Despite the BIF output
-  now being OTP-faithful, the runtime ArgumentError under the
-  Phoenix logger crash translator persists -- so the failure
-  is either upstream of the BIF (a different
-  Inspect.Reference invocation path, or a non-Reference value
-  hitting the same handler) or downstream (`IO.iodata_to_binary`
-  / `<>` between the literal and the charlist). Next
-  investigation: trace `bif_erlang_ref_to_list_1` dispatch
-  during the test to confirm it's actually being called for
-  the ref values that raise.
+  the Phoenix logger crash translator -- TWO FIXES APPLIED,
+  ROOT CAUSE STILL ELSEWHERE.** First fix: `ref/pid/port_to_list`
+  emit OTP-shape (`0` in node slot). Second fix: moved to
+  process-BIFs so the local check reads the live local node
+  atom from ProcessTable (the sentinel comparison was wrong
+  after the `Scheduler::with_node` plumbing landed). Despite
+  both, the ArgumentError persists. The failure is either
+  upstream of the BIF (a different invocation path, a
+  non-Reference value hitting the same handler via a
+  protocol-dispatch oddity) or downstream
+  (`IO.iodata_to_binary` rejecting subtle data). Next
+  investigation: env-gate a tracer at `bif_ref_to_list_proc`
+  entry to log what gets passed -- if the impl is never called
+  for the failing refs, the dispatch is going somewhere else.
 
 - **`trap-driver task aborted on listener-close` is silent in
   trace.** When `tls_listener_close` (or any other listener
@@ -393,31 +391,24 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **pg's `handle_info({nodeup, Node}, ...)` doesn't fire the
-  discover send despite confirmed mailbox delivery.** The BIF
-  + `!` cross-node send routing (locality dispatch, outbound
-  dist queue, `{Name, Node}` decoding) and `{nodeup, Node}`
-  delivery to monitor_nodes subscribers both landed this
-  session and verify end-to-end in isolation. The remaining
-  wedge: pg's scope process (registered as
-  `Elixir.Phoenix.PubSub`, confirmed via
-  `DREAMVM_TRACE_MONITOR_NODES`) does subscribe, does receive
-  the 6 `{nodeup, Node}` events delivered by the drain
-  (confirmed via `DREAMVM_TRACE_NODEUP` with subscriber
-  labels), but never fires `erlang:send({Phoenix.PubSub,
-  Node}, {discover, self()}, [noconnect])` -- zero
-  `{Name, Node}` tuple-target sends across the whole test
-  (confirmed via `DREAMVM_TRACE_SEND` /
-  `DREAMVM_TRACE_DIST_SEND`). Investigation candidates: (a)
-  trace pg's gen_server mailbox entry / handle_info dispatch
-  -- maybe gen_server's `receive` loop is unparked but parks
-  again before processing; (b) check pg's process state --
-  maybe it crashes silently between nodeup arrival and
-  handle_info; (c) verify `node()` returns what pg's guard
-  `Node =:= node()` expects (DREAM hardcodes
-  `nonode@nohost`, so the guard should evaluate false on the
-  peer-named Node and the second clause should fire). Load-
-  bearing for the 3 remaining G1b tests.
+- **Phoenix-layer broadcast wedge -- the 3 remaining G1b tests
+  panic on n1 WS read frame timeout after 30s.** The pg-mesh
+  substrate is fully converged (verified: 36k+ remote-pid
+  sends from pg per test run, with the discover/sync round-trip
+  observed end-to-end). The wedge has shifted from "cross-node
+  delivery doesn't work" to "the Phoenix broadcast layer above
+  pg doesn't get the diff frame to n1 within the test's 30s
+  budget." Open hypotheses: (a) pg storming starves the WS
+  write path (36k sends in 48s = 750/sec/daemon, possibly
+  driven by Phoenix.Tracker.Shard heartbeats; need to
+  characterise the message shape); (b) n1's LV crashes on
+  receiving the broadcast (the Inspect.Reference ArgumentError
+  cascade is still present and may be the trigger); (c) the
+  WS connection itself dies silently (n1's read_frame returns
+  Err with no frames at all -- not even pings). Next probe:
+  add a tracer that fires when n1's LV pid receives a mailbox
+  message tagged `:bump` and when it pushes a WS frame
+  downstream, so we can pinpoint where the diff loop breaks.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
@@ -512,21 +503,21 @@ a cold pickup sees them.
   when no user driver is configured. (a) is one-line and
   closes the noise.
 
-- **`Inspect.Reference.inspect/2` ArgumentError persists
-  despite OTP-shape `ref_to_list/1` output.** This session's
-  fix made the BIF emit `#Ref<0.id0.id1...>` for local refs
-  (Elixir's `Inspect.Reference` pattern-matches `#Ref` prefix
-  and runs the tail through `IO.iodata_to_binary`). Unit tests
-  pass. Yet the runtime ArgumentError continues to appear
-  under the Phoenix logger crash translator with the same
-  stack frame `Inspect.Reference.inspect/2`. Either the BIF
-  isn't being called for the failing values (Elixir might have
-  a separate code path / inline expansion), or
-  `IO.iodata_to_binary` / `<>` between binary and charlist
-  rejects something subtle in the rest. Next investigation:
-  add a trace at `bif_erlang_ref_to_list_1` dispatch entry to
-  confirm whether it ever runs during a failed inspect, then
-  follow from there.
+- **`Inspect.Reference.inspect/2` ArgumentError persists across
+  both `ref_to_list` fixes.** First fix shaped the output as
+  OTP `#Ref<0.id0.id1...>`; second fix moved the trio to
+  process-BIFs so the local-vs-remote test reads the live local
+  node atom from ProcessTable (the prior sentinel comparison
+  was wrong post-`Scheduler::with_node`). Unit tests pass for
+  all paths. Yet the runtime ArgumentError keeps appearing
+  under the Phoenix logger crash translator. Either the BIF
+  isn't being called for the failing values (Elixir-side
+  protocol-dispatch oddity, or inline expansion of
+  `:erlang.ref_to_list/1` in some hot path), or
+  `IO.iodata_to_binary` rejects something subtle in `rest`
+  (charlist contains a non-codepoint integer? a nested list?).
+  Next: env-gate a tracer at `bif_ref_to_list_proc` entry
+  during a failing test run to confirm dispatch.
 
 - **Inspect.Algebra / Macro.inspect_atom recursion bombs the
   debug-test stack.** Worked around in
