@@ -450,34 +450,64 @@ chunk.
 ## Recent discoveries
 
 This session's diff (probe vs dist-less daemon
-`DREAMVM_TRACE_DISPATCH` streams) named the root cause:
-`Phoenix.Tracker.Shard.terminate/2` runs on its first heartbeat /
-gossip in the daemon, taking down the whole `dream_acceptance`
-supervision tree BEFORE the test client connects. The earlier
-"telemetry no-op intercept" + "acceptor parks on gen_server.call"
-hypotheses were wrong -- they came from the trail of acceptor pids
-dispatching their last lines just before the cascade, but those
-dispatches are unrelated to the failing path.
+`DREAMVM_TRACE_DISPATCH` streams) named the root cause as the
+`io:put_chars` badarg cascade -- `whereis(standard_io)` /
+`whereis(standard_error)` returned undefined (DREAM has no
+io_server at v0.5), OTP turned that into `badarg`, every log line
+killed the calling process, the whole supervision tree unwound
+before the test client connected. Closed by native shims for
+`io:put_chars/{1,2,3}` plus four other NIF-stub BIFs the boot path
+hits (`erlang:posixtime_to_universaltime/1`,
+`erlang:universaltime_to_localtime/1`, `erlang:ref_to_list/1`,
+`erlang:pid_to_list/1`, `erlang:port_to_list/1`,
+`io:printable_range/0`). After these the dist-less daemon trace
+shows the Bandit endpoint print its URL and the TLS handshake
+complete cleanly.
 
-The first substrate gap on the path -- `EtsRegistry::
-handle_owner_exit` never invoked -- was closed this session; the
-secondary cascade (Tracker:init/1 retrying 7 times on a stale
-named ETS table) is gone. The remaining primary failure is the
-Shard broadcast's first call to `Phoenix.PubSub.PG2.broadcast/4`
-+ `pg:get_members/2` + `Registry.dispatch/3`. Whatever raises on
-that path is the next iter's target.
+Two earlier hypotheses inverted along the way: the trap drain is
+fine; dist is not the cause; the "Phoenix.Tracker.Shard broadcast
+crash" we thought was the root cause was actually a downstream
+effect of the io:put_chars cascade collapsing the logger surface.
+
+Substrate housekeeping that landed alongside:
+
+- `EtsRegistry::handle_owner_exit` wired into the scheduler's
+  process-exit path (`cleanup_owned_ets_tables`); supervisor-
+  restart loops no longer leak named ETS tables. Phoenix.Tracker:
+  init/1 retries dropped from 7 to 1.
+- ETS BIF dispatch now emits `dreamvm-dispatch` lines (the
+  `module_name == "ets"` arm bypassed the trace previously; the
+  silent calls were a diagnostic gap that burned cycles this
+  session).
+- New env-gated diagnostics: `DREAMVM_TRACE_EXCEPTIONS=1` emits
+  class + reason + first stack frame at every uncaught
+  exception; `DREAMVM_TRACE_TRAPS=1` already emitted arm/future/
+  drain; this session added `dreamvm-trap-resume` (pid wake/drop)
+  and `dreamvm-trap-drain owner=... -> DISCONNECTED` (silent
+  task abortion).
+- The `phase6_endpoint_bind{,_https}.rs` tests run BootExecutor
+  on a 32 MiB scoped thread to avoid the debug-build stack
+  exhaustion from OTP-side Inspect.Algebra recursion through
+  apply_fun (substrate gap per CLAUDE.md). Future Phase 6.x
+  in-process tests need the same workaround until the apply_fun
+  trap+resume substrate lands.
 
 Implications for the architectural-debt list in `backlog.md`:
 
 - The "Move trap state onto Process" cleanup (backlog cleanups #2)
   remains demoted -- no primary justification.
-- The "telemetry:* no-op intercepts" landmine (backlog
-  *BEAM-compat bugs (substantial substrate)*) is NOT the G1b
+- The "telemetry:* no-op intercepts" landmine is NOT the G1b
   blocker; demote back to its original substrate-cleanup tier.
 - The ETS owner-exit wire-up (this session) is one of the v0.3
-  post-mortem latent bugs cleared; the matching
-  `ResourceDropHook` wire-up + `port owner-EOL` should be the next
-  in line for the same treatment when they surface.
+  post-mortem latent bugs cleared; the matching `port owner-EOL`
+  is now in `close_owned_ports` (confirmed wired); the
+  `ResourceDropHook always None` (v0.3 post-mortem) is the
+  remaining one in this class.
+- New backlog *Known issues (latent)* entries: ETS dispatch trace
+  gap (fixed), pid_to_list/port_to_list missing (fixed),
+  trap-driver task abortion silent on listener close,
+  logger_server exits "normal" mid-boot (open), Inspect.Algebra
+  debug-stack workaround in tests.
 
 The other top cleanups (eliminate sync `block_on` in BIFs,
 event-queue dist→scheduler, sunset Rust-AC) remain valid
