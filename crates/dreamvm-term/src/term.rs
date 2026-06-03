@@ -739,6 +739,38 @@ impl Term {
         Term(Repr::Int(n))
     }
 
+    /// Construct a map `Term` from owned key-value pairs, sorted into
+    /// OTP map-key order.
+    ///
+    /// `Repr::Map(Vec<(Term, Term)>)` carries a sorted-key invariant:
+    /// every construction site must emit pairs in OTP map-key order so
+    /// `maps:get/2` / `is_map_key/2` / direct iteration observe BEAM-
+    /// faithful key resolution. Raw `Repr::Map(vec)` is constructable
+    /// anywhere; a single forgotten sort silently breaks lookups. This
+    /// constructor sorts the input and de-duplicates by key (later
+    /// value wins -- matching `maps:from_list/1`), making the
+    /// invariant a property of *every* map term that flows through it.
+    ///
+    /// OTP source: `lib/stdlib/src/maps.erl::from_list/1` returns the
+    /// last value for duplicate keys; the BEAM-internal sort uses
+    /// `cmp_term` (`utils.c::compare_terms`), which is what `Term: Ord`
+    /// implements.
+    #[inline]
+    pub fn map_from_pairs(mut pairs: Vec<(Term, Term)>) -> Term {
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        // De-duplicate by key, keeping the last occurrence's value
+        // (matches `maps:from_list/1` semantics: later overrides
+        // earlier).
+        let mut deduped: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            match deduped.last_mut() {
+                Some(last) if last.0 == k => last.1 = v,
+                _ => deduped.push((k, v)),
+            }
+        }
+        Term(Repr::Map(deduped))
+    }
+
     /// Construct a binary `Term` from owned bytes.
     ///
     /// Corresponds to BEAM's `BINARY_EXT`. DREAM's binary representation is
@@ -1561,6 +1593,45 @@ mod display_tests {
         // Keys: atom "b" > atom "a" in BEAM order; output should be sorted.
         let t = Term(Repr::Map(vec![(atom("b"), int(2)), (atom("a"), int(1))]));
         assert_eq!(display(&t), "#{a => 1,b => 2}");
+    }
+
+    #[test]
+    fn map_from_pairs_sorts_keys_into_otp_order() {
+        let t = Term::map_from_pairs(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
+        let Repr::Map(pairs) = t.into_repr() else {
+            panic!("expected Map");
+        };
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].0, atom("a"));
+        assert_eq!(pairs[1].0, atom("b"));
+    }
+
+    #[test]
+    fn map_from_pairs_dedups_duplicate_keys_last_wins() {
+        // `maps:from_list/1` rule: the last value for a duplicate key
+        // wins. This guards downstream BIFs (`maps:get/2`,
+        // `is_map_key/2`) against silent mis-lookups when a caller
+        // builds a map from a list with duplicate keys.
+        let t = Term::map_from_pairs(vec![
+            (atom("a"), int(1)),
+            (atom("a"), int(2)),
+            (atom("a"), int(3)),
+        ]);
+        let Repr::Map(pairs) = t.into_repr() else {
+            panic!("expected Map");
+        };
+        assert_eq!(pairs.len(), 1, "duplicate keys must collapse to one");
+        assert_eq!(pairs[0].0, atom("a"));
+        assert_eq!(pairs[0].1, int(3), "last value must win");
+    }
+
+    #[test]
+    fn map_from_pairs_handles_empty_input() {
+        let t = Term::map_from_pairs(vec![]);
+        let Repr::Map(pairs) = t.into_repr() else {
+            panic!("expected Map");
+        };
+        assert!(pairs.is_empty());
     }
 
     // --- binaries ---
