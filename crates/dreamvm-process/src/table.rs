@@ -734,6 +734,43 @@ impl ProcessTable {
         }
     }
 
+    /// External-delivery shape: enqueue `msg` into `target`'s mailbox,
+    /// flip status `Waiting -> Runnable` so the scheduler picks it up,
+    /// and queue `target` on [`Self::pending_wakeups`].
+    ///
+    /// This is the canonical contract for any path that delivers a
+    /// message from OUTSIDE the slot dispatch (inbound dist
+    /// `route_message`, `drain_pending_nodeups`, future timer fires, ...).
+    /// The signal-wakeup drain (`drain_table_signal_wakeups` in
+    /// `dreamvm-sched`) only wakes processes already in `Runnable` or
+    /// `Exiting`; in-slot paths flip Waiting -> Runnable before pushing
+    /// to `pending_wakeups`, and external paths must do the same or
+    /// the message rots in a mailbox the scheduler never re-examines.
+    ///
+    /// Returns the value of [`Self::send`]: `true` when delivered,
+    /// `false` when the target pid is dead/unknown.
+    ///
+    /// OTP analogue: `erts_queue_message` is what dist's
+    /// `erts_proc_lookup`/`erts_whereis_process` callers invoke;
+    /// internally it raises the receiver's
+    /// `ERTS_PROC_LOCKS_NEED_WRITE` bit so the scheduler sees the
+    /// wakeup obligation atomically. Splitting `send` from
+    /// "send + wake" lets in-slot paths build their own wakeup story
+    /// (`op_send`'s `ctx.wakeups`) while external paths use the
+    /// unified delivery shape.
+    pub fn deliver_external(&mut self, target: &ErlPid, msg: Term) -> bool {
+        if !self.send(target, msg) {
+            return false;
+        }
+        if let Some(proc) = self.processes.get_mut(target)
+            && proc.status == ProcessStatus::Waiting
+        {
+            proc.status = ProcessStatus::Runnable;
+        }
+        self.pending_wakeups.push(target.clone());
+        true
+    }
+
     // -----------------------------------------------------------------------
     // Link / Unlink
     // -----------------------------------------------------------------------

@@ -136,17 +136,15 @@ pub fn route_message(
             match etf_to_dream(&message, atom_table) {
                 Ok(dream_msg) => {
                     let target = to.clone();
-                    if table.send(&target, dream_msg) {
-                        // Wakeup: a process parked on `receive` must be
-                        // rescheduled when a message arrives.  Push the target
-                        // pid into `pending_wakeups`; the scheduler
-                        // drains this buffer after each slot and calls
-                        // `pool.wake` for any process that is still `Waiting`.
-                        //
-                        // OTP: `erts_proc_notify_new_msg` / `erts_queue_message`
-                        // sets the ERTS_PROC_LOCKS_NEED_WRITE bit which causes
-                        // the scheduler to re-examine the process.
-                        table.pending_wakeups.push(target.clone());
+                    // `deliver_external` enqueues, flips Waiting -> Runnable,
+                    // and queues the wakeup -- the shape every
+                    // outside-the-slot delivery path uses. Without the
+                    // status flip, the receiver's `receive` would never
+                    // re-schedule (the signal-wakeup drain only wakes
+                    // Runnable processes). OTP analogue: `erts_queue_message`
+                    // raises `ERTS_PROC_LOCKS_NEED_WRITE` so the scheduler
+                    // sees the wakeup atomically.
+                    if table.deliver_external(&target, dream_msg) {
                         RouteOutcome::Delivered { to: target }
                     } else {
                         // Dead pid: silently drop per BEAM semantics.
@@ -168,9 +166,7 @@ pub fn route_message(
         DistMessage::SendSender { to, message, .. } => match etf_to_dream(&message, atom_table) {
             Ok(dream_msg) => {
                 let target = to.clone();
-                if table.send(&target, dream_msg) {
-                    // Same wakeup rationale as SEND above.
-                    table.pending_wakeups.push(target.clone());
+                if table.deliver_external(&target, dream_msg) {
                     RouteOutcome::Delivered { to: target }
                 } else {
                     RouteOutcome::Dropped
@@ -213,8 +209,7 @@ pub fn route_message(
             };
             match etf_to_dream(&message, atom_table) {
                 Ok(dream_msg) => {
-                    if table.send(&target, dream_msg) {
-                        table.pending_wakeups.push(target.clone());
+                    if table.deliver_external(&target, dream_msg) {
                         RouteOutcome::Delivered { to: target }
                     } else {
                         RouteOutcome::Dropped
