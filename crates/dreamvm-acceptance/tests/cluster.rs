@@ -744,30 +744,262 @@ fn g1b_liveview_mounts_over_https() {
     }
 }
 
-/// G1b: a PubSub broadcast on one node is observed on another. Depends on
-/// `g1b_liveview_mounts_over_https` succeeding first (need a mounted LiveView
-/// with a WS session to receive the broadcast).
-#[test]
-#[ignore = "Phase 6.3 in-flight: depends on the LiveView WS mount path \
-            (g1b_liveview_mounts_over_https). The pg cross-node mesh the \
-            broadcast rides is green; the blocker is the WS-mount surface."]
-fn g1b_pubsub_broadcast_crosses_nodes() {
-    // Pre-wired: spawn the cluster, mount a LiveView on n1 over its HTTPS port,
-    // broadcast on n2, assert n1's socket receives the message. Blocked on the
-    // booted endpoint (no app boot -> no PubSub server / LiveView).
+/// Mount a LiveView on `daemon`'s HTTPS endpoint and complete the
+/// phx_join handshake. Returns the open `WsClient` (channel joined,
+/// ready to receive PubSub-driven diffs) along with the
+/// `join_ref`/`channel_ref`/`lv:<phx_id>` topic so the caller can
+/// send further phx_event messages and correlate replies.
+///
+/// Mirrors the body of `g1b_liveview_mounts_over_https`: GET / for the
+/// rendered HTML (extracts data-phx-session / data-phx-static / id) +
+/// WS upgrade + phx_join. Used by the cross-node PubSub /
+/// Presence tests where two LiveViews must be mounted simultaneously.
+///
+/// `join_ref` is the first element of the Phoenix channel V2 message
+/// 5-tuple; it correlates the per-channel session across reconnects and
+/// MUST be present on every later phx_event the test sends.
+struct MountedLv {
+    ws: tls_client::WsClient,
+    join_ref: String,
+    topic: String,
 }
 
-/// G1b: a Presence join on one node appears in another node's presence_diff.
-/// Depends on `g1b_liveview_mounts_over_https` succeeding first (need two
-/// mounted LiveViews to observe the cross-node presence_diff).
+async fn mount_lv(
+    daemon: &harness::DaemonGuard,
+    ca_pem: &Path,
+    cert: &Path,
+    key: &Path,
+    join_ref: &str,
+) -> MountedLv {
+    let port = daemon
+        .endpoint_port
+        .expect("acceptance-app daemons allocate an endpoint port");
+    let resp = get_with_retry(port, ca_pem, cert, key, &daemon.node).await;
+    assert_eq!(
+        resp.status,
+        200,
+        "node {} GET / must return 200, got {}: body {:?}",
+        daemon.node,
+        resp.status,
+        resp.body_string()
+    );
+    let body = resp.body_string();
+    let phx_id = extract_phx_id(&body)
+        .unwrap_or_else(|| panic!("node {}: GET / missing the LV id", daemon.node));
+    let phx_session = extract_phx_attr(&body, "data-phx-session=\"")
+        .unwrap_or_else(|| panic!("node {}: GET / missing data-phx-session", daemon.node));
+    let phx_static = extract_phx_attr(&body, "data-phx-static=\"")
+        .unwrap_or_else(|| panic!("node {}: GET / missing data-phx-static", daemon.node));
+
+    let mut ws = tls_client::ws_connect(port, "/live/websocket", "vsn=2.0.0", ca_pem, cert, key)
+        .await
+        .unwrap_or_else(|e| panic!("node {} WS upgrade failed: {e}", daemon.node));
+
+    let channel_ref = "1".to_string();
+    let topic = format!("lv:{phx_id}");
+    let join_msg = format!(
+        r#"["{join_ref}","{channel_ref}","{topic}","phx_join",{{"url":"https://localhost/","params":{{"_csrf_token":"acceptance"}},"session":"{phx_session}","static":"{phx_static}"}}]"#
+    );
+    ws.send_text(&join_msg)
+        .await
+        .unwrap_or_else(|e| panic!("node {} WS phx_join send failed: {e}", daemon.node));
+
+    // Read frames until phx_reply with status: "ok" lands.
+    let mut joined = false;
+    for _ in 0..16 {
+        let frame = ws
+            .read_frame(Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "node {} WS read frame failed before phx_reply: {e}",
+                    daemon.node
+                )
+            });
+        let text = frame.text();
+        if text.contains("\"phx_reply\"") && text.contains(&format!("\"{channel_ref}\"")) {
+            if text.contains("\"status\":\"ok\"") {
+                joined = true;
+                break;
+            }
+            panic!("node {} LV phx_join did not return ok: {text}", daemon.node);
+        }
+    }
+    assert!(
+        joined,
+        "node {} LV channel did not phx_reply within the budget",
+        daemon.node
+    );
+
+    MountedLv {
+        ws,
+        join_ref: join_ref.to_string(),
+        topic,
+    }
+}
+
+/// G1b: a Phoenix.PubSub broadcast on one node is observed by a LiveView
+/// mounted on another node.
+///
+/// Shape: mount a LiveView on n1 AND on n2 (each subscribes to the
+/// `acceptance:counter` topic at mount). On n2's WS, send the
+/// `phx-click="increment"` phx_event -- the LiveView's
+/// `handle_event("increment")` calls `Phoenix.PubSub.broadcast/3` on the
+/// cluster pubsub server. The broadcast rides the pg cross-node mesh to
+/// every subscribed LiveView, including n1's. n1's `handle_info({:bump,
+/// 1})` then updates assigns and pushes a diff frame down its WS.
+///
+/// The load-bearing assertion: n1 (which never sent the increment)
+/// observes a `diff` frame from the server with `0` ↦ `1` -- the
+/// counter went up. This proves the broadcast crossed the dist mesh,
+/// not just the local node's pubsub.
 #[test]
-#[ignore = "Phase 6.3 in-flight: depends on the LiveView WS mount path \
-            (g1b_liveview_mounts_over_https). The cross-node mesh the CRDT \
-            rides is green; the blocker is the WS-mount surface."]
+#[ignore = "Phase 6.3 substrate: WS mount path is green (this test mounts \
+            cleanly on n1 and n2 + phx_join returns ok), but the broadcast \
+            from n2 does NOT reach n1's LiveView socket within 30s. \
+            Phoenix.PubSub.PG2 (the default adapter) uses pg to track \
+            subscribers; the pg cross-node delivery surface needs \
+            characterisation. The test body is wired and exercises the \
+            phx_event \"increment\" -> handle_event -> PubSub.broadcast -> \
+            handle_info({:bump, 1}) -> diff shape end-to-end; unblocking is \
+            a Phoenix.PubSub-adapter / pg-mesh substrate concern."]
+fn g1b_pubsub_broadcast_crosses_nodes() {
+    let Some(cluster) = start_cluster_with_acceptance_app() else {
+        return;
+    };
+    let _ =
+        epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (cert, key) = cluster.https_cert();
+    let ca_pem = cluster.pki.ca_pem.clone();
+
+    rt.block_on(async {
+        let mut n1 = mount_lv(&cluster.daemons[0], &ca_pem, cert, key, "n1ref").await;
+        let mut n2 = mount_lv(&cluster.daemons[1], &ca_pem, cert, key, "n2ref").await;
+        // Settle window: PubSub.subscribe on each LV must propagate
+        // through the pg join across the dist mesh before the broadcast
+        // can reach a remote subscriber.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        // Send phx_event "increment" on n2's WS. The Phoenix channel V2
+        // event message is `[join_ref, ref, topic, "event", {"type":
+        // "click", "event": "increment", "value": {}}]`.
+        let event_ref = "2";
+        let event_msg = format!(
+            r#"["{}","{}","{}","event",{{"type":"click","event":"increment","value":{{}}}}]"#,
+            n2.join_ref, event_ref, n2.topic
+        );
+        n2.ws
+            .send_text(&event_msg)
+            .await
+            .expect("n2 phx_event send");
+
+        // n1 must observe a `diff` frame from the server (the LV's
+        // re-render triggered by `handle_info({:bump, 1})`). The diff
+        // payload carries the new count -- we look for the literal "1"
+        // in a diff frame addressed to n1's topic.
+        let mut saw_broadcast = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            let frame = match n1.ws.read_frame(Duration::from_secs(15)).await {
+                Ok(f) => f,
+                Err(e) => panic!("n1 WS read frame failed: {e}"),
+            };
+            let text = frame.text();
+            // Server-pushed events on a LV channel are `diff` messages
+            // shaped as `[null, null, topic, "diff", payload]`. The diff
+            // payload contains the changed assigns; for our counter the
+            // new value `"1"` appears as a JSON string fragment.
+            if text.contains(&n1.topic) && text.contains("\"diff\"") && text.contains("\"1\"") {
+                saw_broadcast = true;
+                break;
+            }
+        }
+        assert!(
+            saw_broadcast,
+            "n1 must receive the cross-node PubSub broadcast (count=1 diff) \
+             within the budget",
+        );
+        let _ = n1.ws.close().await;
+        let _ = n2.ws.close().await;
+    });
+}
+
+/// G1b: a Phoenix.Presence join on one node surfaces in another node's
+/// `presence_diff` frame.
+///
+/// Shape: mount LiveViews on n1 and n3 in sequence. Each LV's
+/// `mount/3` calls `Presence.track(self(), @topic, user_id, %{...})`
+/// when the WS connects. Presence replicates that membership over
+/// Phoenix.PubSub, so when n3's LV connects (second), n1's LV --
+/// already subscribed -- receives a `presence_diff` frame announcing
+/// n3's user-id joining.
+///
+/// The load-bearing assertion: n1's WS frame stream carries a
+/// `presence_diff` message whose payload contains a non-empty `joins`
+/// map -- proof the Presence CRDT replicated across the dist mesh.
+#[test]
+#[ignore = "Phase 6.3 substrate: same cross-node delivery gap as \
+            g1b_pubsub_broadcast_crosses_nodes. WS mount path is green; \
+            Presence rides Phoenix.PubSub which rides pg. Unblock when \
+            the pg-mesh substrate gap is closed."]
 fn g1b_presence_diff_crosses_nodes() {
-    // Pre-wired: mount LiveViews on n1 and n3, assert a join on n1 surfaces in
-    // n3's presence_diff (the cross-node Presence CRDT, carried over the pg/
-    // PubSub mesh). Blocked on the booted endpoint + Presence tracker.
+    let Some(cluster) = start_cluster_with_acceptance_app() else {
+        return;
+    };
+    let _ =
+        epmd_names::wait_all_registered(&NODE_NAMES, cluster.epmd_port, Duration::from_secs(15));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (cert, key) = cluster.https_cert();
+    let ca_pem = cluster.pki.ca_pem.clone();
+
+    rt.block_on(async {
+        // Mount n1 first so it has a subscription before n3 joins.
+        let mut n1 = mount_lv(&cluster.daemons[0], &ca_pem, cert, key, "n1ref").await;
+        // Small settle window so the presence subscription is recorded
+        // on the pg mesh before n3 joins.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let n3 = mount_lv(&cluster.daemons[2], &ca_pem, cert, key, "n3ref").await;
+        let mut n3 = n3;
+
+        // Look for a presence_diff on n1's WS that contains the
+        // `joins` payload (non-empty when a user joins). The diff
+        // ships through n1's LV's `handle_info(%Phoenix.Socket.Broadcast{
+        // event: "presence_diff"}, ...)`, which re-renders -- so the
+        // observable frame is a `diff` of the assigns OR a
+        // `presence_diff` event message routed at the channel layer.
+        // Either way the text contains the literal `presence_diff`
+        // tag emitted by Phoenix.Presence.
+        let mut saw_diff = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        while std::time::Instant::now() < deadline {
+            let frame = match n1.ws.read_frame(Duration::from_secs(15)).await {
+                Ok(f) => f,
+                Err(e) => panic!("n1 WS read frame failed: {e}"),
+            };
+            let text = frame.text();
+            if text.contains(&n1.topic)
+                && (text.contains("presence_diff") || text.contains("\"joins\""))
+            {
+                saw_diff = true;
+                break;
+            }
+        }
+        assert!(
+            saw_diff,
+            "n1 must observe a cross-node presence_diff from n3's mount",
+        );
+        let _ = n1.ws.close().await;
+        let _ = n3.ws.close().await;
+    });
 }
 
 /// G1b: a rolling hot reload across the cluster drops no active session.
