@@ -81,6 +81,28 @@ impl ClusterTokioClient<erly_erldist_tokio::DistConnection> {
         let rpc = Rpc::new(lc, false);
         Ok(Self::with_adapter(conn, rpc, peer_info))
     }
+
+    /// Flush the TCP write buffer, perform a half-close, then drop the
+    /// connection.
+    ///
+    /// Drains any outbound messages queued in the `Rpc` state machine
+    /// before calling [`erly_erldist_tokio::DistConnection::close`], which
+    /// flushes the socket write buffer and issues a TCP half-close. Errors
+    /// from `DistConnection::close` are ignored; the connection is going away
+    /// regardless.
+    ///
+    /// Use this instead of [`close`] when you want to guarantee that all
+    /// pending dist-protocol writes (including auto-replies from the drive
+    /// loop) land on the wire before the OS-level close.
+    ///
+    /// [`close`]: ClusterTokioClient::close
+    pub async fn close_graceful(self) {
+        let mut inner = self.inner.into_inner();
+        while let Some(msg) = inner.rpc.take_outbound() {
+            let _ = inner.adapter.send(msg).await;
+        }
+        let _ = inner.adapter.close().await;
+    }
 }
 
 impl<A: AsyncAdapter + Send + 'static> ClusterTokioClient<A>
@@ -108,8 +130,25 @@ where
         &self.peer_info
     }
 
-    /// Graceful shutdown. Equivalent to dropping the client.
-    pub async fn close(self) {}
+    /// Drain pending outbound messages and shut down the adapter.
+    ///
+    /// Extracts the adapter from the mutex and drops it. Any outbound messages
+    /// queued in the `Rpc` state machine (e.g. `MONITOR_P_EXIT` auto-replies
+    /// that the drive loop enqueued but did not yet send) are drained and
+    /// sent best-effort before the adapter is dropped; send errors on close
+    /// are silently ignored since the connection is going away regardless.
+    ///
+    /// For the concrete [`erly_erldist_tokio::DistConnection`] adapter, the
+    /// adapter's own `Drop` impl performs a synchronous OS-level close. A
+    /// `close_graceful()` that flushes the TCP write buffer and performs a
+    /// half-close is available on `ClusterTokioClient<DistConnection>`.
+    pub async fn close(self) {
+        let mut inner = self.inner.into_inner();
+        while let Some(msg) = inner.rpc.take_outbound() {
+            let _ = inner.adapter.send(msg).await;
+        }
+        // Drop `inner` here -- adapter.drop() closes the underlying transport.
+    }
 
     /// Override the default per-call timeout.
     ///
