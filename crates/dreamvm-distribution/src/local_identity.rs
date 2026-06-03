@@ -86,26 +86,35 @@ impl LocalNodeIdentity {
     /// Resolve every locally-minted pid/port/ref in `term` to the registered
     /// node + creation, returning the rewritten term.
     ///
-    /// A term whose node atom is the boot sentinel `nonode@nohost` is local
-    /// (that is the only node `PidGenerator` ever stamps; a peer pid always
-    /// carries the peer's real node), so it is rewritten. Any term already
-    /// carrying a concrete node -- a peer's pid being relayed, say -- is left
-    /// untouched. Walks tuples, lists, and maps so a local pid nested in the
-    /// message payload (not just the top-level `From`) is resolved too,
-    /// matching OTP, where `erts_this_node` resolution happens per-term during
-    /// the recursive `enc_term` walk.
+    /// A term whose node atom matches the local node (either the boot
+    /// sentinel `nonode@nohost` -- non-distributed VM, or
+    /// `Scheduler::with_node`-not-used -- OR the configured live name)
+    /// is local and gets its creation stamped from `self.creation`. Any
+    /// term already carrying a foreign node atom -- a peer's pid being
+    /// relayed -- is left untouched. Walks tuples, lists, and maps so a
+    /// local pid nested in the message payload (not just the top-level
+    /// `From`) is resolved too, matching OTP, where `erts_this_node`
+    /// resolution happens per-term during the recursive `enc_term` walk.
+    ///
+    /// Live-identity note (this session): `Scheduler::with_node` mints
+    /// every pid with the live node atom (not the sentinel). The
+    /// resolve check uses `is_local` which compares against the
+    /// LocalNodeIdentity's own `self.node`; so a live-identity pid AND
+    /// a sentinel-identity pid both rewrite correctly. Without the
+    /// `self.node` arm of the check, locally-minted pids on a
+    /// distributed daemon would go out the wire with `creation = 0`
+    /// instead of the EPMD-assigned live creation -- a real
+    /// BEAM-compat regression latent since the live-identity work
+    /// landed.
     pub fn resolve(&self, term: EtfTerm) -> EtfTerm {
         match term {
-            EtfTerm::Pid(p) if is_local_node(p.node()) => EtfTerm::Pid(ErlPid::new(
-                self.node.clone(),
-                p.id(),
-                p.serial(),
-                self.creation,
-            )),
-            EtfTerm::Port(p) if is_local_node(p.node()) => {
+            EtfTerm::Pid(p) if self.needs_creation_stamp(p.node(), p.creation()) => EtfTerm::Pid(
+                ErlPid::new(self.node.clone(), p.id(), p.serial(), self.creation),
+            ),
+            EtfTerm::Port(p) if self.needs_creation_stamp(p.node(), p.creation()) => {
                 EtfTerm::Port(ErlPort::new(self.node.clone(), p.id(), self.creation))
             }
-            EtfTerm::Reference(r) if is_local_node(r.node()) => {
+            EtfTerm::Reference(r) if self.needs_creation_stamp(r.node(), r.creation()) => {
                 // `Ref::new` only errors on an out-of-range id-word count; the
                 // input `r` already satisfies it, so reusing its `ids()`
                 // preserves the exact word count (load-bearing for OTP
@@ -155,22 +164,49 @@ impl LocalNodeIdentity {
     /// creation, a non-local one (should not occur for a `From`) is returned
     /// unchanged.
     pub fn resolve_pid(&self, pid: ErlPid) -> ErlPid {
-        if is_local_node(pid.node()) {
+        if self.needs_creation_stamp(pid.node(), pid.creation()) {
             ErlPid::new(self.node.clone(), pid.id(), pid.serial(), self.creation)
         } else {
             pid
         }
     }
+
+    /// True iff `node` / `creation` shape says "this term was minted locally
+    /// by `PidGenerator` and has not yet had its creation stamped." Two
+    /// flavours qualify:
+    ///
+    /// - **Legacy sentinel** -- node atom is `nonode@nohost` (pre-
+    ///   `Scheduler::with_node` daemon, non-distributed VM, or any caller
+    ///   of `Scheduler::new` without a node name). Creation is `0` by
+    ///   construction.
+    /// - **Live identity** -- node atom matches `self.node` AND creation is
+    ///   `0`. After `Scheduler::with_node` plumbing landed, `PidGenerator`
+    ///   stamps the live node atom but still emits `creation = 0`; the
+    ///   encoder substitutes the EPMD-assigned creation here.
+    ///
+    /// A pid whose node matches `self.node` AND whose creation is already
+    /// non-zero is NOT rewritten -- it was already stamped (e.g. constructed
+    /// by hand in a test, or rewritten by an earlier encode pass). Without
+    /// the creation guard, hand-constructed test pids would silently lose
+    /// their author's intended creation to the live one.
+    fn needs_creation_stamp(&self, node: &Atom, creation: u32) -> bool {
+        if is_local_node(node) {
+            return true;
+        }
+        creation == 0 && node == &self.node
+    }
 }
 
-/// The boot sentinel node atom DREAM's `PidGenerator` stamps onto every
-/// locally-minted pid/port/ref before the node registers with EPMD.
+/// The boot sentinel node atom that DREAM's `PidGenerator` stamps on a
+/// non-distributed VM (or any caller of `Scheduler::new` without a node name).
 ///
-/// This is the single discriminator for "local term" at encode time: a peer pid
-/// always carries the peer's real node name, never `nonode@nohost`, so a term
-/// bearing it is unambiguously local. OTP's `erl_node_tables.c` initialises
-/// `erts_this_node` to `am_Noname` (`nonode@nohost`) / creation `0` for a node
-/// with no distribution -- the same sentinel.
+/// Combined with the `node == self.node` arm in
+/// [`LocalNodeIdentity::is_local`], both shapes of local pid round-trip
+/// correctly through the encode-time rewrite: legacy sentinel pids (single-
+/// node / dist-less) AND `Scheduler::with_node`-stamped live-identity pids.
+/// OTP's `erl_node_tables.c` initialises `erts_this_node` to `am_Noname`
+/// (`nonode@nohost`) / creation `0` for a node with no distribution -- the
+/// same sentinel.
 ///
 /// LATENT FOOTGUN (per-node pid generation): this matches *only* the
 /// `nonode@nohost` sentinel. `dreamvm-process::ProcessTable::with_pid_gen` ("for
@@ -222,6 +258,35 @@ mod tests {
         let peer = ErlPid::new("peer@host".parse().unwrap(), 3, 1, 9);
         let resolved = identity().resolve_pid(peer.clone());
         assert_eq!(resolved, peer);
+    }
+
+    #[test]
+    fn resolves_live_identity_pid_with_zero_creation() {
+        // `Scheduler::with_node` mints pids with the live node atom AND
+        // creation 0; the resolve must rewrite creation to the EPMD-assigned
+        // value. Without the `self.node` arm in `needs_creation_stamp`, this
+        // slips through to the wire with creation 0 -- a peer keys replies
+        // on (node, creation), so a wrong creation makes the pid effectively
+        // unaddressable.
+        let live_pid = ErlPid::new("dream@host".parse().unwrap(), 11, 2, 0);
+        let resolved = identity().resolve_pid(live_pid);
+        assert_eq!(resolved.node().as_str(), "dream@host");
+        assert_eq!(resolved.creation(), 42);
+        assert_eq!(resolved.id(), 11);
+        assert_eq!(resolved.serial(), 2);
+    }
+
+    #[test]
+    fn leaves_live_identity_pid_with_nonzero_creation_alone() {
+        // A pid with the live node atom but a non-zero creation was either
+        // hand-constructed (a test fixture) or already rewritten by an
+        // earlier encode pass. The creation guard prevents the rewrite from
+        // clobbering the author's value -- pg cross-node convergence tests
+        // (and any future BEAM-compat test that builds pids by hand) depend
+        // on this.
+        let already_stamped = ErlPid::new("dream@host".parse().unwrap(), 11, 2, 7);
+        let resolved = identity().resolve_pid(already_stamped.clone());
+        assert_eq!(resolved, already_stamped);
     }
 
     #[test]
