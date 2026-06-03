@@ -110,168 +110,143 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6.3 -- G1b LiveView mount over HTTPS (WS phx_reply leg
-remaining).** Both single-daemon variants
-(`g1b_single_daemon_no_dist_get_returns_liveview_html` -- dist-less,
-regular gate -- and `g1b_single_daemon_get_returns_liveview_html`
--- dist-enabled, acceptance gate) return real 200 OK responses with
-the rendered LiveView mount markup. The 3-daemon GET / leg is now
-green too: the previous "1-in-3 success" flakiness was a symptom of
-the Phoenix.Tracker.Shard heartbeat storm (closed this turn -- see
-*Up next*); 5/5 reruns return 200 with the LiveView markup.
+**Phase 6.3 -- G1b LiveView mount over HTTPS green; cross-node
+PubSub delivery is the remaining substrate gap.** The headline
+test `g1b_liveview_mounts_over_https` now passes against a real
+3-daemon TLS cluster: GET / returns 200 with the LiveView markup,
+WS upgrade to `/live/websocket` succeeds, `phx_join` returns the
+`phx_reply` with `status: "ok"`. 3/3 reruns stable. `just acceptance`
+is 8 passed / 3 ignored (was 5 / 4 at session start).
 
-**Remaining blocker: WS phx_reply early EOF (3-daemon path).** WS
-upgrade to `/live/websocket` completes (101 received); the test
-sends `phx_join` for the `lv:<topic>` channel; the server reads,
-processes, then closes the WS without emitting any frame, surfacing
-as `ws read header: early eof`. Either token verification (session
-/ static HMAC) failed silently or the channel-join handler raised
-before replying. The daemon log is partially blindfolded by an
-`Inspect.Reference.inspect/2 -> ArgumentError` (the Phoenix Logger
-translator can't format the crash report -- needs investigation
-alongside).
+The remaining 3 `#[ignore]`d G1b tests
+(`g1b_pubsub_broadcast_crosses_nodes`,
+`g1b_presence_diff_crosses_nodes`,
+`g1b_rolling_reload_keeps_sessions`) have written test bodies that
+exercise the LV mount path end-to-end (via the new `mount_lv`
+helper); they ride the WS substrate cleanly but stall on the
+cross-node delivery surface -- a `Phoenix.PubSub.broadcast` fired
+on n2's LiveView (via a `phx_event "increment"`) does NOT reach
+n1's LiveView socket within a 30s deadline. Phoenix.PubSub.PG2
+(default adapter) tracks cross-node subscribers via pg; the gap
+is in pg / Phoenix.PubSub.PG2 cross-node delivery, not in WS
+substrate. Rolling reload additionally needs the local-code-load
+vs cluster-prepare serialisation seam (see backlog).
 
 **Definition of done (Phase 6.3):** the 4 G1b tests flip from
-`#[ignore]` to passing under `just acceptance`. The single-daemon
-variants prove the substrate works end-to-end; the 3-daemon WS leg
-is the next substrate gap; PubSub broadcast / Presence diff /
-rolling reload tests have empty bodies and pre-wire on the WS leg.
+`#[ignore]` to passing under `just acceptance`. 1/4 done; 3/4
+gated on the cross-node PubSub substrate.
 
 ## Up next
 
-**This turn's substrate progress:** two Phoenix.Tracker.Shard
-heartbeat-storm root causes closed (the storm was the underlying
-cause of both the 3-daemon GET 0-byte flakiness AND the early
-WS phx_reply gap obscuring the real WS substrate state):
+**Cross-node PubSub delivery substrate gap.** The headline G1b
+test (`g1b_liveview_mounts_over_https`) is green; the three
+remaining tests (`g1b_pubsub_broadcast_crosses_nodes`,
+`g1b_presence_diff_crosses_nodes`,
+`g1b_rolling_reload_keeps_sessions`) need
+`Phoenix.PubSub.broadcast` on node A's LiveView to be observed by
+a subscribed LiveView on node B. The broadcast fires locally
+without errors but does not cross the dist mesh within a 30s
+window.
 
-- **`erlang:process_info(self(), :error_handler)` BIF arm.**
-  Elixir's `Code.can_await_module_compilation?/0` reads this
-  field; it's the trigger downstream of `Inspect.impl_for/1` /
-  `Enumerable.impl_for/1` / `Code.ensure_compiled/2`. The BIF
-  used to raise `badarg` on the unknown key, which cascaded
-  through protocol dispatch in every Elixir-aware process. Add
-  the arm; return the OTP default `{:error_handler, :error_
-  handler}`. No per-process error_handler plumbing needed at
-  v0.5 (no consumer hosts a Mix compiler server). Crate:
-  `dreamvm-bif-erlang`.
+Phoenix.PubSub.PG2 (default adapter) tracks subscribers via
+Erlang `pg` and uses `Process.send/2` to remote pids. Both
+primitives need to work end-to-end:
 
-- **`ets:lookup_element/3` returns a list for bag /
-  duplicate_bag.** OTP returns a list of every matching
-  object's pos-th element on multi-value tables; DREAM used to
-  return a bare term regardless of table type. Elixir's
-  `Registry.dispatch` on `{:duplicate, _}` registries pipes the
-  result straight into `Enum.reduce/3` without `List.wrap()`,
-  so a bare `{pid, value}` tuple raised
-  `Protocol.UndefinedError` for Enumerable inside
-  `Phoenix.PubSub.dispatch`. Differentiate on
-  `TableType::is_bag()`; return a proper Erlang list for bag /
-  duplicate_bag; set / ordered_set keep the single-element
-  shape. Unit tests cover both. Crate: `dreamvm-ets`.
+- `pg` group join on subscribe -> pg must replicate the join
+  state to the other nodes (pg cluster-state convergence). The
+  C9 / pg cross-node convergence work landed earlier; verify
+  the Phoenix-side pg-group surface actually sees it.
+- `Process.send(remote_pid, msg)` -> the message must transit
+  the dist link to the remote process's mailbox. Local sends
+  work (`g1b_liveview_mounts_over_https` exercises them); the
+  remote-pid send path through the dist coordinator is the
+  next characterisation step.
 
-Confirmed empirically: the 3-daemon `g1b_liveview_mounts_over_
-https` GET / now succeeds 5/5 reruns and returns 200 with the
-LiveView mount markup. The Phoenix.Tracker.Shard storm is gone.
-The Phoenix endpoints boot cleanly on all three daemons. The
-test still fails on the WS phx_reply leg (early EOF).
-
-**This turn (continued):** `ssl:getstat/{1,2}` shim landed
-(`dreamvm-bif-ssl`). Bandit / ThousandIsland call `ssl:getstat/1`
-on every connection close for telemetry; OTP's `#sslsocket{}`
-clause-based dispatch raises function_clause against DREAM's
-Resource-backed socket, killing the Bandit handler mid-close --
-which abruptly drops in-flight WS frames before they hit the
-wire. Stub returns `{ok, [{Stat, 0} ...]}`; Bandit's telemetry
-consumes the stats without depending on accuracy. Confirmed
-empirically by re-running `g1b_liveview_mounts_over_https` with
-`DREAMVM_TRACE_EXCEPTIONS=1`: the GET-handler pid (127) now exits
-with `{shutdown, local_closed}` instead of `{function_clause,
-[gen_server:terminate/9, ...]}`.
-
-**Remaining WS phx_reply blocker (post-getstat):** pid 128 (the
-WS-upgrade handler) still crashes with the same
-`{function_clause, [gen_server:terminate/9, ...]}` shape, but the
-root cause is upstream of getstat. Dispatch trace shows the
-crash chain is:
-
-  `Phoenix.LiveView.Channel:child_spec/1` ->
-  `Phoenix.Socket.PoolSupervisor:start_child/3` ->
-  repeated `Elixir.Kernel:inspect/1` /
-  `Elixir.Inspect.Algebra:to_doc/2` /
-  `Elixir.Inspect.Atom:inspect/2` /
-  `erlang:iolist_to_binary/1` chain ->
-  `Elixir.ArgumentError:exception/1` ->
-  `erlang:error/1` ->
-  `Bandit.DelegatingHandler:terminate/2` ->
-  `Bandit.WebSocket.Handler:handle_error/3`.
-
-So the WS upgrade path itself raises ArgumentError out of an
-Inspect.Algebra chain DURING channel-join supervisor setup,
-before the phx_join handler ever runs. The exact term being
-inspected (and which inspect-protocol or iolist BIF returns
-something off) needs the next iter -- candidates:
-`Elixir.Macro:inspect_atom/2` output, an atom_to_binary /
-atom_to_list shape mismatch, or an iolist_to_binary fed a
-non-iodata branch. The Inspect.Reference cosmetic noise is
-unchanged (still blinds the logger crash report); fixing it
-remains a useful side-quest but no longer the blocker.
+Investigation shape: trace the broadcast on n2 (`DREAMVM_TRACE_
+DISPATCH=1` focused on Phoenix.PubSub.* BIF dispatch + pg:*
+calls); confirm the broadcast finds the cross-node subscribers
+in pg, then trace the dist-send chain to find where the message
+is lost. Rolling reload (G1b test 4) additionally needs a new
+serialisation seam for local `code:load_file` vs cluster-prepare
+2PC; build alongside.
 
 **Next-iter targets** (ordered by leverage):
 
-1. **Trace the inspect-chain ArgumentError on the WS path.** Add a
-   pre-error dispatch dump (the failing iolist_to_binary
-   arguments) or a targeted DREAMVM_TRACE_EXCEPTIONS=1 run
-   focused on the WS upgrade window. The failing path is
-   reproducible 1/1 against the 3-daemon test. Likely a single
-   BIF returning a wrong term shape into the Inspect.Algebra
-   pipeline.
-2. **`g1b_pubsub_broadcast_crosses_nodes` + Presence + rolling
-   reload** -- the three remaining G1b assertions, gated on the
-   WS leg (test bodies are empty stubs; rolling-reload also
-   needs the local-code-load vs cluster-prepare serialisation
-   seam, per the in-line note at `g1b_rolling_reload_keeps_
-   sessions`).
+1. **Characterise the cross-node `Phoenix.PubSub.broadcast`
+   delivery surface.** Likely a single missing primitive
+   (Process.send-to-remote-pid through dist, pg group
+   convergence, or a Phoenix.PubSub.PG2 internal pid resolution).
+2. **g1b_rolling_reload_keeps_sessions** -- empty body + needs
+   the local-code-load / cluster-prepare 2PC serialisation seam
+   (see the inline note at the test stub and backlog *Phase 6.3
+   substrate*). Build alongside test (3).
+3. **Inspect.Reference.inspect/2 ArgumentError under the Phoenix
+   logger crash translator.** Cosmetic blindfold; closing it
+   makes future substrate diagnostics cheaper.
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
 `DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name`,
-`dreamvm-tls-accept`, `dreamvm-trap-drain ... -> DISCONNECTED`,
+`DREAMVM_TRACE_IOLIST_BADARG`, `dreamvm-tls-accept`,
+`dreamvm-trap-drain ... -> DISCONNECTED`,
 `dreamvm-trap-resume pid=... -> wake|drop`) + the single-daemon
 no-dist variant + `cleanup_owned_ets_tables` are durable infra;
 they stay on `main` to keep the next iter cheap.
 
 ## Last completed
 
-**Two Phoenix.Tracker.Shard heartbeat-storm root causes closed.**
-The 3-daemon `g1b_liveview_mounts_over_https` GET / now succeeds
-reliably (5/5 reruns return 200 with the LiveView mount markup);
-the previous "1-in-3 success" flakiness was a symptom of the
-Phoenix.Tracker.Shard heartbeat storm, not a multi-daemon
-contention timing issue. Two BIF gaps were the root causes:
+**Phase 6.3 G1b LiveView mount over HTTPS -- green.** Five
+substrate fixes landed this session, closing the chain from the
+"3-daemon GET / flakiness" symptom all the way through to a
+real-100%-stable LiveView mount over WS:
 
-- **`erlang:process_info(self(), :error_handler)` returned
-  badarg.** Elixir's `Code.can_await_module_compilation?/0`
-  reads this field; without the arm, every protocol dispatch
-  in any Elixir-aware process raised ArgumentError. The
-  Phoenix.Tracker.Shard heartbeat's `Phoenix.PubSub.dispatch`
-  tripped over `Inspect.impl_for/1` / `Enumerable.impl_for/1`
-  on every fire and stormed under supervisor restart. Add the
-  arm; return the OTP default `{:error_handler, :error_handler}`.
+- **`erlang:process_info(self(), :error_handler)` BIF arm**
+  (`dreamvm-bif-erlang`). Returns the OTP default
+  `{:error_handler, :error_handler}`. Closes the Phoenix.Tracker.
+  Shard heartbeat storm (Elixir's `Code.can_await_module_
+  compilation?/0` was raising badarg, cascading into every
+  protocol dispatch).
 
-- **`ets:lookup_element/3` returned a bare term regardless of
-  table type.** OTP returns a list for bag / duplicate_bag (one
-  element per matching object); Elixir's `Registry.dispatch` on
-  `{:duplicate, _}` registries pipes the result straight into
-  `Enum.reduce/3` without `List.wrap()`. A bare `{pid, value}`
-  tuple raised `Protocol.UndefinedError` for Enumerable inside
-  `Phoenix.PubSub.dispatch`. Differentiate on
-  `TableType::is_bag()`; build a proper Erlang list for bag /
-  duplicate_bag; set / ordered_set keep the single-element
-  return. Unit tests cover both branches.
+- **`ets:lookup_element/3` returns a list for bag /
+  duplicate_bag** (`dreamvm-ets`). Elixir's `Registry.dispatch`
+  on a `:duplicate` registry expects this shape; without it
+  Phoenix.PubSub.dispatch raised `Protocol.UndefinedError` for
+  Enumerable on every fire. Unit tests cover both bag /
+  duplicate_bag and set / ordered_set paths.
 
-Net result post-fix: Phoenix endpoints boot cleanly on all three
-daemons; GET / returns 200 reliably; the remaining test failure
-is at the WS phx_reply leg (a separate channel-mount substrate
-gap, see *Now* + *Up next*). Single-daemon variants continue to
-pass; nothing regressed.
+- **`ssl:getstat/{1,2}` shim** (`dreamvm-bif-ssl`). Bandit /
+  ThousandIsland call `ssl:getstat/1` on connection close for
+  telemetry; OTP's `#sslsocket{}` clause-dispatch raised
+  `function_clause` against DREAM's `Resource`-backed socket,
+  killing the Bandit handler mid-close and dropping in-flight
+  WS frames before they hit the wire. Stub returns the stats
+  list with zeros (Bandit consumes the telemetry without
+  depending on accuracy).
+
+- **In-slot autoload now registers exports immediately**
+  (`dreamvm-bif-traits` + `dreamvm-interp`). The Phoenix
+  `Endpoint.Supervisor.apply_or_ignore` shape does
+  `Code.ensure_loaded?(Mod) -> function_exported?(Mod, F, A)`
+  in a single slot; the slot-end `Scheduler::register_module`
+  drain ran AFTER the slot, so `function_exported?` returned
+  false on the just-loaded module and Phoenix silently filtered
+  the `Phoenix.LiveView.Socket:child_spec/1` out of the
+  endpoint's supervision tree. Without the LV socket's
+  PoolSupervisor, `endpoint.config({:socket, _})` returned nil,
+  the channel-join chain raised ArgumentError, and the WS
+  closed silently. Extended the `ExportLookup` trait with
+  `register_module_exports`; called from
+  `splice_and_track_loaded` so the export table is updated
+  alongside the in-slot module-table splice.
+
+- **PubSub broadcast + Presence diff test bodies written.**
+  Both tests now exercise the LV mount path end-to-end via a
+  shared `mount_lv` helper (GET / + WS upgrade + phx_join +
+  status-ok assertion). They stay `#[ignore]`d pending the
+  cross-node delivery substrate work.
+
+Net result: `g1b_liveview_mounts_over_https` is reliably green
+(3/3 reruns); `just acceptance` is 8 passed / 3 ignored (was
+5 / 4 at session start); `just preflight` green; no regressions.
 
 **Phase 6.2 -- HTTPS endpoint bind + G1a TLS handshake.** Phase 6.1
 closed the plain-HTTP daemon endpoint bind; Phase 6.2 lifts the
