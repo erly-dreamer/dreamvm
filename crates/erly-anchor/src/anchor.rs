@@ -428,6 +428,10 @@ fn drive_install_pending<A: Adapter>(
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
+            // Cancel the pending entry before returning -- without it the
+            // entry would sit in the Rpc state machine indefinitely (caller
+            // can no longer cancel after the PendingId drops out of scope).
+            rpc.cancel(pending_id);
             return Err(AnchorError::OrphanedInstall {
                 last_known_state: OrphanState::Unknown,
             });
@@ -481,6 +485,9 @@ fn drive_install_pending<A: Adapter>(
                     });
                 }
                 if Instant::now() >= deadline {
+                    // Cancel before returning -- see comment at top-of-loop
+                    // deadline check for rationale.
+                    rpc.cancel(pending_id);
                     return Err(AnchorError::OrphanedInstall {
                         last_known_state: OrphanState::Unknown,
                     });
