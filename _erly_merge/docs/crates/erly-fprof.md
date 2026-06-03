@@ -382,7 +382,36 @@ impl FprofAnalysis {
     /// Iterate over all pseudo-function entries.
     pub fn iter_pseudo(&self) -> impl Iterator<Item = (&&'static str, &MfaTiming)>;
     /// Compute the global per-MFA analysis from a decoded event stream.
-    pub fn compute(events: &[FprofEvent]) -> Self;
+    /// Returns `Err(FprofAnalysisError::InconsistentTrace)` when the
+    /// event stream contains a stack transition that cannot arise in a
+    /// well-formed fprof trace (mirrors the `{inconsistent_trace_data,
+    /// ...}` throw in OTP's `fprof:trace_handler/4`, `fprof.erl:2345-2547`).
+    pub fn compute(events: &[FprofEvent]) -> Result<Self, FprofAnalysisError>;
+}
+
+/// Errors returned by [`FprofAnalysis::compute`].
+///
+/// The analysis state machine mirrors OTP's `fprof:trace_handler/4`
+/// (`fprof.erl:2345-2547`).  OTP throws
+/// `{inconsistent_trace_data, Module, Line, Context}` for trace
+/// shapes that cannot arise in a well-formed fprof trace file;
+/// this enum maps those sites to a typed Rust error.
+pub enum FprofAnalysisError {
+    /// The trace stream contains an event whose stack state is
+    /// inconsistent with what OTP's `fprof` state machine allows.
+    ///
+    /// Typical cause: a non-fprof trace file fed to this parser,
+    /// or a `Call` / `ReturnTo` / `In` / `GcEnd` event that
+    /// arrives while the per-pid stack is in an unexpected state
+    /// (suspended, garbage-collecting, or a non-suspend top on a
+    /// scheduling `in` event).
+    InconsistentTrace {
+        pid: erly_symbols::Pid,
+        /// Short description of which OTP check was violated.
+        context: &'static str,
+        /// Display name of the stack-top entry that was unexpected.
+        stack_top: String,
+    },
 }
 ```
 

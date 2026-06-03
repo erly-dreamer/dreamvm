@@ -251,8 +251,17 @@ pub enum Timestamp {
 pub enum TraceEventKind {
     // -- send group --
 
-    /// `{trace, Pid, send, Msg, To}`.
-    Send { message: erly_etf::Term, to: SendTarget },
+    /// `{trace, Pid, send, Msg, To}` or the 6-element form
+    /// `{trace, Pid, send, Msg, To, PamResult}` emitted when a
+    /// `send`-flag match spec is active (`erlang:trace_pattern(send,
+    /// MatchSpec, [])` enables it; OTP `erl_trace.c:3252-3278`).
+    Send {
+        message: erly_etf::Term,
+        to: SendTarget,
+        /// PAM match-spec result; `None` for the standard 5-element
+        /// form, `Some(term)` for the 6-element form.
+        pam_result: Option<erly_etf::Term>,
+    },
     /// `{trace, Pid, send_to_non_existing_process, Msg, To}`.
     SendToNonExistingProcess { message: erly_etf::Term, to: SendTarget },
 
@@ -461,6 +470,11 @@ pub enum SendTarget {
     /// `{Name, Node}` shape: a registered name on a remote
     /// node. Node is parsed via `erly_symbols::NodeName`.
     RegisteredOnNode { name: erly_symbols::Atom, node: erly_symbols::NodeName },
+    /// A process alias (OTP 24+). `erlang:alias/0` returns a
+    /// reference; sending to a reference delivers to the alias
+    /// target. Spec: `erlang:alias/0 -> Alias :: reference()`
+    /// (`erlang.erl:2129`).
+    Alias(erly_symbols::Ref),
 }
 
 /// What the running-port ran. Either a driver-callback atom for
@@ -558,7 +572,7 @@ pub enum SeqEndpoint {
 /// so it covers both the framing layer (`StreamItem<Frame<'_>>`)
 /// and the event layer (`StreamItem<TraceEvent>`); re-exported by
 /// `erly-fprof` for `StreamItem<FprofEvent>`.
-pub enum StreamItem<E> {
+pub enum StreamItem<E, Err = TraceError> {
     /// A successfully decoded event.
     Event(E),
 
