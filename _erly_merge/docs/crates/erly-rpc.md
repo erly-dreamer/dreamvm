@@ -357,9 +357,10 @@ on which constructor was used.
   (single-threaded `&mut self` access); a reply that has already
   been observed via `on_event` and queued as `Ready` is what
   cancel returns as `Ready(_)`; a reply that arrives *after*
-  cancel hits the `Cancelled` tombstone arm and is dropped.
-  There is no race window because there is no concurrent
-  observer.
+  cancel finds the pending entry already removed (the indices
+  were cleaned at cancel time) and is silently dropped at the
+  index-miss arm. There is no race window because there is no
+  concurrent observer.
 - `pub fn Rpc::on_event(&mut self, event: &DistEvent) -> Option<PendingId>`
   -- inspects an inbound event from `Connection::feed_bytes`
   and matches against pending calls. Five event shapes are
@@ -416,12 +417,17 @@ on which constructor was used.
   observed (the entry is removed on read); `Unknown` if the id
   was never registered or has already been polled to completion.
 - `pub fn Rpc::on_disconnect(&mut self) -> Vec<PendingId>`
-  -- drains all pending entries (both `Awaiting` and `Ready`
-  variants), clears the alias index, and returns the drained
-  `PendingId`s in ascending order. Called by the adapter when
-  the underlying connection closes (nodedown). Consumers iterate
-  the returned ids and clean up application-side state; polling
-  a drained id returns `Status::Unknown`.
+  -- drains all in-flight awaiting entries (`Awaiting`,
+  `ServerCallAwaiting`, `AwaitingSpawn`, `AwaitingExecute`),
+  clears the alias and spawn indices, and returns the drained
+  `PendingId`s in ascending order. `Ready` entries are
+  preserved -- a reply that arrived before the disconnect
+  remains pollable, mirroring OTP `gen:call`'s
+  reply-wins-over-DOWN precedence (see `gen.erl:181-194`).
+  Called by the adapter when the underlying connection closes
+  (nodedown). Consumers iterate the returned ids and clean up
+  application-side state; polling a drained id returns
+  `Status::Unknown`.
 - `pub fn Rpc::with_self_pid(local: LocalCaller, spawn_negotiated: bool, self_pid: Pid) -> Rpc`
   -- the Node-bound constructor. Binds the state machine to a
   caller-supplied `self_pid` (a real local pid from the Node's
@@ -549,7 +555,6 @@ enum PendingEntry {
     AwaitingSpawn { request_id: Reference, result_ref: Reference },
     AwaitingExecute { request_id: Reference, result_ref: Reference, worker: Pid },
     Ready { reply: Term },
-    Cancelled,                // tombstone; later replies dropped silently
 }
 
 pub struct PendingId(u64);
@@ -577,11 +582,12 @@ matched `ErpcReply`. `SpawnReply::Error` short-circuits
 straight to `Ready` with the failure term (no worker exists;
 the peer rejected the spawn). A
 `noconnection` exit reason from the monitor arm surfaces
-as `ErpcReply::Down(noconnection)`. `Cancelled` is a
-tombstone: the alias / spawn indices still resolve to the
-entry so the inbound reply can be recognised and dropped
-silently, preserving the sans-io posture (no out-of-band
-wire action).
+as `ErpcReply::Down(noconnection)`. Cancellation removes the
+pending entry and its alias / spawn / monitor index entries
+in one pass, so a reply that arrives after `cancel` finds
+nothing to match and is silently dropped at the index-miss
+arm of `on_event` -- no tombstone state, no out-of-band wire
+action, no per-cancel memory residue.
 
 The `self_pid` is synthesised at `Rpc::new` time and reused for
 every call. OTP's rex does not monitor the caller pid (the
@@ -788,10 +794,16 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
     Reason, Stack}`) tuple whose `result_ref` matches the
     entry's stored `result_ref`; resolves to `Ready` with the
     typed `ErpcReply`.
-  - `cancel`: marks a pending as `Cancelled`, returns its
-    prior status, drops later inbound replies for that id.
-  - `on_disconnect`: drains all pending ids, empties state,
-    returns ids in ascending order.
+  - `cancel`: removes the pending entry and its alias / spawn
+    / monitor index entries, returns the prior status. Later
+    inbound replies for that id find nothing to match and are
+    silently dropped at the index-miss arm.
+  - `on_disconnect`: drains all in-flight awaiting entries
+    (`Awaiting`, `ServerCallAwaiting`, `AwaitingSpawn`,
+    `AwaitingExecute`), clears both indices, returns the drained
+    ids in ascending order. `Ready` entries are preserved -- a
+    reply that arrived before the disconnect remains pollable,
+    mirroring OTP `gen:call`'s reply-wins-over-DOWN precedence.
 - Captured byte-stream fixtures committed under
   `crates/erly-rpc/tests/fixtures/`: entries in
   `rpc_oracle.toml` covering four `rpc:call` shapes (atom-

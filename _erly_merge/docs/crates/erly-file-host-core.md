@@ -172,6 +172,29 @@ substrate's own error; filesystem failures are mapped from `std::io::Error`
 onto OTP's posix atom set (reusing `erly-file::PosixError`) and encoded into
 the `{error, Posix}` reply, never stringified.
 
+### Lower seam: `pub mod fs_ops` and `pub mod posix`
+
+The host's filesystem-operation core is exposed as two public modules so a
+BYO-substrate consumer can use the file-host semantics without instantiating
+`FileHost`:
+
+- `pub mod fs_ops` -- the OTP-faithful `prim_file` operations as standalone
+  functions over `&Path`: `read_file`, `read_file_info`, `read_link_info`,
+  `read_link`, `list_dir`, `write_file`, `make_dir`, `del_dir`, `delete`,
+  `rename`, `make_symlink`, `make_link`. Each returns `Result<T,
+  PosixError>` mapped from `std::io::Error` via the same table the host
+  uses internally. Consumers like DREAM's host runtime call these directly
+  rather than driving the gen_server request loop; the consumer enforces
+  its own sandbox (path-resolution against `FileRoot` lives in the host).
+- `pub mod posix` -- the `std::io::Error` -> OTP posix-atom mapping
+  (`io_error_to_posix`) exposed for consumers building their own file-style
+  surfaces (e.g. an analyser that wants posix-atom errors without hosting a
+  file_server).
+
+The two modules are intentional API surface; their evolution follows the
+same pre-1.0 rename-freely posture as the rest of the crate. See the
+`code-host-core` `code_ops` module for the sibling pattern.
+
 ## Out of scope
 
 ### Deferred (with engineering reason)

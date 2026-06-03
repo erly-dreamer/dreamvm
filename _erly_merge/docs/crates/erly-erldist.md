@@ -921,9 +921,14 @@ Events emerging from `Connection::feed_bytes`:
   so `drive_pending`-style loops surface it as `Status::Unknown`
   without per-consumer bridging.
 
-`NodeDownReason` is a public `Copy` enum mirroring `net_kernel`'s
+`NodeDownReason` is a public `Clone` enum mirroring `net_kernel`'s
 `nodedown_reason` (post-handshake subset); it is distinct from
-the handshake-phase `CloseReason`.
+the handshake-phase `CloseReason`. `Copy` was dropped when
+`SendNetTickFailed` was widened to carry
+`source: Arc<dyn Error + Send + Sync + 'static>` at event-
+emission time, so consumers downcasting the typed transport
+error do not need a second poll. Variant-level `PartialEq` / `Eq`
+/ `Hash` are derived where the payload allows.
 
 ### `Adapter` / `AdapterWaker` / `AsyncAdapter` traits
 

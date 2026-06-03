@@ -1,6 +1,6 @@
 # erly-erldist-tokio
 
-Status: anticipated (Wave 2 of the concurrency buildout)
+Status: in progress (Wave 2 of the concurrency buildout)
 Release: v0.1
 Layer: 5
 Peer-OTP: tracks `erly-erldist`'s pinned range

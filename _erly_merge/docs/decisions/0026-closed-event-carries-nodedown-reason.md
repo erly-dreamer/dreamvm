@@ -48,8 +48,14 @@ taxonomy -- the project's standing "model OTP faithfully" bar.
 
 `DistEvent::Closed` becomes `Closed { reason: NodeDownReason }`.
 `NodeDownReason` (new, in `erly-erldist` next to `DistEvent`) is
-a plain `Copy` enum whose variants mirror OTP's post-handshake
-`nodedown_reason` set:
+a `Clone` enum whose variants mirror OTP's post-handshake
+`nodedown_reason` set. (This ADR originally said `Copy`; a later
+widening of `SendNetTickFailed` to carry
+`source: Arc<dyn Error + Send + Sync + 'static>` -- the typed
+transport cause threaded through `signal_closed_or_err` so the
+event itself carries the cause, no follow-up Err poll required --
+made `Copy` impossible. The amendment is recorded here; the
+type stays `Clone` post-widening.):
 
 - `ConnectionClosed` -- peer EOF, transport reset, a
   write-buffer-flush failure, or a post-handshake decode failure
