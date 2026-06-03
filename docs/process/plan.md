@@ -192,73 +192,95 @@ proves the substrate; the cluster path is the next-iter target.
 
 ## Up next
 
-**The substrate gap is NOT the trap drain.** This session re-ran the
-empirical loop with the new `DREAMVM_TRACE_TRAPS=1` instrumentation
-(`dreamvm-trap-arm` / `dreamvm-trap-future` / `dreamvm-trap-drain`),
-plus an `op_raise` debug_assert fix that unblocked the in-process
-probe in debug builds, plus a daemon batching change
-(`SLOT_BATCH=4096` + `tokio::task::block_in_place` + restored
-`sleep(1ms)` active-yield over the prior `yield_now`).
+**The substrate gap is NOT the trap drain. It is also NOT dist.**
+Two rounds of re-diagnosis this session disproved both prior
+hypotheses. Drain works (proven by `dreamvm-trap-drain owner=... -> ok`
+firing). A new no-dist single-daemon variant
+(`g1b_single_daemon_no_dist_get_returns_liveview_html`) configures a
+daemon with no node name, no [dist] section, no EPMD register, no
+TLS dist listener, no net_kernel/net_sup processes -- and the GET
+still hangs. Dist is not the cause.
 
-Concrete trace finding under `DREAMVM_TRACE_TRAPS=1` against the
-single-daemon variant:
+**Concrete sequence under `DREAMVM_TRACE_TRAPS=1` against the
+dist-less single-daemon variant (release binary, std::thread
+scheduler drive):**
 
+1. Boot completes: 5 acceptors armed
+   (`dreamvm-trap-arm owner=Pid(...id: 119|122|125|128|116...)`).
+2. Test client opens TCP at +317us, TLS handshake completes at
+   +2.2ms (verified end-to-end with a client-side `Instant` print
+   in the harness, then removed).
+3. Daemon: `dreamvm-tls-accept tcp ok peer=...` +
+   `dreamvm-tls-accept tls ok peer=...` for pid 119.
+4. `dreamvm-trap-future owner=Pid(...id: 119...) send_ok=true`.
+5. `dreamvm-trap-drain owner=Pid(...id: 119...) -> ok` -- drain
+   correctly resumes pid 119 with `{ok, Resource(sslsocket)}`.
+6. Pid 119 dispatches `Elixir.ThousandIsland.Telemetry:stop_span/2`
+   then `telemetry:execute/3` (no-op intercept) -- the implicit
+   close of the inner accept span. Then disappears from the
+   dispatch trace.
+
+**Per the ThousandIsland source** (1.4.3, fetched into
+`acceptance/phoenix_app/deps/thousand_island`), the acceptor body
+the trace is inside is:
+
+```elixir
+with {:ok, socket} <- server_config.transport_module.accept(listener_socket),
+     :ok <- ThousandIsland.Connection.start(connection_sup_pid, socket, ...)
+do
+  accept(...)  # tail-recurse for the next connection
+end
 ```
-dreamvm-trap-arm   owner=Pid(...id: 119...)   (acceptor)
-dreamvm-trap-future owner=Pid(...id: 119...) send_ok=true  (driver completes)
-dreamvm-trap-drain pending=5
-dreamvm-trap-drain owner=Pid(...id: 119...) -> ok          (drain DOES pick up)
-```
 
-The drain DOES see the trap result. The prior session's
-"drain never observes the value" conclusion was wrong. What actually
-hangs the request:
+`Connection.start/5` synchronously calls
+`DynamicSupervisor.start_child(connection_sup_pid, child_spec)` (a
+`gen_server.call`), then `:ssl.controlling_process(raw_socket,
+handler_pid)`, then
+`send(handler_pid, {:thousand_island_ready, ...})`. **The acceptor
+disappearing without dispatching any of these matches a synchronous
+`gen_server.call` that DREAM's process registry / spawn / monitor
+surface answers differently than C BEAM, silently parking the
+call.**
 
-1. Pid 119 (Bandit acceptor) does `ssl:transport_accept/1`, traps,
-   resumes with the TLS socket -- correct end-to-end.
-2. Pid 119 then dispatches `Elixir.ThousandIsland.Telemetry:stop_span/2`
-   -> `telemetry:execute/3` (a no-op intercept per backlog).
-3. **No further dispatches for pid 119.** It does NOT call `ssl:recv`
-   to read the request bytes; no further `dreamvm-trap-arm` lines.
-4. Concurrent: pid 3 (`logger_server:terminate/2`) calls
-   `erlang:raise/3` twice during boot -- logger appears to be
-   terminating while the system is still serving requests.
-5. Pid 117 hits `maps:fold/3` with an internal `erlang:throw/1`
-   (the controlled-throw fold-exit pattern); after that, no further
-   user-code dispatches occur for any pid. The system is hung with
-   4 acceptors parked on a future `accept` and no process holding
-   the request socket.
+Note: an earlier trace iteration showed the same pid 119 going to
+`Telemetry.stop_span` and the `accept`-error-branch close-span
+because the test harness's `tcp_connectable` probe (now removed
+from the bisection harness) was killing the acceptor with an
+`UnexpectedEof` TLS error. That diagnosis was wrong; the underlying
+substrate gap is what's described here.
 
-**Next-iter targets** for the daemon-vs-probe divergence:
+**Next-iter targets** (ordered by leverage):
 
-1. **Map the in-process probe's pid-119-equivalent dispatch trace
-   against the daemon's.** Both run the same Bandit acceptor code;
-   the probe (release) returns 200 OK with rendered HTML, the daemon
-   does not. The first divergence in their `DREAMVM_TRACE_DISPATCH`
-   streams names the substrate-relevant op or BIF.
-2. **`telemetry:execute/3` no-op intercept side effects.** Phoenix's
-   acceptor calls `telemetry:execute/3` for `[:thousand_island,
-   :connection, :start | :stop]` events. The no-op returns `ok`
-   without running attached handlers. Some handler may be expected
-   to perform the spawn-connection-process step; without it the
-   acceptor never hands the socket off. Validate by re-enabling the
-   apply_fun trap+resume substrate (the substantial-substrate
-   backlog item) and dropping the telemetry intercept.
-3. **`logger_server:terminate/2` during boot.** The trace shows
-   logger terminating while dist starts up. Trace what initiates
-   the termination (exit signal? supervisor restart? unhandled
-   message?). The in-process probe does NOT show this; whatever
-   triggers it is specific to the daemon's
-   dist-listen/EPMD-register path.
-4. **Map pid 117's `maps:fold + throw` to source.** The trace cuts
-   off after this throw; if it's an uncaught exception in a critical
-   process its supervisor may be restart-rate-limited and shut down,
-   wedging the tree. The dispatch trace + the `dreamvm-autoload-error`
-   stream should localize.
+1. **Diff the working in-process probe vs the broken dist-less
+   daemon `DREAMVM_TRACE_DISPATCH` streams at the moment of
+   divergence.** Both run the same `ThousandIsland.Acceptor` code.
+   The probe (release) reaches `Connection.start` and serves the
+   GET (verified by `phase6_3_liveview_mount.rs` returning 200 OK);
+   the daemon stops at the boundary. The first instruction the
+   daemon does NOT also dispatch in the probe is the substrate
+   seam to fix. The trace already labels lines by `pid=...` so the
+   acceptor's post-accept dispatch is cheap to grep out.
+2. **Instrument `gen.beam` `gen:call/4`** directly: emit a
+   `dreamvm-gen-call M:F/A target=...` line on entry to `gen:call/4`
+   (or a higher-level wrap) and exit. If pid 119's last activity is
+   a `gen:call` whose reply never arrives, that names the parked
+   call. `Process.whereis(ConnectionSupervisor)` returning `nil`
+   would make `DynamicSupervisor.start_child` raise `:noproc`,
+   which would surface in trace; if it parks instead, the named
+   process is alive but not consuming its mailbox.
+3. **Manually exercise the dist-less daemon with curl.** Bypasses
+   the harness PKI + rustls plumbing entirely; the substrate seam
+   is observable without the test infra in the picture. Attempted
+   this session; the `sys.config` HTTPS block needs more attention
+   to wire correctly without the harness's `write_sys_config`
+   helper.
 
-The trap-substrate diagnostics that landed this session
-(`DREAMVM_TRACE_TRAPS`) are durable instrumentation -- they stay
-on `main` to make the next iter cheap.
+The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
+`dreamvm-tls-accept`) + the dist-less single-daemon variant +
+`drive_scheduler_until_signal` are durable infra; they stay on
+`main` to keep the next iter cheap. The
+`g1b_single_daemon_no_dist_get_returns_liveview_html` test is the
+focused empirical-loop probe for the substrate gap.
 
 When the daemon GET returns 200, drop the `#[ignore]` from both
 `g1b_single_daemon_get_returns_liveview_html` and
@@ -269,24 +291,46 @@ When the daemon GET returns 200, drop the `#[ignore]` from both
 
 ## Last completed
 
-**Phase 6.3 substrate-gap re-diagnosis (in-flight).** Re-ran the
-empirical loop with new trap-substrate instrumentation
-(`DREAMVM_TRACE_TRAPS=1`) on `dreamvm-resources/async_bif` +
-`dreamvm-bif-inet/trap`. The drain DOES pick up trap results -- the
-prior session's "drain never observes" conclusion was incorrect.
-The real divergence is downstream: pid 119 accepts the TLS
-connection successfully but does NOT call `ssl:recv` afterwards
-(stops dispatching after `telemetry:execute/3`); `logger_server:
-terminate/2` runs mid-boot; pid 117 throws in `maps:fold/3` and
-the system hangs with all 4 acceptors parked on future accepts.
-Also landed: `op_raise` no longer panics in debug builds on
-non-class X[0] (it now silently coerces to `error`, matching OTP's
-`erts_sanitize_freason`) -- the in-process probe `phase6_3_
-liveview_mount.rs` now returns 200 OK end-to-end in release.
-Daemon `SLOT_BATCH` 64 -> 4096 + `block_in_place` wrapper around
-each batch lifts the per-batch throughput ceiling. The four G1b
-tests stay `#[ignore]`d; *Up next* names the four next-iter
-targets the new diagnostic stream points at.
+**Phase 6.3 substrate-gap re-diagnosis (in-flight).** Two rounds of
+diagnostic work this session; the second round inverted findings
+from the first. End state of the session:
+
+- The trap drain works (`dreamvm-trap-drain owner=... -> ok`
+  proven for pid 119 end to end).
+- Dist is NOT the cause (a new dist-less single-daemon variant,
+  `g1b_single_daemon_no_dist_get_returns_liveview_html`, hits the
+  same hang).
+- The actual gap is between the acceptor's resume from
+  `ssl:transport_accept/1` and the synchronous `gen_server.call`
+  chain `Connection.start` issues
+  (`DynamicSupervisor.start_child` -> `:ssl.controlling_process/2`
+  -> `send/2`). Pid 119 disappears from the trace at that boundary.
+- The harness's `tcp_connectable` pre-flight probe permanently
+  removed ThousandIsland acceptors (their `:transient` restart +
+  `{:error, :closed}` normal-exit branch) -- removed it from the
+  single-daemon GET tests so the pool isn't drained out from under
+  the test.
+- The dist-less daemon `run_node` no-node-name path now drives the
+  scheduler on a dedicated `std::thread::spawn` thread (mirroring
+  the working in-process probe), `drive_scheduler_until_signal`.
+  Previously it just parked on `wait_for_shutdown()` with the
+  scheduler never advanced.
+- `op_raise` no longer panics in debug builds on non-class X[0]
+  (it now silently coerces to `error`, matching OTP's
+  `erts_sanitize_freason`); the in-process probe
+  `phase6_3_liveview_mount.rs` now returns 200 OK in release.
+- New durable instrumentation: `DREAMVM_TRACE_TRAPS=1` emits
+  `dreamvm-trap-{arm,future,drain,retain}` on the trap substrate
+  and `dreamvm-tls-accept` on TLS handshake completion. The
+  daemon's batch driver was rewritten with `block_in_place` +
+  larger batches; the dist-enabled path retains `tokio::task::
+  block_in_place` over the batches (no longer relevant for the
+  no-dist path which uses the std::thread split).
+
+The four G1b tests stay `#[ignore]`d; the new
+`g1b_single_daemon_no_dist_*` variant is **not** `#[ignore]`d but
+fails -- it is the focused empirical-loop probe for the substrate
+gap; *Up next* names the next-iter targets.
 
 **Phase 6.2 -- HTTPS endpoint bind + G1a TLS handshake.** Phase 6.1
 closed the plain-HTTP daemon endpoint bind; Phase 6.2 lifts the
