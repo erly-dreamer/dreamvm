@@ -471,7 +471,7 @@ mod tests {
             tick_interval: Duration::from_millis(1),
             max_pending_events: 64,
             fan_out_wait_connecting: false,
-            jitter_rng: None,
+            jitter_seed: None,
         };
         let mut pool = Pool::with_connector(config, move |_node| {
             queue_c

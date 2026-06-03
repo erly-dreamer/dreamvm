@@ -147,7 +147,7 @@ fn two_peers_lifecycle_and_fan_out() {
         tick_interval: SHORT_TICK,
         max_pending_events: 512,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool = Pool::with_connector(config, connector);
 
@@ -248,7 +248,7 @@ fn peer_down_and_reconnect_events() {
         tick_interval: SHORT_TICK,
         max_pending_events: 512,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool = Pool::with_connector(config, connector);
 

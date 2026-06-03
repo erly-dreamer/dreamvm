@@ -42,7 +42,7 @@ fn make_pool(adapters: Vec<Result<MockAdapter, ConnectError>>) -> Pool<MockAdapt
         tick_interval: Duration::from_millis(10),
         max_pending_events: 64,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut q: VecDeque<Result<MockAdapter, ConnectError>> = adapters.into_iter().collect();
     Pool::with_connector(config, move |_node| {
@@ -225,7 +225,7 @@ fn fan_out_connecting_peer_is_skipped() {
         tick_interval: Duration::from_millis(10),
         max_pending_events: 64,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let n_up_clone = n_up.clone();
     let mut pool = Pool::with_connector(config, move |node| {
@@ -368,7 +368,7 @@ fn whereis_anywhere_no_peers_all_skipped() {
         tick_interval: Duration::from_millis(10),
         max_pending_events: 64,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| {
         Err(ConnectError::Underlying("refused".to_owned()))
@@ -414,7 +414,7 @@ fn partition_view_no_peers_all_skipped() {
         tick_interval: Duration::from_millis(10),
         max_pending_events: 64,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| {
         Err(ConnectError::Underlying("refused".to_owned()))

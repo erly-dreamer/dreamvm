@@ -164,7 +164,11 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
     async fn step_inbound(&mut self, poll_result: Result<Vec<DistEvent>, A::Error>) -> StepOutcome {
         let events = match poll_result {
             Ok(evs) => evs,
-            Err(e) => return StepOutcome::Closed(PeerDownReason::AdapterError(e.to_string())),
+            Err(e) => {
+                return StepOutcome::Closed(PeerDownReason::AdapterError {
+                    source: Arc::new(e),
+                });
+            }
         };
 
         let mut closed_reason: Option<PeerDownReason> = None;
@@ -187,7 +191,9 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
                 break;
             };
             if let Err(e) = self.adapter.send(msg).await {
-                return StepOutcome::Closed(PeerDownReason::AdapterError(e.to_string()));
+                return StepOutcome::Closed(PeerDownReason::AdapterError {
+                    source: Arc::new(e),
+                });
             }
             sent += 1;
         }

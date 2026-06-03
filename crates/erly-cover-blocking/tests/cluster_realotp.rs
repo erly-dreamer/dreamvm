@@ -213,7 +213,7 @@ fn make_pool(
         tick_interval: SHORT_TICK,
         max_pending_events: 512,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     // Verify liveness before the pool declares a peer `Up`. A completed dist
     // handshake does NOT mean the connection will be serviced: a same-name

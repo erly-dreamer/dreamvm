@@ -1089,7 +1089,6 @@ name = "erly-dist-pool-types"
 version = "0.0.0"
 dependencies = [
  "erly-symbols",
- "rand 0.9.4",
  "thiserror",
 ]
 

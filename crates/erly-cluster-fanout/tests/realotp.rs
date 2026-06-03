@@ -264,7 +264,7 @@ fn process_count_three_nodes() {
         tick_interval: SHORT_TICK,
         max_pending_events: 512,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool = Pool::with_connector(config, connector);
     pool.add_peer(peer1.clone());
@@ -367,7 +367,7 @@ fn one_node_down_mid_survey() {
         tick_interval: SHORT_TICK,
         max_pending_events: 512,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool = Pool::with_connector(config, connector);
     pool.add_peer(peer1.clone());
@@ -481,7 +481,7 @@ fn whereis_anywhere_finds_well_known_name() {
         tick_interval: SHORT_TICK,
         max_pending_events: 512,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool = Pool::with_connector(config, connector);
     pool.add_peer(peer1.clone());
@@ -586,7 +586,7 @@ fn partition_view_detects_isolated_peers() {
         tick_interval: SHORT_TICK,
         max_pending_events: 512,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool = Pool::with_connector(config, connector);
     pool.add_peer(peer1.clone());
@@ -699,7 +699,7 @@ fn health_fingerprints_three_nodes() {
         tick_interval: SHORT_TICK,
         max_pending_events: 512,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool = Pool::with_connector(config, connector);
     pool.add_peer(peer1.clone());

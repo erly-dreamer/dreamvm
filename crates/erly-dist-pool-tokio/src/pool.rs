@@ -23,7 +23,7 @@ use erly_symbols::NodeName;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use rand::Rng as _;
+use rand::{Rng as _, SeedableRng as _};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::actor::{ActorRequest, PeerActor, make_with_peer_request};
@@ -1183,8 +1183,8 @@ fn on_connect_failure_inner<A>(
     let error_str = error.to_string();
 
     let jitter_rand = {
-        let mut inner_g = inner.lock().unwrap();
-        sample_jitter_rand(&mut inner_g.config.jitter_rng)
+        let inner_g = inner.lock().unwrap();
+        sample_jitter_rand(inner_g.config.jitter_seed)
     };
 
     let next_state = compute_next_state(reconnect, attempt, error_str.clone(), now, jitter_rand);
@@ -1300,8 +1300,8 @@ fn on_peer_exit_inner<A>(
     let reason_str = reason.to_string();
 
     let jitter_rand = {
-        let mut inner_g = inner.lock().unwrap();
-        sample_jitter_rand(&mut inner_g.config.jitter_rng)
+        let inner_g = inner.lock().unwrap();
+        sample_jitter_rand(inner_g.config.jitter_seed)
     };
 
     let retry_after = {
@@ -1618,9 +1618,12 @@ fn compute_next_state(
     }
 }
 
-fn sample_jitter_rand(rng: &mut Option<Box<dyn rand::RngCore + Send>>) -> f32 {
-    match rng {
-        Some(r) => rand::Rng::random::<f32>(r.as_mut()),
+fn sample_jitter_rand(seed: Option<u64>) -> f32 {
+    match seed {
+        Some(s) => {
+            let mut rng = rand::rngs::SmallRng::seed_from_u64(s);
+            rng.random()
+        }
         None => rand::rng().random(),
     }
 }

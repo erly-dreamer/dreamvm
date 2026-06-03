@@ -11,5 +11,4 @@ description = "Shared sans-io types for the erly dist-pool tier (blocking and to
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols" }
-rand = { workspace = true }
 thiserror = { workspace = true }

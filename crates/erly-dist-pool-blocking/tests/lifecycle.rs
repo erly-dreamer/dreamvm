@@ -46,7 +46,7 @@ fn pool_from_queue(queue: ConnectorQueue, policy: ReconnectPolicy) -> Pool<MockA
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     Pool::with_connector(config, move |_node| {
         q2.borrow_mut()
@@ -260,7 +260,7 @@ fn peer_down_before_reconnect_attempt() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
 
     use std::cell::RefCell;
@@ -372,7 +372,7 @@ fn fan_out_four_bucket_partitioning() {
         tick_interval: SHORT,
         max_pending_events: 256,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |node| {
         results2
@@ -503,7 +503,7 @@ fn fan_out_failure_isolation() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| Ok(healthy_adapter()));
 
@@ -674,7 +674,7 @@ fn peer_down_reason_adapter_error_classifies() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
 
     let mut pool: Pool<ErrOnPollAdapter> = Pool::with_connector(config, move |_| {
@@ -717,7 +717,7 @@ fn peer_down_reason_closed() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| {
         let mut v = a2.borrow_mut();
@@ -762,7 +762,7 @@ fn peer_down_reason_net_tick_timeout_maps_to_not_responding() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| {
         a2.borrow_mut()
@@ -802,7 +802,7 @@ fn peer_down_reason_send_net_tick_failed_maps_to_send_net_tick_failed() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| {
         a2.borrow_mut()
@@ -836,7 +836,7 @@ fn get_or_connect_unknown_peer_errors() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
 
@@ -858,7 +858,7 @@ fn get_or_connect_up_peer_returns_immediately() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
     let n = node("target@127.0.0.1");
@@ -971,7 +971,7 @@ fn healthy_count_tracks_up_peers() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
     assert_eq!(pool.healthy_count(), 0);
@@ -994,7 +994,7 @@ fn poll_events_drains_queue() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
     pool.add_peer(node("target@127.0.0.1"));
@@ -1035,7 +1035,7 @@ fn fan_out_wait_connecting_includes_newly_up_peer() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: true,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
     let n = node("target@127.0.0.1");
@@ -1081,7 +1081,7 @@ fn fan_out_no_wait_connecting_peer_skipped() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
     let n = node("target@127.0.0.1");
@@ -1147,7 +1147,7 @@ fn failing_probe_routes_through_reconnect_not_up() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
 
     // Connector always succeeds; the probe fails the first connection and
@@ -1217,7 +1217,7 @@ fn silent_peer_torn_down_by_failing_probe() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
 
     // Probe passes at connect (call 1), fails on every periodic probe after.
@@ -1251,7 +1251,7 @@ fn silent_peer_torn_down_by_failing_probe() {
         _ => None,
     });
     assert!(
-        matches!(down, Some(PeerDownReason::LivenessProbeFailed(_))),
+        matches!(down, Some(PeerDownReason::LivenessProbeFailed { .. })),
         "expected PeerDown(LivenessProbeFailed), got events {events:?}"
     );
     assert!(
@@ -1273,7 +1273,7 @@ fn silent_peer_kept_up_by_passing_probe() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
 
     let calls = Rc::new(RefCell::new(0u32));
@@ -1319,7 +1319,7 @@ fn ticking_peer_never_periodically_probed() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
 
     let calls = Rc::new(RefCell::new(0u32));
@@ -1371,7 +1371,7 @@ fn probe_does_not_fire_before_interval_elapses() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
 
     let calls = Rc::new(RefCell::new(0u32));
@@ -1415,7 +1415,7 @@ fn interval_without_probe_is_noop() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()))
         .with_liveness_probe_interval(Duration::from_millis(5));
@@ -1439,7 +1439,7 @@ fn no_probe_marks_up_directly() {
         tick_interval: SHORT,
         max_pending_events: 128,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
     let n = node("target@127.0.0.1");
@@ -1467,7 +1467,7 @@ fn events_dropped_marker_emitted_on_queue_overflow() {
         tick_interval: SHORT,
         max_pending_events: 2,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
 
@@ -1503,7 +1503,7 @@ fn events_dropped_marker_resets_after_drain() {
         tick_interval: SHORT,
         max_pending_events: 1,
         fan_out_wait_connecting: false,
-        jitter_rng: None,
+        jitter_seed: None,
     };
     let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
 
@@ -1520,4 +1520,117 @@ fn events_dropped_marker_resets_after_drain() {
             .any(|e| matches!(e, PoolEvent::EventsDropped { .. })),
         "expected no EventsDropped marker on the second drain, got: {second:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// remove_peer PeerDown emission (F-0003 / F-0014)
+// ---------------------------------------------------------------------------
+
+/// `remove_peer` on an `Up` peer must emit `PeerDown { reason: Disconnect }`.
+///
+/// OTP's `net_kernel` signals `nodedown_reason => disconnect` for locally-
+/// initiated teardowns (`do_disconnect/3` -> `exit(Ctrlr, disconnect)`).
+/// Consumers maintaining a peer-state mirror must see this event to keep
+/// their state consistent; the peer must not simply vanish from `peers()`.
+#[test]
+fn remove_up_peer_emits_peer_down_disconnect() {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+    pool.tick(SHORT); // -> Up
+
+    // Drain the PeerUp event so we start with a clean slate.
+    let _ = pool.poll_events();
+
+    pool.remove_peer(&n);
+
+    let events = pool.poll_events();
+    let peer_down = events
+        .iter()
+        .find(|e| matches!(e, PoolEvent::PeerDown { .. }));
+    assert!(
+        peer_down.is_some(),
+        "remove_peer on an Up peer must emit PeerDown; got: {events:?}"
+    );
+    if let Some(PoolEvent::PeerDown {
+        reason, node: dn, ..
+    }) = peer_down
+    {
+        assert_eq!(dn, &n, "PeerDown must name the removed peer");
+        assert!(
+            matches!(reason, PeerDownReason::Disconnect),
+            "remove_peer must emit Disconnect reason, got: {reason:?}"
+        );
+    }
+    // The peer is gone from the pool.
+    assert_eq!(pool.peer_count(), 0);
+}
+
+/// `remove_peer` on a non-`Up` peer (e.g. `Connecting`) must NOT emit
+/// `PeerDown`: the peer was not connected, so there is no OTP nodedown to
+/// mirror.
+#[test]
+fn remove_connecting_peer_emits_no_peer_down() {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    // Connector that never succeeds so the peer stays Connecting.
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| {
+        Err(ConnectError::Underlying(String::from("never")))
+    });
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+    // Do NOT tick: peer stays Connecting.
+
+    pool.remove_peer(&n);
+
+    let events = pool.poll_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PoolEvent::PeerDown { .. })),
+        "remove_peer on a non-Up peer must not emit PeerDown; got: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// peer_count (F-0007)
+// ---------------------------------------------------------------------------
+
+/// `peer_count` returns the number of registered peers regardless of state.
+#[test]
+fn peer_count_tracks_registered_peers() {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
+    assert_eq!(pool.peer_count(), 0, "empty pool");
+
+    pool.add_peer(node("a@127.0.0.1"));
+    pool.add_peer(node("b@127.0.0.1"));
+    assert_eq!(pool.peer_count(), 2, "after add_peer x2");
+
+    pool.tick(SHORT); // bring both Up
+    assert_eq!(pool.peer_count(), 2, "peer_count after tick");
+
+    pool.remove_peer(&node("a@127.0.0.1"));
+    assert_eq!(pool.peer_count(), 1, "after remove_peer");
+
+    pool.remove_peer(&node("a@127.0.0.1")); // idempotent
+    assert_eq!(pool.peer_count(), 1, "idempotent remove_peer");
 }

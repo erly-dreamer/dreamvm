@@ -1,11 +1,12 @@
 //! Core pool implementation.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use erly_erldist::{Adapter, DistEvent, NodeDownReason};
 use erly_symbols::NodeName;
-use rand::Rng as _;
+use rand::{Rng as _, SeedableRng as _};
 
 use crate::error::{ConnectError, PoolError};
 use crate::types::{
@@ -272,11 +273,27 @@ impl<A: Adapter> Pool<A> {
     /// Remove a peer from the pool.
     ///
     /// The connection (if any) is dropped immediately. No further reconnects
-    /// are attempted for this peer. Idempotent.
+    /// are attempted for this peer. Emits a `PoolEvent::PeerDown { reason:
+    /// Disconnect }` event when the peer was in the `Up` state at removal
+    /// time, mirroring OTP's `nodedown_reason => disconnect` for
+    /// locally-initiated teardowns (`net_kernel.erl` `do_disconnect/3`).
+    /// Idempotent: a second call for a name that is not registered is a no-op.
     pub fn remove_peer(&mut self, node: &NodeName) {
-        if self.peers.remove(node).is_some() {
+        if let Some(entry) = self.peers.remove(node) {
             self.peer_order.retain(|n| n != node);
+            if matches!(entry.state, InternalState::Up { .. }) {
+                self.push_event(PoolEvent::PeerDown {
+                    node: node.clone(),
+                    reason: PeerDownReason::Disconnect,
+                    at: Instant::now(),
+                });
+            }
         }
+    }
+
+    /// Total number of peers registered with the pool (all states).
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
     }
 
     // -----------------------------------------------------------------------
@@ -508,7 +525,7 @@ impl<A: Adapter> Pool<A> {
     ) {
         self.peers.get_mut(node).unwrap().failure_count += 1;
 
-        let jitter_rand = sample_jitter_rand(&mut self.config.jitter_rng);
+        let jitter_rand = sample_jitter_rand(self.config.jitter_seed);
         let next_state = compute_next_state_after_failure(
             &self.config.reconnect,
             attempt,
@@ -601,8 +618,8 @@ impl<A: Adapter> Pool<A> {
                 }
             }
             Err(e) => {
-                let reason = classify_adapter_error(&e);
                 let msg = e.to_string();
+                let reason = classify_adapter_error(e);
                 self.transition_peer_down(node, reason, now, msg);
                 return;
             }
@@ -659,7 +676,9 @@ impl<A: Adapter> Pool<A> {
                 let detail = e.to_string();
                 self.transition_peer_down(
                     node,
-                    PeerDownReason::LivenessProbeFailed(detail.clone()),
+                    PeerDownReason::LivenessProbeFailed {
+                        source: Arc::new(e),
+                    },
                     now,
                     detail,
                 );
@@ -684,7 +703,7 @@ impl<A: Adapter> Pool<A> {
         });
 
         // First reconnect attempt uses attempt number 1.
-        let jitter_rand = sample_jitter_rand(&mut self.config.jitter_rng);
+        let jitter_rand = sample_jitter_rand(self.config.jitter_seed);
         let next_state = compute_next_state_after_failure(
             &self.config.reconnect,
             1,
@@ -943,12 +962,19 @@ enum NextState {
     Failed,
 }
 
-/// Sample a random f32 in [0.0, 1.0) from the optional RNG, falling back to
-/// the thread-local RNG. Returns the sample so the borrow ends before the
-/// caller uses `self` again.
-fn sample_jitter_rand(rng: &mut Option<Box<dyn rand::RngCore + Send>>) -> f32 {
-    match rng {
-        Some(r) => rand::Rng::random::<f32>(r.as_mut()),
+/// Sample a random f32 in [0.0, 1.0) for jitter backoff.
+///
+/// When a `jitter_seed` is configured, builds a `SmallRng` from the seed
+/// (deterministic, useful in tests) and samples from it. The seed is used
+/// statelessly per call -- each call with the same seed produces the same
+/// sample, which is fine for test reproducibility. Without a seed, falls
+/// back to the thread-local OS-seeded RNG.
+fn sample_jitter_rand(seed: Option<u64>) -> f32 {
+    match seed {
+        Some(s) => {
+            let mut rng = rand::rngs::SmallRng::seed_from_u64(s);
+            rng.random()
+        }
         None => rand::rng().random(),
     }
 }
@@ -1048,7 +1074,10 @@ fn nodedown_detail(reason: NodeDownReason) -> &'static str {
 /// "peer not responding" and "closed" markers that `erly-erldist-blocking`
 /// emits. This is intentionally string-based: the pool is generic over `A`
 /// and does not reach into the adapter's type hierarchy.
-fn classify_adapter_error<E: std::error::Error>(e: &E) -> PeerDownReason {
+///
+/// The error is boxed and `Arc`-wrapped for the `AdapterError` variant so
+/// the typed source survives the pool boundary (consumers can downcast).
+fn classify_adapter_error<E: std::error::Error + Send + Sync + 'static>(e: E) -> PeerDownReason {
     let msg = e.to_string().to_lowercase();
     if msg.contains("peer not responding") || msg.contains("peernotresponding") {
         PeerDownReason::PeerNotResponding
@@ -1058,7 +1087,9 @@ fn classify_adapter_error<E: std::error::Error>(e: &E) -> PeerDownReason {
     {
         PeerDownReason::Closed
     } else {
-        PeerDownReason::AdapterError(e.to_string())
+        PeerDownReason::AdapterError {
+            source: Arc::new(e),
+        }
     }
 }
 

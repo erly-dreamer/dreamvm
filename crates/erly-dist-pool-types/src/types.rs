@@ -1,6 +1,7 @@
 //! Shared types for the dist-pool tier: events, config, snapshots, and fan-out results.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use erly_symbols::NodeName;
@@ -82,12 +83,14 @@ pub struct PoolConfig {
     /// the closure on them. Default: `false`.
     pub fan_out_wait_connecting: bool,
 
-    /// Custom randomness source for jitter in `ExponentialBackoff`.
+    /// Seed for deterministic jitter in `ExponentialBackoff` tests.
     ///
-    /// `None` uses `rand::rng()` (thread-local OS-seeded RNG). Test
-    /// fixtures can supply a `rand::rngs::StdRng::seed_from_u64(seed)`
-    /// for reproducible reconnect timing.
-    pub jitter_rng: Option<Box<dyn rand::RngCore + Send>>,
+    /// `None` uses the thread-local OS-seeded RNG. Supply a `Some(seed)`
+    /// in tests for reproducible reconnect timing. Using a `u64` seed
+    /// preserves `Clone` and `Debug` on `PoolConfig`; the pool builds a
+    /// `rand::rngs::SmallRng` from the seed internally on each backoff
+    /// calculation.
+    pub jitter_seed: Option<u64>,
 }
 
 impl std::fmt::Debug for PoolConfig {
@@ -97,8 +100,20 @@ impl std::fmt::Debug for PoolConfig {
             .field("tick_interval", &self.tick_interval)
             .field("max_pending_events", &self.max_pending_events)
             .field("fan_out_wait_connecting", &self.fan_out_wait_connecting)
-            .field("jitter_rng", &self.jitter_rng.as_ref().map(|_| "<rng>"))
+            .field("jitter_seed", &self.jitter_seed)
             .finish()
+    }
+}
+
+impl Clone for PoolConfig {
+    fn clone(&self) -> Self {
+        Self {
+            reconnect: self.reconnect.clone(),
+            tick_interval: self.tick_interval,
+            max_pending_events: self.max_pending_events,
+            fan_out_wait_connecting: self.fan_out_wait_connecting,
+            jitter_seed: self.jitter_seed,
+        }
     }
 }
 
@@ -112,7 +127,7 @@ impl Default for PoolConfig {
             tick_interval: Duration::from_millis(100),
             max_pending_events: 1024,
             fan_out_wait_connecting: false,
-            jitter_rng: None,
+            jitter_seed: None,
         }
     }
 }
@@ -225,7 +240,6 @@ pub enum PeerDownReason {
     /// single `Closed` reason is the faithful mapping.
     Closed,
     /// A periodic liveness probe failed on a peer that had gone silent.
-    /// Carries the stringified detail.
     ///
     /// This is an erly-level reason, not an OTP `nodedown_reason` mapping:
     /// the liveness probe is the pool's own consumer-supplied health check,
@@ -233,10 +247,24 @@ pub enum PeerDownReason {
     /// counterpart -- a missed `net_ticktime` surfaces as
     /// `PeerNotResponding`, whereas this reason is raised by an explicit
     /// probe the pool ran against a peer that had gone quiet.
-    LivenessProbeFailed(String),
-    /// An adapter-level error broke the connection. Carries the stringified
-    /// detail.
-    AdapterError(String),
+    ///
+    /// `source` carries the typed probe error so consumers can downcast to
+    /// the concrete error type rather than parsing a string. The source
+    /// chain is preserved per the resilience discipline. `Arc` permits
+    /// `Clone` on the outer event type.
+    LivenessProbeFailed {
+        /// The typed error returned by the probe closure.
+        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
+    },
+    /// An adapter-level error broke the connection.
+    ///
+    /// `source` carries the typed adapter error so consumers can downcast
+    /// to the concrete error type. The source chain is preserved per the
+    /// resilience discipline. `Arc` permits `Clone` on the outer event type.
+    AdapterError {
+        /// The typed error from the adapter.
+        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
+    },
     /// Sending a keepalive tick to the peer failed (the transport write
     /// errored). The peer did not close (that is `Closed`) and was not
     /// silent past `net_ticktime` (that is `PeerNotResponding`); the local
@@ -291,8 +319,8 @@ impl fmt::Display for PeerDownReason {
         match self {
             Self::PeerNotResponding => write!(f, "peer not responding (net_ticktime exceeded)"),
             Self::Closed => write!(f, "peer closed the connection"),
-            Self::LivenessProbeFailed(detail) => write!(f, "liveness probe failed: {detail}"),
-            Self::AdapterError(detail) => write!(f, "adapter error: {detail}"),
+            Self::LivenessProbeFailed { source } => write!(f, "liveness probe failed: {source}"),
+            Self::AdapterError { source } => write!(f, "adapter error: {source}"),
             Self::SendNetTickFailed => write!(f, "failed to send keepalive tick to peer"),
             Self::Panicked(payload) => write!(f, "actor panicked: {payload}"),
             Self::Disconnect => write!(f, "local pool initiated disconnect"),
@@ -404,7 +432,14 @@ pub enum FanOutError {
     /// chase these is chasing the wrong signal.
     PeerGone,
     /// An adapter-level transport error prevented delivery.
-    AdapterError(String),
+    ///
+    /// `source` carries the typed adapter error so consumers can downcast
+    /// to the concrete error type. The source chain is preserved per the
+    /// resilience discipline.
+    AdapterError {
+        /// The typed error from the adapter.
+        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
+    },
     /// The user-supplied closure returned an error (boxed for object safety).
     ClosureError(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -414,7 +449,7 @@ impl std::fmt::Display for FanOutError {
         match self {
             FanOutError::Timeout => write!(f, "fan-out timed out"),
             FanOutError::PeerGone => write!(f, "peer left the pool before dispatch"),
-            FanOutError::AdapterError(e) => write!(f, "adapter error: {e}"),
+            FanOutError::AdapterError { source } => write!(f, "adapter error: {source}"),
             FanOutError::ClosureError(e) => write!(f, "closure error: {e}"),
         }
     }
@@ -423,6 +458,7 @@ impl std::fmt::Display for FanOutError {
 impl std::error::Error for FanOutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            FanOutError::AdapterError { source } => Some(source.as_ref()),
             FanOutError::ClosureError(e) => Some(e.as_ref()),
             _ => None,
         }
