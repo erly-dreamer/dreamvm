@@ -592,10 +592,11 @@ Discovery batch (open):
   `==` loose-equality verify/fix (#64), pdict-through-HO-BIF
   visibility (#69), async-IO delivery hardening (#35).
 
-- **Next bif-gap-sweep batch.** The bounded BEAM-compat bugs
-  list above (`float_to_binary` family, `binary_to_integer`)
-  is the immediate batch; re-run the sweep after they land to
-  surface the next cliff.
+- **Next bif-gap-sweep batch.** The previous round
+  (`float_to_binary` family, `binary_to_integer`) landed; re-run
+  the sweep against the Phase 6.3 empirical-loop trace to surface
+  the next BIF cliff (Phoenix request handlers + LiveView channel
+  handlers are the next code paths to characterise).
 
 ## v0.6+ (out of v0.5 scope)
 
