@@ -241,11 +241,13 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<&TypeRef, bool>) -> bool {
 
 /// Return `true` for builtins that are inhabited, `false` for empty types.
 ///
-/// Everything is inhabited except the empty-type builtins (`none`,
-/// `no_return`, `never`).  Unknown names (future OTP builtins, third-party
-/// type aliases not declared locally) are conservatively treated as inhabited.
+/// OTP recognises exactly two empty-type builtins: `none` and `no_return`
+/// (both appear in `erl_internal:is_type/2`; the exhaustive catch-all at
+/// line 516 has no `never` entry). Unknown names (future OTP builtins,
+/// third-party type aliases not declared locally) are conservatively treated
+/// as inhabited.
 fn builtin_inhabited(name: &str) -> bool {
-    !matches!(name, "none" | "no_return" | "never")
+    !matches!(name, "none" | "no_return")
 }
 
 // ---------------------------------------------------------------------------
@@ -573,5 +575,19 @@ mod tests {
         // -type t() :: any().
         let db = db_with_types(vec![(tref("t"), builtin("any"))]);
         assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    #[test]
+    fn never_is_not_an_otp_builtin_so_type_alias_is_well_founded() {
+        // `never` does not appear in erl_internal:is_type/2 (exhaustive
+        // catch-all at line 516 falls through for it). An unknown name is
+        // conservatively treated as inhabited; a type aliasing `never()` must
+        // NOT be flagged as ill-founded.
+        let db = db_with_types(vec![(tref("t"), builtin("never"))]);
+        assert_eq!(
+            ill_founded_types(&db),
+            vec![],
+            "never is not an OTP empty-type builtin; must not be flagged"
+        );
     }
 }

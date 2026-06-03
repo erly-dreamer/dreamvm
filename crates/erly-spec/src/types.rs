@@ -27,14 +27,36 @@ pub struct SpecDb {
     pub types: BTreeMap<TypeRef, TypeDecl>,
     /// Behaviour callback declarations (`-callback`), keyed by `FunctionRef`.
     pub callbacks: BTreeMap<FunctionRef, Callback>,
-    /// Functions named in `-optional_callbacks`. Each entry must have a
-    /// matching member in [`SpecDb::callbacks`]; this is enforced at
-    /// build time.
+    /// Functions named in `-optional_callbacks`. OTP's linter requires each
+    /// entry to have a matching `-callback` declaration; entries that lack one
+    /// are surfaced via [`SpecDb::orphaned_optional_callbacks`] rather than
+    /// rejected at build time (erly-spec is a SpecDb builder, not a linter).
     pub optional_callbacks: BTreeSet<FunctionRef>,
     /// Types named in `-export_type`. Membership is independent of
     /// whether the type is also declared locally; OTP allows
     /// `-export_type` for types declared in a header (`-include`d).
     pub exported_types: BTreeSet<TypeRef>,
+}
+
+impl SpecDb {
+    /// Return optional-callback entries that have no matching `-callback`
+    /// declaration.
+    ///
+    /// OTP's `erl_lint:check_callback_information/1` (called unconditionally
+    /// in the post-traversal pipeline at `erl_lint.erl:1410`) emits
+    /// `{undefined_callback, MFA}` for each such orphan. erly-spec surfaces
+    /// the same set as structured data rather than hard-erroring; callers
+    /// that want lint-equivalent diagnostics can report these entries.
+    ///
+    /// Result is sorted (consistent with the `BTreeSet` iteration order of
+    /// [`SpecDb::optional_callbacks`]).
+    pub fn orphaned_optional_callbacks(&self) -> Vec<FunctionRef> {
+        self.optional_callbacks
+            .iter()
+            .filter(|fref| !self.callbacks.contains_key(*fref))
+            .cloned()
+            .collect()
+    }
 }
 
 /// A `-spec` declaration. One entry per `(module, name, arity)` triple.

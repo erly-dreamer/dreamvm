@@ -86,11 +86,14 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
         }
     }
 
-    // Collect optional_callbacks into a set. OTP's erl_lint::optional_cbs
-    // (lib/stdlib/src/erl_lint.erl:4276-4299) only checks for duplicates
-    // within the -optional_callbacks list itself; it does NOT cross-check
-    // against -callback declarations. We match that behaviour: entries are
-    // accepted regardless of whether a matching -callback exists.
+    // Collect optional_callbacks into a set. OTP's erl_lint::optional_cbs/3
+    // (erl_lint.erl:4276-4299) only deduplicates entries within the
+    // -optional_callbacks list itself. The cross-check against -callback
+    // declarations is done separately in check_callback_information/1
+    // (erl_lint.erl:1988-1999), called unconditionally at line 1410.
+    // erly-spec is a SpecDb builder, not a linter: we accept all entries
+    // and expose orphans (entries with no matching -callback) via
+    // SpecDb::orphaned_optional_callbacks rather than hard-erroring here.
     let optional_set: BTreeSet<FunctionRef> = optional_callbacks.into_iter().collect();
 
     Ok(SpecDb {
@@ -776,13 +779,17 @@ mod tests {
         }
     }
 
-    // F-0003: OTP's erl_lint::optional_cbs does NOT cross-check
-    // -optional_callbacks entries against -callback declarations.
+    // OTP's erl_lint::check_callback_information/1 (erl_lint.erl:1988-1999)
+    // emits {undefined_callback, MFA} for every -optional_callbacks entry
+    // that has no matching -callback declaration. erly-spec surfaces the
+    // orphaned entries via SpecDb::orphaned_optional_callbacks rather than
+    // hard-erroring (we are a SpecDb builder, not a linter).
 
     #[test]
     fn optional_callback_without_callback_decl_is_accepted() {
         // -optional_callbacks([foo/0]) with no -callback foo/0.
-        // OTP does not error on this; erly-spec matches.
+        // erly-spec accepts the form and records the entry; the orphan is
+        // surfaced via orphaned_optional_callbacks(), not as an error.
         let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
         let db = from_forms(module(), &forms)
             .expect("optional_callback without callback must be accepted");
@@ -790,6 +797,38 @@ mod tests {
         assert!(
             db.optional_callbacks.contains(&key),
             "entry should be recorded in optional_callbacks"
+        );
+    }
+
+    #[test]
+    fn orphaned_optional_callback_is_surfaced() {
+        // -optional_callbacks([absent/0]) with no -callback absent/0.
+        // orphaned_optional_callbacks() must report it.
+        let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
+        let db = from_forms(module(), &forms).unwrap();
+        let orphans = db.orphaned_optional_callbacks();
+        let key = FunctionRef::new(module(), atom("absent"), 0);
+        assert_eq!(orphans, vec![key], "orphaned entry must be surfaced");
+    }
+
+    #[test]
+    fn non_orphaned_optional_callback_is_not_surfaced() {
+        // -callback present/1 exists; -optional_callbacks([present/1]).
+        // orphaned_optional_callbacks() must return empty.
+        let forms = vec![
+            Form::Spec {
+                target: SpecTarget::Callback,
+                name: atom("present"),
+                arity: 1,
+                clauses: vec![ft_zero_arg(atom_call())],
+                anno: Anno::new(1),
+            },
+            wild_fa_list("optional_callbacks", &[("present", 1)]),
+        ];
+        let db = from_forms(module(), &forms).unwrap();
+        assert!(
+            db.orphaned_optional_callbacks().is_empty(),
+            "a matched optional callback must not be reported as orphaned"
         );
     }
 
