@@ -100,7 +100,7 @@ use dreamvm_distribution::{
 };
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
-use dreamvm_process::{ExitReason, ProcessTable};
+use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
 use dreamvm_term::{Pid as DreamPid, Repr, Term};
 use erly_symbols::{NodeName, Pid as ErlPid};
 use futures_util::future::join_all;
@@ -1869,6 +1869,21 @@ impl DreamNode {
                     Term(Repr::Atom(node_atom_idx.clone())),
                 ]));
                 if proc_table.send(&pid, msg) {
+                    // Flip Waiting -> Runnable so the scheduler's
+                    // `drain_table_signal_wakeups` actually wakes the
+                    // subscriber's parked `receive`. The signal-wakeup drain
+                    // only wakes Runnable processes (its callers in
+                    // dreamvm-process flip status before pushing); the
+                    // pending_wakeups channel here is the external delivery
+                    // path and must match that contract. Without the flip,
+                    // pg's gen_server stays parked, never runs handle_info,
+                    // and the cross-node discover send never fires -- the
+                    // root cause of the original Phase 6.3 G1b wedge.
+                    if let Some(proc) = proc_table.get_mut(&pid)
+                        && proc.status == ProcessStatus::Waiting
+                    {
+                        proc.status = ProcessStatus::Runnable;
+                    }
                     proc_table.pending_wakeups.push(pid);
                     delivered += 1;
                 }
