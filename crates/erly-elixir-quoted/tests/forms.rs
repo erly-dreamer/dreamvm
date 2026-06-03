@@ -499,6 +499,94 @@ fn require_erlang_atom_module_is_recognised() {
 }
 
 // ---------------------------------------------------------------------------
+// require with as: alias (F-0001)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn require_with_as_has_as_alias() {
+    // `require Foo, as: Bar` -- Elixir allows the `as:` option on require,
+    // same as alias; elixir_expand.erl:103 routes require through alias().
+    let src = "defmodule M do\n  require Foo, as: Bar\nend";
+    let result = extract(src);
+    let m = &result.modules[0];
+    assert_eq!(
+        m.require_calls.len(),
+        1,
+        "expected 1 require call; got {:?}",
+        m.require_calls
+    );
+    assert_eq!(m.require_calls[0].module.parts, ["Foo"]);
+    let as_alias = m.require_calls[0]
+        .as_alias
+        .as_ref()
+        .expect("require Foo, as: Bar should populate as_alias");
+    assert_eq!(as_alias.parts, ["Bar"]);
+}
+
+// ---------------------------------------------------------------------------
+// import / require brace expansion (F-0002)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn import_brace_expansion_yields_multiple_entries() {
+    // `import Foo.{Bar, Baz}` -- elixir_expand.erl:62-69 routes all three of
+    // alias/require/import through expand_multi_alias_call for this form.
+    let src = "defmodule M do\n  import Foo.{Bar, Baz}\nend";
+    let result = extract(src);
+    let m = &result.modules[0];
+    assert_eq!(
+        m.import_calls.len(),
+        2,
+        "expected 2 import entries from Foo.{{Bar, Baz}}; got {:?}",
+        m.import_calls
+    );
+    let paths: Vec<_> = m
+        .import_calls
+        .iter()
+        .map(|i| i.module.parts.clone())
+        .collect();
+    assert!(
+        paths.contains(&vec!["Foo".to_owned(), "Bar".to_owned()]),
+        "missing Foo.Bar; got {:?}",
+        paths
+    );
+    assert!(
+        paths.contains(&vec!["Foo".to_owned(), "Baz".to_owned()]),
+        "missing Foo.Baz; got {:?}",
+        paths
+    );
+}
+
+#[test]
+fn require_brace_expansion_yields_multiple_entries() {
+    // `require Foo.{Bar, Baz}` -- same routing as import brace expansion.
+    let src = "defmodule M do\n  require Foo.{Bar, Baz}\nend";
+    let result = extract(src);
+    let m = &result.modules[0];
+    assert_eq!(
+        m.require_calls.len(),
+        2,
+        "expected 2 require entries from Foo.{{Bar, Baz}}; got {:?}",
+        m.require_calls
+    );
+    let paths: Vec<_> = m
+        .require_calls
+        .iter()
+        .map(|r| r.module.parts.clone())
+        .collect();
+    assert!(
+        paths.contains(&vec!["Foo".to_owned(), "Bar".to_owned()]),
+        "missing Foo.Bar; got {:?}",
+        paths
+    );
+    assert!(
+        paths.contains(&vec!["Foo".to_owned(), "Baz".to_owned()]),
+        "missing Foo.Baz; got {:?}",
+        paths
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Non-literal-dotted-path arguments are silently skipped
 // ---------------------------------------------------------------------------
 

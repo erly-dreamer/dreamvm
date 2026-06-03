@@ -145,12 +145,19 @@ pub struct AliasCall {
     pub line: u32,
 }
 
-/// A `require Foo` call inside a module body.
+/// A `require Foo` or `require Foo, as: Bar` call inside a module body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequireCall {
     /// Module name as written in `require Foo`.
     pub module: ModuleName,
-    /// Byte range of the full `require ...` call.
+    /// Optional `:as` rename, e.g. `require Foo, as: Bar` ->
+    /// `Some(["Bar"])`. `require` accepts the same `as:` option as `alias`;
+    /// see `elixir_expand.erl:103`. The default name (last segment) is NOT
+    /// materialised; consumers default to `module.parts.last()` when `as`
+    /// is `None`.
+    pub as_alias: Option<ModuleName>,
+    /// Byte range of the full `require ...` call (or the specific
+    /// identifier within a multi-require brace expansion).
     pub span: ByteRange,
     /// Line of the call (1-based).
     pub line: u32,
