@@ -525,6 +525,33 @@ expensive mistakes.
   Loop step 5 question 9 forces the question every commit; if
   you skip, the documented reason has to be written down, not
   inferred.
+- **Treating "defensive belt-and-suspenders" state as load-
+  bearing without checking the consumer's safety arm.** The
+  recurring shape: state X is "kept around just to catch
+  late/duplicate/cancelled signal Y", but the consuming code
+  already has a defensive `None` / no-match arm that handles
+  Y safely. X then accumulates memory cost for nothing -- a
+  latent leak class with no behavioural fault. Before keeping
+  state for a "could happen" case, check whether the consumer
+  already handles the absence-of-state branch cleanly; if it
+  does, dropping the defensive state is correct (the rpc
+  `Cancelled` tombstone removal was the canonical instance).
+  Pair with the existing "self-flag is a reviewer's problem"
+  pitfall: a comment like "defensive entry, safe to remove if
+  the consumer ever needs it" is itself the signal.
+- **Widening a public-surface variant or field without syncing
+  the scope-doc enum/struct block.** When a fix widens an error
+  variant (`SendNetTickFailed` -> carries a typed source), adds
+  a struct field, or otherwise edits a public type's shape, the
+  scope doc's corresponding enum / type block is part of the
+  change set -- not a follow-up commit. `cargo xtask
+  check-scope-docs` catches *error-table* drift but not
+  general enum / struct drift. The recurring pattern is an
+  audit-fix subagent shipping the code change without the scope-
+  doc sync; the next audit then finds a "scope doc claims X, code
+  has Y" drift that wasn't there a week earlier. Brief subagents
+  to update the scope doc block in the same commit; PM-side, grep
+  the diff against `docs/crates/<crate>.md` before approving.
 - **Bumping a scope-doc Status to `ready` without walking the
   release-readiness checklist.** ADR 0005 mandates the walk for
   every release, not just the first. DoD bullets quietly
