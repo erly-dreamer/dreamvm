@@ -8868,17 +8868,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Repr::Atom(a) if a.atom().as_str() == "error" => {
                 dreamvm_error::Exception::error(reason_val)
             }
-            // X[0] is set by DREAM's own catch machinery (try_case),
-            // which only ever stores throw/exit/error. Any other value
-            // here is a DREAM invariant violation, not a condition valid
-            // bytecode can produce -- assert in debug so it is caught
-            // under test, but fall back to `error` in release rather than
-            // crashing the VM (OTP's erts_sanitize_freason coerces an
-            // unknown class to error similarly).
-            other => {
-                debug_assert!(false, "raise: X[0] holds non-class term {other:?}");
-                dreamvm_error::Exception::error(reason_val)
-            }
+            // X[0] can hold anything when this opcode is reached via the
+            // `erlang:raise/3` BIF call (the BEAM compiler emits opcode 108
+            // for that BIF; the caller supplies the class as an ordinary
+            // argument and any atom is legal at the source-language level).
+            // OTP's `erts_sanitize_freason` silently coerces an unknown
+            // class to `error`; mirror that. (Previously a `debug_assert!`
+            // here panicked on Phoenix code paths that legitimately reach
+            // raise/2 with a non-class X[0].)
+            _ => dreamvm_error::Exception::error(reason_val),
         };
         Err(InterpError::Exception(exc))
     }
