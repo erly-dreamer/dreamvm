@@ -592,14 +592,27 @@ impl<M> SupervisorHost<M> {
                 // OTP `start_children` line 1006: `{ok, undefined}` for a
                 // non-temporary child -> `{update, Child#child{pid=undefined}}`.
                 // The spec is retained; pid stays None; restarting cleared.
-                // A temporary child that returns ignore is removed
-                // (`supervisor.erl:1006-1007`).
-                if self.children[idx].spec.restart_type == RestartType::Temporary {
-                    self.remove_child_at(substrate, idx);
-                } else {
-                    self.children[idx].restarting = false;
-                    // pid is already None (the child was not running).
-                }
+                //
+                // Temporary children cannot reach this restart path: OTP's
+                // `do_restart` (`supervisor.erl:1441`) calls `del_child` for
+                // any `?is_temporary(Child)` outcome and never queues a
+                // restart, so a Temporary spec never enters `pending_starts`.
+                // The Rust port mirrors that invariant: `on_child_down` for
+                // a Temporary child removes the spec immediately rather than
+                // pushing to `pending_starts`. A debug assertion catches any
+                // future bug that would violate the invariant. The
+                // initial-start path's Temporary + Ignored case (which
+                // removes the spec, matching OTP `start_children:1006`) is
+                // handled by `register_ignored_child`, not here.
+                debug_assert!(
+                    self.children[idx].spec.restart_type != RestartType::Temporary,
+                    "temporary child reached apply_start_outcome via restart \
+                     path; on_child_down should have removed it. idx={idx}, \
+                     id={:?}",
+                    self.children[idx].spec.id
+                );
+                self.children[idx].restarting = false;
+                // pid is already None (the child was not running).
                 Ok(())
             }
             Err(_) => {
