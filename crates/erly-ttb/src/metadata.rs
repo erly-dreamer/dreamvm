@@ -21,10 +21,23 @@ use crate::error::TtbError;
 /// Parsed `.ti` content.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TtbMetadata {
-    /// Session config keys (open shape).
-    pub config: Vec<(Atom, Term)>,
-    /// Pid -> process info, accumulated across `{pid, PI}`
-    /// records.
+    /// Session config entries: `{Key :: term(), Val :: term()}` pairs,
+    /// in file order.
+    ///
+    /// OTP's `ttb:start_tracer/2` accepts any `{Key, Val}` 2-tuple as
+    /// a config entry (`ttb.erl:1691`: `Key :: term()`); keys are not
+    /// restricted to atoms. Atom keys (e.g. `node`, `file`) are the
+    /// common case, but non-atom keys are preserved verbatim.
+    pub config: Vec<(Term, Term)>,
+    /// Pid -> process info, accumulated across `{pid, PI}` records,
+    /// in file order.
+    ///
+    /// Entries are stored losslessly: every `{pid, {Pid, Info}}`
+    /// record in the `.ti` file produces one entry. OTP's
+    /// `ttb:prepare/1` (`ttb.erl:1645`) applies last-wins semantics
+    /// ("The last definition for a Pid will overwrite any previous
+    /// definitions"); consumers that need to reproduce that behaviour
+    /// should keep only the last entry per `Pid`.
     pub pid_info: Vec<(Pid, PidInfo)>,
 }
 
@@ -164,17 +177,14 @@ fn classify_frame(term: &Term, offset: usize, out: &mut TtbMetadata) -> Result<(
             });
         }
     };
-    let tag = match &fields[0] {
-        Term::Atom(a) => a.clone(),
-        _ => {
-            return Err(TtbError::MetadataFrameShape {
-                offset,
-                detail: "frame tag is not an atom".into(),
-            });
-        }
-    };
 
-    if tag.as_str() == "pid" {
+    // Dispatch on the well-known `pid` tag; everything else is a
+    // config entry. OTP's ttb accepts any `{Key :: term(), Val}`
+    // 2-tuple as a config record (ttb.erl:1691), so the key is not
+    // required to be an atom.
+    let is_pid_tag = matches!(&fields[0], Term::Atom(a) if a.as_str() == "pid");
+
+    if is_pid_tag {
         let info_pair = match &fields[1] {
             Term::Tuple(p) if p.len() == 2 => p,
             _ => {
@@ -196,7 +206,7 @@ fn classify_frame(term: &Term, offset: usize, out: &mut TtbMetadata) -> Result<(
         let info = decode_pid_info(&info_pair[1]);
         out.pid_info.push((pid, info));
     } else {
-        out.config.push((tag, fields[1].clone()));
+        out.config.push((fields[0].clone(), fields[1].clone()));
     }
     Ok(())
 }

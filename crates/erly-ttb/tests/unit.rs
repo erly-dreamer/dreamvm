@@ -83,7 +83,11 @@ fn parse_metadata_decodes_node_config() {
     let bytes = frame_short(&term);
     let meta = parse_metadata(&bytes).expect("parses");
     assert_eq!(meta.config.len(), 1);
-    assert_eq!(meta.config[0].0.as_str(), "node");
+    let key = match &meta.config[0].0 {
+        Term::Atom(a) => a.as_str().to_owned(),
+        other => panic!("expected atom key, got {other:?}"),
+    };
+    assert_eq!(key, "node");
 }
 
 #[test]
@@ -166,6 +170,28 @@ fn parse_metadata_unrecognised_frame_shape() {
 }
 
 #[test]
+fn parse_metadata_config_accepts_non_atom_key() {
+    // OTP's ttb accepts any `{Key, Val}` 2-tuple in .ti metadata
+    // (ttb.erl:1691: Key :: term()). A non-atom key must be stored
+    // in config rather than rejected as a malformed frame.
+    let term = Term::Tuple(vec![integer(42), Term::Binary(b"payload".to_vec())]);
+    let bytes = frame_short(&term);
+    let meta = parse_metadata(&bytes).expect("non-atom-keyed config frame parses");
+    assert_eq!(meta.config.len(), 1, "expected one config entry");
+    // Key is preserved verbatim as Term::SmallInteger(42).
+    assert_eq!(
+        meta.config[0].0,
+        Term::SmallInteger(42),
+        "non-atom key should round-trip"
+    );
+    assert_eq!(
+        meta.config[0].1,
+        Term::Binary(b"payload".to_vec()),
+        "value should round-trip"
+    );
+}
+
+#[test]
 fn parse_metadata_long_form_size_escape_round_trips() {
     // Build a config frame whose ETF payload exceeds 255 bytes, triggering
     // the long-form {'$size', N} escape path in read_frame. We use a
@@ -187,8 +213,8 @@ fn parse_metadata_long_form_size_escape_round_trips() {
     let meta = parse_metadata(&bytes).expect("long-form frame parses");
     assert_eq!(meta.config.len(), 1, "expected one config entry");
     assert_eq!(
-        meta.config[0].0.as_str(),
-        "node",
+        meta.config[0].0,
+        Term::Atom("node".parse().unwrap()),
         "config key should be 'node'"
     );
     // The value should round-trip as the same binary term.
@@ -212,8 +238,8 @@ fn parse_metadata_long_form_multiple_frames_in_sequence() {
 
     let meta = parse_metadata(&bytes).expect("two-frame stream parses");
     assert_eq!(meta.config.len(), 2, "expected two config entries");
-    assert_eq!(meta.config[0].0.as_str(), "file");
-    assert_eq!(meta.config[1].0.as_str(), "node");
+    assert_eq!(meta.config[0].0, Term::Atom("file".parse().unwrap()));
+    assert_eq!(meta.config[1].0, Term::Atom("node".parse().unwrap()));
 }
 
 #[test]

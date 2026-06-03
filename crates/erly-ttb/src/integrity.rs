@@ -297,7 +297,7 @@ pub(crate) fn extract_node_atom(metadata: &TtbMetadata) -> Option<Atom> {
     metadata
         .config
         .iter()
-        .find(|(k, _)| k.as_str() == "node")
+        .find(|(k, _)| matches!(k, erly_etf::Term::Atom(a) if a.as_str() == "node"))
         .and_then(|(_, v)| match v {
             erly_etf::Term::Atom(a) => Some(a.clone()),
             _ => None,
