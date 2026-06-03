@@ -309,11 +309,31 @@ fn phase6_3_get_root_returns_liveview_html() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let _guard = runtime.enter();
+    let handle = runtime.handle().clone();
 
-    BootExecutor::new(&mut sched)
-        .run(&script)
-        .unwrap_or_else(|e| panic!("phase6.3 boot failed:\n  {e}"));
+    // Run the BootExecutor on a scoped thread with a 32 MiB stack. The
+    // debug-build interpreter's Inspect.Algebra recursion through
+    // apply_fun on the Rust stack exhausts the default 8 MiB during
+    // logger formatter setup. Matches the workaround already used by
+    // `phase6_endpoint_bind{,_https}.rs`. Future Phase 6.x in-process
+    // tests will need the same shape until apply_fun trap+resume lands
+    // (see backlog *BEAM-compat bugs (substantial substrate)*).
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("phase6_3-bootexec".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(s, || {
+                let _guard = handle.enter();
+                BootExecutor::new(&mut sched)
+                    .run(&script)
+                    .unwrap_or_else(|e| panic!("phase6.3 boot failed:\n  {e}"));
+            })
+            .expect("spawn phase6_3 boot driver thread")
+            .join()
+            .expect("phase6_3 boot driver thread panicked");
+    });
+
+    let _guard = runtime.enter();
 
     let (ctrl, _ets) = sched.application_env_mut();
     assert!(
@@ -339,14 +359,22 @@ fn phase6_3_get_root_returns_liveview_html() {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_drive = stop.clone();
     let handle = runtime.handle().clone();
-    let drive_handle = std::thread::spawn(move || {
-        let _guard = handle.enter();
-        while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
-            for _ in 0..64 {
-                let _ = sched.run_one();
+    // 32 MiB stack: the LiveView render + Plug pipeline + Bandit response
+    // path runs Inspect.Algebra recursion through apply_fun on the Rust
+    // stack, same shape as the BootExecutor thread above. Default 8 MiB
+    // overflows on the GET handler dispatch.
+    let drive_handle = std::thread::Builder::new()
+        .name("phase6_3-driver".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let _guard = handle.enter();
+            while !stop_drive.load(std::sync::atomic::Ordering::Relaxed) {
+                for _ in 0..64 {
+                    let _ = sched.run_one();
+                }
             }
-        }
-    });
+        })
+        .expect("spawn phase6_3 driver thread");
 
     let result = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(120), http_get(https_port, leaf_der)).await
