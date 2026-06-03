@@ -637,6 +637,18 @@ impl Scheduler {
         out
     }
 
+    /// Render `pid` as `<{pid:?}>` or `<{pid:?}:registered_name>` if the
+    /// process holds a registered name. Used by env-gated traces
+    /// (`dreamvm-exception`, `dreamvm-trap-resume`, ...) so a fresh agent
+    /// reading the dump can tell `pid=Pid(3)` is `logger_server` without
+    /// grepping dispatch lines for the `register_name` call.
+    fn fmt_pid(&self, pid: &ErlPid) -> String {
+        match self.table.name_of_pid(pid) {
+            Some(name) => format!("{pid:?}:{}", name.atom().as_str()),
+            None => format!("{pid:?}"),
+        }
+    }
+
     /// On-demand code loading (D1b): resolve `module` on the code path, read +
     /// parse + lower its `.beam`, and register it in both the cross-module
     /// dispatch table AND the code-server registry.
@@ -1220,8 +1232,8 @@ impl Scheduler {
                         }
                     });
                     eprintln!(
-                        "dreamvm-exception pid={:?} class={:?} reason={:?} frame0={}",
-                        erl_pid,
+                        "dreamvm-exception pid={} class={:?} reason={:?} frame0={}",
+                        self.fmt_pid(&erl_pid),
                         exc.class,
                         exc.value,
                         frame0.as_deref().unwrap_or("none"),
@@ -1704,8 +1716,9 @@ impl Scheduler {
             let is_trap_parked = matches!(observed_status, Some(ProcessStatus::TrapWaiting));
             if !is_trap_parked {
                 if trace {
+                    let label = self.fmt_pid(&pid);
                     eprintln!(
-                        "dreamvm-trap-resume pid={pid:?} -> drop (status={observed_status:?})"
+                        "dreamvm-trap-resume pid={label} -> drop (status={observed_status:?})"
                     );
                 }
                 // Exited / killed mid-trap: drop the result (matches OTP -- a
@@ -1715,7 +1728,10 @@ impl Scheduler {
 
             if self.pool.get_task_mut(&pid).is_none() {
                 if trace {
-                    eprintln!("dreamvm-trap-resume pid={pid:?} -> drop (no task)");
+                    eprintln!(
+                        "dreamvm-trap-resume pid={} -> drop (no task)",
+                        self.fmt_pid(&pid)
+                    );
                 }
                 // No task: the process exited between parking and resume.
                 continue;
@@ -1726,10 +1742,10 @@ impl Scheduler {
                 proc.status = ProcessStatus::Runnable;
             }
             self.sync_task_priority(&pid);
-            self.pool.wake(pid.clone());
             if trace {
-                eprintln!("dreamvm-trap-resume pid={pid:?} -> wake");
+                eprintln!("dreamvm-trap-resume pid={} -> wake", self.fmt_pid(&pid));
             }
+            self.pool.wake(pid.clone());
         }
     }
 
