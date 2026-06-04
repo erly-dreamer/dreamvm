@@ -16,7 +16,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_symbols::Pid;
 
-use erly_sys::{LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState};
+use erly_sys::{DateTime, LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState};
 use erly_sys_blocking::{SysClient, SysClientError};
 
 fn build_live(replies: Vec<Term>) -> SysClient<MockAdapter> {
@@ -178,11 +178,21 @@ fn statistics_stats_variant_decodes_correctly() {
     let result = live
         .statistics(atom_term("code_server"), StatisticsFlag::Get)
         .expect("statistics");
+    let expected_dt = DateTime {
+        year: 2024,
+        month: 1,
+        day: 15,
+        hour: 10,
+        minute: 30,
+        second: 0,
+    };
     match result {
         StatisticsReply::Stats(s) => {
             assert_eq!(s.reductions, 50);
             assert_eq!(s.messages_in, 5);
             assert_eq!(s.messages_out, 3);
+            assert_eq!(s.start_time, expected_dt, "start_time mismatch");
+            assert_eq!(s.current_time, expected_dt, "current_time mismatch");
         }
         other => panic!("expected Stats, got {other:?}"),
     }
