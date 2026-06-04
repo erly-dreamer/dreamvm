@@ -475,52 +475,6 @@ specific consumer or measurement forces the question.
   (channels, sessions, ecto / dbconnection) to surface the next
   BIF cliff.
 
-## Post-v0.5 doc gaps from G2 personas
-
-Surfaced by the Z5 readiness walk's adversarial persona pass
-(`docs/process/v0.5-readiness-walk.md`).  Personas 1 (Phoenix dev)
-and 2 (SRE/operator) evaluated against external-adopter goals
-which are NOT v0.5's stated audience; their findings are real
-load-bearing gaps for v0.6+ when the 1.0-eligibility trigger
-matures.  Persona 3 (evaluator) returned READY on the v0.5
-audience; its two AMBIGUOUS findings (Comparable-to-alt-BEAMs,
-Roadmap precision) close at v0.5 tag and with a small comparison-
-table writeup respectively.
-
-**Trigger to promote any of these from queued to active:** the
-first external-consumer engagement (the 1.0 trigger per ADR 0007),
-OR a v0.6 docs sprint that prioritises external adopter UX.
-
-- **`mix release` -> DREAM runtime story.**  How does an Elixir
-  team point their existing release flow at DREAM?  Needed: a
-  walk-through covering ERTS_BIN/ROOTDIR swap, `bin/<app>` script
-  replacement, `vm.args`/`rel/env.sh` flag translation table,
-  whether `+S`/`+P`/`+K`/`-name`/`-setcookie` work verbatim.
-  Source: Persona 1.
-- **Deploy guide.**  systemd unit + k8s manifest examples,
-  foreground/signal/exit-code contract, pidfile/working-dir/log-
-  destination defaults, restart-on-crash story.  Source:
-  Persona 2.
-- **Operator observability surface.**  Today `DREAMVM_TRACE_*`
-  env vars are the only knobs and they are developer-facing.
-  Needed: a `/metrics` endpoint (or scrape-shape equivalent)
-  with process count, MQ depth, dist-link health; a structured
-  log to journald; a `:observer_cli`-shape introspection path.
-  Cross-ref: backlog *Substrate architecture cleanups* "Adopt
-  the `tracing` crate" item is the substrate foundation.  Source:
-  Persona 2.
-- **CONTRIBUTING + community surface.**  No issue tracker link,
-  contributor guide, security contact, or maintainer-response
-  SLA.  Trigger: external interest, which the 1.0 trigger names
-  as the gate.  Source: Persona 1.
-- **Real measured v0.4 perf posture.**  Persona 3 noted that the
-  v0.5 perf target ("within 1.5x of C BEAM on the cluster
-  benchmark, <100ms cold start") has no published methodology
-  or v0.4 baseline.  The cold-start harness (#57) is the first
-  numbered measurement; the throughput half lands when the
-  companion script does.  Until then "competitive by v0.5" is
-  not citable for an academic survey.  Source: Persona 3.
-
 ## v0.6+ (out of v0.5 scope)
 
 Genuine v0.6+ work per `docs/design/02-roadmap.md`. Named here so a
