@@ -531,9 +531,12 @@ when the crate actually lands. Scope docs at
 | `erly-eprof-blocking`             | 5    | 9.5   | ready (v0.1) |
 | `erly-fprof-blocking`         | 5    | 9.5   | ready (v0.1) |
 | `erly-msacc-blocking`         | 5    | 9.5   | ready (v0.1) |
+| `erly-msacc-tokio`            | 5    | 4     | ready (v0.1) |
 | `erly-instrument-blocking`    | 5    | 9.5   | ready (v0.1) |
+| `erly-instrument-tokio`       | 5    | 4     | ready (v0.1) |
 | `erly-trace-blocking`         | 5    | 9.5   | ready (v0.1) |
 | `erly-process-info` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-process-info-tokio`         | 5    | 4     | ready (v0.1) |
 | `erly-system-info` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-app-runtime` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-pg` + `-blocking`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
@@ -544,6 +547,7 @@ when the crate actually lands. Scope docs at
 | `erly-sys` + `-blocking`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
 | `erly-port-info` + `-blocking`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-code` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-code-tokio`                 | 5    | 4     | ready (v0.1) |
 | `erly-file` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-childspec`              | 5    | 10    | ready (v0.1) |
 | `erly-types`                  | 2    | 10    | ready (v0.1) |
@@ -821,7 +825,7 @@ agents.
 Landed: `erly-supervisor-tokio`, `erly-pg-tokio`, `erly-global-tokio`,
 `erly-app-runtime-tokio`, `erly-net-kernel-tokio`, `erly-cluster-tokio`,
 `erly-code-tokio`, `erly-process-info-tokio`, `erly-system-info-tokio`,
-`erly-msacc-tokio`, `erly-persistent-term-tokio`.
+`erly-msacc-tokio`, `erly-persistent-term-tokio`, `erly-instrument-tokio`.
 
 Remaining: `erly-trace-tokio`, `erly-statistics-tokio`,
 `erly-cover-tokio`, `erly-cprof-tokio`, `erly-eprof-tokio`,
