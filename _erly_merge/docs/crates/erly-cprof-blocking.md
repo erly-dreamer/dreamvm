@@ -325,7 +325,8 @@ pub enum CprofClientError {
     analyse_limit/analyse_module happy paths; sample happy flow;
     zero-duration InvalidWindow; decode-then-start sequence.
   - `src/error.rs` inline unit tests: per-variant display, From impls.
-- Real-OTP integration tests (`tests/realotp.rs`, `#[ignore]`):
+- Real-OTP integration tests (`tests/realotp.rs`, `OtpFixture`
+  self-skip when `epmd` / `erl` are absent):
   sample(All, 50ms) -> non-empty analysis; start/analyse/stop
   sequence; restart zeroes counters.
 - All five preflight gates green.
