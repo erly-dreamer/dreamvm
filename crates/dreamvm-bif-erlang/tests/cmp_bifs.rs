@@ -43,7 +43,9 @@ fn call(function: &str, arity: u32, args: &[Term]) -> Term {
     match (find_bif(function, arity).func)(args).unwrap() {
         dreamvm_error::BifReturn::Term(t) => t,
         dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            unreachable!(
+                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+            )
         }
     }
 }

@@ -23,7 +23,7 @@ use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
     Label, Operand, Register,
 };
-use dreamvm_process::{ProcessTable, Signal, SignalDispatch};
+use dreamvm_process::{DebugFuture, ProcessTable, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, BifRef, FunClosure, Pid, Repr, Term};
 use thiserror::Error;
 
@@ -719,6 +719,11 @@ pub enum InterpError {
     Trapped {
         /// Instruction pointer to resume at when the async operation completes.
         resume_ip: usize,
+        /// In-flight trap future produced by a `BifReturn::Trap` BIF (chunk 3+
+        /// new path). `None` on the legacy `async_bif::arm` path (chunk 3 bridge
+        /// state): the future is stored in the global registry there and will be
+        /// migrated to this field in chunk 4.
+        future: Option<DebugFuture>,
     },
 
     /// The process called `erlang:hibernate/3` (`Module:Function(Args)`): it
@@ -1689,7 +1694,8 @@ fn dispatch_erl_prim_loader(
                 _ => Some(atom("error")),
             },
             Ok(BifReturn::Trap(_)) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                // prim_file BIFs are synchronous-only; Trap is unreachable.
+                unreachable!("prim_file BIF returned Trap -- prim_file BIFs do not trap")
             }
             Err(_) => Some(atom("error")),
         }
@@ -3211,7 +3217,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return bif_table.dispatch(bif_ref, args).map(|br| match br {
                     BifReturn::Term(t) => t,
                     BifReturn::Trap(_) => {
-                        unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                        // apply_fun_inner returns Result<Term, Exception>;
+                        // a trapping BIF here cannot route its future out.
+                        // Per design doc: external-fun dispatch through
+                        // apply_fun_inner is only reachable for funs that
+                        // are NOT blocking I/O BIFs (those go through the
+                        // CallExt / Apply opcode paths). Trap from here is
+                        // architecturally impossible until chunk 5 rewires
+                        // the call path.
+                        unreachable!(
+                            "BIF returned Trap inside apply_fun_inner -- \
+                             trapping BIFs must be called via CallExt/Apply, not apply_fun_inner"
+                        )
                     }
                 });
             }
@@ -4128,7 +4145,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             DispatchStep::Trap { resume_ip } => {
                 self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-                Err(InterpError::Trapped { resume_ip })
+                // Old async_bif::arm path: future is None; the scheduler
+                // drains the global registry in chunk 3 bridge state.
+                Err(InterpError::Trapped {
+                    resume_ip,
+                    future: None,
+                })
             }
             DispatchStep::Hibernate {
                 resume_ip,
@@ -5356,8 +5378,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     }
                 }
-                Ok(BifReturn::Trap(_)) => {
-                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                Ok(BifReturn::Trap(future)) => {
+                    // New path (chunk 3): apply_fun BIF returned a future.
+                    // Mirror the old trap logic: non-tail = ip+1; tail = pop frame.
+                    if !is_tail {
+                        self.process.ip += 1;
+                        return Some(Err(InterpError::Trapped {
+                            resume_ip: self.process.ip,
+                            future: Some(DebugFuture(future)),
+                        }));
+                    }
+                    match self.process.call_stack.pop() {
+                        Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                            Some(Err(InterpError::UnsupportedInstruction {
+                                name: "trap_from_top_level_tail_call",
+                            }))
+                        }
+                        Some(frame) => {
+                            self.process.ip = frame.return_ip;
+                            if let Some(cm) = frame.return_module {
+                                self.cur_module = cm;
+                            }
+                            Some(Err(InterpError::Trapped {
+                                resume_ip: self.process.ip,
+                                future: Some(DebugFuture(future)),
+                            }))
+                        }
+                        None => Some(Err(InterpError::UnsupportedInstruction {
+                            name: "trap_from_top_level_tail_call",
+                        })),
+                    }
                 }
                 Err(exc) => Some(Err(InterpError::Exception(exc))),
             }
@@ -5384,8 +5434,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Some(Ok(DispatchStep::Continue))
                     }
                 }
-                Ok(BifReturn::Trap(_)) => {
-                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                Ok(BifReturn::Trap(future)) => {
+                    // Process BIFs don't currently trap; route anyway for
+                    // consistency with the new BifReturn shape (chunk 3+).
+                    if is_tail {
+                        Some(Err(InterpError::UnsupportedInstruction {
+                            name: "trap_from_process_bif_tail",
+                        }))
+                    } else {
+                        self.process.ip += 1;
+                        Some(Err(InterpError::Trapped {
+                            resume_ip: self.process.ip,
+                            future: Some(DebugFuture(future)),
+                        }))
+                    }
                 }
                 Err(exc) => Some(Err(InterpError::Exception(exc))),
             }
@@ -5553,8 +5615,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             Some(Ok(DispatchStep::Continue))
                         }
                     }
-                    Ok(BifReturn::Trap(_)) => {
-                        unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                    Ok(BifReturn::Trap(future)) => {
+                        // BifResult trap in apply_fun closure context.
+                        if is_tail {
+                            Some(Err(InterpError::UnsupportedInstruction {
+                                name: "trap_from_apply_closure_tail",
+                            }))
+                        } else {
+                            self.process.ip += 1;
+                            Some(Err(InterpError::Trapped {
+                                resume_ip: self.process.ip,
+                                future: Some(DebugFuture(future)),
+                            }))
+                        }
                     }
                     Err(exc) => Some(Err(InterpError::Exception(exc))),
                 }
@@ -5838,8 +5911,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 self.process.fcalls = 0;
                             }
                         }
-                        Ok(BifReturn::Trap(_)) => {
-                            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                        Ok(BifReturn::Trap(future)) => {
+                            // New path (chunk 3): BIF returned a future.
+                            // ip+1 is the post-call_ext instruction.
+                            return Err(InterpError::Trapped {
+                                resume_ip: self.process.ip + 1,
+                                future: Some(DebugFuture(future)),
+                            });
                         }
                         Err(exc) => {
                             return Err(InterpError::Exception(exc));
@@ -5866,8 +5944,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     self.process.x_regs[0] = result;
                                     self.process.ip += 1;
                                 }
-                                Ok(BifReturn::Trap(_)) => {
-                                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                                Ok(BifReturn::Trap(future)) => {
+                                    return Err(InterpError::Trapped {
+                                        resume_ip: self.process.ip + 1,
+                                        future: Some(DebugFuture(future)),
+                                    });
                                 }
                                 Err(exc) => {
                                     return Err(InterpError::Exception(exc));
@@ -6453,8 +6534,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 }
                             }
                         }
-                        Ok(BifReturn::Trap(_)) => {
-                            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                        Ok(BifReturn::Trap(future)) => {
+                            // Tail BIF trap (new path, chunk 3). Mirror the old
+                            // take_pending_trap() tail path: pop the caller's
+                            // frame and resume there. Same sentinel / empty-stack
+                            // edge cases as the Term arm above.
+                            match self.process.call_stack.pop() {
+                                Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "trap_from_top_level_tail_call",
+                                    });
+                                }
+                                Some(frame) => {
+                                    self.process.ip = frame.return_ip;
+                                    if let Some(cm) = frame.return_module {
+                                        self.cur_module = cm;
+                                    }
+                                    return Err(InterpError::Trapped {
+                                        resume_ip: self.process.ip,
+                                        future: Some(DebugFuture(future)),
+                                    });
+                                }
+                                None => {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "trap_from_top_level_tail_call",
+                                    });
+                                }
+                            }
                         }
                         Err(exc) => {
                             return Err(InterpError::Exception(exc));
@@ -6514,8 +6620,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         }
                                     }
                                 }
-                                Ok(BifReturn::Trap(_)) => {
-                                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                                Ok(BifReturn::Trap(future)) => {
+                                    // Tail process-BIF trap: pop frame and resume
+                                    // at the caller's return IP (same frame-pop
+                                    // logic as the Term arm above).
+                                    match self.process.call_stack.pop() {
+                                        Some(frame)
+                                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
+                                        {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "trap_from_top_level_tail_call",
+                                            });
+                                        }
+                                        Some(frame) => {
+                                            self.process.ip = frame.return_ip;
+                                            if let Some(cm) = frame.return_module {
+                                                self.cur_module = cm;
+                                            }
+                                            return Err(InterpError::Trapped {
+                                                resume_ip: self.process.ip,
+                                                future: Some(DebugFuture(future)),
+                                            });
+                                        }
+                                        None => {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "trap_from_top_level_tail_call",
+                                            });
+                                        }
+                                    }
                                 }
                                 Err(exc) => {
                                     return Err(InterpError::Exception(exc));
@@ -6990,8 +7122,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(_)) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            Ok(BifReturn::Trap(future)) => {
+                // New path (chunk 3): BIF returned a future directly.
+                // resume_ip is ip+1 (past this gc_bif2 instruction).
+                return Err(InterpError::Trapped {
+                    resume_ip: self.process.ip + 1,
+                    future: Some(DebugFuture(future)),
+                });
             }
             Err(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
@@ -7032,8 +7169,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(_)) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            Ok(BifReturn::Trap(future)) => {
+                return Err(InterpError::Trapped {
+                    resume_ip: self.process.ip + 1,
+                    future: Some(DebugFuture(future)),
+                });
             }
             Err(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
@@ -7076,8 +7216,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(_)) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            Ok(BifReturn::Trap(future)) => {
+                return Err(InterpError::Trapped {
+                    resume_ip: self.process.ip + 1,
+                    future: Some(DebugFuture(future)),
+                });
             }
             Err(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
@@ -7123,8 +7266,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(_)) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            Ok(BifReturn::Trap(future)) => {
+                return Err(InterpError::Trapped {
+                    resume_ip: self.process.ip + 1,
+                    future: Some(DebugFuture(future)),
+                });
             }
             Err(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
@@ -7161,8 +7307,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(_)) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            Ok(BifReturn::Trap(future)) => {
+                return Err(InterpError::Trapped {
+                    resume_ip: self.process.ip + 1,
+                    future: Some(DebugFuture(future)),
+                });
             }
             Err(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
@@ -7422,33 +7571,41 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // Try pure BIF table first.
         if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, 0) {
-            let br = self
+            match self
                 .bif_table
                 .dispatch(bif_ref, &[])
-                .map_err(InterpError::Exception)?;
-            let result = match br {
-                BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => {
-                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                .map_err(InterpError::Exception)?
+            {
+                BifReturn::Term(result) => {
+                    store_register(*dst, result, self.process)?;
+                    self.process.ip += 1;
                 }
-            };
-            store_register(*dst, result, self.process)?;
-            self.process.ip += 1;
+                BifReturn::Trap(future) => {
+                    return Err(InterpError::Trapped {
+                        resume_ip: self.process.ip + 1,
+                        future: Some(DebugFuture(future)),
+                    });
+                }
+            }
         } else if let Some(ctx) = self.proc_ctx.as_mut() {
             // Process-aware BIF fallback (e.g. erlang:self/0).
             if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, 0) {
-                let br = ctx
+                match ctx
                     .process_bif_table
                     .dispatch(idx, &self.process.pid, &[], ctx.table)
-                    .map_err(InterpError::Exception)?;
-                let result = match br {
-                    BifReturn::Term(t) => t,
-                    BifReturn::Trap(_) => {
-                        unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                    .map_err(InterpError::Exception)?
+                {
+                    BifReturn::Term(result) => {
+                        store_register(*dst, result, self.process)?;
+                        self.process.ip += 1;
                     }
-                };
-                store_register(*dst, result, self.process)?;
-                self.process.ip += 1;
+                    BifReturn::Trap(future) => {
+                        return Err(InterpError::Trapped {
+                            resume_ip: self.process.ip + 1,
+                            future: Some(DebugFuture(future)),
+                        });
+                    }
+                }
             } else {
                 return Err(InterpError::UnsupportedInstruction { name: "bif0" });
             }
@@ -8704,8 +8861,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             });
                         }
                     }
-                    Ok(BifReturn::Trap(_)) => {
-                        unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                    Ok(BifReturn::Trap(future)) => {
+                        return Err(InterpError::Trapped {
+                            resume_ip: self.process.ip + 1,
+                            future: Some(DebugFuture(future)),
+                        });
                     }
                     Err(exc) => return Err(InterpError::Exception(exc)),
                 }
@@ -8735,8 +8895,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process.x_regs[0] = result;
                         self.process.ip += 1;
                     }
-                    Ok(BifReturn::Trap(_)) => {
-                        unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                    Ok(BifReturn::Trap(future)) => {
+                        return Err(InterpError::Trapped {
+                            resume_ip: self.process.ip + 1,
+                            future: Some(DebugFuture(future)),
+                        });
                     }
                     Err(exc) => return Err(InterpError::Exception(exc)),
                 }
@@ -8950,8 +9113,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         });
                     }
                 }
-                Ok(BifReturn::Trap(_)) => {
-                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                Ok(BifReturn::Trap(future)) => {
+                    return Err(InterpError::Trapped {
+                        resume_ip: self.process.ip + 1,
+                        future: Some(DebugFuture(future)),
+                    });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
@@ -8975,8 +9141,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.x_regs[0] = result;
                     self.process.ip += 1;
                 }
-                Ok(BifReturn::Trap(_)) => {
-                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                Ok(BifReturn::Trap(future)) => {
+                    return Err(InterpError::Trapped {
+                        resume_ip: self.process.ip + 1,
+                        future: Some(DebugFuture(future)),
+                    });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
@@ -9215,8 +9384,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         });
                     }
                 }
-                Ok(BifReturn::Trap(_)) => {
-                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                Ok(BifReturn::Trap(future)) => {
+                    return Err(InterpError::Trapped {
+                        resume_ip: self.process.ip + 1,
+                        future: Some(DebugFuture(future)),
+                    });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
@@ -9240,8 +9412,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.x_regs[0] = result;
                     self.process.ip += 1;
                 }
-                Ok(BifReturn::Trap(_)) => {
-                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                Ok(BifReturn::Trap(future)) => {
+                    return Err(InterpError::Trapped {
+                        resume_ip: self.process.ip + 1,
+                        future: Some(DebugFuture(future)),
+                    });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }

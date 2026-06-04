@@ -41,7 +41,9 @@ fn call(function: &str, args: &[Term]) -> Term {
     match (find_bif(function, 1).func)(args).unwrap() {
         dreamvm_error::BifReturn::Term(t) => t,
         dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            unreachable!(
+                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+            )
         }
     }
 }

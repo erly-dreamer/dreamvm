@@ -29,7 +29,9 @@ use erly_symbols::Atom;
 fn expect_term(br: BifReturn) -> Term {
     match br {
         BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+        BifReturn::Trap(_) => unreachable!(
+            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+        ),
     }
 }
 

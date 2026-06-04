@@ -49,6 +49,10 @@ erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+# Chunk 3: noop_waker_ref for polling per-process TrapFutures without a
+# real tokio runtime context. No BIF fires Trap yet; the polling loop is
+# dead in production until chunk 5 wires trap_io. Already a workspace dep.
+futures-util = { workspace = true }
 
 [dev-dependencies]
 dreamvm-loader = { path = "../dreamvm-loader" }

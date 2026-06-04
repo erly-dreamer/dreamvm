@@ -49,6 +49,20 @@ use crate::signal_queue::{Signal, SignalQueue};
 /// this; see commit `aaf436d`).
 pub type TrapFuture = Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>;
 
+/// A `TrapFuture` wrapped so that it satisfies `Debug` bounds.
+///
+/// `TrapFuture` is a trait-object future; trait objects do not implement
+/// `Debug`. `DebugFuture` wraps one and provides a trivial `Debug`
+/// implementation so that types carrying an in-flight trap future (e.g.
+/// `InterpError::Trapped`) can still derive `Debug`.
+pub struct DebugFuture(pub TrapFuture);
+
+impl std::fmt::Debug for DebugFuture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrapFuture")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ProcessStatus
 // ---------------------------------------------------------------------------

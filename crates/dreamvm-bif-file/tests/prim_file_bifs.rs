@@ -25,12 +25,11 @@ use tempfile::TempDir;
 
 /// Extract the `Term` from a `BifReturn::Term`, panicking on `Trap`.
 ///
-/// BIF bodies in chunk 1 of the trap-state-on-process refactor always return
-/// `BifReturn::Term`; the `Trap` variant is unreachable until chunk 3.
+/// prim_file BIFs are synchronous-only and never return `BifReturn::Trap`.
 fn expect_term(br: BifReturn) -> Term {
     match br {
         BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => panic!("unexpected BifReturn::Trap in chunk-1 test"),
+        BifReturn::Trap(_) => panic!("unexpected BifReturn::Trap -- prim_file BIFs do not trap"),
     }
 }
 

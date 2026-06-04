@@ -140,7 +140,9 @@ fn dispatch_by_tag(
     // Extract a Term from BifReturn; panics on Trap (unreachable in chunk 1).
     let unwrap_br = |br: BifReturn| match br {
         BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+        BifReturn::Trap(_) => unreachable!(
+            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+        ),
     };
 
     let tag = entry.oracle_tag.as_deref()?;

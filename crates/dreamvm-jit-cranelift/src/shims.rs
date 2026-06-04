@@ -342,7 +342,13 @@ mod shims_impl {
                 0
             }
             Ok(BifReturn::Trap(_)) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                // JIT shims cannot carry a TrapFuture through the C ABI.
+                // Trapping BIFs are not reachable through JIT-compiled code
+                // until a JITFRAME_TRAPPED status + future-ptr slot is added
+                // to JitFrame (deferred: no BIF emits Trap from JIT yet).
+                unreachable!(
+                    "shim_bif2: BIF returned Trap -- JIT trap path not wired (no BIF uses it yet)"
+                )
             }
             Err(exc) => {
                 if !guarded {
@@ -393,7 +399,11 @@ mod shims_impl {
                 0
             }
             Ok(BifReturn::Trap(_)) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                // See shim_bif2: JIT trap path not wired until JitFrame gains
+                // a JITFRAME_TRAPPED status + future-ptr slot.
+                unreachable!(
+                    "shim_bif1: BIF returned Trap -- JIT trap path not wired (no BIF uses it yet)"
+                )
             }
             Err(exc) => {
                 if !guarded {

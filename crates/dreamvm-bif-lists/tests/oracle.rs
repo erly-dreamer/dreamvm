@@ -150,7 +150,9 @@ fn lists_oracle_passes() {
                 );
             }
             (Ok(BifReturn::Trap(_)), _, _) => {
-                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                unreachable!(
+                    "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+                )
             }
 
             // Exception expected.

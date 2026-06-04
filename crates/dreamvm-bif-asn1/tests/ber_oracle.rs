@@ -151,7 +151,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             let result = match result_br {
                 BifReturn::Term(t) => t,
                 BifReturn::Trap(_) => {
-                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                    unreachable!(
+                        "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+                    )
                 }
             };
 
@@ -251,7 +253,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 });
             let decoded = match decoded_br {
                 BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+                BifReturn::Trap(_) => unreachable!(
+                    "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+                ),
             };
 
             let tlv = match decoded.0 {
@@ -264,7 +268,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             });
             let encoded = match encoded_br {
                 BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+                BifReturn::Trap(_) => unreachable!(
+                    "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+                ),
             };
 
             let encoded_bytes = match encoded.into_repr() {
@@ -300,7 +306,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             });
             let result = match result_br {
                 BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+                BifReturn::Trap(_) => unreachable!(
+                    "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+                ),
             };
 
             if let Some(expected_code) = entry.expected_error_code {

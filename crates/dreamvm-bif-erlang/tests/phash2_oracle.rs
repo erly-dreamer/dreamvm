@@ -93,7 +93,9 @@ fn phash2_1(t: &Term) -> i64 {
     let r = match br {
         dreamvm_error::BifReturn::Term(t) => t,
         dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            unreachable!(
+                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+            )
         }
     };
     match r.into_repr() {
@@ -108,7 +110,9 @@ fn phash2_2(t: &Term, range: i64) -> i64 {
     let r = match br {
         dreamvm_error::BifReturn::Term(t) => t,
         dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            unreachable!(
+                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+            )
         }
     };
     match r.into_repr() {
@@ -467,7 +471,9 @@ fn term_to_binary_bytes(t: &Term) -> Vec<u8> {
     let r = match br {
         dreamvm_error::BifReturn::Term(t) => t,
         dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            unreachable!(
+                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+            )
         }
     };
     match r.into_repr() {

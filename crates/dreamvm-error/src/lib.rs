@@ -55,9 +55,9 @@ pub use stack_trace::{Location, StackFrame, StackTrace};
 /// - `Term(t)`: synchronous value -- the normal case.
 /// - `Trap(fut)`: the BIF cannot complete synchronously; the future resolves
 ///   to `Result<Term, Exception>` so async errors can inject an exception at
-///   resume. No BIF body emits this in chunk 1; it becomes reachable in
-///   chunk 3 when the interpreter dispatch sites are wired to install the
-///   future on `Process.pending_trap`.
+///   resume. No BIF body emits this yet (chunk 5 wires `trap_io`);
+///   the dispatch sites are wired in chunk 3 to install the future on
+///   `Process.pending_trap` when a BIF does return `Trap`.
 ///
 /// The outer `Err(Exception)` on `BifFn` covers synchronous raises (badarg,
 /// function_clause, etc.).
@@ -68,7 +68,9 @@ pub enum BifReturn {
     ///
     /// Resolves to `Result<Term, Exception>` so async errors can inject an
     /// exception at resume. No BIF body emits this variant in chunk 1;
-    /// it is present so the type system is complete from the start.
+    /// it is present so the type system is complete from the start. The
+    /// dispatcher routes it through `InterpError::Trapped { future }` →
+    /// `Process.pending_trap` (chunk 3); BIF bodies emit it from chunk 5.
     Trap(
         std::pin::Pin<
             Box<
@@ -96,8 +98,8 @@ impl std::fmt::Debug for BifReturn {
 }
 
 /// `PartialEq` for test convenience: two `BifReturn::Term` values are equal iff
-/// their terms are equal. `Trap` is never equal to anything -- no BIF emits it
-/// until chunk 3, and futures have no identity.
+/// their terms are equal. `Trap` is never equal to anything -- futures have no
+/// identity; equality would require polling.
 impl PartialEq for BifReturn {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -108,13 +110,14 @@ impl PartialEq for BifReturn {
 }
 
 /// `Clone` for test convenience. Cloning a `Trap` panics -- `Trap` futures are
-/// not clonable, and no BIF produces one in chunk 1.
+/// not clonable. A `BifReturn::Trap` is a live in-flight future owned by the
+/// interpreter; it is never cloned in production code.
 impl Clone for BifReturn {
     fn clone(&self) -> Self {
         match self {
             BifReturn::Term(t) => BifReturn::Term(t.clone()),
             BifReturn::Trap(_) => {
-                unreachable!("BifReturn::Trap cannot be cloned; arrives in chunk 3")
+                unreachable!("BifReturn::Trap cannot be cloned -- in-flight futures are not Clone")
             }
         }
     }
@@ -132,7 +135,7 @@ impl Clone for BifReturn {
 /// Changed in chunk 1 of the trap-state-on-process refactor (#4): the
 /// return type is now `Result<BifReturn, Exception>` instead of
 /// `Result<Term, Exception>`. The `BifReturn::Trap` variant is present
-/// in the type but no BIF body emits it until chunk 3.
+/// in the type but no BIF body emits it until chunk 5 wires `trap_io`.
 pub type BifFn = fn(args: &[dreamvm_term::Term]) -> Result<BifReturn, Exception>;
 
 /// Default maximum stack-trace depth.

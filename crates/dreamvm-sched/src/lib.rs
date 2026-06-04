@@ -105,7 +105,7 @@ use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::{PortMessage, PortTable};
-use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
+use dreamvm_process::{DebugFuture, ExitReason, ProcessStatus, ProcessTable};
 use dreamvm_resources::{
     DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, socket_delivery,
 };
@@ -1311,23 +1311,30 @@ impl Scheduler {
                 self.pool.reenqueue(erl_pid.clone());
                 RunResult::Yielded(erl_pid)
             }
-            Err(InterpError::Trapped { resume_ip }) => {
-                // K1: the process called a blocking I/O BIF that trapped. The BIF
-                // already spawned its driver task and armed the result channel in
-                // `dreamvm_resources::async_bif`. Park the process in the DISTINCT
-                // `TrapWaiting` state (NOT `Waiting`): its IP is already advanced
-                // past the call and X[0] holds a placeholder, so a message /
-                // signal / monitor-DOWN arriving mid-trap must NOT wake it. Every
-                // Waiting -> Runnable wake path gates on `== Waiting`, so they
-                // skip TrapWaiting structurally (the message/DOWN is still
-                // delivered to the mailbox; only the premature wake is
-                // suppressed). The SOLE exit from trap-park is
-                // `resume_completed_traps`, which writes the real result into
-                // X[0] and transitions it Runnable when the driver task finishes.
-                // This is the no-block replacement for the v0.4 `block_on`
-                // stance: the scheduler thread stays free to run every process.
+            Err(InterpError::Trapped { resume_ip, future }) => {
+                // K1: the process called a blocking I/O BIF that trapped.
+                //
+                // Two paths coexist in chunk 3 bridge state:
+                //
+                // OLD path (future == None): the BIF used `async_bif::arm()`
+                // and set `PENDING_TRAP`. The result channel lives in the
+                // global `async_bif::Registry`; `resume_completed_traps` drains
+                // it as before. No change here -- the old path is untouched.
+                //
+                // NEW path (future == Some(f)): the BIF returned
+                // `BifReturn::Trap(f)` directly. Install `f` on the process's
+                // `pending_trap` slot; `resume_completed_traps` polls it.
+                //
+                // Park the process in the DISTINCT `TrapWaiting` state (NOT
+                // `Waiting`): its IP is already advanced past the call and X[0]
+                // holds a placeholder, so a message/signal/monitor-DOWN
+                // arriving mid-trap must NOT wake it prematurely. The SOLE
+                // exit from trap-park is `resume_completed_traps`.
                 if let Some(proc) = self.table.get_mut(&erl_pid) {
                     proc.status = ProcessStatus::TrapWaiting;
+                    if let Some(DebugFuture(fut)) = future {
+                        proc.pending_trap = Some(fut);
+                    }
                 }
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                     task.interp.ip = resume_ip;
@@ -2174,6 +2181,71 @@ impl Scheduler {
                 );
             }
             self.pool.wake(pid.clone());
+        }
+
+        // NEW path (chunk 3): poll per-process `pending_trap` futures.
+        //
+        // No BIF emits `BifReturn::Trap` yet (chunk 5 wires trap_io); this
+        // loop is dead code in chunk 3 production. The noop waker is sound
+        // here because the futures in question (once chunk 5 lands) will be
+        // oneshot::Receiver wrappers whose readiness is signalled by the
+        // sender side -- the waker is never needed to drive re-polling.
+        // A real waker replaces this once a BIF needs it (chunk 5+ task).
+        let noop_waker = futures_util::task::noop_waker_ref();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+
+        // Collect TrapWaiting pids that have a pending_trap future.
+        // iter_pids() yields owned ErlPid values; no .cloned() needed.
+        let trap_pids: Vec<ErlPid> = self
+            .table
+            .iter_pids()
+            .filter(|pid| {
+                self.table
+                    .get(pid)
+                    .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        for pid in trap_pids {
+            let Some(proc) = self.table.get_mut(&pid) else {
+                continue;
+            };
+            let Some(fut) = proc.pending_trap.as_mut() else {
+                continue;
+            };
+            // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
+            // `Pin<&mut dyn Future>`, which implements `Future::poll`.
+            let poll_result = fut.as_mut().poll(&mut noop_cx);
+            match poll_result {
+                std::task::Poll::Pending => continue,
+                std::task::Poll::Ready(Ok(result)) => {
+                    proc.pending_trap = None;
+                    proc.status = ProcessStatus::Runnable;
+                    if let Some(task) = self.pool.get_task_mut(&pid) {
+                        task.interp.x_regs[0] = result;
+                    }
+                    self.sync_task_priority(&pid);
+                    tracing::trace!(
+                        target: "dreamvm_sched::trap_resume",
+                        "pending_trap_wake_ok",
+                    );
+                    self.pool.wake(pid.clone());
+                }
+                std::task::Poll::Ready(Err(exc)) => {
+                    proc.pending_trap = None;
+                    proc.status = ProcessStatus::Runnable;
+                    if let Some(task) = self.pool.get_task_mut(&pid) {
+                        task.interp.exception = Some(exc);
+                    }
+                    self.sync_task_priority(&pid);
+                    tracing::trace!(
+                        target: "dreamvm_sched::trap_resume",
+                        "pending_trap_wake_err",
+                    );
+                    self.pool.wake(pid.clone());
+                }
+            }
         }
     }
 

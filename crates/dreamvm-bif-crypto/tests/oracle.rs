@@ -75,14 +75,15 @@ struct CryptoEntry {
 /// Decode a hex string to bytes. Empty string -> empty vec.
 /// Convert a `Result<BifReturn, Exception>` to `Result<Term, Exception>`.
 ///
-/// `BifReturn::Trap` is unreachable in chunk 1 of the trap-state-on-process
-/// refactor; any BIF that produces it is chunk-3+ scope.
+/// crypto BIFs are synchronous-only; `BifReturn::Trap` is unreachable here.
 fn unwrap_bif_return(
     r: Result<BifReturn, dreamvm_error::Exception>,
 ) -> Result<Term, dreamvm_error::Exception> {
     r.map(|br| match br {
         BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+        BifReturn::Trap(_) => unreachable!(
+            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+        ),
     })
 }
 
@@ -1108,7 +1109,9 @@ fn check_result(
 ) {
     let term_result: Result<&Term, &dreamvm_error::Exception> = match result {
         Ok(BifReturn::Term(t)) => Ok(t),
-        Ok(BifReturn::Trap(_)) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+        Ok(BifReturn::Trap(_)) => unreachable!(
+            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+        ),
         Err(e) => Err(e),
     };
     match (&term_result, &entry.expected_hex, &entry.expected_exception) {

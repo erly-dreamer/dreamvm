@@ -1385,6 +1385,7 @@ dependencies = [
  "erly-app-resource",
  "erly-etf",
  "erly-symbols",
+ "futures-util",
  "serde",
  "thiserror",
  "tokio",

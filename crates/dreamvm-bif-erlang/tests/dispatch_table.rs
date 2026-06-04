@@ -121,7 +121,9 @@ fn dispatch_add_returns_correct_result() {
     let bif_ref = table.lookup("erlang", "+", 2).unwrap();
     let result = match table.dispatch(bif_ref, &[int(3), int(4)]).unwrap() {
         BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+        BifReturn::Trap(_) => unreachable!(
+            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+        ),
     };
     assert_eq!(result, int(7));
 }
@@ -132,7 +134,9 @@ fn dispatch_sub_returns_correct_result() {
     let bif_ref = table.lookup("erlang", "-", 2).unwrap();
     let result = match table.dispatch(bif_ref, &[int(10), int(3)]).unwrap() {
         BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+        BifReturn::Trap(_) => unreachable!(
+            "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+        ),
     };
     assert_eq!(result, int(7));
 }

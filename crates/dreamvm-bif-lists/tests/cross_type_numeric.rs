@@ -63,7 +63,9 @@ fn call(function: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception>
     table.dispatch(bif, args).map(|br| match br {
         dreamvm_error::BifReturn::Term(t) => t,
         dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            unreachable!(
+                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
+            )
         }
     })
 }
