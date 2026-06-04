@@ -667,14 +667,25 @@ for what the harness owes those consumers.
    `OtpFixture` field (declared last, outlives `_node`) so the
    conf file stays on disk for the node's lifetime. Migration
    target: `erly-erldist-tls-blocking::tests/realotp.rs`.
-3. **Multi-node fixture.** `OtpFixture::start_cluster(n)`
+3. ~~**Multi-node fixture.** `OtpFixture::start_cluster(n)`
    returning `Vec<OtpFixture>` with peers pre-connected via
    `net_kernel:connect_node/1`. The single existing deferral
    above (`OtpClusterFixture`) is the same axis; the
    foundation buildout makes this load-bearing for
    `erly-cluster-fanout`, `erly-dist-pool-blocking`, and
    `erly-node-blocking`'s multi-peer tests rather than waiting on
-   `erly-net-kernel`.
+   `erly-net-kernel`.~~ Shipped: `OtpClusterSpec::new(n)` (uniform
+   N-node builder, size 2..=5, cookie/timeout/net_ticktime/otp_version
+   builder methods) + `OtpFixture::start_cluster(&spec) ->
+   Option<OtpClusterFixture>`. Boot sequence: shared EPMD,
+   N `erl` spawns, EPMD + kernel/stdlib readiness per node,
+   hub-and-spoke connect from nodes[0] then full-mesh cross-connect
+   for N >= 3, mesh verification via `erlang:nodes()` on every node.
+   `OtpClusterFixture` owns the shared `EpmdGuard` (drops last) and
+   `Vec<OtpFixture>` (each with `_epmd: None`). Self-skips on
+   toolchain absence; panics in matrix mode. v2 deferred: per-node
+   spec form (`OtpClusterSpec::from_specs`), N > 5. Covered by
+   `crates/erly-otp-harness/tests/start_cluster.rs`.
 4. ~~**Coverage mode pre-arming.**
    `OtpFixture::with_coverage_support()` ensuring the
    BEAMASM build is the one started so
@@ -739,12 +750,14 @@ each, with `cite` pointing at the implementation.
   matches the consumer crate's model. Cite:
   `OtpFixture::start` + each consumer's
   `tests/realotp.rs`.
-- **Multi-node (pending).** `OtpFixture::start_cluster(n)`
-  boots N peers pre-connected; the test exercises
-  cluster-wide verbs against the cluster shape. Lands with
-  the multi-node fixture in Pending; the trigger is
-  `erly-cluster-fanout` / `erly-dist-pool-blocking` / `erly-node-blocking`
-  multi-peer tests.
+- **Multi-node cluster.** `OtpFixture::start_cluster(&spec)`
+  boots N peers pre-connected into a full mesh; the test
+  exercises cluster-wide verbs against the cluster shape.
+  `OtpClusterFixture::nodes()` returns the ordered slice;
+  each entry is an `OtpFixture` suitable for direct
+  `erly-erldist-blocking` connections. Cite:
+  `OtpFixture::start_cluster` +
+  `crates/erly-otp-harness/tests/start_cluster.rs`.
 
 ## Out of scope
 
@@ -762,30 +775,25 @@ each, with `cite` pointing at the implementation.
   owns the BEAM-byte / ETF-capture / dist-recording
   regeneration tooling. This crate spawns *live* nodes
   consumers query directly.
-- **Distributed clusters / multi-node setup.** The fixture
-  boots exactly one `erl` node. The single-node shape covers
-  every existing consumer.
 - **Async / tokio.** This is integration-test scaffolding;
   the consumers are blocking by construction (every adapter
   is layer 5+ blocking).
 
 ### Deferred (with engineering reason)
 
-- **Multi-node fixture.** A `OtpClusterFixture` that boots
-  N peer nodes pre-connected by `net_kernel:connect_node/1`
-  earns its place when a consumer test exercises peer-list
-  introspection (the `cluster::system::nodes` verb is the
-  natural first consumer; today's realotp tests assert
-  only "the call returns" rather than "the peer list
-  contains the spawned peers"). *Engineering reason:*
-  multi-node coordination wants a pre-link RPC step the
-  current single-node shape cannot express; lands when
-  `erly-net-kernel` ships.
 - **Workload helpers.** `OtpNodeSpec::workload(Workload::SeqLoop)`
   for canned eval scripts, instead of the free-form `eval`
   string. *Engineering reason:* only `erly-trace-blocking`
   needs a custom workload today; canned helpers earn their
   place at the third consumer.
+- **`OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`** per-node
+  spec form for heterogeneous eval / cookie configurations.
+  *Engineering reason:* no consumer needs distinct per-node
+  eval today; v1 uniform spec covers all named consumers.
+  Deferred to v2 when a real consumer anchors the design.
+- **Cluster size > 5.** Upper bound set conservatively pending
+  CI data on resource behaviour under parallel test load.
+  Lifts when measurements confirm safety at higher N.
 
 ## Definition of done
 
