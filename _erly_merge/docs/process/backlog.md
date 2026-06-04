@@ -358,11 +358,12 @@ this doc becomes a graveyard.
   either commit to the shape, or refactor (separate `DistTerm` /
   cache-resolving decoder) before 1.0 stabilises it as a backcompat
   hazard. Trigger: 1.0 readiness review.
-- **`erly-cluster-mutate`:** explicit stub scope doc; the *Open questions*
-  block names four unresolved design decisions (full vs curated mutation
-  surface; flag set; application start type; etc.). Not implementable
-  until a scope-doc design session resolves the open questions. Trigger:
-  pull when a cluster-mutating consumer surfaces a concrete need.
+- ~~**`erly-cluster-mutate`:** explicit stub scope doc; four
+  unresolved open questions.~~ **Shipped 2026-06.** Six
+  submodules implemented (process / code / app / name / flag /
+  supervisor); `MutateSession<A>` exposes 19 verb methods; 70
+  tests (56 unit, 11 mock session, 3 realotp). Status flipped
+  to `ready (v0.1)`; layer 6 entry added to xtask layer map.
 
 ## Standing background threads
 
