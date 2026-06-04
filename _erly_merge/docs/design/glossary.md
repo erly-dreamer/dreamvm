@@ -9,8 +9,8 @@ broader project docs; this glossary is concurrency-specific.
 
 **Foundation tier**
 The sans-io bottom layer: identity types, formats, encodings.
-Examples: `erly-symbols`, `erly-etf`, `erly-iff`. No runtime,
-no I/O.
+Examples: `erly-symbols`, `erly-etf`, `erly-beam-format`. No
+runtime, no I/O.
 
 **Protocol tier**
 Sans-io state machines and codecs for the dist protocol family.
@@ -141,11 +141,11 @@ trait (futures are interruptible by drop / abort / select).
 **Rewrite vs port (for `erly-node-tokio`)**
 The blocking `erly-node-blocking` holds state in
 `Rc<RefCell<NodeCore>>` which makes it `!Send`. The tokio
-sibling cannot be a mechanical translation; the ownership
-model has to change to either `Arc<Mutex<NodeCore>>` or the
-actor pattern (one task owns NodeCore, all operations via
-channel + oneshot reply). The choice surfaces during the
-host-tier-1 buildout, which stabilises the API surface first.
+sibling required a different ownership model. The choice was
+made: `Arc<tokio::sync::Mutex<NodeCore>>` -- straight ownership
+translation with a per-drive-loop lock acquire. The actor
+pattern (one task owns NodeCore, all ops via channel + oneshot)
+was considered and declined. Detail in ADR 0028.
 
 **Actor pattern (in Node-tokio context)**
 One tokio task owns the Node's internal state exclusively.
@@ -228,8 +228,11 @@ helpers; client crates map these into their typed errors.
 ## Acronyms / shorthand
 
 - **MSRV**: Minimum Supported Rust Version. The workspace pins
-  this in `mise.toml` / `Cargo.toml`. Updated to 1.75 for
-  `trait-variant` (async-fn-in-trait) support.
+  this in `mise.toml` / `Cargo.toml`. Current MSRV: 1.88
+  (edition 2024, let-chain support -- ADR 0033 set 1.85,
+  amended to 1.88). The workspace was originally on 1.75 for
+  `trait-variant` / RPITIT; both are superseded by the current
+  MSRV.
 - **RPITIT**: Return Position Impl Trait In Trait. Rust 1.75+
   feature underlying `async fn` in traits.
 - **ETF**: External Term Format -- Erlang's wire encoding for
