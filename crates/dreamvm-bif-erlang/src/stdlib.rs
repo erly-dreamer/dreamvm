@@ -2684,6 +2684,52 @@ pub fn bif_nif_error_2(reason: Term, _args: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:load_nif/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:load_nif/2` -- stub returning `ok`.
+///
+/// Signature: `erlang:load_nif(Path :: string(), LoadInfo :: term()) ->
+///     ok | {error, {Reason :: load_nif_error_reason(), Text :: string()}}`.
+///
+/// In OTP, this dynamically loads a shared library and swaps the calling
+/// module's NIF-stub function entries to native implementations. DREAM does
+/// not load shared libraries at runtime; every NIF surface DREAM ships is a
+/// native BIF (`prim_file:*`, `prim_socket:*`, `crypto:*`, ...). Native BIFs
+/// win at dispatch regardless of what `load_nif` returns -- the `on_load`
+/// hook calling this BIF is a presence-check, not a hand-off.
+///
+/// Returning `ok` unconditionally has two effects:
+///
+/// 1. Modules whose NIFs DREAM provides (`prim_file`, etc.) see "loaded";
+///    subsequent calls hit the native BIF surface, identical behaviour.
+/// 2. Modules whose NIFs DREAM does NOT provide (`prim_tty` line-editing)
+///    see "loaded" too; subsequent calls fall through to the NIF stub body
+///    (`nif_error(undef)`), which raises identically to the OTP "load
+///    failed" branch -- the failure point shifts from `on_load` to the
+///    first real call. For `prim_tty` under `nouser` mode (the test setup)
+///    no real call ever lands. For other NIF-bearing modules consumed by
+///    production code, this is acceptable v0.5 behaviour because the
+///    fallback is still `nif_error`, not silent corruption.
+///
+/// Pre-fix: `prim_tty:load/0` raised `error:undef` (no `load_nif/2`
+/// registered), which `standard_error_sup` interpreted as `init` failure and
+/// cascaded `gen_server:terminate` 6+ times per daemon boot. Post-fix: the
+/// `on_load` hook returns `ok` and the supervisor settles silently.
+///
+/// OTP source: `erts/emulator/beam/erl_nif.c::load_nif_2` is the real
+/// loader; signature matched against `erts/preloaded/src/erlang.erl`
+/// (`-spec load_nif/2` in the preloaded surface).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "load_nif", arity = 2, cost = 1)]
+pub fn bif_load_nif_2(_path: Term, _load_info: Term) -> Result<Term, Exception> {
+    static OK: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let ok = OK
+        .get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("ok is valid atom"))
+        .clone();
+    Ok(Term::atom(ok))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:prepare_loading/2
 // ---------------------------------------------------------------------------
 

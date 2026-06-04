@@ -88,7 +88,8 @@ use crate::stdlib::{
     bif_has_prepared_code_on_load_shim, bif_hd_shim, bif_integer_to_binary_1_shim,
     bif_integer_to_binary_2_shim, bif_integer_to_list_shim, bif_iolist_size_shim,
     bif_iolist_to_binary_shim, bif_is_map_key_shim, bif_length_shim, bif_list_to_atom_shim,
-    bif_list_to_binary_shim, bif_list_to_float_1_shim, bif_list_to_tuple_shim, bif_make_fun_3_shim,
+    bif_list_to_binary_shim, bif_list_to_float_1_shim, bif_list_to_tuple_shim, bif_load_nif_2_shim,
+    bif_make_fun_3_shim,
     bif_make_ref_0_shim, bif_map_get_shim, bif_map_size_shim, bif_max_shim, bif_min_shim,
     bif_monotonic_time_0_shim, bif_monotonic_time_1_shim, bif_nif_error_1_shim,
     bif_nif_error_2_shim, bif_node_1_shim, bif_nodes_0_shim, bif_nodes_1_shim, bif_nodes_2_shim,
@@ -1317,6 +1318,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: STDLIB_COST,
         func: bif_nif_error_2_shim,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "load_nif",
+        arity: 2,
+        cost: STDLIB_COST,
+        func: bif_load_nif_2_shim,
     },
     // --- code-loading pipeline (v0.5 Phase 2 gap-fill batch 4) ---
     // See `crate::stdlib` for body documentation and OTP citations.
