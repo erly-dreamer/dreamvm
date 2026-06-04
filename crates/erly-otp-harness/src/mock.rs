@@ -178,6 +178,21 @@ enum Mode {
     /// verify each `Mailbox` observes the right subset of messages from
     /// a single inbound batch.
     Fanout { pending: Option<Vec<(Pid, Term)>> },
+    /// Slow-peer latency model. Each `send` records the message into
+    /// `sent` and adds `per_send_polls` to a `pending_polls` counter.
+    /// Each `poll` saturating-decrements `pending_polls` by 1 and
+    /// returns `[]`. `poll` never emits events.
+    ///
+    /// The counter models a consumer's drain loop: a `send_blocking`-
+    /// style caller sends then polls repeatedly until "drained" (here,
+    /// until `pending_polls` reaches zero). With `per_send_polls = N`,
+    /// each send requires N subsequent poll calls to drain, giving the
+    /// mock a measurable poll-count latency without blocking the send
+    /// itself (the `Adapter::send` signature is synchronous).
+    SlowDrain {
+        per_send_polls: u32,
+        pending_polls: u32,
+    },
 }
 
 impl MockAdapter {
@@ -324,6 +339,42 @@ impl MockAdapter {
         (adapter, sent)
     }
 
+    /// Build a `MockAdapter` that models a slow peer by requiring
+    /// `per_send_polls` calls to `poll` per `send` before the consumer's
+    /// drain loop considers the channel flushed.
+    ///
+    /// **Consumer test pattern.** A `send_blocking`-style drain loop
+    /// calls `send` then repeatedly calls `poll` until "drained" (e.g.
+    /// a deadline fires or a drain-budget counter reaches zero). With
+    /// `MockAdapter::with_slow_drain(N)`, each `send` increments an
+    /// internal `pending_polls` counter by `N`; each `poll` decrements
+    /// it by 1 (saturating). The consumer's loop therefore takes at
+    /// least `N` polls after each `send` to drain, exercising the
+    /// blocks-until-drain-or-deadline path without blocking the send
+    /// itself (the `Adapter::send` signature is synchronous -- "latency"
+    /// is expressed as poll-count, not wall-time blocking).
+    ///
+    /// **Counter semantics.** Calls to `send` accumulate: two sends
+    /// with `per_send_polls = 3` leave `pending_polls = 6`. Polls
+    /// saturate at zero. `poll` always returns `[]`; no events are
+    /// emitted. `send` always records into `sent` and returns `Ok(())`.
+    ///
+    /// **`per_send_polls = 0`.** The counter stays at zero after each
+    /// send; the first `poll` observes `pending_polls == 0` without
+    /// decrementing it (saturating-sub from zero is zero). Models a
+    /// peer whose sends drain immediately.
+    pub fn with_slow_drain(per_send_polls: u32) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            mode: Mode::SlowDrain {
+                per_send_polls,
+                pending_polls: 0,
+            },
+        };
+        (adapter, sent)
+    }
+
     /// Build a `MockAdapter` that delivers messages addressed to N
     /// distinct local pids in a single `poll`, for `erly-node-blocking`
     /// mailbox-routing tests.
@@ -408,6 +459,20 @@ impl MockAdapter {
     }
 }
 
+#[cfg(test)]
+impl MockAdapter {
+    /// Returns the current `pending_polls` counter for [`Mode::SlowDrain`].
+    ///
+    /// Only available in `#[cfg(test)]`. Panics if called on a non-`SlowDrain`
+    /// adapter.
+    pub fn _test_pending_polls(&self) -> u32 {
+        match &self.mode {
+            Mode::SlowDrain { pending_polls, .. } => *pending_polls,
+            _ => panic!("_test_pending_polls called on non-SlowDrain adapter"),
+        }
+    }
+}
+
 impl Adapter for MockAdapter {
     type Error = MockError;
     type Waker = MockWaker;
@@ -455,6 +520,14 @@ impl Adapter for MockAdapter {
             }
             Mode::Fanout { .. } => {
                 self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
+            Mode::SlowDrain {
+                per_send_polls,
+                pending_polls,
+            } => {
+                self.sent.borrow_mut().push(msg);
+                *pending_polls = pending_polls.saturating_add(*per_send_polls);
                 Ok(())
             }
             Mode::RepliesThenDrop {
@@ -575,6 +648,10 @@ impl Adapter for MockAdapter {
                 } else {
                     Ok(vec![])
                 }
+            }
+            Mode::SlowDrain { pending_polls, .. } => {
+                *pending_polls = pending_polls.saturating_sub(1);
+                Ok(vec![])
             }
             Mode::Replies {
                 pending_alias,
@@ -1195,6 +1272,100 @@ mod tests {
         adapter.send(msg).expect("send should succeed");
 
         assert_eq!(sent.borrow().len(), 1, "expected one recorded send");
+    }
+
+    // -----------------------------------------------------------------------
+    // WithSlowDrain mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn with_slow_drain_zero_polls_drains_immediately() {
+        // per_send_polls = 0: pending_polls stays 0 after send; no
+        // decrement budget is needed -- the first poll observes 0.
+        let (mut adapter, sent) = MockAdapter::with_slow_drain(0);
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).expect("send ok");
+        assert_eq!(sent.borrow().len(), 1, "message should be recorded");
+        // One poll should still return empty (no events in this mode).
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert!(events.is_empty(), "expected empty events, got {events:?}");
+        // Counter stays at 0 (saturating-sub from 0 is 0).
+        assert_eq!(
+            adapter._test_pending_polls(),
+            0,
+            "pending_polls should remain 0 after zero-budget send + poll"
+        );
+    }
+
+    #[test]
+    fn with_slow_drain_three_polls_per_send() {
+        // Each send adds 3 to pending_polls; each poll decrements by 1.
+        let (mut adapter, sent) = MockAdapter::with_slow_drain(3);
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).expect("send ok");
+        assert_eq!(sent.borrow().len(), 1, "message recorded after send");
+        assert_eq!(
+            adapter._test_pending_polls(),
+            3,
+            "pending_polls should be 3 after one send with per_send_polls=3"
+        );
+        // Three polls drain the counter.
+        for i in (0..3).rev() {
+            let events = adapter.poll(NO_WAIT).expect("poll ok");
+            assert!(events.is_empty(), "poll should return [] in SlowDrain mode");
+            assert_eq!(
+                adapter._test_pending_polls(),
+                i,
+                "pending_polls should be {i} after {} poll(s)",
+                3 - i
+            );
+        }
+    }
+
+    #[test]
+    fn with_slow_drain_two_sends_accumulate() {
+        // Two sends with per_send_polls=2 add 4 total; 3 polls leave 1.
+        let (mut adapter, sent) = MockAdapter::with_slow_drain(2);
+        let mut rpc = mock_rpc();
+        let msg_a = make_named_call(&mut rpc, "server", Term::Atom(atom("req_a")));
+        let msg_b = make_named_call(&mut rpc, "server", Term::Atom(atom("req_b")));
+        adapter.send(msg_a).expect("first send ok");
+        adapter.send(msg_b).expect("second send ok");
+        assert_eq!(sent.borrow().len(), 2, "both messages recorded");
+        assert_eq!(
+            adapter._test_pending_polls(),
+            4,
+            "pending_polls should be 4 after two sends with per_send_polls=2"
+        );
+        for _ in 0..3 {
+            let events = adapter.poll(NO_WAIT).expect("poll ok");
+            assert!(events.is_empty(), "poll should always return []");
+        }
+        assert_eq!(
+            adapter._test_pending_polls(),
+            1,
+            "pending_polls should be 1 after 3 polls from budget of 4"
+        );
+    }
+
+    #[test]
+    fn with_slow_drain_send_records_message() {
+        use erly_erldist::DistMessage;
+
+        let (mut adapter, sent) = MockAdapter::with_slow_drain(5);
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("my_request")));
+        // Capture variant discriminant before sending (msg is moved).
+        let is_reg_send = matches!(msg, DistMessage::RegSend { .. });
+        adapter.send(msg).expect("send ok");
+        let recorded = sent.borrow();
+        assert_eq!(recorded.len(), 1, "expected one recorded send");
+        assert!(
+            is_reg_send && matches!(recorded[0], DistMessage::RegSend { .. }),
+            "recorded message should be the RegSend we sent"
+        );
     }
 
     // -----------------------------------------------------------------------

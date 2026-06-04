@@ -580,11 +580,18 @@ for what the harness owes those consumers.
    tests verify each `Mailbox` observes the right subset
    from a single inbound batch without booting a real OTP
    peer.
-4. **Slow-peer / `send_blocking`.** A mode that delays
-   acking outbound writes by N polls, exercising the
-   `send_blocking` blocks-until-drain-or-deadline path
-   on `erly-erldist-blocking`. Shape:
-   `MockAdapter::with_slow_drain(per_send_polls)`.
+4. **Slow-peer / `send_blocking`.** ~~Pending: a mode that
+   delays acking outbound writes by N polls, exercising the
+   `send_blocking` blocks-until-drain-or-deadline path on
+   `erly-erldist-blocking`. Shape:
+   `MockAdapter::with_slow_drain(per_send_polls)`.~~ Shipped:
+   `MockAdapter::with_slow_drain(per_send_polls: u32)`. Each
+   `send` records into `sent` and adds `per_send_polls` to an
+   internal `pending_polls` counter; each `poll` saturating-
+   decrements the counter by 1 and returns `[]`. No events are
+   ever emitted. Models the poll-count latency a `send_blocking`-
+   style drain loop must spend before considering the channel
+   flushed, without blocking the (synchronous) `send` call itself.
 5. **Lifecycle event emission.** A mode that emits
    `DistConnectionEvent` shapes (connection drop, tick
    timeout, backpressure threshold crossed) on a scripted
