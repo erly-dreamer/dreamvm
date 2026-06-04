@@ -76,6 +76,14 @@ pub struct SpecDb {
 }
 
 pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef>;
+
+impl SpecDb {
+    /// Reports `-optional_callbacks` entries whose function is not also
+    /// declared in `-callback`. A well-formed OTP behaviour has every
+    /// optional callback named in `-callback`; this method surfaces the
+    /// stragglers for correctness checking and lint tooling.
+    pub fn orphaned_optional_callbacks(&self) -> Vec<FunctionRef>;
+}
 ```
 
 `ill_founded_types` reports local `-type` / `-opaque` / `-nominal`
