@@ -70,6 +70,11 @@ queue protocol the bridges drain.
   -- allocates a local pid with a trap-exit mailbox via `spawn_local`, stores
   the mailbox, initialises the child table and intensity tracker. Generic over
   `S: NodeSubstrate<Mailbox = M>` (ADR 0034).
+- `set_auto_shutdown<E>(&mut self, policy: AutoShutdown) -> Result<(), SupervisorHostError<E>>`
+  -- update the `AutoShutdown` policy at runtime (OTP 24+). Rejects
+  `AnySignificant` / `AllSignificant` on `SimpleOneForOne` supervisors
+  (mirrors `supervisor.erl:2080-2083`). This method is on the core type;
+  bridges expose it as a passthrough.
 
 #### Restart strategies and types
 
@@ -124,20 +129,58 @@ while let Some(idx) = host.next_pending_start() {
 }
 ```
 
+The more general entry point is `apply_start_outcome`, which accepts a
+`StartOutcome` value (covering both `Started(Pid)` and `Ignored`).
+`apply_start_result` is a convenience wrapper that converts `Ok(pid)` to
+`Ok(StartOutcome::Started(pid))` before delegating.
+
 - `next_pending_start() -> Option<usize>` -- pop the next child index to
   start.
 - `spec_at(idx: usize) -> &ChildSpec` -- the metadata-only spec for bridge
   starter lookup.
 - `child_count() -> usize` -- upper bound on a valid child index.
-- `apply_start_result(&mut S, idx, Result<Pid, _>) -> Result<(), _>` -- on
-  `Ok(pid)`: install pid, monitor, emit `ChildRestarted`. **Atomic on
+- `apply_start_outcome<S>(&mut S, idx, Result<StartOutcome, _>) -> Result<(), _>` --
+  the primary entry point. On `Ok(StartOutcome::Started(pid))`: install pid,
+  monitor, emit `ChildRestarted`. On `Ok(StartOutcome::Ignored)`: the child
+  returned `{ok, undefined}`; spec is retained (unless `Temporary`); no pid
+  installed; delegates to `register_ignored_child`. On `Err`: emit
+  `ChildStartError` + `RestartRetryScheduled`, set `restarting`, clear the
+  rest of the queue (OTP `start_children` stop-at-first-failure,
+  `supervisor.erl:1550-1561`). **Atomic on monitor failure**: same guarantee
+  as `apply_start_result`.
+- `apply_start_result<S>(&mut S, idx, Result<Pid, _>) -> Result<(), _>` -- on
+  `Ok(pid)`: install pid, monitor, emit `ChildRestarted`. Convenience wrapper
+  around `apply_start_outcome` for bridges whose start closure cannot return
+  `ignore`. On `Err`: same path as `apply_start_outcome`. **Atomic on
   monitor failure**: `substrate.monitor` runs BEFORE mutating
   `self.children` / `self.monitor_map`, so a `Substrate(E)` error leaves
   the child entry in its pre-call state (typically pid=None, restarting
   flag preserved -- if the call was from a `drive_retries` retry, the
-  retry can re-attempt cleanly). On `Err`: emit `ChildStartError` +
-  `RestartRetryScheduled`, set `restarting`, clear the rest of the queue
-  (OTP `start_children` stop-at-first-failure, `supervisor.erl:1550-1561`).
+  retry can re-attempt cleanly).
+- `register_ignored_child<S>(&mut S, idx) -> Result<(), _>` -- records the
+  `Ignored` outcome for a named child: retains the `ChildSpec` (unless
+  `Temporary`, in which case it is removed), installs no pid, emits no
+  `ChildRestarted`. Called by `apply_start_outcome` on the `Ignored` arm;
+  also callable directly by bridges that resolve the ignore case outside the
+  standard start protocol.
+
+#### `StartOutcome`
+
+```text
+pub enum StartOutcome {
+    /// The child was started successfully.
+    Started(Pid),
+    /// The child returned `ignore` (`{ok, undefined}`): spec retained
+    /// unless Temporary; no pid installed. OTP `supervisor.erl` start path.
+    Ignored,
+}
+```
+
+`StartOutcome` is the typed result bridges produce from their closure
+invocation. The blocking bridge's `start_dynamic_child` returns
+`Result<Option<Pid>, _>` (where `None` maps `Ignored`); DREAM and other
+foreign substrates interact with the outcome directly via
+`apply_start_outcome`.
 
 #### Event handling
 
@@ -197,6 +240,21 @@ while let Some(idx) = host.next_pending_start() {
   is currently awaited (`pid`, `mon_ref`, `shutdown`, `escalated`), so a
   foreign driver knows which DOWN to feed and when to escalate.
 - `auto_shutdown() -> AutoShutdown` -- the current policy.
+
+#### `killed_term`
+
+```text
+pub fn killed_term() -> Term
+```
+
+A free function that returns the `kill` atom as a `Term`. Used by both
+bridges to synthesise the exit reason when a `MailboxEvent::Killed` is
+received: the supervisor's own process was killed (received an untrappable
+`kill` signal), so the exit reason is `kill` per OTP semantics. Lives in
+the core so both the blocking and tokio bridges can share it without
+depending on each other. Consumers outside the host family that need the
+`kill` atom as a `Term` may use it, but the type is intentionally minimal;
+it is not a general OTP-atom utility.
 
 #### `SupervisorEvent` variants
 
