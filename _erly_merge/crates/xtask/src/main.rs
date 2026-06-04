@@ -331,6 +331,22 @@
 //!                              (typical-analyse-1, single-module, empty) and writes
 //!                              `cprof.etf` into `crates/erly-cprof/tests/fixtures/`.
 //!                              Requires OTP (`escript`) on PATH (pinned via `mise.toml`).
+//!   gen-cluster-ets-oracle     Regenerate the erly-cluster ets inline-parser oracle
+//!                              by driving `oracles/cluster-ets/probe.erl`: starts one
+//!                              real OTP peer node, creates four ETS tables (named set,
+//!                              named bag, named ordered_set, unnamed set) with distinct
+//!                              properties, fixes one via `ets:safe_fixtable/2`, then
+//!                              invokes `ets:all/0`, `ets:info/1`, and `ets:info/2`
+//!                              (fixed + safe_fixed_monotonic_time) via rpc:call.
+//!                              11 scenarios covering all distinct decoder branches:
+//!                              EtsTableId Reference/Name dispatch; EtsType set/bag/
+//!                              ordered_set; EtsProtection public/protected/private;
+//!                              missing-table undefined; fixed true/false/undefined;
+//!                              EtsFixation Fixed/NotFixed/undefined.
+//!                              Runs under the mise-pinned OTP. Writes
+//!                              `cluster_ets_oracle.toml` under
+//!                              `crates/erly-cluster/tests/fixtures/`. Requires `mise`
+//!                              and a reachable `epmd`. See ADR 0008.
 //!   gen-cprof-oracle           Regenerate the erly-cprof differential oracle by
 //!                              driving `oracles/cprof/probe.erl` against the
 //!                              `cprof.etf` files in each fixture directory.
@@ -617,6 +633,7 @@ fn main() {
         Some("gen-eprof-fixtures") => exit_on_err(oracle::gen_eprof_fixtures()),
         Some("gen-eprof-oracle") => exit_on_err(oracle::gen_eprof_oracle()),
         Some("gen-cprof-fixtures") => exit_on_err(oracle::gen_cprof_fixtures()),
+        Some("gen-cluster-ets-oracle") => exit_on_err(oracle::gen_cluster_ets_oracle()),
         Some("gen-cprof-oracle") => exit_on_err(oracle::gen_cprof_oracle()),
         Some("gen-project-lock-fixtures") => exit_on_err(oracle::gen_project_lock_fixtures()),
         Some("gen-project-probe-oracle") => exit_on_err(oracle::gen_project_probe_oracle()),
@@ -682,6 +699,7 @@ fn usage() {
          gen-trace-events-fixtures, gen-trace-events-oracle, \
          gen-mnesia-fixtures, gen-mnesia-oracle, gen-ttb-fixtures, gen-ttb-oracle, \
          gen-fprof-fixtures, gen-fprof-oracle, gen-eprof-fixtures, gen-eprof-oracle, \
+         gen-cluster-ets-oracle, \
          gen-cprof-fixtures, gen-cprof-oracle, \
          gen-project-lock-fixtures, gen-project-probe-oracle, \
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \

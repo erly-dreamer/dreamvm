@@ -62,9 +62,13 @@ routing several submodules through sans-io codec sibling crates
   `tests/realotp.rs` self-skips when `epmd`/`erl` are absent and
   runs by default otherwise (every v0.1 verb, including the codec-
   delegated ones and the ETS fixation verbs against a real fixed
-  table). No committed oracle file at this layer; the ADR-0008
-  oracle for the inline `ets` reply parsing is deferred with an
-  engineering reason -- see the *Deferred* section.
+  table).
+- Committed ADR-0008 differential oracle for the inline `ets`
+  reply parsing: `tests/fixtures/cluster_ets_oracle.toml`
+  (regenerate with `cargo xtask gen-cluster-ets-oracle`);
+  oracle test at `tests/oracle_ets.rs` -- runs by default.
+  11 scenarios cover all distinct decode branches in `parse_all`,
+  `parse_info`, `parse_fixed`, and `parse_fixation`.
 
 **Deferred (not blocking ready):**
 
@@ -790,37 +794,6 @@ record of what the ready bar required lives in git history.
   per-supervisor recursive walk is correct and serviceable;
   the batched variant earns its place when explorer surfaces
   a "thousands of supervisors" workload.
-- **Differential oracle against OTP (ADR 0008) for the `ets`
-  submodule's inline reply parsing.** The codec-sibling-
-  delegated verbs (`process`, `app`, `system`) inherit oracle
-  coverage from the sibling crates they delegate to
-  (`erly-process-info`, `erly-system-info`, `erly-app-runtime`,
-  `erly-net-kernel`, `erly-global`) per the ADR-0017 design.
-  ADR 0016 (adapter-crate carve-out) does not apply to this
-  crate: `erly-cluster` is not a byte-threading adapter but a
-  layer-6 composition crate that owns its own inline `ets`
-  reply parsing (discriminant dispatch over `Reference | Name`
-  for `EtsTableId`; `EtsInfoKey` proplist decode for `info`;
-  fixation state shape for `fixed` / `fixation`). A
-  `gen-cluster-ets-oracle` probe would drive `ets:all/0`,
-  `ets:info/1`, `ets:info/2` (fixation keys) against real OTP
-  ETS tables and commit a TOML with structural oracle entries
-  under `crates/erly-cluster/tests/fixtures/
-  cluster_ets_oracle.toml`.
-  *Engineering reason:* the inline `ets` parsing is
-  interspersed with cluster topology operations; isolating a
-  fixture surface for `all`, `info`, `fixed`, and `fixation`
-  requires standing up a live OTP node with known ETS tables
-  including a fixed one (the `safe_fixtable` pattern), which
-  adds non-trivial fixture-lifecycle design beyond the simple
-  read-only BIF probes. The `erly-ets` sans-io codec crate
-  (Open Question 8) is the longer-term vehicle: once that
-  lands, `cluster::ets` delegates to it and the oracle
-  migrates there.
-  *Trigger:* when a consumer surfaces a wire-shape divergence
-  in the `ets` inline parsing that the hand-built unit tests
-  could not catch, or when the `erly-ets` codec crate lands
-  and cluster delegates the `ets` submodule to it.
 
 ## Definition of done for v0.1
 
@@ -854,6 +827,16 @@ record of what the ready bar required lives in git history.
   `net_ticktime` / `globally_registered_names` /
   `whereis_globally` methods are exercised against the live
   node and asserted on structural shape.
+- Committed ADR-0008 differential oracle for the `ets` inline
+  parsers at `crates/erly-cluster/tests/fixtures/
+  cluster_ets_oracle.toml` (regenerate with `cargo xtask
+  gen-cluster-ets-oracle`). 11 scenarios cover all distinct
+  decode branches: `EtsTableId` Reference/Name dispatch;
+  `EtsType` set/bag/ordered_set; `EtsProtection`
+  public/protected/private; missing-table `undefined`;
+  `fixed` true/false/undefined; `EtsFixation`
+  Fixed/NotFixed/undefined. Oracle test at
+  `tests/oracle_ets.rs` -- runs by default.
 - Unit tests with constructed reply terms covering: every
   parser's happy path; every `ReplyParseError` variant; every
   `ClusterError` variant (including `CompanionRequired`). The
@@ -899,11 +882,16 @@ record of what the ready bar required lives in git history.
   surface. For the codec-sibling-delegated verbs, the sibling
   oracles cover the reply-shape truth; for the `ets` inline
   parsing, the oracle is deferred (see *Deferred*).
-- **Differential oracle (deferred for `ets` inline parsing).**
-  See the *Deferred* section. The codec-sibling-delegated verbs
-  inherit oracle discipline from their respective sibling crates
-  per ADR 0017; ADR 0016 does not apply here (this is not an
-  adapter crate).
+- **Differential oracle for `ets` inline parsing.**
+  `tests/oracle_ets.rs` (runs by default). Committed oracle at
+  `tests/fixtures/cluster_ets_oracle.toml`; regenerate with
+  `cargo xtask gen-cluster-ets-oracle`. Covers all distinct
+  decode branches: `EtsTableId` Reference/Name; `EtsType`
+  set/bag/ordered_set; `EtsProtection` public/protected/private;
+  missing-table `undefined`; `fixed` true/false/undefined;
+  `EtsFixation` Fixed/NotFixed/undefined. The codec-sibling-
+  delegated verbs inherit oracle discipline from their
+  respective sibling crates per ADR 0017.
 - **Session-layer tests** (`tests/session.rs`). Exercises the
   `Session` wrapper against `MockAdapter` -- verifying the
   (build, send, poll, parse) flow collapses correctly. Coverage:

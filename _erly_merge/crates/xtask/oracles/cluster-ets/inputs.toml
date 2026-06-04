@@ -1,0 +1,116 @@
+# inputs.toml -- curated oracle scenarios for erly-cluster ets inline parsers.
+#
+# Goal: one scenario per distinct decode branch in the ets submodule.
+# The probe creates four ETS tables with distinct properties on a real OTP
+# peer and fixes one of them so the fixation-state parsers produce non-trivial
+# results.
+#
+# Tables created on the peer:
+#   oracle_named_set      -- named, public, set       (fixed via safe_fixtable)
+#   oracle_named_bag      -- named, protected, bag    (not fixed)
+#   oracle_named_ordered  -- named, private, ordered_set (not fixed)
+#   an unnamed set        -- reference-identified, public
+#
+# Decoder branches covered:
+#   ets:all              -> list contains Reference (unnamed) + Atom (named) ids
+#   ets:info named       -> proplist for a named table; EtsTableId::Name dispatch
+#   ets:info unnamed     -> proplist for a reference table; EtsTableId::Reference dispatch
+#   ets:info undefined   -> `undefined` atom; missing-table path
+#   ets:info ordered_set -> `type` = ordered_set
+#   ets:info bag         -> `type` = bag, `protection` = protected
+#   ets:info private     -> `protection` = private
+#   ets:info fixed true  -> `true` atom; table is fixed
+#   ets:info fixed false -> `false` atom; table is not fixed
+#   ets:info fixed undef -> `undefined`; table does not exist
+#   fixation fixed       -> {MonoTime, [{Pid, RefCount}]}; Fixed shape
+#   fixation unfixed     -> `false` atom; NotFixed shape
+#   fixation undefined   -> `undefined`; missing-table path
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   op           -- see probe.erl for the full op set
+#   call_arg     -- currently unused; always "-"
+
+# ---------------------------------------------------------------------------
+# ets:all/0
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ets all returns list containing both Reference and Atom ids"
+op          = "all"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# ets:info/1 -- named tables (EtsTableId::Name dispatch)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ets info named set table returns full proplist"
+op          = "info_named"
+call_arg    = "-"
+
+[[input]]
+description = "ets info named bag table has bag type and protected protection"
+op          = "info_bag"
+call_arg    = "-"
+
+[[input]]
+description = "ets info named ordered_set table has ordered_set type and private protection"
+op          = "info_ordered_set"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# ets:info/1 -- unnamed table (EtsTableId::Reference dispatch)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ets info unnamed table returns proplist with Reference id"
+op          = "info_unnamed"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# ets:info/1 -- missing table
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ets info missing table returns undefined atom"
+op          = "info_undefined"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# ets:info/2 -- fixed key
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ets info fixed returns true for a safe_fixtable fixed table"
+op          = "fixed_true"
+call_arg    = "-"
+
+[[input]]
+description = "ets info fixed returns false for an unfixed table"
+op          = "fixed_false"
+call_arg    = "-"
+
+[[input]]
+description = "ets info fixed returns undefined for a missing table"
+op          = "fixed_undefined"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# ets:info/2 -- safe_fixed_monotonic_time key
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ets fixation returns Fixed tuple for a safe_fixtable fixed table"
+op          = "fixation_fixed"
+call_arg    = "-"
+
+[[input]]
+description = "ets fixation returns false atom for an unfixed table"
+op          = "fixation_unfixed"
+call_arg    = "-"
+
+[[input]]
+description = "ets fixation returns undefined atom for a missing table"
+op          = "fixation_undefined"
+call_arg    = "-"

@@ -29,8 +29,8 @@ erly-net-kernel = { path = "../erly-net-kernel" }
 erly-global = { path = "../erly-global" }
 
 [dev-dependencies]
-# Test dependencies used by the realotp integration test and the unit-test
-# routing mock (erly_otp_harness::mock::MockAdapter).
+# Test dependencies used by the realotp integration test, the unit-test
+# routing mock (erly_otp_harness::mock::MockAdapter), and the oracle test.
 # Run realotp with: cargo test -p erly-cluster --test realotp -- --ignored
 erly-erldist = { path = "../erly-erldist" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
@@ -39,3 +39,5 @@ erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-symbols = { path = "../erly-symbols" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-companion-beams = { path = "../erly-companion-beams" }
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }

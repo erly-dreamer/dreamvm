@@ -439,7 +439,11 @@ fn apply_ets_info_key(
             info.compressed = Some(expect_bool(value, "ets:info compressed")?);
         }
         EtsInfoKey::Id => {
-            // `id` is a `tid()`: a reference for unnamed tables, or an atom for named tables.
+            // `id` is a `tid()`. In OTP 23+ this is always an internal reference,
+            // even for named tables -- the Name variant can appear in ets:all/0
+            // output and as a call argument, but the info/1 `id` key returns
+            // the reference-typed internal identifier. The parser accepts both
+            // shapes defensively.
             let id = match value {
                 Term::Reference(r) => EtsTableId::Reference(r.clone()),
                 Term::Atom(a) => EtsTableId::Name(a.clone()),
