@@ -33,6 +33,9 @@ layer 4); this crate owns the connection-driving wrapper:
   encodes its arguments via the sans-io sibling's encoder, drives
   the RPC round trip, and decodes the reply via the sibling's
   decoder.
+- `get_status_many(&mut self, names: &[Term]) -> Vec<Result<SysStatus, SysClientError>>` --
+  sequential batched dispatch over `get_status`; per-entry errors
+  are isolated in the returned `Vec` rather than aborting the batch.
 - `SysClientError` -- the blocking error type, with ten variants
   covering both codec-side failures (re-surfaced via
   `From<SysError>`: `BadRpc`, `UnexpectedReply`, `DecodeStatus`,
@@ -95,8 +98,11 @@ not duplicated here: the codec doc is the authority.
 What this crate adds on top of the codec:
 
 - The `SysClient` type and its `connect` constructor.
-- The six blocking methods that drive each BIF round trip through
-  an `Adapter`.
+- The six blocking BIF methods (`get_status`, `get_state`, `log`,
+  `statistics`, `suspend`, `resume`) that drive each round trip
+  through an `Adapter`.
+- `get_status_many` -- sequential-dispatch batch wrapper over
+  `get_status`; per-entry error isolation via `Vec<Result<...>>`.
 - The five blocking-only `SysClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 - `From<SysError>` so codec errors flatten naturally into the
@@ -126,23 +132,6 @@ the OTP type definition; `flag` arguments use the codec's typed
   Adversarial-input handling is not a goal.
 - **Async surface.** Lives in the future `erly-sys-tokio`
   crate (ADR 0028); out of domain for this blocking crate.
-
-### Deferred (with engineering reason)
-- **Batched `get_status` across a process set.** A helper that
-  issues `get_status` against every process in a name-registered
-  set (e.g. all children of a supervisor returned by a prior
-  `which_children`) would amortise RPC round-trip cost for
-  process-walking consumers. A forensic or dashboard tool walking
-  an entire supervisor tree would need this to avoid per-pid
-  connection overhead. *Engineering reason:* the method signature
-  is `fn get_status_many(&mut self, names: &[Term]) -> Vec<Result<SysStatus, SysClientError>>`
-  -- a sequential dispatch loop over the existing `get_status`
-  method with per-entry error isolation. OTP exposes no batched
-  BIF so the implementation is a blocking loop, not a protocol
-  change. Bounded work; no new deps. *Trigger:* a focused code
-  chunk that adds the method, documents the sequential-dispatch
-  semantics, and adds unit tests covering the mixed-success /
-  mixed-error path.
 
 ## Definition of done for v0.1
 

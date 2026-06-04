@@ -104,6 +104,27 @@ impl<A: Adapter> SysClient<A> {
         parse_get_status_reply(reply, "sys:get_status").map_err(Into::into)
     }
 
+    /// Sequentially dispatches `get_status` against each name; per-entry
+    /// errors are isolated in the returned `Vec` rather than aborting the
+    /// batch.
+    ///
+    /// OTP exposes no batched BIF, so the implementation is a blocking
+    /// sequential loop over the existing [`get_status`] method. A failure on
+    /// one entry (e.g. `{badrpc, noproc}` for a dead process) is stored in
+    /// that slot and iteration continues; the caller receives one `Result`
+    /// per input name.
+    ///
+    /// [`get_status`]: SysClient::get_status
+    pub fn get_status_many(
+        &mut self,
+        names: &[Term],
+    ) -> Vec<Result<erly_sys::SysStatus, SysClientError>> {
+        names
+            .iter()
+            .map(|name| self.get_status(name.clone()))
+            .collect()
+    }
+
     // ----- get_state -----
 
     /// Query `sys:get_state(Name)`.

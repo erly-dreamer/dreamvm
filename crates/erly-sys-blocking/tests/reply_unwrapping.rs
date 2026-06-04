@@ -326,3 +326,44 @@ fn node_down_error_displays_call_name() {
         "NodeDown should display the call name: {msg}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// get_status_many
+// ---------------------------------------------------------------------------
+
+/// Mixed-success / mixed-error batch: three names, first and third succeed,
+/// second returns a `{badrpc, noproc}` envelope (dead process).
+///
+/// Asserts `[Ok(_), Err(BadRpc { .. }), Ok(_)]` -- the failure on entry #2
+/// does not abort the remaining entries.
+#[test]
+fn get_status_many_isolates_per_entry_errors() {
+    let good = status_reply("my_server");
+    let bad = Term::Tuple(vec![atom_term("badrpc"), atom_term("noproc")]);
+    let good2 = status_reply("other_server");
+
+    let mut live = build_live(vec![good, bad, good2]);
+    let names = vec![
+        atom_term("my_server"),
+        atom_term("dead_proc"),
+        atom_term("other_server"),
+    ];
+    let results = live.get_status_many(&names);
+
+    assert_eq!(results.len(), 3, "must return one slot per input name");
+    assert!(
+        results[0].is_ok(),
+        "first entry should succeed, got {:?}",
+        results[0]
+    );
+    assert!(
+        matches!(results[1], Err(SysClientError::BadRpc { .. })),
+        "second entry should be BadRpc, got {:?}",
+        results[1]
+    );
+    assert!(
+        results[2].is_ok(),
+        "third entry should succeed, got {:?}",
+        results[2]
+    );
+}
