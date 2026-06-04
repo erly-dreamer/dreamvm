@@ -309,6 +309,16 @@ this doc becomes a graveyard.
   port if EpmdGuard::start fails on EADDRINUSE. Investigation +
   fix queued; recurrence is real and visible.
 
+  **Closed 2026-06.** Implemented option (d) inside
+  `erly-otp-harness`: `EpmdGuard::start_with_version` now probes
+  the daemon via `port_please` (200ms budget) after spawn to
+  detect a silent `EADDRINUSE` bind failure (hidden by
+  `epmd -daemon`'s double-fork). `OtpFixture::start` retries
+  port allocation + epmd spawn up to 5 times on `None`, each
+  iteration calling `free_port()` for a fresh candidate. A
+  concurrent fixture stress test was added at
+  `tests/concurrent_start.rs`.
+
 - **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
   default flipped from accept-takeover (`true`) to `Decline`.** The
   2026-06-03 audit fix (F-0002) changed the hardcoded `resolve_alive
