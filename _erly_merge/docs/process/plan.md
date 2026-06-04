@@ -49,10 +49,10 @@ Items in `backlog.md`, in priority order:
 
 - **Periodic-audit continuation.** Axis-2 batches 1-5 closed;
   axis-3 batches 1-11 closed (~138/149 crates audited; batch 12
-  approaching coverage saturation); axis-4 batches 1-8 closed
-  (batch 9 in progress). See `periodic-audit.md` for axis/batch
-  status. Fix waves track each audit one-for-one (drift /
-  cosmetic items resolved before next batch).
+  approaching coverage saturation); axis-4 batches 1-9 closed.
+  See `periodic-audit.md` for axis/batch status. Fix waves track
+  each audit one-for-one (drift / cosmetic items resolved before
+  next batch).
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
@@ -76,50 +76,32 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 batch 11 + axis-2 batch 5 drift-fix waves (2026-06).**
+**Axis-4 batch 9 drift-fix wave (2026-06). 7 DRIFT findings closed
+across 7 scope docs (4 commits).**
 
-- **Axis-3 batch 11 (9 DRIFT + 2 COSMETIC closed across 12 crates):**
-
-Twelve-crate slice: erly-anchor-tokio, erly-appup, erly-behaviours,
-erly-code-host-{blocking,core,tokio}, erly-elixir-{dbgi,spec}, erly-file,
-erly-file-blocking, erly-global-host-{blocking,tokio}.
-
-- **erly-anchor-tokio (Finding 1):** added ## Test strategy section before
-  ## DoD listing all four test locations with counts: lifecycle.rs (13),
-  reply_unwrapping.rs (12), realotp.rs (3), src/error.rs (12 inline).
-- **erly-appup (Finding 2):** replaced category bullets with per-file
-  entries covering all six test files with counts: unit_term_shapes.rs (45),
-  unit_errors.rs (26), unit_printer_regressions.rs (2), source_bytes.rs (7),
-  realfixture.rs (2), proptest_round_trip.rs (6).
-- **erly-behaviours (Finding 3):** added counts to all four external file
-  bullets; added inline surface tests bullet for src/surface.rs (3).
-- **erly-code-host-core (Finding 4):** corrected DoD count from 13 to 14;
-  added inline charlist encoder tests bullet for src/host.rs (2, protocol-
-  significant); renamed ## Test discipline to ## Test strategy.
-- **erly-elixir-dbgi (Finding 5):** added ## Test strategy section listing
-  all three test files with counts: unit.rs (36), fixture_beam.rs (11),
-  elixir_dbgi_oracle.rs (1, ADR 0008 oracle).
-- **erly-elixir-spec (Finding 6):** replaced category bullets with per-file
-  entries: src/adapter.rs (23 inline), cross_language_oracle.rs (6, ADR 0008).
-- **erly-file (Finding 7):** added counts to both test file bullets
-  (encoding.rs 18, decoding.rs 57); added src/error.rs bullet (8 inline).
-- **erly-file-blocking (Finding 8):** added counts to all three test file
-  bullets (lifecycle.rs 9, reply_unwrapping.rs 19, realotp.rs 1); added
-  src/error.rs bullet (6 inline).
-- **erly-global-host-tokio (Finding 9):** removed "full parity" and "mirrors
-  blocking sibling" claims from ## Test strategy and ## DoD; replaced with
-  accurate account of 17 tests covered plus the five deferred scenarios named.
-- **erly-code-host-{blocking,tokio} (cosmetic):** renamed ## Test coverage
-  to ## Test strategy in both docs.
-- **erly-global-host-blocking:** clean (no findings).
-
-- **Axis-2 batch 5 (11 DRIFT closed across 6 documents):**
-  `otp-fixture-start-cluster.md` status banner; `companion/erly_companion.md`
-  superseded-design banner + delivery-mechanism contradiction + outside-repo
-  refs; `AGENTS.md` stale node-tokio constraint + ADR-0024 -live suffix +
-  XLive::connect name; `plan.md` closed BIF-codec oracle entry + stale batch
-  markers; `concurrency-buildout-plan.md` historical banner + MSRV 1.75 ->
-  1.88; `posture.md` blank-name placeholder.
+- **erly-trace-tokio (Finding 1):** replaced "view crate per ADR 0016"
+  / "view-crate carve-out" / "view crate" with "adapter-crate oracle
+  carve-out" in Out of scope, Definition of done, and Test strategy.
+  ADR 0016 is the adapter-crate carve-out; ADR 0010 is the view-crate
+  criterion. Same pattern as batch-8 profiler-tokio family.
+- **erly-app-runtime-blocking (Finding 2):** replaced stale
+  "#[ignore] by default" claim in Test strategy with "self-skips when
+  epmd/erl are absent". Actual file uses OtpFixture::start; no
+  #[ignore] attribute present.
+- **erly-app-runtime-tokio (Finding 3):** replaced ADR 0010 ("view
+  crate") citation in Out of scope with correct ADR 0016 wording.
+  Internal contradiction with the Test strategy's correct ADR 0016
+  citation is resolved.
+- **erly-code-blocking (Finding 4):** added oracle-discipline statement
+  to Test strategy: "No separate oracle file. Per ADR 0016 (adapter-
+  crate oracle carve-out), the wire-format oracle lives in erly-code
+  and erly-etf."
+- **erly-file-blocking (Finding 5):** same addition as erly-code-blocking,
+  citing erly-file and erly-etf as oracle owners.
+- **erly-code-host-blocking (Finding 6) + erly-code-host-tokio
+  (Finding 7):** added ADR 0036 oracle-inheritance statement to Test
+  strategy in both bridge scope docs. Model: erly-file-host-blocking /
+  -tokio, which already carried the equivalent statement.
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
