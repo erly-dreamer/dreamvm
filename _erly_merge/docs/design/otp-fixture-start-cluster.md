@@ -1,6 +1,8 @@
 # OtpFixture::start_cluster(n) design
 
-Status: design (not implemented)
+Status: design (implemented; see `erly-otp-harness`). This doc
+records the design rationale and open questions at time of
+implementation.
 
 ## Why
 
