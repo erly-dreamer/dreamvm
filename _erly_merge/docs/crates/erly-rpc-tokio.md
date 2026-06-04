@@ -1,6 +1,6 @@
 # erly-rpc-tokio
 
-Status: in progress (Wave 2 of the concurrency buildout)
+Status: ready (v0.1)
 Release: v0.1
 Layer: 5
 Peer-OTP: not directly applicable (driver tier)
@@ -32,11 +32,11 @@ pub struct AsyncRpcDriver<A: AsyncAdapter> { /* opaque */ }
 
 impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// Construct a driver from an adapter and an Rpc state
-    /// machine. The driver consumes both; access is via step()
-    /// from the host task. Companion `cmd_rx` is the receiver
-    /// half of the command channel the host supplies (the host
-    /// owns the sender to enqueue work).
+    /// machine using the default [`DriverConfig`].
     pub fn new(adapter: A, rpc: Rpc) -> Self;
+
+    /// Construct a driver with explicit configuration.
+    pub fn with_config(adapter: A, rpc: Rpc, config: DriverConfig) -> Self;
 
     /// Run one inbound-event cycle plus bounded outbound
     /// sends, then yield. The host (pool / node task) calls
@@ -65,8 +65,9 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     pub fn cancel(&mut self, pending_id: PendingId);
 
     /// Shutdown: drain pending wakers (each receives a Closed
-    /// signal), close the adapter cleanly.
-    pub async fn shutdown(self) -> Result<(), A::Error>;
+    /// signal) and return. The adapter is dropped; no send is
+    /// attempted on the way out.
+    pub async fn shutdown(self);
 }
 
 pub enum StepResult {
@@ -124,6 +125,16 @@ pub enum DriverEvent {
     /* internal events for the pool / node host */
 }
 
+/// Default per-call RPC round-trip deadline used by a freshly-built
+/// `AsyncClient` until `set_rpc_timeout` overrides it. 5 seconds.
+pub const DEFAULT_RPC_TIMEOUT: Duration;
+
+/// Result of `AsyncClient::shutdown`.
+pub struct ShutdownResult {
+    /// `true` if the driver task exited cleanly; `false` if it panicked.
+    pub clean: bool,
+}
+
 /// Standalone async client base. Spawns its own driver task
 /// via `drive_loop`; consumers who already have a pool / node
 /// task should use `drive_loop` directly with their existing
@@ -151,6 +162,12 @@ where E: std::error::Error + Send + Sync + 'static
     /// caller's runtime owns the task; drop the client to
     /// cleanly shut down.
     pub fn spawn(adapter: A, rpc: Rpc) -> Self;
+
+    /// The per-call RPC timeout. Defaults to `DEFAULT_RPC_TIMEOUT`.
+    pub fn rpc_timeout(&self) -> Duration;
+
+    /// Set the per-call RPC timeout.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
     /// Run one RPC round trip with the client's configured
     /// timeout. The driver allocates the PendingId internally
@@ -251,26 +268,43 @@ at the pool tier and above, and `erly-rpc-tokio` is below it.
 - **Blocking driver.** In `erly-rpc-blocking`.
 
 #### Deferred
-- None at v0.1.
+- **Multi-pending stress test (100 concurrent `run_rpc`).** The
+  current `MockAsyncAdapter` captures one alias at a time (single-
+  slot); exercising 100 independent concurrent calls requires a
+  multi-slot async mock not yet in `erly-otp-harness`. The
+  sequential multi-pending path is already exercised by
+  `multi_pending_resolves_independently`. Deferred until the
+  harness gains a multi-slot async mode.
+- **Backpressure / bounded-drain responsiveness test.** Verifying
+  that `max_outbound_per_step` keeps command-intake responsive
+  under a large outbound burst requires a slow async adapter (one
+  whose `send` yields without immediately returning). The current
+  harness has no rate-limited async mock mode. Deferred until
+  `erly-otp-harness` gains a yielding-send adapter.
+- **`step()` polling cadence / explicit `poll` timeout.** Whether
+  `step()` should impose its own timeout around `adapter.poll()`
+  via `tokio::time::sleep`. Idle waiting is parked-task-cheap on
+  tokio; defer until first consumer complains.
 
 ## Definition of done
 
-- [ ] `just preflight` passes.
-- [ ] Layer 5 in xtask layer map.
-- [ ] Inherits `erly-rpc`'s ADR 0008 oracle (state machine
+- [x] `just preflight` passes.
+- [x] Layer 5 in xtask layer map.
+- [x] Inherits `erly-rpc`'s ADR 0008 oracle (state machine
   semantics).
-- [ ] Sibling-equivalence tests vs `erly-rpc-blocking::drive`:
+- [x] Sibling-equivalence tests vs `erly-rpc-blocking::drive`:
   same inputs produce same outputs.
-- [ ] Cancellation-safety tests on all async methods.
-- [ ] Driver-panic isolation test: panic the driver task;
+- [x] Cancellation-safety tests on all async methods.
+- [x] Driver-panic isolation test: panic the driver task;
   outstanding oneshot receivers resolve to `DriveError::
   DriverGone`.
 - [ ] Multi-pending stress test: 100 concurrent `run_rpc`
   calls; replies dispatch correctly via alias / spawn
-  indices.
+  indices. **Deferred** (see Out of scope / Deferred above).
 - [ ] Backpressure test: drive outbound at higher rate than
   adapter can send; verify command intake stays responsive
-  due to bounded drain.
+  due to bounded drain. **Deferred** (see Out of scope /
+  Deferred above).
 
 ## Trust model
 
@@ -309,16 +343,6 @@ Tokio multi-thread. `AsyncAdapter` is `Send`-bounded;
 - `erly-symbols` (identity)
 - `tokio` (`sync`, `time`, `rt`, `macros`)
 - `thiserror`
-
-## Open questions
-
-1. **`step()` polling cadence vs adapter.poll() timeout**:
-   the driver's `step()` calls `adapter.poll().await`. Tokio
-   adapters typically use `tcp_stream.readable().await` which
-   has no explicit timeout; should `step()` impose one via
-   `tokio::select!` with `tokio::time::sleep`? Defer until
-   first consumer complains; idle waiting is parked-task-
-   cheap on tokio.
 
 ## Notes on shape
 

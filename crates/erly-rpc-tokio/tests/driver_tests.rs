@@ -6,6 +6,14 @@
 //! - Multi-pending (concurrent calls resolve independently).
 //! - Driver-gone propagation when the driver task panics.
 //! - Adapter-error propagation.
+//!
+//! Deferred (require harness extensions not yet present):
+//! - `multi_pending_stress_100`: 100 concurrent `run_rpc` calls resolving via
+//!   independent aliases. Needs a multi-slot async mock (the current mock
+//!   captures one alias at a time).
+//! - `backpressure_bounded_drain`: adapter whose `send` yields before
+//!   returning, so the bounded-drain cap is observable. Needs a slow /
+//!   rate-limited async mock mode not yet in `erly-otp-harness`.
 
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -450,4 +458,83 @@ async fn async_client_timeout_returns_drive_error() {
     );
 
     client.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Driver-panic isolation: panic in the driver task => DriverGone on reply_rx
+// ---------------------------------------------------------------------------
+
+// A minimal panic adapter: `poll()` panics unconditionally.
+// Used only inside a #[tokio::test()] that catches the panic via catch_unwind
+// so the test harness sees the driver task exit cleanly.
+mod panic_adapter {
+    use erly_erldist::{AsyncAdapter, DFlags, DistEvent, DistMessage};
+    use std::fmt;
+
+    #[derive(Debug)]
+    pub struct PanicOnPollError;
+    impl fmt::Display for PanicOnPollError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "panic-on-poll")
+        }
+    }
+    impl std::error::Error for PanicOnPollError {}
+
+    pub struct PanicAdapter;
+
+    impl AsyncAdapter for PanicAdapter {
+        type Error = PanicOnPollError;
+
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), PanicOnPollError> {
+            Ok(())
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, PanicOnPollError> {
+            panic!("PanicAdapter: simulated driver-task panic");
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn driver_panic_produces_driver_gone() {
+    use erly_rpc::RpcEnvelope;
+    use erly_rpc_tokio::AsyncClient;
+    use panic_adapter::PanicAdapter;
+
+    #[derive(Debug)]
+    struct TestError(String);
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
+        }
+    }
+    impl std::error::Error for TestError {}
+    impl From<DriveError<panic_adapter::PanicOnPollError>> for TestError {
+        fn from(e: DriveError<panic_adapter::PanicOnPollError>) -> Self {
+            TestError(format!("{e:?}"))
+        }
+    }
+
+    let rpc = mock_rpc();
+    let client: AsyncClient<PanicAdapter, TestError> = AsyncClient::spawn(PanicAdapter, rpc);
+
+    let envelope = RpcEnvelope {
+        module: atom("m"),
+        function: atom("f"),
+        args: Term::Nil,
+        label: "f",
+    };
+
+    // The driver task panics on poll(). run_rpc should see DriverGone.
+    let result = client.run_rpc(envelope).await;
+    assert!(result.is_err(), "expected DriverGone, got Ok: {result:?}");
+    let err_msg = format!("{:?}", result.unwrap_err());
+    assert!(
+        err_msg.contains("DriverGone") || err_msg.contains("driver"),
+        "error should mention DriverGone: {err_msg}"
+    );
 }
