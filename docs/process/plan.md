@@ -140,6 +140,14 @@ behind Phase 7.  This session's landed work since the `v0.5.0` tag:
   `270051a`, chunk 4).  `Port::spawn` drops the pointless async
   wrapper; `Port::write` routed via `trap_io`; `Port::close`
   fire-and-forget kill+wait spawn.
+- **`dreamvm-bif-pg` three `block_on` sites eliminated** (commit
+  `aaf436d`, chunk 5).  `bif_which_groups` / `bif_get_members` /
+  `bif_get_local_members` all route via `trap_io`; `PgScope` lost
+  its `handle: Handle` field + `block_on` method.  The
+  `Result<Term, Exception>` -> `Term`-only `TrapResult` channel
+  encodes the `PgClientError` as a term rather than injecting an
+  exception (documented; non-issue because production auto-loads
+  `pg.beam`). **Sync `block_on` pattern eliminated workspace-wide.**
 - **`Repr::Map(_)` raw-construction sweep** (commit `e940b47`).
   Callers across 11 crates migrated to
   `Term::map_from_pairs` / `map_from_sorted`; sorted-key invariant
@@ -181,12 +189,6 @@ The substrate-cleanup queue ordered by leverage; each is a
 distinct task in the session task list and may run across
 multiple sessions:
 
-- **`block_on` chunks 2-5** (task #2).  Chunk 2 (dreamvm-bif-ssl
-  Category 1 -- listener close + peercert) + chunk 3 (ssl socket
-  close trap + sweep) currently in flight as a subagent.
-  Remaining: chunk 4 (dreamvm-port: `cmd.spawn` + write/close
-  trap) and chunk 5 (dreamvm-bif-pg, substantial -- struct-
-  dispatch path).  See `block-on-elimination-survey.md`.
 - **Move trap state onto `Process`** (task #4).  Kills the global
   `async_bif::registry`; trap Future + result slot live on the
   `Process` directly.  Best landed *after* the `block_on` chunks
@@ -206,9 +208,10 @@ multiple sessions:
   Investigative; `DREAMVM_TRACE_REF_TO_LIST` env-gate landed in
   commit `4408960` -- next failing-acceptance run confirms
   whether the BIF is reached at all.
-- **`#[bif]` macro migration** (task #74).  Six hand-written-shim
-  BIF crates (asn1 / pg / crypto / inet / ssl / file).
-  dreamvm-bif-asn1 in flight as the trailblazer.
+- **`#[bif]` macro migration** (task #74).  5 of 6 landed this
+  session.  Remaining: dreamvm-bif-pg (struct-dispatch path; the
+  pg block_on chunk converted dispatch to `trap_io`; macro
+  migration is now bounded but still a follow-up chunk).
 - **Adopt `tracing` crate for substrate instrumentation**
   (task #73).  Replace the env-gated `eprintln!` zoo with
   structured spans + `EnvFilter`.

@@ -51,14 +51,15 @@ due. Each item below is "do this and a whole class of bugs goes away"
 rather than "this specific bug needs fixing." Ranked by what unblocks
 the most other work first.
 
-- **Eliminate sync `Handle::block_on` from BIF bodies.** Chunks
-  1-4 LANDED across this session: dreamvm-bif-inet (d2a2d83),
-  dreamvm-bif-ssl (57a9bd7), dreamvm-port (270051a), per the
-  5-chunk plan in `block-on-elimination-survey.md`. Remaining:
-  dreamvm-bif-pg (chunk 5, substantial because `PgBifDispatch`
-  is struct-dispatch not the `BifFn` pointer table; needs
-  `Arc<PgScope>` threading + `Send + 'static` bound
-  verification). Promote when the pg chunk lands.
+- **Eliminate sync `Handle::block_on` from BIF bodies.** CLOSED
+  this session per `block-on-elimination-survey.md`: all 5
+  chunks landed (inet `d2a2d83`, ssl `57a9bd7`, port `270051a`,
+  pg `aaf436d`). `run_blocking_io` helper deleted. Workspace-wide
+  pattern eliminated. Sub-issue surfaced by pg: the
+  `Result<Term, Exception>` -> `Term`-only `TrapResult` channel
+  cannot inject exceptions at resume, so pg encodes
+  `PgClientError` as a term. The exception-injection substrate
+  is task #4 (move trap state onto Process) territory.
 
 - **Move trap state onto the `Process`; kill the global
   `async_bif::registry`.** Today the trap registry is a global
@@ -374,8 +375,9 @@ In-DREAM cleanup blocked on concrete dependencies.
   dreamvm-bif-asn1 (014c5fa+1acc0e1), dreamvm-bif-crypto
   (bfaa192), dreamvm-bif-file (a16a26f), dreamvm-bif-ssl
   (7586242), dreamvm-bif-inet (93ea984) landed this session.
-  Remaining: dreamvm-bif-pg (deferred -- struct-dispatch path
-  per `block-on-elimination-survey.md`).
+  Remaining: dreamvm-bif-pg. The pg block_on chunk (`aaf436d`)
+  converted dispatch to `trap_io` so the macro migration is
+  now bounded; promote next.
 
 ## Known issues (latent)
 
