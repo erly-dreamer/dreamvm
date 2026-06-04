@@ -653,15 +653,20 @@ impl Adapter for MockAdapter {
 
     /// Diverges from real `Adapter` impls in several intentional ways:
     ///
-    /// **Never blocks.** In all modes, returns immediately rather than
-    /// waiting up to `timeout`. When a mode has no event ready (empty reply
-    /// queue, post-close, etc.) returns `Ok(vec![])` without sleeping.
-    /// Consumers' `drive_pending`-style loops enforce their own deadlines
-    /// via `Instant::now()` checks; this matches how consumers already use
-    /// the trait against a real `DistConnection` (where `poll` *does*
-    /// block). Tests asserting "no reply" should still pass a small
-    /// `timeout` and rely on the consumer's deadline accounting to surface
-    /// the timeout error; the adapter returning early is a feature.
+    /// **Blocks when idle.** When a mode has no event ready (empty reply
+    /// queue, post-close, etc.), `poll` sleeps for `timeout` before returning
+    /// `Ok(vec![])`. This mirrors real `DistConnection::poll`, which blocks
+    /// until I/O arrives or the timeout fires. Without the sleep, pool-style
+    /// consumers whose worker threads call `poll` in a tight loop would
+    /// busy-spin at full CPU speed, starving sibling workers and causing
+    /// non-deterministic event-ordering races under parallel test load.
+    /// `timeout == Duration::ZERO` skips the sleep so `poll_events(ZERO)`
+    /// callers remain non-blocking.
+    ///
+    /// **Modes that return events return immediately.** When an event IS
+    /// available (pending reply, Tick, first Closed, one-shot message),
+    /// `poll` returns it without sleeping. The sleep only applies to the
+    /// "nothing to return right now" path.
     ///
     /// **Never returns `Err(PeerNotResponding)`.** Real
     /// `DistConnection::poll` returns `Err(PeerNotResponding)` when no
@@ -686,13 +691,13 @@ impl Adapter for MockAdapter {
     /// mode from `Replies`. A single `MockAdapter` instance cannot
     /// interleave application replies and tick events. Tests that need
     /// to assert tick-and-reply interleaving require a real connection.
-    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
         match &mut self.mode {
-            Mode::Failing => Ok(vec![]),
+            Mode::Failing => idle(timeout),
             Mode::Ticking => Ok(vec![DistEvent::Tick]),
             Mode::WithExit { pending } => {
                 let Some((from, to, reason)) = pending.take() else {
-                    return Ok(vec![]);
+                    return idle(timeout);
                 };
                 Ok(vec![DistEvent::Message(Box::new(DistMessage::Exit {
                     from,
@@ -703,7 +708,7 @@ impl Adapter for MockAdapter {
             }
             Mode::Fanout { pending } => {
                 let Some(pairs) = pending.take() else {
-                    return Ok(vec![]);
+                    return idle(timeout);
                 };
                 let events = pairs
                     .into_iter()
@@ -724,7 +729,7 @@ impl Adapter for MockAdapter {
                         reason: NodeDownReason::ConnectionClosed,
                     }])
                 } else {
-                    Ok(vec![])
+                    idle(timeout)
                 }
             }
             Mode::Closing {
@@ -737,41 +742,63 @@ impl Adapter for MockAdapter {
                         reason: reason.clone(),
                     }])
                 } else {
-                    Ok(vec![])
+                    idle(timeout)
                 }
             }
             Mode::SlowDrain { pending_polls, .. } => {
                 *pending_polls = pending_polls.saturating_sub(1);
-                Ok(vec![])
+                idle(timeout)
             }
             Mode::InboundCall { pending } => {
                 let Some(msg) = pending.take() else {
-                    return Ok(vec![]);
+                    return idle(timeout);
                 };
                 Ok(vec![DistEvent::Message(msg)])
             }
             Mode::Replies {
                 pending_alias,
                 replies,
-            } => synthesise_alias_reply(pending_alias, replies),
+            } => {
+                let r = synthesise_alias_reply(pending_alias, replies)?;
+                if r.is_empty() {
+                    return idle(timeout);
+                }
+                Ok(r)
+            }
             Mode::RepliesThenDrop {
                 pending_alias,
                 replies,
                 closed_emitted,
             } => {
                 if !replies.is_empty() {
-                    synthesise_alias_reply(pending_alias, replies)
+                    let r = synthesise_alias_reply(pending_alias, replies)?;
+                    if r.is_empty() {
+                        return idle(timeout);
+                    }
+                    Ok(r)
                 } else if !*closed_emitted && !self.sent.lock().unwrap().is_empty() {
                     *closed_emitted = true;
                     Ok(vec![DistEvent::Closed {
                         reason: NodeDownReason::ConnectionClosed,
                     }])
                 } else {
-                    Ok(vec![])
+                    idle(timeout)
                 }
             }
         }
     }
+}
+
+/// Sleep for `timeout` (if non-zero) then return `Ok(vec![])`.
+///
+/// Called by `MockAdapter::poll` when a mode has no event ready. The sleep
+/// makes the mock behave like a real blocking adapter: the caller blocks for
+/// the requested timeout rather than spinning at full CPU speed.
+fn idle(timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
+    if !timeout.is_zero() {
+        std::thread::sleep(timeout);
+    }
+    Ok(vec![])
 }
 
 /// Pop the next reply off `replies` and emit it as an `AliasSend` event
