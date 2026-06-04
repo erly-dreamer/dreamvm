@@ -2338,7 +2338,7 @@ impl Scheduler {
     pub fn init_otp_logger_ets(&mut self) {
         use dreamvm_ets::{TableOptions, TableType};
         use dreamvm_term::{Repr, Term};
-        use erly_symbols::{Atom, Pid as ErlPid};
+        use erly_symbols::Pid as ErlPid;
 
         // Check if the `logger` named table already exists.
         if self.ets_registry.get_by_name("logger").is_some() {
@@ -2351,15 +2351,13 @@ impl Scheduler {
             .expect("atom table cap exceeded for 'logger'");
         let logger_term = Term(Repr::Atom(logger_atom));
 
-        // Owner: use a placeholder PID (the table is named + global; the
-        // owner just prevents immediate GC and is not used for access checks
-        // on named tables in DREAM's implementation).
-        let owner = ErlPid::new(
-            Atom::from_utf8(b"nonode@nohost").expect("static atom"),
-            0,
-            0,
-            0,
-        );
+        // Owner: synthesise a pid stamped with the live node atom (the table
+        // is named + global; the owner just prevents immediate GC and is not
+        // used for access checks on named tables in DREAM's implementation).
+        // Read the live node from the process table rather than hardcoding
+        // `nonode@nohost` so a `-name` daemon sees its own node atom in
+        // `ets:info(logger, owner)` rather than the boot sentinel.
+        let owner = ErlPid::new(self.process_table().local_node().clone(), 0, 0, 0);
 
         let opts = TableOptions {
             table_type: TableType::Set,
