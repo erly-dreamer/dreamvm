@@ -351,6 +351,25 @@ impl DaemonGuard {
         self.child.as_ref().map(Child::id)
     }
 
+    /// Whether the daemon child has already exited.
+    ///
+    /// Polls `Child::try_wait` without blocking. Returns `true` when the
+    /// process has exited (status reaped) and `false` while it's still
+    /// running. `None` when the guard already SIGKILL'd or never spawned.
+    ///
+    /// Used by perf / liveness probes that need to fail fast on a daemon
+    /// that died before reaching the asserted-on state (binding the
+    /// endpoint port, joining the cluster, etc.) rather than waiting out
+    /// the test's outer deadline.
+    pub fn has_exited(&mut self) -> Option<bool> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(_)) => Some(true),
+            Ok(None) => Some(false),
+            Err(_) => Some(true), // pid is dead enough; can't observe further.
+        }
+    }
+
     /// `kill -9` this daemon (the crash-handling trigger: an abrupt SIGKILL, no
     /// orderly shutdown, so the surviving peers observe a dropped connection ->
     /// `{nodedown, Node}`). Idempotent: a second call is a no-op.

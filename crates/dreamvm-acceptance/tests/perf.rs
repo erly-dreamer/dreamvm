@@ -95,7 +95,7 @@ const DEADLINE_MS: u128 = 10_000;
 fn g3a_cold_start_under_threshold() {
     let started_at = Instant::now();
 
-    let daemon = match start_single_daemon_no_dist_with_acceptance_app() {
+    let mut daemon = match start_single_daemon_no_dist_with_acceptance_app() {
         Some(d) => d,
         None => {
             eprintln!(
@@ -116,6 +116,17 @@ fn g3a_cold_start_under_threshold() {
         if TcpStream::connect_timeout(&addr, Duration::from_millis(5)).is_ok() {
             elapsed = Some(started_at.elapsed());
             break;
+        }
+        // Fail fast if the daemon died before binding the endpoint --
+        // a panic / config error / supervisor cascade is informative,
+        // and waiting out the soft deadline (10s) for a corpse wastes
+        // CI time. has_exited returns Some(true) only when the child
+        // is reaped; the dropped guard cleans up regardless.
+        if matches!(daemon.daemon.has_exited(), Some(true)) {
+            panic!(
+                "daemon child exited before binding endpoint port {port} \
+                 (likely a panic / boot crash; check the daemon stdout/stderr)"
+            );
         }
         std::thread::sleep(Duration::from_millis(1));
     }
