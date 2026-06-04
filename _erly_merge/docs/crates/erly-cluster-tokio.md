@@ -221,9 +221,9 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
   companion-module query support at the tokio tier. The blocking sibling uses
   a synchronous companion load; the async equivalent needs a design pass.
   Deferred pending async anchor or companion-module query support.
-- **`system_info` (multi-key bulk form).** Deferred -- composable over
-  `system_info_one`; no consumer has surfaced the need for the bulk form at
-  the tokio tier.
+- **`system_info` (multi-key bulk form).** <!-- allowed-no-consumer -->
+  Deferred -- composable over `system_info_one`; the bulk form is
+  speculative ergonomics on an already-complete single-key surface.
 - **`nodes_connected` (`erlang:nodes(connected)`).** Deferred for consistency
   with the blocking sibling's scope at time of build; composable via
   `nodes_filtered(NodeFilter::Connected)` once that is confirmed equivalent.
