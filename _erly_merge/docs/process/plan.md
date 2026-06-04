@@ -47,18 +47,9 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Phase-9.5 BIF-codec oracle implementation chunks
-  (sequenced).** All 8 BIF codec crates plus erly-cluster /
-  erly-cluster-mutate inline-parsing cases now classify the
-  missing oracle as deferred-with-engineering-reason under
-  ADR 0008 + ADR 0017. persistent-term shipped 2026-06
-  (pilot). Remaining: supervisor + process-info + system-info
-  (in flight as parallel oracle-build chunks), then
-  app-runtime + net-kernel + pg + global, then the
-  cluster/cluster-mutate inline-parsing entries.
-- **Periodic-audit continuation.** Axis-3 batch 9 (next
-  periodic-audit slice). Axis-4-b5, axis-2-b3, axis-3-b7, and
-  axis-3-b8 closed.
+- **Periodic-audit continuation.** Axis-2 batch 5 in progress;
+  axis-3 closed (10 batches); axis-4 closed (8 batches). See
+  `periodic-audit.md` for axis/batch status.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
   Needed before cover-tokio's form-patch + ClusterCoverSession
   deferrals can close.
@@ -85,7 +76,17 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 batch 10 drift-fix wave (2026-06). 11 DRIFT closed, 0 BLOCKERS.**
+**Axis-2 batch 5 drift-fix wave (2026-06). 11 DRIFT closed, 0 BLOCKERS.**
+
+Six files fixed: `docs/design/otp-fixture-start-cluster.md`
+(status banner), `docs/companion/erly_companion.md` (superseded
+design banner + delivery-mechanism contradiction + outside-repo
+refs), `AGENTS.md` (stale node-tokio constraint + ADR-0024 -live
+suffix + XLive::connect name), `docs/process/plan.md` (closed
+BIF-codec oracle entry + stale batch markers),
+`docs/process/concurrency-buildout-plan.md` (historical banner +
+MSRV 1.75 -> 1.88), `docs/stewardship/posture.md`
+(blank-name placeholder).
 
 Twelve-crate slice: erly-code BIF triplet, erly-global pair, erly-pg pair,
 erly-io-host pair, erly-file-host pair, erly-port-info-blocking.
