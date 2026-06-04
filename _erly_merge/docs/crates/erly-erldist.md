@@ -1320,7 +1320,8 @@ the work that makes it honest to ship without it now.
 
 ## Test strategy
 
-- **Unit tests.** `tests/erldist_unit.rs`. Per-stage
+- **Unit tests.** `tests/handshake_unit.rs` and
+  `tests/connection_unit.rs`. Per-stage
   handshake transitions: each `HandshakeState` wired with
   hand-constructed canonical bytes per the wire-format
   references; assert the emitted `HandshakeEvent` list and
