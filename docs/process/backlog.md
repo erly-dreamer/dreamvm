@@ -124,42 +124,6 @@ the most other work first.
   Compounds: every substrate bug in the next year is cheaper
   by adopting this once.
 
-- **Bias substrate-decision-time toward the smoke-test
-  discipline.** `docs/process/smoke-test-discipline.md` is
-  underused -- we apply it to chunky milestones but not to
-  substrate refactors. "If I move trap state onto Process,
-  what does a Phoenix-dev persona see differently?" pulls
-  subtle UX/operator concerns up earlier than the empirical
-  loop does. Methodology, not a chunk; bake into the loop
-  doc.
-
-- **Multi-scheduler-readiness audit on each substrate
-  change.** v0.5 single-scheduler is deferred to v0.6, but
-  every substrate decision today bakes in single-scheduler
-  assumptions (global trap registry, thread-local
-  pending-trap, single `current_pid`, etc). Each substrate
-  refactor should ask "would this be different if I knew
-  multi-scheduler was coming v0.6?" Bias the simpler
-  refactors that way. Methodology, not a chunk.
-
-- **Bias toward minimal-daemon test rigs alongside the
-  empirical loop.** The Phase 6.3 substrate gap can't be
-  reproduced in a unit test today because it needs the full
-  Phoenix boot. A "minimal-daemon harness" that exercises the
-  run-loop + a single trapping BIF + dist accept without
-  booting LiveView would have caught the bug I chased this
-  session in minutes instead of a full session. Build
-  alongside the next substrate refactor.
-
-- **Re-examine the BIF intercept-vs-auto-load boundary.**
-  We intercept some (ssl:*, gen_tcp:*) and auto-load others
-  (pg, logger). Each intercept is a future divergence risk:
-  OTP changes its BIF, our intercept stays behind. **Fix:**
-  intercept FEWER things; lean harder on auto-load + the
-  trap substrate. Native intercepts for hot paths only, only
-  when measured. Methodology, not a chunk; apply on every
-  proposed new intercept.
-
 ## BEAM-compat bugs (substantial substrate)
 
 Each is a real architecture chunk -- not blocked, just substantial.
@@ -618,6 +582,35 @@ cold pickup knows it exists.
 ## Methodology / cross-session observations
 
 Not work items; design lessons that should bias future decisions.
+
+- **Bias substrate-decision-time toward smoke-test discipline.**
+  `docs/process/smoke-test-discipline.md` is underused -- applied
+  to milestone acceptance, not substrate refactors. "If I move
+  trap state onto Process, what does a Phoenix-dev persona see
+  differently?" pulls UX/operator concerns up earlier than the
+  empirical loop. Cross-ref `resilience.md`.
+
+- **Multi-scheduler-readiness audit on each substrate change.**
+  v0.5 ships single-scheduler; multi-scheduler is v0.6+. Every
+  substrate refactor today should ask: "would this be different
+  if I knew multi-scheduler was coming v0.6?" Bias the simpler
+  refactor that way. Per `resilience.md` ("Single-scheduler
+  assumptions accrete silently").
+
+- **Bias toward minimal-daemon test rigs.** The Phase 6.3
+  substrate gap could not be reproduced in a unit test because it
+  needed the full Phoenix boot. A minimal-daemon harness that
+  exercises the run-loop + a single trapping BIF + dist accept
+  without booting LiveView would have caught the bug in minutes
+  instead of a full session. Build alongside the next substrate
+  refactor.
+
+- **Re-examine the BIF intercept-vs-auto-load boundary.** We
+  intercept some (ssl, gen_tcp) and auto-load others (pg, logger).
+  Each intercept is a future divergence risk: OTP changes its BIF,
+  our intercept stays behind. Intercept fewer things; lean on
+  auto-load + the trap substrate. Native intercepts for hot paths
+  only, only when measured. Apply on every proposed new intercept.
 
 - **Intercept-shadows-real-code is a recurring design debt
   pattern.** Each new BIF intercept should declare its
