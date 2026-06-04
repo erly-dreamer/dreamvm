@@ -190,28 +190,24 @@ copying.
 
 ### Why now (cheap), why never-again (retrofit cost)
 
-The OTP-service hosts past the in-progress few are **not built yet**
-(erly Waves 5-9, mostly `anticipated`). Writing them generic-over-the-
-trait from day one costs nothing extra: there is no fleet to retrofit.
-The host design is already consumer-driven / effect-emitting, so the
-seam is a mechanical lift of `&mut Node` calls onto `&mut impl
-NodeSubstrate` -- the operation surface is already enumerated in the host
-scope docs.
+This work has shipped. The rationale above was accurate at decision
+time -- the host fleet was not yet built. Writing the hosts
+generic-over-the-trait from day one cost nothing extra: there was no
+fleet to retrofit at the time.
 
-The only retrofit cost is:
+The retrofit was:
 
 1. `erly-node-blocking` (and `erly-node-tokio`) **implement** the trait
-   -- thin, since they already have most operations (the sends,
+   -- thin, since they already had most operations (the sends,
    monitors, links, exit, register/whereis, `reply_gen_call` /
    `reply_handle`, pid/ref allocation). The genuinely new Node surface
-   is small: `spawn_local` / `spawn_local_named` (today only
-   `local_pid` + `register_name` exist) and `start_timer` /
-   `cancel_timer` (not on the surface yet) -- both already flagged as
-   "Required Node API extensions" in ADR 0031.
-2. The **already-built** hosts re-target the trait:
+   was small: `spawn_local` / `spawn_local_named` and `start_timer` /
+   `cancel_timer` -- both flagged as "Required Node API extensions" in
+   ADR 0031.
+2. The **already-built** hosts re-targeted the trait:
    `erly-genserver-blocking`, `erly-supervisor-host-blocking`,
    `erly-pg-host-{blocking,tokio}`, `erly-global-host-*`,
-   `erly-erpc-host-*` (whichever have landed). Mechanical.
+   `erly-erpc-host-*`. Mechanical. All are now `Status: ready`.
 
 And **pre-1.0 / zero users / nothing on crates.io means no backcompat
 obligation whatsoever** (`06-concurrency-direction.md` Backcompat
