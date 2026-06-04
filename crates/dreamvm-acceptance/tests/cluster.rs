@@ -854,15 +854,6 @@ async fn mount_lv(
 /// counter went up. This proves the broadcast crossed the dist mesh,
 /// not just the local node's pubsub.
 #[test]
-#[ignore = "Phase 6.3 substrate: WS mount path is green (this test mounts \
-            cleanly on n1 and n2 + phx_join returns ok), but the broadcast \
-            from n2 does NOT reach n1's LiveView socket within 30s. \
-            Phoenix.PubSub.PG2 (the default adapter) uses pg to track \
-            subscribers; the pg cross-node delivery surface needs \
-            characterisation. The test body is wired and exercises the \
-            phx_event \"increment\" -> handle_event -> PubSub.broadcast -> \
-            handle_info({:bump, 1}) -> diff shape end-to-end; unblocking is \
-            a Phoenix.PubSub-adapter / pg-mesh substrate concern."]
 fn g1b_pubsub_broadcast_crosses_nodes() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
         return;
