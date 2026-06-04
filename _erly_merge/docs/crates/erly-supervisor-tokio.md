@@ -1,59 +1,313 @@
 # erly-supervisor-tokio
 
-Status: anticipated (Wave 4 of the concurrency buildout)
+Status: ready
+Release: v0.1
 Layer: 5 (depends on `erly-supervisor`, `erly-symbols`, `erly-etf`,
-`erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
+`erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`;
+same-layer DAG over `erly-erldist-tokio` per ADR 0009)
 Peer-OTP: 26.0+ (inherits from `erly-supervisor`)
 
 ## What this crate is
 
-The async tokio client half of ADR 0017's sans-io / -tokio pair for the OTP
-`supervisor` module. The async counterpart of `erly-supervisor-blocking`;
-pairs with `erly-supervisor` (the sans-io codec, layer 4). This crate owns
-the async connection-driving wrapper:
+The async tokio client half of the ADR-0029 capability triplet for OTP's
+`supervisor` module. Pairs with the sans-io codec in `erly-supervisor`:
+the codec owns the wire shapes and decoders; this crate owns the async
+connection-driving client.
 
-- `SupervisorClient<A: AsyncAdapter>` -- a connection-owning async client
-  generic over the `erly_erldist::AsyncAdapter` trait.
-- `SupervisorClient::connect(local, peer, cookie, options).await` --
-  performs the EPMD lookup + dist handshake + local-caller synthesis,
-  returning a ready-to-use client. The **standalone** constructor per ADR 0022;
-  fabricates a `self_pid`. Spawns an inner `AsyncClient` driver task.
-- `SupervisorClient::with_adapter(adapter, rpc, peer_info)` -- test-only
-  constructor for `MockAsyncAdapter`-backed unit tests.
-- One typed async method per BIF: `which_children`, `count_children`,
-  `get_childspec`, `get_callback_module`, `restart_child`, `terminate_child`,
-  `delete_child`, and `start_child`. Each encodes via the sans-io sibling's
-  encoder, drives the async RPC round trip via `AsyncClient::run_rpc`, and
-  decodes the reply via the sibling's decoder.
-- `SupervisorClientError` -- the async error type, mirroring the blocking
-  sibling's variants with `DistTokioError` in place of `DistBlockingError`
-  and `DriverGone` added for async driver-task failure. Implements
-  `From<DriveError<A::Error>>` so `AsyncClient` can propagate drive-loop
-  errors without knowing the concrete error type.
+A tool builder calls `SupervisorClient::connect(...).await` and gets typed
+supervisor information back without hand-assembling RPC envelopes or
+per-reply term decoding. Eight methods cover all eight BIFs also present
+in `erly-supervisor-blocking`:
 
-Per ADR 0017, the sans-io codec is `erly-supervisor`. Tool builders that want
-only the encoders / decoders without the I/O stack compose against that crate
-directly. The blocking alternative is `erly-supervisor-blocking`.
+Read-only:
+- `which_children(sup_ref)` -- list all children with current process state.
+- `count_children(sup_ref)` -- four-counter summary (`specs`, `active`,
+  `supervisors`, `workers`).
+- `get_childspec(sup_ref, id)` -- retrieve a single child spec by id, or
+  `None` when the id does not exist.
+- `get_callback_module(pid)` -- return the supervisor's callback module
+  as a bare `Atom`.
 
-Reference: `lib/stdlib/src/supervisor.erl`.
+Destructive:
+- `restart_child(sup_ref, id)` -- restart a stopped child.
+- `terminate_child(sup_ref, id)` -- terminate a running child.
+- `delete_child(sup_ref, id)` -- remove a child spec from the supervisor.
+- `start_child(sup_ref, child_spec_or_args)` -- dynamically start a new child.
 
-## In scope
+Consumer profile: same as `erly-supervisor` -- deployment orchestration
+tools, HCR safety auditors, supervision-tree walkers. The tokio client
+serves the same consumer profile as the blocking sibling in an async
+runtime context; both clients are available per ADR 0029.
 
-- `SupervisorClient<A: AsyncAdapter>` with the same BIF surface as the
-  blocking sibling.
-- Async connect via `erly-erldist-tokio`.
-- `SupervisorClientError` with `From<DriveError<A::Error>>` and
-  `From<SupervisorError>`.
-- `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling's
-  `reply_unwrapping.rs` test file.
+This crate is the tokio client half of the `erly-supervisor` capability
+triplet. The sans-io codec is `erly-supervisor`; the blocking sibling
+client is `erly-supervisor-blocking`. All three share the same wire shape
+and method names.
+
+Reference: `docs/crates/erly-supervisor.md` (codec scope);
+`lib/stdlib/src/supervisor.erl`.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate
+shape conventions (entry points, BadRpc lifting, group-leader handling,
+test strategy).
+
+## Scope
+
+### Crate-wide shape
+
+One struct (`SupervisorClient<A: AsyncAdapter + Send + 'static>`), two
+entry-point constructors, eight async BIF-wrapper methods, two timeout
+accessors, one peer accessor, one graceful shutdown method, one error type
+(`SupervisorClientError`), and re-exports of the codec's public surface.
+
+### Entry points
+
+- **`SupervisorClient::connect(local, peer, cookie, options).await`** --
+  standalone Mode-A consumer per ADR 0022. Performs EPMD lookup + dist
+  handshake via `erly-erldist-tokio`, fabricates the local caller identity
+  from the `HandshakeIdentity`, spawns the inner `AsyncClient` driver task.
+  Returns `SupervisorClient<DistConnection>`.
+- **`SupervisorClient::with_adapter(adapter, rpc, peer_info)`** -- generic
+  over the adapter; `#[doc(hidden)]` entry point for tests using
+  `MockAsyncAdapter`. Not intended for production callers.
+- **Node-bound construction** lives on the node crate per ADR 0025 (the
+  layer rule prevents this crate at layer 5 from depending on
+  `erly-node-tokio` at layer 7). Lands when the first node-hosted tokio
+  consumer materialises and `erly-node-tokio` reaches readiness.
+
+### Async BIF methods
+
+All eight methods are `async fn`, taking `&self`. Each encodes via the
+codec's encoder, drives the round trip via `AsyncClient::run_rpc`, and
+decodes the reply via the codec's decoder. Return types mirror the blocking
+sibling:
+
+- `which_children(&self, sup_ref: Term) -> Result<Vec<ChildInfo>, SupervisorClientError>`
+- `count_children(&self, sup_ref: Term) -> Result<ChildCounts, SupervisorClientError>`
+- `get_childspec(&self, sup_ref: Term, id: Term) -> Result<Option<Term>, SupervisorClientError>`
+- `get_callback_module(&self, pid: Pid) -> Result<Atom, SupervisorClientError>`
+- `restart_child(&self, sup_ref: Term, id: Term) -> Result<RestartChildOk, SupervisorClientError>` -- **DESTRUCTIVE**
+- `terminate_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` -- **DESTRUCTIVE**
+- `delete_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` -- **DESTRUCTIVE**
+- `start_child(&self, sup_ref: Term, child_spec_or_args: Term) -> Result<StartChildResult, SupervisorClientError>` -- **DESTRUCTIVE**
+
+`sup_ref` is an arbitrary `Term` encoding one of the five `sup_ref()` forms;
+use `erly_supervisor::sup_local` or `erly_supervisor::sup_pid` for the two
+most common forms.
+
+### Error type
+
+`SupervisorClientError` mirrors `SupervisorClientError` from the blocking
+sibling, replacing `DistBlockingError` with `DistTokioError` and adding one
+variant for async-specific failure. Twelve variants:
+
+```text
+pub enum SupervisorClientError {
+    Connect(DistTokioError),
+    Adapter(Box<dyn Error + Send + Sync>),
+    BadRpc              { call: &'static str, reason: Box<Term> },
+    UnexpectedReply     { call: &'static str, term: Box<Term> },
+    DecodeChild         { call: &'static str, got: TermDescription },
+    MissingCountKey     { call: &'static str, key: &'static str },
+    MalformedCountValue { call: &'static str, key: &'static str, got: TermDescription },
+    RpcTimeout          { call: &'static str },
+    NodeDown            { call: &'static str },
+    ChildMutationFailed { call: &'static str, reason: ChildMutationReason },
+    ZeroCreation(erly_rpc::ZeroCreation),
+    DriverGone          { call: &'static str },
+}
+```
+
+`Connect` -- dist handshake failed.
+`Adapter` -- mid-call control-plane failure from the underlying `AsyncAdapter`.
+`BadRpc` -- the remote node returned a `{badrpc, Reason}` envelope. Lifted
+top-level from `SupervisorError::BadRpc` for consumer-uniform retry logic
+across the `-tokio` family per `docs/stewardship/capability-family-shape.md`.
+`RpcTimeout` -- round-trip exceeded the per-call timeout (default 5 s).
+`NodeDown` -- dist channel closed before reply arrived, or adapter send
+error drained wakers (see *Notes on design choices*).
+`ZeroCreation` -- the supplied `HandshakeIdentity` carried `creation == 0`
+per ADR 0012.
+`DriverGone` -- the async driver task exited unexpectedly while a call was
+in flight. Not present in the blocking sibling's error type.
+
+`From<DriveError<A::Error>>` and `From<SupervisorError>` are both
+implemented. `BadRpc` is lifted top-level by the `From<SupervisorError>`
+impl; all other codec variants pass through to their matching client
+variants. Explicit `match` arm (not `#[from]`) per the family convention.
 
 ## Out of scope
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6),
-  same reason as the blocking sibling: the layer rule prevents this crate
-  (layer 5) from depending on the node crate (layer 7).
-- **Differential oracle** -- not applicable; this is a view crate over
-  `erly-supervisor` per ADR 0010.
-- **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
-- **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
+### Out of domain
+
+- **Blocking I/O.** Handled by the sibling crate `erly-supervisor-blocking`.
+  This crate is tokio-only.
+- **Sans-io codec.** Encoders, decoders, typed reply shapes, and codec error
+  type live in `erly-supervisor`. Adding any of those here would conflate
+  concerns ADR 0017 separated.
+- **Connection pooling.** Out of domain; compose with `erly-dist-pool-tokio`.
+- **TLS transport.** Out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
+- **Wire-format hardening / DoS resistance.** Per the trust model: this
+  crate trusts its peer is cookie-authenticated.
+
+### Deferred (with engineering reason)
+
+- **Differential oracle against OTP.** ADR 0016 carve-out: `erly-supervisor-tokio`
+  is an adapter crate that threads `AsyncClient` RPC over the `erly-supervisor`
+  codec without reinterpreting the wire format. Wire-format correctness is
+  pinned by `erly-supervisor`'s decoders (integration-tested via
+  `erly-supervisor-blocking::tests/realotp.rs`). No committed oracle file is
+  needed at this tier; the `realotp` coverage lives in the blocking sibling.
+- **`tests/realotp.rs`.** Real-OTP integration coverage lives in
+  `erly-supervisor-blocking`. Adding a parallel async harness test requires
+  `erly-otp-harness` async fixture stability and a concrete async OTP
+  integration consumer. Deferred until both conditions hold.
+- **Node-bound construction.** Per ADR 0025, the entry point lives on
+  `erly-node-tokio::Node` as `Node::start_supervisor_tokio`. Deferred until
+  `erly-node-tokio` reaches the same readiness level as `erly-node-blocking`;
+  sequenced per ADR 0028.
+
+## Definition of done for v0.1
+
+- [x] `SupervisorClient::connect`, `with_adapter` present; `connect`
+  performs dist handshake + local-caller synthesis via `erly-erldist-tokio`
+  per ADR 0022.
+- [x] All eight async BIF methods implemented: `which_children`,
+  `count_children`, `get_childspec`, `get_callback_module`, `restart_child`,
+  `terminate_child`, `delete_child`, `start_child`.
+- [x] Destructive verbs have doc-comments marking them destructive.
+- [x] `SupervisorClientError` implements `From<DriveError<A::Error>>` and
+  `From<SupervisorError>`; lifts `BadRpc` top-level; adds `Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`, `DriverGone`.
+- [x] `tests/reply_unwrapping.rs` -- 22 async tests: happy-path drive-loop
+  sanity tests for all eight BIFs, `get_childspec` not-found (`Ok(None)`),
+  malformed reply paths for the three query BIFs, adapter send error
+  (`NodeDown`), per-destructive-verb `ChildMutationFailed` and `BadRpc`
+  paths.
+- [x] `src/error.rs` inline tests (8) -- `From` impl round-trips, display
+  assertions, and timeout / node-down / adapter / connect variant checks.
+- [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- [x] `just gate` passes.
+- [x] `cargo clippy -p erly-supervisor-tokio --all-targets -- -D warnings`
+  passes.
+- [x] This scope doc present, sections complete.
+
+## Trust model
+
+Inherits from `erly-supervisor` (format-crate tier: decode errors surface
+as typed values, not panics) and from `erly-erldist-tokio` (authenticated-
+peer tier for the connection). The tokio client trusts the remote node is
+one the consumer chose to connect to. Same-access caveat: a user attacking
+their own toolchain is out of scope.
+
+## Performance budget
+
+Same workload as `erly-supervisor` and `erly-supervisor-blocking`. The
+tokio layer adds one round-trip latency per call (5-second default timeout);
+the async runtime overhead is negligible compared to the network cost. No
+caching; stateless per-call. The async driver task is spawned once at
+`connect` and held for the lifetime of the client. Benchmarks
+deferred-with-trigger per ADR 0015.
+
+## Test strategy
+
+**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`, 22 async tests).
+Happy-path drive-loop sanity tests for each of the eight BIFs via
+`MockAsyncAdapter`. Mirrors the blocking sibling's `tests/reply_unwrapping.rs`
+with async shapes. Also covers:
+
+- `get_childspec` with `{error, not_found}` returns `Ok(None)`.
+- Malformed reply paths for `which_children`, `count_children`, and
+  `get_childspec` surface as `UnexpectedReply`.
+- Per-destructive-verb `ChildMutationFailed` paths (`restart_child`,
+  `terminate_child`, `delete_child`).
+- `BadRpc` detection for `restart_child` and `start_child`.
+- Adapter send error surfaces as `NodeDown` (async-specific path; see
+  *Notes on design choices*).
+
+**`src/error.rs` inline tests (8).** Unit-level coverage of `From` impl
+round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
+NodeDown`), display assertions, `From<SupervisorError>` flattening of
+`BadRpc` and `UnexpectedReply`, and `Connect` error propagation.
+
+**Oracle posture.** ADR 0016 carve-out: this crate is an adapter over the
+`erly-supervisor` codec's encode/decode surface. The codec's deferred
+oracle (integration-tested via `erly-supervisor-blocking::tests/realotp.rs`)
+covers the wire-format boundary. No committed oracle file needed at this
+tier.
+
+**Test gap: real-BEAM async integration.** The blocking sibling's
+`tests/realotp.rs` covers all eight BIFs against a real BEAM. Adding a
+parallel async integration test is deferred (see *Deferred* above).
+
+## Runtime stance
+
+Tokio async. `SupervisorClient::connect` spawns an `AsyncClient<A, _>`
+driver task at construction time. Each BIF method call awaits
+`AsyncClient::run_rpc` through the spawned task's channel. `close()` 
+gracefully shuts down the driver task via `AsyncClient::shutdown`. No
+blocking std I/O; no sync primitives. Cancellation-state-safe: dropping a
+future in flight leaves the driver task consistent (per
+`erly-rpc-tokio`'s contract); the dropped call's reply is discarded on the
+driver side.
+
+## Open questions
+
+1. **Connection re-use across multiple `-tokio` families.** A tool builder
+   driving cluster-style queries across multiple BIF families currently
+   builds one client per family. A shared-connection abstraction earns its
+   place when a consumer surfaces multi-wrapper composition; not earned
+   at v0.1.
+2. **Supervision tree walk at the async live tier.** Recursive traversal
+   (call `which_children`, extract child supervisor pids, recurse) is a
+   live-tier composition that tool builders often want. A typed
+   `tree_walk(sup_ref)` stream would compose the three query BIFs across
+   a tree. Earns its place when a cluster-explorer or HCR-safety consumer
+   surfaces a concrete traversal need.
+
+## Notes on design choices
+
+**`NodeDown` on async adapter send failure.** In the blocking client, an
+adapter send error surfaces as `SupervisorClientError::Adapter` (the typed
+error propagates up directly). In the async client, a send failure causes
+the `AsyncClient` driver to drain all pending wakers with `Status::Unknown`,
+which callers receive as `NodeDown`. This asymmetry is intentional: the
+async driver task cannot propagate a typed per-caller send error through the
+channel; it signals channel-closed instead. The
+`tests/reply_unwrapping.rs::adapter_send_error_surfaces_as_node_down` test
+pins this behaviour. It is not a bug; the distinction from the blocking
+sibling is documented here and in the test file.
+
+**`DriverGone` is a tokio-only variant.** The blocking client has no driver
+task; all I/O is synchronous and either succeeds or fails in the call frame.
+The async `AsyncClient` spawns a background task; if that task panics or
+exits for any reason other than `NodeDown` or a timeout, outstanding calls
+receive `DriveError::DriverGone`. Surfacing this as a distinct variant lets
+callers distinguish "channel is down" from "our own driver crashed" for
+retry logic.
+
+**`BadRpc` is lifted top-level.** `From<SupervisorError>` lifts `BadRpc`
+out of the codec's error space and into the client's top-level enum. The
+remaining codec variants pass through to their matching client variants.
+`#[from]` is not used because it cannot lift a single variant selectively;
+the explicit `match` impl is canonical for this family per
+`docs/stewardship/capability-family-shape.md`.
+
+## Cross-references
+
+Foundation primitives this tokio client composes with:
+
+- **AsyncAdapter trait.** Canonical at `erly-erldist` (sans-io tier, next
+  to `DistMessage` / `DistEvent`); concrete impl in
+  `erly-erldist-tokio::DistConnection`. `SupervisorClient` is generic over
+  the trait, so TLS or other transports work without code change at the call
+  site.
+- **Multi-peer.** Drive multiple `SupervisorClient` instances from a
+  `erly-dist-pool-tokio::Pool` for cluster-wide supervision-tree queries.
+- **Discovery + fan-out.** `erly-cluster-strategy` for peer discovery;
+  `erly-cluster-fanout` for "snapshot every cluster member's `kernel_sup`
+  children concurrently."
+- **Blocking sibling.** `erly-supervisor-blocking` for the same BIF surface
+  over a blocking adapter. Both clients expose the same method names and
+  return the same codec types (`ChildInfo`, `ChildCounts`, etc.).
