@@ -47,19 +47,22 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Axis-1 sweep continuation (~86 crates remain unaudited).**
-  Batch 7's count revealed the workspace is bigger than the
-  earlier estimate; seven batches done, but the audit is well
-  under half complete. Continue dispatching batches.
-- **Batch 6 + 7 follow-on drifts (14 entries total, 2 blockers).**
-  Blockers: `erly-cprof-tokio` Status `anticipated` vs full
-  implementation (analogous to the recent trace-tokio / node-
-  tokio walks); `erly-app-runtime-tokio` Status `anticipated`
-  but Wave-4 lists it Landed (needs realotp test + ready flip).
-  Plus four MORE `anticipated`-with-shipped-src/ candidates
-  surfaced by batch 7: `erly-fprof-tokio`, `erly-net-kernel-
-  tokio`, `erly-system-info-tokio`, plus `erly-cprof-tokio`
-  already listed.
+- **Anticipated-stub readiness flips (6 crates).** Survey at
+  `docs/process/audit-findings/anticipated-stub-survey-2026-06.md`
+  lists the 6 crates the new `check-anticipated-stub` xtask gate
+  flags: erly-app-runtime-tokio, erly-cprof-tokio, erly-fprof-
+  tokio, erly-net-kernel-tokio, erly-node-substrate, erly-system-
+  info-tokio. Each needs an ADR-0005 readiness walk and Status
+  flip (in-progress or ready). Once closed, wire the gate into
+  the default preflight (currently in preflight-matrix only).
+- **Axis-1 sweep continuation (~62 crates remain unaudited).**
+  Nine batches of 12 done; ~62 still unaudited.
+- **Batch 8 + 9 follow-on drifts (~14 entries).** Batch 8 found 3
+  blockers (all anticipated-stub instances, addressed by the
+  readiness-flip chunk above), 4 drifts, 1 cosmetic. Batch 9
+  found 2 blockers in erly-cluster-mutate (SupervisorRef +
+  RestartChildResult naming -- doc claims that don't match
+  shipped code), 7 drifts, 1 cosmetic.
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
@@ -83,45 +86,51 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Audit batches 6+7 + batch-4+5 drift fixes + node-tokio
-outbound wire-send wave (2026-06).** Four parallel chunks landed
-(11 commits).
+**Audit batches 8+9 + batch-6+7 drift fixes + anticipated-stub
+xtask gate wave (2026-06).** Four parallel chunks landed
+(13 commits).
 
-- **Axis-1 audit batches 6 + 7 (2 commits).** Batch 6 covered
-  profiler clients + formats + analysis (10 findings: 1
-  blocker, 8 drifts, 1 cosmetic). Batch 7 covered mnesia/dets/
-  disk-log family + app-runtime triplet + erl-ast/rewrite/term
-  (4 findings: 1 blocker, 3 drifts). Both blockers were
-  `Status: anticipated` with shipped src/ (erly-cprof-tokio
-  and erly-app-runtime-tokio). Batch 7 also flagged four MORE
-  `anticipated`-with-shipped-src/ candidates for the next
-  batches' radar. Batch 7's count revealed the workspace is
-  bigger than expected; ~86 scope docs remain unaudited.
-- **Batch-4+5 drift fixes (5 commits, 7 crates touched).**
-  Both batch-4+5 blockers closed: `erly-code-host-tokio`
-  asymmetry section corrected (no asymmetry; symmetry via
-  `From<MailboxEvent>`); `erly-cluster-fanout::fan_out`
-  signature aligned with shipped code (timeout arg, correct
-  closure bound). Plus 7 drifts: anchor undeclared exports,
-  epmd negotiate module surface, code-host-core handle_event
-  signature, with_adapter in sys/global-blocking. Two batch-5
-  findings deferred with engineering reason (erly-erpc-host-
-  tokio already-resolved + erly-dist-pool-tokio Status flip
-  needs full DoD walk).
-- **erly-node-tokio outbound link/monitor wire-send (3
-  commits).** Four deferred entries closed in the scope doc:
-  outbound Link/UnlinkId wire-send, outbound MonitorP/
-  DemonitorP wire-send, nodedown link EXIT (noconnection),
-  local-name monitor DOWN on local exit (turned out to be
-  already wired but stale-doc claimed deferred). `NodeCore`
-  mirrors `erly-node-blocking`'s pattern for each path. Six
-  new integration tests in mode_bc.rs (12 -> 18). Two existing
-  unit tests adjusted to drain the new outbound Link before
-  asserting on the exit-signal variant they were watching.
+- **Axis-1 audit batches 8 + 9 (2 commits).** Batch 8 covered
+  per-BIF client tokio crates + a few host-tokio siblings (8
+  findings: 3 blockers, 4 drifts, 1 cosmetic). All 3 batch-8
+  blockers were Wave-4 anticipated-with-shipped-src/ instances
+  (erly-system-info-tokio, erly-net-kernel-tokio, erly-fprof-
+  tokio). Batch 9 covered the format + extension surfaces +
+  file/io hosts (10 findings: 2 blockers in erly-cluster-mutate
+  scope-doc claims that don't match shipped code, 7 drifts, 1
+  cosmetic). ~62 scope docs remain unaudited.
+- **Batch-6+7 drift fixes + erly-app-runtime-blocking
+  rpc_timeout code fix (8 commits, 9 crates touched).** All
+  non-anticipated-stub findings closed: probe()/EprofClient
+  surface block additions, ANALYZE_RPC_TIMEOUT documentation,
+  substitution-API surface in erly-types, fresh_ctx helpers in
+  erly-types-stdlib, orphaned_optional_callbacks in erly-spec,
+  erl-ast undeclared exports. One real code change: erly-app-
+  runtime-blocking now exposes `rpc_timeout()` /
+  `set_rpc_timeout()` accessors (was `#[doc(hidden)]
+  with_rpc_timeout` only).
+- **`check-anticipated-stub` xtask gate + survey (2 commits).**
+  New gate at `crates/xtask/src/main.rs::cmd_check_anticipated_
+  stub` that walks `docs/crates/*.md`, parses Status, and FAILs
+  on any `anticipated` claim whose `crates/<name>/src/` is non-
+  stub (>20 substantive lines OR any pub fn/struct/enum). 9
+  unit tests. Wired into `preflight-matrix` (NOT default
+  preflight -- would break green CI until the 6 known instances
+  are flipped). Survey at `docs/process/audit-findings/
+  anticipated-stub-survey-2026-06.md` lists the 6 flagged crates
+  for the next chunk's readiness walk.
+
+**Prior chunks (detail in git log):**
 
 **Prior chunks (detail in git log):**
 2026-06 audit batches 4+5 + batch-3 drift fixes + workspace-
 wide rpc_timeout sweep + DistConnection select(2) refactor;
+2026-06 audit batches 6+7 + batch-4+5 drift fixes + node-tokio
+outbound wire-send wave (audit batches 6+7 / batch-4+5 drift
+fixes / erly-node-tokio outbound link/monitor wire-send + 4
+deferred entries closed);
+2026-06 audit batches 4+5 + batch-3 drift fixes + workspace-wide
+rpc_timeout sweep + DistConnection select(2) refactor;
 2026-06 audit-fix + cluster-mutate v1 + node-tokio ready wave
 (erly-cluster-mutate v0.1 with six submodules / batch-2 audit
 fixes / axis-1 batch 3 sweep / erly-node-tokio DoD + ready
@@ -151,35 +160,33 @@ across ~26 fix commits).
 Routed from the audit-fix + cluster-mutate v1 + node-tokio-ready
 wave (2026-06):
 
-- **Phase-9.5 client `rpc_timeout` / `set_rpc_timeout` doc gap is
-  workspace-wide.** Batch 3 audit surfaced this pattern across 3
-  crates in the slice; likely affects every phase-9.5 `-blocking`
-  / `-tokio` client crate. The accessors exist on the underlying
-  `Rpc` wrapper that every client embeds. A single cross-crate
-  sweep is cheaper than per-crate fixes -- candidate for a
-  scripted scope-doc patch (or for the next batch's brief to
-  pre-empt as a workspace pattern, not a per-crate drift).
+- **Periodic-audit axis-1 yield + workspace size.** Nine batches
+  now: 14 + 15 + 13 + 5 + 8 + 10 + 4 + 8 + 10 = 87 actionable
+  findings across ~108 audited crates. ~62 scope docs remain
+  unaudited. Yield is steady at ~10/batch; blockers consistently
+  ~1-3 per batch (most being anticipated-stub instances, now
+  systematically catchable).
 
-- **Periodic-audit axis-1 yield + workspace size.** Seven batches
-  now: 14 + 15 + 13 + 5 + 8 + 10 + 4 = 69 actionable findings
-  across 84 audited crates. Batch 7 revealed the workspace is
-  bigger than expected -- ~86 scope docs remain unaudited.
-  Estimate is now 7+ more batches to close axis 1 entirely, not
-  2-3. Blocker count stabilising at ~1 per batch -- the
-  egregious-drift backlog is drained; remaining batches surface
-  mostly cosmetics + minor drifts.
+- **`Status: anticipated` with shipped src/ is now systematically
+  caught.** Shipped `cargo xtask check-anticipated-stub` (Wave
+  6+7+8+9 wave) walks every scope doc, parses Status, and FAILs
+  on any anticipated claim whose src/ is non-stub. Survey at
+  `docs/process/audit-findings/anticipated-stub-survey-2026-06.md`
+  enumerates 6 currently-flagged crates: erly-app-runtime-tokio,
+  erly-cprof-tokio, erly-fprof-tokio, erly-net-kernel-tokio,
+  erly-node-substrate, erly-system-info-tokio. Closed already:
+  erly-node-tokio, erly-trace-tokio. Gate is wired into
+  preflight-matrix only until the 6 known instances are flipped.
 
-- **`Status: anticipated` with shipped src/ is the dominant
-  blocker pattern.** Seven batches flagged it in: erly-node-tokio
-  (closed), erly-trace-tokio (closed), erly-cprof-tokio + erly-
-  app-runtime-tokio (queued), plus four more flagged by batch 7
-  for next-pass radar: erly-fprof-tokio, erly-net-kernel-tokio,
-  erly-system-info-tokio, erly-cprof-tokio. Each requires an
-  ADR-0005 DoD walk + Status flip. `check-roadmap-status` flags
-  Status-vs-roadmap-row divergence but not anticipated-with-non-
-  stub-src; this pattern is now the highest-value xtask-gate
-  candidate. The CI-gate enhancement is in backlog.md but earns
-  the queue jump if the pattern keeps recurring.
+- **Routine audit findings now have a consistent shape.** Across
+  9 batches: anticipated-stub blockers (caught by gate), missing
+  surface-block entries (mechanical), prose-vs-code claims that
+  drift after fixes (e.g., batch-9's erly-cluster-mutate
+  RestartChildResult naming). The mechanical drifts dominate;
+  blockers are nearly always anticipated-stubs. Worth folding
+  the surface-block check into another xtask gate eventually
+  (declared `pub fn` surface compared against `grep` of
+  `crates/<name>/src/`).
 
 ## Eventually
 

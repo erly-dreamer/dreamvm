@@ -50,15 +50,14 @@ this doc becomes a graveyard.
   Remaining coverage (in the conformance scope doc Deferred): `send` /
   `reply_gen_call` / `reply_spawn_request` round-trips, monitor-by-name.
 
-- **Status-accuracy + readiness fleet pass -- host-tier closed.** Every
-  host family (`file-host`, `pg-host`, `supervisor-host`, `global-host`,
-  `code-host`, `genserver`, `io-host`, `erpc-host`) ships at
-  `Status: ready (v0.1)` with ADR-0005-conformant scope docs; the
-  ADR-0036 exemplar table covers every shipped host crate. Remaining:
-  the CI-gate enhancement -- extend `check-roadmap-status` to flag
-  `Status: anticipated` crates whose `src/` is non-stub (would have
-  caught the wave-1 starting condition). Trigger: an
-  `anticipated`-with-shipped-`src/` crate surfaces in the next audit.
+- **Status-accuracy + readiness fleet pass -- host-tier closed +
+  gate landed.** Every host family ships at `Status: ready (v0.1)`.
+  CI-gate enhancement SHIPPED 2026-06: `cargo xtask check-
+  anticipated-stub` (in `preflight-matrix`) catches `Status:
+  anticipated` claims against non-stub `src/`. 6 currently-flagged
+  crates queued for readiness walks at
+  `docs/process/audit-findings/anticipated-stub-survey-2026-06.md`.
+  Once flipped, wire the gate into default `preflight`.
 
 - **Small follow-ups (live items).** Surviving items from the
   MonitorP/Link chunk; sweep together when a forcing function appears.
