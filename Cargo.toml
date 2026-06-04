@@ -201,4 +201,4 @@ missing_docs = "warn"
 # (`dreamvm-acceptance`) so the default `cargo test` never spawns OS processes
 # or binds the EPMD port. Register it workspace-wide so `clippy -D warnings`
 # does not flag it as an unexpected cfg.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)'] }
