@@ -110,151 +110,29 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**v0.5 SHIPPED**; **post-v0.5 substrate grind underway.**  The current
+**v0.5 SHIPPED**; **post-v0.5 substrate grind underway.** The current
 focus is closing the substrate cleanups + BEAM-compat bugs queued
-behind Phase 7.  This session's landed work since the `v0.5.0` tag:
+behind Phase 7. The git log is the canonical history of the post-v0.5
+landings; this section names only what is *currently in flight* and the
+*immediately-next* substrate cleanup. Per the update protocol, the
+running session log moved out of *Now* on each completion -- a non-empty
+"this session's landed work" list here means the loop was not followed.
 
-- **nodedown delivery unified through `ProcessFlags` counters**
-  (commit `a2270e0`).  Real BEAM-compat fix: BIF-style subscribers
-  via `:net_kernel.monitor_nodes(true)` now receive nodedown messages
-  (they always received nodeups; the nodedown path walked a separate
-  test-only Vec).  `monitor_nodes_with_reason_count` added; the
-  separate `node_monitors` Vec on `DreamNode` deleted.
-- **`exit_process` walks `monitors_out` to clean stale `monitors_in`
-  on targets** (commit `e4fa562`).  Root-cause fix for the
-  'Supervisor received unexpected message: {:DOWN, ...}' log noise:
-  a dying watcher left dangling refs on each monitored target; a
-  later exit on the target would walk a stale ref + dead-pid tuple.
-  OTP analogue: `erts_proc_exit_handle_monitor` in the origin arm.
-- **Match-spec `eval_expr -> Option<Term>` + full guard_tab[]**
-  (commit `1a360fb`).  Arithmetic + bitwise + BIF-guard surface now
-  covered; badarg propagates as guard-fail (matching OTP
-  matchCatch semantics).  Single-test crate covers 123 new arms.
-- **`run_blocking_io` deleted from `dreamvm-bif-inet`** (commit
-  `d2a2d83`, chunk 1 of 5 per `block-on-elimination-survey.md`).
-- **`run_blocking_io` deleted from `dreamvm-bif-ssl`** (commit
-  `57a9bd7`, chunks 2+3).  Listener close + peercert switched to
-  std mutexes; socket close routed via `trap_io`; sweep path
-  uses fire-and-forget `handle.spawn`.
-- **`dreamvm-port` three `block_on` sites eliminated** (commit
-  `270051a`, chunk 4).  `Port::spawn` drops the pointless async
-  wrapper; `Port::write` routed via `trap_io`; `Port::close`
-  fire-and-forget kill+wait spawn.
-- **`dreamvm-bif-pg` three `block_on` sites eliminated** (commit
-  `aaf436d`, chunk 5).  `bif_which_groups` / `bif_get_members` /
-  `bif_get_local_members` all route via `trap_io`; `PgScope` lost
-  its `handle: Handle` field + `block_on` method.  The
-  `Result<Term, Exception>` -> `Term`-only `TrapResult` channel
-  encodes the `PgClientError` as a term rather than injecting an
-  exception (documented; non-issue because production auto-loads
-  `pg.beam`). **Sync `block_on` pattern eliminated workspace-wide.**
-- **Dist monitor signal path closed end-to-end** (commit
-  `f20193a` infrastructure, `0776eef` BIF wire-up, `21cad69`
-  demonitor wire-up). `erlang:monitor(process, RemotePid)` and
-  `erlang:demonitor(Ref, [flush])` now round-trip through the dist
-  wire: DOP_MONITOR_P setup + record in `local_monitors` +
-  monitors_out, DOP_MONITOR_P_EXIT inbound delivers Signal::Down,
-  DOP_MONITOR_P_EXIT outbound on local exit, nodedown synthesis
-  fires `noconnection` DOWNs. Closes #38 in full.
-- **`Repr::Map(_)` raw-construction sweep** (commit `e940b47`).
-  Callers across 11 crates migrated to
-  `Term::map_from_pairs` / `map_from_sorted`; sorted-key invariant
-  is now enforced by the API (debug_assert under
-  `cargo test`/`cargo run`).
-- **`DREAMVM_TRACE_EXIT_TO` covers node-teardown** (commit `61eadfa`):
-  the application-master shutdown delivery in
-  `Scheduler::deliver_node_teardown` now traces.
-- **Pid-keyed trap-listener-close trace** (commit `471891e`):
-  `DREAMVM_TRACE_LISTENER_CLOSE` env-gates a line at
-  `tls_listener_close` / `socket_close` so a
-  `dreamvm-trap-drain owner=... -> DISCONNECTED` event can be
-  back-traced to its trigger.
-- **`DREAMVM_TRACE_REF_TO_LIST`** (commit `4408960`): diagnostic
-  at `bif_ref_to_list_proc` entry so the Inspect.Reference
-  ArgumentError investigation (#34) can confirm whether the BIF
-  is reached for the failing refs.
-- **`#[bif]` macro migration** -- 5 of 6 BIF crates ported per
-  ADR 0003: dreamvm-bif-asn1 (`014c5fa`+`1acc0e1`, 3 BIFs),
-  dreamvm-bif-crypto (`bfaa192`, 10 BIFs), dreamvm-bif-file
-  (`a16a26f`, 8 BIFs), dreamvm-bif-ssl (`7586242`, 19 BIFs),
-  dreamvm-bif-inet (`93ea984`, 16 BIFs).  ~56 hand-written shims
-  deleted; macro emits `_inner` / `_bif` / `_cost` / `_shim`
-  from each annotation.  Remaining: dreamvm-bif-pg (deferred --
-  struct-dispatch path).
-- **Backlog grooming**: 320 lines pruned from `backlog.md`; stale
-  DONE-in-place entries deleted (commit `5cd893d`).
-- **`docs/process/block-on-elimination-survey.md`** (commit
-  `8a98911`): 14-site inventory + 5-chunk landing plan; chunks
-  1-4 LANDED (inet + ssl + port); chunk 5 (pg) queued.
-- **#4 chunk 2: `Process.pending_trap` + `TrapFuture` type alias**
-  (commit `f8d4c9d`).  Additive field; readied for chunks 3-4 to
-  install + poll. Resolves Q2 from the design doc -- `ProcessImpl`
-  already has `pending_exception` for async-exception injection.
-- **#73 chunk 1: `DREAMVM_TRACE_DISPATCH` migrated to `tracing`**
-  (commit `da99158`). `dreamvm_interp::dispatch` target with
-  structured `pid` / `module` / `function` / `arity` fields;
-  `OnceLock<bool>` ENABLED deleted; phase{3,4,5,6}_boot.rs doc
-  strings updated to `DREAM_LOG=dreamvm_interp=trace`.
-- **#5 chunk 1: `DistEvent` + `DistInbox` substrate**
-  (commit `ca3441a`). New `crates/dreamvm-resources/src/dist_inbox.rs`
-  module with `DistEvent` enum (9 variants), `DistInbox::new()`
-  factory returning `(Sender, Receiver)`, `DistInboxRouter`
-  multi-scheduler skeleton (single-shard for v0.5). Q5 resolved:
-  raw `Term` carried for exit reasons; `DistInboxNodeDownCause`
-  is a local L5 enum mirroring `dreamvm_distribution::NodeDownCause`.
-- **#81 fresh_ref `nonode@nohost` audit** (commit `082b0fc`).
-  Documented the wire-encode substitution at
-  `dreamvm-distribution::local_identity::resolve` as a load-bearing
-  invariant per OTP's `_unchecked_internal_ref_node`/`erts_this_node`
-  model. New `fresh_ref_carries_nonode_sentinel` +
-  `fresh_ref_is_unique_across_calls` tests pin the BIF behaviour.
-- **#82 dist monitor end-to-end integration test**
-  (commit `94a7853`). New `multi_peer_remote_monitor.rs` covers the
-  three legs: `remote_process_exit_delivers_down` /
-  `demonitor_with_flush_suppresses_down` /
-  `nodedown_delivers_noconnection_down`. Real in-process TLS-dist
-  (same pattern as `tls_mesh.rs`), no mocks.
-- **Match-spec `{const, V}` regression fix** (commit `f0ad2e7`).
-  The 1a360fb wholesale rewrite of `match_spec.rs` lost the
-  `{const, Value}` arm that 340b001 had added. Phoenix.Tracker.State
-  CRDT guards (`{:"/=", :"$1", {:const, local_replica}}`) raised
-  badarg, crashing Tracker.Shard on every cross-node heartbeat.
-  `just acceptance` back to 11/0.
-- **#5 chunk 2: collect_dist_events + apply_events_to_table**
-  (commit `da8f36a`). Router refactored so ETF -> DistEvent collection
-  happens dist-side without touching ProcessTable; apply happens via
-  `Scheduler::apply_dist_events` or the layer-8 shim. Compat
-  `route_message` retained for the DistClient standalone dialer.
-  Behaviour unchanged; acceptance 11/0 confirmed.
-- **#5 chunk 2 audit fixes** (commits `0c33748` + `bef3290`).
-  Audit S3 (double `strip_creation` between collect and apply) +
-  S4 (REG_SEND atom-interning DoS where `etf_to_dream` ran before
-  `whereis_name`). Single-point strip at collect; REG_SEND
-  short-circuits on unknown name via `atom_table.by_name` (no
-  interning side effect). Documents the invariant inline.
-- **`monitors_out` two-half cleanup contract documented**
-  (commit `f397700`, audit D1). The split between
-  `ProcessTable::exit_process` (local-pid refs) and
-  `DreamNode::exit_local_process` (remote-pid refs) is now spelled
-  out in the field doc.
-- **#54 apply_fun trap+resume design** (commit `cdd6f95`). 7-chunk
-  plan composing with #4's `BifReturn` substrate. Audited; key
-  findings (WaitSignal::None undefined, BifReturn double-defined
-  across 3c/3e, chunk-ordering wrt #4 chunk 3) tracked as task #109.
-- **Trap-state design audit revision** (commit `adab259`,
-  audit B1/Q1/Q2/Q5/M1/S1). Q1 RESOLVED: keep spawn-task + channel
-  in `trap_io` because raw tokio I/O futures need a real waker; the
-  original chunk-5 plan would deadlock. Q2 RESOLVED: re-use
-  existing `ProcessImpl.exception` field (rename from
-  `pending_exception` in doc). Q5 RESOLVED: keep CURRENT_PID for
-  resource attribution only. M1: add chunk 5.5 for pg cleanup.
-  S1: chunk 3 lands a bridge state where old + new drain coexist.
-  Effort updated 4-6 -> 5-7 sessions.
-- **Audit B2 / S2 / S3 fixes** (commits `a76286c` + `0c41581` +
-  `14c5dda`). B2: clear watcher `monitors_out[ref]` after
-  noconnection DOWN. S2: trace `send_demonitor_p` transport errors
-  (was silent drop). S3: `exit_local_process` continues iterating
-  peers on per-peer transport error (was short-circuit).
+**In flight** (dispatched, not yet on `main`):
+
+- **#97 D2 (BIF-surface round-trip test)** -- multi_peer_remote_
+  monitor coverage gap. First agent attempt stopped on stale base;
+  re-dispatch from current main HEAD queued.
+- **prim_tty undef-cascade under nouser** -- agent investigating
+  whether the fix is OTP's existing nouser gate or a DREAM-side
+  child-spec filter. Backlog entry under *BEAM-compat bugs
+  (substantial substrate)*.
+
+**Immediately next:**
+
+- **#73 chunk 3 (trap substrate trace)** -- DREAMVM_TRACE_TRAPS,
+  DREAMVM_TRACE_LISTENER_CLOSE, DREAMVM_TRACE_EXIT_TO migrations.
+  Picked up after the D2/prim_tty branches merge.
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
@@ -310,39 +188,21 @@ they stay on `main` to keep the next iter cheap.
 
 ## Last completed
 
-**Phase 6.3 G1b assertions DONE -- 11 passed / 0 ignored.** The
-v0.5 cluster-acceptance gate is closed.  Four-commit closing arc:
+**#73 chunk 2 + chunk-2-audit closeouts** (`b84ae36` + `82bdfa3` +
+`f279d46` + `760e73e` + `5cabe06` + `93e3137`). Tracing migrated
+the interp inline sites (RETURN / TAIL_RETURN / FUNCINFO) with
+`tracing::enabled!` guard on the FUNCINFO Vec<String> build;
+chunk-2 dist-event audit findings S1+S2+T1+T2 closed:
+`apply_events_to_table` now returns `ApplyOutcome { replies,
+delivered }` so `route_events.routed` mirrors legacy
+`route_message` accounting (silent drops uncounted); exit-reason
+converter parity test pins `term_to_exit_reason` ==
+`etf_term_to_exit_reason` for representative shapes;
+`Scheduler::apply_dist_events` + `collect_dist_events` per-arm
+coverage added (~24 tests, both functions now have first-class
+unit-test gates).
 
-- **`340b001`** -- four substrate bugs in one chunk:
-  - `strip_creation()` on inbound SEND / SEND_SENDER `to`-field
-    pid before process-table lookup, mirroring OTP `erts_pid2proc`
-    (internal pids omit creation in the slot-key; DREAM's
-    `ErlPid` includes it, so EPMD-stamped inbound pids missed the
-    HashMap key).
-  - `erlang:monitor(process, RemotePid)` short-circuits before
-    the local-table `is_alive()` check; a missing remote pid in
-    the local table was raising immediate `noproc` DOWN ->
-    pg-receiver add/remove storm that kept the ETS table
-    local-only.
-  - `{const, Value}` recognised as `Expr::Literal(V)` in
-    match-spec compile per OTP `dmc_expr`; Phoenix.Tracker.State
-    CRDT guards `{:"=/=", :"$5", {:const, ref}}` previously
-    raised badarg.
-  - `DREAMVM_TRACE_ETS_PG` env-gated trace on
-    `shim_insert_2` / `shim_lookup_2` / `shim_lookup_element_3` /
-    `_4` -- primary diagnostic; durable.
-- **`7321c0e`** -- `g1b_pubsub_broadcast_crosses_nodes`
-  un-ignored.
-- **`e6cec82`** -- `g1b_rolling_reload_keeps_sessions` body
-  wired; PageLive's `reload_sentinel` phx_event triggers
-  `:code.load_file/1` per node; test asserts WS survives the
-  rolling reload.
-- **`1a3054b`** -- `g1b_presence_diff_crosses_nodes` was a
-  fixture + test-design gap, not a substrate bug.  PageLive's
-  user_id now embeds `node()`; assertion looks for `n3@`
-  substring in n1's WS LV diff.
-
-`just acceptance` now reports 11/0; `just preflight` green.
+`just preflight` green after each merge.
 
 ## Scope decisions (v0.5, carried)
 
