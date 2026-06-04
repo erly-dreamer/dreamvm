@@ -325,3 +325,17 @@ anticipated crates with non-trivial `src/`:
 are flagged here for the next audit pass (or a targeted follow-up):
 they may be in the same state (Wave-4 landed, status not flipped) and
 should be verified before any of them is consumed as `anticipated`.
+
+## Resolution status (batch-6 + batch-7 closure wave)
+
+All non-blocker findings resolved:
+
+- F1 (erly-app-runtime-blocking, rpc_timeout drift): code change landed --
+  rpc_timeout() and set_rpc_timeout() now exposed; scope doc updated.
+- F2 (erly-app-runtime-tokio, Status blocker): **deferred to a dedicated
+  readiness chunk.** Requires adding tests/realotp.rs integration test and
+  walking the ADR 0005 release-readiness checklist. Not in scope for this
+  wave.
+- F3 (erly-erl-ast, for_equivalence/EndLocation/AnnoError): scope doc updated.
+- F4 (erly-eprof-blocking, probe() -- duplicate of batch-6 F3): scope doc
+  already updated as part of the batch-6 F3 resolution.

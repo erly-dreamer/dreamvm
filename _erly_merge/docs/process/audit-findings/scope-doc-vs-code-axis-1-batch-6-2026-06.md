@@ -439,3 +439,20 @@ without a corresponding scope-doc update.
    Fix "see `EprofClient::bootstrap_default_gleader`" to name the
    function correctly as a crate-private free function. One-line
    cosmetic edit.
+
+## Resolution status (batch-6 + batch-7 closure wave)
+
+All non-blocker findings resolved:
+
+- F1 (erly-cprof-blocking, WireEncodeError): scope doc updated.
+- F2 (erly-cprof-tokio, Status blocker): **deferred to a dedicated
+  readiness chunk.** Requires a full ADR 0005 release-readiness walk
+  (DoD + Performance budget sections). Not in scope for this wave.
+- F3 (erly-eprof-blocking, probe()): scope doc updated.
+- F4 (erly-eprof-blocking, ANALYZE_RPC_TIMEOUT): scope doc updated.
+- F5 (erly-eprof-blocking, Q5 framing): scope doc corrected.
+- F6 (erly-fprof-blocking, probe()): scope doc updated.
+- F7 (erly-beam-disasm, BeamTypeKind/BeamTypeBound): scope doc updated.
+- F8 (erly-types, substitute_params family): scope doc updated.
+- F9 (erly-types-stdlib, fresh_ctx/fresh_ctx_with_widening): scope doc updated.
+- F10 (erly-spec, orphaned_optional_callbacks): scope doc updated.
