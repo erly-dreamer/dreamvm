@@ -40,6 +40,8 @@ Reference: `erts/preloaded/src/erlang.erl`.
 
 - `SystemInfoTokioClient<A: AsyncAdapter>` with the same BIF surface as the
   blocking sibling.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - Async connect via `erly-erldist-tokio`.
 - `SystemInfoTokioClientError` with `From<DriveError<A::Error>>` and
   `From<SystemInfoError>`.

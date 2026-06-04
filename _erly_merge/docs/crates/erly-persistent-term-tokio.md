@@ -83,6 +83,8 @@ What this crate adds on top of the codec:
 
 - The `PersistentTermTokioClient` type with `connect`, `with_adapter`, and
   `close`.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - The four async methods that drive each BIF round trip through an
   `AsyncAdapter`.
 - `PersistentTermTokioClientError` with nine variants: `Connect`, `Adapter`,

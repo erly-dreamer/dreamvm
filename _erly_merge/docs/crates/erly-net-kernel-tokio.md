@@ -38,6 +38,8 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 
 - `NetKernelClient<A: AsyncAdapter>` with the same BIF surface as the
   blocking sibling (`nodename`, `get_state`, `get_net_ticktime`, `allowed`).
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - Async connect via `erly-erldist-tokio`.
 - `NetKernelClientError` with `From<DriveError<A::Error>>` and
   `From<NetKernelError>`.

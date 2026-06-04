@@ -55,6 +55,8 @@ References:
 - `FprofTokioClient<A: AsyncAdapter>` with `connect` + `with_adapter`
   constructors; `trace_start`, `trace_stop`, `profile`, `profile_file`,
   and `sample` async methods.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - Connect-time gleader bootstrap via async single-RPC drive before
   `AsyncClient::spawn`.
 - Window-aware `run_rpc_with_timeout` for the `timer:sleep/1` leg.

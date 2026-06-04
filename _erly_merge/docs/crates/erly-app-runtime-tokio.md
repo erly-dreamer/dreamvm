@@ -41,6 +41,8 @@ Reference: `lib/kernel/src/application.erl`.
   blocking sibling (`which_applications`, `which_applications_with_timeout`,
   `loaded_applications`, `get_all_env`, `get_all_key`, `get_application`,
   `get_key`).
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - Async connect via `erly-erldist-tokio`.
 - `AppRuntimeClientError` with `From<DriveError<A::Error>>` and
   `From<AppRuntimeError>`.

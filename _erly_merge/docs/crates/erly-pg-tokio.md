@@ -56,6 +56,8 @@ peer accessor, one graceful shutdown method, and one error type
 - **`PgClient::with_adapter(adapter, rpc, peer_info)`** -- generic over
   the adapter; `#[doc(hidden)]` entry point for tests using
   `MockAsyncAdapter`. Not intended for production callers.
+- **`rpc_timeout() -> Duration` / `set_rpc_timeout(Duration)`** -- per-client
+  RPC timeout (default 5 s). Applies to every async BIF method.
 - **Node-bound construction** lives on the node crate per ADR 0025. The
   layer rule prevents this crate at layer 5 from depending on
   `erly-node-tokio` at layer 7. Lands when the first node-hosted tokio

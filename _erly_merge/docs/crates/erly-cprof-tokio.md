@@ -47,6 +47,8 @@ References:
 - `CprofTokioClient<A: AsyncAdapter>` with `connect` + `with_adapter`
   constructors; `start`, `analyse`, `analyse_limit`, `analyse_module`,
   `stop`, `restart`, and `sample` async methods.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - Window-aware `run_rpc_with_timeout` for the `timer:sleep/1` leg.
 - `CprofTokioClientError` with `From<DriveError<A::Error>>`.
 - `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling.
