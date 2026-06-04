@@ -116,7 +116,7 @@ work landed for the tokio node. The awaitable node-event signal is available;
 consumers select on `mailbox().recv()` and `node.pending_events_notified()`
 without a polling tick.
 
-## Test coverage
+## Test strategy
 
 `tests/bridge.rs` -- 5 async integration tests (`#[tokio::test]`) against a
 real `erly-node-tokio` node:

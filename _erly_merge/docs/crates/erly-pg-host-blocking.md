@@ -113,7 +113,7 @@ v0.1 ships:
 
 None.
 
-## Test coverage
+## Test strategy
 
 `tests/membership.rs` -- 3 integration tests against a real `erly-node-blocking`
 node:
