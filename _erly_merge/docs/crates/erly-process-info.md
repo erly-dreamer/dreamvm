@@ -285,6 +285,15 @@ hardening.
   reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
   Sans-io; no `Adapter`, no `ProcessInfoClient`.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`,
+  4 tests): generative structural assertions over the encoder
+  input space. Covers `encode_process_info_call` (arbitrary
+  Pid identity space -- id, serial, creation fields), and
+  `encode_process_info_items_call` across three cases:
+  non-empty unit-variant item lists (12 representative Item
+  variants assert bare-atom wire form), DictionaryKey items
+  (assert `{dictionary, Key}` tuple encoding for arbitrary
+  leaf Terms), and empty item list (asserts Nil encoding).
 - **Lifecycle / reply-unwrapping invariants** live in
   `erly-process-info-blocking::tests`.
 - **Real-OTP integration** lives in the blocking crate.

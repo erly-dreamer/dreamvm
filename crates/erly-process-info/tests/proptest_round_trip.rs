@@ -1,0 +1,213 @@
+// Round-trip property tests for `erly-process-info` BIF encoders.
+//
+// The BIF codec pattern is asymmetric: encoders produce RPC *request*
+// envelopes; decoders consume RPC *replies*. The proptest exercises
+// encoder structural invariants across the full input space:
+//
+//   encode_*_call(input) -> RpcEnvelope
+//       module == "erlang"
+//       function == expected_atom
+//       args encodes input correctly
+//
+// Covered encoders:
+//   - `encode_process_info_call`       -- arbitrary Pid
+//   - `encode_process_info_items_call` -- Pid + item list (unit variants)
+//   - `encode_process_info_items_call` -- Pid + DictionaryKey(Term) variants
+//
+// `encode_processes_call` takes no arguments; it is covered by the unit
+// tests in `tests/encoding.rs`. Proptest adds no value for zero-argument
+// encoders.
+
+use erly_etf::Term;
+use erly_symbols::{Atom, Pid};
+use proptest::prelude::*;
+
+use erly_process_info::{Item, encode_process_info_call, encode_process_info_items_call};
+
+fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
+
+// ---------------------------------------------------------------------------
+// Generators
+// ---------------------------------------------------------------------------
+
+fn arb_atom() -> impl Strategy<Value = Atom> {
+    proptest::string::string_regex("[a-z_][a-z0-9_]{0,20}")
+        .expect("valid regex")
+        .prop_map(|s| s.parse::<Atom>().expect("atom fits OTP cap"))
+}
+
+fn arb_pid() -> impl Strategy<Value = Pid> {
+    (arb_atom(), 0u32..=0x7FFF, 0u32..=0x1FFF, 1u32..=50u32)
+        .prop_map(|(node, id, serial, creation)| Pid::new(node, id, serial, creation))
+}
+
+/// A representative subset of unit-variant Items covering diverse wire atoms.
+fn arb_unit_item() -> impl Strategy<Value = Item> {
+    prop_oneof![
+        Just(Item::RegisteredName),
+        Just(Item::Status),
+        Just(Item::MessageQueueLen),
+        Just(Item::HeapSize),
+        Just(Item::Memory),
+        Just(Item::Reductions),
+        Just(Item::Priority),
+        Just(Item::TrapExit),
+        Just(Item::CurrentFunction),
+        Just(Item::GarbageCollection),
+        Just(Item::Links),
+        Just(Item::MinHeapSize),
+    ]
+}
+
+/// Simple leaf Terms for use as DictionaryKey arguments.
+fn arb_leaf_term() -> impl Strategy<Value = Term> {
+    prop_oneof![
+        arb_atom().prop_map(Term::Atom),
+        any::<u8>().prop_map(Term::SmallInteger),
+        (0i32..=i32::MAX).prop_map(Term::Integer),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Structural assertion helpers
+// ---------------------------------------------------------------------------
+
+fn assert_mf(env: &erly_process_info::RpcEnvelope, module: &str, function: &str) {
+    assert_eq!(
+        env.module,
+        known_atom(module),
+        "module mismatch: expected {module:?}, got {:?}",
+        env.module
+    );
+    assert_eq!(
+        env.function,
+        known_atom(function),
+        "function mismatch: expected {function:?}, got {:?}",
+        env.function
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Structural property tests
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// `encode_process_info_call` structural check: any Pid ->
+    /// module=erlang, function=process_info, args=[Pid].
+    ///
+    /// Exercises the full Pid identity space (id, serial, creation) to
+    /// confirm the encoder faithfully preserves all Pid fields.
+    #[test]
+    fn structural_process_info_no_items(pid in arb_pid()) {
+        let env = encode_process_info_call(&pid);
+        assert_mf(&env, "erlang", "process_info");
+        // args must be a single-element list containing the Pid term.
+        match &env.args {
+            Term::List { elements, tail } if elements.len() == 1 => {
+                assert!(matches!(tail.as_ref(), Term::Nil), "args tail not Nil");
+                assert_eq!(
+                    elements[0],
+                    Term::Pid(pid.clone()),
+                    "pid mismatch in args"
+                );
+            }
+            other => panic!("expected single-element args list, got {other:?}"),
+        }
+    }
+
+    /// `encode_process_info_items_call` structural check with unit-variant
+    /// items: any Pid + non-empty item list -> module=erlang,
+    /// function=process_info, args=[Pid, [item_atoms]].
+    ///
+    /// The item list is always sent as a list (even single-element), and each
+    /// unit-variant Item encodes as its bare atom.
+    #[test]
+    fn structural_process_info_unit_items(
+        pid in arb_pid(),
+        items in prop::collection::vec(arb_unit_item(), 1..=6)
+    ) {
+        let env = encode_process_info_items_call(&pid, &items);
+        assert_mf(&env, "erlang", "process_info");
+        let elements = match &env.args {
+            Term::List { elements, tail } if elements.len() == 2 => {
+                assert!(matches!(tail.as_ref(), Term::Nil));
+                elements
+            }
+            other => panic!("expected two-element args list, got {other:?}"),
+        };
+        // First arg: Pid
+        assert_eq!(elements[0], Term::Pid(pid.clone()), "pid mismatch");
+        // Second arg: list of item atoms
+        let item_terms = match &elements[1] {
+            Term::List { elements: items_elems, tail } => {
+                assert!(matches!(tail.as_ref(), Term::Nil));
+                items_elems.as_slice()
+            }
+            other => panic!("item list is not a List: {other:?}"),
+        };
+        prop_assert_eq!(item_terms.len(), items.len());
+        for (term, item) in item_terms.iter().zip(items.iter()) {
+            let expected_atom = Term::Atom(known_atom(item.atom_name()));
+            prop_assert_eq!(term, &expected_atom);
+        }
+    }
+
+    /// `encode_process_info_items_call` structural check with DictionaryKey:
+    /// DictionaryKey(Term) items encode as `{dictionary, Key}` tuples in the
+    /// args item list.
+    #[test]
+    fn structural_process_info_dictionary_key(
+        pid in arb_pid(),
+        keys in prop::collection::vec(arb_leaf_term(), 1..=4)
+    ) {
+        let items: Vec<Item> = keys.iter().cloned().map(Item::DictionaryKey).collect();
+        let env = encode_process_info_items_call(&pid, &items);
+        assert_mf(&env, "erlang", "process_info");
+        let elements = match &env.args {
+            Term::List { elements, tail } if elements.len() == 2 => {
+                assert!(matches!(tail.as_ref(), Term::Nil));
+                elements
+            }
+            other => panic!("expected two-element args, got {other:?}"),
+        };
+        assert_eq!(elements[0], Term::Pid(pid.clone()), "pid mismatch");
+        let item_terms = match &elements[1] {
+            Term::List { elements: ie, tail } => {
+                assert!(matches!(tail.as_ref(), Term::Nil));
+                ie.as_slice()
+            }
+            other => panic!("item list not a List: {other:?}"),
+        };
+        prop_assert_eq!(item_terms.len(), keys.len());
+        for (term, key) in item_terms.iter().zip(keys.iter()) {
+            // Each DictionaryKey encodes as {dictionary, Key}.
+            let expected = Term::Tuple(vec![
+                Term::Atom(known_atom("dictionary")),
+                key.clone(),
+            ]);
+            prop_assert_eq!(term, &expected);
+        }
+    }
+
+    /// `encode_process_info_items_call` with an empty item list encodes as
+    /// args=[Pid, Nil] (the empty list). Exercises the empty-list edge.
+    #[test]
+    fn structural_process_info_empty_items(pid in arb_pid()) {
+        let env = encode_process_info_items_call(&pid, &[]);
+        assert_mf(&env, "erlang", "process_info");
+        let elements = match &env.args {
+            Term::List { elements, tail } if elements.len() == 2 => {
+                assert!(matches!(tail.as_ref(), Term::Nil));
+                elements
+            }
+            other => panic!("expected two-element args, got {other:?}"),
+        };
+        assert_eq!(elements[0], Term::Pid(pid.clone()));
+        // Empty item list encodes as Nil.
+        assert_eq!(elements[1], Term::Nil, "empty items should encode as Nil");
+    }
+}
