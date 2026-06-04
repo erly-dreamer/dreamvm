@@ -231,9 +231,12 @@ made executable.
   (`run_identity` / `run_signals` / `run_all` over
   `ConformanceSubject`) plus the reference `StubSubstrate` test
   double and the `EchoHost` worked example.
-- `Observed`, `ConformanceSubject`, `StubSubstrate`, `StubError`,
-  `StubOpLog`, `StubSubstrateOp`, and `EchoHost` are the public
-  surface, re-exported from the crate root.
+- `Observed`, `DownTarget`, `ConformanceSubject`, `StubSubstrate`,
+  `StubError`, `StubOpLog`, `StubSubstrateOp`, and `EchoHost` are the
+  public surface, re-exported from the crate root. `DownTarget` is the
+  enum carried by `Observed::Down { target: DownTarget }` to distinguish
+  a monitored `Pid` from a monitored `Name`; consumers matching
+  `Observed::Down` need it to pattern-match on the target.
 - Both node crates run `run_all` against their real `Node` in
   `tests/conformance.rs`; the stub runs `run_identity` in this
   crate's own `tests/stub_conformance.rs`; `EchoHost` runs over
