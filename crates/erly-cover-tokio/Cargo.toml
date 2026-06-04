@@ -19,7 +19,6 @@ description = "Async tokio client for BEAM native-path coverage (OTP 27+ JIT-lev
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols" }
-erly-cover-types = { path = "../erly-cover-types" }
 erly-cover-blocking = { path = "../erly-cover-blocking" }
 erly-erldist = { path = "../erly-erldist" }
 erly-rpc = { path = "../erly-rpc" }

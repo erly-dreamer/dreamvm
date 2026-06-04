@@ -201,7 +201,8 @@ pub fn parse_set_coverage_mode(reply: Term) -> Result<(), CoverClientError> {
 /// Build the RPC args for `code:get_coverage(Level, Module)`.
 ///
 /// `get_coverage/2` takes `Level :: function | line`, not the mode atom.
-/// See [`level_atom`] for the mapping.
+/// `Function`/`FunctionCounters` modes map to `function`; `Line`/`LineCounters`
+/// map to `line`. See `level_atom` (crate-private) for the full mapping.
 pub fn args_get_coverage(mode: CoverageMode, module: &Atom) -> Term {
     proper_list(vec![
         Term::Atom(level_atom(mode)),
