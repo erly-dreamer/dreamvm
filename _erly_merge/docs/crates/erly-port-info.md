@@ -294,13 +294,14 @@ counts that do not fit in `i32`. The `term_to_u64` helper from
 `BigInt` (little-endian, up to 8 digits). Counters beyond `u64::MAX`
 are astronomically unlikely and surface as `WrongValueType`.
 
-**`os_pid` dual-option shape.** OTP's spec is
-`{os_pid, non_neg_integer() | 'undefined'}` when the key is present,
-and the key may be absent from the `port_info/1` proplist entirely.
-`PortInfo::os_pid` is therefore `Option<Option<u64>>`: outer `None` =
-key absent, inner `None` = key present with value `undefined`.
-The `PortInfoItem::OsPid(Option<u64>)` variant from `port_info/2`
-follows the same inner-option convention.
+**`os_pid` is `Option<u64>`.** OTP unconditionally includes `am_os_pid`
+in the `port_info/1` proplist (`erl_port.h:100-108` includes `am_os_pid`
+in `ERTS_PORT_INFO_1_ITEMS` without a conditional); the "key absent"
+case for `port_info/1` is therefore unreachable in practice, and the
+type is `Option<u64>`: `None` when OTP returned `{os_pid, undefined}`
+(non-spawned port), `Some(n)` for a spawned port with an OS pid.
+`PortInfoItem::OsPid(Option<u64>)` from `port_info/2` carries the same
+inner semantics.
 
 **`Locking` enum types all three documented atoms.** OTP's type
 spec at `erts/preloaded/src/erlang.erl:12284` (and
