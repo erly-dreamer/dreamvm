@@ -173,13 +173,23 @@ pub enum MsaccState {
 }
 
 /// One counter cell. Type depends on which msacc form produced
-/// the term.
+/// the term and whether OTP was compiled with
+/// `ERTS_MSACC_STATE_COUNTERS` (erl_msacc.c:190-194).
 #[derive(Debug, Clone, PartialEq)]
 pub enum MsaccCounter {
     /// Raw microseconds, from `erlang:statistics(microstate_accounting)`.
     Microseconds(u64),
     /// `(thread_percent, system_percent)` from `msacc:stats/2`.
     Percent { thread: f64, system: f64 },
+    /// Raw microseconds plus a hardware performance counter, produced
+    /// when OTP is compiled with `ERTS_MSACC_STATE_COUNTERS`.
+    /// Each Data counter becomes a `{PerfCount, StateCount}` 2-tuple
+    /// (msacc.erl:427-434 with the counters flag).
+    MicrosecondsWithCount { value: u64, count: u64 },
+    /// Percentage pair plus a hardware counter, produced when OTP is
+    /// compiled with `ERTS_MSACC_STATE_COUNTERS` and the stats form
+    /// is used. The `cnt` key is added to the stats counter map.
+    PercentWithCount { thread: f64, system: f64, count: u64 },
 }
 
 // ----- error type --------------------------------------------------
