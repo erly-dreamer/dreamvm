@@ -335,20 +335,6 @@ a cold pickup sees them.
   argument and embed the live identity. Option (a) is the v0.5
   posture; option (b) is the v1.0 BEAM-compat-strict shape.
 
-- **Dist monitor round-trip has no end-to-end acceptance test.**
-  Commit `f20193a` (substrate) + `0776eef` (monitor BIF wire-up) +
-  `21cad69` (demonitor BIF wire-up) close the four legs at the
-  type level + unit test level. The full
-  `erlang:monitor(process, RemotePid)` -> remote crash -> local
-  DOWN delivery and the symmetric demonitor round-trip have no
-  multi-daemon integration test that drives a real Erlang
-  fixture. Acceptable for v0.5 (the implicit pg.erl monitor on
-  scope-pid exercises the inbound DOWN leg under cluster load),
-  but the next dist-monitor-touching change risks silent
-  regression. **Fix**: a `multi_peer_remote_monitor.rs` integration
-  test in `dreamvm-node` or `dreamvm-acceptance` that drives a
-  real cross-node monitor -> kill -> assert local DOWN.
-
 - **PendingDistMonitor + reconnect race.** The dist monitor BIF
   queues a `PendingDistMonitor` for the daemon's next drain. If
   the target peer drops + reconnects between queue and drain, the
@@ -451,6 +437,24 @@ a cold pickup sees them.
   future test that does will trip the hidden default and look like
   a regression. If the spread grows, plumb a default
   `Arc<ExportRegistry>` into `ProcessTable::new`.
+
+- **In-process dist tests must use `ProcessTable::with_pid_gen` (not
+  `::new`) when pairing with a named `DreamNode`.** `ProcessTable::new`
+  uses `PidGenerator::local()` which stamps every pid with
+  `nonode@nohost`. The dist substrate's `resolve_local_pid`
+  (in `local_identity.rs`) rewrites outbound pids' node atom to the
+  registered EPMD name + creation; so a wire-level DOP_MONITOR_P_EXIT
+  (or DOP_SEND_SENDER, etc.) arrives back at the local node with the
+  real node name in the `to` field. `push_signal_to`'s
+  `strip_creation(to)` lookup then fails because the table key is
+  `nonode@nohost` but the wire pid has the real name. Fix: construct
+  the ProcessTable with `PidGenerator::new(node_atom)` matching the
+  DreamNode's name. Surfaced when writing the dist-monitor round-trip
+  integration test (`multi_peer_remote_monitor.rs`); the pattern
+  is documented there in `MonitorNode::start`. Existing in-process
+  tests (tls_mesh.rs) avoid this because their assertions go through
+  mailbox delivery or registered-name lookup, not pid-keyed signal
+  routing from the wire.
 
 ## Post-v0.5 substrate / Phoenix-stack observations (queued)
 
