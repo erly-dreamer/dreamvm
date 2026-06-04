@@ -2574,4 +2574,319 @@ mod tests {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // collect_dist_events per-arm coverage (task #5 chunk 2 audit T2)
+    // -----------------------------------------------------------------------
+    //
+    // The existing collect tests cover SEND (pushes DistEvent::Send) and
+    // EXIT/EXIT2 (link_exit true/false).  The S4 audit test covers REG_SEND
+    // with an unknown name (does not intern payload atoms).  These tests close
+    // the remaining gaps: REG_SEND with a known name, LINK, UNLINK_ID,
+    // MONITOR_P (pid target), MONITOR_P (name target -> returns false),
+    // DEMONITOR_P, and MONITOR_P_EXIT.
+
+    /// `REG_SEND` to a name that has been interned locally pushes a
+    /// `DistEvent::RegSend` with `to_name` as an owned `String`.
+    ///
+    /// The collect path uses `atom_table.by_name` as a cheap read-only pre-
+    /// filter; if the name IS in the atom table it proceeds with ETF decode
+    /// and pushes the event.  Full name registration is not required here --
+    /// that is resolved by the apply path.
+    #[test]
+    fn collect_reg_send_known_name_pushes_reg_send_event() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        // Intern the name so `by_name` succeeds (no need to register a pid).
+        at.intern("target_service").unwrap();
+        let from = make_erl_pid("sender@host");
+
+        let msg = DistMessage::RegSend {
+            from,
+            to_name: ErlAtom::from_utf8(b"target_service").unwrap(),
+            message: EtfTerm::Integer(55),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(pushed, "REG_SEND with known name must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::RegSend { to_name, .. } => {
+                assert_eq!(
+                    to_name, "target_service",
+                    "to_name must match the interned name"
+                );
+            }
+            other => panic!("expected DistEvent::RegSend; got {other:?}"),
+        }
+    }
+
+    /// `LINK` on the wire pushes a `DistEvent::Link` with creation stripped
+    /// from the `to` pid.
+    ///
+    /// OTP: `dist.c case DOP_LINK` -- `erts_proc_sig_send_link`.
+    /// The local pid (`to`) carries the EPMD creation; `strip_creation`
+    /// zeroes it at collect time so the scheduler's process-table lookup
+    /// uses the canonical key.
+    #[test]
+    fn collect_link_pushes_link_event_with_stripped_creation() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw_pid = spawn_pid(&mut table);
+
+        // Give `to` an EPMD creation != 0 to verify strip_creation fires.
+        let to_with_creation =
+            ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 7);
+        let from = make_erl_pid("remote@host");
+
+        let msg = DistMessage::Link {
+            from: from.clone(),
+            to: to_with_creation.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(pushed, "LINK must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::Link { to, from: f } => {
+                assert_eq!(
+                    to.inner().creation(),
+                    0,
+                    "strip_creation must zero creation"
+                );
+                assert_eq!(to.inner().id(), raw_pid.id(), "pid id preserved");
+                assert_eq!(f.inner(), &from, "from pid preserved");
+            }
+            other => panic!("expected DistEvent::Link; got {other:?}"),
+        }
+    }
+
+    /// `UNLINK_ID` on the wire pushes a `DistEvent::Unlink` with the correct
+    /// `id`, and `to` pid creation stripped.
+    ///
+    /// OTP `dist.c:2283-2311`: `UNLINK_ID` carries a correlation `id` used
+    /// by the ack protocol.
+    #[test]
+    fn collect_unlink_id_pushes_unlink_event_with_id() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw_pid = spawn_pid(&mut table);
+
+        let to_with_creation =
+            ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 5);
+        let from = make_erl_pid("remote@host");
+
+        let msg = DistMessage::UnlinkId {
+            id: 42,
+            from: from.clone(),
+            to: to_with_creation,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(pushed, "UNLINK_ID must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::Unlink { to, from: f, id } => {
+                assert_eq!(*id, 42, "correlation id must be preserved");
+                assert_eq!(
+                    to.inner().creation(),
+                    0,
+                    "strip_creation must zero creation"
+                );
+                assert_eq!(f.inner(), &from, "from pid preserved");
+            }
+            other => panic!("expected DistEvent::Unlink; got {other:?}"),
+        }
+    }
+
+    /// `MONITOR_P` with a pid target pushes a `DistEvent::MonitorP` with
+    /// creation stripped from the target `to` pid.
+    ///
+    /// OTP `dist.c case DOP_MONITOR_P` (line 2340).
+    #[test]
+    fn collect_monitor_p_pid_target_pushes_monitor_p_event() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw_pid = spawn_pid(&mut table);
+
+        // EPMD creation != 0 on the target pid to verify strip.
+        let target_with_creation =
+            ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 3);
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(55);
+
+        let msg = DistMessage::MonitorP {
+            from: watcher.clone(),
+            to: MonitorTarget::Pid(target_with_creation),
+            ref_: ref_.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(pushed, "MONITOR_P with pid target must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::MonitorP { to, ref_: r, by } => {
+                assert_eq!(
+                    to.inner().creation(),
+                    0,
+                    "strip_creation must zero creation"
+                );
+                assert_eq!(to.inner().id(), raw_pid.id(), "pid id preserved");
+                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+                assert_eq!(by.inner(), &watcher, "watcher pid preserved");
+            }
+            other => panic!("expected DistEvent::MonitorP; got {other:?}"),
+        }
+    }
+
+    /// `MONITOR_P` with a name target returns `false` (deferred, nothing pushed).
+    ///
+    /// Name-targeted monitors stay deferred until the registered-name path lands.
+    /// This matches the behaviour of the legacy `route_message` arm which
+    /// returns `RouteOutcome::Skipped`.
+    #[test]
+    fn collect_monitor_p_name_target_returns_false() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(56);
+
+        let msg = DistMessage::MonitorP {
+            from: watcher,
+            to: MonitorTarget::Name(ErlAtom::from_utf8(b"some_name").unwrap()),
+            ref_,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(
+            !pushed,
+            "MONITOR_P with name target must return false (deferred)"
+        );
+        assert!(
+            rx.drain().is_empty(),
+            "no event must be pushed for name target"
+        );
+    }
+
+    /// `DEMONITOR_P` with a pid target pushes a `DistEvent::DemonitorP` with
+    /// creation stripped from the `to` pid.
+    ///
+    /// OTP `dist.c:2433-2434` (case DOP_DEMONITOR_P).
+    #[test]
+    fn collect_demonitor_p_pid_target_pushes_demonitor_p_event() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw_pid = spawn_pid(&mut table);
+
+        let watched_with_creation =
+            ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 9);
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(64);
+
+        let msg = DistMessage::DemonitorP {
+            from: watcher,
+            to: MonitorTarget::Pid(watched_with_creation),
+            ref_: ref_.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(pushed, "DEMONITOR_P with pid target must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::DemonitorP { to, ref_: r } => {
+                assert_eq!(
+                    to.inner().creation(),
+                    0,
+                    "strip_creation must zero creation"
+                );
+                assert_eq!(to.inner().id(), raw_pid.id(), "pid id preserved");
+                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+            }
+            other => panic!("expected DistEvent::DemonitorP; got {other:?}"),
+        }
+    }
+
+    /// `MONITOR_P_EXIT` on the wire pushes a `DistEvent::MonitorPExit` with
+    /// the exit reason as a raw DREAM `Term` (not `ExitReason`).
+    ///
+    /// The Q5 design choice: `DistEvent` stays at layer 5 by carrying raw
+    /// `Term`s for exit reasons; the scheduler convert at the apply site.
+    #[test]
+    fn collect_monitor_p_exit_pushes_monitor_p_exit_event_with_raw_term_reason() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+        use dreamvm_term::Repr;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let local_watcher = spawn_pid(&mut table);
+        let remote_watched = make_erl_pid("remote@host");
+        let ref_ = make_erl_ref(77);
+
+        let msg = DistMessage::MonitorPExit {
+            from: MonitorTarget::Pid(remote_watched.clone()),
+            to: local_watcher.clone(),
+            ref_: ref_.clone(),
+            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap()),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(pushed, "MONITOR_P_EXIT must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::MonitorPExit {
+                to,
+                ref_: r,
+                from,
+                reason,
+            } => {
+                assert_eq!(to.inner(), &local_watcher, "watcher pid preserved");
+                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+                assert_eq!(from.inner(), &remote_watched, "watched pid preserved");
+                // The reason must be a raw DREAM Term (an atom in this case).
+                assert!(
+                    matches!(&reason.0, Repr::Atom(_)),
+                    "reason must be a raw Term atom, not ExitReason"
+                );
+            }
+            other => panic!("expected DistEvent::MonitorPExit; got {other:?}"),
+        }
+    }
 }
