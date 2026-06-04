@@ -268,7 +268,16 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
 
         let reply = match install_result {
             Ok(term) => term,
+            // Channel closed before the reply arrived: the peer spawned the
+            // anchor process but we never got the pid. DisconnectFired.
             Err(AnchorTokioClientError::NodeDown { .. }) => {
+                return Err(AnchorTokioClientError::OrphanedInstall {
+                    last_known_state: OrphanState::DisconnectFired,
+                });
+            }
+            // Driver task exited before serving the call: same semantic as
+            // NodeDown -- the channel is gone. DisconnectFired.
+            Err(AnchorTokioClientError::DriverGone { .. }) => {
                 return Err(AnchorTokioClientError::OrphanedInstall {
                     last_known_state: OrphanState::DisconnectFired,
                 });
