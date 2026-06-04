@@ -189,6 +189,78 @@ Each is a real architecture chunk -- not blocked, just substantial.
 Scope each before opening as a chunk; they need real per-crate
 scope-doc updates.
 
+- **nodedown delivery never fires for BIF-style subscribers.**
+  `DreamNode::deliver_nodedown_to_subscribers` (production cascade
+  path, called from the dist-link cleanup) iterates
+  `self.node_monitors: Vec<NodeMonitor>` -- but `self.node_monitors`
+  is ONLY populated by direct calls to `DreamNode::monitor_nodes`,
+  which today are exclusively from in-process integration tests
+  (`tls_mesh.rs`, `node::tests`). Real production processes that
+  call `:net_kernel.monitor_nodes(true)` route through
+  `process_flag(monitor_nodes, true)`, which increments
+  `Process.flags.monitor_nodes_count` (and now also
+  `monitor_nodes_with_info_count` per the v0.5 closure of #35) --
+  but never touches `self.node_monitors`. Net effect: production
+  subscribers get nodeup messages (via `drain_pending_nodeups`
+  which reads ProcessTable flags) but NEVER nodedown messages.
+  **Real BEAM-compat gap.** `:global` / `:global_group` / any
+  Phoenix-style code relying on nodedown delivery silently misses
+  it. **Fix:** unify the two tracking mechanisms. Either
+  populate `self.node_monitors` from the BIF (the BIF would need a
+  hook back to DreamNode) or rewrite
+  `deliver_nodedown_to_subscribers` to walk the ProcessTable like
+  `drain_pending_nodeups` does. The ProcessTable-walking shape is
+  cleaner because it inherits the same per-pid subscription model
+  used by nodeup. Pre-v0.5 G1a "crash handling" tests passed
+  because they assert EPMD-level visibility, not subscriber
+  delivery. Promote to active when any consumer needs nodedown
+  semantics (likely first thing v0.6 substrate work).
+
+- **`prim_tty.tty_create/1` undefined-function noise survives the
+  `load_nif` stub.** The v0.5 `load_nif/2` stub (#33) closes the
+  `on_load` gate, but the actual NIF-stub function bodies
+  (`prim_tty.tty_create/1`, `prim_tty.read_signal/2`, etc.) still
+  fall through to `nif_error(undef)` because DREAM has no native
+  TTY surface. Under `nouser` mode the failing subtree is
+  non-load-bearing, but `standard_error_sup` cascades 6+
+  `gen_server:terminate` errors before giving up. Closes the
+  log-noise diagnostic gap that #33's commit message claimed was
+  fully closed; backlog entry corrects the claim. **Fix:** the
+  backlog's original (b) -- wire the supervision tree to drop
+  `prim_tty` / `standard_error` from the default child set when
+  no user driver is configured.
+
+- **Supervisor receives unexpected DOWN messages during Phoenix
+  boot.** Observed in the Z4 cold-start trace
+  (`crates/dreamvm-acceptance/tests/perf.rs`):
+
+      [error] Supervisor received unexpected message: {:DOWN, ...}
+      [info] [logger: :got_unexpected_message, message: {:DOWN, ...}]
+
+  These are signals firing to processes that are no longer the
+  intended watcher -- possibly a monitor-cleanup-on-supervisor-
+  restart gap, possibly a missed nodedown-monitor wakeup, possibly
+  the same root cause as `Inspect.Reference` ArgumentError noise.
+  Diagnostic: trace `Signal::Down` at push time; cross-reference
+  the receiver pid against its registered name + status. Real
+  bug, but the supervisor restart logic absorbs it -- noise, not a
+  blocker. Promote when investigating any signal-delivery
+  divergence post-v0.5.
+
+- **Match-spec `eval_expr` returns bare `Term`; arithmetic + BIF
+  guards need `Option<Term>`.** v0.5's #39 close shipped the
+  type-test + boolean short-circuit surface (`andalso`, `orelse`,
+  `xor` + `is_reference` / `is_port` / `is_function` / `is_map` /
+  `is_boolean`) but explicitly skipped arithmetic
+  (`+`, `-`, `*`, `div`, `rem`) + bitwise + BIF guards
+  (`size`, `length`, `tuple_size`, `byte_size`, `bit_size`,
+  `map_size`, `hd`, `tl`, `node`, `self`, `abs`, `float`,
+  `round`, `trunc`) because those can fail (badarg) and `eval_expr`
+  needs to propagate that as guard-fail. **Fix:** `eval_expr ->
+  Option<Term>` + `eval_guard`'s comparison arms short-circuit on
+  `None`. Adds the missing surface incrementally per OTP's
+  `erl_db_util.c::dmc_guard_bif`.
+
 - **`apply_fun` cannot park on closure-side receive.** HO BIFs
   (`lists:foldl/foldr/map/foreach/...`, `maps:fold/map/filter/...`,
   `ets:foldl/foldr`) invoke the user fun via `BifProcess::apply_
@@ -469,6 +541,26 @@ In-DREAM cleanup blocked on concrete dependencies.
 
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
+
+- **Z4 perf test does not detect daemon early-death.**
+  `crates/dreamvm-acceptance/tests/perf.rs::g3a_cold_start_under_threshold`
+  polls the endpoint port until success or `DEADLINE_MS` elapses;
+  if the spawned daemon dies before the endpoint binds (panic,
+  config error, supervisor cascade), the test hangs to the
+  deadline (10s) instead of failing fast. The dropped `SingleDaemon`
+  guard cleans up the orphaned child but the test wastes the
+  deadline. Fix: poll `daemon.child.try_wait()` alongside the
+  port-connect poll; treat an exited child as immediate failure.
+  Low priority -- only matters when the daemon regresses, which
+  the wider preflight surface usually catches first.
+
+- **`acceptance/` has no README.** Persona 1's adversarial readout
+  flagged this. The directory contains a Phoenix project but no
+  description of what it proves or how to launch it on DREAM
+  outside `just acceptance`. Closed in this session with a
+  minimal README; cross-ref `acceptance/README.md`.
+
+
 
 - **`Inspect.Reference.inspect/2` raises ArgumentError under
   the Phoenix logger crash translator -- TWO FIXES APPLIED,
