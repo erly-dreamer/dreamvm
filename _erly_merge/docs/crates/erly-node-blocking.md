@@ -379,7 +379,7 @@ pub struct Node {
     //   named_processes: HashMap<Atom, Pid>
     //   mailboxes: HashMap<Pid, MailboxState>
     //   pending_events: VecDeque<NodeEvent>
-    //   pending_spawn_requests: HashMap<Reference, SpawnRequestHandle>
+    //   pending_spawn_requests: HashMap<Ref, SpawnRequestHandle>
     //     (node-internal stashed reply slots, keyed by request ref)
     //   mode: NodeMode
     //   global_strategy: GlobalStrategy
@@ -511,6 +511,10 @@ impl Node {
     /// accepting. Returns the configured handle ready for poll.
     pub fn start(config: NodeConfig) -> Result<Node, NodeError>;
 
+    /// Start a node without EPMD registration (Mode B test helper).
+    /// Binds a listener and accepts inbound peers; no EPMD entry.
+    pub fn start_no_epmd(config: NodeConfig) -> Result<Node, NodeError>;
+
     // -- Identity --
     pub fn name(&self) -> &NodeName;
     pub fn creation(&self) -> u32;
@@ -518,7 +522,14 @@ impl Node {
 
     // -- Identity allocation --
     pub fn local_pid(&mut self) -> Pid;
-    pub fn local_ref(&mut self) -> Reference;
+    pub fn local_ref(&mut self) -> Ref;
+
+    // -- Locality checks --
+    /// True if `pid` was minted by this node (node atom AND creation match).
+    pub fn is_local_pid(&self, pid: &Pid) -> bool;
+    /// erly analog of OTP `is_process_alive/1`. Local pid: true iff it
+    /// has a subscribed mailbox. Remote pid: true by convention.
+    pub fn is_process_alive(&self, pid: &Pid) -> bool;
 
     // -- Named processes --
     pub fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), NodeError>;
@@ -529,9 +540,11 @@ impl Node {
     // -- Mailboxes --
     /// Subscribe to incoming messages for a local pid. The
     /// pid must have been allocated via local_pid() on this
-    /// node; foreign pids return None. Uses the node-default
-    /// overflow policy from `NodeConfig::mailbox_overflow_default`.
-    pub fn subscribe(&mut self, pid: Pid) -> Option<Mailbox>;
+    /// node. Returns `Err(NodeError::PidNotLocal)` for foreign
+    /// pids; `Err(NodeError::AlreadySubscribed)` if already live.
+    /// Uses the node-default overflow policy from
+    /// `NodeConfig::mailbox_overflow_default`.
+    pub fn subscribe(&mut self, pid: Pid) -> Result<Mailbox, NodeError>;
 
     /// Subscribe with an explicit overflow policy. The
     /// `trap_exit` flag defaults to false (matching OTP
@@ -540,7 +553,7 @@ impl Node {
         &mut self,
         pid: Pid,
         policy: MailboxOverflowPolicy,
-    ) -> Option<Mailbox>;
+    ) -> Result<Mailbox, NodeError>;
 
     /// Subscribe with full per-pid configuration: overflow
     /// policy, trap_exit flag, and (future) further knobs.
@@ -548,7 +561,19 @@ impl Node {
         &mut self,
         pid: Pid,
         options: MailboxOptions,
-    ) -> Option<Mailbox>;
+    ) -> Result<Mailbox, NodeError>;
+
+    // -- Atomic pid + mailbox allocation --
+    /// Allocate a local pid and subscribe its mailbox atomically.
+    pub fn spawn_local(&mut self, options: MailboxOptions) -> (Pid, Mailbox);
+    /// Allocate a local pid, subscribe its mailbox, and register it
+    /// under `name` -- atomically from the caller's perspective.
+    /// Fails with `NodeError::NameAlreadyRegistered` if the name is taken.
+    pub fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        options: MailboxOptions,
+    ) -> Result<(Pid, Mailbox), NodeError>;
 
     // -- Sending --
     /// Send a term to the given target. OTP's `Pid ! Msg` is
@@ -587,15 +612,22 @@ impl Node {
     /// `Ok`.
     pub fn reply_spawn_request(
         &mut self,
-        request_ref: &Reference,
+        request_ref: &Ref,
         response: SpawnResponse,
     ) -> Result<(), NodeError>;
 
     // -- Links + monitors --
     pub fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError>;
     pub fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError>;
-    pub fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Reference, NodeError>;
-    pub fn demonitor(&mut self, from: Pid, ref_: Reference) -> Result<(), NodeError>;
+    pub fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError>;
+    pub fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), NodeError>;
+    /// Monitor a named process `{name, target_node}`.
+    pub fn monitor_named(
+        &mut self,
+        from: Pid,
+        name: Atom,
+        target_node: NodeName,
+    ) -> Result<Ref, NodeError>;
 
     // -- Exit signal --
     /// Send an exit signal to a (local or remote) pid. If the
@@ -611,13 +643,19 @@ impl Node {
     pub fn poll(&mut self, timeout: Duration) -> Vec<NodeEvent>;
 
     // -- Outbound peer management --
-    /// Connect to a peer node. Returns the outbound
-    /// DistConnection handle usable for direct dist
-    /// operations (RPC, message send).
-    pub fn connect(
+    /// Connect to a peer node by name via EPMD lookup + handshake.
+    /// Returns `Ok(())` on success; the connection is accessible via
+    /// the pool surface or `connect_at_addr` for direct access.
+    /// (The scope doc previously described this as returning
+    /// `&mut DistConnection`; the actual signature is `Result<(), NodeError>`.)
+    pub fn connect(&mut self, peer: &NodeName) -> Result<(), NodeError>;
+
+    /// Connect to a peer at a known address, bypassing EPMD.
+    pub fn connect_at_addr(
         &mut self,
         peer: &NodeName,
-    ) -> Result<&mut erly_erldist_blocking::DistConnection, NodeError>;
+        addr: SocketAddr,
+    ) -> Result<(), NodeError>;
 
     pub fn disconnect(&mut self, peer: &NodeName) -> Result<(), NodeError>;
 
@@ -626,6 +664,15 @@ impl Node {
 
     /// Number of currently-connected peers (inbound + outbound).
     pub fn peer_count(&self) -> usize;
+
+    // -- Hosted client construction (ADR 0025) --
+    /// Build a `ProcessInfoClient` bound to a real local pid
+    /// from this Node's process registry. Returns the client,
+    /// the allocated pid, and its mailbox.
+    pub fn start_process_info_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(ProcessInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>;
 
     // -- Shutdown --
     pub fn shutdown(self) -> Result<(), NodeError>;
@@ -637,14 +684,14 @@ pub enum SendTarget {
     LocalName(Atom),
     RemoteName { node: NodeName, name: Atom },
     /// Send addressed to a process alias on a peer. The
-    /// `Reference` is the alias produced by the peer's
+    /// `Ref` is the alias produced by the peer's
     /// `erlang:alias/0,1` BIF; the wire envelope uses
     /// `DOP_ALIAS_SEND` (op 33) per `dist.h:140-183`.
     /// erly-node-blocking uses this internally to implement
     /// `reply_gen_call` for `[alias | Mref]`-tagged remote
     /// calls; consumers may also use it directly when they
     /// hold an alias handed to them by a peer.
-    AliasRef { peer_node: NodeName, alias_ref: Reference },
+    AliasRef { peer_node: NodeName, alias_ref: Ref },
 }
 
 /// Full per-pid mailbox configuration. Used by
@@ -711,7 +758,7 @@ pub enum MailboxError {
 pub enum MailboxEvent {
     Message(Term),
     Exit { from: Pid, reason: Term },              // link broken
-    MonitorDown { ref_: Reference, target: Term, reason: Term },
+    MonitorDown { ref_: Ref, target: Term, reason: Term },
     NodeUp(NodeName),                              // if subscribed
     NodeDown { node: NodeName, reason: NodeDownCause },
 }
@@ -817,6 +864,11 @@ pub enum NodeDownCause {
     Error(String),
 }
 
+/// Convert a `NodeDownCause` into its OTP-wire-shape term representation.
+/// Used by `erly-genserver-blocking` and `erly-genserver-tokio` when
+/// delivering a `nodedown` reason to a monitored mailbox.
+pub fn node_down_reason_term(reason: &NodeDownCause) -> Term;
+
 // The inbound SPAWN_REQUEST value types below
 // (SpawnMfa / SpawnOpts / SpawnRequest / SpawnResponse) have their
 // canonical home in `erly-node-substrate` (ADR 0035), so the seam
@@ -840,7 +892,7 @@ pub struct SpawnOpts {
 
 pub struct SpawnRequest {
     pub from: Pid,
-    pub ref_: Reference,                           // reply key for reply_spawn_request
+    pub ref_: Ref,                                 // reply key for reply_spawn_request
     pub mfa: SpawnMfa,
     pub args: Term,                                // single payload term (OTP wire shape)
     pub opts: SpawnOpts,
@@ -881,8 +933,8 @@ impl SpawnResponse {
 /// `Mailbox` for a named process. The wire shape, per
 /// `gen.erl:231-281`, is
 /// `{'$gen_call', {FromPid, Tag}, Request}` where `Tag` is
-/// either a bare monitor `Reference` (local path, no alias)
-/// or the cons cell `[alias | Mref]` (remote path, OTP 24+).
+/// either a bare monitor `Ref` (local path, no alias) or the
+/// cons cell `[alias | Mref]` (remote path, OTP 24+).
 /// `try_from_term` recognises both shapes; `reply_gen_call`
 /// dispatches based on which tag is present.
 pub struct GenCallEnvelope {
@@ -893,11 +945,11 @@ pub struct GenCallEnvelope {
 
 pub enum GenCallTag {
     /// Local path: bare monitor reference.
-    Mref(Reference),
+    Mref(Ref),
     /// Remote path (OTP 24+): `[alias | Mref]` cons cell.
     /// Reply routes via `DOP_ALIAS_SEND` so it survives a
     /// timed-out monitor.
-    Alias(Reference),
+    Alias(Ref),
 }
 
 impl GenCallEnvelope {
