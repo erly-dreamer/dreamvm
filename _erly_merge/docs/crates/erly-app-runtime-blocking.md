@@ -107,9 +107,9 @@ authority.
 What this crate adds on top of the codec:
 
 - The `AppRuntimeClient` type and its `connect` constructor.
-- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
-  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
-  blocking method).
+- Per-client RPC timeout accessors: `pub fn rpc_timeout(&self) ->
+  Duration` and `pub fn set_rpc_timeout(&mut self, timeout:
+  Duration)` (default 5 s; applies to every blocking method).
 - The seven blocking methods that drive each BIF round trip through
   an `Adapter` (`which_applications`, `which_applications_with_timeout`,
   `loaded_applications`, `get_all_env`, `get_all_key`,

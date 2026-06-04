@@ -70,6 +70,20 @@ impl<A: Adapter> AppRuntimeClient<A> {
         self
     }
 
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`AppRuntimeClientError::RpcTimeout`]).
+    /// Defaults to 5s.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
         self.0.peer()
