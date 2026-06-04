@@ -159,6 +159,32 @@ pub mod ops {
     pub fn arithmetic_promotion(ctx: &TypeCtx, lhs: Type, rhs: Type) -> Type;
     pub fn unary_arithmetic_promotion(ctx: &TypeCtx, operand: Type) -> Type;
 }
+
+// Substitution -- re-exported at the crate root from bdd::substitute.
+
+/// Substitute Param atoms in `t` per `subst`. Params absent from the map
+/// are preserved. Use case: call-site instantiation of a parametric type
+/// from a named-parameter map.
+pub fn substitute_params(
+    ctx: &TypeCtx,
+    t: Type,
+    subst: &HashMap<ParamId, Type>,
+) -> Type;
+
+/// Positional variant: maps Param(ParamId(i)) -> args[i].
+/// Use case: call-site instantiation when the caller has an ordered
+/// argument list rather than a named map (the common case for specs).
+pub fn substitute_params_at_indices(ctx: &TypeCtx, body: Type, args: &[Type]) -> Type;
+
+/// D-OPAQUE-VIEW expansion: replace every Opaque(M, _) whose module is
+/// `current_module` with the resolved body from the ctx body table.
+/// Out-of-module opaques pass through unchanged (the nominal view is
+/// the only valid view from outside the defining module).
+pub fn substitute_in_module_opaques(
+    ctx: &TypeCtx,
+    t: Type,
+    current_module: &ModuleRef,
+) -> Type;
 ```
 
 The opaque view takes `Option<&ModuleRef>`: `Some(m)` sees module `m`'s

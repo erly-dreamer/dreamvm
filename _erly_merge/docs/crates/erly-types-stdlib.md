@@ -130,6 +130,30 @@ contain free `Param`s; the consumer instantiates them at the call site
 opaque placeholder, not a wildcard (`integer()` is not a subtype of a bare
 `param(N)`), so a consumer that wants "accepts anything" must instantiate.
 
+### Performance helpers: `fresh_ctx` / `fresh_ctx_with_widening`
+
+`register_stdlib_types` costs ~2ms on a cold call (it registers every
+transparent `-type` body across the full corpus). Callers that spin up
+many short-lived `TypeCtx` instances -- e.g. per-SCC or per-module in an
+inference run -- would pay that cost on every context. Two exported helpers
+amortise it via a per-thread cached template ctx:
+
+```text
+/// Return a new TypeCtx pre-populated with the stdlib type bodies
+/// (registered via register_stdlib_types). The context is forked from
+/// a per-thread cached template so the ~2ms registration cost is paid
+/// at most once per thread.
+pub fn fresh_ctx() -> TypeCtx;
+
+/// Same as fresh_ctx but forks with the supplied widening parameters
+/// instead of the template's default.
+pub fn fresh_ctx_with_widening(widening: WideningParams) -> TypeCtx;
+```
+
+These are convenience wrappers over `TypeCtx::fork()` / `TypeCtx::fork_with_widening()`;
+the per-thread template is initialised lazily on first call and reused
+for all subsequent `fresh_ctx` calls on the same thread.
+
 ### Generation (no fabrication)
 
 The corpus is **generated, never transcribed from memory**. A new
@@ -229,8 +253,9 @@ gate-enforced as such: see "Completeness" below.
 What is established:
 
 - The runtime API (`signature(&Mfa) -> Option<SigBuilder>`,
-  `build_signature`, `register_stdlib_types`, the local `Signature` /
-  `SigClause` types) is stable.
+  `build_signature`, `register_stdlib_types`, `fresh_ctx`,
+  `fresh_ctx_with_widening`, the local `Signature` / `SigClause` types)
+  is stable.
 - `cargo xtask gen-types-stdlib` lowers the whole `MODULES` set into one
   shared `TypeCtx`, resolves each module's `.beam` via `code:which/1`
   (reaching stdlib *and* kernel uniformly), and emits the committed
