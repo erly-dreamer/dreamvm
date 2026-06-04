@@ -220,15 +220,23 @@ fn collect_list(t: &Term) -> Vec<Term> {
 }
 
 /// Intern an atom from a static byte string using a `OnceLock` cache.
+///
+/// Skips the per-init `AtomTable` allocation dance that the original
+/// shape used (interning into a throwaway `AtomTable::default()` then
+/// dropping it). `AtomIndex` equality is on the canonical
+/// `erly_symbols::Atom`, not on the packed table index, so a synthetic
+/// pack with `(index=0, generation=0)` is interchangeable with one
+/// produced by a real intern -- the comparison still resolves to
+/// canonical-atom equality (see `dreamvm-term::atom_index::PartialEq`).
 macro_rules! cached_atom {
     ($name:expr) => {{
         use dreamvm_term::{AtomIndex, Repr, Term};
         use std::sync::OnceLock;
         static IDX: OnceLock<AtomIndex> = OnceLock::new();
         let idx = IDX.get_or_init(|| {
-            // Any AtomTable will do; we rely on canonical Atom equality.
-            let tmp = dreamvm_atom_table::AtomTable::default();
-            tmp.intern($name).expect(concat!($name, " atom intern"))
+            let atom = erly_symbols::Atom::from_utf8($name.as_bytes())
+                .expect(concat!($name, " is a valid atom"));
+            AtomIndex::pack(atom, 0, 0)
         });
         Term(Repr::Atom(idx.clone()))
     }};
@@ -497,19 +505,23 @@ fn bif_send_3(
             Repr::Cons(cell) => {
                 match &cell.0.0 {
                     Repr::Atom(a) => {
+                        // AtomIndex equality is on the canonical erly_symbols::Atom
+                        // (per ADR 0004 + dreamvm-term::atom_index::PartialEq), so
+                        // we synthesise the comparison atoms directly without an
+                        // intermediary AtomTable -- saving the per-init throwaway-
+                        // table allocation the old shape paid.
                         let name = {
-                            // Use a temporary AtomTable to resolve the atom name.
-                            // This is a slow path; v0.3 BIFs do not need to be
-                            // fast on option parsing.
                             static NOCONNECT: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
                             static NOSUSPEND: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
                             let nc = NOCONNECT.get_or_init(|| {
-                                let tmp = dreamvm_atom_table::AtomTable::default();
-                                tmp.intern("noconnect").expect("noconnect intern")
+                                let atom = erly_symbols::Atom::from_utf8(b"noconnect")
+                                    .expect("noconnect is a valid atom");
+                                dreamvm_term::AtomIndex::pack(atom, 0, 0)
                             });
                             let ns = NOSUSPEND.get_or_init(|| {
-                                let tmp = dreamvm_atom_table::AtomTable::default();
-                                tmp.intern("nosuspend").expect("nosuspend intern")
+                                let atom = erly_symbols::Atom::from_utf8(b"nosuspend")
+                                    .expect("nosuspend is a valid atom");
+                                dreamvm_term::AtomIndex::pack(atom, 0, 0)
                             });
                             if a == nc {
                                 "noconnect"
@@ -1124,11 +1136,7 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     // the exit cleanup path which short-circuits to a noproc signal back
     // to the caller. See `ProcessTable::is_alive`.
     if !table.is_alive(&target_erl) {
-        let noproc_reason = {
-            let at = dreamvm_atom_table::AtomTable::default();
-            let idx = at.intern("noproc").expect("noproc atom intern");
-            Term(Repr::Atom(idx))
-        };
+        let noproc_reason = cached_atom!("noproc");
         let target_pid = Pid::new(target_erl.clone());
         // DREAMVM_TRACE_EXIT_TO covers the synthesised noproc exit that
         // link/1 delivers to the *caller* when the target is dead. The
@@ -1323,16 +1331,19 @@ pub fn do_exit_2(
 /// OTP: the kill-atom check is in `erts_proc_sig_send_exit` for `exit/2`:
 /// `erl_proc_sig_queue.c` checks for `am_kill` before enqueueing.
 fn term_to_exit_reason(reason: &Term) -> ExitReason {
+    // Mirror cached_atom!'s cleanup: no temporary AtomTable allocation, just
+    // a pack of the canonical erly_symbols::Atom (AtomIndex equality is on
+    // the atom string, not the table-assigned index).
     static KILL_IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
     static NORMAL_IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
 
     let kill = KILL_IDX.get_or_init(|| {
-        let tmp = dreamvm_atom_table::AtomTable::default();
-        tmp.intern("kill").expect("kill atom intern")
+        let atom = erly_symbols::Atom::from_utf8(b"kill").expect("kill is a valid atom");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
     });
     let normal = NORMAL_IDX.get_or_init(|| {
-        let tmp = dreamvm_atom_table::AtomTable::default();
-        tmp.intern("normal").expect("normal atom intern")
+        let atom = erly_symbols::Atom::from_utf8(b"normal").expect("normal is a valid atom");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
     });
 
     match &reason.0 {
@@ -3275,8 +3286,9 @@ fn is_atom_named(term: &Term, name: &str) -> bool {
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap();
     let idx = guard.entry(name.to_string()).or_insert_with(|| {
-        let tmp = dreamvm_atom_table::AtomTable::default();
-        tmp.intern(name).expect("atom intern in is_atom_named")
+        let atom =
+            erly_symbols::Atom::from_utf8(name.as_bytes()).expect("atom intern in is_atom_named");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
     });
     matches!(&term.0, Repr::Atom(a) if a == idx)
 }
@@ -3288,8 +3300,9 @@ fn is_atom_named_idx(a: &dreamvm_term::AtomIndex, name: &str) -> bool {
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap();
     let idx = guard.entry(name.to_string()).or_insert_with(|| {
-        let tmp = dreamvm_atom_table::AtomTable::default();
-        tmp.intern(name).expect("atom intern in is_atom_named_idx")
+        let atom = erly_symbols::Atom::from_utf8(name.as_bytes())
+            .expect("atom intern in is_atom_named_idx");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
     });
     a == idx
 }
@@ -3335,9 +3348,9 @@ fn deliver_immediate_down_term(
 ) {
     let caller_erl = caller.inner().clone();
     if let Some(caller_proc) = table.get_mut(&caller_erl) {
-        use dreamvm_atom_table::AtomTable;
-        let at = AtomTable::default();
-        let reason_term = Term(Repr::Atom(at.intern(reason).expect("reason atom intern")));
+        let reason_atom =
+            erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom must parse");
+        let reason_term = Term(Repr::Atom(dreamvm_term::AtomIndex::pack(reason_atom, 0, 0)));
         let down = Term(Repr::Tuple(vec![
             cached_atom!("DOWN"),
             Term(Repr::Ref(Ref::new(mref.clone()))),
