@@ -319,6 +319,54 @@ In-DREAM cleanup blocked on concrete dependencies.
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
+- **`fresh_ref` mints refs with `nonode@nohost` regardless of live
+  identity.** `crates/dreamvm-bif-erlang/src/process.rs:124`
+  (`nonode_atom`) is the node atom embedded in every synthesised
+  monitor/timer ref. When the node is distributed and the ref
+  escapes over the wire, OTP expects the ref to carry the LIVE node
+  atom (the sending node's name) so the receiver can route DOP_
+  signals back to the right local table. Today's v0.5 G1b passes,
+  so SOMETHING is substituting the node atom on the wire encode
+  path (likely a `strip_node` / `swap_node` step in
+  `dreamvm-etf`) -- but the substitution is not documented and
+  could rot silently. **Fix**: either (a) audit the wire-encode
+  path and document the substitution as a load-bearing invariant,
+  or (b) change `fresh_ref` to take a `&Scheduler` / `&ProcessTable`
+  argument and embed the live identity. Option (a) is the v0.5
+  posture; option (b) is the v1.0 BEAM-compat-strict shape.
+
+- **Dist monitor round-trip has no end-to-end acceptance test.**
+  Commit `f20193a` (substrate) + `0776eef` (monitor BIF wire-up) +
+  `21cad69` (demonitor BIF wire-up) close the four legs at the
+  type level + unit test level. The full
+  `erlang:monitor(process, RemotePid)` -> remote crash -> local
+  DOWN delivery and the symmetric demonitor round-trip have no
+  multi-daemon integration test that drives a real Erlang
+  fixture. Acceptable for v0.5 (the implicit pg.erl monitor on
+  scope-pid exercises the inbound DOWN leg under cluster load),
+  but the next dist-monitor-touching change risks silent
+  regression. **Fix**: a `multi_peer_remote_monitor.rs` integration
+  test in `dreamvm-node` or `dreamvm-acceptance` that drives a
+  real cross-node monitor -> kill -> assert local DOWN.
+
+- **PendingDistMonitor + reconnect race.** The dist monitor BIF
+  queues a `PendingDistMonitor` for the daemon's next drain. If
+  the target peer drops + reconnects between queue and drain, the
+  daemon's `send_monitor_p` lands the new (fresh) connection. The
+  OLD connection's `local_monitors` was already cleaned by
+  `nodedown_fanout` which delivered `noconnection` DOWN to the
+  watcher; the new connection now carries a phantom monitor
+  reference no client knows about. The remote target on the new
+  connection has no monitors_in entry for the ref. When the new
+  target eventually exits, no DOWN fires (the remote side has no
+  state pointing back). Net effect: the watcher correctly sees
+  the noconnection DOWN but a stale phantom monitor lingers on
+  the new connection's local_monitors until that connection
+  drops too. Latent leak under reconnect-heavy load. Promote when
+  a real consumer's reconnect rate makes the leak measurable.
+
+
+
 
 
 
