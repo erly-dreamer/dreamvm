@@ -1604,9 +1604,10 @@ distinguishes "handshake failed" from "established connection
 went down" by event source (handshake events vs `DistEvent::Closed`)
 rather than by a discriminator atom on a single shared event type.
 
-Reference: OTP `net_kernel.erl` `nodedown_reason` definition;
-audit decline in `~/audits/erly/false-positives.md` "erly-erldist:
-NodeDownReason missing ConnectionSetupFailed variant" (2026-05-24).
+Reference: OTP `net_kernel.erl` `nodedown_reason` definition.
+The audit finding "erly-erldist: NodeDownReason missing
+ConnectionSetupFailed variant" was reviewed and declined; the
+full rationale is in this entry.
 
 ## Why does `(int -> int)` NOT count as a subtype of `fun((...) -> int)`?
 
@@ -1662,9 +1663,10 @@ fn fits_any_arity_spec(ctx: &TypeCtx, concrete: Type, spec: Type) -> bool {
 
 The seven `function_any_arity_*` tests in
 `crates/erly-types/tests/algebra.rs` pin the Castagna semantics with
-doc comments explaining the rule. The audit decline stanza in
-`~/audits/erly/false-positives.md` is preserved per append-only;
-the unlock condition (lattice variant exists) is met.
+doc comments explaining the rule. The audit finding that
+triggered this entry was reviewed and declined; the unlock
+condition (a lattice variant for the loose semantic) has not
+been met -- see rationale above.
 
 ## Why is `#[serde(deny_unknown_fields)]` applied to xtask oracle inputs but not workspace-wide?
 
