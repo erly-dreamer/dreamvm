@@ -2840,6 +2840,39 @@ mod tests {
         }
     }
 
+    /// `DEMONITOR_P` with a name target returns `false` (deferred, nothing
+    /// pushed) -- symmetric with the `MONITOR_P` name-target path.
+    ///
+    /// OTP `dist.c case DOP_DEMONITOR_P` likewise routes through the registered-
+    /// name path; DREAM defers it the same way MonitorP name targets defer.
+    #[test]
+    fn collect_demonitor_p_name_target_returns_false() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(65);
+
+        let msg = DistMessage::DemonitorP {
+            from: watcher,
+            to: MonitorTarget::Name(ErlAtom::from_utf8(b"some_name").unwrap()),
+            ref_,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(
+            !pushed,
+            "DEMONITOR_P with name target must return false (deferred)"
+        );
+        assert!(
+            rx.drain().is_empty(),
+            "no event must be pushed for name target"
+        );
+    }
+
     /// `MONITOR_P_EXIT` on the wire pushes a `DistEvent::MonitorPExit` with
     /// the exit reason as a raw DREAM `Term` (not `ExitReason`).
     ///
