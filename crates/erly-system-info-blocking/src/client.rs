@@ -192,6 +192,48 @@ impl<A: Adapter> SystemInfoClient<A> {
         parse_nodes_with_info_reply(reply, &filter, &opts, "erlang:nodes").map_err(Into::into)
     }
 
+    /// Lazy iterator over `erlang:nodes(Filters, Options)` results.
+    ///
+    /// Semantically equivalent to [`nodes_with_info`] but returns
+    /// `impl Iterator<Item = Result<NodeInfo, SystemInfoClientError>>`
+    /// instead of `Result<Vec<NodeInfo>, ...>`.
+    ///
+    /// **The RPC reply itself is monolithic; this iterator wraps eager
+    /// parsing. The benefit is API ergonomics, not wire-level streaming.**
+    /// The full RPC round trip and decode occur before the first item is
+    /// yielded. A cluster-topology tool walking the results does not need
+    /// to materialise the Vec in its own code -- it can drive the iterator
+    /// directly and short-circuit on the first error.
+    ///
+    /// ## Error policy
+    ///
+    /// - **RPC-level failures** (encode error, transport failure, timeout,
+    ///   node down, bad-RPC envelope, unexpected top-level reply shape):
+    ///   a single `Err` item is yielded and the iterator ends. These are
+    ///   whole-reply failures; there is no partial result to surface.
+    /// - **Per-node decode errors**: `erlang:nodes/2` returns all node
+    ///   entries in one list. The underlying codec either decodes the
+    ///   entire list successfully or returns one error for the first
+    ///   malformed entry; there is no partial-success wire shape.
+    ///   A decode error therefore also surfaces as a single `Err` item.
+    ///
+    /// Callers that want all-or-nothing semantics can
+    /// `.collect::<Result<Vec<_>, _>>()`.
+    ///
+    /// [`nodes_with_info`]: SystemInfoClient::nodes_with_info
+    ///
+    /// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11530-11639.
+    pub fn nodes_with_info_iter(
+        &mut self,
+        filter: NodeFilter,
+        opts: NodesInfoOptions,
+    ) -> NodesWithInfoIter {
+        match self.nodes_with_info(filter, opts) {
+            Ok(vec) => NodesWithInfoIter::ok(vec),
+            Err(e) => NodesWithInfoIter::err(e),
+        }
+    }
+
     // ----- system_flag -----
 
     /// Set a VM-wide flag and return its previous value.
@@ -230,6 +272,61 @@ impl<A: Adapter> SystemInfoClient<A> {
                 key: erly_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
                 got: erly_system_info::TermDescription::OtherShape,
             }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NodesWithInfoIter
+// ---------------------------------------------------------------------------
+
+/// Iterator returned by [`SystemInfoClient::nodes_with_info_iter`].
+///
+/// Wraps the eagerly-parsed result of `erlang:nodes/2`. Both the RPC round
+/// trip and the full decode complete before the first `next()` call; the
+/// iterator then yields items from the in-memory `Vec<NodeInfo>`.
+///
+/// See [`SystemInfoClient::nodes_with_info_iter`] for the error policy.
+pub struct NodesWithInfoIter {
+    inner: NodesWithInfoInner,
+}
+
+enum NodesWithInfoInner {
+    Ok(std::vec::IntoIter<NodeInfo>),
+    Err(Option<SystemInfoClientError>),
+}
+
+impl NodesWithInfoIter {
+    fn ok(vec: Vec<NodeInfo>) -> Self {
+        Self {
+            inner: NodesWithInfoInner::Ok(vec.into_iter()),
+        }
+    }
+
+    fn err(e: SystemInfoClientError) -> Self {
+        Self {
+            inner: NodesWithInfoInner::Err(Some(e)),
+        }
+    }
+}
+
+impl Iterator for NodesWithInfoIter {
+    type Item = Result<NodeInfo, SystemInfoClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            NodesWithInfoInner::Ok(iter) => iter.next().map(Ok),
+            NodesWithInfoInner::Err(slot) => slot.take().map(Err),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.inner {
+            NodesWithInfoInner::Ok(iter) => iter.size_hint(),
+            NodesWithInfoInner::Err(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
         }
     }
 }

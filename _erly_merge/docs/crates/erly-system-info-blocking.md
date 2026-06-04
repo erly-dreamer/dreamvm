@@ -39,8 +39,8 @@ group-leader handling, test strategy).
   sources* below.
 - Typed methods: `system_info`, `system_info_many`,
   `statistics`, `memory`, `memory_one`, `nodes`,
-  `nodes_filtered`, `nodes_with_info`, `system_flag`,
-  `schedulers_online`.
+  `nodes_filtered`, `nodes_with_info`, `nodes_with_info_iter`,
+  `system_flag`, `schedulers_online`.
 - `SystemInfoClientError` -- ten variants (five codec-side
   re-surfaced via `From<SystemInfoError>`: `BadRpc`,
   `UnexpectedReply`, `DecodeKey`, `FlagValueOverflow`,
@@ -98,10 +98,10 @@ strategy live in `docs/crates/erly-system-info.md`.
 What this crate adds on top of the codec:
 
 - The `SystemInfoClient` type and its `connect` constructor.
-- The ten blocking methods (`system_info`, `system_info_many`,
+- The eleven blocking methods (`system_info`, `system_info_many`,
   `statistics`, `memory`, `memory_one`, `nodes`,
-  `nodes_filtered`, `nodes_with_info`, `system_flag`,
-  `schedulers_online`).
+  `nodes_filtered`, `nodes_with_info`, `nodes_with_info_iter`,
+  `system_flag`, `schedulers_online`).
 - The four blocking-only `SystemInfoClientError` variants.
 - `From<SystemInfoError> for SystemInfoClientError`.
 
@@ -118,29 +118,9 @@ What this crate adds on top of the codec:
   `erly-system-info-tokio` per ADR 0028. This crate is
   blocking-only.**
 
-### Deferred (with engineering reason)
-
-- **Streaming `nodes_with_info`.** The existing
-  `nodes_with_info` method collects the entire result before
-  returning. A cluster-topology tool walking hundreds of nodes
-  would benefit from lazy iteration -- process each node's info
-  as it arrives rather than materialising the full Vec first.
-  *Engineering reason:* `erlang:nodes/2` returns all node info
-  in a single RPC reply; there is no OTP-side streaming primitive.
-  The "streaming" shape is therefore an iterator over the parsed
-  `Vec<NodeInfo>` result: `fn nodes_with_info_iter(...) ->
-  impl Iterator<Item = Result<NodeInfo, SystemInfoClientError>>`.
-  The engineering work is defining the iterator type (a wrapper
-  over `std::vec::IntoIter<NodeInfo>`) and deciding which errors
-  (RPC-level vs decode-level) short-circuit vs pass through.
-  Bounded work; no new deps. *Trigger:* a focused code chunk that
-  adds the iterator wrapper, the `nodes_with_info_iter` method,
-  and unit tests covering the empty-cluster, single-node, and
-  partial-decode-error paths.
-
 ## Definition of done for v0.1
 
-- All ten blocking methods work end-to-end against a real OTP node.
+- All eleven blocking methods work end-to-end against a real OTP node.
 - Mock-adapter lifecycle tests confirm the standard invariants
   (reentrant in sequence, no extra envelopes on drop,
   connection-usable after error).

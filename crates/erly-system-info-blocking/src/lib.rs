@@ -17,7 +17,7 @@
 mod client;
 mod error;
 
-pub use client::SystemInfoClient;
+pub use client::{NodesWithInfoIter, SystemInfoClient};
 pub use erly_erldist_blocking::Adapter;
 pub use error::SystemInfoClientError;
 

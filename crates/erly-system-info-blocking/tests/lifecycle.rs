@@ -256,3 +256,67 @@ fn nodes_with_info_sends_one_envelope_and_accepts_empty_reply() {
     assert_eq!(m, "erlang");
     assert_eq!(f, "nodes");
 }
+
+// ---------------------------------------------------------------------------
+// nodes_with_info_iter
+// ---------------------------------------------------------------------------
+
+/// Empty cluster: `nodes_with_info_iter` over an empty `erlang:nodes/2`
+/// reply yields zero items.
+///
+/// The RPC reply is monolithic; an empty list is valid OTP output.
+#[test]
+fn nodes_with_info_iter_empty_cluster_yields_no_items() {
+    let (mut live, _sent) = build_live_with_replies(vec![nodes_reply()]);
+    let opts = NodesInfoOptions::default();
+    let items: Vec<_> = live
+        .nodes_with_info_iter(NodeFilter::Connected, opts)
+        .collect();
+    assert!(items.is_empty(), "expected zero items, got {items:?}");
+}
+
+/// Single-node cluster: `nodes_with_info_iter` yields one `Ok(NodeInfo)`.
+///
+/// Builds the minimal wire shape OTP uses for `erlang:nodes/2`:
+/// a list of `{NodeName, #{}}` pairs (empty map when no options requested).
+#[test]
+fn nodes_with_info_iter_single_node_yields_one_ok_item() {
+    // OTP wire shape: [{atom_name, #{}}]
+    // atom_term builds a Term::Atom; an empty map has no pairs.
+    let map_term = Term::Map(vec![]);
+    let pair = Term::Tuple(vec![atom_term("peer@host"), map_term]);
+    let list_reply = Term::List {
+        elements: vec![pair],
+        tail: Box::new(Term::Nil),
+    };
+
+    let (mut live, _sent) = build_live_with_replies(vec![list_reply]);
+    let opts = NodesInfoOptions::default();
+    let items: Vec<_> = live
+        .nodes_with_info_iter(NodeFilter::Connected, opts)
+        .collect();
+    assert_eq!(items.len(), 1, "expected one item, got {items:?}");
+    let info = items.into_iter().next().unwrap().expect("expected Ok");
+    assert_eq!(info.name.to_string(), "peer@host");
+}
+
+/// RPC-level failure: `nodes_with_info_iter` over a failing adapter yields
+/// exactly one `Err` item and then ends.
+///
+/// The RPC reply is monolithic; a transport failure short-circuits the
+/// whole call. The iterator surfaces this as one `Err` to keep the
+/// caller's loop uniform (no special-case for the outer `Result`).
+#[test]
+fn nodes_with_info_iter_rpc_failure_yields_one_err_then_stops() {
+    let (adapter, _sent) = MockAdapter::failing();
+    let mut live = SystemInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let opts = NodesInfoOptions::default();
+    let mut iter = live.nodes_with_info_iter(NodeFilter::Connected, opts);
+    let first = iter.next();
+    assert!(
+        matches!(first, Some(Err(SystemInfoClientError::Adapter(_)))),
+        "expected one Err(Adapter), got {first:?}"
+    );
+    let second = iter.next();
+    assert!(second.is_none(), "iterator must end after the Err item");
+}
