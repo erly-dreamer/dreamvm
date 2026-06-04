@@ -83,6 +83,33 @@ v0.1 ships:
 - **Deferred carried**: `spawn_blocking` offload deferred-with-trigger per
   Open question 2.
 
+## Test strategy
+
+**Integration tests** (`tests/tokio_host.rs`, 8 `#[tokio::test]` functions)
+drive the bridge with a real `erly-node-tokio::Node`; no live OTP peer
+required.
+
+- `with_substrate_registers_file_server_2`: construction registers the
+  host pid under `file_server_2` in the node.
+- `with_substrate_fails_on_double_registration`: a second
+  `FileHost::with_substrate` call on the same node returns an error.
+- `handle_mailbox_event_read_file_ok_returns_ok`: a synthesised
+  gen_call requesting a file that exists produces an ok reply.
+- `handle_mailbox_event_read_file_enoent_returns_ok`: a request for a
+  missing file produces an `{error, enoent}` reply (not a Rust error).
+- `handle_mailbox_event_non_gen_call_message_is_noop`: a raw
+  `MailboxEvent::Message` that is not a `'$gen_call'` envelope is
+  silently ignored; no reply produced.
+- `send_to_named_host_delivers_message_to_host_mailbox`: local
+  `Node::send(file_server_2, msg)` reaches the host's async mailbox.
+- `handle_mailbox_event_list_dir_returns_ok`: a `list_dir` gen_call
+  returns an `{ok, [filenames]}` reply.
+- `handle_mailbox_event_get_cwd_returns_ok`: a `get_cwd` gen_call
+  returns an `{ok, path}` reply.
+
+No live OTP dependency; no `OtpFixture` self-skip needed. ADR 0036
+oracle posture inherited from `erly-file-host-core`.
+
 ## Performance budget
 
 Inherits `erly-file-host-core`'s budget; same workload (boot-path file reads,
