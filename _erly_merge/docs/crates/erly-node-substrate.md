@@ -275,11 +275,33 @@ API in `docs/crates/erly-node-blocking.md`):
   concept a substrate maps to its native mailbox options), `SubstrateEvent`
   (the driver-fed inbound event above), `SystemMessage` (the decoded
   sys-protocol message `SubstrateEvent::SysCall` carries, lifted from
-  `erly-node-blocking` for the genserver retrofit), and the inbound
+  `erly-node-blocking` for the genserver retrofit), the inbound
   spawn-request types `SpawnMfa` / `SpawnOpts` / `SpawnRequest` /
   `SpawnResponse` (carried by `SubstrateEvent::SpawnRequest` and
   `reply_spawn_request`, lifted from `erly-node-blocking` for the erpc
-  retrofit, ADR 0035).
+  retrofit, ADR 0035), and the sys-message helpers:
+  - `SystemMessageEnvelope` -- the decoded envelope returned by
+    `try_decode_system_message`; carries the from-pid, tag, and the
+    decoded `SystemMessage` payload. The return-type carrier that
+    `SubstrateEvent::SysCall` unpacks from a raw `Term`.
+  - `try_decode_system_message(message: &Term) -> Option<SystemMessageEnvelope>`
+    -- attempts to decode a `Term` as a sys-protocol message (the
+    `{system, From, Request}` OTP envelope). Returns `None` if the
+    term does not match the sys shape. Used by `erly-node-blocking`
+    and `erly-node-tokio` to classify inbound messages before feeding
+    them as `SubstrateEvent::SysCall` events.
+  - `classify_system_message(request: Term) -> SystemMessage` -- decodes
+    the inner `Request` term from a sys message into a typed
+    `SystemMessage` variant (`GetStatus`, `GetState`, `Resume`,
+    `Suspend`, etc.). Called by `try_decode_system_message` and
+    available to consumers that have already unpacked the outer envelope.
+  - `monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term`
+    -- encodes a `MonitorTarget` to its dist wire-format `Term` (pid
+    for `Process`, `{name, node}` 2-tuple for named targets). Used by
+    `erly-node-blocking` when constructing the dist `MONITOR_P` message
+    payload. Lives here alongside the other value-type helpers so the
+    encoding is substrate-neutral and importable without a dep on the
+    blocking node crate.
 
 ### Out of scope
 
