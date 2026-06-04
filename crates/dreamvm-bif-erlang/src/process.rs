@@ -340,6 +340,27 @@ fn bif_ref_to_list_proc(
     reference: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
+    // DREAMVM_TRACE_REF_TO_LIST: env-gated diagnostic for the
+    // `Inspect.Reference` ArgumentError investigation (task #34).
+    // Fires on every call so the failing-path test run can confirm
+    // whether the BIF is reached for the failing refs at all -- if
+    // not, the dispatch is going somewhere else (Elixir-side protocol
+    // dispatch oddity, inline expansion of `:erlang.ref_to_list/1` in
+    // a hot path, etc.) rather than the BIF body being the culprit.
+    if std::env::var_os("DREAMVM_TRACE_REF_TO_LIST").is_some() {
+        let _caller_pid = _caller;
+        eprintln!(
+            "dreamvm-ref-to-list caller={:?} term_kind={:?}",
+            _caller_pid.inner(),
+            match &reference.0 {
+                Repr::Ref(_) => "ref",
+                other => {
+                    eprintln!("  (non-ref repr: {other:?})");
+                    "non-ref"
+                }
+            }
+        );
+    }
     let Repr::Ref(r) = &reference.0 else {
         return Err(Exception::badarg_no_interner());
     };
