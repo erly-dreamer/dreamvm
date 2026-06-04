@@ -72,12 +72,12 @@ one that links the old.
   roadmap note into the durable record.
 - [0017](0017-phase-9.5-sans-io-live-split.md) -- Phase-9.5
   BIF-query wrappers ship as a sans-io codec crate plus a
-  `-live` sibling that adds the I/O drive loop. Preserves the
+  `-blocking` sibling that adds the I/O drive loop. Preserves the
   sans-io property of consumers (e.g. `erly-cluster`) by
   construction at the dep-graph level rather than by feature
   flag. Mirrors the `erly-erldist` / `erly-erldist-blocking`
   split. In scope: BIF-query wrappers whose codec serves a
-  sans-io consumer; out of scope: lifecycle-oriented `-live`
+  sans-io consumer; out of scope: lifecycle-oriented `-blocking`
   crates (`erly-trace-blocking`, `erly-msacc-blocking`, etc.).
 - [0018](0018-probe-convention.md) -- Every file-reading crate
   exports `pub fn probe(bytes: &[u8]) -> bool`. Bounded byte
@@ -114,23 +114,21 @@ one that links the old.
   stay cheap while Mode-B/C node-hosted consumers get honest reply
   routing and IO Gleader semantics.
 - [0023](0023-consumer-controlled-deferred-replies.md) --
-  `erly-node-blocking`'s `SpawnHandler` returns `SpawnDecision::{ Reply,
-  Defer }`. The Defer arm transfers reply responsibility to the
-  consumer via a Send + Sync `SpawnRequestHandle`; the consumer
-  calls `NodeReplyHandle::reply_spawn_request` from any thread.
-  erly-node-blocking owns no executor; the pattern mirrors the existing
-  `reply_gen_call` shape. `SystemMessageHandler` / `GlobalHandler`
+  erly-node-blocking owns no executor; consumer-controlled deferred
+  replies let callers handle spawn requests on their own thread or
+  pool. The original `SpawnHandler` / `NodeReplyHandle` mechanism was
+  superseded by ADR 0035's event model (drivers feed
+  `SubstrateEvent::SpawnRequest`; `reply_spawn_request` is a substrate
+  op); the principle stands. `SystemMessageHandler` / `GlobalHandler`
   stay synchronous (protocol-level reasons).
 - [0024](0024-with-node-as-multi-family-adapter-sharing.md) --
-  `with_node(&Node)` is the canonical multi-family adapter-
-  sharing entry point on phase-9.5 `-live` wrappers. Closes
+  `Node::start_X` is the canonical Node-bound entry point for
+  `-blocking` clients (ADR 0025 moved the constructor from the client
+  crate to Node; ADR 0032 renamed `-live` to `-blocking`). Closes
   ADR 0017's deferred question (lines 292-296). The three
   entry points map to three consumer profiles: `connect` for
   standalone Mode-A, `with_adapter` for non-default transports
-  (TLS, bespoke), `with_node` for Node-hosted multi-family use.
-  Implementation rides Wave 4 once `erly-node-blocking` materialises
-  the Node-bound entry points and the Node-side adapter-borrow
-  primitive; ADR 0025 closes the layer-rule placement question.
+  (TLS, bespoke), `Node::start_X` for Node-hosted multi-family use.
 - [0025](0025-node-owned-node-bound-constructors.md) --
   Amends ADR 0024's `with_node` placement. The Node-bound
   constructor for every client-style crate lives on
@@ -169,7 +167,8 @@ one that links the old.
   sans-io stays at foundation, protocol, and capability
   codec tiers (narrowing ADR 0002). The `Adapter` trait
   gains a sibling `AsyncAdapter` via `trait-variant`.
-  `erly-node-tokio` is a rewrite, not a port. MSRV 1.75.
+  `erly-node-tokio` is a rewrite, not a port. MSRV 1.75
+  (superseded by ADR 0033: now 1.88).
 - [0029](0029-capability-crate-triplet.md) -- Every
   capability ships as three crates: sans-io codec
   (`erly-X`), blocking client (`erly-X-blocking`), tokio
