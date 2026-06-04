@@ -135,6 +135,14 @@ fn dispatch_by_tag(
     bif_table: &BifTable,
     entry: &MapsOracleEntry,
 ) -> Option<Result<Term, dreamvm_error::Exception>> {
+    use dreamvm_error::BifReturn;
+
+    // Extract a Term from BifReturn; panics on Trap (unreachable in chunk 1).
+    let unwrap_br = |br: BifReturn| match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+    };
+
     let tag = entry.oracle_tag.as_deref()?;
     let m = entry.function.as_str();
     let a = entry.arity;
@@ -146,7 +154,7 @@ fn dispatch_by_tag(
         )
     });
 
-    let result: Result<Term, dreamvm_error::Exception> = match tag {
+    let result: Result<BifReturn, dreamvm_error::Exception> = match tag {
         // --- new/0 ---
         "map_shape" => bif_table.dispatch(bif_ref, &[]),
 
@@ -183,13 +191,13 @@ fn dispatch_by_tag(
             // put(2, 99, #{1=>42}) -> size 2
             let result =
                 bif_table.dispatch(bif_ref, &[Term::from(2i64), Term::from(99i64), map_one()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
         "map_put_replace_size" => {
             // put(1, 99, #{1=>42}) -> size 1
             let result =
                 bif_table.dispatch(bif_ref, &[Term::from(1i64), Term::from(99i64), map_one()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
         "map_badmap_put" => {
             bif_table.dispatch(bif_ref, &[Term::from(1i64), Term::from(99i64), not_a_map()])
@@ -200,7 +208,7 @@ fn dispatch_by_tag(
             // update(1, 99, #{1=>42}) -> get(1, result) == 99
             let result =
                 bif_table.dispatch(bif_ref, &[Term::from(1i64), Term::from(99i64), map_one()]);
-            return Some(result.map(|m| map_get_key(&m, 1)));
+            return Some(result.map(|br| map_get_key(&unwrap_br(br), 1)));
         }
         "map_update_absent" => {
             bif_table.dispatch(bif_ref, &[Term::from(2i64), Term::from(99i64), map_one()])
@@ -209,79 +217,79 @@ fn dispatch_by_tag(
         // --- remove/2 ---
         "map_remove_present_size" => {
             let result = bif_table.dispatch(bif_ref, &[Term::from(1i64), map_one()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
         "map_remove_absent_size" => {
             let result = bif_table.dispatch(bif_ref, &[Term::from(2i64), map_one()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
 
         // --- take/2 ---
         "map_take_present_value" => {
             // take(1, #{1=>42}) -> {42, #{}}; extract first element of tuple
             let result = bif_table.dispatch(bif_ref, &[Term::from(1i64), map_answer_42()]);
-            return Some(result.map(|t| tuple_first(&t)));
+            return Some(result.map(|br| tuple_first(&unwrap_br(br))));
         }
         "map_take_absent" => bif_table.dispatch(bif_ref, &[Term::from(2i64), map_one()]),
 
         // --- keys/1 and values/1 ---
         "map_keys_size" => {
             let result = bif_table.dispatch(bif_ref, &[map_one()]);
-            return Some(result.map(|l| list_length(&l)));
+            return Some(result.map(|br| list_length(&unwrap_br(br))));
         }
         "map_values_size" => {
             let result = bif_table.dispatch(bif_ref, &[map_one()]);
-            return Some(result.map(|l| list_length(&l)));
+            return Some(result.map(|br| list_length(&unwrap_br(br))));
         }
 
         // --- merge/2 ---
         "map_merge_left_size" => {
             let result = bif_table.dispatch(bif_ref, &[map_one(), map_empty()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
         "map_merge_right_wins_value" => {
             // merge(#{1=>10}, #{1=>42}) -> get(1, result) == 42
             let result = bif_table.dispatch(bif_ref, &[map_one(), map_answer_42()]);
-            return Some(result.map(|m| map_get_key(&m, 1)));
+            return Some(result.map(|br| map_get_key(&unwrap_br(br), 1)));
         }
         "map_merge_disjoint_size" => {
             // merge(#{1=>a}, #{2=>b}) -> size 2
             let m1 = Term(Repr::Map(vec![(Term::from(1i64), Term::from(10i64))]));
             let m2 = Term(Repr::Map(vec![(Term::from(2i64), Term::from(20i64))]));
             let result = bif_table.dispatch(bif_ref, &[m1, m2]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
 
         // --- from_list/1 ---
         "map_from_list_size" => {
             let result = bif_table.dispatch(bif_ref, &[list_two_pairs()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
         "map_from_list_dedup_size" => {
             let result = bif_table.dispatch(bif_ref, &[list_dedup_pairs()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
         "map_from_list_dedup_value" => {
             // from_list([{1,10}, {1,99}]) -> #{1 => 99}; get(1, _) -> 99
             let result = bif_table.dispatch(bif_ref, &[list_dedup_pairs()]);
-            return Some(result.map(|m| map_get_key(&m, 1)));
+            return Some(result.map(|br| map_get_key(&unwrap_br(br), 1)));
         }
 
         // --- from_keys/2 ---
         "map_from_keys_size" => {
             let ok_val = make_atom("ok");
             let result = bif_table.dispatch(bif_ref, &[list_three_keys(), ok_val]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
 
         // --- without/2 and with/2 ---
         "map_without_size" => {
             let result = bif_table.dispatch(bif_ref, &[list_two_keys_23(), map_three()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
         "map_with_size" => {
             let result = bif_table.dispatch(bif_ref, &[list_two_keys_12(), map_three()]);
-            return Some(result.map(|m| map_size(&m)));
+            return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
 
         other => {
@@ -291,7 +299,7 @@ fn dispatch_by_tag(
             )
         }
     };
-    Some(result)
+    Some(result.map(unwrap_br))
 }
 
 // ---------------------------------------------------------------------------

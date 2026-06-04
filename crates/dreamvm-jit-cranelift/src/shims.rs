@@ -61,6 +61,7 @@ mod shims_impl {
 
     use std::ptr;
 
+    use dreamvm_error::BifReturn;
     use dreamvm_term::{BifRef, Repr, Term};
 
     use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
@@ -335,10 +336,13 @@ mod shims_impl {
         let b = unsafe { x_read(frame, b_idx) };
 
         match bif_table.dispatch(bif_ref, &[a, b]) {
-            Ok(result) => {
+            Ok(BifReturn::Term(result)) => {
                 // SAFETY: frame is valid.
                 unsafe { x_write(frame, dst, result) };
                 0
+            }
+            Ok(BifReturn::Trap(_)) => {
+                unreachable!("BifReturn::Trap variant arrives in chunk 3")
             }
             Err(exc) => {
                 if !guarded {
@@ -383,10 +387,13 @@ mod shims_impl {
         let a = unsafe { x_read(frame, a_idx as usize) };
 
         match bif_table.dispatch(bif_ref, &[a]) {
-            Ok(result) => {
+            Ok(BifReturn::Term(result)) => {
                 // SAFETY: frame is valid.
                 unsafe { x_write(frame, dst, result) };
                 0
+            }
+            Ok(BifReturn::Trap(_)) => {
+                unreachable!("BifReturn::Trap variant arrives in chunk 3")
             }
             Err(exc) => {
                 if !guarded {

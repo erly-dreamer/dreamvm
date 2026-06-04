@@ -21,6 +21,7 @@
 //! All vectors verified against OTP 28.3. See oracle TOML for per-entry citations.
 
 use dreamvm_bif_crypto::BifTable;
+use dreamvm_error::BifReturn;
 use dreamvm_term::{Repr, Term};
 
 // ---------------------------------------------------------------------------
@@ -72,6 +73,19 @@ struct CryptoEntry {
 // ---------------------------------------------------------------------------
 
 /// Decode a hex string to bytes. Empty string -> empty vec.
+/// Convert a `Result<BifReturn, Exception>` to `Result<Term, Exception>`.
+///
+/// `BifReturn::Trap` is unreachable in chunk 1 of the trap-state-on-process
+/// refactor; any BIF that produces it is chunk-3+ scope.
+fn unwrap_bif_return(
+    r: Result<BifReturn, dreamvm_error::Exception>,
+) -> Result<Term, dreamvm_error::Exception> {
+    r.map(|br| match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+    })
+}
+
 fn from_hex(s: &str) -> Vec<u8> {
     assert!(
         s.len().is_multiple_of(2),
@@ -234,8 +248,7 @@ fn strong_rand_bytes_returns_correct_length() {
 
     for n in [0usize, 1, 16, 32, 64, 128] {
         let arg = Term(Repr::Int(n as i64));
-        let result = bif_table
-            .dispatch(bif_ref, &[arg])
+        let result = unwrap_bif_return(bif_table.dispatch(bif_ref, &[arg]))
             .unwrap_or_else(|e| panic!("strong_rand_bytes({n}) raised exception: {:?}", e.value));
 
         match result.into_repr() {
@@ -443,28 +456,25 @@ fn streaming_hash_sha256_equals_oneshot() {
     let algo = atom_term("sha256");
 
     // One-shot hash of "hello world".
-    let oneshot = bif_table
-        .dispatch(
-            hash_ref,
-            &[algo.clone(), Term(Repr::Binary(b"hello world".to_vec()))],
-        )
-        .expect("hash(sha256, 'hello world') must succeed");
+    let oneshot = unwrap_bif_return(bif_table.dispatch(
+        hash_ref,
+        &[algo.clone(), Term(Repr::Binary(b"hello world".to_vec()))],
+    ))
+    .expect("hash(sha256, 'hello world') must succeed");
 
     // Streaming: init -> update("hello ") -> update("world") -> final.
-    let state0 = bif_table
-        .dispatch(init_ref, std::slice::from_ref(&algo))
+    let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
         .expect("hash_init(sha256) must succeed");
-    let state1 = bif_table
-        .dispatch(
-            update_ref,
-            &[state0, Term(Repr::Binary(b"hello ".to_vec()))],
-        )
-        .expect("hash_update must succeed");
-    let state2 = bif_table
-        .dispatch(update_ref, &[state1, Term(Repr::Binary(b"world".to_vec()))])
-        .expect("hash_update must succeed");
-    let streaming = bif_table
-        .dispatch(final_ref, &[state2])
+    let state1 = unwrap_bif_return(bif_table.dispatch(
+        update_ref,
+        &[state0, Term(Repr::Binary(b"hello ".to_vec()))],
+    ))
+    .expect("hash_update must succeed");
+    let state2 = unwrap_bif_return(
+        bif_table.dispatch(update_ref, &[state1, Term(Repr::Binary(b"world".to_vec()))]),
+    )
+    .expect("hash_update must succeed");
+    let streaming = unwrap_bif_return(bif_table.dispatch(final_ref, &[state2]))
         .expect("hash_final must succeed");
 
     match (&oneshot.0, &streaming.0) {
@@ -487,34 +497,33 @@ fn streaming_hash_copy_on_update() {
     let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
 
     let algo = atom_term("sha256");
-    let state0 = bif_table
-        .dispatch(init_ref, std::slice::from_ref(&algo))
+    let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
         .expect("hash_init");
 
     // Branch from state0: append "a" vs "b".
-    let state_a = bif_table
-        .dispatch(
-            update_ref,
-            &[state0.clone(), Term(Repr::Binary(b"a".to_vec()))],
-        )
-        .expect("update a");
-    let state_b = bif_table
-        .dispatch(
-            update_ref,
-            &[state0.clone(), Term(Repr::Binary(b"b".to_vec()))],
-        )
-        .expect("update b");
+    let state_a = unwrap_bif_return(bif_table.dispatch(
+        update_ref,
+        &[state0.clone(), Term(Repr::Binary(b"a".to_vec()))],
+    ))
+    .expect("update a");
+    let state_b = unwrap_bif_return(bif_table.dispatch(
+        update_ref,
+        &[state0.clone(), Term(Repr::Binary(b"b".to_vec()))],
+    ))
+    .expect("update b");
 
-    let digest_a = bif_table.dispatch(final_ref, &[state_a]).expect("final a");
-    let digest_b = bif_table.dispatch(final_ref, &[state_b]).expect("final b");
+    let digest_a = unwrap_bif_return(bif_table.dispatch(final_ref, &[state_a])).expect("final a");
+    let digest_b = unwrap_bif_return(bif_table.dispatch(final_ref, &[state_b])).expect("final b");
 
     // Also check against one-shot.
-    let oneshot_a = bif_table
-        .dispatch(hash_ref, &[algo.clone(), Term(Repr::Binary(b"a".to_vec()))])
-        .expect("oneshot a");
-    let oneshot_b = bif_table
-        .dispatch(hash_ref, &[algo.clone(), Term(Repr::Binary(b"b".to_vec()))])
-        .expect("oneshot b");
+    let oneshot_a = unwrap_bif_return(
+        bif_table.dispatch(hash_ref, &[algo.clone(), Term(Repr::Binary(b"a".to_vec()))]),
+    )
+    .expect("oneshot a");
+    let oneshot_b = unwrap_bif_return(
+        bif_table.dispatch(hash_ref, &[algo.clone(), Term(Repr::Binary(b"b".to_vec()))]),
+    )
+    .expect("oneshot b");
 
     match (&digest_a.0, &oneshot_a.0) {
         (Repr::Binary(a), Repr::Binary(b)) => assert_eq!(a, b, "stream(a) != oneshot(a)"),
@@ -587,12 +596,12 @@ fn hash_accepts_iolist() {
         cons(byte_list, Term(Repr::Nil)),
     );
 
-    let from_iolist = bif_table
-        .dispatch(hash_ref, &[algo.clone(), iolist])
+    let from_iolist = unwrap_bif_return(bif_table.dispatch(hash_ref, &[algo.clone(), iolist]))
         .expect("hash(sha256, iolist) must succeed");
-    let from_binary = bif_table
-        .dispatch(hash_ref, &[algo, Term(Repr::Binary(b"abc".to_vec()))])
-        .expect("hash(sha256, <<\"abc\">>) must succeed");
+    let from_binary = unwrap_bif_return(
+        bif_table.dispatch(hash_ref, &[algo, Term(Repr::Binary(b"abc".to_vec()))]),
+    )
+    .expect("hash(sha256, <<\"abc\">>) must succeed");
 
     match (&from_iolist.0, &from_binary.0) {
         (Repr::Binary(a), Repr::Binary(b)) => {
@@ -684,23 +693,20 @@ fn hash_update_accepts_iolist() {
     let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
     let algo = atom_term("sha256");
 
-    let state0 = bif_table
-        .dispatch(init_ref, std::slice::from_ref(&algo))
+    let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
         .expect("hash_init");
     // Feed [<<"ab">>, "c"] as a single iolist chunk.
     let chunk = cons(
         Term(Repr::Binary(b"ab".to_vec())),
         cons(string_list("c"), Term(Repr::Nil)),
     );
-    let state1 = bif_table
-        .dispatch(update_ref, &[state0, chunk])
+    let state1 = unwrap_bif_return(bif_table.dispatch(update_ref, &[state0, chunk]))
         .expect("hash_update with iolist must succeed");
-    let streamed = bif_table
-        .dispatch(final_ref, &[state1])
-        .expect("hash_final");
-    let oneshot = bif_table
-        .dispatch(hash_ref, &[algo, Term(Repr::Binary(b"abc".to_vec()))])
-        .expect("hash oneshot");
+    let streamed = unwrap_bif_return(bif_table.dispatch(final_ref, &[state1])).expect("hash_final");
+    let oneshot = unwrap_bif_return(
+        bif_table.dispatch(hash_ref, &[algo, Term(Repr::Binary(b"abc".to_vec()))]),
+    )
+    .expect("hash oneshot");
 
     assert_eq!(
         streamed, oneshot,
@@ -910,8 +916,7 @@ fn hash_update_non_binary_data_raises_badarg() {
     let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
     let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
 
-    let state = bif_table
-        .dispatch(init_ref, &[atom_term("sha256")])
+    let state = unwrap_bif_return(bif_table.dispatch(init_ref, &[atom_term("sha256")]))
         .expect("hash_init(sha256)");
     // Data is an atom -- not iodata.
     let result = bif_table.dispatch(update_ref, &[state, atom_term("not_a_binary")]);
@@ -964,27 +969,24 @@ fn streaming_hash_equals_oneshot_all_algos() {
     for algo_str in algos {
         let algo = atom_term(algo_str);
 
-        let oneshot = bif_table
-            .dispatch(
-                hash_ref,
-                &[algo.clone(), Term(Repr::Binary(b"hello world".to_vec()))],
-            )
-            .unwrap_or_else(|_| panic!("hash({algo_str}, _) must succeed"));
+        let oneshot = unwrap_bif_return(bif_table.dispatch(
+            hash_ref,
+            &[algo.clone(), Term(Repr::Binary(b"hello world".to_vec()))],
+        ))
+        .unwrap_or_else(|_| panic!("hash({algo_str}, _) must succeed"));
 
-        let state0 = bif_table
-            .dispatch(init_ref, std::slice::from_ref(&algo))
+        let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
             .unwrap_or_else(|_| panic!("hash_init({algo_str}) must succeed"));
-        let state1 = bif_table
-            .dispatch(
-                update_ref,
-                &[state0, Term(Repr::Binary(b"hello ".to_vec()))],
-            )
-            .unwrap_or_else(|_| panic!("hash_update for {algo_str} must succeed"));
-        let state2 = bif_table
-            .dispatch(update_ref, &[state1, Term(Repr::Binary(b"world".to_vec()))])
-            .unwrap_or_else(|_| panic!("hash_update for {algo_str} must succeed"));
-        let streamed = bif_table
-            .dispatch(final_ref, &[state2])
+        let state1 = unwrap_bif_return(bif_table.dispatch(
+            update_ref,
+            &[state0, Term(Repr::Binary(b"hello ".to_vec()))],
+        ))
+        .unwrap_or_else(|_| panic!("hash_update for {algo_str} must succeed"));
+        let state2 = unwrap_bif_return(
+            bif_table.dispatch(update_ref, &[state1, Term(Repr::Binary(b"world".to_vec()))]),
+        )
+        .unwrap_or_else(|_| panic!("hash_update for {algo_str} must succeed"));
+        let streamed = unwrap_bif_return(bif_table.dispatch(final_ref, &[state2]))
             .unwrap_or_else(|_| panic!("hash_final for {algo_str} must succeed"));
 
         assert_eq!(
@@ -1024,29 +1026,32 @@ fn streaming_hash_copy_on_update_all_algos() {
 
     for algo_str in algos {
         let algo = atom_term(algo_str);
-        let state0 = bif_table
-            .dispatch(init_ref, std::slice::from_ref(&algo))
+        let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
             .unwrap_or_else(|_| panic!("hash_init({algo_str})"));
 
-        let state_a = bif_table
-            .dispatch(
-                update_ref,
-                &[state0.clone(), Term(Repr::Binary(b"a".to_vec()))],
-            )
-            .expect("update a");
-        let state_b = bif_table
-            .dispatch(update_ref, &[state0, Term(Repr::Binary(b"b".to_vec()))])
-            .expect("update b");
+        let state_a = unwrap_bif_return(bif_table.dispatch(
+            update_ref,
+            &[state0.clone(), Term(Repr::Binary(b"a".to_vec()))],
+        ))
+        .expect("update a");
+        let state_b = unwrap_bif_return(
+            bif_table.dispatch(update_ref, &[state0, Term(Repr::Binary(b"b".to_vec()))]),
+        )
+        .expect("update b");
 
-        let digest_a = bif_table.dispatch(final_ref, &[state_a]).expect("final a");
-        let digest_b = bif_table.dispatch(final_ref, &[state_b]).expect("final b");
+        let digest_a =
+            unwrap_bif_return(bif_table.dispatch(final_ref, &[state_a])).expect("final a");
+        let digest_b =
+            unwrap_bif_return(bif_table.dispatch(final_ref, &[state_b])).expect("final b");
 
-        let oneshot_a = bif_table
-            .dispatch(hash_ref, &[algo.clone(), Term(Repr::Binary(b"a".to_vec()))])
-            .expect("oneshot a");
-        let oneshot_b = bif_table
-            .dispatch(hash_ref, &[algo, Term(Repr::Binary(b"b".to_vec()))])
-            .expect("oneshot b");
+        let oneshot_a = unwrap_bif_return(
+            bif_table.dispatch(hash_ref, &[algo.clone(), Term(Repr::Binary(b"a".to_vec()))]),
+        )
+        .expect("oneshot a");
+        let oneshot_b = unwrap_bif_return(
+            bif_table.dispatch(hash_ref, &[algo, Term(Repr::Binary(b"b".to_vec()))]),
+        )
+        .expect("oneshot b");
 
         assert_eq!(digest_a, oneshot_a, "stream({algo_str}, a) != oneshot(a)");
         assert_eq!(digest_b, oneshot_b, "stream({algo_str}, b) != oneshot(b)");
@@ -1075,9 +1080,9 @@ fn string_list(s: &str) -> Term {
 
 /// Extract the reason atom string from an expected-error result. Panics if the
 /// result is `Ok` or the reason is not an atom -- both are test failures.
-fn error_reason(result: &Result<Term, dreamvm_error::Exception>) -> String {
+fn error_reason(result: &Result<BifReturn, dreamvm_error::Exception>) -> String {
     match result {
-        Ok(t) => panic!("expected an exception, got Ok({t:?})"),
+        Ok(br) => panic!("expected an exception, got Ok({br:?})"),
         Err(exc) => match &exc.value.0 {
             Repr::Atom(a) => a.atom().as_str().to_string(),
             other => panic!("expected an atom reason, got {other:?}"),
@@ -1097,13 +1102,18 @@ fn load_oracle() -> CryptoOracleFile {
 }
 
 fn check_result(
-    result: &Result<Term, dreamvm_error::Exception>,
+    result: &Result<BifReturn, dreamvm_error::Exception>,
     entry: &CryptoEntry,
     bif_name: &str,
 ) {
-    match (result, &entry.expected_hex, &entry.expected_exception) {
+    let term_result: Result<&Term, &dreamvm_error::Exception> = match result {
+        Ok(BifReturn::Term(t)) => Ok(t),
+        Ok(BifReturn::Trap(_)) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+        Err(e) => Err(e),
+    };
+    match (&term_result, &entry.expected_hex, &entry.expected_exception) {
         // Success: compare output bytes.
-        (Ok(got), Some(expected_hex), None) => {
+        (&Ok(got), Some(expected_hex), None) => {
             let expected_bytes = from_hex(expected_hex);
             match &got.0 {
                 Repr::Binary(b) => {
@@ -1130,7 +1140,7 @@ fn check_result(
         // Exception expected: verify both the class and the reason atom.
         // `class_reason` has the form "error:notsup" -- the part before the
         // colon is the exception class, the part after is the reason atom.
-        (Err(exc), None, Some(class_reason)) => {
+        (&Err(exc), None, Some(class_reason)) => {
             let (expected_class, expected_reason) =
                 class_reason.split_once(':').unwrap_or_else(|| {
                     panic!(
@@ -1170,7 +1180,7 @@ fn check_result(
         }
 
         // Mismatch: expected Ok but got Err.
-        (Err(e), Some(expected_hex), None) => {
+        (&Err(e), Some(expected_hex), None) => {
             panic!(
                 "oracle entry {:?}: {}({}, ...) -- expected digest {} but got exception: {:?}",
                 entry.name, bif_name, entry.algo, expected_hex, e.value
@@ -1178,7 +1188,7 @@ fn check_result(
         }
 
         // Mismatch: expected exception but got Ok.
-        (Ok(t), None, Some(class_reason)) => {
+        (&Ok(t), None, Some(class_reason)) => {
             panic!(
                 "oracle entry {:?}: {}({}, ...) -- expected exception {:?} but got Ok({:?})",
                 entry.name, bif_name, entry.algo, class_reason, t

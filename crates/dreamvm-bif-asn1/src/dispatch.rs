@@ -129,7 +129,11 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
-    pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> Result<Term, Exception> {
+    pub fn dispatch(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+    ) -> Result<dreamvm_error::BifReturn, Exception> {
         let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
             panic!(
                 "BifRef({}) out of range (asn1 registry len {})",
@@ -185,9 +189,13 @@ mod tests {
             .expect("decode_ber_tlv must be registered");
         // Decode INTEGER zero: <<2, 1, 0>>.
         let args = vec![Term(Repr::Binary(vec![0x02, 0x01, 0x00]))];
-        let result = table
+        let bif_return = table
             .dispatch(bif_ref, &args)
             .expect("dispatch must succeed");
+        let result = match bif_return {
+            dreamvm_error::BifReturn::Term(t) => t,
+            _ => panic!("expected BifReturn::Term, got Trap"),
+        };
         // Result: {{2, <<0>>}, <<>>}
         match result.0 {
             Repr::Tuple(ref e) if e.len() == 2 => match e[0].0 {

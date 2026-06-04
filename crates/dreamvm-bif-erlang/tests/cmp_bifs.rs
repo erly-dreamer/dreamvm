@@ -40,7 +40,12 @@ fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry
 }
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Term {
-    (find_bif(function, arity).func)(args).unwrap()
+    match (find_bif(function, arity).func)(args).unwrap() {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => {
+            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -133,14 +138,14 @@ fn exact_eq_int_and_float_same_numeric_value_returns_false() {
 fn exact_eq_atoms_equal() {
     let a = atom_term("ok");
     let b = atom_term("ok");
-    assert_eq!((find_bif("=:=", 2).func)(&[a, b]).unwrap(), true_term());
+    assert_eq!(call("=:=", 2, &[a, b]), true_term());
 }
 
 #[test]
 fn exact_eq_atoms_different() {
     let a = atom_term("ok");
     let b = atom_term("error");
-    assert_eq!((find_bif("=:=", 2).func)(&[a, b]).unwrap(), false_term());
+    assert_eq!(call("=:=", 2, &[a, b]), false_term());
 }
 
 #[test]
@@ -172,7 +177,7 @@ fn lt_number_lt_atom_per_beam_ordering() {
     // BEAM total order: number < atom.
     let num = int(999);
     let at = atom_term("a");
-    assert_eq!((find_bif("<", 2).func)(&[num, at]).unwrap(), true_term());
+    assert_eq!(call("<", 2, &[num, at]), true_term());
 }
 
 #[test]

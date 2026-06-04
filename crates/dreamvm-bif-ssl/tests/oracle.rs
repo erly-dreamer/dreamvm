@@ -30,6 +30,7 @@
 //! - `expected_exception = "error:function_clause"` -- class:reason.
 
 use dreamvm_bif_ssl::BifTable;
+use dreamvm_error::BifReturn;
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Atom;
 
@@ -169,12 +170,16 @@ fn ssl_oracle_passes() {
 
         match (&entry.expected, &entry.expected_exception) {
             (Some(expected_spec), None) => {
-                let got = result.unwrap_or_else(|e| {
+                let bif_return = result.unwrap_or_else(|e| {
                     panic!(
                         "entry {:?}: expected a value, got exception {e:?}",
                         entry.name
                     )
                 });
+                let got = match bif_return {
+                    BifReturn::Term(t) => t,
+                    _ => panic!("entry {:?}: expected BifReturn::Term, got Trap", entry.name),
+                };
                 let want = parse_expected(expected_spec);
                 assert_eq!(got, want, "entry {:?}: return-value mismatch", entry.name);
             }

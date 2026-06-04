@@ -18,12 +18,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
+use dreamvm_error::BifReturn;
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn expect_term(br: BifReturn) -> Term {
+    match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+    }
+}
 
 fn atom_term(name: &str) -> Term {
     let a = Atom::from_utf8(name.as_bytes()).expect("valid atom");
@@ -147,7 +155,8 @@ fn prepare_loading_returns_error_badfile_on_garbage_binary() {
     let entry = find_bif("prepare_loading", 2);
     // Valid atom + invalid bytes -> {error, badfile}, not a raise.
     let result = (entry.func)(&[atom_term("foo"), binary(vec![0xDE, 0xAD, 0xBE, 0xEF])]);
-    let term = result.expect("prepare_loading on garbage must return a term, not raise");
+    let term =
+        expect_term(result.expect("prepare_loading on garbage must return a term, not raise"));
     match &term.0 {
         Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
             (Repr::Atom(e), Repr::Atom(r)) => {
@@ -224,7 +233,7 @@ fn prepare_loading_on_valid_beam_returns_sentinel_tuple() {
 
     let entry = find_bif("prepare_loading", 2);
     let result = (entry.func)(&[atom_term("pl_test_mod"), binary(bytes)]);
-    let handle = result.expect("prepare_loading on valid .beam must succeed");
+    let handle = expect_term(result.expect("prepare_loading on valid .beam must succeed"));
 
     // Shape: {'$dream_prepared_code', pl_test_mod, <<...>>}
     let Repr::Tuple(elems) = &handle.0 else {
@@ -266,11 +275,14 @@ fn has_prepared_code_on_load_false_for_plain_module() {
     );
 
     let prep = find_bif("prepare_loading", 2);
-    let handle = (prep.func)(&[atom_term("no_on_load_mod"), binary(bytes)])
-        .expect("prepare_loading must succeed");
+    let handle = expect_term(
+        (prep.func)(&[atom_term("no_on_load_mod"), binary(bytes)])
+            .expect("prepare_loading must succeed"),
+    );
 
     let check = find_bif("has_prepared_code_on_load", 1);
-    let result = (check.func)(&[handle]).expect("has_prepared_code_on_load must not raise");
+    let result =
+        expect_term((check.func)(&[handle]).expect("has_prepared_code_on_load must not raise"));
     match &result.0 {
         Repr::Atom(a) => assert_eq!(
             a.atom().as_str(),
@@ -304,11 +316,14 @@ fn has_prepared_code_on_load_true_for_on_load_module() {
     );
 
     let prep = find_bif("prepare_loading", 2);
-    let handle = (prep.func)(&[atom_term("with_on_load_mod"), binary(bytes)])
-        .expect("prepare_loading must succeed");
+    let handle = expect_term(
+        (prep.func)(&[atom_term("with_on_load_mod"), binary(bytes)])
+            .expect("prepare_loading must succeed"),
+    );
 
     let check = find_bif("has_prepared_code_on_load", 1);
-    let result = (check.func)(&[handle]).expect("has_prepared_code_on_load must not raise");
+    let result =
+        expect_term((check.func)(&[handle]).expect("has_prepared_code_on_load must not raise"));
     match &result.0 {
         Repr::Atom(a) => assert_eq!(
             a.atom().as_str(),

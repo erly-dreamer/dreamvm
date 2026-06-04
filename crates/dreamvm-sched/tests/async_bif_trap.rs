@@ -23,10 +23,22 @@ use std::net::TcpStream as StdTcpStream;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
+use dreamvm_error::BifReturn;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Repr, Term};
+
+/// Extract a `Term` from `BifReturn::Term`, panicking on `Trap`.
+///
+/// `BifReturn::Trap` is unreachable in chunk 1 of the trap-state-on-process
+/// refactor; any BIF that produces it is chunk-3+ scope.
+fn expect_term(br: BifReturn) -> Term {
+    match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+    }
+}
 
 /// Serialise the registry-touching trap tests in this binary.
 fn trap_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -128,9 +140,11 @@ fn make_listener(bif_table: &BifTable) -> (Term, u16) {
         .lookup("gen_tcp", "listen", 2)
         .expect("gen_tcp:listen/2 registered");
     let listen_args = vec![Term::from(0i64), Term(Repr::Nil)];
-    let listen_res = bif_table
-        .dispatch(listen_ref, &listen_args)
-        .expect("listen dispatch");
+    let listen_res = expect_term(
+        bif_table
+            .dispatch(listen_ref, &listen_args)
+            .expect("listen dispatch"),
+    );
     let listener = match &listen_res.0 {
         Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
         other => panic!("listen returned non-ok tuple: {other:?}"),
@@ -139,9 +153,11 @@ fn make_listener(bif_table: &BifTable) -> (Term, u16) {
     let port_ref = bif_table
         .lookup("inet", "port", 1)
         .expect("inet:port/1 registered");
-    let port_res = bif_table
-        .dispatch(port_ref, std::slice::from_ref(&listener))
-        .expect("port dispatch");
+    let port_res = expect_term(
+        bif_table
+            .dispatch(port_ref, std::slice::from_ref(&listener))
+            .expect("port dispatch"),
+    );
     let port = match &port_res.0 {
         Repr::Tuple(t) if t.len() == 2 => match &t[1].0 {
             Repr::Int(n) => *n as u16,
@@ -192,10 +208,12 @@ fn setup_recv_parked() -> (Scheduler, erly_symbols::Pid, StdTcpStream) {
     let (listener, port) = make_listener(&bif_table);
     let client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
     let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
-    let server_sock = match &bif_table
-        .dispatch(accept_ref, std::slice::from_ref(&listener))
-        .expect("accept dispatch")
-        .0
+    let server_sock = match &expect_term(
+        bif_table
+            .dispatch(accept_ref, std::slice::from_ref(&listener))
+            .expect("accept dispatch"),
+    )
+    .0
     {
         Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
         other => panic!("accept returned non-ok: {other:?}"),
@@ -396,10 +414,12 @@ fn blocking_send_traps_and_resumes_ok() {
     let (listener, port) = make_listener(&bif_table);
     let _client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
     let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
-    let server_sock = match &bif_table
-        .dispatch(accept_ref, std::slice::from_ref(&listener))
-        .expect("accept dispatch")
-        .0
+    let server_sock = match &expect_term(
+        bif_table
+            .dispatch(accept_ref, std::slice::from_ref(&listener))
+            .expect("accept dispatch"),
+    )
+    .0
     {
         Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
         other => panic!("accept returned non-ok: {other:?}"),
@@ -717,9 +737,11 @@ fn blocking_recv_parks_until_data_arrives() {
     let mut client = StdTcpStream::connect(("127.0.0.1", port)).expect("client connect");
     let accept_ref = bif_table.lookup("gen_tcp", "accept", 1).unwrap();
     let server_sock = {
-        let res = bif_table
-            .dispatch(accept_ref, std::slice::from_ref(&listener))
-            .expect("accept dispatch");
+        let res = expect_term(
+            bif_table
+                .dispatch(accept_ref, std::slice::from_ref(&listener))
+                .expect("accept dispatch"),
+        );
         match &res.0 {
             Repr::Tuple(t) if t.len() == 2 => t[1].clone(),
             other => panic!("accept returned non-ok: {other:?}"),

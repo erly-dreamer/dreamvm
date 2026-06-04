@@ -14,6 +14,7 @@ use std::fs;
 use std::io::Write;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
+use dreamvm_error::BifReturn;
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Atom;
 use tempfile::TempDir;
@@ -21,6 +22,17 @@ use tempfile::TempDir;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Extract the `Term` from a `BifReturn::Term`, panicking on `Trap`.
+///
+/// BIF bodies in chunk 1 of the trap-state-on-process refactor always return
+/// `BifReturn::Term`; the `Trap` variant is unreachable until chunk 3.
+fn expect_term(br: BifReturn) -> Term {
+    match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => panic!("unexpected BifReturn::Trap in chunk-1 test"),
+    }
+}
 
 fn lookup(module: &str, function: &str, arity: u32) -> &'static BifEntry {
     BIF_REGISTRY
@@ -100,7 +112,7 @@ fn prim_file_read_file_binary_path_ok() {
 
     let bif = lookup("prim_file", "read_file", 1);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     // Expect {ok, <<"hello world">>}.
     if let Repr::Tuple(elems) = &reply.0 {
@@ -119,7 +131,7 @@ fn prim_file_read_file_charlist_path_ok() {
 
     let bif = lookup("prim_file", "read_file", 1);
     let arg = charlist(path.to_str().unwrap());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     assert_eq!(reply, tuple([atom_term("ok"), binary_term(b"hi")]));
 }
@@ -131,7 +143,7 @@ fn prim_file_read_file_missing_is_enoent_tuple() {
 
     let bif = lookup("prim_file", "read_file", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     // Expect {error, enoent}.
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
@@ -164,7 +176,7 @@ fn prim_file_read_file_on_directory_is_eisdir() {
     let dir = TempDir::new().unwrap();
     let bif = lookup("prim_file", "read_file", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("eisdir")]));
 }
@@ -178,7 +190,7 @@ fn prim_file_list_dir_on_regular_file_is_enotdir() {
 
     let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(file_path.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enotdir")]));
 }
@@ -192,7 +204,7 @@ fn prim_file_read_file_info_on_nonexistent_parent_is_enoent() {
 
     let bif = lookup("prim_file", "read_file_info", 1);
     let arg = binary_term(nested.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -207,7 +219,7 @@ fn erl_prim_loader_read_file_collapses_eisdir_to_bare_error() {
     let dir = TempDir::new().unwrap();
     let bif = lookup("erl_prim_loader", "read_file", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     assert_eq!(reply, atom_term("error"));
 }
@@ -223,7 +235,7 @@ fn prim_file_read_file_info_regular_file_shape() {
 
     let bif = lookup("prim_file", "read_file_info", 1);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     // {ok, {file_info, Size, regular, _, _, _, _, _, _, _, _, _, _, _}}.
     let Repr::Tuple(outer) = &reply.0 else {
@@ -278,7 +290,7 @@ fn prim_file_read_file_info_2_time_posix_returns_seconds() {
     let opts = tuple([atom_term("time"), atom_term("posix")]);
     let opts_list = list([opts]);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg, opts_list]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg, opts_list]).expect("BIF body ok"));
 
     let Repr::Tuple(outer) = &reply.0 else {
         panic!("expected outer tuple, got {reply:?}");
@@ -304,7 +316,7 @@ fn prim_file_read_file_info_2_time_universal_returns_utc_calendar() {
     let opts = tuple([atom_term("time"), atom_term("universal")]);
     let opts_list = list([opts]);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg, opts_list]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg, opts_list]).expect("BIF body ok"));
 
     let Repr::Tuple(outer) = &reply.0 else {
         panic!("expected outer tuple");
@@ -335,7 +347,7 @@ fn prim_file_read_file_info_2_default_time_is_local_calendar() {
 
     let bif = lookup("prim_file", "read_file_info", 2);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg, Term(Repr::Nil)]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg, Term(Repr::Nil)]).expect("BIF body ok"));
 
     let Repr::Tuple(outer) = &reply.0 else {
         panic!("expected outer tuple");
@@ -358,7 +370,7 @@ fn prim_file_read_file_info_missing_is_enoent() {
 
     let bif = lookup("prim_file", "read_file_info", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -375,7 +387,7 @@ fn prim_file_list_dir_returns_charlist_names() {
 
     let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     let Repr::Tuple(outer) = &reply.0 else {
         panic!("expected tuple, got {reply:?}");
@@ -401,7 +413,7 @@ fn prim_file_list_dir_missing_is_enoent() {
 
     let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -413,7 +425,7 @@ fn prim_file_list_dir_missing_is_enoent() {
 #[test]
 fn prim_file_get_cwd_returns_ok_charlist() {
     let bif = lookup("prim_file", "get_cwd", 0);
-    let reply = (bif.func)(&[]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[]).expect("BIF body ok"));
 
     let Repr::Tuple(outer) = &reply.0 else {
         panic!("expected tuple, got {reply:?}");
@@ -435,7 +447,7 @@ fn prim_file_set_cwd_returns_error_for_nonexistent_dir() {
     // -> posix mapping without mutating the real cwd.
     let bif = lookup("prim_file", "set_cwd", 1);
     let arg = binary_term(b"/this/path/should/not/exist/at/all/ever");
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     let Repr::Tuple(outer) = &reply.0 else {
         panic!("expected error tuple, got {reply:?}");
@@ -471,7 +483,7 @@ fn erl_prim_loader_read_file_returns_ok_binary_on_success() {
 
     let bif = lookup("erl_prim_loader", "read_file", 1);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     assert_eq!(
         reply,
@@ -486,7 +498,7 @@ fn erl_prim_loader_read_file_returns_bare_error_on_missing() {
 
     let bif = lookup("erl_prim_loader", "read_file", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = (bif.func)(&[arg]).expect("BIF body ok");
+    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
 
     // Crucially the gen_server downgrade: bare `error`, not `{error, enoent}`.
     // Matches `erl_prim_loader.erl`'s `check_file_result` collapse.

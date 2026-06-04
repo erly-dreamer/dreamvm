@@ -384,8 +384,14 @@ fn external_fun() -> Term {
 }
 
 fn fun_info(fun: &Term, key: &str) -> Term {
-    let res = (find_bif("fun_info", 2).func)(&[fun.clone(), atom_term(key)])
+    let br = (find_bif("fun_info", 2).func)(&[fun.clone(), atom_term(key)])
         .expect("fun_info/2 must succeed for a fun + known key");
+    let res = match br {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => {
+            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+        }
+    };
     // Result is `{Key, Val}`; return Val.
     match res.into_repr() {
         Repr::Tuple(elems) if elems.len() == 2 => {

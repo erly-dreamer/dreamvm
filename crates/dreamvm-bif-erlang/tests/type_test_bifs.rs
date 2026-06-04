@@ -38,7 +38,12 @@ fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry
 }
 
 fn call(function: &str, args: &[Term]) -> Term {
-    (find_bif(function, 1).func)(args).unwrap()
+    match (find_bif(function, 1).func)(args).unwrap() {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => {
+            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -68,7 +73,7 @@ fn is_integer_of_float_returns_false() {
 #[test]
 fn is_integer_of_atom_returns_false() {
     let a = atom_term("hello");
-    let result = (find_bif("is_integer", 1).func)(&[a]).unwrap();
+    let result = call("is_integer", &[a]);
     assert_eq!(result, false_term());
 }
 
@@ -99,7 +104,7 @@ fn is_integer_cost_is_1() {
 #[test]
 fn is_atom_of_atom_returns_true() {
     let a = atom_term("ok");
-    let result = (find_bif("is_atom", 1).func)(&[a]).unwrap();
+    let result = call("is_atom", &[a]);
     assert_eq!(result, true_term());
 }
 

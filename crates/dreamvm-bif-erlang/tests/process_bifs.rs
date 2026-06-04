@@ -50,7 +50,14 @@ fn dispatch(
     let idx = bif_table
         .lookup(module, func, arity)
         .unwrap_or_else(|| panic!("BIF {module}:{func}/{arity} not found in ProcessBifTable"));
-    bif_table.dispatch(idx, caller, args, table)
+    bif_table
+        .dispatch(idx, caller, args, table)
+        .map(|br| match br {
+            dreamvm_error::BifReturn::Term(t) => t,
+            dreamvm_error::BifReturn::Trap(_) => {
+                unreachable!("BifReturn::Trap variant arrives in chunk 3")
+            }
+        })
 }
 
 // ---------------------------------------------------------------------------

@@ -739,6 +739,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-distribution",
+ "dreamvm-error",
  "dreamvm-node",
  "dreamvm-process",
  "dreamvm-resources",

@@ -37,7 +37,12 @@ fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry
 
 /// Call a BIF by (function, arity) with the given args.
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args)
+    (find_bif(function, arity).func)(args).map(|br| match br {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => {
+            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------

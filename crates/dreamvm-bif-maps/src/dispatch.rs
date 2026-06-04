@@ -265,7 +265,11 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
-    pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> Result<Term, Exception> {
+    pub fn dispatch(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+    ) -> Result<dreamvm_error::BifReturn, Exception> {
         let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
             panic!(
                 "BifRef({}) out of range (maps registry len {})",

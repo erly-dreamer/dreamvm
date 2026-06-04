@@ -611,9 +611,15 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     let args = [process_atom, target_term];
 
     // Call the BIF.  A `ProcessBifFn` is `fn(&Pid, &[Term], &mut ProcessTable)
-    // -> Result<Term, Exception>`.
-    let bif_result = (monitor_bif.func)(&caller_dvm, &args, &mut n1.proc_table)
+    // -> Result<BifReturn, Exception>`.
+    let bif_result_br = (monitor_bif.func)(&caller_dvm, &args, &mut n1.proc_table)
         .expect("erlang:monitor/2 must not raise on a valid remote-pid target");
+    let bif_result = match bif_result_br {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => {
+            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+        }
+    };
 
     // The BIF must return a Ref term.
     let Repr::Ref(dvm_ref) = &bif_result.0 else {

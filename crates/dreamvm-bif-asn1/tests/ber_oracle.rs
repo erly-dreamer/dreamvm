@@ -30,6 +30,7 @@
 //! `encode_ber_tlv` (line 1276).
 
 use dreamvm_bif_asn1::BifTable;
+use dreamvm_error::BifReturn;
 use dreamvm_term::{Repr, Term};
 
 // ---------------------------------------------------------------------------
@@ -141,12 +142,18 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             let bif_ref = table
                 .lookup("asn1rt_nif", "decode_ber_tlv", 1)
                 .expect("decode_ber_tlv must be registered");
-            let result = table.dispatch(bif_ref, &[input_term]).unwrap_or_else(|e| {
+            let result_br = table.dispatch(bif_ref, &[input_term]).unwrap_or_else(|e| {
                 panic!(
                     "oracle entry {:?}: decode_ber_tlv failed unexpectedly: {:?}",
                     entry.name, e
                 )
             });
+            let result = match result_br {
+                BifReturn::Term(t) => t,
+                BifReturn::Trap(_) => {
+                    unreachable!("BifReturn::Trap variant arrives in chunk 3")
+                }
+            };
 
             // Unpack {TLV, Rest}.
             let (tlv, rest) = match result.0 {
@@ -237,20 +244,28 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 .lookup("asn1rt_nif", "encode_ber_tlv", 1)
                 .expect("encode_ber_tlv must be registered");
 
-            let decoded = table
+            let decoded_br = table
                 .dispatch(decode_ref, &[input_term])
                 .unwrap_or_else(|e| {
                     panic!("oracle entry {:?}: decode failed: {:?}", entry.name, e)
                 });
+            let decoded = match decoded_br {
+                BifReturn::Term(t) => t,
+                BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+            };
 
             let tlv = match decoded.0 {
                 Repr::Tuple(ref e) => e[0].clone(),
                 _ => panic!("oracle entry {:?}: decode result not a tuple", entry.name),
             };
 
-            let encoded = table.dispatch(encode_ref, &[tlv]).unwrap_or_else(|e| {
+            let encoded_br = table.dispatch(encode_ref, &[tlv]).unwrap_or_else(|e| {
                 panic!("oracle entry {:?}: encode failed: {:?}", entry.name, e)
             });
+            let encoded = match encoded_br {
+                BifReturn::Term(t) => t,
+                BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+            };
 
             let encoded_bytes = match encoded.into_repr() {
                 Repr::Binary(b) => b,
@@ -277,12 +292,16 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
             let bif_ref = table
                 .lookup("asn1rt_nif", "encode_per_complete", 1)
                 .expect("encode_per_complete must be registered");
-            let result = table.dispatch(bif_ref, &[input_term]).unwrap_or_else(|e| {
+            let result_br = table.dispatch(bif_ref, &[input_term]).unwrap_or_else(|e| {
                 panic!(
                     "oracle entry {:?}: encode_per_complete raised unexpectedly: {:?}",
                     entry.name, e
                 )
             });
+            let result = match result_br {
+                BifReturn::Term(t) => t,
+                BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+            };
 
             if let Some(expected_code) = entry.expected_error_code {
                 // Expect a normal {error, Code} tuple.

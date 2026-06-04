@@ -94,7 +94,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use dreamvm_bif_macro::bif;
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
 // Cross-module shims that the PROCESS_BIF_REGISTRY entries below reference.
 // The `#[bif]` macro emits these in their owning modules; pulling them in
 // here lets the registry table use the bare names.
@@ -3499,8 +3499,12 @@ fn deliver_immediate_down_term(
 /// `ProcessBifCtx`, which holds `&ProcessBifTable`. The `ProcessBifTable`
 /// dispatches through these function pointers; the bodies now call the
 /// macro-generated `_inner` functions directly.
+///
+/// Changed in chunk 1 of the trap-state-on-process refactor (#4): return type
+/// is now `Result<BifReturn, Exception>` to match the updated `BifFn` and
+/// macro-generated shim signatures.
 pub type ProcessBifFn =
-    fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception>;
+    fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<BifReturn, Exception>;
 
 // ---------------------------------------------------------------------------
 // Shim functions (ProcessBifFn wrappers over _inner fns)
@@ -3510,7 +3514,11 @@ pub type ProcessBifFn =
 // that `ProcessBifTable` expects. Each shim unpacks the args slice and calls
 // the corresponding macro-generated `_inner` function.
 
-fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<Term, Exception> {
+fn shim_exit_2(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
     let target_erl: ErlPid = match &args[0].0 {
         Repr::Pid(p) => p.inner().clone(),
@@ -3530,7 +3538,7 @@ fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<
         &mut local_wakeups,
     );
     table.pending_wakeups.extend(local_wakeups);
-    result
+    result.map(BifReturn::Term)
 }
 
 // io:setopts / io:getopts -- per-process opts storage. See
@@ -3959,7 +3967,7 @@ impl ProcessBifTable {
         caller: &Pid,
         args: &[Term],
         table: &mut ProcessTable,
-    ) -> Result<Term, Exception> {
+    ) -> Result<BifReturn, Exception> {
         let entry = PROCESS_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
             panic!(
                 "ProcessBifTable index {} out of range (len {})",

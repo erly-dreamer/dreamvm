@@ -40,6 +40,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # test-only dev-dep stance as the dist-TLS initiator probe above.
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }

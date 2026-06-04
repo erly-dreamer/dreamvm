@@ -31,7 +31,12 @@ fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_
     let bif_ref = table
         .lookup("os", func, args.len() as u32)
         .unwrap_or_else(|| panic!("os:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args)
+    table.dispatch(bif_ref, args).map(|br| match br {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => {
+            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+        }
+    })
 }
 
 fn flatten_charlist(t: &Term) -> Option<String> {
@@ -151,7 +156,11 @@ fn pre_loaded_returns_dreams_effectively_preloaded_set() {
     let bif_ref = t
         .lookup("erlang", "pre_loaded", 0)
         .expect("erlang:pre_loaded/0 registered");
-    let result = t.dispatch(bif_ref, &[]).expect("pre_loaded dispatch");
+    let result_br = t.dispatch(bif_ref, &[]).expect("pre_loaded dispatch");
+    let result = match result_br {
+        dreamvm_error::BifReturn::Term(t) => t,
+        _ => panic!("expected BifReturn::Term"),
+    };
 
     // Walk the list, collect the atom names.
     let mut names: Vec<String> = Vec::new();

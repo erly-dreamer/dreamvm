@@ -38,7 +38,12 @@ fn call(function: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception>
     let bif = table
         .lookup("lists", function, args.len() as u32)
         .unwrap_or_else(|| panic!("lists:{}/{} not in BifTable", function, args.len()));
-    table.dispatch(bif, args)
+    table.dispatch(bif, args).map(|br| match br {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => {
+            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------

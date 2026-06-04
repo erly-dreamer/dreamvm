@@ -31,39 +31,40 @@ pub use dreamvm_error::BifFn;
 // Per-arity shims
 // ---------------------------------------------------------------------------
 
-fn shim_put(args: &[Term]) -> Result<Term, Exception> {
+fn shim_put(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
-    persistent_term_put_inner(args[0].clone(), args[1].clone())
+    persistent_term_put_inner(args[0].clone(), args[1].clone()).map(dreamvm_error::BifReturn::Term)
 }
 
-fn shim_get_0(args: &[Term]) -> Result<Term, Exception> {
+fn shim_get_0(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 0);
-    persistent_term_get_0_inner()
+    persistent_term_get_0_inner().map(dreamvm_error::BifReturn::Term)
 }
 
-fn shim_get_1(args: &[Term]) -> Result<Term, Exception> {
+fn shim_get_1(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 1);
-    persistent_term_get_1_inner(args[0].clone())
+    persistent_term_get_1_inner(args[0].clone()).map(dreamvm_error::BifReturn::Term)
 }
 
-fn shim_get_2(args: &[Term]) -> Result<Term, Exception> {
+fn shim_get_2(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
     persistent_term_get_2_inner(args[0].clone(), args[1].clone())
+        .map(dreamvm_error::BifReturn::Term)
 }
 
-fn shim_erase_0(args: &[Term]) -> Result<Term, Exception> {
+fn shim_erase_0(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 0);
-    persistent_term_erase_0_inner()
+    persistent_term_erase_0_inner().map(dreamvm_error::BifReturn::Term)
 }
 
-fn shim_erase_1(args: &[Term]) -> Result<Term, Exception> {
+fn shim_erase_1(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 1);
-    persistent_term_erase_1_inner(args[0].clone())
+    persistent_term_erase_1_inner(args[0].clone()).map(dreamvm_error::BifReturn::Term)
 }
 
-fn shim_info(args: &[Term]) -> Result<Term, Exception> {
+fn shim_info(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 0);
-    persistent_term_info_0_inner()
+    persistent_term_info_0_inner().map(dreamvm_error::BifReturn::Term)
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +208,11 @@ impl BifTable {
     }
 
     /// Dispatch a BIF call by [`BifRef`].
-    pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> Result<Term, Exception> {
+    pub fn dispatch(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+    ) -> Result<dreamvm_error::BifReturn, Exception> {
         let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
             panic!(
                 "BifRef({}) out of range (persistent_term registry len {})",

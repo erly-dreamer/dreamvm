@@ -27,6 +27,7 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_error::BifReturn;
 use dreamvm_term::Term;
 use dreamvm_test_harness::load_oracle;
 
@@ -145,7 +146,7 @@ fn bif_oracle_passes() {
 
         match (&result, &entry.expected_value, &entry.expected_exception) {
             // Normal return expected.
-            (Ok(got), Some(expected_str), None) => {
+            (Ok(BifReturn::Term(got)), Some(expected_str), None) => {
                 let expected = parse_expected(expected_str);
                 assert_eq!(
                     *got,
@@ -158,6 +159,9 @@ fn bif_oracle_passes() {
                     expected_str,
                     got
                 );
+            }
+            (Ok(BifReturn::Trap(_)), _, _) => {
+                unreachable!("BifReturn::Trap variant arrives in chunk 3")
             }
 
             // Exception expected.

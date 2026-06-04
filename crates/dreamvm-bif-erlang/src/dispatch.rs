@@ -2083,7 +2083,11 @@ impl BifTable {
     /// Retrieves the entry and invokes the BIF body shim with `args`.
     /// Panics if the [`BifRef`] is out of range (a programming error;
     /// the interpreter should only dispatch valid refs).
-    pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> Result<Term, Exception> {
+    pub fn dispatch(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+    ) -> Result<dreamvm_error::BifReturn, Exception> {
         let idx = bif.index() as usize;
         if idx < BIF_REGISTRY.len() {
             (BIF_REGISTRY[idx].func)(args)
@@ -2199,8 +2203,10 @@ mod tests {
     // BifTable::extend: ext entries are reachable via lookup + entry_view
     // -----------------------------------------------------------------------
 
-    fn dummy_bif(args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-        Ok(args.first().cloned().unwrap_or(Term::from(0i64)))
+    fn dummy_bif(args: &[Term]) -> Result<dreamvm_error::BifReturn, dreamvm_error::Exception> {
+        Ok(dreamvm_error::BifReturn::Term(
+            args.first().cloned().unwrap_or(Term::from(0i64)),
+        ))
     }
 
     #[test]
@@ -2280,9 +2286,13 @@ mod tests {
             .lookup("lists", "last", 1)
             .expect("lists:last/1 must resolve");
         let arg = Term::from(42i64);
-        let result = table
+        let bif_return = table
             .dispatch(bif_ref, std::slice::from_ref(&arg))
             .expect("dispatch must not error");
+        let result = match bif_return {
+            dreamvm_error::BifReturn::Term(t) => t,
+            _ => panic!("expected BifReturn::Term from dummy_bif"),
+        };
         assert_eq!(result, arg, "dummy_bif returns the first argument");
     }
 

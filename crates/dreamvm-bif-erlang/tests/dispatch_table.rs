@@ -10,7 +10,7 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
-use dreamvm_error::Class;
+use dreamvm_error::{BifReturn, Class};
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -119,7 +119,10 @@ fn entry_for_out_of_range_bif_ref_returns_none() {
 fn dispatch_add_returns_correct_result() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "+", 2).unwrap();
-    let result = table.dispatch(bif_ref, &[int(3), int(4)]).unwrap();
+    let result = match table.dispatch(bif_ref, &[int(3), int(4)]).unwrap() {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+    };
     assert_eq!(result, int(7));
 }
 
@@ -127,7 +130,10 @@ fn dispatch_add_returns_correct_result() {
 fn dispatch_sub_returns_correct_result() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "-", 2).unwrap();
-    let result = table.dispatch(bif_ref, &[int(10), int(3)]).unwrap();
+    let result = match table.dispatch(bif_ref, &[int(10), int(3)]).unwrap() {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+    };
     assert_eq!(result, int(7));
 }
 

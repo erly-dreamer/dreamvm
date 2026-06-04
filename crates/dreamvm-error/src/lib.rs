@@ -46,6 +46,80 @@ pub use flags::ExceptionFlags;
 pub use interner::AtomInterner;
 pub use stack_trace::{Location, StackFrame, StackTrace};
 
+/// The return value from a BIF dispatch call.
+///
+/// `Debug` is implemented manually because the `Trap` variant holds a boxed
+/// future that is not `Debug`.
+///
+/// Covers all three exits a BIF can produce:
+/// - `Term(t)`: synchronous value -- the normal case.
+/// - `Trap(fut)`: the BIF cannot complete synchronously; the future resolves
+///   to `Result<Term, Exception>` so async errors can inject an exception at
+///   resume. No BIF body emits this in chunk 1; it becomes reachable in
+///   chunk 3 when the interpreter dispatch sites are wired to install the
+///   future on `Process.pending_trap`.
+///
+/// The outer `Err(Exception)` on `BifFn` covers synchronous raises (badarg,
+/// function_clause, etc.).
+pub enum BifReturn {
+    /// BIF produced a value normally.
+    Term(dreamvm_term::Term),
+    /// BIF cannot complete synchronously; hand the future to the dispatcher.
+    ///
+    /// Resolves to `Result<Term, Exception>` so async errors can inject an
+    /// exception at resume. No BIF body emits this variant in chunk 1;
+    /// it is present so the type system is complete from the start.
+    Trap(
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<dreamvm_term::Term, Exception>>
+                    + Send
+                    + 'static,
+            >,
+        >,
+    ),
+}
+
+impl From<dreamvm_term::Term> for BifReturn {
+    fn from(t: dreamvm_term::Term) -> Self {
+        BifReturn::Term(t)
+    }
+}
+
+impl std::fmt::Debug for BifReturn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BifReturn::Term(t) => f.debug_tuple("Term").field(t).finish(),
+            BifReturn::Trap(_) => f.write_str("Trap(<future>)"),
+        }
+    }
+}
+
+/// `PartialEq` for test convenience: two `BifReturn::Term` values are equal iff
+/// their terms are equal. `Trap` is never equal to anything -- no BIF emits it
+/// until chunk 3, and futures have no identity.
+impl PartialEq for BifReturn {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (BifReturn::Term(a), BifReturn::Term(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// `Clone` for test convenience. Cloning a `Trap` panics -- `Trap` futures are
+/// not clonable, and no BIF produces one in chunk 1.
+impl Clone for BifReturn {
+    fn clone(&self) -> Self {
+        match self {
+            BifReturn::Term(t) => BifReturn::Term(t.clone()),
+            BifReturn::Trap(_) => {
+                unreachable!("BifReturn::Trap cannot be cloned; arrives in chunk 3")
+            }
+        }
+    }
+}
+
 /// Signature for a hand-written or macro-emitted BIF shim.
 ///
 /// Every BIF crate's dispatch table holds entries of this type. Changing
@@ -54,7 +128,12 @@ pub use stack_trace::{Location, StackFrame, StackTrace};
 /// The type was previously duplicated verbatim across all 12 BIF crates;
 /// it now lives here because `dreamvm-error` already defines `Exception`
 /// and is a dependency of every BIF crate.
-pub type BifFn = fn(args: &[dreamvm_term::Term]) -> Result<dreamvm_term::Term, Exception>;
+///
+/// Changed in chunk 1 of the trap-state-on-process refactor (#4): the
+/// return type is now `Result<BifReturn, Exception>` instead of
+/// `Result<Term, Exception>`. The `BifReturn::Trap` variant is present
+/// in the type but no BIF body emits it until chunk 3.
+pub type BifFn = fn(args: &[dreamvm_term::Term]) -> Result<BifReturn, Exception>;
 
 /// Default maximum stack-trace depth.
 ///

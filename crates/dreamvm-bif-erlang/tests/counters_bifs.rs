@@ -51,7 +51,12 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
     let bif_ref = table
         .lookup("counters", func, args.len() as u32)
         .unwrap_or_else(|| panic!("counters:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args)
+    table.dispatch(bif_ref, args).map(|br| match br {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => {
+            unreachable!("BifReturn::Trap variant arrives in chunk 3")
+        }
+    })
 }
 
 /// `counters:new(size, opts)` -> the opaque ref term (panics on error).

@@ -70,7 +70,7 @@ pub struct BifEntry {
 // Stub bodies (v0.3 placeholder; real dispatch is out-of-band)
 // ---------------------------------------------------------------------------
 
-fn stub_badarg(_args: &[Term]) -> Result<Term, Exception> {
+fn stub_badarg(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     Err(Exception::badarg_no_interner())
 }
 
@@ -178,7 +178,11 @@ impl BifTable {
     /// **v0.3 note**: port BIFs cannot be dispatched through this path; the
     /// stubs always return `error:badarg`.  Real dispatch is out-of-band via
     /// `PortTable` methods.
-    pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> Result<Term, Exception> {
+    pub fn dispatch(
+        &self,
+        bif: BifRef,
+        args: &[Term],
+    ) -> Result<dreamvm_error::BifReturn, Exception> {
         // Out-of-range BifRef is a caller bug at a protocol boundary; return
         // badarg rather than panic (stewardship resilience principle:
         // errors-as-values at boundaries).

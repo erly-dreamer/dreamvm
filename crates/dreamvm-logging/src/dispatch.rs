@@ -50,19 +50,19 @@ pub struct BifEntry {
 // Per-arity shims
 // ---------------------------------------------------------------------------
 
-fn shim_emit_log_event_1(args: &[Term]) -> Result<Term, Exception> {
+fn shim_emit_log_event_1(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 1);
-    bif_dream_internal_emit_log_event_1_inner(args[0].clone())
+    bif_dream_internal_emit_log_event_1_inner(args[0].clone()).map(dreamvm_error::BifReturn::Term)
 }
 
-fn shim_el_get_format_depth_0(args: &[Term]) -> Result<Term, Exception> {
+fn shim_el_get_format_depth_0(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 0);
-    bif_error_logger_get_format_depth_0_inner()
+    bif_error_logger_get_format_depth_0_inner().map(dreamvm_error::BifReturn::Term)
 }
 
-fn shim_el_limit_term_1(args: &[Term]) -> Result<Term, Exception> {
+fn shim_el_limit_term_1(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
     debug_assert_eq!(args.len(), 1);
-    bif_error_logger_limit_term_1_inner(args[0].clone())
+    bif_error_logger_limit_term_1_inner(args[0].clone()).map(dreamvm_error::BifReturn::Term)
 }
 
 // ---------------------------------------------------------------------------

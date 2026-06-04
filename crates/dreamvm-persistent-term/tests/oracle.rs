@@ -23,9 +23,25 @@
 //! exceptions) but not the zero-copy read property of OTP's literal-area
 //! model. The heap-scan coordination defers to v0.5+.
 
+use dreamvm_error::BifReturn;
 use dreamvm_persistent_term::BifTable;
 use dreamvm_term::{Repr, Term};
 use dreamvm_test_harness::{OracleProvenance, load_oracle, parse_term_notation};
+
+// ---------------------------------------------------------------------------
+// Chunk-1 BifReturn helper
+// ---------------------------------------------------------------------------
+
+/// Extract a `Term` from `BifReturn::Term`, panicking on `Trap`.
+///
+/// `BifReturn::Trap` is unreachable in chunk 1 of the trap-state-on-process
+/// refactor; any BIF that produces it is chunk-3+ scope.
+fn expect_term(br: BifReturn) -> Term {
+    match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Oracle file schema
@@ -115,6 +131,12 @@ fn dispatch_by_tag(
     bif_table: &BifTable,
     entry: &PersistentTermOracleEntry,
 ) -> Option<Result<Term, dreamvm_error::Exception>> {
+    // Extract a Term from BifReturn; panics on Trap (unreachable in chunk 1).
+    let unwrap_br = |br: BifReturn| match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("BifReturn::Trap variant arrives in chunk 3"),
+    };
+
     let tag = entry.oracle_tag.as_deref()?;
     let m = entry.function.as_str();
     let a = entry.arity;
@@ -132,7 +154,7 @@ fn dispatch_by_tag(
     // colliding with unit test keys. Scenarios never call erase/0 (which
     // clears the entire global store and would race with concurrent unit
     // tests running in parallel threads).
-    let result = match tag {
+    let result: Result<BifReturn, dreamvm_error::Exception> = match tag {
         // --- put/2 ---
         "put_new_key" => {
             // Pre-remove the key so we get a fresh insert.
@@ -207,7 +229,8 @@ fn dispatch_by_tag(
             // (Nil or Cons). We call it on a potentially non-empty store and
             // verify the result is a list.
             let list_result = bif_table.dispatch(bif_ref, &[]);
-            return Some(list_result.map(|l| {
+            return Some(list_result.map(|br| {
+                let l = unwrap_br(br);
                 // Return 0 if Nil, or the length -- but the oracle expects Nil.
                 // Reinterpret: we only check the result is a valid list type.
                 // Return Term::Nil as a sentinel to match expected "nil".
@@ -222,7 +245,8 @@ fn dispatch_by_tag(
             put_key(bif_table, make_atom("oracle_get0_key"), int(1));
             let list_result = bif_table.dispatch(bif_ref, &[]);
             // Return the length as an integer. We expect at least 1.
-            return Some(list_result.map(|l| {
+            return Some(list_result.map(|br| {
+                let l = unwrap_br(br);
                 let len = list_length_raw(&l);
                 // The oracle asserts "1" but the store may have more entries.
                 // Remap: return 1 if len >= 1, else 0.
@@ -236,7 +260,8 @@ fn dispatch_by_tag(
             // info/0 returns a map with a count >= 0 and return 0 as the expected
             // sentinel. The oracle file expects "0" for this entry.
             let info_result = bif_table.dispatch(bif_ref, &[]);
-            return Some(info_result.map(|m| {
+            return Some(info_result.map(|br| {
+                let m = unwrap_br(br);
                 let count = map_get_count(&m);
                 // Remap: return 0 iff count >= 0 (always true for a valid count).
                 match &count.0 {
@@ -248,7 +273,8 @@ fn dispatch_by_tag(
         "info0_count_one" => {
             put_key(bif_table, make_atom("oracle_info0_key"), int(1));
             let info_result = bif_table.dispatch(bif_ref, &[]);
-            return Some(info_result.map(|m| {
+            return Some(info_result.map(|br| {
+                let m = unwrap_br(br);
                 let count = map_get_count(&m);
                 match &count.0 {
                     dreamvm_term::Repr::Int(n) if *n >= 1 => Term::from(1i64),
@@ -270,6 +296,7 @@ fn dispatch_by_tag(
             bif_table
                 .dispatch(erase_ref, &[make_atom("oracle_rt_key")])
                 .expect("round-trip erase must succeed");
+            // Discard the BifReturn from erase (we only care it didn't error).
             bif_table.dispatch(bif_ref, &[make_atom("oracle_rt_key"), int(0)])
         }
 
@@ -280,7 +307,7 @@ fn dispatch_by_tag(
             )
         }
     };
-    Some(result)
+    Some(result.map(unwrap_br))
 }
 
 // ---------------------------------------------------------------------------
@@ -460,7 +487,7 @@ fn put_returns_ok_atom() {
     let key = make_atom("test_put_returns_ok");
     let result = table.dispatch(put_ref, &[key, int(1)]);
     assert!(result.is_ok(), "put/2 must return Ok");
-    let term = result.unwrap();
+    let term = expect_term(result.unwrap());
     let ok_atom = make_atom("ok");
     assert_eq!(term, ok_atom, "put/2 must return atom ok");
 }
@@ -493,7 +520,7 @@ fn get2_returns_default_on_absent_key() {
         result.is_ok(),
         "get/2 on absent key must return Ok(default)"
     );
-    assert_eq!(result.unwrap(), default_val);
+    assert_eq!(expect_term(result.unwrap()), default_val);
 }
 
 #[test]
@@ -506,7 +533,7 @@ fn erase1_returns_false_on_absent_key() {
         .expect("erase/1 must be registered");
     let result = table.dispatch(erase_ref, &[key]);
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), make_atom("false"));
+    assert_eq!(expect_term(result.unwrap()), make_atom("false"));
 }
 
 #[test]
@@ -524,7 +551,7 @@ fn erase1_returns_true_on_present_key() {
         .expect("erase/1 must be registered");
     let result = table.dispatch(erase_ref, &[key]);
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), make_atom("true"));
+    assert_eq!(expect_term(result.unwrap()), make_atom("true"));
 }
 
 #[test]
@@ -539,7 +566,7 @@ fn roundtrip_put_get_erase() {
         .expect("put/2 must be registered");
     let put_result = table.dispatch(put_ref, &[key.clone(), value.clone()]);
     assert!(put_result.is_ok());
-    assert_eq!(put_result.unwrap(), make_atom("ok"));
+    assert_eq!(expect_term(put_result.unwrap()), make_atom("ok"));
 
     // get/1 -- must return stored value
     let get1_ref = table
@@ -547,7 +574,7 @@ fn roundtrip_put_get_erase() {
         .expect("get/1 must be registered");
     let get_result = table.dispatch(get1_ref, std::slice::from_ref(&key));
     assert!(get_result.is_ok(), "get/1 after put must succeed");
-    assert_eq!(get_result.unwrap(), value);
+    assert_eq!(expect_term(get_result.unwrap()), value);
 
     // erase/1 -- must return true
     let erase_ref = table
@@ -555,7 +582,7 @@ fn roundtrip_put_get_erase() {
         .expect("erase/1 must be registered");
     let erase_result = table.dispatch(erase_ref, std::slice::from_ref(&key));
     assert!(erase_result.is_ok());
-    assert_eq!(erase_result.unwrap(), make_atom("true"));
+    assert_eq!(expect_term(erase_result.unwrap()), make_atom("true"));
 
     // get/1 after erase -- must raise badarg
     let after_erase = table.dispatch(get1_ref, &[key]);
@@ -585,7 +612,7 @@ fn info0_count_reflects_put_and_erase() {
         .expect("erase/1 must be registered");
 
     // (a) info/0 schema: must return a Map containing an Int `count` key.
-    let info = table.dispatch(info_ref, &[]).expect("info/0 must succeed");
+    let info = expect_term(table.dispatch(info_ref, &[]).expect("info/0 must succeed"));
     let count = map_get_count(&info);
     assert!(
         matches!(&count.0, dreamvm_term::Repr::Int(_)),
@@ -598,15 +625,19 @@ fn info0_count_reflects_put_and_erase() {
     table
         .dispatch(put_ref, &[key.clone(), int(42)])
         .expect("put must succeed");
-    let got = table
-        .dispatch(get1_ref, std::slice::from_ref(&key))
-        .expect("get/1 must succeed after put");
+    let got = expect_term(
+        table
+            .dispatch(get1_ref, std::slice::from_ref(&key))
+            .expect("get/1 must succeed after put"),
+    );
     assert_eq!(got, int(42), "get/1 must return the put value");
 
     // (c) erase removes the key.
-    let removed = table
-        .dispatch(erase_ref, std::slice::from_ref(&key))
-        .expect("erase/1 must succeed");
+    let removed = expect_term(
+        table
+            .dispatch(erase_ref, std::slice::from_ref(&key))
+            .expect("erase/1 must succeed"),
+    );
     assert_eq!(removed, make_atom("true"), "erase/1 returns true on hit");
     assert!(
         table.dispatch(get1_ref, &[key]).is_err(),
@@ -640,7 +671,7 @@ fn get0_returns_proper_list() {
     let get0_ref = table
         .lookup("persistent_term", "get", 0)
         .expect("get/0 must be registered");
-    let result = table.dispatch(get0_ref, &[]).expect("get/0 must succeed");
+    let result = expect_term(table.dispatch(get0_ref, &[]).expect("get/0 must succeed"));
 
     // The list must contain at least our two entries (may contain more from
     // other concurrent tests, which is fine -- we only check the list is
