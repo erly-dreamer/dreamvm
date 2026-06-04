@@ -120,7 +120,10 @@ pub enum Instruction {
     /// `{kernelProcess, Server, {Mod, Fun, Args}}` -- a kernel
     /// process to start in the kernel supervision tree. `init`
     /// monitors and registers it under `Server`.
-    KernelProcess { server: Atom, mfa: Mfa },
+    /// `mfa` is `ApplyMfa` (carries `Vec<Term>` args), not the
+    /// workspace identity `erly_symbols::Mfa` (which carries an
+    /// arity integer).
+    KernelProcess { server: Atom, mfa: ApplyMfa },
 
     /// `{apply, {Mod, Fun, Args}}` -- arbitrary MFA to apply
     /// during boot. Used by `systools` to bootstrap application
@@ -192,7 +195,7 @@ as `erly-supervisor` and the rest of the phase-9.5 codecs.
    any well-formed `BootScript`; `from_term(to_term(s)) == Ok(s)`
    ditto. Property-tested against constructed
    `BootScript` values.
-4. **Mfa args opaque.** `Mfa::args` is `Vec<Term>`. Apply
+4. **ApplyMfa args opaque.** `ApplyMfa::args` is `Vec<Term>`. Apply
    semantics make the args arbitrary terms; the reader does
    not project them. Consumers that want typed MFA payloads
    layer their own pass.
@@ -261,7 +264,7 @@ as `erly-supervisor` and the rest of the phase-9.5 codecs.
 
 ## Definition of done for v0.1
 
-- `BootScript`, `Instruction`, `Mfa` types with the documented
+- `BootScript`, `Instruction`, `ApplyMfa` types with the documented
   fields.
 - Four entry points (`parse_bytes`, `encode_bytes`, `from_term`,
   `to_term`) implemented; `parse_bytes` and `from_term` total
@@ -411,7 +414,7 @@ parsers. Std-only at the public surface plus `erly-symbols` and
   `'unexpected command in bootfile'`). We mirror that. The
   honest signal to a consumer doing semantic analysis is
   "unknown tag", not "carry it through opaquely."
-- **`Mfa::args` opaque.** Apply semantics make these arbitrary
+- **`ApplyMfa::args` opaque.** Apply semantics make these arbitrary
   terms; projecting them eagerly is wrong-shape work. Consumers
   that want typed walks for known calls layer them on top.
 - **No `Display`-based source rendering at v0.1.** The wire
