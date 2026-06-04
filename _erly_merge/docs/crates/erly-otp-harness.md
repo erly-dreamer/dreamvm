@@ -549,12 +549,15 @@ for what the harness owes those consumers.
 
 **MockAdapter modes:**
 
-1. **trap_exit scenarios.** A mode that emits a `DOP_EXIT`
-   `DistEvent` (or the post-consolidation equivalent) so
-   `erly-node-blocking` / `erly-rpc` subscription tests can verify
-   the `trap_exit = true` vs `trap_exit = false` branch in
-   their consumer logic. Mode shape: `MockAdapter::with_exit
-   (peer_pid, reason)` emits one exit event on next `poll`.
+1. ~~**trap_exit scenarios.** A mode that emits a `DOP_EXIT`
+   `DistEvent` so `erly-node-blocking` / `erly-rpc` subscription
+   tests can verify the `trap_exit = true` vs `trap_exit = false`
+   branch in their consumer logic. Shipped:
+   `MockAdapter::with_exit(from: Pid, to: Pid, reason: Term)`
+   emits one exit event on first `poll`; subsequent polls return
+   `[]`. Signature uses three args (not the two-arg doc shape)
+   for OTP-wire fidelity and consumer control over the `to` slot.
+   `trace_token` always `None` (op 3, not op 13 `DOP_EXIT_TT`).~~
 2. **Inbound `$gen_call` delivery.** A mode that delivers a
    `RegSend` to a named pid carrying a `$gen_call`
    envelope, and records the consumer's reply (via

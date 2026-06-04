@@ -155,6 +155,20 @@ enum Mode {
     /// that inbound ticks count as liveness and keep an `Up` peer's
     /// silence timer fresh.
     Ticking,
+    /// One-shot exit-signal delivery. The first `poll` emits a single
+    /// `DistEvent::Message(Box<DistMessage::Exit { .. }>)`; subsequent
+    /// polls return `[]`. `send` silently records into `sent` -- no
+    /// alias capture, no reply.
+    ///
+    /// Used by `erly-node-blocking` / `erly-rpc` tests that need to verify
+    /// `trap_exit = true` vs `trap_exit = false` consumer routing without
+    /// booting a real OTP peer.
+    WithExit {
+        from: Pid,
+        to: Pid,
+        reason: Term,
+        emitted: bool,
+    },
 }
 
 impl MockAdapter {
@@ -300,6 +314,51 @@ impl MockAdapter {
         };
         (adapter, sent)
     }
+
+    /// Build a `MockAdapter` that emits one [`DistMessage::Exit`] signal on
+    /// the first `poll`, then returns `[]` on all subsequent polls.
+    ///
+    /// **Consumer test pattern.** Lets `erly-node-blocking` / `erly-rpc`
+    /// subscription tests verify `trap_exit = true` vs `trap_exit = false`
+    /// consumer-side routing without booting a real OTP peer. The test
+    /// constructs `MockAdapter::with_exit(from_pid, to_pid, reason)`, calls
+    /// `poll`, then asserts the consumer's handler received (or propagated)
+    /// the exit signal correctly.
+    ///
+    /// **Wire shape.** `DistMessage::Exit { from, to, reason, trace_token }`
+    /// corresponds to OTP `DOP_EXIT` (op 3), 4-tuple
+    /// `{3, FromPid, ToPid, Reason}`. Reference:
+    /// `erl_dist_protocol.md` `EXIT` / `EXIT_TT`. The `trace_token` is
+    /// always `None` here -- op 3, not op 13 (`DOP_EXIT_TT`). Use a
+    /// purpose-built test if you need to exercise the trace-token path.
+    ///
+    /// **`send` behaviour.** Silently records into the shared `sent`
+    /// handle; no alias is captured. This mode does not model an RPC
+    /// scenario, so there is no reply-synthesising step.
+    ///
+    /// **One-shot.** The first `poll` emits the exit event; all subsequent
+    /// polls return `[]`.
+    ///
+    /// **Signature choice.** Three-arg `(from, to, reason)` rather than
+    /// the two-arg shape mentioned in the scope doc because:
+    /// (a) it is OTP-wire-faithful (the `Exit` variant carries all three),
+    /// (b) consumer tests need control over the `to` slot to assert their
+    ///     subscription-routing logic,
+    /// (c) it matches the pattern used by other modes that wrap
+    ///     multi-field `DistMessage` variants (e.g. `RegSend`).
+    pub fn with_exit(from: Pid, to: Pid, reason: Term) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            mode: Mode::WithExit {
+                from,
+                to,
+                reason,
+                emitted: false,
+            },
+        };
+        (adapter, sent)
+    }
 }
 
 impl Adapter for MockAdapter {
@@ -340,6 +399,10 @@ impl Adapter for MockAdapter {
                 Ok(())
             }
             Mode::Ticking => {
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
+            Mode::WithExit { .. } => {
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }
@@ -404,6 +467,25 @@ impl Adapter for MockAdapter {
         match &mut self.mode {
             Mode::Failing => Ok(vec![]),
             Mode::Ticking => Ok(vec![DistEvent::Tick]),
+            Mode::WithExit {
+                from,
+                to,
+                reason,
+                emitted,
+            } => {
+                if !*emitted {
+                    let event = DistEvent::Message(Box::new(DistMessage::Exit {
+                        from: from.clone(),
+                        to: to.clone(),
+                        reason: reason.clone(),
+                        trace_token: None,
+                    }));
+                    *emitted = true;
+                    Ok(vec![event])
+                } else {
+                    Ok(vec![])
+                }
+            }
             Mode::DroppingAfterSend { closed_emitted } => {
                 if !*closed_emitted && !self.sent.borrow().is_empty() {
                     *closed_emitted = true;
@@ -850,6 +932,94 @@ mod tests {
 
         // Both sends recorded.
         assert_eq!(sent.borrow().len(), 2, "expected two recorded sends");
+    }
+
+    // -----------------------------------------------------------------------
+    // WithExit mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn with_exit_emits_one_exit_then_empty() {
+        use erly_erldist::DistMessage;
+        use erly_symbols::Pid;
+
+        let from = Pid::new(atom("peer@127.0.0.1"), 1, 0, 3);
+        let to = Pid::new(atom("erly@127.0.0.1"), 2, 0, 1);
+        let reason = Term::Atom(atom("shutdown"));
+
+        let (mut adapter, _sent) = MockAdapter::with_exit(from.clone(), to.clone(), reason.clone());
+
+        // First poll: one exit event.
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert_eq!(events.len(), 1, "expected one event on first poll");
+        match &events[0] {
+            DistEvent::Message(msg) => match msg.as_ref() {
+                DistMessage::Exit {
+                    from: f,
+                    to: t,
+                    reason: r,
+                    trace_token,
+                } => {
+                    assert_eq!(f, &from, "from pid mismatch");
+                    assert_eq!(t, &to, "to pid mismatch");
+                    assert_eq!(r, &reason, "reason mismatch");
+                    assert!(trace_token.is_none(), "trace_token should be None (op 3)");
+                }
+                other => panic!("expected DistMessage::Exit, got {other:?}"),
+            },
+            other => panic!("expected DistEvent::Message, got {other:?}"),
+        }
+
+        // Second poll: empty.
+        let events2 = adapter.poll(NO_WAIT).expect("second poll ok");
+        assert!(
+            events2.is_empty(),
+            "expected empty on subsequent poll, got {events2:?}"
+        );
+    }
+
+    #[test]
+    fn with_exit_send_is_silently_recorded() {
+        use erly_symbols::Pid;
+
+        let from = Pid::new(atom("peer@127.0.0.1"), 1, 0, 3);
+        let to = Pid::new(atom("erly@127.0.0.1"), 2, 0, 1);
+        let reason = Term::Atom(atom("kill"));
+
+        let (mut adapter, sent) = MockAdapter::with_exit(from, to, reason);
+
+        // Construct and send any DistMessage -- RegSend is convenient.
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).expect("send should succeed");
+
+        // Recorded in the shared handle.
+        assert_eq!(sent.borrow().len(), 1, "expected one recorded send");
+    }
+
+    #[test]
+    fn with_exit_poll_still_works_after_send() {
+        use erly_erldist::DistMessage;
+        use erly_symbols::Pid;
+
+        let from = Pid::new(atom("peer@127.0.0.1"), 1, 0, 3);
+        let to = Pid::new(atom("erly@127.0.0.1"), 2, 0, 1);
+        let reason = Term::Atom(atom("normal"));
+
+        let (mut adapter, _sent) = MockAdapter::with_exit(from, to, reason);
+
+        // Send something first (consumer may call send before polling).
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).expect("send ok");
+
+        // Poll still delivers the exit event -- not gated on send state.
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert_eq!(events.len(), 1, "expected exit event after send");
+        assert!(
+            matches!(events[0], DistEvent::Message(ref m) if matches!(m.as_ref(), DistMessage::Exit { .. })),
+            "expected DistMessage::Exit, got {events:?}"
+        );
     }
 
     // -----------------------------------------------------------------------
