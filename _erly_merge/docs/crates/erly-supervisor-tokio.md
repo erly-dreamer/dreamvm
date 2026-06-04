@@ -123,9 +123,27 @@ pub enum SupervisorClientError {
 `BadRpc` -- the remote node returned a `{badrpc, Reason}` envelope. Lifted
 top-level from `SupervisorError::BadRpc` for consumer-uniform retry logic
 across the `-tokio` family per `docs/stewardship/capability-family-shape.md`.
+`UnexpectedReply` -- the remote returned a well-formed term whose shape
+does not match the codec's typed reply expectation for the named call
+(e.g. `which_children` returned a non-list reply). Carries the raw
+`Term` for diagnostic without forcing the codec to enumerate every
+malformation as a typed variant.
+`DecodeChild` -- a child entry inside a `which_children` /
+`get_childspec` reply could not be parsed into the typed
+`ChildEntry` shape. Carries the `TermDescription` from `erly-etf`
+identifying which entry slot failed and what shape it had.
+`MissingCountKey` -- `count_children`'s map reply was missing one of
+the required keys (`specs`, `active`, `supervisors`, `workers`).
+`MalformedCountValue` -- `count_children`'s map reply contained the
+expected key but its value was not a non-negative integer.
 `RpcTimeout` -- round-trip exceeded the per-call timeout (default 5 s).
 `NodeDown` -- dist channel closed before reply arrived, or adapter send
 error drained wakers (see *Notes on design choices*).
+`ChildMutationFailed` -- one of the destructive verbs (`restart_child`,
+`terminate_child`, `delete_child`, `start_child`) returned a structured
+failure reason from the supervisor (`already_present`, `not_found`,
+`running`, `restarting`, `simple_one_for_one`, or a `{error, ...}`
+start failure). Carries `ChildMutationReason` from the codec.
 `ZeroCreation` -- the supplied `HandshakeIdentity` carried `creation == 0`
 per ADR 0012.
 `DriverGone` -- the async driver task exited unexpectedly while a call was
@@ -159,10 +177,15 @@ variants. Explicit `match` arm (not `#[from]`) per the family convention.
   pinned by `erly-supervisor`'s decoders (integration-tested via
   `erly-supervisor-blocking::tests/realotp.rs`). No committed oracle file is
   needed at this tier; the `realotp` coverage lives in the blocking sibling.
-- **`tests/realotp.rs`.** Real-OTP integration coverage lives in
-  `erly-supervisor-blocking`. Adding a parallel async harness test requires
-  `erly-otp-harness` async fixture stability and a concrete async OTP
-  integration consumer. Deferred until both conditions hold.
+- **`tests/realotp.rs`.** Same engineering reason as the oracle entry
+  above: this crate is an ADR-0016 adapter over the `erly-supervisor`
+  codec, so a parallel async harness test would exercise identical wire
+  shapes to the blocking sibling's `tests/realotp.rs` without surfacing
+  different-runtime failure modes. The async-specific failure paths
+  (`NodeDown` on adapter send error, `DriverGone` on driver exit) are
+  covered by `tests/reply_unwrapping.rs` against `MockAsyncAdapter`.
+  Lands when the async drive loop grows behaviour (timer cancellation,
+  multi-call interleaving) that the mock cannot exercise faithfully.
 - **Node-bound construction.** Per ADR 0025, the entry point lives on
   `erly-node-tokio::Node` as `Node::start_supervisor_tokio`. Deferred until
   `erly-node-tokio` reaches the same readiness level as `erly-node-blocking`;

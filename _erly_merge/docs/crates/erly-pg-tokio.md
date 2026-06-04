@@ -142,11 +142,15 @@ codec's three.
   is pinned by `erly-pg`'s own tests, validated end-to-end via
   `erly-pg-blocking`'s `tests/realotp.rs`. No committed oracle file is
   needed at this tier.
-- **`tests/realotp.rs`.** Real-OTP integration coverage lives in
-  `erly-pg-blocking`. Adding a parallel async harness test is engineering
-  work deferred until `erly-otp-harness` gains stable async integration
-  fixtures -- the same prerequisite that gates all Wave-4 tokio crates'
-  async realotp suites.
+- **`tests/realotp.rs`.** Same engineering reason as the oracle entry
+  above: this crate is an ADR-0016 adapter over the `erly-pg` codec,
+  so a parallel async harness test would exercise identical wire shapes
+  to the blocking sibling's `tests/realotp.rs` without surfacing
+  different-runtime failure modes. The async-specific failure paths
+  (`NodeDown` on adapter send error, `DriverGone` on driver exit) are
+  covered by `tests/reply_unwrapping.rs` against `MockAsyncAdapter`.
+  Lands when the async drive loop grows behaviour (timer cancellation,
+  multi-call interleaving) that the mock cannot exercise faithfully.
 - **Node-bound construction.** Per ADR 0025, the Node-bound entry point
   lives on `erly-node-tokio` rather than `PgClient`. Deferred until
   `erly-node-tokio` reaches the same readiness level as
@@ -220,9 +224,9 @@ node. No committed oracle file is needed at this tier.
 
 **Test gap: real-BEAM async integration.** The blocking sibling's
 `tests/realotp.rs` covers all three BIFs round-trip against a real BEAM.
-Adding a parallel `erly-pg-tokio` async integration test is deferred until
-`erly-otp-harness` gains stable async integration fixtures (see *Deferred*
-above).
+Adding a parallel `erly-pg-tokio` async integration test is deferred
+per the ADR-0016 adapter reasoning in *Deferred* above; lands when the
+async drive loop grows behaviour the mock cannot exercise faithfully.
 
 ## Runtime stance
 
