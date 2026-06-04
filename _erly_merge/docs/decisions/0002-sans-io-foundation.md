@@ -78,7 +78,7 @@ adapter.
 
 This ADR's sans-io discipline applies to:
 
-- **Foundation tier**: `erly-etf`, `erly-symbols`, `erly-iff`,
+- **Foundation tier**: `erly-etf`, `erly-symbols`, `erly-beam-format`,
   `erly-companion-beams`, every format crate.
 - **Protocol tier**: `erly-erldist`, `erly-epmd`, `erly-rpc`,
   every state-machine crate. The async trait surface
