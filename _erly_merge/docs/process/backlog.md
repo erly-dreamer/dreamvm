@@ -44,18 +44,22 @@ this doc becomes a graveyard.
   time. Worth a `docs/process/loop.md` discipline note + a memory
   entry for subagent briefs.
 
-- **Phase-9.5 BIF-codec oracle implementation -- 4 crates queued.**
-  Reframed in axis-4-b3 fix wave 2026-06: erly-process-info,
-  erly-persistent-term, erly-supervisor, erly-system-info each
-  classified as deferred-with-engineering-reason. Implementation
-  is its own chunk per crate; recommended sequencing per the
-  reframing agent: persistent-term (simplest) -> supervisor ->
-  process-info -> system-info (largest at 50+ key variants).
-  Each chunk: xtask `gen-<crate>-oracle` subcommand + escript
-  probe + committed TOML fixture + `tests/oracle.rs`. Plus
-  axis-4-b4 surfaced 4 more in the same pattern (erly-app-
-  runtime, erly-net-kernel, erly-pg, erly-global) plus
-  erly-cluster + erly-cluster-mutate inline-parsing cases.
+- **Phase-9.5 BIF-codec oracle implementation -- 10 crates queued.**
+  All 10 are now reframed to honest deferred-with-engineering-reason
+  posture. Axis-4-b3 (2026-06): erly-process-info, erly-persistent-term,
+  erly-supervisor, erly-system-info. Axis-4-b4 (2026-06): erly-app-runtime,
+  erly-net-kernel, erly-pg, erly-global (BIF codec crates; same ADR 0016
+  miscitation pattern); erly-cluster and erly-cluster-mutate (layer-6
+  composition crates; inline ets / verb reply parsing unclassified, ADR
+  0015 / ADR 0016 miscited as carve-outs). Implementation is its own
+  chunk per crate. Recommended sequencing for the BIF codec crates:
+  persistent-term (simplest) -> supervisor -> process-info -> system-info
+  (largest at 50+ key variants) -> app-runtime -> net-kernel -> pg ->
+  global. The cluster / cluster-mutate inline-parsing oracles depend on
+  lifecycle-mutating fixture setup not yet in the xtask framework; those
+  trail the BIF codec oracle chunks. Each chunk: xtask
+  `gen-<crate>-oracle` subcommand + escript probe + committed TOML
+  fixture + `tests/oracle.rs`.
 
 - **Scope-doc-vs-code coherence sweep (post-audit follow-up).** The
   2026-06-03 audit round surfaced scope-doc-vs-code drift in eight

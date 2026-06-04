@@ -47,23 +47,15 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Phase-9.5 BIF-codec oracle implementation chunks (4
-  crates, sequenced).** Reframing is now honest: all 4
-  axis-4-b3 + 4 axis-4-b4 blocker crates now classify the
+- **Phase-9.5 BIF-codec oracle implementation chunks
+  (sequenced).** All 8 BIF codec crates plus erly-cluster /
+  erly-cluster-mutate inline-parsing cases now classify the
   missing oracle as deferred-with-engineering-reason under
-  ADR 0008 + ADR 0017. Each needs a dedicated chunk per the
-  prior agent's sequencing: persistent-term (simplest),
-  supervisor, process-info, system-info (largest). Each
-  chunk: xtask generator + escript probe + committed TOML
-  fixture + tests/oracle.rs. axis-4-b4 surfaced 4 more
-  blockers (erly-app-runtime, erly-net-kernel, erly-pg,
-  erly-global) needing the same reframing.
-- **Axis-4 batch 4 blocker-class entries (2 crates).**
-  erly-cluster and erly-cluster-mutate: inline reply parsing
-  not covered by any oracle; ADR 0015 (benchmark deferral)
-  cited as carve-out (category error). Reframe and queue.
-- **Axis-3 batch 4 follow-on (1 entry).** erly-cprof-blocking
-  DoD says `#[ignore]` but code uses OtpFixture self-skip.
+  ADR 0008 + ADR 0017. persistent-term shipped 2026-06
+  (pilot). Remaining: supervisor + process-info + system-info
+  (in flight as parallel oracle-build chunks), then
+  app-runtime + net-kernel + pg + global, then the
+  cluster/cluster-mutate inline-parsing entries.
 - **Periodic-audit continuation.** Axis-3 batch 6, axis-4
   batch 5, axis-2 batch 3.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
@@ -92,24 +84,34 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 batch 5 follow-on closed (2026-06, 1 commit, 6 scope
-docs).** All 5 plan-named drift/cosmetic entries resolved:
+**Multi-track wave (2026-06): persistent-term oracle pilot +
+axis-3-b5 + axis-3-b4 + axis-4-b4 reframings.** Four parallel
+threads landed.
 
-- supervisor-host-core: test count updated from 4 to 10;
-  F-0003 and F-0007 regression guards now enumerated.
-- genserver-core: added DoD bullet for
-  tests/callback_dispatch.rs (11 tests).
-- beam-format: added probe tests bullet (12 tests, ADR 0018);
-  added otp29_md5_chunks.beam to real-fixtures bullet.
-- crashdump: with-distribution.dump description corrected to
-  hand-crafted; oracle description now distinguishes
-  OTP-extracted entries from the hand-curated one.
-- elixir-quoted: added short_form_module.ex as third fixture
-  in DoD and test strategy.
-- erl-ast (Finding 6 / plan entry 5): stale roundtrip.rs
-  filename fixed to proptest_round_trip.rs; added bullets for
-  round_trip_realotp.rs (7 tests) and printer_unit.rs (96
-  tests) to test strategy.
+- **persistent-term oracle (pilot).** ADR-0008 differential
+  oracle landed for `erly-persistent-term`: xtask probe
+  drives `persistent_term:put/2` to set state, rpc:call
+  captures `term_to_binary(Reply)` hex for 10 BIF scenarios,
+  Rust test decodes via erly-etf and asserts each
+  `parse_*_reply` typed result. Pilot for the queued 9
+  remaining BIF-codec oracle chunks.
+- **Axis-3 batch 5 (6 scope docs):** supervisor-host-core
+  test count corrected (4 -> 10) with F-0003/F-0007 markers;
+  genserver-core callback_dispatch.rs documented;
+  beam-format probe.rs + otp29 fixture declared;
+  crashdump with-distribution overclaim tightened;
+  elixir-quoted third fixture added; erl-ast
+  proptest_round_trip filename + missing test files
+  corrected.
+- **Axis-3 batch 4 leftover:** erly-cprof-blocking realotp
+  framing corrected (`#[ignore]` -> `OtpFixture` self-skip).
+- **Axis-4 batch 4 (6 crates):** ADR-0016 miscitation
+  removed from erly-app-runtime / erly-net-kernel / erly-pg
+  / erly-global BIF codecs; ADR-0015 category-error removed
+  from erly-cluster / erly-cluster-mutate. All six reframed
+  to deferred-with-engineering-reason under ADR 0008 +
+  ADR 0017 with concrete write-BIF / fixture-lifecycle
+  blockers and triggers.
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
