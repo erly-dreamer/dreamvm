@@ -552,9 +552,11 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         DistMessage::DemonitorP { to, ref_, .. } => match to {
             MonitorTarget::Pid(watched) => {
-                if let Some(proc) = table.get_mut(&watched) {
+                // Strip EPMD creation before table lookup (see `strip_creation`).
+                let key = strip_creation(watched);
+                if let Some(proc) = table.get_mut(&key) {
                     proc.monitors_in.remove(&ref_);
-                    RouteOutcome::MonitorRemoved { to: watched }
+                    RouteOutcome::MonitorRemoved { to: key }
                 } else {
                     // Target already gone: nothing to remove, nothing to reply
                     // (OTP's demonitor signal to a dead pid is a no-op).
@@ -793,11 +795,20 @@ fn push_exit_signal(
 /// Push a typed signal onto the signal queue of the process identified by `to`.
 ///
 /// Returns `SignalPushed` on success, `Dropped` if the pid is not in the table.
+///
+/// `to` is normalised to `creation = 0` before the table lookup, matching the
+/// `strip_creation` rationale on the SEND / SEND_SENDER arms: DREAM's process-
+/// table key includes creation, but DREAM mints local pids with creation = 0
+/// and the inbound `to` field carries the EPMD-assigned creation. Without
+/// stripping, every cross-node Link / Exit / Monitor / Demonitor / Unlink
+/// signal silently drops on the receive side. OTP source: `erts_proc_lookup`
+/// (dist.c) ignores creation for local pids.
 fn push_signal_to(table: &mut ProcessTable, to: &ErlPid, signal: Signal) -> RouteOutcome {
-    if let Some(proc) = table.get_mut(to) {
+    let key = strip_creation(to.clone());
+    if let Some(proc) = table.get_mut(&key) {
         proc.push_signal(signal);
-        table.pending_wakeups.push(to.clone());
-        RouteOutcome::SignalPushed { to: to.clone() }
+        table.pending_wakeups.push(key.clone());
+        RouteOutcome::SignalPushed { to: key }
     } else {
         RouteOutcome::Dropped
     }
