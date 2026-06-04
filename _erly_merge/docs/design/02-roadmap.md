@@ -469,6 +469,7 @@ when the crate actually lands. Scope docs at
 | `erly-cluster-strategy`       | 6    | 5     | ready (v0.1) |
 | `erly-dist-pool-blocking`     | 6    | 5     | ready (v0.1) |
 | `erly-anchor`                 | 6    | 5     | ready (v0.1) |
+| `erly-anchor-tokio`           | 7    | 5     | ready (v0.1) |
 | `erly_companion` (Erlang lib) | --   | 5     | ready (v0.1) | (peer-side `.erl` source shipped via `erly-companion-beams`) |
 | `erly-cluster-blocking`       | 7    | 5     | ready (v0.1) |
 | `erly-cluster-fanout`         | 7    | 5     | ready (v0.1) |

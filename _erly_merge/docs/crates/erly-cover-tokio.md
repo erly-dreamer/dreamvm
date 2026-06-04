@@ -205,21 +205,19 @@ coverage mode on the peer is sufficient).
 ### Deferred (with engineering reason)
 
 - **Form-patch path.** Rewriter + recompile + hot-load; requires
-  `erly_companion` helpers and `erly-anchor` integration for cleanup.
-  *Engineering reason:* the blocking sibling implements form-patch fully;
-  the async port needs the same companion / anchor machinery threaded
-  through the tokio tier. `erly-anchor` does not yet have a tokio-native
-  implementation; anchor RPCs in the async client would require either a
-  blocking detour or a `erly-anchor-tokio` sibling. Trigger: a consumer
-  needs form-patch coverage (branch coverage, Elixir line coverage, or
-  OTP < 27) over a tokio-based dist connection.
+  `erly_companion` helpers and `erly-anchor-tokio` integration for
+  cleanup. *Engineering reason:* `erly-anchor-tokio` now ships (v0.1,
+  ready); the remaining work is wiring the form-patch rewriter, the
+  hot-load sequence, and `AsyncAnchorClient` through the tokio session.
+  Trigger: a consumer needs form-patch coverage (branch coverage, Elixir
+  line coverage, or OTP < 27) over a tokio-based dist connection.
 
 - **`ClusterCoverSession` (multi-peer fan-out).** Fleet-wide async surveys
-  via `erly-cluster-fanout`. *Engineering reason:* blocked on
-  `erly-anchor-tokio` (no tokio-native anchor = no per-peer cleanup).
-  `erly-cluster-fanout` is itself async-capable post the FleetSession
-  migration. Trigger: `erly-anchor-tokio` ships and a consumer needs
-  async cluster-wide coverage surveys.
+  via `erly-cluster-fanout`. *Engineering reason:* `erly-anchor-tokio`
+  now ships (v0.1, ready), unblocking this work. Remaining: wiring
+  `AsyncAnchorClient` into the per-peer cleanup protocol and integrating
+  with `erly-cluster-fanout`'s async fleet session. Trigger: a consumer
+  needs async cluster-wide coverage surveys.
 
 - **Anchor integration on native path.** `AnchorPolicy::RequireAnchor`
   accepted but does not install an anchor. *Engineering reason:* native

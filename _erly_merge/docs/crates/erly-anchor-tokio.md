@@ -1,6 +1,7 @@
 # erly-anchor-tokio
 
-Status: building
+Status: ready (v0.1)
+Release: v0.1
 Layer: 7 (depends on `erly-anchor` (6), `erly-rpc-tokio` (5),
 `erly-erldist-tokio` (5), `erly-rpc` (4), `erly-erldist` (4),
 `erly-symbols` (1), `erly-etf` (2), `erly-companion-beams`)
