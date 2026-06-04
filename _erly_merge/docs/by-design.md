@@ -235,10 +235,11 @@ have no source positions to propagate -- the `.appup` /
 `.relup` / `.rel` text was consumed by `file:consult/1` before
 reaching us.
 
-When `erly-erl-term` lands and the three crates gain
-`from_source_bytes`, they will gain optional source-position
-tracking via that crate; until then, no-`Anno` is honest about
-what the input shape can carry.
+`erly-erl-term` shipped (`Status: ready`). All three crates
+now offer `from_source_bytes` with optional source-position
+tracking via that crate. The no-`Anno` entries remain honest
+about what ETF-term inputs can carry -- those paths have no
+source positions to propagate.
 
 ## Same-layer DAGs are the natural shape of a foundation tier
 
@@ -917,10 +918,12 @@ crate (generic over `NodeSubstrate`, no runtime), with the
 `-blocking` / `-tokio` crates as thin bridges, so DREAM's
 cooperative scheduler drives the `-core` directly with no tokio and
 no channels. This is why the host-fleet `-core` retrofit
-(`file-host`, `code-host`, `pg-host` done) is the right shape
-rather than per-runtime host forks, and why the retrofit is
-sequenced by DREAM's actual pull (`pg-host` is the host DREAM is
-bridging *today*), not by which extraction is easiest.
+(`file-host`, `code-host`, `pg-host`, `global-host`, `genserver`,
+`io-host`, `supervisor-host` done; `erpc-host` followed via the
+ADR-0035 event-seam extension) is the right shape rather than
+per-runtime host forks, and why the retrofit was sequenced by
+DREAM's actual pull (`pg-host` was the host DREAM was bridging
+first), not by which extraction was easiest.
 
 **(2) Named monitoring on the seam is local-only; cross-node
 monitoring is dist-tier, off the seam.** A VM does all its *local*
@@ -1634,8 +1637,8 @@ so:
 - `FunctionAnyArity(_) <: FunctionAny` is **true**.
 - `FunctionAnyArity(R1) <: FunctionAnyArity(R2)` iff `R1 <: R2`.
 
-The audit that triggered the lattice variant
-(`false-positives.md`: erly-spec-lower F-0002) implicitly wanted a
+The audit finding that triggered the lattice variant
+(an axis-1 audit finding: erly-spec-lower F-0002) implicitly wanted a
 looser "OTP-spec-author intent" semantic: any concrete-arity function
 whose return type matches `R` should fit `fun((...) -> R)`. That is
 NOT the rule the lattice implements, because Castagna semantics are
