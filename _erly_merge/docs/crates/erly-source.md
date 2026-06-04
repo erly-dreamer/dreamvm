@@ -188,9 +188,11 @@ pub type SyntaxElement = rowan::SyntaxElement<RowanLanguage>;
 ```
 
 `RowanLanguage` is a unit-struct implementing `rowan::Language`
-with `Kind = SyntaxKind`. Re-exported from `rowan` is
-`GreenNode`, `Direction`, `WalkEvent`, etc. so consumers do not
-need to depend on `rowan` directly.
+with `Kind = SyntaxKind`. Re-exported from `rowan` are
+`GreenNode`, `Direction`, `NodeOrToken`, `WalkEvent`, etc. so
+consumers do not need to depend on `rowan` directly.
+`NodeOrToken` is the sum type used for pattern-matching on tree
+walk results.
 
 ### Error handling
 
@@ -257,7 +259,7 @@ the crate does not arm).
 - `parse` and `parse_with_options` functions.
 - `RowanLanguage` `rowan::Language` impl + re-exported rowan
   types (`SyntaxNode`, `SyntaxToken`, `SyntaxElement`,
-  `GreenNode`).
+  `GreenNode`, `NodeOrToken`, `Direction`, `WalkEvent`).
 - Real-fixture corpus: at minimum 3 small source files per
   language (9 total) under
   `crates/erly-source/tests/fixtures/`, each accompanied by a
