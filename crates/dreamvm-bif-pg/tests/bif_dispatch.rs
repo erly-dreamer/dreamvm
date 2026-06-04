@@ -76,12 +76,10 @@ fn fresh_atom_table() -> AtomTable {
 
 /// Build a `PgScope<MockAsyncAdapter>` pre-loaded with canned RPC `replies`.
 ///
-/// Uses a multi-threaded tokio runtime so `Handle::block_on` can be called
-/// from the test thread (which is not a tokio worker thread).
+/// Uses a multi-threaded tokio runtime so `trap_io`'s `block_on` fallback
+/// (the off-slot / no-`current_pid` path) can be called from the test thread.
 /// `PgClient::with_adapter` calls `tokio::spawn` internally, so the client
-/// must be constructed while a runtime context is entered. We enter the
-/// runtime handle, build the client, then drop the guard -- `block_on` is
-/// called later from the test thread, outside the entered context.
+/// must be constructed while a runtime context is entered.
 fn build_test_scope(replies: Vec<EtfTerm>) -> (PgScope<MockAsyncAdapter>, tokio::runtime::Runtime) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -94,7 +92,7 @@ fn build_test_scope(replies: Vec<EtfTerm>) -> (PgScope<MockAsyncAdapter>, tokio:
         let _guard = handle.enter();
         let (adapter, _sent) = MockAsyncAdapter::new(replies);
         let client = PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
-        PgScope::with_adapter(client, handle)
+        PgScope::with_adapter(client)
     };
     (scope, rt)
 }
@@ -455,15 +453,21 @@ fn pg_bif_error_unsupported_shape_maps_to_badarg() {
 /// list produced by the mock adapter.
 ///
 /// This test exercises the full dispatch path:
-/// `lookup` -> `dispatch` -> `bif_which_groups` -> `PgScope::block_on` ->
-/// `which_groups` (mock adapter) -> `etf_groups_to_dream_list`.
+/// `lookup` -> `dispatch` -> `bif_which_groups` -> `trap_io` (off-slot
+/// block_on fallback) -> `which_groups` (mock adapter) ->
+/// `etf_groups_to_dream_list`.
+///
+/// `trap_io` falls back to synchronous `block_on` when no `current_pid` is
+/// set (the off-slot / unit-test path). The runtime handle must be "current"
+/// on the test thread so `Handle::try_current()` inside `trap_io` succeeds;
+/// `rt.handle().enter()` installs it without blocking the thread.
 ///
 /// The mock adapter returns `[workers, managers]` as the pg:which_groups reply.
 /// The DREAM result must be a proper list of two atom terms.
 #[test]
 fn pg_bif_dispatch_which_groups_returns_group_list() {
     let reply = proper_etf_list(vec![etf_atom("workers"), etf_atom("managers")]);
-    let (scope, _rt) = build_test_scope(vec![reply]);
+    let (scope, rt) = build_test_scope(vec![reply]);
     let atom_table = Arc::new(fresh_atom_table());
     let dispatch = PgBifDispatch::new(Arc::new(scope), atom_table);
 
@@ -471,6 +475,9 @@ fn pg_bif_dispatch_which_groups_returns_group_list() {
         .lookup("pg", "which_groups", 1)
         .expect("which_groups/1 must be registered");
 
+    // Enter the runtime handle so trap_io's Handle::try_current() succeeds.
+    // The off-slot fallback (no current_pid) then runs block_on synchronously.
+    let _guard = rt.handle().enter();
     let result = dispatch
         .dispatch(id, &[atom_term("pg")])
         .expect("dispatch must succeed");

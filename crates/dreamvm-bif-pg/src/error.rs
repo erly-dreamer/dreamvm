@@ -186,6 +186,13 @@ fn pg_error_exception(msg: &str) -> Exception {
 /// `{badrpc, {'EXIT', {badarg, Stacktrace}}}` (`rpc.erl` execute_call/3).
 /// The `reason` term passed here is the contents after `badrpc`, i.e.
 /// `{'EXIT', {badarg, _}}`.
+///
+/// Exposed as `pub` so `dispatch.rs` can reuse it when encoding client errors
+/// as plain terms for the K1 trap result.
+pub fn rpc_exit_reason_is_badarg_pub(reason: &erly_etf::Term) -> bool {
+    rpc_exit_reason_is_badarg(reason)
+}
+
 fn rpc_exit_reason_is_badarg(reason: &erly_etf::Term) -> bool {
     use erly_etf::Term as EtfTerm;
 

@@ -14,12 +14,9 @@
 //! ## Why the `Arc<Mutex<PgClient>>` wrapper
 //!
 //! `PgClient` takes `&self` on queries but the BIF dispatch layer needs to
-//! share one connection across multiple calls (BIF dispatch is not async-aware
-//! at v0.4). The `Mutex` serializes queries on the single underlying connection;
-//! the `Arc` lets `PgBifDispatch` hand out cloneable scope references.
-//!
-//! At v0.5, when the scheduler runs inside a full tokio executor, this becomes
-//! a pool via `erly-pg-tokio`'s connection-pool extension point.
+//! share one connection across multiple calls. The `Mutex` serializes queries
+//! on the single underlying connection; the `Arc` lets `PgBifDispatch` hand
+//! out cloneable scope references.
 //!
 //! ## Generic over the adapter
 //!
@@ -27,6 +24,17 @@
 //! 'static`. Production code instantiates
 //! `PgScope<erly_erldist_tokio::DistConnection>`; tests substitute a
 //! `MockAsyncAdapter`. Both share the same query paths and dispatch code.
+//!
+//! ## Send + 'static bound (Q3 verification)
+//!
+//! `PgScope<A: AsyncAdapter + Send + 'static>: Send + 'static`. The chain:
+//! - `Arc<Mutex<PgClient<A>>>`: `Arc` is `Send + Sync` when `Mutex<T>: Send +
+//!   Sync`, which holds when `T: Send`; `PgClient<A> = (AsyncClient<A,
+//!   PgClientError>, PeerInfo)` is `Send` because `AsyncClient` wraps
+//!   `mpsc::Sender` and `JoinHandle` (both `Send`) and `PhantomData<fn() ->
+//!   (A, E)>` (variance-safe); `PeerInfo: Send`.
+//! - `erly_erldist_tokio::DistConnection: Send` (documented in its own module:
+//!   "all fields are `Send`").
 //!
 //! ## v0.4 scope
 //!
@@ -43,15 +51,12 @@ use erly_erldist_tokio::AsyncAdapter;
 use erly_etf::Term as EtfTerm;
 use erly_pg_tokio::{PgClient, PgClientError};
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
-use tokio::runtime::Handle;
 use tokio::sync::Mutex;
-
-use crate::error::PgBifError;
 
 /// A shared, async-capable pg client scoped to one remote C BEAM pg host.
 ///
 /// Clone cheaply (inner `Arc`); all clones share the same underlying
-/// `PgClient` connection and the same tokio runtime handle.
+/// `PgClient` connection.
 ///
 /// Generic over `A: AsyncAdapter` so tests can substitute
 /// `MockAsyncAdapter` without a live C BEAM peer. Production code uses
@@ -59,37 +64,29 @@ use crate::error::PgBifError;
 #[derive(Clone)]
 pub struct PgScope<A: AsyncAdapter + Send + 'static> {
     inner: Arc<Mutex<PgClient<A>>>,
-    handle: Handle,
 }
 
 /// Production alias: `PgScope` backed by the real tokio distribution connection.
 pub type PgScopeProd = PgScope<erly_erldist_tokio::DistConnection>;
 
 impl PgScope<erly_erldist_tokio::DistConnection> {
-    /// Wrap an already-connected `PgClient` and a tokio runtime handle.
-    ///
-    /// `handle` must be a live handle to the runtime that owns the
-    /// underlying `DistConnection`'s I/O tasks. Pass
-    /// `tokio::runtime::Handle::current()` from within async context, or
-    /// store the handle at runtime startup and pass it in here.
-    pub fn new(client: PgClient<erly_erldist_tokio::DistConnection>, handle: Handle) -> Self {
+    /// Wrap an already-connected `PgClient`.
+    pub fn new(client: PgClient<erly_erldist_tokio::DistConnection>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(client)),
-            handle,
         }
     }
 }
 
 impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
-    /// Wrap a `PgClient<A>` and a tokio runtime handle.
+    /// Wrap a `PgClient<A>`.
     ///
     /// Used by tests to drive the scope through a `MockAsyncAdapter`.
     /// Production code should use [`PgScope::new`].
     #[doc(hidden)]
-    pub fn with_adapter(client: PgClient<A>, handle: Handle) -> Self {
+    pub fn with_adapter(client: PgClient<A>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(client)),
-            handle,
         }
     }
 
@@ -131,23 +128,5 @@ impl<A: AsyncAdapter + Send + 'static> PgScope<A> {
     ) -> Result<Vec<ErlPid>, PgClientError> {
         let guard = self.inner.lock().await;
         guard.get_local_members(scope, group).await
-    }
-
-    /// Synchronous bridge: run an async future to completion on the stored
-    /// tokio runtime handle.
-    ///
-    /// Used by `PgBifDispatch::dispatch` to bridge the synchronous BIF
-    /// dispatch interface to the async pg client. Must NOT be called from
-    /// within an async context (panics via `block_on` contract).
-    pub fn block_on<F, T>(&self, future: F) -> T
-    where
-        F: std::future::Future<Output = T>,
-    {
-        self.handle.block_on(future)
-    }
-
-    /// Map a `PgClientError` to `PgBifError`.
-    pub fn client_err(e: PgClientError) -> PgBifError {
-        PgBifError::Client(e)
     }
 }

@@ -920,6 +920,7 @@ name = "dreamvm-bif-pg"
 version = "0.4.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-inet",
  "dreamvm-distribution",
  "dreamvm-error",
  "dreamvm-host-runtime",
