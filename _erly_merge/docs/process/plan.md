@@ -57,7 +57,7 @@ Items in `backlog.md`, in priority order:
   app-runtime + net-kernel + pg + global, then the
   cluster/cluster-mutate inline-parsing entries.
 - **Periodic-audit continuation.** Axis-3 batch 7 (next
-  periodic-audit slice), axis-4 batch 5, axis-2 batch 3.
+  periodic-audit slice). Axis-4-b5 and axis-2-b3 closed.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
   Needed before cover-tokio's form-patch + ClusterCoverSession
   deferrals can close.
@@ -84,27 +84,17 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 batch 6 drift-fix wave (2026-06): 7 drift + 1 cosmetic,
-7 scope docs.** All 8 findings from the test-discipline-axis-3-
-batch-6-2026-06 audit closed.
-
-- **erly-epmd:** Removed overclaiming oracle scenario ("non-empty
-  extra echoed in PORT2_RESP") from the test strategy; the deferred
-  section already accurately described its status.
-- **erly-epmd-blocking:** Corrected DoD and test strategy from
-  `#[ignore]` mechanics to the actual inline `epmd_available()`
-  self-skip; fixed the `cargo test` invocation (no `--ignored`).
-- **erly-dialect (cosmetic):** "Five" -> "Six" integration test files.
-- **erly-symbols:** Added per-file bullets for 5 external test files
-  (105 tests) and 46 inline tests across 5 source files.
-- **erly-childspec:** Added inline unit test bullet for 6 Shutdown
-  boundary-condition tests in src/extract.rs.
-- **erly-app-resource:** Updated fixture count (Five -> Eight);
-  added full_properties.app.src to DoD fixture table.
-- **erly-boot-script:** Added probe.rs (22 tests) to both DoD and
-  test strategy.
-- **erly-source:** Added error_snippet.rs (3 tests) and
-  incremental.rs (1 test) to test strategy.
+**BIF-codec oracle + multi-audit-wave close (2026-06).** All 8
+BIF-codec oracles landed (persistent-term, supervisor, process-info,
+system-info, app-runtime, net-kernel, pg, global). Four audit waves
+closed: axis-2-b3 (12 findings: by-design.md, 03-axes-of-growth.md,
+04-analysis-substrate.md, 08-cluster-member-walkthrough.md,
+glossary.md, scope-and-completeness.md), axis-4-b5 (1 DRIFT finding:
+erly-project.md ADR 0010 miscitation), axis-3-b6 (8 findings: scope
+docs for epmd, epmd-blocking, dialect, symbols, childspec,
+app-resource, boot-script, source), plus the axis-4-b4 blocker
+reframe wave (app-runtime, net-kernel, pg, global, cluster,
+cluster-mutate oracle posture). Total: 21 findings across 4 waves.
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
