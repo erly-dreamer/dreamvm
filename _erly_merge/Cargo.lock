@@ -1253,6 +1253,7 @@ dependencies = [
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-etf",
+ "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",
  "md-5",

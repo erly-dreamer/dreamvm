@@ -29,5 +29,6 @@ nix = { workspace = true }
 [dev-dependencies]
 erly-rpc = { path = "../erly-rpc" }
 erly-etf = { path = "../erly-etf" }
+erly-otp-harness = { path = "../erly-otp-harness" }
 # rcgen for in-memory cert generation in unit tests.
 rcgen = "0.13"
