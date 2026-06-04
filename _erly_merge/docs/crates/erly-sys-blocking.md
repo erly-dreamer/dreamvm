@@ -203,7 +203,8 @@ per ADR 0015).
   well-behaved gen_server would return `Events(_)` per sys.erl
   line 1042); `statistics(code_server, Get)` returns either
   `NoStatistics` or `Stats(_)` depending on whether stats are
-  on. Per ADR 0016, no separate oracle file.
+  on. Per ADR 0016 (adapter-crate oracle carve-out), no separate
+  oracle file; the wire-format oracle lives in `erly-sys` and `erly-etf`.
 
 ## Runtime stance
 

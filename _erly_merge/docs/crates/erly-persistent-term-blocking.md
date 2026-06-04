@@ -182,7 +182,9 @@ loop (this crate) -- is microseconds. Benchmarks not earned
   peer with no pre-populated persistent terms. Assertions: `info()` returns
   count >= 0 and memory > 0; `get_all()` returns a Vec; `get_with_default`
   for an absent key returns the default; `get/1` for an absent key returns
-  `None`. Per ADR 0016, no separate oracle file.
+  `None`. Per ADR 0016 (adapter-crate oracle carve-out), no separate
+  oracle file; the wire-format oracle lives in `erly-persistent-term`
+  and `erly-etf`.
 
 ## Runtime stance
 

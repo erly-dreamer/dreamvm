@@ -190,7 +190,8 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
   - `get_net_ticktime()` returns `Seconds(n)` with `n > 0`.
   - `allowed()` returns `Open` or `Restricted` (not `Ignored`,
     since distribution is running on the fixture node).
-  Per ADR 0016, no separate oracle file.
+  Per ADR 0016 (adapter-crate oracle carve-out), no separate oracle
+  file; the wire-format oracle lives in `erly-net-kernel` and `erly-etf`.
 
 ## Runtime stance
 

@@ -208,7 +208,7 @@ access across tasks does not require `Mutex`.
   already validated by the blocking sibling's realotp test against OTP;
   duplicating a network test that would exercise identical wire logic is
   engineering cost without differential value. Per ADR 0016 (adapter-crate
-  oracle carve-out), a view crate inherits its codec's oracle discipline.
+  oracle carve-out), an adapter crate inherits its codec's oracle discipline.
 - **Re-exporting codec surface.** `lib.rs` re-exports the sans-io codec's
   public functions and types so tokio consumers do not need a separate
   `erly-persistent-term` dep. Per ADR 0017's API-stability commitment and

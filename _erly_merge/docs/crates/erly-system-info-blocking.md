@@ -168,8 +168,9 @@ trigger per ADR 0015.
   `erly-system-info::tests::decoding` (re-homed post-ADR-0017).
 - **Real-OTP integration** (`tests/realotp.rs`):
   end-to-end against an ephemeral `erl` node from
-  `erly-otp-harness::OtpFixture`. Per ADR 0016, no codec
-  oracle.
+  `erly-otp-harness::OtpFixture`. Per ADR 0016 (adapter-crate
+  oracle carve-out), no codec oracle; the wire-format oracle
+  lives in `erly-system-info` and `erly-etf`.
 
 ## Runtime stance
 
