@@ -215,38 +215,6 @@ re-surfaces these five variants and adds the five blocking-only variants
 
 ### Deferred (with engineering reason)
 
-- **Differential oracle against OTP (ADR 0008 + ADR 0017).**
-  ADR 0017 mandates that the sans-io codec crate owns the
-  committed ADR-0008 differential oracle for its BIF family;
-  ADR 0016 (adapter-crate carve-out) applies only to the
-  `-blocking` sibling, not to this codec crate. ADR 0017
-  explicitly lists `erly-system-info` as one of the three
-  retroactive-split crates whose oracle file was expected to
-  be retained during the split. The oracle would be generated
-  by `cargo xtask gen-system-info-oracle` and committed under
-  `crates/erly-system-info/tests/fixtures/
-  system_info_oracle.toml`.
-  *Engineering reason:* `system_info/1` alone covers 50+
-  `SystemInfoKey` variants, each with an independently typed
-  `SystemInfoValue` shape; the oracle corpus would need a
-  probe entry per key to catch per-key decode divergence.
-  `statistics/1` adds 19 `StatisticsKey` variants; `memory/0`
-  adds a 9-field proplist; `nodes/0,1,2` adds per-node info
-  and filter shapes; `system_flag/2` adds mutating-flag
-  variants whose probe requires side-effecting calls on the
-  OTP node. Several `system_info` keys have OTP-version-
-  dependent value shapes (e.g. `scheduler_wall_time` gaining
-  new fields, `system_version` changing format). A correct
-  oracle probe for this crate is the largest oracle corpus in
-  the BIF family and is a dedicated xtask generator buildout.
-  The current hand-built unit tests in `tests/decoding.rs`
-  plus the real-OTP integration test in
-  `erly-system-info-blocking::tests::realotp` cover the gap
-  in the interim.
-  *Trigger:* when a consumer surfaces a wire-shape divergence
-  that the hand-built unit tests could not catch, or when the
-  xtask oracle-generator framework is extended to cover this
-  BIF family.
 - **Typed reply decoder for `AllocatorInfo`, `AllocatorSizes`,
   and `CpuTopologyVariant`.** The keys are in-scope and
   encode correctly; the reply term is passed through as
@@ -278,11 +246,15 @@ re-surfaces these five variants and adds the five blocking-only variants
 - Encoder unit tests cover every public method
   (`tests/encoding.rs`).
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`.
-- Differential oracle (ADR 0008 + ADR 0017): deferred with
-  engineering reason; see the *Deferred* section. The
-  blocking-side `realotp` integration test covers the gap
-  in the interim; the `-blocking` crate inherits per
-  ADR 0016.
+- Differential oracle (ADR 0008 + ADR 0017): committed under
+  `crates/erly-system-info/tests/fixtures/system_info_oracle.toml`
+  (21 scenarios; regenerate with `cargo xtask gen-system-info-oracle`).
+  Covers all distinct decoder branches: String, UnsignedInteger,
+  Integer, Boolean, EmuFlavor, BuildKind, LogicalProcessors,
+  TimeOffset, TimeWarpMode, HeapSizes, OpaqueTerm, MultiScheduling,
+  DynamicTrace (system_info/1); Integer, Pair, GarbageCollection,
+  Io, IntegerList (statistics/1); MemorySnapshot (memory/0);
+  single u64 (memory/1); and list shape (nodes/0).
 - All five workspace gates green.
 
 ## Trust model
@@ -309,8 +281,11 @@ bytes of a real OTP reply.
 - **Real-OTP integration** lives in the blocking crate.
   The `-blocking` crate inherits oracle discipline from this
   crate per ADR 0016 (adapter-crate carve-out).
-- **Differential oracle (deferred).** See the *Deferred*
-  section below.
+- **Differential oracle.** Committed under
+  `crates/erly-system-info/tests/fixtures/system_info_oracle.toml`
+  (21 scenarios covering all distinct decoder branches).
+  Regenerate with `cargo xtask gen-system-info-oracle`.
+  See ADR 0008.
 
 ## Runtime stance
 

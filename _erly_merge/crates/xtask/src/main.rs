@@ -110,6 +110,22 @@
 //!                              extracts the absform list, then computes a
 //!                              spec-focused fingerprint. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-system-info-oracle     Regenerate the erly-system-info BIF-decoder oracle
+//!                              by driving `oracles/system-info/probe.erl`: starts
+//!                              one real OTP peer node, invokes each curated BIF
+//!                              (system_info/1, statistics/1, memory/0,1, nodes/0)
+//!                              via rpc:call, and captures the raw reply as
+//!                              `term_to_binary` hex. 21 scenarios covering all
+//!                              distinct decoder branches (String, UnsignedInteger,
+//!                              Integer, Boolean, EmuFlavor, BuildKind,
+//!                              LogicalProcessors, TimeOffset, TimeWarpMode,
+//!                              HeapSizes, OpaqueTerm, MultiScheduling,
+//!                              DynamicTrace, statistics Integer/Pair/GarbageCollection/
+//!                              Io/IntegerList, memory/0 MemorySnapshot, memory/1
+//!                              u64, nodes/0 empty list). Runs under the mise-pinned
+//!                              OTP. Writes `system_info_oracle.toml` under
+//!                              `crates/erly-system-info/tests/fixtures/`. Requires
+//!                              `mise` and a reachable `epmd`. See ADR 0008.
 //!   gen-types-stdlib           Generate the erly-types-stdlib signature corpus:
 //!                              drive the spec-lowering pipeline over the pinned
 //!                              OTP stdlib/kernel/erlang module set and emit
@@ -476,6 +492,7 @@ fn main() {
         Some("gen-erldist-oracle") => exit_on_err(oracle::gen_erldist_oracle()),
         Some("gen-rpc-oracle") => exit_on_err(oracle::gen_rpc_oracle()),
         Some("gen-spec-oracle") => exit_on_err(oracle::gen_spec_oracle()),
+        Some("gen-system-info-oracle") => exit_on_err(oracle::gen_system_info_oracle()),
         Some("gen-types-stdlib") => exit_on_err(oracle::gen_types_stdlib()),
         Some("check-types-stdlib") => exit_on_err(oracle::check_types_stdlib()),
         Some("check-types-stdlib-coverage") => exit_on_err(oracle::check_types_stdlib_coverage()),
@@ -555,6 +572,7 @@ fn usage() {
          gen-companion-beams, \
          check-companion-beams, test-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
+         gen-system-info-oracle, \
          gen-types-stdlib, check-types-stdlib, check-types-stdlib-coverage, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-boot-script-fixtures, \

@@ -1,0 +1,156 @@
+# inputs.toml -- curated oracle scenarios for erly-system-info.
+#
+# Goal: one scenario per distinct decode branch in parse_system_info_reply
+# (plus statistics/1, memory/0,1, and nodes/0).  Not exhaustive over the
+# 50+ SystemInfoKey variants; the erly-system-info-blocking realotp test
+# provides key-level coverage; this oracle pins the decoder-branch
+# correctness against real OTP wire bytes.
+#
+# Branches covered:
+#   system_info -> String          (otp_release)
+#   system_info -> UnsignedInteger (schedulers)
+#   system_info -> Integer/signed  (creation)
+#   system_info -> Boolean         (smp_support)
+#   system_info -> EmuFlavor       (emu_flavor)
+#   system_info -> BuildKind       (build_type)
+#   system_info -> LogicalProcessors (logical_processors, integer path)
+#   system_info -> TimeOffset      (time_offset)
+#   system_info -> TimeWarpMode    (time_warp_mode)
+#   system_info -> HeapSizes       (heap_sizes)
+#   system_info -> OpaqueTerm      (heap_type)
+#   system_info -> MultiScheduling (multi_scheduling)
+#   system_info -> DynamicTrace    (dynamic_trace)
+#   statistics  -> Integer         (run_queue)
+#   statistics  -> Pair            (reductions)
+#   statistics  -> GarbageCollection (garbage_collection)
+#   statistics  -> Io              (io)
+#   statistics  -> IntegerList     (run_queue_lengths)
+#   memory/0    -> MemorySnapshot  (proplist)
+#   memory/1    -> u64             (total)
+#   nodes/0     -> Vec<NodeName>   (empty list on isolated node)
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   bif          -- system_info | statistics | memory | memory_one | nodes
+#   call_arg     -- atom arg for the BIF, or "-" for no-arg BIFs
+
+# ---------------------------------------------------------------------------
+# system_info branches
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "system_info string: otp_release"
+bif         = "system_info"
+call_arg    = "otp_release"
+
+[[input]]
+description = "system_info unsigned_integer: schedulers"
+bif         = "system_info"
+call_arg    = "schedulers"
+
+[[input]]
+description = "system_info signed_integer: creation"
+bif         = "system_info"
+call_arg    = "creation"
+
+[[input]]
+description = "system_info boolean: smp_support"
+bif         = "system_info"
+call_arg    = "smp_support"
+
+[[input]]
+description = "system_info emu_flavor"
+bif         = "system_info"
+call_arg    = "emu_flavor"
+
+[[input]]
+description = "system_info build_type"
+bif         = "system_info"
+call_arg    = "build_type"
+
+[[input]]
+description = "system_info logical_processors"
+bif         = "system_info"
+call_arg    = "logical_processors"
+
+[[input]]
+description = "system_info time_offset"
+bif         = "system_info"
+call_arg    = "time_offset"
+
+[[input]]
+description = "system_info time_warp_mode"
+bif         = "system_info"
+call_arg    = "time_warp_mode"
+
+[[input]]
+description = "system_info heap_sizes"
+bif         = "system_info"
+call_arg    = "heap_sizes"
+
+[[input]]
+description = "system_info opaque_term: heap_type"
+bif         = "system_info"
+call_arg    = "heap_type"
+
+[[input]]
+description = "system_info multi_scheduling"
+bif         = "system_info"
+call_arg    = "multi_scheduling"
+
+[[input]]
+description = "system_info dynamic_trace"
+bif         = "system_info"
+call_arg    = "dynamic_trace"
+
+# ---------------------------------------------------------------------------
+# statistics branches
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "statistics integer: run_queue"
+bif         = "statistics"
+call_arg    = "run_queue"
+
+[[input]]
+description = "statistics pair: reductions"
+bif         = "statistics"
+call_arg    = "reductions"
+
+[[input]]
+description = "statistics garbage_collection"
+bif         = "statistics"
+call_arg    = "garbage_collection"
+
+[[input]]
+description = "statistics io"
+bif         = "statistics"
+call_arg    = "io"
+
+[[input]]
+description = "statistics integer_list: run_queue_lengths"
+bif         = "statistics"
+call_arg    = "run_queue_lengths"
+
+# ---------------------------------------------------------------------------
+# memory branches
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "memory/0 proplist"
+bif         = "memory"
+call_arg    = "-"
+
+[[input]]
+description = "memory/1 total"
+bif         = "memory_one"
+call_arg    = "total"
+
+# ---------------------------------------------------------------------------
+# nodes/0
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "nodes/0 list shape"
+bif         = "nodes"
+call_arg    = "-"

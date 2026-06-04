@@ -1,0 +1,149 @@
+# system_info_oracle.toml -- committed differential oracle for
+# erly-system-info's BIF decoders (system_info/1, statistics/1,
+# memory/0,1, nodes/0).
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-system-info-oracle
+#
+# OTP (mise-pinned canonical): 29.0.1
+# Probe:   crates/xtask/oracles/system-info/probe.erl
+# Inputs:  crates/xtask/oracles/system-info/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description -- scenario label
+#   bif         -- system_info | statistics | memory | memory_one | nodes
+#   call_arg    -- atom arg or '-' for no-arg BIFs
+#   reply_hex   -- term_to_binary hex of the raw rpc:call reply
+#
+# The Rust oracle test asserts the SHAPE of the decoded value
+# (variant discriminant), not run-specific runtime integers.
+# Deterministic keys (otp_release) are asserted byte-exact;
+# bounds-only assertions apply to environment-specific values
+# (scheduler counts, memory bytes, timestamps).
+
+[[entry]]
+description = "system_info string: otp_release"
+bif = "system_info"
+call_arg = "otp_release"
+reply_hex = "836b00023239"
+
+[[entry]]
+description = "system_info unsigned_integer: schedulers"
+bif = "system_info"
+call_arg = "schedulers"
+reply_hex = "836120"
+
+[[entry]]
+description = "system_info signed_integer: creation"
+bif = "system_info"
+call_arg = "creation"
+reply_hex = "83626a21e0e1"
+
+[[entry]]
+description = "system_info boolean: smp_support"
+bif = "system_info"
+call_arg = "smp_support"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "system_info emu_flavor"
+bif = "system_info"
+call_arg = "emu_flavor"
+reply_hex = "8377036a6974"
+
+[[entry]]
+description = "system_info build_type"
+bif = "system_info"
+call_arg = "build_type"
+reply_hex = "8377036f7074"
+
+[[entry]]
+description = "system_info logical_processors"
+bif = "system_info"
+call_arg = "logical_processors"
+reply_hex = "836120"
+
+[[entry]]
+description = "system_info time_offset"
+bif = "system_info"
+call_arg = "time_offset"
+reply_hex = "837708766f6c6174696c65"
+
+[[entry]]
+description = "system_info time_warp_mode"
+bif = "system_info"
+call_arg = "time_warp_mode"
+reply_hex = "83770f6d756c74695f74696d655f77617270"
+
+[[entry]]
+description = "system_info heap_sizes"
+bif = "system_info"
+call_arg = "heap_sizes"
+reply_hex = "836c00000089610c61266133615a618e61e96200000178620000026262000003db620000063e6200000a1a62000010596200001a746200002ace62000045436200007012620000b5566200012569620001dac0620003002a620004daeb620007db1662000cb60262000f40cf6200124dc5620015f6ec62001a5b8162001fa101620025f46762002d8bae620036a79d62004195ef62004eb3eb62005e71806200715500620087ff996200a332b76200c3d6756200eb015962011a019e620152685762019616ce6201e74e90620248c4ac6202bdb8ce62034a10f76203f27ac26204bc934f6205af172b6206d21bcd62082f548f6209d26578620bc94690620e24bb136210f8e07d62145dda2f6218709f6b621d53f2806223318966622a3b71ad6232adbb9c623cd07abb6248fa2ce06257929c406269165519627e1acc846e0400d15b53976e0400fa3a97b56e04002cade8d96e05009b9c7d05016e050020efc939016e0500c0eb8b78016e0500e61adbc3016e050047203a1e026e0500bb26ac8a026e0500e094ce0c036e0500d9e5f7a8036e05006aad5c64046e05004c033c45056e0500c1d01453066e05004ec7e596076e05005d227a1b096e0500d6c2c5ed0a6e05009ab6531d0d6e05001fdbcabc0f6e0500f2068de2126e0500550876a9166e0500ccd6c0311b6e05005b9b1aa2206e05006dbaec28276e0500b6dfe8fd2e6e0500a73fe463386e0500fbe511ab436e0500fa13af33516e05005f7e3871616e0500d8ca43ee746e05009c261e518c6e050088615761a86e050070db680eca6e05005307b177f26e060063a207f622016e0600765c3c275d016e06008d08e2fba2016e0600420adcc7f6016e0600823f3b565b026e0600cfe51301d4026e060092e017ce64036e0600e273e99012046e0600dc574b14e3046e0600a19c8d4bdd056e06005a22dd8d09076e0600d2c26fdd71086e06006283ec3c220a6e0600a89de815290c6e060063f0e3b3970e6e0600aa53ded782116e06003231716903156e06006fa1544b37196e0600858e655a421e6e06006c11ad9f4f246e06004e7b9cbf922b6e06002ac7bbb249346e0600ffee7ad6be3e6e060065b8c6674b4b6e06007910887c5a5a6e0600c41370956c6c6e06001e7e86e61b826e06008aca077b219c6e0600d8bf6f605bbb6e060036e6520dd4e06e070074473043cb0d016e070024bc06b7c043016e070091aea1db8084016e0700ae04c23a34d2016e07009d051ce0712f026e070089d35473559f026e0700d7fd98bd9925036a"
+
+[[entry]]
+description = "system_info opaque_term: heap_type"
+bif = "system_info"
+call_arg = "heap_type"
+reply_hex = "83770770726976617465"
+
+[[entry]]
+description = "system_info multi_scheduling"
+bif = "system_info"
+call_arg = "multi_scheduling"
+reply_hex = "837707656e61626c6564"
+
+[[entry]]
+description = "system_info dynamic_trace"
+bif = "system_info"
+call_arg = "dynamic_trace"
+reply_hex = "8377046e6f6e65"
+
+[[entry]]
+description = "statistics integer: run_queue"
+bif = "statistics"
+call_arg = "run_queue"
+reply_hex = "836100"
+
+[[entry]]
+description = "statistics pair: reductions"
+bif = "statistics"
+call_arg = "reductions"
+reply_hex = "8368026200032ec4620000082e"
+
+[[entry]]
+description = "statistics garbage_collection"
+bif = "statistics"
+call_arg = "garbage_collection"
+reply_hex = "836803620000015a6200063fc86100"
+
+[[entry]]
+description = "statistics io"
+bif = "statistics"
+call_arg = "io"
+reply_hex = "83680268027705696e7075746200000bfb680277066f7574707574620000117f"
+
+[[entry]]
+description = "statistics integer_list: run_queue_lengths"
+bif = "statistics"
+call_arg = "run_queue_lengths"
+reply_hex = "836b0021000000000000000000000000000000000000000000000000000000000000000000"
+
+[[entry]]
+description = "memory/0 proplist"
+bif = "memory"
+call_arg = "-"
+reply_hex = "836c0000000968027705746f74616c6202fa79e86802770970726f6365737365736200d76d986802770e70726f6365737365735f757365646200d702b86802770673797374656d6202230c506802770461746f6d620004704c6802770961746f6d5f75736564620004704c6802770662696e6172796200004bc068027704636f64656200591237680277036574736200086c106a"
+
+[[entry]]
+description = "memory/1 total"
+bif = "memory_one"
+call_arg = "total"
+reply_hex = "836202fa60c8"
+
+[[entry]]
+description = "nodes/0 list shape"
+bif = "nodes"
+call_arg = "-"
+reply_hex = "836c00000001771873695f6f7261636c655f6374726c403132372e302e302e316a"
