@@ -47,23 +47,34 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Axis-1 sweep continuation (~26 crates remain unaudited).**
-  Twelve batches of 12 done; ~26 still unaudited.
-- **Batch 12 follow-on drifts (2 blockers + 7 drifts).** Two
-  blockers in `erly-dist-pool-types`: `FanOutResult<R>` scope-
-  doc signature missing the `E` parameter; `PoolConfig` doc
-  declares `poll_slice` + `connect_timeout` but code has
-  `tick_interval` with no `connect_timeout`. Plus `ConnectError`
-  scope doc says newtype struct but code is single-variant
-  enum. Other drifts: erly-edoc missing `probe()` per ADR 0018;
-  erly-eprof-tokio constants undocumented; erly-file-blocking
-  `DEFAULT_MAX_BYTES` not re-exported at crate root; erly-
-  cluster-tokio surface block undercounts 6 methods (now
-  resolved by the readiness walk).
+- **Axis-1 sweep -- CLOSED.** Batches 1-14 collectively cover
+  all 149 scope docs. The two most recurrent patterns: (a)
+  ADR-0024 `with_adapter` constructor absent from scope docs;
+  (b) local `TermDescription` copies in API blocks where code
+  uses the canonical `erly-etf` re-export.
+- **Batches 13 + 14 follow-on drifts (~14 entries).** Recurring
+  patterns: `with_adapter` undocumented in cover-tokio +
+  pg-blocking + others; system-info exhaustive-match types
+  (DynamicTrace etc.) missing from doc; node-substrate cross-
+  crate exports (try_decode_system_message etc.) undeclared;
+  msacc Public API block undercounts (4 variants in code, 2 in
+  doc); port-info `Option<Option<u64>>` internal contradiction.
+- **`erly-otp-harness` TLS-inbound footguns (2 entries
+  surfaced by the realotp_tls_inbound chunk).**
+  - `OtpFixture::start` with `.with_tls()` silently skips:
+    `wait_for_applications` uses plaintext dist; TLS-only OTP
+    rejects it -> timeout -> None. Fix: either make
+    wait_for_applications TLS-aware OR provide a separate
+    `with_tls_strict()` mode that defers the readiness probe
+    to the consumer.
+  - `render_ssl_dist_conf` puts `fail_if_no_peer_cert` in BOTH
+    the `{client,...}` and `{server,...}` sections when
+    `verify_peer=true`, but it's a server-only ssl option.
+    OTP-as-client gets `{error, {option, server_only, ...}}`.
+    Fix: gate the option to the server section only.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
   Blocking sibling exists; needed before erly-cover-tokio's
   form-patch and ClusterCoverSession deferrals can close.
-  Trigger: an async-consumer needs anchor functionality.
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
@@ -87,39 +98,40 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Cluster-tokio readiness + cover-tokio buildout + audit batch
-12 + batch-10+11 drift fixes wave (2026-06).** Four parallel
-chunks landed (14 commits).
+**Axis-1 closure + batch-12 drift fixes + TLS-inbound
+differential wave (2026-06).** Four parallel chunks landed
+(7 commits) -- this wave closes axis-1.
 
-- **erly-cluster-tokio flipped to `ready (v0.1)` (2 commits).**
-  Scope doc was a stub: no Public surface block, no DoD, no
-  Out-of-scope section, minimal perf budget. Full doc
-  authored mirroring the blocking sibling. Two missing
-  re-exports surfaced and fixed: `WhereisTarget` (return type
-  of `whereis()`) and `erly_net_kernel::NodeName` (return type
-  of `peer_node_name()`). 28 tests pass; 29 verb methods across
-  7 domains documented.
-- **erly-cover-tokio shipped at `ready (v0.1)` (4 commits).**
-  Wave-4 capstone -- async sibling of erly-cover-blocking's
-  native path. No borrow-checker hazard (AsyncClient owns the
-  adapter via a driver task + mpsc channels; no
-  tokio::sync::Mutex needed). 36 tests (13 unit + 23 reply-
-  unwrapping). Form-patch + ClusterCoverSession deferred-with-
-  trigger pending erly-anchor-tokio. Wave 4 now has just
-  `erly-statistics-tokio` remaining.
-- **Axis-1 audit batch 12 (1 commit).** 12-crate slice
-  covering cluster-tokio + dist-pool-types + edoc/exdoc + file
-  family + global-blocking + io-lib. 9 findings (2 blockers in
-  erly-dist-pool-types scope-doc signatures vs shipped code, 7
-  drifts).
-- **Batch-10+11 drift fixes (7 commits, 7 crates).** All 15
-  findings closed: boot-script Mfa->ApplyMfa rename, release
-  SourceParse typed-source, cluster-blocking 32-methods
-  count, code-server-model would_atomic_load promotion,
-  config TrailingTerm/InvalidIncludeCodepoint surface,
-  gleam-cache SCHEMA_FLOOR, source NodeOrToken re-export.
+- **Axis-1 audit batches 13 + 14 (2 commits).** Batch 14
+  surfaced batches 1-14 collectively cover all 149 scope docs;
+  axis 1 is closed. Batch 13 picked an overlapping slice; both
+  files preserved for completeness. Combined findings: 15
+  drifts (0 blockers). Two recurrent workspace-wide patterns
+  named: ADR-0024 `with_adapter` constructor absent from many
+  scope docs; local `TermDescription` copies vs canonical
+  `erly-etf` re-export.
+- **Batch-12 drift fixes (4 commits).** Both batch-12 blockers
+  closed: `erly-dist-pool-types` `FanOutResult<R, E>` /
+  `PoolConfig` / `ConnectError` signature alignments.
+  `erly-edoc::probe()` ADDED as a thin `extract_docs`-based
+  wrapper (real code change), `erly-eprof-tokio`
+  ANALYZE_RPC_TIMEOUT + bootstrap_gleader_on_rpc exposed in
+  surface, `erly-file-blocking` DEFAULT_MAX_BYTES re-exported
+  at crate root.
+- **`erly-node-blocking` realotp TLS inbound differential
+  (1 commit).** Closed the deferred entry "OTP-`inet_tls`
+  inbound differential test" -- trigger met after the recent
+  `OtpFixture::with_tls` shipped. New test exercises an OTP
+  node booted with `-proto_dist inet_tls` dialing into our
+  Mode-C TLS listener; asserts `PeerConnected { Inbound }`
+  emerges and `Node::peers()` reflects the OTP peer. No bugs
+  in the Mode-C accept path. Two HARNESS footguns surfaced
+  and worked around in the test; both documented in plan.md
+  *Up next*. Bypassed `OtpFixture` for the OTP-side spawn
+  via direct `EpmdGuard` + manual `erl` spawn + port_please
+  polling, since the harness's `wait_for_applications` probe
+  uses plaintext and times out against TLS-only.
 
-**Prior chunks (detail in git log):**
 2026-06 audit batches 10+11 + batch-8+9 drift fixes +
 eprof-tokio + gate-parser fix wave;
 2026-06 anticipated-stub readiness flips + gate-to-preflight
@@ -158,36 +170,35 @@ across ~26 fix commits).
 
 ## Recent discoveries
 
-Routed from the audit-fix + cluster-mutate v1 + node-tokio-ready
-wave (2026-06):
+Routed from the axis-1-closure wave (2026-06):
 
-- **Periodic-audit axis-1 yield + workspace size.** Nine batches
-  now: 14 + 15 + 13 + 5 + 8 + 10 + 4 + 8 + 10 = 87 actionable
-  findings across ~108 audited crates. ~62 scope docs remain
-  unaudited. Yield is steady at ~10/batch; blockers consistently
-  ~1-3 per batch (most being anticipated-stub instances, now
-  systematically catchable).
+- **Axis-1 is closed.** Fourteen batches covered all 149 scope
+  docs. Total finding count ~110 across all batches (estimated;
+  the per-batch numbers were noisy because of overlap on
+  batches 13+14). Highest-yield patterns -- now systematically
+  guardable -- were anticipated-stub (caught by the gate)
+  and ADR-0024 `with_adapter` undocumented (workspace pattern
+  worth a sweep). Three real engineering bugs surfaced as
+  side-effects: erly-cluster-tokio missing re-exports
+  (WhereisTarget, NodeName), erly-app-runtime-blocking
+  `rpc_timeout` accessors not public, erly-edoc `probe()`
+  missing.
 
-- **`Status: anticipated` with shipped src/ is now systematically
-  caught.** Shipped `cargo xtask check-anticipated-stub` (Wave
-  6+7+8+9 wave) walks every scope doc, parses Status, and FAILs
-  on any anticipated claim whose src/ is non-stub. Survey at
-  `docs/process/audit-findings/anticipated-stub-survey-2026-06.md`
-  enumerates 6 currently-flagged crates: erly-app-runtime-tokio,
-  erly-cprof-tokio, erly-fprof-tokio, erly-net-kernel-tokio,
-  erly-node-substrate, erly-system-info-tokio. Closed already:
-  erly-node-tokio, erly-trace-tokio. Gate is wired into
-  preflight-matrix only until the 6 known instances are flipped.
+- **The next audit axes** (per `docs/process/periodic-audit.md`):
+  axis-2 (cross-crate prose / by-design / readme drift), axis-3
+  (test discipline -- realotp self-skip vs `#[ignore]` vs
+  fabricated-stub returns), axis-4 (oracle discipline -- which
+  format/protocol crates lack ADR-0008 differentials). These
+  could be the next periodic-audit waves; they're orthogonal
+  to axis 1.
 
-- **Routine audit findings now have a consistent shape.** Across
-  9 batches: anticipated-stub blockers (caught by gate), missing
-  surface-block entries (mechanical), prose-vs-code claims that
-  drift after fixes (e.g., batch-9's erly-cluster-mutate
-  RestartChildResult naming). The mechanical drifts dominate;
-  blockers are nearly always anticipated-stubs. Worth folding
-  the surface-block check into another xtask gate eventually
-  (declared `pub fn` surface compared against `grep` of
-  `crates/<name>/src/`).
+- **`with_adapter` workspace sweep candidate.** ADR 0024
+  established `with_adapter` as the canonical multi-family
+  adapter-sharing entry point on phase-9.5 `-live` (now
+  `-blocking`) wrappers. Many scope docs don't document it.
+  A scripted scope-doc patch like the rpc_timeout sweep would
+  close most instances. Trigger: pull when the recurring
+  drift becomes irritating.
 
 ## Eventually
 
