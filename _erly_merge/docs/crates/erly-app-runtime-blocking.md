@@ -187,11 +187,11 @@ thousands of application-runtime queries per second).
   decoder edge-cases live next to the codec in
   `erly-app-runtime::tests::decoding` (re-homed post-ADR-0017);
   this crate covers the blocking-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]`
-  by default): runs the five BIFs end-to-end against an
-  ephemeral `erl` node from `erly-otp-harness::OtpFixture`.
-  Per ADR 0016, no separate oracle file; the codec sibling's
-  oracle pins the wire shape.
+- **Real-OTP integration test** (`tests/realotp.rs`): runs the
+  five BIFs end-to-end against an ephemeral `erl` node from
+  `erly-otp-harness::OtpFixture`. Self-skips when `epmd`/`erl`
+  are absent. Per ADR 0016, no separate oracle file; the codec
+  sibling's oracle pins the wire shape.
 
 ## Runtime stance
 

@@ -57,8 +57,9 @@ Reference: `lib/kernel/src/application.erl`.
 - **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6),
   same reason as the blocking sibling: the layer rule prevents this crate
   (layer 5) from depending on the node crate (layer 7).
-- **Differential oracle** -- not applicable; this is a view crate over
-  `erly-app-runtime` per ADR 0010.
+- **Differential oracle** -- not applicable; this is an adapter-crate
+  per ADR 0016 (adapter-crate oracle carve-out); the wire-format oracle
+  is owned by `erly-app-runtime`.
 - **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
