@@ -107,6 +107,39 @@ The blocking methods take their `sup_ref` and `id` arguments through the
 codec's wire shape: both are arbitrary `Term` per the OTP type
 definition.
 
+### `SupervisorClient` public surface
+
+```text
+impl<A: Adapter> SupervisorClient<A> {
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, SupervisorClientError>;
+
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
+    // Read-only queries.
+    pub fn which_children(&mut self, sup_ref: Term) -> Result<Vec<ChildInfo>, SupervisorClientError>;
+    pub fn count_children(&mut self, sup_ref: Term) -> Result<ChildCounts, SupervisorClientError>;
+    pub fn get_childspec(&mut self, sup_ref: Term, id: Term) -> Result<Option<Term>, SupervisorClientError>;
+    pub fn get_callback_module(&mut self, pid: Pid) -> Result<Atom, SupervisorClientError>;
+
+    // Destructive verbs.
+    pub fn restart_child(&mut self, sup_ref: Term, id: Term) -> Result<RestartChildOk, SupervisorClientError>;
+    pub fn terminate_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>;
+    pub fn delete_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>;
+    pub fn start_child(&mut self, sup_ref: Term, child_spec_or_args: Term) -> Result<StartChildResult, SupervisorClientError>;
+    /// Typed variant of `start_child`: constructs the wire envelope from a
+    /// typed `erly_supervisor::ChildSpec` via `encode_start_child_call_typed`.
+    /// Returns the same `StartChildResult` as the raw-term path.
+    pub fn start_child_typed(&mut self, sup_ref: Term, spec: &erly_supervisor::ChildSpec) -> Result<StartChildResult, SupervisorClientError>;
+}
+```
+
 ## Out of scope
 
 ### Out of domain
