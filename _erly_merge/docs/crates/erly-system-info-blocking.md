@@ -120,8 +120,23 @@ What this crate adds on top of the codec:
 
 ### Deferred (with engineering reason)
 
-- **Streaming `nodes_with_info`.** *Engineering reason:* no
-  cluster-of-thousands consumer profile yet.
+- **Streaming `nodes_with_info`.** The existing
+  `nodes_with_info` method collects the entire result before
+  returning. A cluster-topology tool walking hundreds of nodes
+  would benefit from lazy iteration -- process each node's info
+  as it arrives rather than materialising the full Vec first.
+  *Engineering reason:* `erlang:nodes/2` returns all node info
+  in a single RPC reply; there is no OTP-side streaming primitive.
+  The "streaming" shape is therefore an iterator over the parsed
+  `Vec<NodeInfo>` result: `fn nodes_with_info_iter(...) ->
+  impl Iterator<Item = Result<NodeInfo, SystemInfoClientError>>`.
+  The engineering work is defining the iterator type (a wrapper
+  over `std::vec::IntoIter<NodeInfo>`) and deciding which errors
+  (RPC-level vs decode-level) short-circuit vs pass through.
+  Bounded work; no new deps. *Trigger:* a focused code chunk that
+  adds the iterator wrapper, the `nodes_with_info_iter` method,
+  and unit tests covering the empty-cluster, single-node, and
+  partial-decode-error paths.
 
 ## Definition of done for v0.1
 

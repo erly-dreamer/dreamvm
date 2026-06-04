@@ -115,11 +115,11 @@ pub enum StatisticsFlag {
 pub struct SysStatus {
     pub pid: Pid,
     pub module: Atom,        // behaviour (gen_server etc.), NOT callback
-    pub pdict: Term,         // [{Key, Value}]; opaque at v0.1
+    pub pdict: Term,         // [{Key, Value}]; application-defined, out-of-domain
     pub sys_state: SysState,
     pub parent: Pid,
-    pub debug: Term,         // [dbg_opt()]; opaque at v0.1
-    pub misc: Term,          // callback-module-specific; opaque at v0.1
+    pub debug: Term,         // [dbg_opt()]; -opaque in OTP, out-of-domain
+    pub misc: Term,          // callback-module-specific, out-of-domain
 }
 
 pub enum SysState { Running, Suspended }
@@ -136,8 +136,8 @@ pub enum StatisticsReply {
 }
 
 pub struct Statistics {
-    pub start_time: Term,    // {{Y,Mo,D},{H,Mi,S}}; opaque at v0.1
-    pub current_time: Term,  // {{Y,Mo,D},{H,Mi,S}}; opaque at v0.1
+    pub start_time: Term,    // {{Y,Mo,D},{H,Mi,S}}; typed DateTime deferred (see *Deferred*)
+    pub current_time: Term,  // {{Y,Mo,D},{H,Mi,S}}; typed DateTime deferred (see *Deferred*)
     pub reductions: u64,
     pub messages_in: u64,
     pub messages_out: u64,
@@ -249,9 +249,10 @@ brittle; same call as `count_children` in `erly-supervisor`).
 Missing required keys surface as `MissingStatisticsKey`.
 
 `start_time` and `current_time` are `file:date_time()` =
-`{{Year, Month, Day}, {Hour, Minute, Second}}` tuples. Returned
-opaque as `Term` at v0.1; typed `DateTime` decoding earns its
-place when a consumer wants to compute durations.
+`{{Year, Month, Day}, {Hour, Minute, Second}}` tuples. Currently
+returned as opaque `Term`; typed `DateTime` decoding is
+in-domain and deferred -- see *Deferred (with engineering reason)*
+for the work breakdown and trigger.
 
 ### Destructive verbs
 
@@ -319,10 +320,16 @@ path cannot fail.
    items list is decoded by position per `sys:get_status/5`'s
    construction (`[PDict, SysState, Parent, Debug, Misc]`). A
    list of any other length surfaces as `DecodeStatus`.
-3. **`pdict`, `debug`, `misc`, and `state` are opaque at v0.1.**
+3. **`pdict`, `debug`, `misc`, and `state` are opaque.**
    Returned as `Term` without deep parsing; consumers pattern-
-   match the shape they need. Typed decoders for these earn
-   their place when a consumer surfaces with a concrete need.
+   match the shape they need. `pdict` is application-defined
+   and cannot be typed by a generic codec; `debug` is
+   `-opaque` in OTP (`sys.erl` line 178); `misc` is
+   callback-module-specific with no stable sub-shape. `state`
+   is opaque because it varies across gen_server / gen_statem
+   / gen_event callbacks. `start_time` and `current_time` in
+   `Statistics` are typed `DateTime` pending a follow-on code
+   chunk (see *Deferred*).
 4. **Unknown statistics keys tolerated.** `parse_statistics_reply`
    skips unknown keys; only missing required keys surface as
    `MissingStatisticsKey`.
@@ -363,26 +370,53 @@ path cannot fail.
   state to the caller.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation rule.
   Sans-io foundation tier; no runtime, no log calls.
+- **Typed parsing of `pdict` (process dictionary entries).**
+  `pdict` is literally `erlang:get()` -- the raw process
+  dictionary of the target gen_server process. Keys and values
+  are entirely application-defined; there is no OTP-stable schema
+  for these entries. A "typed decoder" would either be a
+  reflection of the callback module's internal conventions or a
+  no-op passthrough. Out of domain: the shape is not part of the
+  `sys` protocol contract and cannot be decoded without knowledge
+  of the specific callback module's internals.
+- **Typed parsing of `debug` ([dbg_opt()]).** `dbg_opt()` is
+  declared `-opaque` in `sys.erl` (line 178). OTP explicitly
+  hides the internal representation of debug options; the opaque
+  declaration means OTP reserves the right to change the internal
+  shape without notice. Decoding it would couple erly to an
+  internal OTP implementation detail, not a public contract. Out
+  of domain: OTP's `-opaque` declaration is a stability boundary
+  we must respect (`sys.erl` line 178).
+- **Typed parsing of `misc` (callback-module-specific state
+  payload).** When a callback module does not export
+  `format_status/2`, `Misc` is the raw callback state -- any
+  term the callback chooses. When the callback does export
+  `format_status/2`, `Misc` is whatever that function returns;
+  the conventional `[{header,_},{data,_}]` shape is a gen_server
+  recommendation (gen_server.erl lines 3097-3102), not an OTP
+  contract. No stable sub-shape exists across behaviour families
+  and callback modules. Out of domain: the field is
+  callback-module-specific by design and has no OTP-stable
+  schema.
 
 ### Deferred (with engineering reason)
 
-- **Typed parsing of `pdict`, `debug`, `misc`, and the
-  `get_state` payload.** Each carries module-specific or
-  callback-specific shapes; a typed decoder needs committed
-  fixtures from each behaviour family (gen_server / gen_statem /
-  gen_event) and from callback modules with and without
-  `format_status/2` overrides. *Engineering reason:* the shape
-  surface is wide and the v0.1 consumer profile (cluster-explorer
-  / operational debugging) does not need typed sub-shapes --
-  passing the opaque `Term` to a pretty-printer is sufficient.
-  Earns its place when a consumer profile surfaces that needs
-  structured access to one of these fields.
 - **Typed `DateTime` for `start_time` / `current_time`.** The
-  `Statistics` struct exposes both as opaque `Term`. *Engineering
-  reason:* no consumer yet computes durations from these values;
-  typed decoding adds surface without consumer demand. Earns its
-  place when a consumer wants to compute uptime or rate-derive
-  reduction-per-second from the stats payload.
+  `Statistics` struct exposes both as opaque `Term`.
+  `file:date_time()` resolves to `calendar:datetime()` =
+  `{{Year, Month, Day}, {Hour, Minute, Second}}`, a fully-stable
+  OTP-documented nested tuple with integer fields (stable across
+  the supported OTP floor of 26.0+). A third-party tool computing
+  uptime or rate-deriving reductions-per-second from the stats
+  payload would need this typed. *Engineering reason:* add a
+  `DateTime` struct (`year: u16, month: u8, day: u8, hour: u8,
+  minute: u8, second: u8`) and a `decode_datetime(term) ->
+  Result<DateTime, TermDescription>` helper in the codec. The
+  `Statistics` struct fields change from `Term` to `DateTime`.
+  Bounded work; no new deps. *Trigger:* a focused code chunk that
+  adds the struct, the decoder, updates the `Statistics` field
+  types, and adds roundtrip unit tests against the
+  `{{Y,Mo,D},{H,Mi,S}}` ETF shape.
 - **Typed `system_event()` decoding for `LogReply::Events`.** OTP
   defines a 12-variant union plus `term()` escape hatch; events
   carry `Msg`, `State`, `From`, etc. as embedded opaque terms.

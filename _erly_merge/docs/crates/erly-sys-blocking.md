@@ -132,10 +132,17 @@ the OTP type definition; `flag` arguments use the codec's typed
   issues `get_status` against every process in a name-registered
   set (e.g. all children of a supervisor returned by a prior
   `which_children`) would amortise RPC round-trip cost for
-  process-walking consumers. *Engineering reason:* OTP exposes
-  no batched BIF; the blocking-tier composition is straightforward
-  but adds surface that no consumer currently wants. Lands when
-  one does.
+  process-walking consumers. A forensic or dashboard tool walking
+  an entire supervisor tree would need this to avoid per-pid
+  connection overhead. *Engineering reason:* the method signature
+  is `fn get_status_many(&mut self, names: &[Term]) -> Vec<Result<SysStatus, SysClientError>>`
+  -- a sequential dispatch loop over the existing `get_status`
+  method with per-entry error isolation. OTP exposes no batched
+  BIF so the implementation is a blocking loop, not a protocol
+  change. Bounded work; no new deps. *Trigger:* a focused code
+  chunk that adds the method, documents the sequential-dispatch
+  semantics, and adds unit tests covering the mixed-success /
+  mixed-error path.
 
 ## Definition of done for v0.1
 
