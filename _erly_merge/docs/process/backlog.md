@@ -318,12 +318,13 @@ this doc becomes a graveyard.
 
 ## Per-crate deferrals (survey pointers; detail in each scope doc)
 
-- **`erly-node-tokio`:** outbound `MonitorP` / `DemonitorP` / `Link` /
-  `UnlinkId` wire-send + nodedown link EXIT (the *local* link subsystem
-  landed); local-name monitor DOWN on local exit; alias registry + cluster
-  alias path (OTP-28+ alias-targeted replies on the node-hosted mailbox).
-  Detail: `docs/crates/erly-node-tokio.md` Deferred. **Trigger:** next
-  node-tokio fidelity pass.
+- **`erly-node-tokio`:** outbound link/monitor wire-send + nodedown
+  link EXIT + local-name monitor DOWN -- all shipped 2026-06. Remaining
+  deferral: alias registry + cluster alias path (OTP-28+ alias-targeted
+  replies on the node-hosted mailbox). Detail:
+  `docs/crates/erly-node-tokio.md` Deferred. **Trigger:** consumer that
+  hosts the reply target as a Node mailbox pid (the rpc-tokio client
+  path already correlates alias replies independently).
 - **`erly-node-blocking`:** inbound-`Exit2` monitor propagation
   (`dispatch_exit2_to_local` returns early for an unsubscribed local pid before
   monitor/link propagation -- the `Exit2` counterpart of the
