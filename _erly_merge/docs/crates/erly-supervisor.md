@@ -59,6 +59,8 @@ References:
 pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope;
 pub fn encode_count_children_call(sup_ref: Term) -> RpcEnvelope;
 pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope;
+pub fn encode_start_child_call(sup_ref: Term, child_spec_or_args: Term) -> RpcEnvelope;
+pub fn encode_start_child_call_typed(sup_ref: Term, spec: &ChildSpec) -> RpcEnvelope;
 
 pub fn sup_local(name: Atom) -> Term;   // bare atom form
 pub fn sup_pid(pid: Pid) -> Term;       // pid form
@@ -69,6 +71,29 @@ pub struct RpcEnvelope {
     pub args: Term,            // proper list or Nil
     pub label: &'static str,   // diagnostic; not on the wire
 }
+
+// Typed child spec builder (map-form only; canonical since OTP-18).
+pub struct ChildSpec {
+    pub id: Term,                  // child_id() :: term()
+    pub start: Mfa,                // mfargs() encoded as {M, F, []}
+    pub restart: Option<Restart>,
+    pub shutdown: Option<Shutdown>,
+    pub child_type: Option<ChildSpecType>,
+    pub modules: Option<Modules>,
+}
+impl ChildSpec {
+    pub fn new(id: Term, start: Mfa) -> Self;
+    pub fn with_restart(self, restart: Restart) -> Self;
+    pub fn with_shutdown(self, shutdown: Shutdown) -> Self;
+    pub fn with_child_type(self, child_type: ChildSpecType) -> Self;
+    pub fn with_modules(self, modules: Modules) -> Self;
+    pub fn encode(&self) -> Term;  // #{id => Id, start => {M,F,[]}, ...}
+}
+
+pub enum Restart      { Permanent, Transient, Temporary }
+pub enum Shutdown     { Brutal, Millis(u32), Infinity }
+pub enum ChildSpecType { Worker, Supervisor }
+pub enum Modules      { List(Vec<Atom>), Dynamic }
 
 // Typed reply shapes.
 pub struct ChildInfo {
@@ -207,7 +232,9 @@ return in both the 2-tuple and 3-tuple forms (`supervisor.erl:1049-1053`).
 `child_spec_or_args` is an open `Term`: for regular supervisors this is a
 child spec (map form since OTP-18, or legacy 6-tuple for backward compat);
 for `simple_one_for_one` supervisors it is a list of extra args. The typed
-`ChildSpec` builder is deferred; see *Deferred* below.
+`ChildSpec` builder ships as `encode_start_child_call_typed(sup_ref, &ChildSpec)`
+(map-form only); the raw-Term path remains for the legacy 6-tuple and
+`simple_one_for_one` extra-arg lists.
 
 `ChildMutationReason::Other(Box<Term>)` is the forward-compatible
 catch-all (and is what `restart_child`'s arbitrary start-link
@@ -321,23 +348,26 @@ pid-not-sup_ref calling convention was correct, so the argument is typed
   multi-OTP CI lane to verify the failure mode is wrong. Earns its
   place when our peer-OTP floor moves to OTP-28 OR when the
   multi-OTP fixture CI lane graduates to mandatory for this pair.
-- **Typed ChildSpec builder for `start_child/2`.** The v0.1 encoder
-  `encode_start_child_call(sup_ref, child_spec_or_args)` takes an open
-  `Term` -- callers construct the spec or extra-arg list themselves.
-  A typed `ChildSpec` builder (id, start MFA, restart, shutdown, type,
-  modules) would let consumers produce the wire shape without hand-assembling
-  a `Term`. *Engineering reason:* the builder must emit one of two input
-  forms: map-form (canonical since OTP-18; the form `get_childspec/2`
-  always returns) or legacy 6-tuple (accepted for backward compat per
-  supervisor.erl lines 2136-2154). A map-only builder is well-defined and
-  testable, but shipping it without a scope decision on the 6-tuple path
-  leaves the `child_spec()` type coverage incomplete; and round-trip
-  property tests and the `start_child` realotp fixture currently exercise
-  raw-`Term` paths only. *Trigger:* add a `start_child` realotp fixture
-  sub-case that calls `start_child` with a map-form spec built by the
-  typed builder, and decide (with a scope-doc note) whether the builder
-  emits map-form only (citing OTP-18 as the canonical input form) or also
-  supports the legacy 6-tuple via a separate `ChildSpec::legacy(...)` path.
+- **Legacy 6-tuple ChildSpec encoding via `ChildSpec::legacy(...)`.** The
+  v0.1 typed builder emits map-form only (canonical since OTP-18; the
+  same form `get_childspec/2` returns; `supervisor.erl` lines 2136-2154).
+  The raw-Term encoder (`encode_start_child_call`) remains available for
+  callers needing the legacy 6-tuple shape. *Engineering reason:* a typed
+  legacy-tuple builder is speculative ergonomics -- no known consumer
+  needs it, and the raw-Term path is already available. *Trigger:* a
+  consumer that explicitly needs the typed builder for the 6-tuple shape.
+- **`significant` flag on `ChildSpec`.** OTP's `child_spec()` map allows a
+  `significant => boolean()` key (default `false`); when `true`, the child
+  participates in automatic-shutdown semantics introduced in OTP-24. The v0.1
+  `ChildSpec` builder omits this key. *Engineering reason:* the automatic-
+  shutdown behaviour interacts with the supervisor flags (`auto_shutdown`
+  on `init/1` return) -- shipping the child-side flag in isolation lets
+  callers emit a wire-valid spec whose `significant => true` is ignored by
+  a supervisor whose flags don't enable auto-shutdown. The complete shape
+  pairs the child key with a supervisor-flags builder. The raw-Term path
+  remains available for callers needing it now. *Trigger:* a consumer
+  needing the matching supervisor-flags surface (which the v0.1 codec does
+  not yet model).
 ## Definition of done for v0.1
 
 - All eight encoders return correctly-shaped `RpcEnvelope`s per the
@@ -414,21 +444,11 @@ the `supervisor` codec.
 
 ## Open questions
 
-1. **Typed ChildSpec.** The deferred typed-ChildSpec builder (see
-   *Deferred* above) requires a scope decision on form coverage: map-only
-   (emitting canonical OTP-18+ map form) vs a dual-form builder that also
-   supports the legacy 6-tuple input path. The primary question is whether
-   the legacy tuple path belongs in the builder at all, given that
-   `get_childspec/2` has exclusively returned map-form since OTP-18.0 and
-   OTP's own supervisor.erl normalises 6-tuple specs to maps at the
-   `check_childspec` boundary (lines 2136-2154). If tuple support is
-   deferred as an explicit out-of-domain decision, the builder becomes
-   unambiguous. Resolve at the same time as the builder fixture trigger.
-2. **Cluster delegation.** `erly-cluster` does not currently expose
+1. **Cluster delegation.** `erly-cluster` does not currently expose
    supervisor verbs; the codec ships ready for that delegation when
    cluster's surface widens. Trigger is a `Session::which_children()` /
    `Session::count_children()` consumer profile.
-3. **`which_child/2` error-shape prediction is untested.** The Deferred
+2. **`which_child/2` error-shape prediction is untested.** The Deferred
    section says calling a BIF absent on the peer surfaces as
    `UnexpectedReply` ({badrpc, ...}) at best or undecodeable at worst.
    Nobody has actually run `which_child/2` against an OTP-26 peer to
@@ -444,14 +464,16 @@ the `supervisor` codec.
   inner terms. Open `Term` is simpler and consistent with `Group = Term`
   in `erly-pg`. The two helpers (`sup_local`, `sup_pid`) cover the
   most common forms with named entry points.
-- **`ChildSpec` is opaque at v0.1.** `get_childspec/2` has always
-  returned map-form ChildSpecs since OTP-18.0; the opaqueness is about
-  deferred typed building (for `start_child` input), not version asymmetry.
-  The `child_spec()` type accepts both map and tuple forms as *input*
-  (e.g. for `start_child/2`, kept for backward compat), but that concern
-  belongs to the typed builder which is deferred pending the fixture and
-  form-coverage decision (see *Deferred* above). The opaque `Term` is the
-  correct v0.1 shape.
+- **`get_childspec` reply is opaque at v0.1.** `get_childspec/2` has
+  always returned map-form ChildSpecs since OTP-18.0. The reply `Term`
+  passes through unchanged; deep parsing of the returned spec is out of
+  scope for the codec (a future `ChildSpec::decode` if a consumer profile
+  surfaces).
+- **`ChildSpec::encode` emits map-form only.** Map-form is canonical since
+  OTP-18 and is the form `get_childspec/2` returns. The legacy 6-tuple
+  `child_spec()` input form is accepted by OTP for backward compat
+  (`supervisor.erl` lines 2136-2154) but the typed builder does not need
+  to model it; the raw-Term encoder covers that path.
 - **`count_children` unknown-key tolerance.** Rejecting unknown keys
   would be brittle against new OTP versions that add counters. The four
   required keys are already guaranteed by the OTP source; tolerating

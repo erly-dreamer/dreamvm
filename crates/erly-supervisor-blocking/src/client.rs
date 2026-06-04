@@ -9,12 +9,13 @@ use erly_etf::Term;
 use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
 use erly_supervisor::{
-    ChildCounts, ChildInfo, RestartChildOk, StartChildResult, encode_count_children_call,
-    encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
-    encode_restart_child_call, encode_start_child_call, encode_terminate_child_call,
-    encode_which_children_call, parse_count_children_reply, parse_delete_child_reply,
-    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
-    parse_start_child_reply, parse_terminate_child_reply, parse_which_children_reply,
+    ChildCounts, ChildInfo, ChildSpec, RestartChildOk, StartChildResult,
+    encode_count_children_call, encode_delete_child_call, encode_get_callback_module_call,
+    encode_get_childspec_call, encode_restart_child_call, encode_start_child_call,
+    encode_start_child_call_typed, encode_terminate_child_call, encode_which_children_call,
+    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
+    parse_get_childspec_reply, parse_restart_child_reply, parse_start_child_reply,
+    parse_terminate_child_reply, parse_which_children_reply,
 };
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -230,8 +231,8 @@ impl<A: Adapter> SupervisorClient<A> {
     ///
     /// `child_spec_or_args` is an open `Term`: the caller constructs the child
     /// spec (map form `#{id => ..., start => ...}` since OTP-18, or legacy
-    /// 6-tuple for backward compat) or extra-args list. A typed `ChildSpec`
-    /// builder is deferred; see `docs/crates/erly-supervisor.md` *Out of scope*.
+    /// 6-tuple for backward compat) or extra-args list. For the typed
+    /// map-form builder see [`Self::start_child_typed`].
     ///
     /// Returns [`StartChildResult`] covering all five OTP reply shapes:
     /// - `Started { child }` -- `{ok, Pid | undefined}` (None = ignore case).
@@ -253,6 +254,31 @@ impl<A: Adapter> SupervisorClient<A> {
         let reply = self
             .0
             .run_rpc(encode_start_child_call(sup_ref, child_spec_or_args))?;
+        parse_start_child_reply(reply, "supervisor:start_child").map_err(Into::into)
+    }
+
+    /// **DESTRUCTIVE.** `supervisor:start_child(SupRef, ChildSpec)` from a
+    /// typed [`ChildSpec`] builder.
+    ///
+    /// Encodes `spec` to the OTP map form and delegates to the wire encoder.
+    /// This is the typed companion to [`Self::start_child`]; both submit an
+    /// identical RPC envelope -- the distinction is map-form builder vs
+    /// raw-`Term` construction. Map-form only for v0.1; canonical since
+    /// OTP-18. The raw-Term path remains for legacy 6-tuple or
+    /// `simple_one_for_one` extra-arg lists.
+    ///
+    /// Returns [`StartChildResult`]; same reply shapes as [`Self::start_child`].
+    ///
+    /// Reference: `lib/stdlib/src/supervisor.erl::start_child/2`,
+    /// lines 644-651; `child_spec()` type lines 410-421.
+    pub fn start_child_typed(
+        &mut self,
+        sup_ref: Term,
+        spec: &ChildSpec,
+    ) -> Result<StartChildResult, SupervisorClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_start_child_call_typed(sup_ref, spec))?;
         parse_start_child_reply(reply, "supervisor:start_child").map_err(Into::into)
     }
 }

@@ -10,11 +10,12 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_supervisor::{
-    RpcEnvelope, encode_count_children_call, encode_delete_child_call,
-    encode_get_callback_module_call, encode_get_childspec_call, encode_restart_child_call,
-    encode_terminate_child_call, encode_which_children_call, sup_local, sup_pid,
+    ChildSpec, ChildSpecType, Modules, Restart, RpcEnvelope, Shutdown, encode_count_children_call,
+    encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
+    encode_restart_child_call, encode_start_child_call_typed, encode_terminate_child_call,
+    encode_which_children_call, sup_local, sup_pid,
 };
-use erly_symbols::Pid;
+use erly_symbols::{Atom, Mfa, Pid};
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
@@ -247,4 +248,272 @@ fn get_callback_module_arg_is_the_pid() {
         Term::Pid(pid),
         "the sole arg is the supervisor pid"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ChildSpec builder
+// ---------------------------------------------------------------------------
+
+fn make_mfa(module: &str, function: &str) -> Mfa {
+    Mfa {
+        module: Atom::from_utf8(module.as_bytes()).unwrap(),
+        function: Atom::from_utf8(function.as_bytes()).unwrap(),
+        arity: 0,
+    }
+}
+
+fn extract_map_pairs(t: &Term) -> &[(Term, Term)] {
+    match t {
+        Term::Map(pairs) => pairs.as_slice(),
+        _ => panic!("expected Term::Map, got {t:?}"),
+    }
+}
+
+fn find_map_value<'a>(pairs: &'a [(Term, Term)], key: &str) -> Option<&'a Term> {
+    pairs
+        .iter()
+        .find(|(k, _)| matches!(k, Term::Atom(a) if a.as_str() == key))
+        .map(|(_, v)| v)
+}
+
+/// Minimum spec: only id + start; all optional fields omitted.
+/// OTP fills defaults in do_check_childspec/2 for absent optional keys.
+#[test]
+fn child_spec_minimum_encodes_id_and_start_only() {
+    let id = atom_term("worker1");
+    let mfa = make_mfa("my_module", "start_link");
+    let spec = ChildSpec::new(id.clone(), mfa.clone());
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+
+    assert_eq!(
+        pairs.len(),
+        2,
+        "minimum spec should have 2 keys: id + start"
+    );
+    assert_eq!(
+        find_map_value(pairs, "id"),
+        Some(&id),
+        "id key should round-trip"
+    );
+    // start => {my_module, start_link, []}
+    let start = find_map_value(pairs, "start").expect("start key must be present");
+    match start {
+        Term::Tuple(elems) => {
+            assert_eq!(elems.len(), 3, "start MFA tuple must have 3 elements");
+            assert_eq!(elems[0], atom_term("my_module"), "module atom");
+            assert_eq!(elems[1], atom_term("start_link"), "function atom");
+            assert_eq!(elems[2], Term::Nil, "args list is empty");
+        }
+        other => panic!("start value should be a Tuple, got {other:?}"),
+    }
+}
+
+/// Full spec: all six fields set.
+#[test]
+fn child_spec_full_encodes_all_six_fields() {
+    let id = atom_term("full_worker");
+    let mfa = make_mfa("full_mod", "start_link");
+    let spec = ChildSpec::new(id.clone(), mfa)
+        .with_restart(Restart::Transient)
+        .with_shutdown(Shutdown::Millis(3000))
+        .with_child_type(ChildSpecType::Worker)
+        .with_modules(Modules::List(vec![Atom::from_utf8(b"full_mod").unwrap()]));
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+
+    assert_eq!(pairs.len(), 6, "full spec should have 6 keys");
+    assert_eq!(find_map_value(pairs, "id"), Some(&id));
+    assert!(find_map_value(pairs, "start").is_some());
+    assert_eq!(
+        find_map_value(pairs, "restart"),
+        Some(&atom_term("transient"))
+    );
+    assert_eq!(
+        find_map_value(pairs, "shutdown"),
+        Some(&Term::Integer(3000))
+    );
+    assert_eq!(find_map_value(pairs, "type"), Some(&atom_term("worker")));
+    let modules = find_map_value(pairs, "modules").expect("modules key");
+    assert!(
+        matches!(modules, Term::List { .. }),
+        "modules should be a list; got {modules:?}"
+    );
+}
+
+/// Restart::Permanent encodes as the atom `permanent`.
+#[test]
+fn child_spec_restart_permanent() {
+    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_restart(Restart::Permanent);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "restart"),
+        Some(&atom_term("permanent"))
+    );
+}
+
+/// Restart::Transient encodes as the atom `transient`.
+#[test]
+fn child_spec_restart_transient() {
+    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_restart(Restart::Transient);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "restart"),
+        Some(&atom_term("transient"))
+    );
+}
+
+/// Restart::Temporary encodes as the atom `temporary`.
+#[test]
+fn child_spec_restart_temporary() {
+    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_restart(Restart::Temporary);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "restart"),
+        Some(&atom_term("temporary"))
+    );
+}
+
+/// Shutdown::Brutal encodes as the atom `brutal_kill`.
+#[test]
+fn child_spec_shutdown_brutal_kill() {
+    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Brutal);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "shutdown"),
+        Some(&atom_term("brutal_kill"))
+    );
+}
+
+/// Shutdown::Millis(5000) encodes as an integer.
+#[test]
+fn child_spec_shutdown_millis() {
+    let spec =
+        ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Millis(5000));
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "shutdown"),
+        Some(&Term::Integer(5000))
+    );
+}
+
+/// `Shutdown::Millis(n)` above `i32::MAX` encodes as a `BigInt`, not a
+/// silently-truncated negative `Integer`. OTP accepts any `non_neg_integer()`
+/// for shutdown timeouts; the i32-wraparound shape would be rejected by
+/// `validShutdown/1` (lib/stdlib/src/supervisor.erl).
+#[test]
+fn child_spec_shutdown_millis_above_i32_max_encodes_bigint() {
+    let value: u32 = (i32::MAX as u32) + 1;
+    let spec =
+        ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Millis(value));
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    let shutdown = find_map_value(pairs, "shutdown").expect("shutdown key present");
+    match shutdown {
+        Term::BigInt(bi) => {
+            assert_eq!(bi.sign, erly_etf::Sign::Positive);
+            // Reconstruct the magnitude from little-endian digits and
+            // verify it matches the input value.
+            let mut reconstructed: u64 = 0;
+            for (i, byte) in bi.digits.iter().enumerate() {
+                reconstructed |= (*byte as u64) << (i * 8);
+            }
+            assert_eq!(reconstructed, value as u64);
+        }
+        other => panic!("expected BigInt for over-i32 shutdown timeout, got {other:?}"),
+    }
+}
+
+/// Shutdown::Infinity encodes as the atom `infinity`.
+#[test]
+fn child_spec_shutdown_infinity() {
+    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_shutdown(Shutdown::Infinity);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "shutdown"),
+        Some(&atom_term("infinity"))
+    );
+}
+
+/// ChildSpecType::Worker encodes as the atom `worker`.
+#[test]
+fn child_spec_type_worker() {
+    let spec =
+        ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_child_type(ChildSpecType::Worker);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(find_map_value(pairs, "type"), Some(&atom_term("worker")));
+}
+
+/// ChildSpecType::Supervisor encodes as the atom `supervisor`.
+#[test]
+fn child_spec_type_supervisor() {
+    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f"))
+        .with_child_type(ChildSpecType::Supervisor);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "type"),
+        Some(&atom_term("supervisor"))
+    );
+}
+
+/// Modules::Dynamic encodes as the atom `dynamic`.
+#[test]
+fn child_spec_modules_dynamic() {
+    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f")).with_modules(Modules::Dynamic);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "modules"),
+        Some(&atom_term("dynamic"))
+    );
+}
+
+/// Modules::List([my_mod]) encodes as a proper list of atoms.
+#[test]
+fn child_spec_modules_list() {
+    let mod_atom = Atom::from_utf8(b"my_mod").unwrap();
+    let spec = ChildSpec::new(atom_term("w"), make_mfa("m", "f"))
+        .with_modules(Modules::List(vec![mod_atom.clone()]));
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    let modules = find_map_value(pairs, "modules").expect("modules key");
+    assert_eq!(
+        modules,
+        &Term::List {
+            elements: vec![Term::Atom(mod_atom)],
+            tail: Box::new(Term::Nil),
+        }
+    );
+}
+
+/// encode_start_child_call_typed threads through to a correctly-shaped envelope.
+#[test]
+fn encode_start_child_call_typed_produces_correct_envelope() {
+    let sup_ref = atom_term("my_sup");
+    let id = atom_term("typed_worker");
+    let mfa = make_mfa("typed_mod", "start_link");
+    let spec = ChildSpec::new(id.clone(), mfa)
+        .with_restart(Restart::Permanent)
+        .with_shutdown(Shutdown::Millis(5000));
+    let env = encode_start_child_call_typed(sup_ref.clone(), &spec);
+
+    assert_eq!(env.module.as_str(), "supervisor");
+    assert_eq!(env.function.as_str(), "start_child");
+    assert_eq!(env.label, "supervisor:start_child");
+
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 2, "start_child takes 2 args");
+    assert_eq!(args[0], sup_ref, "first arg is sup_ref");
+
+    // Second arg is the encoded map.
+    let pairs = extract_map_pairs(&args[1]);
+    assert_eq!(find_map_value(pairs, "id"), Some(&id), "id in map matches");
 }

@@ -116,8 +116,7 @@ pub fn encode_get_callback_module_call(pid: Pid) -> RpcEnvelope {
 /// - For `simple_one_for_one` supervisors: a list of extra args `[term()]`.
 ///
 /// The caller is responsible for constructing the spec or arg list as a `Term`.
-/// A typed `ChildSpec` builder is deferred; see *Out of scope* in the codec
-/// scope doc (`docs/crates/erly-supervisor.md`).
+/// For the typed map-form builder see [`encode_start_child_call_typed`].
 ///
 /// Returns `{ok, Child} | {ok, Child, Info} | {error, already_present} |
 /// {error, {already_started, Child}} | {error, Reason :: term()}`.
@@ -131,6 +130,27 @@ pub fn encode_start_child_call(sup_ref: Term, child_spec_or_args: Term) -> RpcEn
         args: list2(sup_ref, child_spec_or_args),
         label: "supervisor:start_child",
     }
+}
+
+/// Encode a `supervisor:start_child(SupRef, ChildSpec)` envelope from a typed
+/// [`crate::child_spec::ChildSpec`].
+///
+/// Encodes `spec` via [`crate::child_spec::ChildSpec::encode`] (map form) and passes the result
+/// through [`encode_start_child_call`]. This is the typed companion to
+/// `encode_start_child_call`; both emit the same RPC envelope shape --
+/// the distinction is the builder vs raw-`Term` spec construction.
+///
+/// Map-form only for v0.1 (canonical since OTP-18; the same form
+/// `get_childspec/2` returns). The raw-Term path remains available for the
+/// legacy 6-tuple or for `simple_one_for_one` extra-arg lists.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::start_child/2` spec,
+/// lines 644-651; `child_spec()` type lines 410-421.
+pub fn encode_start_child_call_typed(
+    sup_ref: Term,
+    spec: &crate::child_spec::ChildSpec,
+) -> RpcEnvelope {
+    encode_start_child_call(sup_ref, spec.encode())
 }
 
 /// Encode a `supervisor:restart_child(SupRef, Id)` envelope.

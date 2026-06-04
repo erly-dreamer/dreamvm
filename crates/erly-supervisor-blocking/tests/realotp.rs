@@ -33,11 +33,13 @@ use erly_erldist_blocking::DistConnection;
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use erly_rpc::{LocalCaller, Rpc, Status};
-use erly_supervisor::{ChildMutationReason, sup_local};
+use erly_supervisor::{
+    ChildMutationReason, ChildSpec, ChildSpecType, Modules, Restart, Shutdown, sup_local,
+};
 use erly_supervisor_blocking::{
     ChildState, StartChildResult, SupervisorClient, SupervisorClientError,
 };
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, Mfa, Pid};
 
 fn kernel_sup_ref() -> Term {
     Term::Atom(Atom::from_utf8(b"kernel_sup").unwrap())
@@ -947,6 +949,164 @@ fn supervisor_live_restart_child_ignore_returns_child_none() {
         restart_ok.info, None,
         "ignore-returning start does not carry extra info; got {:?}",
         restart_ok.info
+    );
+
+    live.close();
+}
+
+// ---------------------------------------------------------------------------
+// Typed ChildSpec builder: start_child_typed against a real OTP supervisor.
+//
+// Uses the same `START_CHILD_SUPERVISOR_SOURCE` (empty child list) and the
+// same `start_and_block/0` / `erlang:spawn/3` pattern as the raw-Term test
+// above. A separate EPMD short name (`suptesttyped`) avoids EPMD collisions.
+// ---------------------------------------------------------------------------
+
+/// `start_child_typed` round-trip: typed ChildSpec builder -> live OTP node.
+///
+/// Sequence:
+/// 1. Compile and load `erly_sup_startchild_subject` (empty child list).
+/// 2. Start the supervisor via `erlang:spawn/3`; wait for registration.
+/// 3. `which_children` returns an empty list (no children yet).
+/// 4. Build a `ChildSpec` via the typed builder; call `start_child_typed`.
+/// 5. `start_child_typed` returns `Started { child: Some(pid) }`.
+/// 6. `which_children` shows one running entry (confirms the spec was accepted
+///    by OTP's `do_check_childspec/2`).
+/// 7. `start_child_typed` with the same id returns `AlreadyStarted` (verifies
+///    the idempotency path round-trips through the typed builder too).
+///
+/// The key assertion is that the map-form output of `ChildSpec::encode` is
+/// accepted by a live OTP supervisor without modification.
+#[test]
+fn supervisor_live_start_child_typed_builder_against_real_otp() {
+    let spec = OtpNodeSpec::new("suptesttyped");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
+    };
+
+    let module_atom = fixture
+        .compile_and_load(START_CHILD_SUPERVISOR_SOURCE)
+        .expect("compile_and_load erly_sup_startchild_subject");
+    eprintln!("loaded module: {}", module_atom.as_str());
+
+    let spawn_args = Term::List {
+        elements: vec![
+            Term::Atom(module_atom.clone()),
+            Term::Atom(Atom::from_utf8(b"start_and_block").unwrap()),
+            Term::Nil,
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let spawn_reply = one_shot_rpc(&fixture, "erlang", "spawn", spawn_args);
+    eprintln!("erlang:spawn reply: {spawn_reply:?}");
+    assert!(
+        matches!(spawn_reply, Term::Pid(_)),
+        "erlang:spawn should return a Pid, got {spawn_reply:?}"
+    );
+
+    let registered =
+        fixture.wait_for_registered_name(module_atom.as_str(), Duration::from_secs(10));
+    assert!(
+        registered,
+        "supervisor did not register itself as {} within 10s",
+        module_atom.as_str()
+    );
+    eprintln!("supervisor registered as {}", module_atom.as_str());
+
+    let sup_ref = sup_local(module_atom.clone());
+
+    let mut live = fixture
+        .connect_live_with_retry(
+            "supclienttyped",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| SupervisorClient::connect(local, peer, cookie, opts).ok(),
+            |live| match live.which_children(sup_local(module_atom.clone())) {
+                Ok(_) => SentinelStep::Ready,
+                Err(SupervisorClientError::NodeDown { .. })
+                | Err(SupervisorClientError::RpcTimeout { .. })
+                | Err(SupervisorClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed SupervisorClient within 10s");
+
+    // -- which_children: empty (supervisor started with no children) --
+    let children_before = live
+        .which_children(sup_ref.clone())
+        .expect("which_children before typed start_child");
+    assert!(
+        children_before.is_empty(),
+        "expected empty child list before typed start_child; got {:?}",
+        children_before
+    );
+    eprintln!(
+        "which_children before typed start_child: {} entries",
+        children_before.len()
+    );
+
+    // Build a ChildSpec via the typed builder.
+    let worker3_atom = Atom::from_utf8(b"worker3").unwrap();
+    let mfa = Mfa {
+        module: module_atom.clone(),
+        function: Atom::from_utf8(b"worker_start").unwrap(),
+        arity: 0,
+    };
+    let typed_spec = ChildSpec::new(Term::Atom(worker3_atom.clone()), mfa)
+        .with_restart(Restart::Permanent)
+        .with_shutdown(Shutdown::Millis(100))
+        .with_child_type(ChildSpecType::Worker)
+        .with_modules(Modules::List(vec![module_atom.clone()]));
+    eprintln!("calling start_child_typed with typed builder for worker3");
+
+    // -- start_child_typed -> Started { child: Some(pid) } --
+    let start_result = live
+        .start_child_typed(sup_ref.clone(), &typed_spec)
+        .expect("start_child_typed worker3");
+    eprintln!("start_child_typed(worker3): {start_result:?}");
+    match &start_result {
+        StartChildResult::Started { child: Some(_) } => {
+            eprintln!("  correctly returned Started {{ child: Some(pid) }}");
+        }
+        other => panic!("expected Started {{ child: Some }}, got {other:?}"),
+    }
+
+    // -- which_children after typed start_child: one running entry --
+    let children_after = poll_until(
+        || match live.which_children(sup_ref.clone()) {
+            Ok(c) if !c.is_empty() => PollStep::Found(c),
+            Ok(_) => PollStep::NotYet,
+            Err(SupervisorClientError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("which_children after typed start_child: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("which_children after typed start_child: {msg}"));
+
+    eprintln!(
+        "which_children after typed start_child: {} entries",
+        children_after.len()
+    );
+    assert_eq!(
+        children_after.len(),
+        1,
+        "expected 1 child after typed start_child; got {:?}",
+        children_after
+    );
+    assert!(
+        matches!(children_after[0].child, ChildState::Pid(_)),
+        "worker3 should be alive (ChildState::Pid); got {:?}",
+        children_after[0].child
+    );
+
+    // -- start_child_typed again with the same id -> AlreadyStarted --
+    let start_again = live
+        .start_child_typed(sup_ref.clone(), &typed_spec)
+        .expect("typed start_child duplicate");
+    eprintln!("start_child_typed(worker3 duplicate): {start_again:?}");
+    assert!(
+        matches!(start_again, StartChildResult::AlreadyStarted { .. }),
+        "expected AlreadyStarted on duplicate typed start_child; got {start_again:?}"
     );
 
     live.close();
