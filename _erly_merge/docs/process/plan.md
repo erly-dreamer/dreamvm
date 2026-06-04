@@ -48,11 +48,11 @@ See `loop.md` for how to update this file.
 Items in `backlog.md`, in priority order:
 
 - **Periodic-audit continuation.** Axis-2 batches 1-5 closed;
-  axis-3 batches 1-11 closed (~138/149 crates audited; batch 12
-  approaching coverage saturation); axis-4 batches 1-9 closed.
-  See `periodic-audit.md` for axis/batch status. Fix waves track
-  each audit one-for-one (drift / cosmetic items resolved before
-  next batch).
+  axis-3 batches 1-12 closed (149/149; saturation); axis-4
+  batches 1-10 closed (~132/149 crates; 1-2 batches to
+  saturation). See `periodic-audit.md` for axis/batch status.
+  Fix waves track each audit one-for-one (drift / cosmetic items
+  resolved before next batch).
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
@@ -76,7 +76,27 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 saturation + axis-4 batch 9 fix waves (2026-06).**
+**Axis-4 batch 10 fix wave (2026-06).**
+
+- **BLOCKER closed (erly-sys):** Reframed oracle absence from incorrect
+  ADR 0016 mis-citation to honest deferred-with-engineering-reason
+  posture under ADR 0008 + ADR 0017. Engineering reason: sys operations
+  (log, statistics) are write/mutating; xtask oracle framework does not
+  yet support setup-then-read fixture orchestration. Updated Deferred
+  section, DoD oracle bullet, and Test strategy realotp note. oracle
+  queued for when the xtask framework gains write-BIF fixture setup.
+- **8 DRIFT closed:** erly-erldist-tls-tokio + erly-net-kernel-tokio
+  "view-crate carve-out" mislabel on ADR 0016 replaced with
+  "adapter-crate oracle carve-out" (3 instances across 2 files);
+  erly-system-info-tokio ADR 0010 mislabel replaced with ADR 0016, plus
+  Test strategy oracle-posture bullet added; erly-net-kernel-blocking +
+  erly-persistent-term-blocking + erly-sys-blocking +
+  erly-system-info-blocking bare ADR 0016 citations expanded with
+  "adapter-crate oracle carve-out" label and oracle-home pointer;
+  erly-persistent-term-tokio Notes prose "view crate" corrected to
+  "adapter crate". 3 commits (1 BLOCKER + 2 DRIFT bundles).
+
+**Prior: Axis-3 saturation + axis-4 batch 9 fix waves (2026-06).**
 
 - **Axis-3 batch 12 (saturation; 11 DRIFT + 2 COSMETIC closed
   across 14 crates):** Final batch reaching axis-3 full workspace

@@ -44,8 +44,9 @@ this doc becomes a graveyard.
   time. Worth a `docs/process/loop.md` discipline note + a memory
   entry for subagent briefs.
 
-- **Phase-9.5 BIF-codec oracle implementation -- closed 2026-06.**
-  All 11 queued oracles shipped this session: the 8 BIF-codec sans-io
+- **Phase-9.5 BIF-codec oracle implementation -- closed 2026-06
+  (11 crates); erly-sys queued as follow-up.**
+  All 11 queued oracles shipped 2026-06: the 8 BIF-codec sans-io
   crates (erly-persistent-term pilot, then supervisor, process-info,
   system-info, app-runtime, net-kernel, pg, global), plus the 2
   layer-6 inline-parsing cases (erly-cluster's ets parsers and
@@ -58,6 +59,16 @@ this doc becomes a graveyard.
   proptest gap for system-info, process-info, app-runtime, code
   closed in the same wave; app-runtime BadRpc-test gap also closed
   per fresh-eyes review.
+  **Follow-up (axis-4-b10, 2026-06):** erly-sys was reframed from
+  incorrect ADR 0016 cite to honest deferred-with-engineering-reason
+  posture -- making 12 total BIF codecs that owned the obligation, of
+  which 11 have committed oracles. erly-sys oracle is queued with
+  engineering reason: setup-then-read fixture orchestration for
+  write/mutating sys BIFs (log, statistics) is not yet supported by
+  the xtask oracle framework. Trigger: xtask gains write-BIF fixture
+  setup, or a consumer surfaces a wire-shape divergence. Oracle
+  chunk shape: `cargo xtask gen-sys-oracle` + escript probe +
+  committed `tests/fixtures/sys_oracle.toml` + `tests/oracle.rs`.
 
 - **Scope-doc-vs-code coherence sweep (post-audit follow-up).** The
   2026-06-03 audit round surfaced scope-doc-vs-code drift in eight
