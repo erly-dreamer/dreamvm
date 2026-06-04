@@ -611,9 +611,20 @@ disambiguation).
   session-based path.
 - **Built-in match-spec helpers (capture-arg-N, count-only,
   rate-limit-action).** Convenience builders that emit raw
-  match specs for common idioms. *Engineering reason:*
-  earns its place when a recipe shape recurs across
-  consumers. v0.1 leaves it to `PatternAction::Raw`.
+  match specs for common idioms. The underlying capability
+  is complete today: `PatternAction::Raw(Term)` is the
+  escape valve and already lets a tool builder hand-assemble
+  any `[{Head, Conds, Actions}]` tuple the match-spec
+  language supports. Helper builders are speculative
+  ergonomics layered on that complete surface -- sugar, not
+  missing functionality. Per `docs/stewardship/
+  scope-and-completeness.md` (§ "Where 'no consumer yet'
+  *is* a valid wait"), the specific API form (`capture_arg(N)`
+  vs `MatchSpecBuilder::with_capture(N)`, the right coverage
+  set from among the 15+ match-spec action terms in
+  `dbg.erl:2790-2811`) needs a recipe author to anchor it.
+  Waits for that consumer; `PatternAction::Raw` is the
+  complete path in the meantime.
 - **`erly-trace-tokio`.** Async sibling adapter. ADR
   0002 deferral; lands when an async consumer demands.
 - **Active-mode follow / push-style consumer callback.**

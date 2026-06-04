@@ -328,14 +328,26 @@ pub enum InstrumentClientError {
 
 - **Streaming / paginated snapshots.** Both BIFs return
   monolithic terms; the OTP API does not expose a streamed
-  shape, and synthesising one in Rust would require us to
-  call the BIF many times with different `scheduler_ids`
-  partitions and merge results. *Engineering reason:* the
-  natural large-N case is many allocator types, not many
-  schedulers; the consumer can already partition by
-  `allocator_types` if a single call's reply size pressures
-  memory. Lands when a consumer surfaces a workload where
-  per-call reply size is the bottleneck.
+  shape. *Engineering reason:* synthesising a streaming
+  iterator in the client would serialise N sliced RPC
+  calls (partitioned by `scheduler_ids` or
+  `allocator_types`) and merge their results. The sliced
+  calls are not atomic: allocator state can change between
+  calls, so the merged result carries a time-skew the
+  single-call snapshot avoids by construction. This is a
+  correctness question, not just a cost question. The
+  natural large-N pressure point (many allocator types,
+  not many schedulers) is already addressable by the
+  caller partitioning `AllocationsOptions::allocator_types`
+  and issuing sequential calls when memory pressure
+  justifies it -- at the cost of the same time-skew, which
+  is then the caller's explicit choice. A built-in
+  streaming iterator would make that trade implicitly;
+  there is no OTP-faithful way to avoid it. Deferred
+  pending a concrete large-allocation-type workload that
+  makes the call-site partitioning pattern genuinely
+  unergonomic and whose consumer accepts the time-skew
+  explicitly.
 - **`erly-instrument-tokio`.** Async sibling. Planned Wave 4
   work per ADR 0028 / ADR 0029 (the capability triplet); not
   deferred.

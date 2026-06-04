@@ -326,13 +326,18 @@ pid-not-sup_ref calling convention was correct, so the argument is typed
   `Term` -- callers construct the spec or extra-arg list themselves.
   A typed `ChildSpec` builder (id, start MFA, restart, shutdown, type,
   modules) would let consumers produce the wire shape without hand-assembling
-  a `Term`. *Engineering reason:* the `child_spec()` type accepts both
-  map-form (canonical since OTP-18) and legacy 6-tuple (backward compat);
-  a typed builder that produces both without committed fixtures for the
-  tuple input form is non-trivial to test correctly. Earns its place when
-  a consumer profile surfaces that needs structured spec construction --
-  at that point `encode_start_child_call` is refined to accept the typed
-  struct and the `Term`-passthrough overload is deprecated.
+  a `Term`. *Engineering reason:* the builder must emit one of two input
+  forms: map-form (canonical since OTP-18; the form `get_childspec/2`
+  always returns) or legacy 6-tuple (accepted for backward compat per
+  supervisor.erl lines 1023-1047). A map-only builder is well-defined and
+  testable, but shipping it without a scope decision on the 6-tuple path
+  leaves the `child_spec()` type coverage incomplete; and round-trip
+  property tests and the `start_child` realotp fixture currently exercise
+  raw-`Term` paths only. *Trigger:* add a `start_child` realotp fixture
+  sub-case that calls `start_child` with a map-form spec built by the
+  typed builder, and decide (with a scope-doc note) whether the builder
+  emits map-form only (citing OTP-18 as the canonical input form) or also
+  supports the legacy 6-tuple via a separate `ChildSpec::legacy(...)` path.
 ## Definition of done for v0.1
 
 - All eight encoders return correctly-shaped `RpcEnvelope`s per the
@@ -409,13 +414,16 @@ the `supervisor` codec.
 
 ## Open questions
 
-1. **Typed ChildSpec.** When a consumer profile surfaces that needs
-   structured spec fields (id, start MFA, restart, shutdown), promote
-   the deferred typed-ChildSpec parser. The primary design question is
-   how to handle both map-form (`get_childspec/2` always returns this
-   since OTP-18) and tuple-form (accepted as input by `start_child/2`
-   etc.) in the same typed struct without introducing a Deprecated
-   variant that silently passes through on old peers.
+1. **Typed ChildSpec.** The deferred typed-ChildSpec builder (see
+   *Deferred* above) requires a scope decision on form coverage: map-only
+   (emitting canonical OTP-18+ map form) vs a dual-form builder that also
+   supports the legacy 6-tuple input path. The primary question is whether
+   the legacy tuple path belongs in the builder at all, given that
+   `get_childspec/2` has exclusively returned map-form since OTP-18.0 and
+   OTP's own supervisor.erl normalises 6-tuple specs to maps at the
+   `check_childspec` boundary (lines 1023-1047). If tuple support is
+   deferred as an explicit out-of-domain decision, the builder becomes
+   unambiguous. Resolve at the same time as the builder fixture trigger.
 2. **Cluster delegation.** `erly-cluster` does not currently expose
    supervisor verbs; the codec ships ready for that delegation when
    cluster's surface widens. Trigger is a `Session::which_children()` /
@@ -438,10 +446,12 @@ the `supervisor` codec.
   most common forms with named entry points.
 - **`ChildSpec` is opaque at v0.1.** `get_childspec/2` has always
   returned map-form ChildSpecs since OTP-18.0; the opaqueness is about
-  deferred typed parsing, not version asymmetry. The `child_spec()` type
-  accepts both map and tuple forms as *input* (e.g. for `start_child/2`,
-  kept for backward compat), but that concern belongs to the `start_child`
-  encoder which is deferred. The opaque `Term` is a safe starting point.
+  deferred typed building (for `start_child` input), not version asymmetry.
+  The `child_spec()` type accepts both map and tuple forms as *input*
+  (e.g. for `start_child/2`, kept for backward compat), but that concern
+  belongs to the typed builder which is deferred pending the fixture and
+  form-coverage decision (see *Deferred* above). The opaque `Term` is the
+  correct v0.1 shape.
 - **`count_children` unknown-key tolerance.** Rejecting unknown keys
   would be brittle against new OTP versions that add counters. The four
   required keys are already guaranteed by the OTP source; tolerating

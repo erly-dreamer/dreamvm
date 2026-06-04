@@ -117,20 +117,20 @@ definition.
 - **Wire-format hardening / DoS resistance.** Per the trust model: this
   crate trusts its peer is cookie-authenticated. Adversarial-input
   handling is not a goal.
-
-### Out of domain
-
 - **Async surface.** Lives in the future `erly-supervisor-tokio`
   crate (ADR 0028); out of domain for this blocking crate.
-
-### Deferred (with engineering reason)
-
-- **`which_children` streaming / batching.** A helper that issues
-  `which_children` across multiple supervisors concurrently through a
-  single adapter would amortise RPC round-trip cost for supervision-tree
-  walkers. *Engineering reason:* OTP exposes no batched BIF; the
-  live-tier composition is straightforward but adds surface that no
-  consumer currently wants. Lands when one does.
+- **`which_children` streaming / lazy decode.** OTP's `which_children/1`
+  is a single-reply RPC: OTP delivers the complete `[{Id, Child, Type,
+  Modules}]` list as one message. There is no OTP-level streaming
+  protocol to wrap. Lazy decode over the result is the natural Rust
+  iterator API (`parse_which_children_reply` already returns
+  `Vec<ChildInfo>`; callers use `.iter()` / `.into_iter()`). Out of
+  domain: no wire-level feature to add.
+- **Concurrent multi-supervisor fan-out.** Issuing `which_children`
+  against N supervisors concurrently is a composition concern above this
+  crate's single-connection scope. Belongs in a `erly-cluster-fanout`
+  style utility that drives multiple `SupervisorClient` instances. Out
+  of domain for a single-connection blocking client.
 
 ## Definition of done for v0.1
 
@@ -207,10 +207,12 @@ the rest of the phase-9.5 blocking family.
    composition; not earned at v0.1.
 2. **Supervision tree walk at the live tier.** Recursive traversal
    (call `which_children`, extract child supervisor pids, recurse)
-   is a live-tier composition that tool builders often want. A typed
+   is a live-tier composition that tool builders would use. A typed
    `tree_walk(sup_ref)` iterator would compose the three query BIFs
-   across a tree. Earns its place when a cluster-explorer or HCR-safety
-   consumer surfaces a concrete traversal need.
+   across a tree. Out-of-domain for a single-connection client; the
+   right home is a `erly-cluster-fanout` style utility that can fan
+   out across the pool. Note that both concurrent fan-out and tree
+   walk are now classified out-of-domain in the scope doc.
 
 ## Notes on design choices
 
