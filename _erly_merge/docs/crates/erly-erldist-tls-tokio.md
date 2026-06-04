@@ -284,9 +284,10 @@ from a dedicated task.
 
 - [x] `just preflight` passes.
 - [x] Layer 5.
-- [x] Differential oracle inherited from `erly-erldist` (ADR 0016 view-crate
-      carve-out; `erly-erldist-tls-tokio` is an I/O adapter over the same
-      sans-io codec whose oracle lives in `erly-erldist`).
+- [x] Differential oracle inherited from `erly-erldist` (ADR 0016
+      adapter-crate oracle carve-out; `erly-erldist-tls-tokio` is an I/O
+      adapter over the same sans-io codec whose oracle lives in
+      `erly-erldist`).
 - [x] Sibling-equivalence vs `erly-erldist-tls-blocking`: same handshake,
       verifier, config, and error shapes; differs only in async I/O driver.
       Confirmed by parallel test coverage and code review.

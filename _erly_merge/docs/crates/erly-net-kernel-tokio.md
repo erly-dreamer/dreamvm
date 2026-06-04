@@ -52,8 +52,9 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 - **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6),
   same reason as the blocking sibling: the layer rule prevents this crate
   (layer 5) from depending on the node crate (layer 7).
-- **Differential oracle** -- not applicable; this is a view crate over
-  `erly-net-kernel` per ADR 0016.
+- **Differential oracle** -- not applicable; this is an adapter-crate
+  per ADR 0016 (adapter-crate oracle carve-out); the wire-format oracle
+  lives in `erly-net-kernel` and `erly-etf`.
 - **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
@@ -76,7 +77,7 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 - `From<NetKernelError>` flattens each codec variant into the matching
   live variant so `?` propagation works naturally.
 - Real-OTP coverage is via the blocking sibling's `tests/realotp.rs` per
-  ADR 0016 (view-crate oracle inheritance): this crate is a thin async
+  ADR 0016 (adapter-crate oracle carve-out): this crate is a thin async
   driver layer over the same codec and the same wire format; codec
   correctness is covered by the codec tests + the blocking sibling's
   integration test.
