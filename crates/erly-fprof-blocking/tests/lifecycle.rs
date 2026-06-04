@@ -14,8 +14,8 @@
 //! - `failing` adapter -> `Adapter`.
 //! - `peer()` roundtrip.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_erldist::DistMessage;
@@ -23,7 +23,7 @@ use erly_etf::Term;
 use erly_fprof_blocking::{FprofClient, FprofClientError, FprofProcs};
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -75,7 +75,7 @@ fn trace_start_stop_profile_sends_three_envelopes_in_order() {
     live.trace_stop().expect("trace_stop");
     live.profile_file("test.trace").expect("profile_file");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         3,
@@ -114,7 +114,7 @@ fn sample_sends_four_envelopes_in_order() {
     )
     .expect("sample");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         4,
@@ -144,7 +144,11 @@ fn sample_sends_four_envelopes_in_order() {
 fn drop_sends_no_envelope() {
     let (live, sent) = build_live(vec![]);
     drop(live);
-    assert_eq!(sent.borrow().len(), 0, "Drop must not send any envelope");
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        0,
+        "Drop must not send any envelope"
+    );
 }
 
 /// After an UnexpectedReply in trace_start, the connection remains usable.
@@ -168,7 +172,11 @@ fn unexpected_reply_connection_remains_usable() {
         "trace_start after error should succeed; got {second:?}"
     );
 
-    assert_eq!(sent.borrow().len(), 2, "two envelopes sent (one per call)");
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        2,
+        "two envelopes sent (one per call)"
+    );
 }
 
 /// `sample(filename, Duration::ZERO)` short-circuits without sending any RPC.
@@ -183,7 +191,7 @@ fn invalid_window_zero_duration_sends_no_envelope() {
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
-        sent.borrow().is_empty(),
+        sent.lock().unwrap().is_empty(),
         "sample(Duration::ZERO) must not send any RPC"
     );
 }
@@ -200,7 +208,7 @@ fn invalid_filename_empty_string_sends_no_envelope() {
         "expected InvalidFilename, got {err:?}"
     );
     assert!(
-        sent.borrow().is_empty(),
+        sent.lock().unwrap().is_empty(),
         "sample with empty filename must not send any RPC"
     );
 }
@@ -217,7 +225,7 @@ fn trace_start_empty_filename_sends_no_envelope() {
         "expected InvalidFilename, got {err:?}"
     );
     assert!(
-        sent.borrow().is_empty(),
+        sent.lock().unwrap().is_empty(),
         "trace_start(\"\") must not send any RPC"
     );
 }
@@ -260,7 +268,7 @@ fn peer_returns_constructed_peer_info() {
 fn profile0_sends_profile_with_nil_args() {
     let (mut live, sent) = build_live(vec![atom_term("ok")]);
     live.profile().expect("profile");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1);
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "fprof");
@@ -286,7 +294,7 @@ fn trace_start_listed_sends_one_envelope() {
     live.trace_start("test.trace", &FprofProcs::Listed(vec![pid]))
         .expect("trace_start");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1, "expected 1 envelope");
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "fprof");
@@ -315,7 +323,7 @@ fn sample_stop_failure_returns_error_without_sending_profile() {
     );
     // Should have sent trace_start, sleep, trace_stop (3 envelopes, no profile).
     assert_eq!(
-        sent.borrow().len(),
+        sent.lock().unwrap().len(),
         3,
         "expected 3 envelopes (no profile on stop failure)"
     );
@@ -348,11 +356,11 @@ fn sample_step1_decode_failure_still_attempts_trace_stop() {
     );
     // Two envelopes: trace_start + cleanup trace_stop. No sleep, no profile.
     assert_eq!(
-        sent.borrow().len(),
+        sent.lock().unwrap().len(),
         2,
         "expected 2 envelopes: trace_start + cleanup trace_stop"
     );
-    let (m1, f1) = extract_call_target(&sent.borrow()[1]);
+    let (m1, f1) = extract_call_target(&sent.lock().unwrap()[1]);
     assert_eq!(m1, "fprof");
     assert_eq!(f1, "trace", "second envelope must be trace_stop cleanup");
 }

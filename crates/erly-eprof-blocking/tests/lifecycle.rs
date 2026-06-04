@@ -12,8 +12,8 @@
 //! - `failing` adapter -> `Adapter`.
 //! - `peer()` roundtrip.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_eprof_blocking::{EprofClient, EprofClientError, EprofPattern, EprofScope};
@@ -26,7 +26,7 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
 }
 
-fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -123,7 +123,7 @@ fn fine_grained_sequence_sends_envelopes_in_order() {
     live.analyze().expect("analyze");
     live.stop().expect("stop");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         9,
@@ -173,7 +173,7 @@ fn sample_sends_nine_envelopes_in_order() {
     )
     .expect("sample");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         9,
@@ -204,7 +204,11 @@ fn sample_sends_nine_envelopes_in_order() {
 fn drop_sends_no_envelope() {
     let (live, sent) = build_live(vec![]);
     drop(live);
-    assert_eq!(sent.borrow().len(), 0, "Drop must not send any envelope");
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        0,
+        "Drop must not send any envelope"
+    );
 }
 
 /// After an `UnexpectedReply` error, the connection remains usable.
@@ -237,7 +241,11 @@ fn unexpected_reply_connection_remains_usable() {
         "start_profiling after error should succeed; got {second:?}"
     );
 
-    assert_eq!(sent.borrow().len(), 4, "four envelopes sent (two per call)");
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        4,
+        "four envelopes sent (two per call)"
+    );
 }
 
 /// `sample(Duration::ZERO)` short-circuits without sending any RPC.
@@ -252,7 +260,7 @@ fn invalid_window_zero_duration_sends_no_envelope() {
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
-        sent.borrow().is_empty(),
+        sent.lock().unwrap().is_empty(),
         "sample(Duration::ZERO) must not send any RPC"
     );
 }
@@ -304,7 +312,7 @@ fn named_scope_sends_correct_call_target() {
     let (mut live, sent) = build_live(replies);
     live.start_profiling(&EprofScope::Named(names.clone()), &EprofPattern::ANY)
         .expect("start_profiling");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,
@@ -375,9 +383,9 @@ fn sample_mid_sleep_channel_close_surfaces_nodedown() {
     // stop_profiling attempts a 5th send but the adapter (now
     // matching `DistConnection`) rejects it as post-close.
     assert!(
-        sent.borrow().len() >= 4,
+        sent.lock().unwrap().len() >= 4,
         "expected at least 4 RPCs (start, log, start_profiling, sleep), got {}",
-        sent.borrow().len()
+        sent.lock().unwrap().len()
     );
 }
 
@@ -402,7 +410,7 @@ fn analyze_failure_attempts_eprof_stop() {
         Duration::from_millis(1),
     );
     assert!(result.is_err(), "expected error on analyze failure, got Ok");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     // All 7 envelopes should have been sent.
     assert_eq!(
         messages.len(),
@@ -435,7 +443,7 @@ fn log_failure_still_attempts_eprof_stop() {
         Duration::from_millis(1),
     );
     assert!(result.is_err(), "expected error on log failure, got Ok");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         3,
@@ -472,7 +480,7 @@ fn start_profiling_failure_still_attempts_eprof_stop() {
         result.is_err(),
         "expected error on start_profiling failure, got Ok"
     );
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         4,

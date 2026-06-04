@@ -45,7 +45,7 @@ fn process_list_happy_path_records_one_envelope() {
         .expect("process_list");
     assert!(pids.is_empty(), "empty pid list expected");
     assert_eq!(
-        sent.borrow().len(),
+        sent.lock().unwrap().len(),
         1,
         "exactly one RPC envelope should have been sent"
     );
@@ -202,7 +202,7 @@ fn loaded_applications_happy_path() {
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name.as_str(), "kernel");
     assert_eq!(
-        sent.borrow().len(),
+        sent.lock().unwrap().len(),
         1,
         "one RPC envelope should have been sent"
     );

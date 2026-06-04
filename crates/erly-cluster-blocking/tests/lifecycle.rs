@@ -12,8 +12,8 @@
 //! - `set_timeout` is accessible (compile-time check; timing is not
 //!   asserted in unit tests).
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_erldist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
@@ -30,13 +30,13 @@ use erly_cluster_blocking::{ClusterClient, ClusterClientError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (ClusterClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (ClusterClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = ClusterClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn build_failing_live() -> (ClusterClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_failing_live() -> (ClusterClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::failing();
     let live = ClusterClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -101,7 +101,7 @@ fn peer_returns_constructed_peer_info() {
 fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 0, "Drop must not send any envelope");
 }
 
@@ -110,7 +110,7 @@ fn drop_does_not_send_any_envelope() {
 fn close_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     live.close();
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 0, "close() must not send any envelope");
 }
 
@@ -129,7 +129,7 @@ fn probe_round_trip_sends_node_call() {
     assert!(result.is_ok(), "probe should succeed, got {result:?}");
     assert_eq!(result.unwrap().as_str(), "peer@host");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1, "probe sends exactly one envelope");
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "erlang");
@@ -145,7 +145,7 @@ fn sequential_calls_send_envelopes_in_order() {
     live.probe().expect("probe");
     live.process_list().expect("process_list");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,
@@ -230,7 +230,7 @@ fn decode_error_connection_remains_usable() {
         "second probe should succeed, got {second:?}"
     );
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,

@@ -9,8 +9,8 @@
 //! - After a `DecodeItem` error, the next call still sends an envelope
 //!   (connection remains usable per Behavioural guarantee 7).
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use erly_erldist::DistMessage;
 use erly_etf::Term;
@@ -20,10 +20,7 @@ use erly_symbols::Pid;
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (
-    ProcessInfoClient<MockAdapter>,
-    Rc<RefCell<Vec<DistMessage>>>,
-) {
+) -> (ProcessInfoClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = ProcessInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -93,7 +90,7 @@ fn sequential_calls_send_three_envelopes_in_order() {
     live.info(&pid).expect("info");
     live.info_items(&pid, &[Item::Status]).expect("info_items");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         3,
@@ -119,7 +116,7 @@ fn sequential_calls_send_three_envelopes_in_order() {
 fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         0,
@@ -154,7 +151,7 @@ fn decode_error_connection_remains_usable() {
         "second call should return Ok(None); got {second:?}"
     );
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,

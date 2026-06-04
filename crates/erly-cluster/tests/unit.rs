@@ -2028,9 +2028,9 @@ mod session_companion_tests {
         use erly_etf::Term as ETerm;
         use erly_otp_harness::mock::extract_alias;
         use erly_symbols::{Pid as MPid, Ref as MRef};
-        use std::cell::RefCell;
         use std::collections::VecDeque;
-        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::Mutex;
         use std::time::Instant;
 
         /// Custom adapter: sleeps the per-reply delay before delivering
@@ -2038,7 +2038,7 @@ mod session_companion_tests {
         /// `MockAdapter`'s alias-reply synthesis but adds a per-reply
         /// wall-clock pause so tests can exercise deadline accounting.
         struct DelayingAdapter {
-            sent: Rc<RefCell<Vec<DistMessage>>>,
+            sent: Arc<Mutex<Vec<DistMessage>>>,
             pending_alias: Option<(MRef, MPid)>,
             replies: VecDeque<(Duration, ETerm)>,
         }
@@ -2064,7 +2064,7 @@ mod session_companion_tests {
                 if let Some(alias) = extract_alias(&msg) {
                     self.pending_alias = Some(alias);
                 }
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
 
@@ -2101,7 +2101,7 @@ mod session_companion_tests {
             elements: charlist_elems,
             tail: Box::new(Term::Nil),
         };
-        let sent = Rc::new(RefCell::new(Vec::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let mut adapter = DelayingAdapter {
             sent: sent.clone(),
             pending_alias: None,

@@ -12,8 +12,8 @@
 //! - `failing` adapter -> `Adapter`.
 //! - `peer()` roundtrip.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_cprof_blocking::{CprofClient, CprofClientError, CprofScope};
@@ -21,7 +21,7 @@ use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-fn build_live(replies: Vec<Term>) -> (CprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (CprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = CprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -92,7 +92,7 @@ fn start_analyse_stop_sends_three_envelopes_in_order() {
     live.analyse().expect("analyse");
     live.stop().expect("stop");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         3,
@@ -127,7 +127,7 @@ fn sample_sends_four_envelopes_in_order() {
     live.sample(&CprofScope::All, Duration::from_millis(1))
         .expect("sample");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         4,
@@ -157,7 +157,11 @@ fn sample_sends_four_envelopes_in_order() {
 fn drop_sends_no_envelope() {
     let (live, sent) = build_live(vec![]);
     drop(live);
-    assert_eq!(sent.borrow().len(), 0, "Drop must not send any envelope");
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        0,
+        "Drop must not send any envelope"
+    );
 }
 
 /// After a Decode error in analyse, the connection remains usable.
@@ -183,7 +187,11 @@ fn decode_error_connection_remains_usable() {
         "start after error should succeed; got {second:?}"
     );
 
-    assert_eq!(sent.borrow().len(), 2, "two envelopes sent (one per call)");
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        2,
+        "two envelopes sent (one per call)"
+    );
 }
 
 /// `sample(Duration::ZERO)` short-circuits without sending any RPC.
@@ -196,7 +204,7 @@ fn invalid_window_zero_duration_sends_no_envelope() {
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
-        sent.borrow().is_empty(),
+        sent.lock().unwrap().is_empty(),
         "sample(Duration::ZERO) must not send any RPC"
     );
 }
@@ -249,7 +257,7 @@ fn start_analyse_limit_stop_sends_three_envelopes_in_order() {
     live.analyse_limit(5).expect("analyse_limit");
     live.stop().expect("stop");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 3);
 
     let (m0, f0) = extract_call_target(&messages[0]);
@@ -279,7 +287,7 @@ fn start_analyse_module_stop_sends_three_envelopes_in_order() {
     live.analyse_module(&module, 5).expect("analyse_module");
     live.stop().expect("stop");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 3);
 
     let (m0, f0) = extract_call_target(&messages[0]);
@@ -330,11 +338,11 @@ fn sample_step1_decode_failure_still_attempts_cprof_stop() {
     );
     // Two envelopes: start + cleanup stop. No sleep, no analyse.
     assert_eq!(
-        sent.borrow().len(),
+        sent.lock().unwrap().len(),
         2,
         "expected 2 envelopes: cprof:start + cleanup cprof:stop"
     );
-    let (m1, f1) = extract_call_target(&sent.borrow()[1]);
+    let (m1, f1) = extract_call_target(&sent.lock().unwrap()[1]);
     assert_eq!(m1, "cprof");
     assert_eq!(f1, "stop", "second envelope must be cprof:stop cleanup");
 }
@@ -373,7 +381,7 @@ fn sample_rpc_timeout_on_start_still_attempts_cprof_stop() {
 
     // Two send attempts: cprof:start (which the remote received) +
     // cleanup cprof:stop (best-effort, also times out immediately).
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,
@@ -397,7 +405,7 @@ fn sample_rpc_timeout_on_start_still_attempts_cprof_stop() {
 fn restart_sends_restart_envelope() {
     let (mut live, sent) = build_live(vec![Term::SmallInteger(5)]);
     live.restart().expect("restart");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1);
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "cprof");

@@ -9,8 +9,8 @@
 //! - After a `DecodeKey` error, the next call still sends a fresh envelope
 //!   (connection remains usable per Behavioural guarantee 4).
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use erly_erldist::DistMessage;
 use erly_etf::Term;
@@ -23,7 +23,7 @@ use erly_app_runtime_blocking::{
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (AppRuntimeClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (AppRuntimeClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -112,7 +112,7 @@ fn sequential_calls_send_five_envelopes_in_order() {
     live.get_key(atom("kernel"), ApplicationKey::Vsn)
         .expect("get_key");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         5,
@@ -146,7 +146,7 @@ fn sequential_calls_send_five_envelopes_in_order() {
 fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 0, "Drop must not send any envelope");
 }
 
@@ -169,7 +169,7 @@ fn decode_error_connection_remains_usable() {
     let second = live.which_applications();
     assert!(second.is_ok(), "second call should succeed, got {second:?}");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,
@@ -184,7 +184,7 @@ fn get_key_sends_application_module() {
     let (mut live, sent) = build_live_with_replies(vec![get_key_reply()]);
     live.get_key(atom("kernel"), ApplicationKey::Vsn)
         .expect("get_key");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "application");
     assert_eq!(f, "get_key");
@@ -196,7 +196,7 @@ fn get_application_sends_correct_function() {
     let (mut live, sent) = build_live_with_replies(vec![get_application_reply()]);
     live.get_application(PidOrModule::Pid(make_pid()))
         .expect("get_application");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "application");
     assert_eq!(f, "get_application");

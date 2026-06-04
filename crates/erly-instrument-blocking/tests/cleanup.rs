@@ -9,8 +9,8 @@
 //! - After a `Decode` error, the next call still sends an envelope
 //!   (connection remains usable per Behavioural guarantee 5).
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use erly_erldist::DistMessage;
 use erly_etf::Term;
@@ -21,7 +21,7 @@ use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (InstrumentClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (InstrumentClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = InstrumentClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -96,7 +96,7 @@ fn sequential_calls_send_three_envelopes_in_order() {
     live.allocations(&AllocationsOptions::default())
         .expect("alloc 2");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         3,
@@ -122,7 +122,7 @@ fn sequential_calls_send_three_envelopes_in_order() {
 fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         0,
@@ -147,7 +147,7 @@ fn decode_error_connection_remains_usable() {
     let second = live.allocations(&AllocationsOptions::default());
     assert!(second.is_ok(), "second call should succeed; got {second:?}");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,

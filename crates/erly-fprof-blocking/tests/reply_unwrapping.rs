@@ -19,8 +19,8 @@
 //! - `trace_start` with empty filename -> `InvalidFilename` (no RPC sent).
 //! - UnexpectedReply does not invalidate the connection.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_erldist::DistMessage;
@@ -30,7 +30,7 @@ use erly_fprof_blocking::{FprofClient, FprofClientError, FprofProcs};
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_rpc_blocking::BlockingClient;
 
-fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -232,7 +232,7 @@ fn sample_zero_duration_is_invalid_window() {
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
-        sent.borrow().is_empty(),
+        sent.lock().unwrap().is_empty(),
         "no RPC must be sent for zero-duration sample"
     );
 }
@@ -248,7 +248,7 @@ fn sample_empty_filename_is_invalid() {
         "expected InvalidFilename, got {err:?}"
     );
     assert!(
-        sent.borrow().is_empty(),
+        sent.lock().unwrap().is_empty(),
         "no RPC must be sent for empty filename"
     );
 }

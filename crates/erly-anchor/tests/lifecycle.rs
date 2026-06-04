@@ -16,8 +16,8 @@
 //!
 //! Callers supply replies in that order to `MockAdapter::new`.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_erldist::DistMessage;
@@ -76,7 +76,7 @@ fn badrpc_undef() -> Term {
     ])
 }
 
-fn build_with_replies(replies: Vec<Term>) -> (MockAdapter, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_with_replies(replies: Vec<Term>) -> (MockAdapter, Arc<Mutex<Vec<DistMessage>>>) {
     MockAdapter::new(replies)
 }
 
@@ -132,7 +132,7 @@ fn install_sends_five_rpcs_in_order_when_companion_not_loaded() {
 
     assert_eq!(anchor.anchor_pid(), &pid);
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         5,
@@ -190,7 +190,7 @@ fn install_skips_load_when_companion_already_loaded() {
 
     assert_eq!(anchor.anchor_pid(), &pid);
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         3,
@@ -257,7 +257,7 @@ fn full_lifecycle_sends_correct_rpcs() {
         .expect("update");
     anchor.cleanup_now(CLEANUP_TIMEOUT).expect("cleanup_now");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     // 3 install + 1 ping + 1 update + 1 cleanup = 6
     assert_eq!(
         messages.len(),
@@ -312,7 +312,7 @@ fn dismiss_sends_correct_rpc_and_returns_ok() {
 
     anchor.dismiss(TIMEOUT).expect("dismiss");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     // 3 install + 1 dismiss = 4
     assert_eq!(
         messages.len(),
@@ -343,7 +343,7 @@ fn drop_without_cleanup_now_sends_no_extra_rpc() {
         // Drop fires here.
     }
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     // Only the 5 install RPCs (companion-not-loaded path: system_info ->
     // version[undef] -> load_binary -> version -> install_anchor); drop
     // does not send anything.

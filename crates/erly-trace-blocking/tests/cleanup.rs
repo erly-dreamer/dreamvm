@@ -4,8 +4,8 @@
 //! assertion via a fake control-plane Adapter (the erly-cluster
 //! pattern -- mock adapter that records sent envelopes)."
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_erldist::{DistEvent, DistMessage};
@@ -18,7 +18,7 @@ use erly_trace_blocking::{Adapter, Limits, TraceClient};
 // MockAdapter in the harness, so it stays local.
 #[derive(Default, Clone)]
 struct MockAdapter {
-    sent: Rc<RefCell<Vec<DistMessage>>>,
+    sent: Arc<Mutex<Vec<DistMessage>>>,
     fail_send: bool,
 }
 
@@ -34,7 +34,7 @@ impl Adapter for MockAdapter {
         if self.fail_send {
             return Err(MockError("send failed"));
         }
-        self.sent.borrow_mut().push(msg);
+        self.sent.lock().unwrap().push(msg);
         Ok(())
     }
 
@@ -43,7 +43,7 @@ impl Adapter for MockAdapter {
     }
 }
 
-fn build_test_trace_live() -> (TraceClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_test_trace_live() -> (TraceClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let adapter = MockAdapter::default();
     let sent = adapter.sent.clone();
     let trace_live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
@@ -101,7 +101,7 @@ fn drop_session_sends_stop_clear_envelope() {
         // No reads: just drop.
         drop(session);
     }
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         1,
@@ -131,7 +131,7 @@ fn dropping_after_stop_does_not_resend() {
         read_timeout: Some(Duration::from_millis(10)),
     });
     let _ = session.stop();
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         1,

@@ -8,8 +8,8 @@
 //! - After a `DecodeKey` error, the next call still sends a fresh envelope
 //!   (connection remains usable per Behavioural guarantee 4).
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use erly_erldist::DistMessage;
 use erly_etf::Term;
@@ -21,7 +21,7 @@ use erly_system_info_blocking::{
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (SystemInfoClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (SystemInfoClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = SystemInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -111,7 +111,7 @@ fn sequential_calls_send_five_envelopes_in_order() {
     live.system_flag(SystemFlag::SchedulerWallTime(true))
         .expect("system_flag");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         5,
@@ -145,7 +145,7 @@ fn sequential_calls_send_five_envelopes_in_order() {
 fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 0, "Drop must not send any envelope");
 }
 
@@ -168,7 +168,7 @@ fn decode_error_connection_remains_usable() {
     let second = live.system_info(SystemInfoKey::ProcessCount);
     assert!(second.is_ok(), "second call should succeed, got {second:?}");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,
@@ -182,7 +182,7 @@ fn decode_error_connection_remains_usable() {
 fn memory_one_sends_memory_function() {
     let (mut live, sent) = build_live_with_replies(vec![uint(999)]);
     live.memory_one(MemoryType::Total).expect("memory_one");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "erlang");
     assert_eq!(f, "memory");
@@ -199,7 +199,7 @@ fn system_info_many_sends_n_envelopes() {
         SystemInfoKey::AtomCount,
     ];
     live.system_info_many(keys).expect("system_info_many");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 3);
 }
 
@@ -231,7 +231,7 @@ fn nodes_filtered_sends_one_envelope_and_accepts_empty_reply() {
         .nodes_filtered(NodeFilter::Visible)
         .expect("nodes_filtered");
     assert!(names.is_empty(), "expected empty list, got {names:?}");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1, "expected one envelope");
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "erlang");
@@ -250,7 +250,7 @@ fn nodes_with_info_sends_one_envelope_and_accepts_empty_reply() {
         .nodes_with_info(NodeFilter::Connected, opts)
         .expect("nodes_with_info");
     assert!(infos.is_empty(), "expected empty list, got {infos:?}");
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1, "expected one envelope");
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "erlang");

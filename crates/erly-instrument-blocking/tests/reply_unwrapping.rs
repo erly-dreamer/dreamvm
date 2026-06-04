@@ -10,8 +10,8 @@
 //! `UnexpectedReply`, decoded but mismatched ETF -> `Decode { source:
 //! InstrumentError::_ }`."
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use erly_erldist::DistMessage;
 use erly_etf::Term;
@@ -20,9 +20,7 @@ use erly_instrument_blocking::{
 };
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-fn build_live(
-    replies: Vec<Term>,
-) -> (InstrumentClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (InstrumentClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = InstrumentClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)

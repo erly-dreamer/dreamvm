@@ -13,8 +13,8 @@
 //!   (`Status::Unknown -> NodeDown` routing path).
 //! - `peer()` returns the constructed peer info.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use erly_erldist::DistMessage;
 use erly_etf::Term;
@@ -25,13 +25,13 @@ use erly_sys_blocking::{SysClient, SysClientError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (SysClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (SysClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = SysClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn build_failing_live() -> (SysClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_failing_live() -> (SysClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::failing();
     let live = SysClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -124,7 +124,7 @@ fn sequential_calls_send_four_envelopes_in_order() {
     live.statistics(name.clone(), StatisticsFlag::Get)
         .expect("statistics");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         4,
@@ -154,7 +154,7 @@ fn sequential_calls_send_four_envelopes_in_order() {
 fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 0, "Drop must not send any envelope");
 }
 
@@ -179,7 +179,7 @@ fn decode_error_connection_remains_usable() {
     let second = live.get_state(name.clone());
     assert!(second.is_ok(), "second call should succeed, got {second:?}");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,

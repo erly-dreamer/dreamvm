@@ -12,8 +12,8 @@
 //! - `stats` returns malformed shape -> `UnexpectedReply` or `Decode`.
 //! - `Decode` error does not invalidate the connection.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_erldist::DistMessage;
@@ -21,7 +21,7 @@ use erly_etf::Term;
 use erly_msacc_blocking::{MsaccClient, MsaccClientError};
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-fn build_live(replies: Vec<Term>) -> (MsaccClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (MsaccClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = MsaccClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)

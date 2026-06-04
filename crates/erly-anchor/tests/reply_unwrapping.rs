@@ -14,8 +14,8 @@
 //! `{badrpc, {'EXIT', {undef, _}}}` and we then load the .beam and
 //! re-probe before step 3.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_erldist::DistMessage;
@@ -45,8 +45,8 @@ fn local_node() -> NodeName {
     NodeName::parse("erly@127.0.0.1").unwrap()
 }
 
-fn count_sent(sent: &Rc<RefCell<Vec<DistMessage>>>) -> usize {
-    sent.borrow().len()
+fn count_sent(sent: &Arc<Mutex<Vec<DistMessage>>>) -> usize {
+    sent.lock().unwrap().len()
 }
 
 /// `{badrpc, {'EXIT', {undef, _}}}` -- the wire shape OTP's
@@ -127,7 +127,7 @@ fn version_mismatch_on_first_probe_does_not_load_binary() {
 
     let _ = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert!(
         messages.iter().all(|msg| {
             if let DistMessage::RegSend { message, .. } = msg

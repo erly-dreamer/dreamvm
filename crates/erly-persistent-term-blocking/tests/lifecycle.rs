@@ -12,8 +12,8 @@
 //! - `MockAdapter::dropping_after_send` surfaces as
 //!   `PersistentTermClientError::NodeDown` (`Status::Unknown -> NodeDown` path).
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use erly_erldist::DistMessage;
 use erly_etf::Term;
@@ -25,7 +25,7 @@ fn build_live_with_replies(
     replies: Vec<Term>,
 ) -> (
     PersistentTermClient<MockAdapter>,
-    Rc<RefCell<Vec<DistMessage>>>,
+    Arc<Mutex<Vec<DistMessage>>>,
 ) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = PersistentTermClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
@@ -34,7 +34,7 @@ fn build_live_with_replies(
 
 fn build_failing_live() -> (
     PersistentTermClient<MockAdapter>,
-    Rc<RefCell<Vec<DistMessage>>>,
+    Arc<Mutex<Vec<DistMessage>>>,
 ) {
     let (adapter, sent) = MockAdapter::failing();
     let live = PersistentTermClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
@@ -116,7 +116,7 @@ fn sequential_calls_send_four_envelopes_in_order() {
     live.get_with_default(atom_term("key2"), atom_term("default"))
         .expect("get_with_default");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         4,
@@ -146,7 +146,7 @@ fn sequential_calls_send_four_envelopes_in_order() {
 fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 0, "Drop must not send any envelope");
 }
 
@@ -171,7 +171,7 @@ fn decode_error_connection_remains_usable() {
     let second = live.get_all();
     assert!(second.is_ok(), "second call should succeed, got {second:?}");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         2,

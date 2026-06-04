@@ -7,8 +7,8 @@
 //! - After a `Decode` error in `stats`, a subsequent `available` still
 //!   goes through (connection remains usable, BG 5).
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use erly_erldist::DistMessage;
@@ -18,7 +18,7 @@ use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (MsaccClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (MsaccClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = MsaccClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
@@ -86,7 +86,7 @@ fn available_sample_stats_sends_four_envelopes_in_order() {
     live.sample(Duration::from_millis(1)).expect("sample");
     live.stats().expect("stats");
 
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         4,
@@ -116,7 +116,7 @@ fn available_sample_stats_sends_four_envelopes_in_order() {
 fn drop_sends_no_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
-    let messages = sent.borrow();
+    let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
         0,
@@ -151,7 +151,7 @@ fn decode_error_connection_remains_usable_for_available() {
     );
 
     assert_eq!(
-        sent.borrow().len(),
+        sent.lock().unwrap().len(),
         2,
         "two envelopes must have been sent (one per call)"
     );
@@ -167,7 +167,7 @@ fn invalid_window_zero_duration_sends_no_envelope() {
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
-        sent.borrow().is_empty(),
+        sent.lock().unwrap().is_empty(),
         "sample(Duration::ZERO) must not send any RPC"
     );
 }
