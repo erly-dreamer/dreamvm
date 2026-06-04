@@ -567,11 +567,19 @@ for what the harness owes those consumers.
    shape assertion. Shape: `MockAdapter::with_inbound_call
    (target, payload)`; the recording buffer captures the
    outbound reply and the test asserts against it.
-3. **Multi-pid mailbox dispatch.** A mode that delivers
-   messages addressed to N distinct local pids in one
-   `poll`, so `erly-node-blocking` mailbox-routing tests can verify
-   each `Mailbox` observes the right subset. Shape:
-   `MockAdapter::with_fanout(Vec<(Pid, Term)>)`.
+3. **Multi-pid mailbox dispatch.** ~~Pending: a mode that
+   delivers messages addressed to N distinct local pids in
+   one `poll`.~~ Shipped:
+   `MockAdapter::with_fanout(pairs: Vec<(Pid, Term)>)`
+   emits all N `DistEvent::Message` events on the first
+   `poll` in order; subsequent polls return `[]`. Each pair
+   maps to `DistMessage::Send { to, message, trace_token:
+   None }` (OTP `DOP_SEND`, op 2, wire shape `{2, Unused,
+   ToPid}` + payload). `send` silently records into `sent`;
+   no alias capture. Lets `erly-node-blocking` mailbox-routing
+   tests verify each `Mailbox` observes the right subset
+   from a single inbound batch without booting a real OTP
+   peer.
 4. **Slow-peer / `send_blocking`.** A mode that delays
    acking outbound writes by N polls, exercising the
    `send_blocking` blocks-until-drain-or-deadline path

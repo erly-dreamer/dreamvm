@@ -169,6 +169,15 @@ enum Mode {
         reason: Term,
         emitted: bool,
     },
+    /// One-shot multi-pid fanout delivery. The first `poll` drains
+    /// `pending` and emits all N `DistEvent::Message` events at once;
+    /// subsequent polls return `[]`. `send` silently records into
+    /// `sent` -- no alias capture, no reply.
+    ///
+    /// Used by `erly-node-blocking` mailbox-routing tests that need to
+    /// verify each `Mailbox` observes the right subset of messages from
+    /// a single inbound batch.
+    Fanout { pending: Option<Vec<(Pid, Term)>> },
 }
 
 impl MockAdapter {
@@ -315,6 +324,44 @@ impl MockAdapter {
         (adapter, sent)
     }
 
+    /// Build a `MockAdapter` that delivers messages addressed to N
+    /// distinct local pids in a single `poll`, for `erly-node-blocking`
+    /// mailbox-routing tests.
+    ///
+    /// **Consumer test pattern.** Construct with a `Vec<(Pid, Term)>`
+    /// where each pair is a destination pid and its message. Call
+    /// `poll` once; it returns all N `DistEvent::Message` events in
+    /// order. The consumer routes each message to the right `Mailbox`
+    /// and the test asserts each `Mailbox` observed only its own
+    /// subset. Subsequent polls return `[]`.
+    ///
+    /// **Wire shape.** Each `(to, message)` pair emits
+    /// `DistEvent::Message(Box<DistMessage::Send { to, message,
+    /// trace_token: None }>)`, corresponding to OTP `DOP_SEND` (op 2),
+    /// wire shape `{2, Unused, ToPid}` + payload. Reference:
+    /// `erl_dist_protocol.md` `SEND` / `SEND_TT`. `trace_token` is
+    /// always `None` -- op 2, not op 12 (`DOP_SEND_TT`). Use a
+    /// purpose-built test to exercise the trace-token path.
+    ///
+    /// **`send` behaviour.** Silently records into the shared `sent`
+    /// handle; no alias is captured. This mode does not model an RPC
+    /// scenario, so there is no reply-synthesising step.
+    ///
+    /// **One-shot, all-at-once.** The first `poll` drains the entire
+    /// `pairs` vec and returns all N events in one batch; subsequent
+    /// polls return `[]`. An empty `pairs` input yields `[]` on every
+    /// poll.
+    pub fn with_fanout(pairs: Vec<(Pid, Term)>) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            mode: Mode::Fanout {
+                pending: Some(pairs),
+            },
+        };
+        (adapter, sent)
+    }
+
     /// Build a `MockAdapter` that emits one [`DistMessage::Exit`] signal on
     /// the first `poll`, then returns `[]` on all subsequent polls.
     ///
@@ -406,6 +453,10 @@ impl Adapter for MockAdapter {
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }
+            Mode::Fanout { .. } => {
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
             Mode::RepliesThenDrop {
                 pending_alias,
                 replies,
@@ -485,6 +536,22 @@ impl Adapter for MockAdapter {
                 } else {
                     Ok(vec![])
                 }
+            }
+            Mode::Fanout { pending } => {
+                let Some(pairs) = pending.take() else {
+                    return Ok(vec![]);
+                };
+                let events = pairs
+                    .into_iter()
+                    .map(|(to, message)| {
+                        DistEvent::Message(Box::new(DistMessage::Send {
+                            to,
+                            message,
+                            trace_token: None,
+                        }))
+                    })
+                    .collect();
+                Ok(events)
             }
             Mode::DroppingAfterSend { closed_emitted } => {
                 if !*closed_emitted && !self.sent.borrow().is_empty() {
@@ -1020,6 +1087,114 @@ mod tests {
             matches!(events[0], DistEvent::Message(ref m) if matches!(m.as_ref(), DistMessage::Exit { .. })),
             "expected DistMessage::Exit, got {events:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // WithFanout mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn with_fanout_emits_all_events_on_first_poll_then_empty() {
+        use erly_erldist::DistMessage;
+        use erly_symbols::Pid;
+
+        let pid_a = Pid::new(atom("erly@127.0.0.1"), 1, 0, 1);
+        let pid_b = Pid::new(atom("erly@127.0.0.1"), 2, 0, 1);
+        let pid_c = Pid::new(atom("erly@127.0.0.1"), 3, 0, 1);
+        let msg_a = Term::Atom(atom("msg_a"));
+        let msg_b = Term::Atom(atom("msg_b"));
+        let msg_c = Term::Atom(atom("msg_c"));
+
+        let pairs = vec![
+            (pid_a.clone(), msg_a.clone()),
+            (pid_b.clone(), msg_b.clone()),
+            (pid_c.clone(), msg_c.clone()),
+        ];
+        let (mut adapter, _sent) = MockAdapter::with_fanout(pairs);
+
+        // First poll: all three events in order.
+        let events = adapter.poll(NO_WAIT).expect("first poll ok");
+        assert_eq!(events.len(), 3, "expected 3 events on first poll");
+
+        match &events[0] {
+            DistEvent::Message(m) => match m.as_ref() {
+                DistMessage::Send {
+                    to,
+                    message,
+                    trace_token,
+                } => {
+                    assert_eq!(to, &pid_a, "event[0] to mismatch");
+                    assert_eq!(message, &msg_a, "event[0] message mismatch");
+                    assert!(
+                        trace_token.is_none(),
+                        "event[0] trace_token should be None (op 2)"
+                    );
+                }
+                other => panic!("expected DistMessage::Send at [0], got {other:?}"),
+            },
+            other => panic!("expected DistEvent::Message at [0], got {other:?}"),
+        }
+        match &events[1] {
+            DistEvent::Message(m) => match m.as_ref() {
+                DistMessage::Send { to, message, .. } => {
+                    assert_eq!(to, &pid_b, "event[1] to mismatch");
+                    assert_eq!(message, &msg_b, "event[1] message mismatch");
+                }
+                other => panic!("expected DistMessage::Send at [1], got {other:?}"),
+            },
+            other => panic!("expected DistEvent::Message at [1], got {other:?}"),
+        }
+        match &events[2] {
+            DistEvent::Message(m) => match m.as_ref() {
+                DistMessage::Send { to, message, .. } => {
+                    assert_eq!(to, &pid_c, "event[2] to mismatch");
+                    assert_eq!(message, &msg_c, "event[2] message mismatch");
+                }
+                other => panic!("expected DistMessage::Send at [2], got {other:?}"),
+            },
+            other => panic!("expected DistEvent::Message at [2], got {other:?}"),
+        }
+
+        // Second poll: empty.
+        let events2 = adapter.poll(NO_WAIT).expect("second poll ok");
+        assert!(
+            events2.is_empty(),
+            "expected empty on subsequent poll, got {events2:?}"
+        );
+    }
+
+    #[test]
+    fn with_fanout_empty_input_yields_empty_polls() {
+        let (mut adapter, _sent) = MockAdapter::with_fanout(vec![]);
+
+        // First poll: empty even though it hasn't been called before.
+        let events1 = adapter.poll(NO_WAIT).expect("first poll ok");
+        assert!(
+            events1.is_empty(),
+            "expected empty on first poll with empty input, got {events1:?}"
+        );
+
+        // Second poll: still empty.
+        let events2 = adapter.poll(NO_WAIT).expect("second poll ok");
+        assert!(
+            events2.is_empty(),
+            "expected empty on second poll with empty input, got {events2:?}"
+        );
+    }
+
+    #[test]
+    fn with_fanout_send_is_silently_recorded() {
+        use erly_symbols::Pid;
+
+        let pid = Pid::new(atom("erly@127.0.0.1"), 1, 0, 1);
+        let (mut adapter, sent) = MockAdapter::with_fanout(vec![(pid, Term::Atom(atom("hello")))]);
+
+        // Send a DistMessage -- should record silently.
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).expect("send should succeed");
+
+        assert_eq!(sent.borrow().len(), 1, "expected one recorded send");
     }
 
     // -----------------------------------------------------------------------
