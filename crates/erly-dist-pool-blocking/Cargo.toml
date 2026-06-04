@@ -15,9 +15,7 @@ description = "Blocking thread-per-peer connection pool with reconnect and fan-o
 erly-dist-pool-types = { path = "../erly-dist-pool-types" }
 erly-symbols = { path = "../erly-symbols" }
 erly-erldist = { path = "../erly-erldist" }
-erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-rpc = { path = "../erly-rpc" }
-erly-rpc-blocking = { path = "../erly-rpc-blocking" }
 thiserror = { workspace = true }
 rand = { workspace = true }
 crossbeam-channel = { workspace = true }
@@ -25,4 +23,5 @@ crossbeam-channel = { workspace = true }
 [dev-dependencies]
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-erldist = { path = "../erly-erldist", features = ["test-helpers"] }
+erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }

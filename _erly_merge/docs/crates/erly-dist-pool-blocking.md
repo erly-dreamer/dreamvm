@@ -402,9 +402,7 @@ is out-of-domain (use the tokio sibling for Windows deployments).
 ## Dependencies
 
 - `erly-erldist` (Adapter trait + AdapterWaker)
-- `erly-erldist-blocking` (PipeWaker impl for waker bootstrap)
 - `erly-rpc` (Rpc state machine for worker threads)
-- `erly-rpc-blocking` (erly_rpc_blocking::drive, used by consumers)
 - `erly-dist-pool-types` (shared types)
 - `erly-symbols` (NodeName)
 - `crossbeam-channel` (cmd/event/reply channels)

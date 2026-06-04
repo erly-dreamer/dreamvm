@@ -1064,7 +1064,6 @@ dependencies = [
  "erly-erldist-blocking",
  "erly-otp-harness",
  "erly-rpc",
- "erly-rpc-blocking",
  "erly-symbols",
  "rand 0.9.4",
  "thiserror",
