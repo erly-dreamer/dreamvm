@@ -106,6 +106,27 @@ streaming `Decoder::feed_bytes(&[u8]) -> Vec<Event>` shape is in
 Open questions for the case where a future EPMD-shaped wire
 adds longer replies.
 
+### Version-negotiation helpers
+
+Re-exported from `negotiate.rs` at the crate root for adapters
+that need to compute a negotiated dist protocol version when
+constructing a `RegisterRequest` with non-default version fields:
+
+- `pub const OUR_DIST_HIGH: u16 = 6` -- the highest dist version
+  this library advertises. Mirrors `ERL_DIST_VER_HIGH` from
+  `dist.hrl` (OTP 25+).
+- `pub const OUR_DIST_LOW: u16 = 6` -- the lowest dist version
+  this library supports. Mirrors `ERL_DIST_VER_LOW`.
+- `pub fn best_version(their_low: u16, their_high: u16) -> u16`
+  -- computes the negotiated dist version from the peer's
+  advertised range (from `NodeRegistration`) and our
+  `OUR_DIST_LOW`/`OUR_DIST_HIGH`. Returns the highest mutually
+  supported version.
+
+Adapters (`erly-epmd-blocking`, `erly-epmd-tokio`) use these to
+set `RegisterRequest::highest_version` / `lowest_version` and to
+negotiate the version in `PortResponse::Found(NodeRegistration)`.
+
 ### Identity types
 
 - Node-name input is `&str` at the public surface. The EPMD
