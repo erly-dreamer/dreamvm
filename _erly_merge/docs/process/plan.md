@@ -76,55 +76,50 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-2 batch 5 drift-fix wave (2026-06). 11 DRIFT closed, 0 BLOCKERS.**
+**Axis-3 batch 11 + axis-2 batch 5 drift-fix waves (2026-06).**
 
-Six files fixed: `docs/design/otp-fixture-start-cluster.md`
-(status banner), `docs/companion/erly_companion.md` (superseded
-design banner + delivery-mechanism contradiction + outside-repo
-refs), `AGENTS.md` (stale node-tokio constraint + ADR-0024 -live
-suffix + XLive::connect name), `docs/process/plan.md` (closed
-BIF-codec oracle entry + stale batch markers),
-`docs/process/concurrency-buildout-plan.md` (historical banner +
-MSRV 1.75 -> 1.88), `docs/stewardship/posture.md`
-(blank-name placeholder).
+- **Axis-3 batch 11 (9 DRIFT + 2 COSMETIC closed across 12 crates):**
 
-Twelve-crate slice: erly-code BIF triplet, erly-global pair, erly-pg pair,
-erly-io-host pair, erly-file-host pair, erly-port-info-blocking.
+Twelve-crate slice: erly-anchor-tokio, erly-appup, erly-behaviours,
+erly-code-host-{blocking,core,tokio}, erly-elixir-{dbgi,spec}, erly-file,
+erly-file-blocking, erly-global-host-{blocking,tokio}.
 
-- **erly-code (Finding 1):** added counts to tests/encoding.rs (30) and
-  tests/decoding.rs (55) bullets; added inline decoder/badrpc routing
-  bullet for src/decoding.rs (58 tests, the only per-BIF systematic
-  badrpc coverage for 5 BIFs); added inline error tests bullet for
-  src/error.rs (5 tests).
-- **erly-code-blocking (Finding 2):** added counts to all three external
-  test file bullets (lifecycle 7, reply_unwrapping 25, realotp 3); added
-  inline error tests bullet for src/error.rs (7 tests).
-- **erly-global (Finding 3):** added counts to all four external test
-  file bullets (decoding 20, encoding 12, oracle 1, proptest 3); added
-  inline error tests bullet for src/error.rs (2 tests).
-- **erly-global-blocking (Finding 4):** the #[ignore] claim was already
-  corrected in a prior commit; remaining drift resolved: counts added to
-  all three external test file bullets (lifecycle 7, reply_unwrapping 12,
-  realotp 1); inline error tests bullet added for src/error.rs (7 tests).
-- **erly-pg (Finding 5):** added counts to all four external test file
-  bullets (decoding 23, encoding 15, oracle 1/9-scenarios, proptest 3);
-  added inline error/term-description tests bullet for src/error.rs
-  (10 tests).
-- **erly-pg-blocking (Finding 6):** added counts to all three external
-  test file bullets (lifecycle 6, reply_unwrapping 12, realotp 1); added
-  inline error tests bullet for src/error.rs (8 tests).
-- **erly-io-host-blocking (Finding 7):** added counts to both bullets
-  (tests/io_host.rs 22, tests/realotp.rs 1).
-- **erly-io-host-tokio (Finding 8):** added counts to both bullets
-  (tests/io_host.rs 20, tests/realotp.rs 1).
-- **erly-file-host-blocking (Finding 9):** added full ## Test strategy
-  section (tests/blocking_host.rs, 8 tests, per-test bullet descriptions).
-- **erly-file-host-tokio (Finding 10):** added full ## Test strategy
-  section (tests/tokio_host.rs, 8 tests, per-test bullet descriptions).
-- **erly-port-info-blocking (Finding 11):** added counts to all three
-  external test file bullets (lifecycle 8, reply_unwrapping 14, realotp 1);
-  added inline error tests bullet for src/error.rs (8 tests).
-- **erly-code-tokio:** clean (no findings).
+- **erly-anchor-tokio (Finding 1):** added ## Test strategy section before
+  ## DoD listing all four test locations with counts: lifecycle.rs (13),
+  reply_unwrapping.rs (12), realotp.rs (3), src/error.rs (12 inline).
+- **erly-appup (Finding 2):** replaced category bullets with per-file
+  entries covering all six test files with counts: unit_term_shapes.rs (45),
+  unit_errors.rs (26), unit_printer_regressions.rs (2), source_bytes.rs (7),
+  realfixture.rs (2), proptest_round_trip.rs (6).
+- **erly-behaviours (Finding 3):** added counts to all four external file
+  bullets; added inline surface tests bullet for src/surface.rs (3).
+- **erly-code-host-core (Finding 4):** corrected DoD count from 13 to 14;
+  added inline charlist encoder tests bullet for src/host.rs (2, protocol-
+  significant); renamed ## Test discipline to ## Test strategy.
+- **erly-elixir-dbgi (Finding 5):** added ## Test strategy section listing
+  all three test files with counts: unit.rs (36), fixture_beam.rs (11),
+  elixir_dbgi_oracle.rs (1, ADR 0008 oracle).
+- **erly-elixir-spec (Finding 6):** replaced category bullets with per-file
+  entries: src/adapter.rs (23 inline), cross_language_oracle.rs (6, ADR 0008).
+- **erly-file (Finding 7):** added counts to both test file bullets
+  (encoding.rs 18, decoding.rs 57); added src/error.rs bullet (8 inline).
+- **erly-file-blocking (Finding 8):** added counts to all three test file
+  bullets (lifecycle.rs 9, reply_unwrapping.rs 19, realotp.rs 1); added
+  src/error.rs bullet (6 inline).
+- **erly-global-host-tokio (Finding 9):** removed "full parity" and "mirrors
+  blocking sibling" claims from ## Test strategy and ## DoD; replaced with
+  accurate account of 17 tests covered plus the five deferred scenarios named.
+- **erly-code-host-{blocking,tokio} (cosmetic):** renamed ## Test coverage
+  to ## Test strategy in both docs.
+- **erly-global-host-blocking:** clean (no findings).
+
+- **Axis-2 batch 5 (11 DRIFT closed across 6 documents):**
+  `otp-fixture-start-cluster.md` status banner; `companion/erly_companion.md`
+  superseded-design banner + delivery-mechanism contradiction + outside-repo
+  refs; `AGENTS.md` stale node-tokio constraint + ADR-0024 -live suffix +
+  XLive::connect name; `plan.md` closed BIF-codec oracle entry + stale batch
+  markers; `concurrency-buildout-plan.md` historical banner + MSRV 1.75 ->
+  1.88; `posture.md` blank-name placeholder.
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
