@@ -1,0 +1,82 @@
+# net_kernel_oracle.toml -- committed differential oracle for
+# erly-net-kernel's BIF decoders
+# (parse_nodename_reply / parse_get_state_reply /
+#  parse_get_net_ticktime_reply / parse_allowed_reply).
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-net-kernel-oracle
+#
+# OTP (mise-pinned canonical): 29.0.1
+# Probe:   crates/xtask/oracles/net-kernel/probe.erl
+# Inputs:  crates/xtask/oracles/net-kernel/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description  -- scenario label
+#   bif          -- probe BIF type
+#   peer         -- probe peer type
+#   extra        -- scenario-specific setup or '-'
+#   reply_hex    -- term_to_binary hex of the raw reply
+
+[[entry]]
+description = "nodename returns Named for distributed peer"
+bif = "nodename"
+peer = "dist_peer"
+extra = "-"
+reply_hex = "8377166e6b5f646973745f70656572403132372e302e302e31"
+
+[[entry]]
+description = "nodename returns Ignored when net_kernel not running"
+bif = "nodename"
+peer = "nodist_peer"
+extra = "-"
+reply_hex = "83770769676e6f726564"
+
+[[entry]]
+description = "get_state static longnames for distributed peer"
+bif = "get_state"
+peer = "dist_peer"
+extra = "-"
+reply_hex = "83740000000477046e616d6577166e6b5f646973745f70656572403132372e302e302e317707737461727465647706737461746963770b6e616d655f646f6d61696e77096c6f6e676e616d657377096e616d655f747970657706737461746963"
+
+[[entry]]
+description = "get_state started=no when net_kernel not running"
+bif = "get_state"
+peer = "nodist_peer"
+extra = "-"
+reply_hex = "83740000000177077374617274656477026e6f"
+
+[[entry]]
+description = "get_net_ticktime returns Seconds for distributed peer"
+bif = "get_net_ticktime"
+peer = "dist_peer"
+extra = "-"
+reply_hex = "83613c"
+
+[[entry]]
+description = "get_net_ticktime returns Ignored when net_kernel not running"
+bif = "get_net_ticktime"
+peer = "nodist_peer"
+extra = "-"
+reply_hex = "83770769676e6f726564"
+
+[[entry]]
+description = "allowed returns Open when no restriction set"
+bif = "allowed"
+peer = "dist_peer"
+extra = "-"
+reply_hex = "83680277026f6b6a"
+
+[[entry]]
+description = "allowed returns Restricted after net_kernel:allow/1"
+bif = "allowed"
+peer = "dist_peer"
+extra = "allowed_restricted"
+reply_hex = "83680277026f6b6c00000001770c66616b65406578616d706c656a"
+
+[[entry]]
+description = "allowed returns Ignored when net_kernel not running"
+bif = "allowed"
+peer = "nodist_peer"
+extra = "-"
+reply_hex = "83770769676e6f726564"

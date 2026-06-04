@@ -380,6 +380,20 @@
 //!                              VALUES drift run-to-run and are not compared. Writes
 //!                              `msacc_oracle.toml` under `crates/erly-msacc/tests/fixtures/`.
 //!                              Requires OTP (`escript`) on PATH. See ADR 0008.
+//!   gen-net-kernel-oracle      Regenerate the erly-net-kernel BIF-decoder oracle by
+//!                              driving `oracles/net-kernel/probe.erl`: starts one
+//!                              distributed peer (longnames, 127.0.0.1) and one
+//!                              non-distributed peer (net_kernel not running); invokes
+//!                              nodename/0, get_state/0, get_net_ticktime/0, and allowed/0
+//!                              via rpc:call (distributed) or peer:call (non-dist); captures
+//!                              raw replies as `term_to_binary` hex. 9 scenarios covering
+//!                              distinct decoder branches (nodename Named/Ignored,
+//!                              get_state Static-longnames/No,
+//!                              get_net_ticktime Seconds/Ignored,
+//!                              allowed Open/Restricted/Ignored). Writes
+//!                              `net_kernel_oracle.toml` under
+//!                              `crates/erly-net-kernel/tests/fixtures/`. Requires `mise`
+//!                              and a reachable `epmd`. See ADR 0008.
 //!   gen-persistent-term-oracle Regenerate the erly-persistent-term BIF-decoder oracle by
 //!                              driving `oracles/persistent-term/probe.erl`: starts one real
 //!                              OTP peer node, erases persistent_term state between scenarios,
@@ -574,6 +588,7 @@ fn main() {
         Some("gen-cover-oracle") => exit_on_err(oracle::gen_cover_oracle()),
         Some("gen-msacc-fixtures") => exit_on_err(oracle::gen_msacc_fixtures()),
         Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
+        Some("gen-net-kernel-oracle") => exit_on_err(oracle::gen_net_kernel_oracle()),
         Some("gen-persistent-term-oracle") => exit_on_err(oracle::gen_persistent_term_oracle()),
         Some("gen-process-info-oracle") => exit_on_err(oracle::gen_process_info_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
@@ -631,6 +646,7 @@ fn usage() {
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
          gen-cover-fixtures, gen-cover-oracle, \
          gen-msacc-fixtures, gen-msacc-oracle, \
+         gen-net-kernel-oracle, \
          gen-persistent-term-oracle, \
          gen-process-info-oracle, \
          gen-pg-host-oracle, \

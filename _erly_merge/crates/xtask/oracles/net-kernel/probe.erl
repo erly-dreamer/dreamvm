@@ -1,0 +1,126 @@
+#!/usr/bin/env escript
+%%! -noshell
+%% net_kernel_probe.erl -- Erlang side of the erly-net-kernel
+%%                          differential oracle.
+%%
+%% Pins the four `net_kernel` query BIF decoders against the real OTP
+%% runtime: `nodename/0`, `get_state/0`, `get_net_ticktime/0`, `allowed/0`.
+%%
+%% Architecture:
+%%   The probe starts two peer nodes:
+%%
+%%   DistPeer   -- a fully distributed peer started with -name (longnames,
+%%                 host 127.0.0.1). BIF calls are made via rpc:call/4.
+%%                 The controller node must start with longnames so that
+%%                 rpc:call can reach the distributed peer; this constrains
+%%                 us to longnames-only distributed scenarios.
+%%   NodistPeer -- a non-distributed peer (no -name/-sname). The net_kernel
+%%                 gen_server is not running; BIFs return the `ignored`
+%%                 sentinel. Calls are made via peer:call/4 (the peer
+%%                 module's own channel, not distribution).
+%%
+%%   For each scenario the probe:
+%%     1. Reads one TSV input line:
+%%          <description><TAB><bif><TAB><peer><TAB><extra>
+%%     2. Optionally sets up peer state (e.g. calls `net_kernel:allow/1`
+%%        for the `allowed_restricted` extra).
+%%     3. Invokes the declared BIF on the declared peer, capturing the
+%%        raw reply term (the exact wire shape the erly-net-kernel
+%%        decoders will see).
+%%     4. Emits one TSV output line: <description><TAB><reply_hex>
+%%
+%% Input TSV format (one line per scenario):
+%%   description -- human-readable label, echoed back in the oracle
+%%   bif         -- one of: nodename | get_state | get_net_ticktime | allowed
+%%   peer        -- one of: dist_peer | nodist_peer
+%%   extra       -- allowed_restricted | -
+%%
+%% OTP source:
+%%   ~/github/erlang/otp/lib/kernel/src/net_kernel.erl
+%% See ADR 0008 for the oracle discipline.
+
+-mode(compile).
+
+main(_) ->
+    _ = os:cmd("epmd -daemon"),
+    timer:sleep(200),
+    %% Start as a longnames node so rpc:call to the distributed peer works.
+    {ok, _} = net_kernel:start(['nk_oracle_ctrl@127.0.0.1', longnames]),
+    erlang:set_cookie(node(), 'nk_oracle_cookie'),
+    Common = #{connection => standard_io,
+               args => ["-setcookie", "nk_oracle_cookie"]},
+
+    %% Distributed peer: longnames, host 127.0.0.1.
+    {ok, DistPeer, DistPeerNode} = peer:start_link(
+        Common#{name => nk_dist_peer,
+                host => "127.0.0.1",
+                longnames => true}
+    ),
+
+    %% Non-distributed peer: no -name/-sname, net_kernel not running.
+    {ok, NodistPeer, _} = peer:start_link(
+        #{connection => standard_io}
+    ),
+
+    Lines = read_lines(),
+    lists:foreach(
+        fun(Line) ->
+            run_scenario(DistPeerNode, NodistPeer, Line)
+        end,
+        Lines
+    ),
+    peer:stop(DistPeer),
+    peer:stop(NodistPeer),
+    halt(0).
+
+read_lines() ->
+    case io:get_line("") of
+        eof -> [];
+        {error, _} -> [];
+        Line -> [string:trim(Line, trailing, "\n") | read_lines()]
+    end.
+
+run_scenario(_DistPeerNode, _NodistPeer, "") ->
+    ok;
+run_scenario(DistPeerNode, NodistPeer, Line) ->
+    [Desc, Bif, Peer, Extra] = string:split(Line, "\t", all),
+    Reply = invoke(DistPeerNode, NodistPeer, Bif, Peer, Extra),
+    ReplyHex = bin2hex(term_to_binary(Reply)),
+    io:format("~s\t~s~n", [Desc, ReplyHex]).
+
+%% ---------------------------------------------------------------------------
+%% invoke/5 -- dispatch on (bif, peer, extra)
+%% ---------------------------------------------------------------------------
+
+invoke(DistPeerNode, _NodistPeer, Bif, "dist_peer", Extra) ->
+    maybe_setup_allowed(DistPeerNode, Extra),
+    rpc:call(DistPeerNode, net_kernel, list_to_atom(Bif), []);
+
+invoke(_DistPeerNode, NodistPeer, Bif, "nodist_peer", _Extra) ->
+    peer:call(NodistPeer, net_kernel, list_to_atom(Bif), []);
+
+invoke(_, _, _, Unknown, _) ->
+    exit({unknown_peer, Unknown}).
+
+%% ---------------------------------------------------------------------------
+%% Helpers
+%% ---------------------------------------------------------------------------
+
+%% For `allowed_restricted`: call `net_kernel:allow/1` on the distributed
+%% peer to add a deterministic fake node name to the allow list before
+%% calling `allowed/0`. This produces the `{ok, ['fake@example']}` shape.
+%%
+%% `net_kernel:allow/1` is additive for the peer's lifetime, so only the
+%% `allowed_restricted` scenario should follow an `allowed` Open scenario
+%% that depends on the empty list; the inputs.toml orders them correctly
+%% (Open before Restricted).
+maybe_setup_allowed(DistPeerNode, "allowed_restricted") ->
+    rpc:call(DistPeerNode, net_kernel, allow, [['fake@example']]);
+maybe_setup_allowed(_DistPeerNode, _Extra) ->
+    ok.
+
+bin2hex(B) ->
+    binary_to_list(<< <<(hex_digit(N))>> || <<N:4>> <= B >>).
+
+hex_digit(N) when N < 10 -> $0 + N;
+hex_digit(N) -> $a + N - 10.
