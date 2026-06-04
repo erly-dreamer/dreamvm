@@ -1899,13 +1899,28 @@ fn bif_process_flag(
         // monitor_nodes/2`.
         if elems.len() == 2 {
             let prev_count = proc.flags.monitor_nodes_count;
+            // The tuple form (`{monitor_nodes, MapOpts}`) is OTP's
+            // option-bearing subscription surface. Track the
+            // info-style count separately so the nodeup/nodedown
+            // drain knows to emit a 3-tuple `{nodeup, Node, InfoList}`
+            // for these subscribers rather than the bare 2-tuple.
+            // The MapOpts payload itself (connection_id /
+            // nodedown_reason / node_type filter) is not yet plumbed
+            // into the info list -- DREAM emits a minimal
+            // `[{node_type, visible}]` info list, which is enough for
+            // `global` / `global_group`'s pattern-matched
+            // `handle_info({nodeup, _Node, _Info}, ...)` clauses.
             let result = match &value.0 {
                 Repr::Atom(a) if is_atom_named_idx(a, "true") => {
                     proc.flags.monitor_nodes_count = prev_count.saturating_add(1);
+                    proc.flags.monitor_nodes_with_info_count =
+                        proc.flags.monitor_nodes_with_info_count.saturating_add(1);
                     Ok(Term::from(prev_count as i64))
                 }
                 Repr::Atom(a) if is_atom_named_idx(a, "false") => {
                     proc.flags.monitor_nodes_count = prev_count.saturating_sub(1);
+                    proc.flags.monitor_nodes_with_info_count =
+                        proc.flags.monitor_nodes_with_info_count.saturating_sub(1);
                     Ok(Term::from(prev_count as i64))
                 }
                 _ => Err(Exception::badarg_no_interner()),

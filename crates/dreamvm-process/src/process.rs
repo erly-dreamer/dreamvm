@@ -165,6 +165,27 @@ pub struct ProcessFlags {
     /// OTP source: `erts/emulator/beam/bif.c::process_flag_2` `am_monitor_nodes`
     /// arm and `erts/emulator/beam/erl_process.h::MONITOR_NODES`.
     pub monitor_nodes_count: u32,
+
+    /// Subset of `monitor_nodes_count` that subscribed via the tuple form
+    /// (`process_flag({monitor_nodes, MapOpts}, true)`). Each such
+    /// subscription wants the 3-tuple `{nodeup, Node, InfoList}` shape
+    /// rather than the bare 2-tuple `{nodeup, Node}`.
+    ///
+    /// `global` and `global_group` both subscribe via the tuple form
+    /// (`net_kernel:monitor_nodes(true, #{connection_id => true})`) and
+    /// reject the bare 2-tuple as "unexpected" -- so without honouring
+    /// this distinction, their cross-node-name-registry sync silently
+    /// never fired.
+    ///
+    /// The drain (`DreamNode::drain_pending_nodeups`) emits
+    /// `with_info_count` 3-tuple messages and `count - with_info_count`
+    /// 2-tuple messages per nodeup event. The split is per-subscription,
+    /// matching OTP's "one message per net_kernel:monitor_nodes call"
+    /// model.
+    ///
+    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2` and
+    /// `erts/emulator/beam/bif.c::process_flag_2` (the tuple-form arm).
+    pub monitor_nodes_with_info_count: u32,
 }
 
 impl Default for ProcessFlags {
@@ -176,6 +197,7 @@ impl Default for ProcessFlags {
             async_dist: false,
             sensitive: false,
             monitor_nodes_count: 0,
+            monitor_nodes_with_info_count: 0,
         }
     }
 }

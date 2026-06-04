@@ -1827,6 +1827,14 @@ impl DreamNode {
             .atom_table
             .intern("nodeup")
             .expect("atom table cap exceeded interning `nodeup`");
+        let node_type_atom_idx = self
+            .atom_table
+            .intern("node_type")
+            .expect("atom table cap exceeded interning `node_type`");
+        let visible_atom_idx = self
+            .atom_table
+            .intern("visible")
+            .expect("atom table cap exceeded interning `visible`");
         let mut delivered = 0usize;
         while let Some(node_name) = self.pending_nodeups.pop_front() {
             let node_atom_idx = self
@@ -1836,24 +1844,32 @@ impl DreamNode {
             // The subscriber set is dynamic (a process can flip its
             // monitor_nodes_count via `process_flag` in any slot), so
             // walk the table at delivery time rather than caching a
-            // pid list.
-            let subscribers: Vec<ErlPid> = proc_table
+            // pid list. Capture each subscriber's bare-vs-info split so
+            // the delivery pass emits the right tuple shape per
+            // subscription.
+            let subscribers: Vec<(ErlPid, u32, u32)> = proc_table
                 .iter_pids()
-                .filter(|pid| {
-                    proc_table
-                        .get(pid)
-                        .map(|p| p.flags.monitor_nodes_count > 0)
-                        .unwrap_or(false)
+                .filter_map(|pid| {
+                    proc_table.get(&pid).and_then(|p| {
+                        let total = p.flags.monitor_nodes_count;
+                        let with_info = p.flags.monitor_nodes_with_info_count;
+                        if total > 0 {
+                            Some((pid, total, with_info))
+                        } else {
+                            None
+                        }
+                    })
                 })
                 .collect();
             if trace {
                 let labels: Vec<String> = subscribers
                     .iter()
-                    .map(|pid| {
-                        proc_table
+                    .map(|(pid, total, with_info)| {
+                        let name = proc_table
                             .registered_name(pid)
-                            .map(|a| format!("{}({})", a.as_str(), pid.id()))
-                            .unwrap_or_else(|| format!("?({})", pid.id()))
+                            .map(|a| a.as_str().to_string())
+                            .unwrap_or_else(|| "?".to_string());
+                        format!("{name}({}):total={total},info={with_info}", pid.id())
                     })
                     .collect();
                 eprintln!(
@@ -1863,19 +1879,39 @@ impl DreamNode {
                     labels.join(", ")
                 );
             }
-            for pid in subscribers {
-                let msg = Term(Repr::Tuple(vec![
-                    Term(Repr::Atom(nodeup_atom_idx.clone())),
-                    Term(Repr::Atom(node_atom_idx.clone())),
-                ]));
-                // `deliver_external` enqueues + flips Waiting -> Runnable +
-                // queues the wakeup -- the canonical contract for any
-                // outside-the-slot delivery. Without the status flip, pg's
-                // gen_server stays parked, never runs handle_info, and the
-                // cross-node discover send never fires (the root cause of
-                // the original Phase 6.3 G1b wedge).
-                if proc_table.deliver_external(&pid, msg) {
-                    delivered += 1;
+            for (pid, total, with_info) in subscribers {
+                // OTP emits one message per net_kernel:monitor_nodes call.
+                // Subscribers that used the tuple form get the 3-tuple
+                // `{nodeup, Node, [{node_type, visible}]}`; subscribers
+                // that used the bare-atom form get the 2-tuple
+                // `{nodeup, Node}`. We honour the split: emit
+                // `with_info` 3-tuples and `total - with_info` 2-tuples.
+                let bare_count = total.saturating_sub(with_info);
+                for _ in 0..with_info {
+                    let info_list = Term(Repr::Cons(Box::new((
+                        Term(Repr::Tuple(vec![
+                            Term(Repr::Atom(node_type_atom_idx.clone())),
+                            Term(Repr::Atom(visible_atom_idx.clone())),
+                        ])),
+                        Term(Repr::Nil),
+                    ))));
+                    let msg = Term(Repr::Tuple(vec![
+                        Term(Repr::Atom(nodeup_atom_idx.clone())),
+                        Term(Repr::Atom(node_atom_idx.clone())),
+                        info_list,
+                    ]));
+                    if proc_table.deliver_external(&pid, msg) {
+                        delivered += 1;
+                    }
+                }
+                for _ in 0..bare_count {
+                    let msg = Term(Repr::Tuple(vec![
+                        Term(Repr::Atom(nodeup_atom_idx.clone())),
+                        Term(Repr::Atom(node_atom_idx.clone())),
+                    ]));
+                    if proc_table.deliver_external(&pid, msg) {
+                        delivered += 1;
+                    }
                 }
             }
         }
