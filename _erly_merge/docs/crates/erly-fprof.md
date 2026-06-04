@@ -520,13 +520,6 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
 
 ### Deferred (with engineering reason)
 
-- **Aggregation oracle.** `FprofAnalysis::compute` replicates
-  `fprof:analyse/1` `{totals, true}` output; differential
-  testing against `fprof:analyse/1`'s text output (parsed via
-  `file:consult/1`) is deferred. *Engineering reason:* parsing
-  Erlang source via `erl_scan`/`erl_parse` is a separate lift.
-  Trigger: a consumer surfacing with a parity gap between
-  `FprofAnalysis` output and `fprof:analyse/1`.
 - **Analysis-text reader.** `fprof:analyse/1` writes a
   pretty-printed Erlang source-text file (default
   `fprof.analysis`). v0.1 does not parse it. *Engineering
@@ -578,8 +571,13 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   `dbg:trace_client(file, FixturePath)` with a counting
   handler against each fixture and emits per-fixture TOML
   pinning: per-tag event counts (e.g. `{call, 1234}`,
-  `{return_to, 1234}`), total event count, and per-MFA call
-  counts (top 20 by count, sorted lexically by MFA string).
+  `{return_to, 1234}`), total event count, per-MFA call
+  counts (top 20 by count, sorted lexically by MFA string),
+  and -- via `kind = "analysis"` entries -- per-MFA `cnt /
+  acc_us / own_us` triples captured from `fprof:analyse/1`'s
+  `{totals, true}, {details, false}, no_callers` output. The
+  analysis-tier differential asserts `FprofAnalysis::compute`
+  reproduces those numbers exactly.
 - Per-error-variant unit tests using hand-corrupted bytes.
 - Property test (proptest): `parse` never panics on
   arbitrary bytes.
@@ -639,13 +637,13 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
 
 ## Open questions
 
-1. **Aggregator landing shape.** Deferred above. Options:
-   (a) extend this crate with an `analyse` module; (b) split
-   into a separate `erly-fprof-analyse` layer-4 crate. The
-   aggregator depends on no new deps the parser does not
-   already need, so (a) is simpler; (b) is cleaner if the
-   aggregation surface grows substantially. Defer the choice
-   until the first consumer surfaces.
+1. **Aggregator landing shape -- resolved.** Landed as option
+   (a): an `analysis` module in this crate exposing
+   `FprofAnalysis::compute`, differential-tested against
+   `fprof:analyse/1` per ADR 0008. A split to a separate
+   `erly-fprof-analyse` layer-4 crate stays available if the
+   aggregation surface grows substantially; no consumer has
+   surfaced demand for it.
 2. **`Pid` creation==0 interaction.** Resolved by ADR 0012.
    `Pid::new` now accepts `creation==0`; the fixture generator
    no longer starts `net_kernel` before recording.

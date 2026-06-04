@@ -809,6 +809,14 @@ conversion is needed at this layer.
   equals input length); a truncated tail surfaces as
   `TruncatedFrameHeader` or `TruncatedFrameBody`; an invalid
   `Op` byte surfaces as `UnknownFrameOp`.
+- Streaming-resync iterator tests (ADR 0020) covering
+  `iter_frames` / `event_stream`: a clean input yields no
+  `StreamItem::Corruption`; a corrupted middle byte yields
+  `Corruption { bytes_skipped > 0, .. }` and resumes on the
+  next valid frame; a truncated tail yields a final
+  `StreamItem::Error`; and an input with no valid resync
+  candidate yields a terminal error rather than spinning. Live
+  at `crates/erly-trace-events/tests/streaming_resync.rs`.
 - Per-tag unit tests covering each tag's "wrong shape" failure
   path (e.g. `call` with a 4-arity MFA tuple, `gc_minor_start`
   with a non-list payload).

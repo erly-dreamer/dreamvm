@@ -213,10 +213,6 @@ Interim pinning (cross-substrate state-machine tests per ADR 0036 criterion
 
 ## Open questions
 
-- **Pool-death observability** (deferred, see Out of scope): a consumer that
-  needs a proactive health signal before the next inbound request. Trigger:
-  consumer reporting pool collapse between requests. No v0.1 blocker; the
-  `ErpcEvent::PoolShutdown` path is the current signal.
 - **Benchmarks** (deferred per ADR 0015): trigger is profiling showing host
   dispatch on a measured-hot path. Not a v0.1 blocker.
 

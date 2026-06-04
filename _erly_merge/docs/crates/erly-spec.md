@@ -288,12 +288,6 @@ surface returns the uninhabited `TypeRef`s only.
   behaviour module's `-callback` set. Multi-module work
   belongs in a higher-tier consumer; this crate stays
   single-module.
-- **OTP 28+ `nominal` types.** Tool-builder test: a recent
-  OTP-shipped module declaring `-nominal foo()`. Engineering
-  reason: `nominal` is OTP-28+ syntax (`erts/preloaded/src/
-  erlang.erl::nominal/0` referenced from `compiler/src/
-  erl_lint.erl`). Already covered: `TypeDeclKind::Nominal` is
-  a v0.1 variant. **Not deferred -- in scope.**
 - **Spec-from-Elixir test fixtures.** Tool-builder test: an
   Elixir module's compiled `.beam` carries `-spec` attributes
   (Elixir's `@spec` compiles to Erlang abstract format). A

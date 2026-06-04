@@ -435,29 +435,22 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    was added for the peer-side-expanded "every process" case. Two of
    four realotp tests passed under restricted patterns and are
    un-`#[ignore]`'d.
-5. **`io:format` dual-write hang on -noshell node (blocks 1 eprof
-   test + 3 fprof tests).** `eprof:analyze/2`'s `print_bp_mfa` calls
-   `io:format(Format, Strings)` *twice* per row -- once to the
-   user-supplied Fd, once to the default group_leader (`eprof.erl`
-   lines 790-791). When `n > 0` call_time entries exist, the second
-   write blocks indefinitely on a node started with `-noshell` (the
-   default for `OtpFixture` peers): user_drv exists but has no shell,
-   and io:format to the default group_leader hangs. fprof has the
-   same pattern in `profile/1`. Verified empirically: with `n=0`
-   eprof:analyze returns `nothing_to_analyze` in 226us; with `n>0`
-   it hits the client's 30s timeout regardless of how narrow the
-   trace pattern is. Two paths forward, neither trivial:
-   - File an upstream OTP issue / patch (drop the second
-     `io:format(Format, Strings)` -- it's strictly redundant when an
-     explicit Fd is provided).
-   - Workaround: before calling analyze, redirect the eprof
-     gen_server's group_leader to a sink process (e.g. spawn
-     `fun() -> receive _ -> ok end end` and `group_leader(Sink,
-     EprofPid)`). Restore on completion.
-   Until either lands, `manual_named_profiling_observes_workload` and
-   the three fprof realotp tests stay gated with the specific reason.
-   This is a real upstream finding; worth a `docs/upstream-footguns.md`
-   entry as well.
+5. **`io:format` dual-write hang on dead-Gleader RPC -- RESOLVED.**
+   The originally-suspected `-noshell` angle was wrong; the real
+   mechanism is group-leader inheritance from the `rpc:call` worker
+   into the eprof gen_server (and into fprof's `#profile{}` /
+   `#analyse{}` GL capture). When `Rpc::call` defaults `Gleader`
+   to the synthesised `self_pid`, eprof's per-row second
+   `io:format/2` (`eprof.erl:791`) resolves Fd via the gen_server's
+   inherited dead GL and blocks until the RPC timeout. Mitigation:
+   `Rpc::set_default_gleader(Some(peer_user_pid))`, bootstrapped at
+   `connect` via `erlang:whereis(user)`. The previously-`#[ignore]`d
+   realotp tests now run and pass; see
+   `EprofClient::bootstrap_default_gleader` for the canonical idiom.
+   Full mechanism + reproducer notes live in
+   `docs/upstream-footguns.md` under
+   "eprof:analyze/2 and fprof:profile/1 hang when the rpc:call
+   Gleader slot points at a dead process."
 
 ## Notes on design choices
 
