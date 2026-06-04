@@ -1,0 +1,121 @@
+# inputs.toml -- curated oracle scenarios for erly-process-info.
+#
+# Each [[input]] covers one distinct reply-shape category (or
+# behavioural guarantee) from `erlang:process_info/1,2` and
+# `erlang:processes/0`. The probe spawns three long-lived target pids
+# on the peer:
+#   TargetPid   -- anonymous, no registered name, empty dictionary
+#   NamedPid    -- registered as `oracle_named`
+#   DictPid     -- application_controller (always has OTP-internal dict entries)
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   scenario     -- one of:
+#                     single_item        erlang:process_info(Pid, Item)
+#                     multi_item         erlang:process_info(Pid, [I1, I2, ...])
+#                     all_items          erlang:process_info(Pid)
+#                     dead_pid           erlang:process_info(DeadPid, [memory])
+#                     named_pid          erlang:process_info(NamedPid, [registered_name])
+#                     unregistered_name  erlang:process_info(Pid, [registered_name]) -> []
+#                     dict_pid           erlang:process_info(DictPid, [dictionary])
+#                     processes          erlang:processes()
+#   extra        -- Item atom (single_item uses list form [Item]), comma-separated atoms (multi_item),
+#                   or "-" (all others)
+
+# ---------------------------------------------------------------------------
+# processes/0
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "processes/0 returns non-empty pid list"
+scenario    = "processes"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# process_info/1 -- BIF-default all-items form
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "process_info/1 BIF-default proplist"
+scenario    = "all_items"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# single-item queries (cover distinct reply shapes)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "single-item memory (nonneg integer)"
+scenario    = "single_item"
+extra       = "memory"
+
+[[input]]
+description = "single-item message_queue_len (nonneg integer zero)"
+scenario    = "single_item"
+extra       = "message_queue_len"
+
+[[input]]
+description = "single-item status (atom enum)"
+scenario    = "single_item"
+extra       = "status"
+
+[[input]]
+description = "single-item trap_exit (bool atom)"
+scenario    = "single_item"
+extra       = "trap_exit"
+
+[[input]]
+description = "single-item links (list, empty for isolated pid)"
+scenario    = "single_item"
+extra       = "links"
+
+[[input]]
+description = "single-item current_function (MFA triple)"
+scenario    = "single_item"
+extra       = "current_function"
+
+# ---------------------------------------------------------------------------
+# multi-item queries
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "multi-item [memory, message_queue_len]"
+scenario    = "multi_item"
+extra       = "memory,message_queue_len"
+
+[[input]]
+description = "multi-item [status, priority, trap_exit]"
+scenario    = "multi_item"
+extra       = "status,priority,trap_exit"
+
+# ---------------------------------------------------------------------------
+# registered_name: [] when absent vs atom when present
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "registered_name absent returns []"
+scenario    = "unregistered_name"
+extra       = "-"
+
+[[input]]
+description = "registered_name present returns atom"
+scenario    = "named_pid"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# dictionary: non-empty (application_controller has OTP-internal entries)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "dictionary non-empty proplist"
+scenario    = "dict_pid"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# dead-pid -> undefined
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "dead pid returns undefined"
+scenario    = "dead_pid"
+extra       = "-"

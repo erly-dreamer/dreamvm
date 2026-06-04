@@ -377,6 +377,18 @@
 //!                              `persistent_term_oracle.toml` under
 //!                              `crates/erly-persistent-term/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd`. See ADR 0008.
+//!   gen-process-info-oracle    Regenerate the erly-process-info BIF-decoder oracle by
+//!                              driving `oracles/process-info/probe.erl`: starts one real
+//!                              OTP peer node, spawns three long-lived target pids (anonymous,
+//!                              named, dict-populated), invokes process_info/1,2 and
+//!                              processes/0 via rpc:call, and captures raw replies as
+//!                              `term_to_binary` hex. 13 scenarios covering distinct reply-shape
+//!                              categories (processes/0, BIF-default all-items, single-item
+//!                              integer/enum/bool/list/MFA, multi-item, registered_name absent
+//!                              vs present, non-empty dictionary, dead-pid undefined). Writes
+//!                              `process_info_oracle.toml` under
+//!                              `crates/erly-process-info/tests/fixtures/`. Requires `mise`
+//!                              and a reachable `epmd`. See ADR 0008.
 //!   gen-supervisor-oracle      Regenerate the erly-supervisor BIF-decoder oracle by
 //!                              driving `oracles/supervisor/probe.erl`: starts one real
 //!                              OTP peer node, compiles and loads an inline supervisor
@@ -548,6 +560,7 @@ fn main() {
         Some("gen-msacc-fixtures") => exit_on_err(oracle::gen_msacc_fixtures()),
         Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
         Some("gen-persistent-term-oracle") => exit_on_err(oracle::gen_persistent_term_oracle()),
+        Some("gen-process-info-oracle") => exit_on_err(oracle::gen_process_info_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
         Some("gen-supervisor-oracle") => exit_on_err(oracle::gen_supervisor_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
@@ -603,6 +616,7 @@ fn usage() {
          gen-cover-fixtures, gen-cover-oracle, \
          gen-msacc-fixtures, gen-msacc-oracle, \
          gen-persistent-term-oracle, \
+         gen-process-info-oracle, \
          gen-pg-host-oracle, \
          gen-supervisor-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \
