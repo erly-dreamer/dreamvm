@@ -83,13 +83,13 @@ pub struct ShutdownResult { /* ... */ }
 
 ## Definition of done
 
-- [ ] `just preflight` passes.
-- [ ] Layer 4 in xtask layer_map.
-- [ ] Both `erly-dist-pool-blocking` and `erly-dist-pool-tokio`
+- [x] `just preflight` passes.
+- [x] Layer 4 in xtask layer_map.
+- [x] Both `erly-dist-pool-blocking` and `erly-dist-pool-tokio`
   depend on this crate and re-export its types from their
   prelude.
-- [ ] Type shape matches the dist-pool scope docs verbatim.
-- [ ] No tokio, std::thread, or any runtime-specific dep.
+- [x] Type shape matches the dist-pool scope docs verbatim.
+- [x] No tokio, std::thread, or any runtime-specific dep.
 
 ## Trust model
 
@@ -97,10 +97,20 @@ Sans-io types only; no trust questions.
 
 ## Test strategy
 
-- Round-trip serde tests if the types gain serde impls
-  (deferred until a consumer needs them).
-- Pattern-exhaustiveness lint tests on the `#[non_exhaustive]`
-  enums.
+This crate contains only type declarations, `impl Display`, and
+standard derives. There are no parsers, encoders, or state
+machines to unit-test at the codec level. Test obligations:
+
+- **Compile-time coverage**: the crate compiles correctly as a
+  dependency of both pool crates; any type-shape regression
+  fails their test suites.
+- **Round-trip serde tests**: deferred until a consumer needs
+  serde impls (no `serde` feature exists yet).
+- The public enums are intentionally exhaustive (no
+  `#[non_exhaustive]`): both pool crates own the full event
+  surface and non-exhaustive guards would force unnecessary
+  wildcard arms on consumers. If a variant is added the pool
+  crates update their match sites at the same time.
 
 ## Performance budget
 
