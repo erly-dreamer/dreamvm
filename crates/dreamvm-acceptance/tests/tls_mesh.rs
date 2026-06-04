@@ -295,12 +295,16 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     // 3. Dist-link nodedown: subscribe the survivors, drop m2, assert the
     //    survivors deliver {nodedown, m2@...} at the dist-link level.
     let victim = NODE_NAMES[1].to_string();
-    nodes[0]
-        .node
-        .monitor_nodes(&rx_pids[0].clone(), false, false);
-    nodes[2]
-        .node
-        .monitor_nodes(&rx_pids[2].clone(), false, false);
+    let rx0 = rx_pids[0].clone();
+    let rx2 = rx_pids[2].clone();
+    {
+        let n = &mut nodes[0];
+        n.node.monitor_nodes(&rx0, false, false, &mut n.proc_table);
+    }
+    {
+        let n = &mut nodes[2];
+        n.node.monitor_nodes(&rx2, false, false, &mut n.proc_table);
+    }
 
     // Drop m2: tear down its links + listener. The survivors observe the dist
     // connection close on their next poll (the same path a kill -9 triggers).
@@ -372,8 +376,10 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     // during the connect race would land in a mailbox we can inspect.
     let rx1 = n1.spawn_registered("mesh_rx");
     let rx2 = n2.spawn_registered("mesh_rx");
-    n1.node.monitor_nodes(&rx1, false, false);
-    n2.node.monitor_nodes(&rx2, false, false);
+    n1.node
+        .monitor_nodes(&rx1, false, false, &mut n1.proc_table);
+    n2.node
+        .monitor_nodes(&rx2, false, false, &mut n2.proc_table);
 
     // Detach both acceptors onto spawned tasks so each node's dial can run
     // concurrently with its own accept (the daemon's exact shape).

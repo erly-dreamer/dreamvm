@@ -80,7 +80,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
         .expect("DREAM hub must listen + register with EPMD");
 
     // Subscribe to node up/down events (plain monitor_nodes(true)).
-    node.monitor_nodes(&subscriber, false, false);
+    node.monitor_nodes(&subscriber, false, false, &mut proc_table);
 
     // The peer dials in.
     let peer_task = spawn_initiator(PEER, HUB, epmd_addr);

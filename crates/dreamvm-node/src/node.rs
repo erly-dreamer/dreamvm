@@ -156,33 +156,6 @@ pub struct SeedDialOutcome {
     pub failed: Vec<(String, String)>,
 }
 
-/// A `net_kernel:monitor_nodes/2` subscription: which local process wants node
-/// up/down events and with which info options.
-///
-/// DREAM has no `net_kernel` Erlang process (the coordinator stands in for it at
-/// the Rust level, see the crate scope doc), so the subscriber set lives here on
-/// the coordinator -- the L9 object that owns node lifecycle and therefore knows
-/// when a peer goes down.
-///
-/// # OTP citation
-///
-/// `lib/kernel/src/net_kernel.erl` `monitor_nodes/1,2`: a subscriber is recorded
-/// with its option set (`node_type`, `nodedown_reason`, `connection_id`); on a
-/// nodedown the kernel sends `{nodedown, Node}` (no opts) or `{nodedown, Node,
-/// InfoList}` (opts) to each matching subscriber.
-#[derive(Debug, Clone)]
-struct NodeMonitor {
-    /// The subscribing local process.
-    pid: ErlPid,
-    /// Whether this subscription requested the `Info` map / list form
-    /// (`{nodedown, Node, Info}`) via any `monitor_nodes/2` option. A plain
-    /// `monitor_nodes(true)` records `with_info = false` and gets `{nodedown,
-    /// Node}`.
-    with_info: bool,
-    /// Whether the subscription asked for `nodedown_reason` in the info.
-    want_reason: bool,
-}
-
 /// One peer in the unified cluster pool: its live connection + how it joined.
 struct PooledPeer {
     /// The established distribution connection (handshake + codec + per-conn
@@ -347,14 +320,6 @@ pub struct DreamNode {
     /// also flips the dialer onto the TLS path. This is the seam B2 wires from
     /// `dream.toml`'s `[dist]` TLS section.
     tls: Option<DistTlsConfig>,
-    /// `net_kernel:monitor_nodes` subscribers.
-    ///
-    /// Local processes that asked to be told when a node joins or leaves the
-    /// cluster. On a peer disconnect, [`DreamNode::poll_all`] delivers
-    /// `{nodedown, Node}` (or `{nodedown, Node, Info}`) to each subscriber.
-    /// DREAM has no `net_kernel` process, so this set is the coordinator's --
-    /// the L9 object that observes peer lifecycle. See [`NodeMonitor`].
-    node_monitors: Vec<NodeMonitor>,
     /// Pending `{nodeup, Node}` deliveries: peer node names that joined the
     /// pool since the last drain.
     ///
@@ -458,7 +423,6 @@ impl DreamNode {
             listener: None,
             registered_identity: None,
             tls: None,
-            node_monitors: Vec::new(),
             pending_nodeups: std::collections::VecDeque::new(),
             pg_host: None,
             pg_outbound: None,
@@ -1458,31 +1422,64 @@ impl DreamNode {
     /// `lib/kernel/src/net_kernel.erl` `monitor_nodes/2`: records the subscriber
     /// + option set; nodedown delivers `{nodedown, Node}` or `{nodedown, Node,
     /// Info}` per the options.
-    pub fn monitor_nodes(&mut self, pid: &ErlPid, with_info: bool, want_reason: bool) {
-        if !self
-            .node_monitors
-            .iter()
-            .any(|m| &m.pid == pid && m.with_info == with_info && m.want_reason == want_reason)
-        {
-            self.node_monitors.push(NodeMonitor {
-                pid: pid.clone(),
-                with_info,
-                want_reason,
-            });
+    pub fn monitor_nodes(
+        &self,
+        pid: &ErlPid,
+        with_info: bool,
+        want_reason: bool,
+        proc_table: &mut ProcessTable,
+    ) {
+        let Some(proc) = proc_table.get_mut(pid) else {
+            return;
+        };
+        proc.flags.monitor_nodes_count = proc.flags.monitor_nodes_count.saturating_add(1);
+        if with_info {
+            proc.flags.monitor_nodes_with_info_count =
+                proc.flags.monitor_nodes_with_info_count.saturating_add(1);
+            if want_reason {
+                proc.flags.monitor_nodes_with_reason_count =
+                    proc.flags.monitor_nodes_with_reason_count.saturating_add(1);
+            }
         }
     }
 
     /// Cancel a local process's node-event subscription
     /// (`net_kernel:monitor_nodes(false, _)`).
     ///
-    /// Removes every subscription held by `pid`. No-op if it had none.
-    pub fn demonitor_nodes(&mut self, pid: &ErlPid) {
-        self.node_monitors.retain(|m| &m.pid != pid);
+    /// Decrements the per-process subscription counters on the ProcessTable.
+    /// No-op if the process has no live subscription or has exited.
+    pub fn demonitor_nodes(
+        &self,
+        pid: &ErlPid,
+        with_info: bool,
+        want_reason: bool,
+        proc_table: &mut ProcessTable,
+    ) {
+        let Some(proc) = proc_table.get_mut(pid) else {
+            return;
+        };
+        proc.flags.monitor_nodes_count = proc.flags.monitor_nodes_count.saturating_sub(1);
+        if with_info {
+            proc.flags.monitor_nodes_with_info_count =
+                proc.flags.monitor_nodes_with_info_count.saturating_sub(1);
+            if want_reason {
+                proc.flags.monitor_nodes_with_reason_count =
+                    proc.flags.monitor_nodes_with_reason_count.saturating_sub(1);
+            }
+        }
     }
 
-    /// Number of active `monitor_nodes` subscriptions (tests / diagnostics).
-    pub fn node_monitor_count(&self) -> usize {
-        self.node_monitors.len()
+    /// Count active `monitor_nodes` subscribers across the ProcessTable
+    /// (tests / diagnostics).
+    pub fn count_monitor_nodes_subscribers(&self, proc_table: &ProcessTable) -> usize {
+        proc_table
+            .iter_pids()
+            .filter(|pid| {
+                proc_table
+                    .get(pid)
+                    .is_some_and(|p| p.flags.monitor_nodes_count > 0)
+            })
+            .count()
     }
 
     // -----------------------------------------------------------------------
@@ -1729,25 +1726,41 @@ impl DreamNode {
 
     /// Deliver `{nodedown, Node}` / `{nodedown, Node, Info}` to every
     /// `monitor_nodes` subscriber.
+    ///
+    /// Walks `proc_table` for processes with `flags.monitor_nodes_count > 0`
+    /// (the per-process subscription counter the `process_flag(monitor_nodes,
+    /// _)` BIF maintains). Emits one message per subscription unit, mirroring
+    /// the nodeup drain. Per-subscription shape:
+    ///
+    /// - `bare_count = count - with_info_count` -> `{nodedown, Node}` 2-tuples.
+    /// - `(with_info_count - with_reason_count)` -> `{nodedown, Node, []}`
+    ///   3-tuples with an empty Info list.
+    /// - `with_reason_count` -> `{nodedown, Node, [{nodedown_reason, Reason}]}`
+    ///   3-tuples.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl::send_list/2` fans `{nodedown, Node,
+    /// MakeMsg(...)}` per subscriber after a peer disconnect; the InfoList
+    /// shape follows the subscriber's `monitor_nodes/2` option set.
     fn deliver_nodedown_to_subscribers(
         &self,
         node: &str,
         cause: NodeDownCause,
         proc_table: &mut ProcessTable,
     ) {
-        if self.node_monitors.is_empty() {
-            return;
-        }
-        let nodedown_atom = Term(Repr::Atom(
-            self.atom_table
-                .intern("nodedown")
-                .expect("atom table cap exceeded interning `nodedown`"),
-        ));
-        let node_atom = Term(Repr::Atom(
-            self.atom_table
-                .intern(node)
-                .expect("atom table cap exceeded interning peer node name"),
-        ));
+        let nodedown_atom_idx = self
+            .atom_table
+            .intern("nodedown")
+            .expect("atom table cap exceeded interning `nodedown`");
+        let node_atom_idx = self
+            .atom_table
+            .intern(node)
+            .expect("atom table cap exceeded interning peer node name");
+        let nodedown_reason_atom_idx = self
+            .atom_table
+            .intern("nodedown_reason")
+            .expect("atom table cap exceeded interning `nodedown_reason`");
         // OTP `nodedown_reason` keeps a distinct atom per cause
         // (net_kernel.erl:583; dist.c). The link/monitor EXIT reason is always
         // `noconnection` regardless of cause -- only this subscriber-facing
@@ -1757,37 +1770,66 @@ impl DreamNode {
             NodeDownCause::SendNetTickFailed => "send_net_tick_failed",
             NodeDownCause::ConnectionClosed | NodeDownCause::BadFrame => "connection_closed",
         };
+        let reason_atom_idx = self
+            .atom_table
+            .intern(reason_name)
+            .expect("atom table cap exceeded interning nodedown_reason atom");
 
-        for mon in &self.node_monitors {
-            let msg = if mon.with_info {
-                // {nodedown, Node, InfoList}: a proplist carrying
-                // {nodedown_reason, Reason} when the subscription requested it.
-                // (OTP also offers node_type/connection_id and a map info form;
-                // not modelled here -- this proplist subset is what
-                // monitor_nodes consumers need.)
-                let mut info: Vec<Term> = Vec::new();
-                if mon.want_reason {
-                    info.push(Term(Repr::Tuple(vec![
-                        Term(Repr::Atom(
-                            self.atom_table.intern("nodedown_reason").expect("atom cap"),
-                        )),
-                        Term(Repr::Atom(
-                            self.atom_table.intern(reason_name).expect("atom cap"),
-                        )),
-                    ])));
-                }
-                let info_list = list_from_vec(info);
-                Term(Repr::Tuple(vec![
-                    nodedown_atom.clone(),
-                    node_atom.clone(),
+        // The subscriber set is dynamic (a process can flip its
+        // monitor_nodes_count via `process_flag` in any slot), so walk the
+        // table at delivery time rather than caching a pid list. Capture each
+        // subscriber's count breakdown so the delivery pass emits the right
+        // tuple shape per subscription.
+        let subscribers: Vec<(ErlPid, u32, u32, u32)> = proc_table
+            .iter_pids()
+            .filter_map(|pid| {
+                proc_table.get(&pid).and_then(|p| {
+                    let total = p.flags.monitor_nodes_count;
+                    let with_info = p.flags.monitor_nodes_with_info_count;
+                    let with_reason = p.flags.monitor_nodes_with_reason_count;
+                    if total > 0 {
+                        Some((pid, total, with_info, with_reason))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+
+        for (pid, total, with_info, with_reason) in subscribers {
+            // OTP emits one message per net_kernel:monitor_nodes call.
+            let bare_count = total.saturating_sub(with_info);
+            let info_no_reason_count = with_info.saturating_sub(with_reason);
+
+            for _ in 0..with_reason {
+                let info_list = Term(Repr::Cons(Box::new((
+                    Term(Repr::Tuple(vec![
+                        Term(Repr::Atom(nodedown_reason_atom_idx.clone())),
+                        Term(Repr::Atom(reason_atom_idx.clone())),
+                    ])),
+                    Term(Repr::Nil),
+                ))));
+                let msg = Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(nodedown_atom_idx.clone())),
+                    Term(Repr::Atom(node_atom_idx.clone())),
                     info_list,
-                ]))
-            } else {
-                Term(Repr::Tuple(vec![nodedown_atom.clone(), node_atom.clone()]))
-            };
-
-            if proc_table.send(&mon.pid, msg) {
-                proc_table.pending_wakeups.push(mon.pid.clone());
+                ]));
+                proc_table.deliver_external(&pid, msg);
+            }
+            for _ in 0..info_no_reason_count {
+                let msg = Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(nodedown_atom_idx.clone())),
+                    Term(Repr::Atom(node_atom_idx.clone())),
+                    Term(Repr::Nil),
+                ]));
+                proc_table.deliver_external(&pid, msg);
+            }
+            for _ in 0..bare_count {
+                let msg = Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(nodedown_atom_idx.clone())),
+                    Term(Repr::Atom(node_atom_idx.clone())),
+                ]));
+                proc_table.deliver_external(&pid, msg);
             }
         }
     }
@@ -1917,15 +1959,6 @@ impl DreamNode {
         }
         delivered
     }
-}
-
-/// Build a proper Erlang list term from a vec of elements (`[] = nil`).
-fn list_from_vec(elems: Vec<Term>) -> Term {
-    let mut acc = Term(Repr::Nil);
-    for e in elems.into_iter().rev() {
-        acc = Term(Repr::Cons(Box::new((e, acc))));
-    }
-    acc
 }
 
 // ---------------------------------------------------------------------------
@@ -2300,25 +2333,47 @@ mod tests {
     // monitor_nodes subscriptions + nodedown fan-out (v0.5 C4)
     // -----------------------------------------------------------------------
 
-    /// `monitor_nodes` records a subscriber; `demonitor_nodes` removes it; a
-    /// duplicate subscription for the same pid+options is idempotent.
+    /// `monitor_nodes` increments the per-process subscription counters on
+    /// the ProcessTable (one counter per call, matching OTP's "one message
+    /// per net_kernel:monitor_nodes call" model). `demonitor_nodes` decrements
+    /// the counters back down. The subscriber-count helper reflects the
+    /// `count > 0` predicate.
     #[test]
-    fn monitor_nodes_subscribe_is_idempotent_and_removable() {
+    fn monitor_nodes_subscribe_tracks_counters_per_call() {
         let at = atom_table();
-        let mut node = dream_node(&at);
+        let node = dream_node(&at);
         let mut pt = process_table(&at);
         let sub = spawn_pid(&mut pt);
 
-        node.monitor_nodes(&sub, false, false);
-        node.monitor_nodes(&sub, false, false); // duplicate
-        assert_eq!(node.node_monitor_count(), 1, "duplicate sub is idempotent");
+        node.monitor_nodes(&sub, false, false, &mut pt);
+        node.monitor_nodes(&sub, false, false, &mut pt); // second call
+        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_count, 2);
+        assert_eq!(
+            node.count_monitor_nodes_subscribers(&pt),
+            1,
+            "one pid is subscribed (any count > 0)"
+        );
 
-        // A different option set is a distinct subscription.
-        node.monitor_nodes(&sub, true, true);
-        assert_eq!(node.node_monitor_count(), 2);
+        // A tuple-form subscription bumps with_info_count too; reason bumps
+        // its sub-counter.
+        node.monitor_nodes(&sub, true, true, &mut pt);
+        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_count, 3);
+        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_with_info_count, 1);
+        assert_eq!(
+            pt.get(&sub).unwrap().flags.monitor_nodes_with_reason_count,
+            1
+        );
 
-        node.demonitor_nodes(&sub);
-        assert_eq!(node.node_monitor_count(), 0, "demonitor clears all subs");
+        node.demonitor_nodes(&sub, false, false, &mut pt);
+        node.demonitor_nodes(&sub, false, false, &mut pt);
+        node.demonitor_nodes(&sub, true, true, &mut pt);
+        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_count, 0);
+        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes_with_info_count, 0);
+        assert_eq!(
+            pt.get(&sub).unwrap().flags.monitor_nodes_with_reason_count,
+            0
+        );
+        assert_eq!(node.count_monitor_nodes_subscribers(&pt), 0);
     }
 
     #[test]
@@ -2388,7 +2443,7 @@ mod tests {
         let mut node = dream_node(&at);
         let mut pt = process_table(&at);
         let sub = spawn_pid(&mut pt);
-        node.monitor_nodes(&sub, false, false);
+        node.monitor_nodes(&sub, false, false, &mut pt);
 
         node.nodedown_fanout("peer@elsewhere", NodeDownCause::ConnectionClosed, &mut pt);
 
@@ -2413,7 +2468,7 @@ mod tests {
         let mut node = dream_node(&at);
         let mut pt = process_table(&at);
         let sub = spawn_pid(&mut pt);
-        node.monitor_nodes(&sub, true, true);
+        node.monitor_nodes(&sub, true, true, &mut pt);
 
         node.nodedown_fanout("peer@elsewhere", NodeDownCause::NetTickTimeout, &mut pt);
 
@@ -2440,16 +2495,21 @@ mod tests {
         }
     }
 
-    /// A dead subscriber (exited before the nodedown) is silently skipped --
-    /// `send` to a missing pid is a no-op, matching BEAM message semantics.
+    /// A subscriber that exits before the nodedown is silently skipped --
+    /// the proc-table walk filters by `monitor_nodes_count > 0`, so a
+    /// missing pid contributes nothing. Matches BEAM message semantics.
     #[test]
     fn nodedown_fanout_skips_dead_subscriber() {
         let at = atom_table();
         let mut node = dream_node(&at);
         let mut pt = process_table(&at);
-        let dead = remote_pid("dream@localhost", 999);
-        node.monitor_nodes(&dead, false, false);
-        // No panic, no error: the message is dropped for the missing pid.
+        let sub = spawn_pid(&mut pt);
+        node.monitor_nodes(&sub, false, false, &mut pt);
+        // Drop the subscriber before the nodedown fan-out.
+        pt.exit_process(&sub, ExitReason::Normal);
+
+        // No panic, no error: the subscriber has no flag set on the table,
+        // so the walk skips it.
         node.nodedown_fanout("peer@elsewhere", NodeDownCause::ConnectionClosed, &mut pt);
     }
 

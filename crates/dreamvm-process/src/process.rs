@@ -186,6 +186,22 @@ pub struct ProcessFlags {
     /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2` and
     /// `erts/emulator/beam/bif.c::process_flag_2` (the tuple-form arm).
     pub monitor_nodes_with_info_count: u32,
+
+    /// Subset of `monitor_nodes_with_info_count` that asked for
+    /// `nodedown_reason` in the InfoList. Each such subscription gets
+    /// `{nodedown_reason, Reason}` included in the `{nodedown, Node, Info}`
+    /// 3-tuple Info proplist; others get an Info list without it.
+    ///
+    /// The BIF entry path (`process_flag({monitor_nodes, MapOpts}, true)`)
+    /// does not yet parse MapOpts payloads, so this counter is only
+    /// incremented by the in-Rust subscribe helper used by
+    /// `DreamNode::monitor_nodes` (today's test surface). Once the BIF
+    /// learns to parse `nodedown_reason => true` from MapOpts, it bumps
+    /// this counter alongside `monitor_nodes_with_info_count`.
+    ///
+    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`
+    /// (the `nodedown_reason` option arm of `make_monitor_node_msg/2`).
+    pub monitor_nodes_with_reason_count: u32,
 }
 
 impl Default for ProcessFlags {
@@ -198,6 +214,7 @@ impl Default for ProcessFlags {
             sensitive: false,
             monitor_nodes_count: 0,
             monitor_nodes_with_info_count: 0,
+            monitor_nodes_with_reason_count: 0,
         }
     }
 }
