@@ -5059,6 +5059,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// and `init/1`; `lib/stdlib/src/supervisor_bridge.erl` `init/1`
     /// (the `ignore` -> normal-shutdown arm); `lib/kernel/src/kernel.erl`
     /// child spec (`restart => temporary`).
+    ///
+    /// ## Remove when
+    ///
+    /// Either (a) DREAM ships a native `prim_tty` NIF or equivalent TTY
+    /// surface so `standard_error:server/0` can boot, OR (b) OTP gates the
+    /// `standard_error` child spec on `-nouser` / `-noshell` in
+    /// `kernel.erl` so the cascade never starts in headless mode (file
+    /// an OTP issue if this remains a real-world pain point).
     fn try_intercept_standard_error(
         &mut self,
         module_name: &str,
