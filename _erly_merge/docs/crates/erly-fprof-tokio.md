@@ -167,9 +167,9 @@ until the reply arrives. Bounded by `DEFAULT_RPC_TIMEOUT`; returns
   (doc(hidden)), `peer`, `close`.
 - `DEFAULT_TRACE_FILE` and `DEFAULT_RPC_TIMEOUT` constants exported.
 - Re-exports listed above present.
-- Two test files: `tests/bootstrap_timeout.rs` (1 test) and
-  `tests/reply_unwrapping.rs` (15 tests), all without `#[ignore]`.
-  Inline error unit tests in `error.rs` (12 tests).
+- Test files `tests/bootstrap_timeout.rs` and
+  `tests/reply_unwrapping.rs` present and passing, all without `#[ignore]`.
+  Inline error unit tests in `error.rs`.
 - `("erly-fprof-tokio", 5)` in `crates/xtask/src/main.rs::layer_map`.
 - `crates/erly-fprof-tokio` in root `Cargo.toml` members.
 - All five preflight gates green.

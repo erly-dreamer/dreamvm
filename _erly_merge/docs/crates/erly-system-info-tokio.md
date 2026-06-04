@@ -137,8 +137,8 @@ Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
   `close`, `rpc_timeout`, `set_rpc_timeout`.
 - `From<SystemInfoError>` and `From<DriveError<E>>` implemented.
 - Re-exports of all codec types listed above.
-- `tests/reply_unwrapping.rs` (13 tests) plus inline error unit tests
-  in `src/error.rs` (10 tests), all without `#[ignore]`.
+- `tests/reply_unwrapping.rs` present and passing; inline error unit
+  tests in `src/error.rs`; all without `#[ignore]`.
 - `("erly-system-info-tokio", 5)` in `crates/xtask/src/main.rs::layer_map`.
 - `crates/erly-system-info-tokio` in root `Cargo.toml` members.
 - All five preflight gates green.
