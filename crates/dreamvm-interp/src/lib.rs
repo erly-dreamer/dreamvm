@@ -4142,15 +4142,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
                     return DispatchStep::Halt(self.process.x_regs[0].clone());
                 }
-                if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
-                    eprintln!(
-                        "dreamvm-tail-return pid={} from={} to_ip={} to_mod={:?}",
-                        self.process.pid.0.id(),
-                        self.cur_module.name.atom().as_str(),
-                        frame.return_ip,
-                        frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
-                    );
-                }
+                tracing::trace!(
+                    target: "dreamvm_interp::tail_return",
+                    pid = self.process.pid.0.id(),
+                    from = self.cur_module.name.atom().as_str(),
+                    to_ip = frame.return_ip,
+                    to_mod = frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
+                    "tail_return",
+                );
                 self.process.ip = frame.return_ip;
                 if let Some(caller_module) = frame.return_module {
                     self.cur_module = caller_module;
@@ -4673,8 +4672,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .unwrap_or(Term(Repr::Nil));
             args_list = Term(Repr::Cons(Box::new((arg, args_list))));
         }
-        if std::env::var("DREAMVM_TRACE_FUNCINFO").is_ok() {
-            let frames: Vec<String> = self
+        if tracing::enabled!(target: "dreamvm_interp::funcinfo", tracing::Level::TRACE) {
+            let stack: String = self
                 .process
                 .call_stack
                 .iter()
@@ -4687,16 +4686,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         f.return_module.as_ref().map(|m| m.name.atom().as_str())
                     )
                 })
-                .collect();
-            eprintln!(
-                "dreamvm-funcinfo pid={} self.cur_module={} ip={} fi={}:{}/{} stack=[{}]",
-                self.process.pid.0.id(),
-                self.cur_module.name.atom().as_str(),
-                self.process.ip,
-                fi_module.atom().as_str(),
-                fi_function.atom().as_str(),
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::trace!(
+                target: "dreamvm_interp::funcinfo",
+                pid = self.process.pid.0.id(),
+                cur_module = self.cur_module.name.atom().as_str(),
+                ip = self.process.ip,
+                fi_module = fi_module.atom().as_str(),
+                fi_function = fi_function.atom().as_str(),
                 fi_arity,
-                frames.join(", "),
+                stack = stack.as_str(),
+                "funcinfo",
             );
         }
         let mut exc = dreamvm_error::Exception::function_clause_no_interner();
@@ -4736,23 +4737,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // wherever it was when it invoked the HO BIF.
                     return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
                 }
-                // Env-gated per-Return trace (companion to
-                // `DREAMVM_TRACE_TAIL_RETURN`). The tail trace fires from
-                // `tail_return_step` (BIF-tail-pop, call_ext_only post-handle);
-                // this fires from the regular `Return` opcode (non-tail call
-                // unwinding). Together they cover every call_stack pop the
-                // dispatcher does, surfacing the cross-module-return chain
-                // when iter 43-class diagnostics need it.
-                if std::env::var("DREAMVM_TRACE_RETURN").is_ok() {
-                    eprintln!(
-                        "dreamvm-return pid={} from={} from_ip={} to_ip={} to_mod={:?}",
-                        self.process.pid.0.id(),
-                        self.cur_module.name.atom().as_str(),
-                        self.process.ip,
-                        frame.return_ip,
-                        frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
-                    );
-                }
+                // Per-Return trace (companion to `tail_return`). The tail trace
+                // fires from `tail_return_step` (BIF-tail-pop, call_ext_only
+                // post-handle); this fires from the regular `Return` opcode
+                // (non-tail call unwinding). Together they cover every
+                // call_stack pop the dispatcher does, surfacing the
+                // cross-module-return chain when iter 43-class diagnostics
+                // need it. Enable with: DREAM_LOG=dreamvm_interp::return=trace
+                tracing::trace!(
+                    target: "dreamvm_interp::return",
+                    pid = self.process.pid.0.id(),
+                    from = self.cur_module.name.atom().as_str(),
+                    from_ip = self.process.ip,
+                    to_ip = frame.return_ip,
+                    to_mod = frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
+                    "return",
+                );
                 self.process.ip = frame.return_ip;
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
@@ -6380,21 +6380,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             self.process.x_regs[0].clone(),
                                         ));
                                     }
-                                    if std::env::var("DREAMVM_TRACE_TAIL_RETURN").is_ok() {
-                                        eprintln!(
-                                            "dreamvm-tail-return pid={} bif={}:{}/{} from={} to_ip={} to_mod={:?}",
-                                            self.process.pid.0.id(),
-                                            module_name,
-                                            func_name,
-                                            dest.arity,
-                                            self.cur_module.name.atom().as_str(),
-                                            frame.return_ip,
-                                            frame
-                                                .return_module
-                                                .as_ref()
-                                                .map(|m| m.name.atom().as_str()),
-                                        );
-                                    }
+                                    tracing::trace!(
+                                        target: "dreamvm_interp::tail_return",
+                                        pid = self.process.pid.0.id(),
+                                        bif_module = module_name,
+                                        bif_function = func_name,
+                                        bif_arity = dest.arity,
+                                        from = self.cur_module.name.atom().as_str(),
+                                        to_ip = frame.return_ip,
+                                        to_mod = frame
+                                            .return_module
+                                            .as_ref()
+                                            .map(|m| m.name.atom().as_str()),
+                                        "tail_return_bif",
+                                    );
                                     self.process.ip = frame.return_ip;
                                     if let Some(cm) = frame.return_module {
                                         self.cur_module = cm;
