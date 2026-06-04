@@ -235,6 +235,59 @@ scope-doc updates.
   installed at daemon/test startup. Phase 4 follow-up test
   `phase4_user_handler_fires_on_log_call` green.
 
+- **`erlang:monitor(process, RemotePid)` is a no-op (no DOWN on
+  remote process death or connection drop).** Closing the
+  Phase 6.3 broadcast wedge required short-circuiting the
+  remote-pid path before the local `is_alive()` check (was
+  raising immediate `noproc` DOWN which pg interpreted as
+  remote-scope death and torn down the entry, creating an
+  add/remove storm). The fix returns a fresh ref without
+  installing any monitor or signal-delivery hook -- so the
+  DOWN message never fires when the remote process actually
+  exits or the dist link goes down. **Real BEAM-compat gap.**
+  Code that depends on remote monitors (`Task.async` /
+  `Task.await` use remote-pid monitors when the spawned task
+  is on a different node; `gen_server:call` with `{Name, Node}`
+  uses monitors for timeout safety; `:erpc` likewise) will
+  silently hang or miss failure detection. **Fix:** implement
+  the dist monitor signal path (`DOP_MONITOR_P` for setup,
+  `DOP_MONITOR_P_EXIT` for the DOWN), route via the existing
+  `MonitorTarget` shape in `dreamvm-distribution`. Substantial:
+  needs the dist signal queue plumbing, monitor-table state on
+  ProcessTable, and the `nodedown` synthesis path that fires
+  DOWNs for every outstanding monitor when a peer connection
+  drops. v0.5 accepted the gap because pg.erl's monitor on the
+  scope-pid is purely a cleanup hint (nodedown covers the same
+  case); future consumers may be more sensitive. OTP source:
+  `erts_proc_sig_send_monitor` (`erl_proc_sig_queue.c`); dist
+  routing: `dist.c:DOP_MONITOR_P`.
+
+- **`strip_creation()` zeros creation on inbound SEND `to`
+  pid for table lookup.** Mirrors OTP `erts_pid2proc` -- v0.5
+  single-tenant is correct. Multi-tenant or production
+  stale-pid-after-restart detection needs to compare creation
+  against the EPMD-issued value rather than always succeed.
+  Promote when multi-tenant primitives land (v0.6+ per
+  `~/projects/dreamvm-docs/multi-tenant-security/`).
+
+- **Match-spec guard surface is partial.** `compile_guard`
+  supports `==` / `=:=` / `/=` / `=/=` / `<` / `>` / `=<` /
+  `>=` / `is_integer` / `is_atom` / `is_float` / `is_list` /
+  `is_tuple` / `is_binary` / `is_pid` / `is_number` / `not` /
+  `and` / `or`. Missing common operators a real `.beam`
+  consumer would emit: `andalso` / `orelse` (short-circuit
+  boolean), `is_reference` / `is_port` / `is_function` /
+  `is_map` / `is_boolean`, arithmetic (`+` / `-` / `*` / `div`
+  / `rem`), bitwise (`band` / `bor` / `bxor` / `bnot` / `bsl`
+  / `bsr`), BIF guards (`size` / `length` / `tuple_size` /
+  `byte_size` / `bit_size` / `hd` / `tl` / `node` / `self`),
+  `xor`. The `{const, V}` expr arm landed in `340b001` to
+  unblock Phoenix.Tracker.State guards; the broader surface
+  gap remains. **Fix:** sweep `erl_db_util.c::dmc_guard` for
+  the full opcode set; bring across the arithmetic + bitwise +
+  BIF arms incrementally. Promote when any next dep / fixture
+  raises `BadArg` on ets:select/select_delete/match.
+
 
 ## Performance gaps (wait for profile / Z4 budget miss)
 
@@ -866,6 +919,54 @@ Not work items; design lessons that should bias future decisions.
   scheduler invariant. By v0.6 the cost of unwinding them is
   larger than the cost of designing for multi-scheduler from
   the start. Bias the simpler refactor that way.
+
+- **Test-fixture identity must be cluster-unique, not VM-unique.**
+  Phase 6.3 presence assertion failed because PageLive's user_id
+  was `user-#{System.unique_integer([:positive])}` -- per-VM
+  unique starts at the same integer on every daemon, so n1 and
+  n3 produced the same key and Presence.merge collapsed them.
+  Any test-fixture identity that crosses node boundaries must
+  include `node()` or `System.system_time/1` to be globally
+  unique. Sweep fixtures for the pattern; document in any new
+  test-author rubric.
+
+- **LV `handle_info` for `Phoenix.Socket.Broadcast` suppresses
+  the channel auto-forward to WS.** When a LV intercepts a
+  broadcast event (e.g. `def handle_info(%Phoenix.Socket.
+  Broadcast{event: "presence_diff"}, _)`), the channel's
+  fastlane registry entry is bypassed and the LV must push to
+  WS via re-render or `Phoenix.LiveView.push_event/3`. The
+  Phase 6.3 presence test originally asserted on `"presence_
+  diff"` / `"\"joins\""` substrings expecting the auto-forward
+  shape -- they never appeared because the LV consumed the
+  broadcast. Cross-node assertion targets in LV tests should
+  be the *rendered diff content* (changed assigns surfaced in
+  the LV HTML), not the underlying Phoenix.Socket.Broadcast
+  shape.
+
+- **Bad-BIF-in-supervised-process cascade is a real diagnostic
+  trap.** The Phase 6.3 broadcast wedge surfaced as "n1's WS
+  is silent for 60+s" -- because Tracker.Shard restart-
+  stormed (60+ restarts in 30s) on every cross-node heartbeat
+  due to `{const, V}` match-spec gap raising badarg. The
+  storm starved the WS write loop. Symptom looked like dist
+  delivery breakage; root cause was 3-4 layers up in the
+  supervision tree. **Rule:** when WS / response-path latency
+  is the visible symptom and the dist layer traces clean,
+  search the daemon log for repeated `[error]` from
+  gen_server termination or `:DOWN` / `restart_loop` patterns
+  in the trace before assuming substrate.
+
+- **Match-spec gaps surface as restart-loop crashes, not as
+  loud BIF failures.** OTP code that uses ets:select inside a
+  gen_server's hot path crashes the gen_server on missing
+  match-spec primitives; the supervisor restarts it; the next
+  heartbeat / message triggers the same crash. The crash log
+  is rate-limited by `[error] Failure while translating
+  Erlang's logger event` blindfolds (see Inspect.Reference
+  ArgumentError). Diagnostic: a clean `DREAMVM_TRACE_ETS_PG`
+  on `shim_lookup` paired with the absence of
+  matching `ets:select` returns identifies the gap quickly.
 
 ## Standing background threads
 
