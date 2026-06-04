@@ -85,44 +85,45 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 batch 9 + axis-2 batch 4 drift-fix waves (2026-06).**
+**Axis-3 batch 10 drift-fix wave (2026-06). 11 DRIFT closed, 0 BLOCKERS.**
 
-- **Axis-3 batch 9 (1 BLOCKER + 8 DRIFT closed across 7 crates):**
-  BLOCKER on erly-dist-pool-types -- Status: ready (v0.1) with all
-  DoD unchecked and phantom `#[non_exhaustive]` lint test promise.
-  Resolved (option a, scope-doc drift): DoD ticked, phantom bullet
-  replaced with accurate "compile-time coverage via pool crates"
-  account. DRIFT closures: inline tests absent from strategies
-  (erly-node-substrate 5, erly-erpc-host-blocking 5,
-  erly-erpc-host-tokio 8, erly-app-runtime 24);
-  erly-supervisor-host-tokio missing 16th test;
-  erly-erpc-host-tokio count 8->9; erly-code-server-model
-  tests/otp_fidelity.rs (9 proptest) absent + wrong ADR 0010
-  citation corrected.
-- **Axis-2 batch 4 (11 findings closed across 8 documents):**
+Twelve-crate slice: erly-code BIF triplet, erly-global pair, erly-pg pair,
+erly-io-host pair, erly-file-host pair, erly-port-info-blocking.
 
-- **1 DISCIPLINE closed (ADR 0033):** outside-repo path
-  ~/projects/dreamvm/ removed from Consequences section;
-  replaced with "The DREAM companion workspace adopts the same
-  1.85 floor."
-- **6 DRIFT closed (-live suffix post-ADR-0032 rename):** ADR 0017
-  Decision + Naming + Consequences sections updated to -blocking
-  throughout; ADR 0022 pattern-generalises paragraph updated
-  (XLive -> XBlocking, with_node note pointing at ADR 0025);
-  ADR 0024 all -live-wrapper references updated to -blocking-client
-  including Scope, Consequences, Alternatives, References sections;
-  ADR 0025 Context lines 13 + 28 and amendment method name
-  start_process_info_live -> start_process_info_blocking; README
-  ADR 0017 and ADR 0024 entries updated.
-- **1 DRIFT closed (ADR 0034 host-fleet forward-looking):**
-  "Why now (cheap)" section updated to past tense -- all named
-  host crates are Status: ready; historical rationale preserved.
-- **1 DRIFT closed (ADR 0002 phantom crate):** erly-iff ->
-  erly-beam-format in foundation-tier example list.
-- **2 DRIFT closed (README ADR 0023 + ADR 0028):** ADR 0023 entry
-  rewrote SpawnHandler/NodeReplyHandle description to describe the
-  principle and note ADR 0035 supersession; ADR 0028 entry notes
-  "MSRV 1.75 (superseded by ADR 0033: now 1.88)".
+- **erly-code (Finding 1):** added counts to tests/encoding.rs (30) and
+  tests/decoding.rs (55) bullets; added inline decoder/badrpc routing
+  bullet for src/decoding.rs (58 tests, the only per-BIF systematic
+  badrpc coverage for 5 BIFs); added inline error tests bullet for
+  src/error.rs (5 tests).
+- **erly-code-blocking (Finding 2):** added counts to all three external
+  test file bullets (lifecycle 7, reply_unwrapping 25, realotp 3); added
+  inline error tests bullet for src/error.rs (7 tests).
+- **erly-global (Finding 3):** added counts to all four external test
+  file bullets (decoding 20, encoding 12, oracle 1, proptest 3); added
+  inline error tests bullet for src/error.rs (2 tests).
+- **erly-global-blocking (Finding 4):** the #[ignore] claim was already
+  corrected in a prior commit; remaining drift resolved: counts added to
+  all three external test file bullets (lifecycle 7, reply_unwrapping 12,
+  realotp 1); inline error tests bullet added for src/error.rs (7 tests).
+- **erly-pg (Finding 5):** added counts to all four external test file
+  bullets (decoding 23, encoding 15, oracle 1/9-scenarios, proptest 3);
+  added inline error/term-description tests bullet for src/error.rs
+  (10 tests).
+- **erly-pg-blocking (Finding 6):** added counts to all three external
+  test file bullets (lifecycle 6, reply_unwrapping 12, realotp 1); added
+  inline error tests bullet for src/error.rs (8 tests).
+- **erly-io-host-blocking (Finding 7):** added counts to both bullets
+  (tests/io_host.rs 22, tests/realotp.rs 1).
+- **erly-io-host-tokio (Finding 8):** added counts to both bullets
+  (tests/io_host.rs 20, tests/realotp.rs 1).
+- **erly-file-host-blocking (Finding 9):** added full ## Test strategy
+  section (tests/blocking_host.rs, 8 tests, per-test bullet descriptions).
+- **erly-file-host-tokio (Finding 10):** added full ## Test strategy
+  section (tests/tokio_host.rs, 8 tests, per-test bullet descriptions).
+- **erly-port-info-blocking (Finding 11):** added counts to all three
+  external test file bullets (lifecycle 8, reply_unwrapping 14, realotp 1);
+  added inline error tests bullet for src/error.rs (8 tests).
+- **erly-code-tokio:** clean (no findings).
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
