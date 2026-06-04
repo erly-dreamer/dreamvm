@@ -172,6 +172,13 @@ impl<A: Adapter> EprofClient<A> {
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
+    // Connectivity probe: sends erlang:node/0 and returns the peer's
+    // node atom on success. Used internally at connect time to bootstrap
+    // the default group-leader (erlang:whereis(user)); also useful to
+    // callers as a lightweight connectivity check before starting a
+    // profiling session.
+    pub fn probe(&mut self) -> Result<Atom, EprofClientError>;
+
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
 }
@@ -277,13 +284,19 @@ pub enum EprofClientError {
 8. **No Drop cleanup RPC.** `eprof:stop/0` is only called explicitly
    (by the consumer or by `sample`'s cleanup step). Drop closes the
    dist socket.
-9. **`eprof:stop/0` uses a finite timeout vs OTP's `infinity`.**
-   OTP `eprof.erl:97` calls `gen_server:call(?MODULE, stop, infinity)`.
-   This crate uses `DEFAULT_RPC_TIMEOUT` (5s). The stop handler is
-   instantaneous but a backlogged gen_server mailbox (e.g. an
-   `analyze` call ahead of `stop`) could exhaust the 5s window where
-   OTP would wait indefinitely. Fine-grained callers who need longer
-   can call `set_rpc_timeout(Duration::from_secs(60))` before `stop()`.
+9. **`eprof:stop/0` uses `DEFAULT_RPC_TIMEOUT` (5s); `stop_profiling` and
+   `analyze` use `ANALYZE_RPC_TIMEOUT` (30s).** OTP `eprof.erl:97` calls
+   `gen_server:call(?MODULE, stop, infinity)`. This crate uses
+   `DEFAULT_RPC_TIMEOUT` (5s) for `stop`. The stop handler is instantaneous
+   but a backlogged gen_server mailbox (e.g. an `analyze` call ahead of
+   `stop`) could exhaust the 5s window where OTP would wait indefinitely.
+   Fine-grained callers who need longer can call
+   `set_rpc_timeout(Duration::from_secs(60))` before `stop()`.
+   `stop_profiling` and `analyze` / `analyze_procs` use a separate
+   `ANALYZE_RPC_TIMEOUT` (30s) rather than `DEFAULT_RPC_TIMEOUT` (5s),
+   because large eprof gen_server mailboxes and slow trace-file analysis
+   steps frequently exceed 5s. Callers that need tighter timeouts on
+   those calls should call `set_rpc_timeout` before invoking them.
 10. **Temp file path is fixed.** `/tmp/erly_eprof_blocking_<peer>.log` is used
    for `eprof:log/1` and `file:read_file/1`. Tool builders run one
    profiling pass at a time; concurrent sessions are not supported.
@@ -450,7 +463,8 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    `Rpc::set_default_gleader(Some(peer_user_pid))`, bootstrapped at
    `connect` via `erlang:whereis(user)`. The previously-`#[ignore]`d
    realotp tests now run and pass; see
-   `EprofClient::bootstrap_default_gleader` for the canonical idiom.
+   `bootstrap_default_gleader` (crate-private free function called by
+   `connect`) for the canonical idiom.
    Full mechanism + reproducer notes live in
    `docs/upstream-footguns.md` under
    "eprof:analyze/2 and fprof:profile/1 hang when the rpc:call
