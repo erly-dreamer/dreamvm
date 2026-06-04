@@ -147,10 +147,17 @@ here. The tokio client does not add new verbs beyond the codec's eight.
   pinned by `erly-code`'s own deferred oracle (integration-tested via
   `erly-code-blocking`'s `tests/realotp.rs`). No committed oracle file is
   needed at this tier; the `realotp` coverage lives in the blocking sibling.
-- **`tests/realotp.rs`.** Real-OTP integration coverage lives in
-  `erly-code-blocking`. Adding a parallel async harness test is engineering
-  work deferred until the first consumer with a concrete async OTP
-  integration need surfaces.
+- **`tests/realotp.rs`.** Same engineering reason as the oracle
+  entry above: this crate is an ADR-0016 adapter over the
+  `erly-code` codec, so a parallel async harness test would
+  exercise identical wire shapes to the blocking sibling's
+  `tests/realotp.rs` without surfacing different-runtime
+  failure modes. The async-specific failure paths
+  (`NodeDown` on adapter send error, `DriverGone` on driver
+  exit) are covered by `tests/reply_unwrapping.rs` against
+  `MockAsyncAdapter`. Lands when the async drive loop grows
+  behaviour (timer cancellation, multi-call interleaving) that
+  the mock cannot exercise faithfully.
 - **Node-bound construction.** Deferred per ADR 0025; lands when
   `erly-node-tokio` reaches the same readiness level as `erly-node-blocking`
   and a Node-hosted tokio consumer materialises.
