@@ -328,12 +328,11 @@ synchronisation overhead. The `LocalAsyncAdapter` shape allows
 adapters that hold `!Send` state (e.g., thread-local interner
 references, per-core buffer pools).
 
-**Status**: `erly-dist-pool-tokio-local` ships alongside
-`erly-dist-pool-tokio` in Wave 3 of the buildout. It is the
-same per-peer-task design with `Rc<RefCell<>>` + `LocalAsyncAdapter`
-substituted for `Arc<Mutex<>>` + `AsyncAdapter`. ~200 lines of
-internal differences; same public API surface as the multi-
-threaded pool, minus the `Send` bounds.
+**Status**: deferred. `erly-dist-pool-tokio-local` is in Wave 10
+with trigger: a consumer requiring `LocalSet` / per-core
+architecture. Pattern G consumers can use Pattern C with a
+`tokio::runtime::Builder::new_current_thread()` runtime and
+`LocalSet` manually until then.
 
 ## Pattern H -- Cluster member (visible BEAM node)
 
@@ -422,7 +421,7 @@ question often dictates everything else.
    +-- Long-running with significant concurrency:
    |     pattern C (tokio); pattern E if hybrid sync/async
    +-- Per-core thread-per-core deployment:
-         pattern G (LocalSet -- ships in Wave 3 of the buildout)
+         pattern G (LocalSet -- deferred; see Wave 10 of the roadmap)
 ```
 
 The peer-count and inbound-required questions matter more
