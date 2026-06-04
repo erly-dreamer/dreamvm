@@ -586,9 +586,12 @@ deferred for a concrete engineering reason.
 - Fixture-based parse-success tests at
   `crates/erly-erl-rewrite/tests/fixtures/`: committed sample
   modules exercising each construct (case, if, andalso, orelse,
-  guards, list comprehensions). The fixtures are
+  guards, list comprehensions, nested case). The fixtures are
   Dbgi-extracted from BEAMs compiled on the pinned toolchain
-  (`mise.toml`), not hand-written ETF.
+  (`mise.toml`), not hand-written ETF. Includes `nested.erl`:
+  a module with multiple levels of nested `case` expressions
+  and a `fun` arm body, exercising the EveryBranch nested-
+  branch path introduced in the Move-A fix.
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`
   (depends on `erly-symbols`, `erly-etf`, `erly-erl-ast`).
   All five gates green: `cargo build --workspace`, `cargo clippy
@@ -659,10 +662,13 @@ deferred for a concrete engineering reason.
   have observable side effects.
 - **Fixture-based tests.** Committed sample Erlang modules under
   `tests/fixtures/` (`bool_ops.erl`, `case_if.erl`,
-  `guards.erl`, `comprehensions.erl`) each compiled on the
-  pinned toolchain, Dbgi extracted, the resulting `Module` fed
-  through each pass and the structural output asserted against
-  a hand-written expected shape.
+  `guards.erl`, `comprehensions.erl`, `nested.erl`) each
+  compiled on the pinned toolchain, Dbgi extracted, the
+  resulting `Module` fed through each pass and the structural
+  output asserted against a hand-written expected shape.
+  `nested.erl` -- a module with multiple levels of nested
+  `case` expressions and a `fun` arm body -- exercises the
+  EveryBranch nested-branch path introduced in the Move-A fix.
 
 ## Trust model
 

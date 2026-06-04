@@ -493,6 +493,11 @@ allocates more than the input permits.
 - **Property tests.** `proptest`: `parse_iter` is panic-free
   and terminating on arbitrary bytes; `parse` either succeeds
   or returns a typed error.
+- **Serde round-trip tests.** `tests/serde_roundtrip.rs`
+  (4 tests, `serde` feature): `Bump` and both `CoverItem`
+  variants JSON round-trip; `bump_deserialize_rejects_over_long_atom`
+  asserts the `try_from = "String"` ADR 0014 invariant at the
+  `Atom` deserialize boundary.
 
 ## Runtime stance
 

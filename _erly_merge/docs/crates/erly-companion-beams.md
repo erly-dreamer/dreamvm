@@ -258,16 +258,18 @@ matrix; the alternative is brittleness we cannot guarantee.
 
 ## Test strategy
 
-- **Unit tests.** `tests/api.rs`. `all()` returns at least one
-  entry; each entry's `otp_major` falls inside the documented
-  range; each entry's `bytes` is non-empty; each entry's
-  `module` parses as `erly_companion`; each entry's
-  `companion_vsn` equals `COMPANION_PROTOCOL_VSN`.
-  `for_otp_major(_)` returns `Some` for every bundled major
-  and `None` for one outside the range.
+- **Unit tests.** `tests/api.rs` (10 tests): `all_nonempty`
+  (>= 3 entries), `all_sorted_ascending` (ascending OTP-major
+  order), `entries_match_otp_matrix_erlang_rows` (asserts the
+  bundled major set equals the `[[erlang]]` rows in
+  `otp-matrix.toml` exactly -- the primary alignment guard),
+  `bytes_nonempty`, `module_is_erly_companion`,
+  `vsn_matches_protocol`, `for_otp_major_hits`,
+  `for_otp_major_below_range_returns_none`,
+  `for_otp_major_above_range_returns_none`,
+  `bundled_beams_parse_cleanly`.
 - **BEAM-file fixture validation.** A test feeds each
-  bundled .beam through `erly-beam-file` (or whichever crate
-  parses BEAM containers) to assert the `Atom` / `Code` /
+  bundled .beam through `erly-beam-format` to assert the `Atom` / `Code` /
   `Attr` chunks parse cleanly and the `vsn` attribute matches
   what the API claims. This is the integration point with the
   rest of the format-crate stack -- if a .beam ever ships
