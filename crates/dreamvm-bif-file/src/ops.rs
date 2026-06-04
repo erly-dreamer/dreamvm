@@ -36,28 +36,8 @@ use crate::reply::{
     ok_file_info,
 };
 
-// ---------------------------------------------------------------------------
-// Reduction costs
-// ---------------------------------------------------------------------------
-
-/// Reduction cost for `prim_file:read_file/1`.
-///
-/// File I/O is dominated by the OS; the BIF dispatch cost is a flat 10 to
-/// account for the marshalling. The trap/resume convention can refine this
-/// in a later milestone if a workload makes it measurable.
-pub const PRIM_FILE_READ_FILE_COST: u32 = 10;
-/// Reduction cost for `prim_file:read_file_info/1`.
-pub const PRIM_FILE_READ_FILE_INFO_COST: u32 = 5;
-/// Reduction cost for `prim_file:list_dir/1`.
-pub const PRIM_FILE_LIST_DIR_COST: u32 = 5;
-/// Reduction cost for `prim_file:get_cwd/0`.
-pub const PRIM_FILE_GET_CWD_COST: u32 = 1;
-/// Reduction cost for `prim_file:set_cwd/1`.
-pub const PRIM_FILE_SET_CWD_COST: u32 = 1;
-/// Reduction cost for `erl_prim_loader:read_file/1`.
-pub const ERL_PRIM_LOADER_READ_FILE_COST: u32 = 10;
-/// Reduction cost for `file:native_name_encoding/0`. Constant return; cheapest BIF.
-pub const FILE_NATIVE_NAME_ENCODING_COST: u32 = 1;
+// Reduction costs are inlined into the #[bif(..., cost = N)] attributes and
+// into the BIF_REGISTRY entries in dispatch.rs. No separate constants needed.
 
 // ---------------------------------------------------------------------------
 // file:native_name_encoding/0
@@ -76,6 +56,7 @@ pub const FILE_NATIVE_NAME_ENCODING_COST: u32 = 1;
 /// UTF-8 on every supported platform. When DREAM grows a CLI flag for
 /// filename encoding (post-v0.5 if a user asks), thread the value
 /// through here instead of returning a literal.
+#[dreamvm_bif_macro::bif(module = "file", name = "native_name_encoding", arity = 0, cost = 1)]
 pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(b"utf8").expect("ascii atom"),
@@ -87,6 +68,7 @@ pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `prim_file:read_file(Filename) -> {ok, Binary} | {error, Posix}`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file", arity = 1, cost = 10)]
 pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
     let path = extract_path(&filename)?;
     match fs_ops::read_file(&path) {
@@ -104,6 +86,7 @@ pub fn bif_prim_file_read_file_1(filename: Term) -> Result<Term, Exception> {
 /// OTP defaults to `{time, local}` (`prim_file.erl:648` -> `read_info_1(_, 1,
 /// local)`); the three time fields come back as `{{Y,M,D},{H,M,S}}` in the
 /// system's local timezone.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 1, cost = 5)]
 pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception> {
     read_file_info_with_time(&filename, TimeFormat::Local)
 }
@@ -119,6 +102,7 @@ pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<Term, Exception>
 /// `atime` / `mtime` / `ctime` fields (`prim_file.erl:909-912`); other
 /// `Opts` entries are inert (`raw` is accepted but does not affect the
 /// reply shape -- it is purely a transport hint on the BEAM-side).
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 2, cost = 5)]
 pub fn bif_prim_file_read_file_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
     read_file_info_with_time(&filename, time_format_from_opts(&opts))
 }
@@ -169,6 +153,7 @@ fn time_format_from_opts(opts: &Term) -> TimeFormat {
 ///
 /// `SkipInvalid=true` is enforced inside `fs_ops::list_dir`, matching OTP's
 /// default `+fnuw` behaviour.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
     let path = extract_path(&dirname)?;
     match fs_ops::list_dir(&path) {
@@ -187,6 +172,7 @@ pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
 /// `FileHost`; without one we resolve via `std::env::current_dir()`, mapping
 /// `std::io::Error` through the shared posix mapping. Identical behaviour
 /// to the OTP NIF, which calls `getcwd(3)` directly.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "get_cwd", arity = 0, cost = 1)]
 pub fn bif_prim_file_get_cwd_0() -> Result<Term, Exception> {
     match env::current_dir() {
         Ok(p) => Ok(ok_charlist(p.as_os_str().as_encoded_bytes())),
@@ -199,6 +185,7 @@ pub fn bif_prim_file_get_cwd_0() -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `prim_file:set_cwd(Dirname) -> ok | {error, Posix}`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "set_cwd", arity = 1, cost = 1)]
 pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<Term, Exception> {
     let path = extract_path(&dirname)?;
     match env::set_current_dir(&path) {
@@ -217,6 +204,7 @@ pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<Term, Exception> {
 /// downgrades any `{error, Posix}` to the bare `error` atom that
 /// `erl_prim_loader.erl` returns to its callers (the `check_file_result`
 /// wrapper collapses every failure into `error`).
+#[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "read_file", arity = 1, cost = 10)]
 pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception> {
     let path = extract_path(&filename)?;
     match fs_ops::read_file(&path) {
