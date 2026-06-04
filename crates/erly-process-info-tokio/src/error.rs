@@ -7,8 +7,10 @@
 use std::error::Error as StdError;
 
 use erly_etf::Term;
-use erly_process_info::{Item, ProcessInfoError, TermDescription};
+use erly_process_info::{Item, ProcessInfoError};
 use erly_rpc_tokio::DriveError;
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // ProcessInfoTokioClientError

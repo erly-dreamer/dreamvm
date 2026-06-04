@@ -7,8 +7,10 @@
 use std::error::Error as StdError;
 
 use erly_etf::Term;
-use erly_net_kernel::{NetKernelError, TermDescription};
+use erly_net_kernel::NetKernelError;
 use erly_rpc_tokio::DriveError;
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // NetKernelClientError

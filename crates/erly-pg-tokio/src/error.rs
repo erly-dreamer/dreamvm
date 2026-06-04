@@ -7,8 +7,10 @@
 use std::error::Error as StdError;
 
 use erly_etf::Term;
-use erly_pg::{PgError, TermDescription};
+use erly_pg::PgError;
 use erly_rpc_tokio::DriveError;
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // PgClientError

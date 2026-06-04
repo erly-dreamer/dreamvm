@@ -8,7 +8,9 @@ use std::error::Error as StdError;
 
 use erly_etf::Term;
 use erly_rpc_tokio::DriveError;
-use erly_supervisor::{SupervisorError, TermDescription};
+use erly_supervisor::SupervisorError;
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // SupervisorClientError
