@@ -32,4 +32,6 @@ erly-app-runtime-blocking = { path = "../erly-app-runtime-blocking" }
 erly-etf = { path = "../erly-etf" }
 erly-rpc = { path = "../erly-rpc" }
 erly-rpc-blocking = { path = "../erly-rpc-blocking" }
+erly-companion-beams = { path = "../erly-companion-beams" }
+tempfile = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"], optional = true }

@@ -25,6 +25,7 @@
 //! let _peer = fixture.peer_node_name();
 //! ```
 
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -478,6 +479,12 @@ pub struct OtpNodeSpec {
     /// and dynamic `erlc` subprocesses. Defaults to
     /// [`OTP_VERSION_ENV`] when set.
     pub otp_version: Option<String>,
+    /// When `true`, [`OtpFixture::start`] writes the OTP-major-matching
+    /// `erly_companion.beam` (from `erly-companion-beams`) into a
+    /// per-fixture tempdir and adds it as a `-pa <path>` argument so
+    /// the peer's code path contains the companion library at boot time.
+    /// See [`OtpNodeSpec::with_companion_library`].
+    pub with_companion_library: bool,
 }
 
 impl OtpNodeSpec {
@@ -492,6 +499,7 @@ impl OtpNodeSpec {
             net_ticktime: None,
             extra_pa: Vec::new(),
             otp_version: selected_otp_version(),
+            with_companion_library: false,
         }
     }
 
@@ -540,15 +548,49 @@ impl OtpNodeSpec {
         self.otp_version = Some(version.into());
         self
     }
+
+    /// Ensure `erly_companion` is loaded into the peer node's code path at
+    /// boot time, before the `-eval` expression runs.
+    ///
+    /// When set, [`OtpFixture::start`] looks up the bundled `.beam` from
+    /// [`erly_companion_beams::for_otp_major`] that matches the peer's
+    /// OTP major version (derived from `spec.otp_version` when set, else
+    /// [`expected_otp_major`]). The blob is written to a per-fixture
+    /// tempdir as `erly_companion.beam` and the dir is added to the peer's
+    /// code path via `-pa <path>`. The tempdir lives for the lifetime of
+    /// the [`OtpFixture`] (dropped last, after the OTP node is killed).
+    ///
+    /// Consumers that benefit from boot-time companion availability:
+    ///
+    /// - `erly-anchor` -- skips the runtime `code:load_binary/3` dance
+    ///   when the companion is already on the code path.
+    /// - `erly-cluster::ets::first_keys` -- calls `erly_companion:*`
+    ///   directly from its `-eval` setup expression.
+    /// - `erly-cover-blocking`'s form-patch path -- relies on the
+    ///   companion for the `cover_helper` shim on OTP < 27.
+    ///
+    /// The bundled-beam matrix and `COMPANION_PROTOCOL_VSN` live in
+    /// `erly-companion-beams`. If the peer's OTP major is outside the
+    /// bundled range, [`OtpFixture::start`] returns `None` (skip) with a
+    /// diagnostic message.
+    pub fn with_companion_library(mut self) -> Self {
+        self.with_companion_library = true;
+        self
+    }
 }
 
 /// A booted-and-ready epmd + erl pair.
 ///
-/// Field order is load-bearing: Rust drops fields top-to-bottom, so
-/// `_node` is declared first to ensure the `erl` child is killed
-/// before the `epmd` daemon. This matches the historical per-crate
-/// guard ordering and keeps the dist port alive while the node
-/// shuts down.
+/// Field order is load-bearing: Rust drops fields top-to-bottom.
+/// `_node` is first so the `erl` child is killed before the `epmd`
+/// daemon; that matches the historical per-crate guard ordering and
+/// keeps the dist port alive while the node shuts down.
+/// `_companion_tempdir` is last so the tempdir backing the
+/// companion `.beam` is cleaned up only after the node has exited
+/// and can no longer attempt to read from it (the node loads the
+/// `.beam` into memory at boot via `-pa`, so the cleanup is
+/// functionally benign in any order, but correct ordering removes
+/// any theoretical race on very slow nodes).
 #[derive(Debug)]
 pub struct OtpFixture {
     _node: OtpNodeGuard,
@@ -558,6 +600,7 @@ pub struct OtpFixture {
     cookie: String,
     peer_node_name: NodeName,
     otp_version: Option<String>,
+    _companion_tempdir: Option<tempfile::TempDir>,
 }
 
 impl OtpFixture {
@@ -589,6 +632,59 @@ impl OtpFixture {
         };
         let node_name = format!("{}@127.0.0.1", spec.short_name);
 
+        // Companion library: if requested, write the OTP-major-matched
+        // erly_companion.beam into a per-fixture tempdir and add it as
+        // a -pa <path> arg so the peer's code path contains the companion
+        // at boot time, before the -eval expression runs.
+        let companion_tempdir: Option<tempfile::TempDir> = if spec.with_companion_library {
+            let otp_major = spec
+                .otp_version
+                .as_deref()
+                .and_then(|v| v.split('.').next())
+                .and_then(|major| major.parse::<u32>().ok())
+                .unwrap_or_else(expected_otp_major);
+            let companion_beam = match erly_companion_beams::for_otp_major(otp_major) {
+                Some(b) => b,
+                None => {
+                    return fixture_unavailable(
+                        spec,
+                        format!(
+                            "with_companion_library: OTP major {otp_major} has no \
+                                 bundled erly_companion.beam; supported range is OTP \
+                                 {min}..={max}",
+                            min = erly_companion_beams::all()
+                                .first()
+                                .map(|b| b.otp_major)
+                                .unwrap_or(0),
+                            max = erly_companion_beams::all()
+                                .last()
+                                .map(|b| b.otp_major)
+                                .unwrap_or(0),
+                        ),
+                    );
+                }
+            };
+            let tmpdir = match tempfile::TempDir::new() {
+                Ok(d) => d,
+                Err(e) => {
+                    return fixture_unavailable(
+                        spec,
+                        format!("with_companion_library: failed to create tempdir: {e}"),
+                    );
+                }
+            };
+            let beam_path = tmpdir.path().join("erly_companion.beam");
+            if let Err(e) = fs::write(&beam_path, companion_beam.bytes) {
+                return fixture_unavailable(
+                    spec,
+                    format!("with_companion_library: failed to write erly_companion.beam: {e}"),
+                );
+            }
+            Some(tmpdir)
+        } else {
+            None
+        };
+
         // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
         // as -epmd_port automatically; passing the flag explicitly alongside
         // the env var is redundant.
@@ -608,6 +704,11 @@ impl OtpFixture {
             .arg(dist_port.to_string());
         if let Some(secs) = spec.net_ticktime {
             cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
+        }
+        // Companion tempdir goes first so that erly_companion is
+        // resolved before any user-supplied extra_pa paths.
+        if let Some(ref tmpdir) = companion_tempdir {
+            cmd.arg("-pa").arg(tmpdir.path());
         }
         for pa_path in &spec.extra_pa {
             cmd.arg("-pa").arg(pa_path);
@@ -658,6 +759,7 @@ impl OtpFixture {
             cookie: spec.cookie.clone(),
             peer_node_name,
             otp_version: spec.otp_version.clone(),
+            _companion_tempdir: companion_tempdir,
         };
 
         // EPMD readiness confirms net_kernel is listening, but the

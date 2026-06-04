@@ -1868,6 +1868,7 @@ name = "erly-otp-harness"
 version = "0.0.0"
 dependencies = [
  "erly-app-runtime-blocking",
+ "erly-companion-beams",
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
@@ -1875,6 +1876,7 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "tempfile",
  "tokio",
 ]
 
