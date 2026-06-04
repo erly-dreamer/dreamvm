@@ -59,15 +59,6 @@ Items in `backlog.md`, in priority order:
   (`with_handshake_cert`) is deferred with layering rationale
   (TLS-tier verifier mock, not Adapter-tier). Detail in
   `backlog.md` Cross-cutting work.
-- **Wave 2 in-progress DoD walks** (`erly-erldist-tokio`,
-  `erly-erldist-tls-tokio`, `erly-rpc-tokio`). The three Wave-2
-  crates are at `Status: in progress`; each carries a substantial
-  scope doc, but the ADR-0005 DoD walk and Status flip are still
-  pending. Bigger walks than the Wave-4 capability-tokio-sibling
-  flips that closed this session; wire-protocol crates whose DoD
-  walks may surface real scope-doc-vs-code drift findings (like the
-  audit-followup wave) requiring code fixes, not just doc edits.
-  Detail in `backlog.md` Cross-cutting work.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
   ready`). The big-engineering remaining item, gated.
@@ -78,7 +69,7 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Wave A + B + C (2026-06).** Three waves closed in this session:
+**Wave A + B + C + D (2026-06).** Four waves closed in this session:
 
 **Wave A (harness pilot follow-ups):** `WithExit` mode refactored to
 `Option::take` semantics; `with_slow_drain` scope-doc updated with
@@ -106,6 +97,43 @@ documented).
   handshake, before the dist channel exists; `MockAdapter` operates
   post-handshake at the sans-io `Adapter` tier. Same shape as the
   recorded reasons for modes 5 and 8.
+
+**Wave D (Wave-2 in-progress tokio DoD walks).** Three crates flipped
+to `Status: ready (v0.1)` via parallel ADR-0005 readiness walks on a
+shared worktree. Drift summary:
+
+- **`erly-erldist-tokio`** -- dead `HealthCheckMismatch` error variant
+  removed; `WaitPendingResolver` re-export added (blocking-sibling
+  parity); scope doc Public-surface block corrected (`NodeDownReason`
+  re-export, `AliveResolution` variants `{Decline, Replace}` not
+  `{Accept, Decline}`, `connect_at` signature, `ConnectOptions`
+  `alive_resolution` field).
+- **`erly-erldist-tls-tokio`** -- scope-doc-only walk; Public surface
+  substantially expanded (`connect_at`, `TlsDistListenerNoEpmd`,
+  `bind_without_epmd`, `TlsDistConnectionStats`, `TlsServerMode`,
+  `alive_resolution` / `dynamic_name_assigner` fields, lifecycle/stats
+  re-exports); `DynamicPeerNameNotAllowed` added to the error table;
+  Trust model expanded with TLS-specific posture. New Deferred entry:
+  OTP-live TLS integration test (engineering blocker -- `erly-otp-
+  harness` TLS fixture support not wired).
+- **`erly-rpc-tokio`** -- `shutdown` return type corrected to `()`;
+  `with_config` constructor, `DEFAULT_RPC_TIMEOUT`,
+  `rpc_timeout` / `set_rpc_timeout`, `ShutdownResult` added to scope
+  doc; new `driver_panic_produces_driver_gone` test for the
+  Driver-panic isolation DoD bullet. New Deferred entries:
+  multi-pending stress (harness-blocked), backpressure test (harness-
+  blocked), `step()` polling cadence question (no consumer yet).
+
+Roadmap at-a-glance table synced to the three new ready rows.
+
+**Pitfall observed (recorded to memory).** The shared-worktree parallel
+dispatch hit the `git commit` index-sweep race: one agent's commit
+message named its own crate but the committed contents were the
+sibling agent's staged files. PM caught it via the post-merge diff
+review and re-attributed with `git rebase reword`. Discipline
+reaffirmed: `git diff --cached --name-only` before commit is necessary
+but not sufficient under parallel dispatch -- PM-side post-merge
+attribution check belongs in the closure step.
 
 **Prior chunk -- `erly-otp-harness` MockAdapter pilot (2026-06).**
 Four modes shipped (`with_exit`, `with_inbound_call`, `with_fanout`,

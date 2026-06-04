@@ -117,36 +117,18 @@ this doc becomes a graveyard.
   `Status: ready`.
 
 - **Tokio sibling-tier readiness fleet pass -- closed (capability
-  siblings) / partial (Wave 2 remaining).** Eight capability-tokio
-  sibling crates flipped to `Status: ready (v0.1)` across three rounds
-  (`erly-code-tokio`, `erly-instrument-tokio`, `erly-msacc-tokio`,
-  `erly-persistent-term-tokio`, `erly-process-info-tokio`,
-  `erly-global-tokio`, `erly-pg-tokio`, `erly-supervisor-tokio`).
-  `erly-cover` flipped to `ready (v0.1)` for the parser scope with the
-  BIF-codec relocation moved into a Deferred entry with concrete
-  engineering reason. `erly-app-control` confirmed to stay
-  `anticipated` (0 `src/`, DREAM as named future consumer);
-  `erly-fprof` was already at `Status: ready` and the XS sweep-tail
-  batch cleaned up its stale Deferred entries. Remaining: the three
-  Wave-2 in-progress crates' DoD walks (see the next entry). The
-  CI-gate enhancement (cross-check `Status: anticipated` against
-  non-stub `src/`) stays queued behind the Wave-2 walks so the gate
-  doesn't fire on in-flight work; trigger remains an
+  siblings + Wave 2 wire-protocol crates).** Eight capability-tokio
+  sibling crates flipped to `Status: ready (v0.1)` in the prior 2026-06
+  rounds; the three Wave-2 wire-protocol crates (`erly-erldist-tokio`,
+  `erly-erldist-tls-tokio`, `erly-rpc-tokio`) flipped in the Wave-D
+  pass with scope-doc-vs-code drift fixes (detail in plan.md *Last
+  completed* and in git log). `erly-cover` parser scope ready;
+  BIF-codec relocation queued as a per-crate Deferred entry.
+  `erly-app-control` confirmed `anticipated` (0 `src/`, DREAM-pending).
+  `erly-fprof` was already ready. Remaining: the CI-gate enhancement
+  (cross-check `Status: anticipated` against non-stub `src/`), no
+  longer blocked by in-flight Wave-2 work; trigger is now just an
   `anticipated`-with-shipped-`src/` crate surfacing in the next audit.
-
-- **Wave 2 in-progress tokio DoD walks.** The three Wave-2 crates
-  (`erly-erldist-tokio`, `erly-erldist-tls-tokio`, `erly-rpc-tokio`)
-  sit at `Status: in progress (Wave 2 of the concurrency buildout)`
-  with substantial scope docs (~250-340 lines each) and substantial
-  shipped `src/` (~750-3700 lines). Their ADR-0005 DoD walks and
-  Status flips are pending. Bigger walks than the Wave-4
-  capability-tokio-sibling flips that closed in the 2026-06 readiness
-  pass: these are wire-protocol / transport crates whose DoD walks
-  may surface real scope-doc-vs-code drift (like the audit-followup
-  wave's two-pass sweep) requiring code fixes, not just doc edits.
-  **Trigger:** maintainer-pulled chunk after the weak-deferral and
-  harness-pending rounds (which both feed into more reliable DoD-walk
-  findings on these wire-protocol crates).
 
 - **Weak-deferral tool-builder-test sweep -- closed (doc-only).**
   14 scope-doc *Deferred* entries triaged across four parallel
