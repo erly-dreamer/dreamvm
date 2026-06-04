@@ -92,6 +92,25 @@ impl<R: Read> Iterator for TracerClient<R> {
 /// `dbg:trace_port(ip, Port)`) and return a TracerClient
 /// reading from the resulting TcpStream.
 pub fn connect<A: ToSocketAddrs>(addr: A) -> Result<TracerClient<TcpStream>, TracerError>;
+
+/// Builder for TracerClient<TcpStream> with per-operation timeout control.
+/// Obtain via TracerClient::builder().
+#[derive(Debug, Default)]
+pub struct TracerClientBuilder { /* private */ }
+
+impl TracerClientBuilder {
+    pub fn new() -> Self;
+    /// connect_timeout: None = OS default.
+    pub fn connect_timeout(self, dur: Duration) -> Self;
+    /// read_timeout: None = OS default; fires per-read, not per-event.
+    pub fn read_timeout(self, dur: Duration) -> Self;
+    pub fn connect<A: ToSocketAddrs>(self, addr: A)
+        -> Result<TracerClient<TcpStream>, TracerError>;
+}
+
+impl TracerClient<TcpStream> {
+    pub fn builder() -> TracerClientBuilder;
+}
 ```
 
 The `Iterator` impl wraps `next_event`: it returns
@@ -155,20 +174,6 @@ pub enum TracerError {
 
 ### Deferred (with engineering reason)
 
-- **Connection timeout / read timeout configuration.** v0.1
-  uses default `TcpStream::connect` semantics (OS-level
-  timeout, which can be arbitrarily long). Configurable
-  connect and read timeouts are in-domain: any networked
-  tool builder expects protection against a dead or
-  unresponsive trace port. *Engineering reason:* the API
-  shape decision (single `Duration` shared across connect
-  and read vs separate per-op fields) is small but real;
-  the test path for "timeout fires" requires a controllable
-  stalling socket (not just the fixture replay). Deferred
-  pending a focused code chunk that makes the shape
-  decision, adds `TracerClientBuilder` or fields on
-  `connect`, and tests the timeout-fires path with an
-  in-process stalling `TcpListener`.
 - **Reconnect / backoff.** If the remote side drops, the
   iterator yields `Err(Io)` and stops. Reconnection is the
   consumer's concern. A future helper that wraps a

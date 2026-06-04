@@ -2,6 +2,7 @@
 
 use std::io::{self, Read};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use crate::error::TracerError;
 use erly_trace_events::TraceEvent;
@@ -133,11 +134,117 @@ impl<R: Read> Iterator for TracerClient<R> {
     }
 }
 
+/// Builder for `TracerClient<TcpStream>` that exposes per-operation timeout
+/// configuration.
+///
+/// Obtain via [`TracerClient::builder`].
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use erly_tracer_client::TracerClientBuilder;
+///
+/// let mut client = TracerClientBuilder::new()
+///     .connect_timeout(Duration::from_secs(5))
+///     .read_timeout(Duration::from_secs(1))
+///     .connect("127.0.0.1:4711")
+///     .unwrap();
+/// for event in &mut client {
+///     println!("{:?}", event.unwrap());
+/// }
+/// ```
+#[derive(Debug, Default)]
+pub struct TracerClientBuilder {
+    /// Timeout applied to the initial TCP connection attempt.
+    ///
+    /// `None` = OS default (can be arbitrarily long on some platforms).
+    connect_timeout: Option<Duration>,
+    /// Timeout applied to each individual `read` call on the connected stream.
+    ///
+    /// `None` = OS default (no read deadline).
+    ///
+    /// Note: this timeout fires *per read call*, not per event.  A slow trickle
+    /// of bytes can keep a session alive past the configured duration as long as
+    /// each individual `read` returns within it.
+    read_timeout: Option<Duration>,
+}
+
+impl TracerClientBuilder {
+    /// Create a builder with all options at their defaults (no timeouts).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the TCP connect timeout.
+    ///
+    /// When `Some(dur)`, [`TcpStream::connect_timeout`] is used; the
+    /// connection attempt fails with [`TracerError::Io`] if it does not
+    /// complete within `dur`.  `None` (the default) falls back to
+    /// [`TcpStream::connect`] and the OS-level timeout.
+    pub fn connect_timeout(mut self, dur: Duration) -> Self {
+        self.connect_timeout = Some(dur);
+        self
+    }
+
+    /// Set the per-read timeout on the connected stream.
+    ///
+    /// When `Some(dur)`, [`TcpStream::set_read_timeout`]`(Some(dur))` is
+    /// called immediately after the connection is established.  If any single
+    /// `read` call blocks longer than `dur`, it returns an [`TracerError::Io`]
+    /// with kind `WouldBlock` (Unix) or `TimedOut` (Windows).  `None` (the
+    /// default) leaves the OS default (blocking indefinitely).
+    ///
+    /// Note: this timeout fires *per read call*, not per event.  A slow trickle
+    /// of bytes can keep a session alive past the configured duration as long as
+    /// each individual `read` returns within it.
+    pub fn read_timeout(mut self, dur: Duration) -> Self {
+        self.read_timeout = Some(dur);
+        self
+    }
+
+    /// Connect to `addr` and return a [`TracerClient`] with the configured
+    /// timeouts applied.
+    ///
+    /// Fails with [`TracerError::Io`] if the connection cannot be established
+    /// (including when `connect_timeout` is set and the deadline is exceeded).
+    pub fn connect<A: ToSocketAddrs>(
+        self,
+        addr: A,
+    ) -> Result<TracerClient<TcpStream>, TracerError> {
+        let stream = match self.connect_timeout {
+            None => TcpStream::connect(addr)?,
+            Some(dur) => {
+                // `TcpStream::connect_timeout` requires a `SocketAddr`, not a
+                // `ToSocketAddrs` generic.  Resolve to the first address.
+                let addr = addr
+                    .to_socket_addrs()?
+                    .next()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no addresses"))?;
+                TcpStream::connect_timeout(&addr, dur)?
+            }
+        };
+        if let Some(dur) = self.read_timeout {
+            stream.set_read_timeout(Some(dur))?;
+        }
+        Ok(TracerClient::new(stream))
+    }
+}
+
+impl TracerClient<TcpStream> {
+    /// Return a builder for constructing a `TracerClient<TcpStream>` with
+    /// custom timeout options.
+    pub fn builder() -> TracerClientBuilder {
+        TracerClientBuilder::new()
+    }
+}
+
 /// Connect to `addr` (typically the IP port from `dbg:trace_port(ip, Port)`)
 /// and return a `TracerClient` reading from the resulting `TcpStream`.
+///
+/// This is a thin convenience wrapper over
+/// `TracerClient::builder().connect(addr)`. For connect or read timeout
+/// control use the builder directly.
 pub fn connect<A: ToSocketAddrs>(addr: A) -> Result<TracerClient<TcpStream>, TracerError> {
-    let stream = TcpStream::connect(addr)?;
-    Ok(TracerClient::new(stream))
+    TracerClientBuilder::new().connect(addr)
 }
 
 /// Read bytes into `buf` until the buffer is full or the source signals EOF.

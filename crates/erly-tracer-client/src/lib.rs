@@ -26,7 +26,7 @@
 mod client;
 mod error;
 
-pub use client::{TracerClient, connect};
+pub use client::{connect, TracerClient, TracerClientBuilder};
 pub use error::TracerError;
 
 // Re-export the event types from erly-trace-events so consumers do not need
