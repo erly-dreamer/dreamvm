@@ -2475,6 +2475,41 @@ fn dispatch_erlang_runtime_bif(
             Some(Ok(atom("ok")))
         }
 
+        // erlang:load_nif/2 -- (Path :: string(), LoadInfo :: term())
+        //
+        // OTP: `erts/emulator/beam/erl_nif.c::load_nif_2` loads a shared
+        // object named `Path ++ ".so"` (on Unix) or `Path ++ ".dll"` (on
+        // Windows) and invokes the NIF's `nif_init` entry point. Used by
+        // any OTP module that implements its bodies as C NIFs; the canonical
+        // call site is a generated `load()` function like the one in
+        // `prim_tty.erl`:
+        //
+        //   load() ->
+        //       case erlang:load_nif(atom_to_list(?MODULE), #{}) of
+        //           ok -> ok;
+        //           {error,{reload,_}} -> ok
+        //       end.
+        //
+        // DREAM has no NIF runtime. Returning `{error, {load, not_supported}}`
+        // is the correct BEAM signal for a VM that cannot load native code.
+        // Callers that only match `ok | {error, {reload, _}}` (e.g. prim_tty)
+        // will receive a `case_clause` exception -- but the `standard_error`
+        // supervisor_bridge is already intercepted at the `start_link/0` level
+        // (`try_intercept_standard_error`) so that cascade never fires during
+        // a normal DREAM boot.
+        //
+        // OTP source: `erts/emulator/beam/erl_nif.c` `load_nif_2`;
+        // `lib/kernel/src/prim_tty.erl` `load/0`.
+        ("load_nif", 2) => {
+            let not_supported =
+                Term::atom(erly_symbols::Atom::from_utf8(b"not_supported").expect("atom"));
+            let load = Term::atom(erly_symbols::Atom::from_utf8(b"load").expect("atom"));
+            let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom"));
+            let inner = Term(Repr::Tuple(vec![load, not_supported]));
+            let _ = ctx;
+            Some(Ok(Term(Repr::Tuple(vec![error, inner]))))
+        }
+
         _ => None,
     }
 }
@@ -4992,6 +5027,60 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(Ok(self.finish_intercept_value(epl_result, is_tail)))
     }
 
+    /// Intercept `standard_error:start_link/0` -- return `ignore` so
+    /// `kernel_sup` removes the temporary child cleanly instead of letting
+    /// the supervisor_bridge crash cascade.
+    ///
+    /// ## Why `ignore` here, not in `standard_error.erl`
+    ///
+    /// OTP's `standard_error:init/1` does `case (catch start()) of ...` where
+    /// `start/0` returns a pid immediately (it just `spawn`s the server loop).
+    /// So the `catch` always sees a pid -- `init/1` returns `{ok, Pid, Pid}`
+    /// unconditionally.  The server loop then calls `prim_tty:load/0`, which
+    /// calls `erlang:load_nif/2`.  DREAM has no NIF runtime, so `load_nif/2`
+    /// raises `error:undefined`.  The spawned server crashes; the EXIT signal
+    /// reaches the supervisor_bridge (linked to the server); the bridge logs
+    /// `gen_server:terminate` and crashes; `kernel_sup` logs
+    /// `child_terminated`.  The log flood blindfolds substrate work.
+    ///
+    /// OTP's `kernel.erl` has NO gate for `standard_error` on `-nouser`
+    /// or `-noshell` -- it always starts the child.  That works in OTP
+    /// because the `prim_tty` NIF actually loads.  In DREAM's headless
+    /// mode, the child cannot boot, and returning `ignore` from
+    /// `start_link/0` is the correct BEAM signal: `supervisor_bridge`
+    /// converts `ignore` to a normal shutdown, and `kernel_sup`'s
+    /// `temporary` restart strategy removes the child without error.
+    ///
+    /// DREAM already routes all I/O through its own native Rust stderr
+    /// surface (`dreamvm-bif-erlang::io_format`), so `standard_error`
+    /// being absent does not break anything in the boot path.
+    ///
+    /// OTP reference: `lib/kernel/src/standard_error.erl` `start_link/0`
+    /// and `init/1`; `lib/stdlib/src/supervisor_bridge.erl` `init/1`
+    /// (the `ignore` -> normal-shutdown arm); `lib/kernel/src/kernel.erl`
+    /// child spec (`restart => temporary`).
+    fn try_intercept_standard_error(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "standard_error" || func_name != "start_link" || arity != 0 {
+            return None;
+        }
+        let ignore = Term::atom(erly_symbols::Atom::from_utf8(b"ignore").expect("atom"));
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(Ok(self.finish_intercept_value(ignore, is_tail)))
+    }
+
     /// Try the runtime `erlang:*` / `erts_internal:*` intercept (v0.5 Phase 2
     /// batch 2+5). Covers boot-path BIFs that need scheduler state the pure
     /// `#[bif]` surface cannot reach. `None` falls through to the pure
@@ -5095,6 +5184,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let eff_arity = expanded.len() as u32;
         let target_mod_name = m_idx.atom().as_str().to_owned();
         let target_fun_name = f_idx.atom().as_str().to_owned();
+        // Module-level intercepts: check before BIF lookup and autoload so
+        // we short-circuit without loading the target module's beam.
+        // `standard_error:start_link/0` -> `ignore` (see
+        // `try_intercept_standard_error` for the full rationale).
+        if let Some(result) = self.try_intercept_standard_error(
+            &target_mod_name,
+            &target_fun_name,
+            eff_arity,
+            eff_arity,
+            is_tail,
+        ) {
+            return Some(result);
+        }
         // D1b auto-load hook: signal the scheduler to resolve M.beam and
         // re-run this opcode when the MFA is neither a native BIF nor a
         // loaded user module. Must run BEFORE the destructive x_regs splat
@@ -5632,6 +5734,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest.arity,
             false,
         ) {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_standard_error(module_name, func_name, dest_arity, dest.arity, false)
+        {
             return res;
         } else if let Some(res) =
             self.try_intercept_runtime_bif(module_name, func_name, dest_arity, dest.arity, false)
@@ -6190,6 +6296,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else if let Some(res) =
             self.try_intercept_erl_prim_loader(module_name, func_name, dest_arity, dest.arity, true)
+        {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_standard_error(module_name, func_name, dest_arity, dest.arity, true)
         {
             return res;
         } else if let Some(res) =
