@@ -350,6 +350,17 @@
 //!                              VALUES drift run-to-run and are not compared. Writes
 //!                              `msacc_oracle.toml` under `crates/erly-msacc/tests/fixtures/`.
 //!                              Requires OTP (`escript`) on PATH. See ADR 0008.
+//!   gen-persistent-term-oracle Regenerate the erly-persistent-term BIF-decoder oracle by
+//!                              driving `oracles/persistent-term/probe.erl`: starts one real
+//!                              OTP peer node, erases persistent_term state between scenarios,
+//!                              applies put/2 setup ops, invokes the BIF via rpc:call, and
+//!                              captures the raw reply as `term_to_binary` hex. 10 scenarios
+//!                              covering all decoder branches (get/0 empty/one/multi/tuple,
+//!                              get/1 present-atom/present-int/absent, get/2 present/absent,
+//!                              info/0). Runs under the mise-pinned OTP. Writes
+//!                              `persistent_term_oracle.toml` under
+//!                              `crates/erly-persistent-term/tests/fixtures/`. Requires `mise`
+//!                              and a reachable `epmd`. See ADR 0008.
 //!   gen-pg-host-oracle         Regenerate the erly-pg-host peer-broadcast oracle by driving
 //!                              `oracles/pg-host/probe.erl`: two `peer`-started OTP nodes run
 //!                              the real `pg` / `data_publisher` protocol; captures the
@@ -504,6 +515,7 @@ fn main() {
         Some("gen-cover-oracle") => exit_on_err(oracle::gen_cover_oracle()),
         Some("gen-msacc-fixtures") => exit_on_err(oracle::gen_msacc_fixtures()),
         Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
+        Some("gen-persistent-term-oracle") => exit_on_err(oracle::gen_persistent_term_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
         Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
@@ -556,6 +568,7 @@ fn usage() {
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
          gen-cover-fixtures, gen-cover-oracle, \
          gen-msacc-fixtures, gen-msacc-oracle, \
+         gen-persistent-term-oracle, \
          gen-pg-host-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \
          gen-io-lib-oracle, \

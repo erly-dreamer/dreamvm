@@ -1,0 +1,92 @@
+# inputs.toml -- curated oracle scenarios for erly-persistent-term.
+#
+# Each [[input]] covers one BIF call shape. The probe erases all persistent
+# terms before each scenario so there is no leakage between them. OTP-internal
+# terms are excluded via the baseline_count / baseline_info_count fields
+# written into the oracle.
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   setup_ops    -- ';'-separated 'put:KEY:VALUE' ops applied before the call;
+#                   VALUE is an integer if parseable as one, otherwise an atom.
+#                   Empty string "" means no setup.
+#   bif          -- one of: get_all | get | get_default | info
+#   call_args    -- for get: KEY atom string
+#                   for get_default: KEY|DEFAULT (split on '|')
+#                   for get_all / info: ignored placeholder "-"
+
+# ---------------------------------------------------------------------------
+# get/0 scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get/0 empty"
+setup_ops   = ""
+bif         = "get_all"
+call_args   = "-"
+
+[[input]]
+description = "get/0 one entry"
+setup_ops   = "put:my_key:42"
+bif         = "get_all"
+call_args   = "-"
+
+[[input]]
+description = "get/0 multiple entries"
+setup_ops   = "put:k1:1;put:k2:2;put:k3:3"
+bif         = "get_all"
+call_args   = "-"
+
+[[input]]
+description = "get/0 tuple value"
+setup_ops   = "put:tuple_key:tuple_atom"
+bif         = "get_all"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# get/1 scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get/1 present atom value"
+setup_ops   = "put:my_key:atom_value"
+bif         = "get"
+call_args   = "my_key"
+
+[[input]]
+description = "get/1 present integer value"
+setup_ops   = "put:int_key:42"
+bif         = "get"
+call_args   = "int_key"
+
+[[input]]
+description = "get/1 absent key"
+setup_ops   = ""
+bif         = "get"
+call_args   = "no_such_key"
+
+# ---------------------------------------------------------------------------
+# get/2 scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get/2 present returns stored value"
+setup_ops   = "put:my_key:hello"
+bif         = "get_default"
+call_args   = "my_key|default_val"
+
+[[input]]
+description = "get/2 absent returns default"
+setup_ops   = ""
+bif         = "get_default"
+call_args   = "no_such_key|default_val"
+
+# ---------------------------------------------------------------------------
+# info/0 scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "info/0 with entries"
+setup_ops   = "put:k1:1;put:k2:2"
+bif         = "info"
+call_args   = "-"
