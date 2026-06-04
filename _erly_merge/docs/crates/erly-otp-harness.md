@@ -647,7 +647,7 @@ for what the harness owes those consumers.
    `-proto_dist inet_tls` / `-ssl_dist_optfile <path>`
    command-line shape. Required for
    `erly-erldist-tls-blocking::tests/realotp.rs`.
-4. **Multi-node fixture.** `OtpFixture::start_cluster(n)`
+3. **Multi-node fixture.** `OtpFixture::start_cluster(n)`
    returning `Vec<OtpFixture>` with peers pre-connected via
    `net_kernel:connect_node/1`. The single existing deferral
    above (`OtpClusterFixture`) is the same axis; the
@@ -655,7 +655,7 @@ for what the harness owes those consumers.
    `erly-cluster-fanout`, `erly-dist-pool-blocking`, and
    `erly-node-blocking`'s multi-peer tests rather than waiting on
    `erly-net-kernel`.
-5. **Coverage mode pre-arming.**
+4. **Coverage mode pre-arming.**
    `OtpFixture::with_coverage_support()` ensuring the
    BEAMASM build is the one started so
    `code:coverage_support/0` returns a non-empty list.
@@ -663,7 +663,7 @@ for what the harness owes those consumers.
    tests; without this the fixture defaults to whichever
    `erl` `mise` resolves first, which may or may not have
    coverage support compiled in.
-6. **Eval / load helpers.** ~~`OtpFixture::compile_and_load`~~
+5. **Eval / load helpers.** ~~`OtpFixture::compile_and_load`~~
    shipped in the tool-builder wishlist sweep. The
    final signature parses the module name from the
    `-module(Name).` attribute rather than taking a separate
