@@ -360,11 +360,13 @@ correctness bounds, not security limits.
   comment block records the tool version and capture date.
   Tests load the oracle output, feed it through the pure
   parser, and assert the resulting `DepTree` structure.
-- **Live smoke test (gated).** A single integration test under
-  `tests/live.rs` shells out to each tool via the wrapper, runs
-  the same assertion, and is marked `#[ignore]` by default so
-  CI without the toolchain skips it. Run via
-  `cargo test --test live -- --ignored`.
+- **Live smoke test (self-skip).** A single integration test under
+  `tests/live.rs` shells out to each tool via the wrapper and runs
+  the same assertion. Each test calls `tool_available(name)` at entry
+  and returns early (without failing) when the binary is not on PATH --
+  the same self-skip pattern the OtpFixture family uses for `erl`. Tests
+  therefore run automatically in `cargo test --workspace` when
+  `mise install` has been run; no `--ignored` flag is needed or used.
 - **No round-trip property test.** This crate is a one-way
   reader: it parses tool output, it does not write tool output.
   Round-trip is not a property here.
