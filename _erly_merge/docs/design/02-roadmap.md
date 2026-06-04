@@ -555,7 +555,7 @@ when the crate actually lands. Scope docs at
 | `erly-types-stdlib`           | 3    | 10    | ready (v0.1) |
 | `erly-ir`                     | 4    | 10    | anticipated |
 | `erly-typesig` ...            | 5+   | 10    | anticipated |
-| `erly-cluster-mutate`         | 6    | --    | anticipated |
+| `erly-cluster-mutate`         | 6    | --    | anticipated (design resolved; awaiting trigger to implement) |
 | `erly-authorization`          | 6    | --    | anticipated |
 | `erly-rollout`                | 9    | 11    | anticipated |
 
