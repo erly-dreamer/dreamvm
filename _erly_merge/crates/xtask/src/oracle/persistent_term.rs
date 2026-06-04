@@ -11,8 +11,8 @@
 //!      present on every fresh node.
 //!   3. Applies the declared `put:KEY:VALUE` setup ops via rpc:call.
 //!   4. Invokes the declared BIF via rpc:call, capturing the raw reply.
-//!   5. Emits one TSV line: description<TAB>reply_hex<TAB>baseline_count
-//!      <TAB>baseline_info_count<TAB>baseline_info_memory.
+//!   5. Emits one TSV line: `description\treply_hex\tbaseline_count`
+//!      `\tbaseline_info_count\tbaseline_info_memory`.
 //!
 //! The Rust oracle test (`crates/erly-persistent-term/tests/oracle.rs`) decodes
 //! the captured `reply_hex` bytes with erly-etf, feeds them through the
