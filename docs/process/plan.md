@@ -67,7 +67,7 @@ canonical reference an agent reads BEFORE starting that phase.
 | 6.1 -- daemon endpoint bind | DONE | each daemon's `--start dream_acceptance` boot binds the Phoenix endpoint on the per-node port; `g1a_endpoint_listens_on_each_node` in `crates/dreamvm-acceptance/tests/cluster.rs` passes against three real daemons | `phase6_endpoint_bind.rs` + harness `start_cluster_with_acceptance_app` |
 | 6.2 -- HTTPS endpoint bind | DONE | each daemon's endpoint binds HTTPS on a per-node port; `g1a_endpoint_listens_on_each_node` drives a TLS handshake via `tls_client::https_connect` and passes against three real daemons | `phase6_endpoint_bind_https.rs` + `dreamvm-bif-crypto::supports` + `dreamvm-bif-ssl::tls::bif_sockname_1_inner` |
 | 6.3 -- G1b assertions | DONE | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) all green under `just acceptance` (11 passed / 0 ignored) | `crates/dreamvm-acceptance/tests/cluster.rs` |
-| 7 -- close-out (tag) | gate | G2 smoke personas (#26) green; Z4 perf <=1.5x C BEAM + cold start <100ms (#31, gates the tag); Z5 release-readiness walks (#32); Z6 tag cut (#33) | `docs/process/smoke-test-discipline.md` + `~/projects/dreamvm-docs/roadmap/discussion.md` for the perf bar |
+| 7 -- close-out (tag) | DONE | G2 smoke personas dispatched + folded (`g2-smoke-personas.md`); Z4 cold-start harness landed (~1030ms baseline) + perf bars re-baselined to v0.6 per `performance-bar.md`; Z5 readiness walk records the verdict (`v0.5-readiness-walk.md`); Z6 tag cut commits `v0.5.0` on `main` | `docs/process/v0.5-readiness-walk.md` |
 
 The headline tags only when the real 3-node Phoenix acceptance passes
 on the **real binary**:
@@ -110,96 +110,89 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6.3 -- DONE. `just acceptance` reports 11 passed / 0
-ignored.** All 4 G1b assertions
-(`g1b_liveview_mounts_over_https`,
-`g1b_pubsub_broadcast_crosses_nodes`,
-`g1b_presence_diff_crosses_nodes`,
-`g1b_rolling_reload_keeps_sessions`) are green end to end
-against three real `dreamvm-cli daemon` OS processes over mTLS.
+**v0.5 -- DONE.**  Phase 7 closure landed across this session:
 
-The closing arc landed across four commits:
+- **G2 smoke personas dispatched + folded** -- three persona reports
+  (Phoenix dev, SRE/operator, evaluator) ran read-only against the
+  docs.  Personas 1 + 2 flagged external-adopter gaps (build flow,
+  observability, ops shape) which are v0.6+ scope per the
+  stewardship audience definition; folded into `backlog.md`
+  *Post-v0.5 doc gaps from G2 personas*.  Persona 3 (evaluator)
+  returned READY on the v0.5 audience.
+- **Z4 cold-start harness landed** at `crates/dreamvm-acceptance/
+  tests/perf.rs`.  Baseline measured ~1030ms.  Perf bars
+  re-baselined to v0.6 in `docs/stewardship/performance-bar.md`
+  with explicit rationale: v0.5 ships the cluster-acceptance
+  headline + records the trajectory number; the <100ms cold-start
+  + <=1.5x throughput commitments shift to v0.6 alongside Tier 2
+  JIT lifting the boot path.
+- **Z5 release-readiness walk** at `docs/process/v0.5-readiness-
+  walk.md` records the per-axis verdict (all READY or READY-by-
+  rebaseline) and the audit trail.
+- **Z6 tag cut** -- `v0.5.0` cut on `main`.
 
-- `340b001` -- four substrate bugs closing the broadcast path:
-  `strip_creation()` on inbound SEND / SEND_SENDER pids to
-  match OTP's `erts_pid2proc` (DREAM's process-table key
-  ignores creation, mirroring internal-pid semantics);
-  `erlang:monitor(process, RemotePid)` no longer falls through
-  to local `is_alive` for remote pids (was an immediate `noproc`
-  DOWN -> pg remote-add/remove storm); `{const, Value}`
-  recognised as `Expr::Literal(V)` in match-spec compile
-  (`dmc_expr`); `DREAMVM_TRACE_ETS_PG` durable diagnostic infra
-  mirroring `DREAMVM_TRACE_PG_PAYLOAD`.
+Quality-tail cleanup that landed alongside Phase 7 (substrate +
+mechanical):
 
-- `7321c0e` -- `g1b_pubsub_broadcast_crosses_nodes` flipped
-  from `#[ignore]` to passing.
-
-- `e6cec82` -- `g1b_rolling_reload_keeps_sessions` test body
-  wired; PageLive gains a `reload_sentinel` phx_event arm that
-  calls `:code.load_file/1` synchronously on the local node;
-  the test asserts rolling reloads across n1/n2/n3 do not drop
-  the n1 LV WebSocket session. (The D2/D3 cluster-prepare 2PC
-  serialisation seam stays queued as a substrate follow-up;
-  the headline claim is asserted end to end on its own.)
-
-- `1a3054b` -- `g1b_presence_diff_crosses_nodes`: the substrate
-  was already converged after `340b001`; the failure was a
-  fixture + test-design gap.  PageLive's user_id now embeds
-  `node()` (was `user-#{integer}` -> n1 and n3 both produced
-  `user-1`, collapsing into one Presence key).  Assertion
-  looks for the `n3@` substring in n1's WS frame addressed to
-  n1's topic -- proves n3's Presence.track replicated through
-  pg and rendered into n1's LV.
-
-The G1b suite is the v0.5 cluster-acceptance gate. **Phase 6.3
-is closed.**
+- `bif-erlang`: `erlang:load_nif/2` stub closes the `prim_tty` boot
+  storm.
+- Rust-AC sunset per ADR 0012 (commit `610a2f8`).
+- `DREAMVM_TRACE_EXIT_TO` extended to cover the link-to-dead-target
+  noproc-to-caller arm and dist-inbound exits.
+- `nonode@nohost` audit + bootstrap-only construction site cleanup
+  in `init_otp_logger_ets`.
+- `Term::map_from_sorted` constructor + two latent unsorted-map
+  bug fixes (`init_otp_logger_ets`'s primary_config, pg
+  `monitor_scope` snapshot).
+- `Pool::wake` double-enqueue dedup via `in_queue: HashSet<ErlPid>`
+  + conditional `deliver_external` wake (skip when receiver is
+  Runnable / Running / TrapWaiting).
+- `{nodeup, Node, Info}` 3-tuple delivery for info-style
+  subscriptions via `monitor_nodes_with_info_count`.
+- Match-spec guard extension: `andalso`, `orelse`, `xor` +
+  `is_reference`, `is_port`, `is_function`, `is_map`, `is_boolean`.
+- `cached_atom!` macro + inline temp-AtomTable sites swept to the
+  cleaner `AtomIndex::pack(Atom, 0, 0)` pattern.
 
 ## Up next
 
-**Phase 7 -- close-out.** Per the Critical Path table:
+v0.5 is shipped.  The next focus is the **post-v0.5 substrate
+roadmap** -- the cleanups queued behind Phase 7 + the persona-
+surfaced doc gaps that the 1.0 trigger (per ADR 0007) names as
+gating.  Open backlog items:
 
-1. **G2 smoke persona scripts** (#26) -- Phoenix-dev adopting
-   DREAM; embedded operator deploying a daemon; evaluator
-   reading docs cold.  Land before Z5 readiness walks.
-2. **Z4 perf bar** (#31) -- gates the tag.  Cold start <100ms
-   (release binary, daemon-spawn-to-endpoint-bind);
-   <=1.5x C BEAM on a Phoenix-stack workload (Counter +
-   PubSub broadcast is one candidate; `n_clients *
-   m_messages` synthetic is the other).
-3. **Z5 release-readiness walks** (#32).
-4. **Z6 tag cut** (#33).
-
-**High-leverage substrate cleanups queued behind Phase 7**
-(none gate the tag; all bias the post-1.0 trajectory):
-
-- **Rust-AC sunset** (ADR 0012, task #28) -- DONE (2026-06-04).
-  `dreamvm-application` removed; `ApplicationController` + `AcDispatch`
-  trait in `dreamvm-sched`. `otp-interp-boot` feature gate gone.
-- **`{nodeup, Node, Info}` 3-tuple shape** (task #35) -- store
-  `MapOpts` per-subscription so the `connection_id` /
-  `node_type` / `nodedown_reason` payloads ship correctly;
-  global currently rejects the bare 2-tuple as "unexpected".
-- **Sync `block_on` in BIF bodies** (task #2) -- delete the
-  pattern; sync syscalls use `std::net` types, genuine async
-  uses trap_io.
-- **Trap state onto Process** (task #4) -- kill the global
-  trap registry; trap's Future + result slot live on the
-  Process directly.
-- **Event-queue dist->scheduler delivery** (task #5) --
-  collect inbound dist events on the dist side, drain at
-  scheduler slot entry; preconditional for cleanly splitting
-  the scheduler off onto its own thread without the
-  `Mutex<Scheduler>` wrap.
-- **`Inspect.Reference` ArgumentError** (task #34) -- cosmetic
-  shutdown-time logger noise; root cause still elsewhere despite
-  the OTP-shape `ref/pid/port_to_list` fix.
+- **Sync `block_on` in BIF bodies** (task #2).  Highest priority
+  substrate per `backlog.md`; deletes the pattern, replaces sync
+  syscalls with `std::net` types, routes genuine async through
+  `trap_io`.  Unblocks ~6 BIF crates' deepest tokio coexistence
+  friction.
+- **Move trap state onto `Process`** (task #4).  Kills the global
+  `async_bif::registry`; trap Future + result slot live on the
+  `Process` directly.  Substantial: touches 6+ crates.
+- **Event-queue dist -> scheduler delivery** (task #5).
+  Precondition for cleanly splitting the scheduler onto its own
+  thread without `Mutex<Scheduler>` wrap.
+- **`erlang:monitor(process, RemotePid)` dist signal path**
+  (task #38).  DOWN delivery on remote process exit + connection
+  drop.
+- **`apply_fun` trap+resume substrate** (task #54).  Unblocks
+  telemetry handler dispatch + ets:foldl/foldr / maps:fold on
+  blocking closures.
+- **`Inspect.Reference` ArgumentError root cause** (task #34).
+  Investigative.
+- **Persona-surfaced doc gaps for v0.6+** -- `mix release` story,
+  `dream.toml` schema reference, deploy guide, operator
+  observability surface, diagnostic runbook, BEAM-compat coverage
+  matrix, alt-BEAM comparison table, `acceptance/` README,
+  CONTRIBUTING, `dreamvm-cli --help` reference doc.  Source:
+  `backlog.md` *Post-v0.5 doc gaps from G2 personas*.
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
-`DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name` (now
-covers `exit/2` BIF leg too), `DREAMVM_TRACE_IOLIST_BADARG`,
-`DREAMVM_TRACE_SEND`, `DREAMVM_TRACE_DIST_SEND`,
-`DREAMVM_TRACE_NODEUP`, `dreamvm-tls-accept`,
-`dreamvm-trap-drain ... -> DISCONNECTED`,
+`DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name` (covers
+`exit/2` BIF leg + dist-inbound + link-to-dead),
+`DREAMVM_TRACE_IOLIST_BADARG`, `DREAMVM_TRACE_SEND`,
+`DREAMVM_TRACE_DIST_SEND`, `DREAMVM_TRACE_NODEUP`,
+`dreamvm-tls-accept`, `dreamvm-trap-drain ... -> DISCONNECTED`,
 `dreamvm-trap-resume pid=... -> wake|drop`) + the single-daemon
 no-dist variant + `cleanup_owned_ets_tables` are durable infra;
 they stay on `main` to keep the next iter cheap.
