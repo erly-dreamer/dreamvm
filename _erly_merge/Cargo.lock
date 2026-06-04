@@ -591,7 +591,10 @@ version = "0.0.0"
 dependencies = [
  "erly-anchor",
  "erly-companion-beams",
+ "erly-epmd-blocking",
+ "erly-epmd-tokio",
  "erly-erldist",
+ "erly-erldist-blocking",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-otp-harness",
