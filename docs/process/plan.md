@@ -220,6 +220,41 @@ behind Phase 7.  This session's landed work since the `v0.5.0` tag:
   CRDT guards (`{:"/=", :"$1", {:const, local_replica}}`) raised
   badarg, crashing Tracker.Shard on every cross-node heartbeat.
   `just acceptance` back to 11/0.
+- **#5 chunk 2: collect_dist_events + apply_events_to_table**
+  (commit `da8f36a`). Router refactored so ETF -> DistEvent collection
+  happens dist-side without touching ProcessTable; apply happens via
+  `Scheduler::apply_dist_events` or the layer-8 shim. Compat
+  `route_message` retained for the DistClient standalone dialer.
+  Behaviour unchanged; acceptance 11/0 confirmed.
+- **#5 chunk 2 audit fixes** (commits `0c33748` + `bef3290`).
+  Audit S3 (double `strip_creation` between collect and apply) +
+  S4 (REG_SEND atom-interning DoS where `etf_to_dream` ran before
+  `whereis_name`). Single-point strip at collect; REG_SEND
+  short-circuits on unknown name via `atom_table.by_name` (no
+  interning side effect). Documents the invariant inline.
+- **`monitors_out` two-half cleanup contract documented**
+  (commit `f397700`, audit D1). The split between
+  `ProcessTable::exit_process` (local-pid refs) and
+  `DreamNode::exit_local_process` (remote-pid refs) is now spelled
+  out in the field doc.
+- **#54 apply_fun trap+resume design** (commit `cdd6f95`). 7-chunk
+  plan composing with #4's `BifReturn` substrate. Audited; key
+  findings (WaitSignal::None undefined, BifReturn double-defined
+  across 3c/3e, chunk-ordering wrt #4 chunk 3) tracked as task #109.
+- **Trap-state design audit revision** (commit `adab259`,
+  audit B1/Q1/Q2/Q5/M1/S1). Q1 RESOLVED: keep spawn-task + channel
+  in `trap_io` because raw tokio I/O futures need a real waker; the
+  original chunk-5 plan would deadlock. Q2 RESOLVED: re-use
+  existing `ProcessImpl.exception` field (rename from
+  `pending_exception` in doc). Q5 RESOLVED: keep CURRENT_PID for
+  resource attribution only. M1: add chunk 5.5 for pg cleanup.
+  S1: chunk 3 lands a bridge state where old + new drain coexist.
+  Effort updated 4-6 -> 5-7 sessions.
+- **Audit B2 / S2 / S3 fixes** (commits `a76286c` + `0c41581` +
+  `14c5dda`). B2: clear watcher `monitors_out[ref]` after
+  noconnection DOWN. S2: trace `send_demonitor_p` transport errors
+  (was silent drop). S3: `exit_local_process` continues iterating
+  peers on per-peer transport error (was short-circuit).
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
