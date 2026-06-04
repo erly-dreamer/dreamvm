@@ -155,13 +155,20 @@ pub enum TracerError {
 
 ### Deferred (with engineering reason)
 
-- **Connection timeout / keep-alive configuration.** v0.1
-  uses default `TcpStream::connect` semantics. Exposing
-  `connect_timeout`, `read_timeout`, and `set_keepalive`
-  knobs lands when a consumer surfaces a workload that
-  needs them. Engineering reason: the default-timeout shape
-  is a layered adapter concern; baking knobs in before a
-  driving workload risks the wrong shape.
+- **Connection timeout / read timeout configuration.** v0.1
+  uses default `TcpStream::connect` semantics (OS-level
+  timeout, which can be arbitrarily long). Configurable
+  connect and read timeouts are in-domain: any networked
+  tool builder expects protection against a dead or
+  unresponsive trace port. *Engineering reason:* the API
+  shape decision (single `Duration` shared across connect
+  and read vs separate per-op fields) is small but real;
+  the test path for "timeout fires" requires a controllable
+  stalling socket (not just the fixture replay). Deferred
+  pending a focused code chunk that makes the shape
+  decision, adds `TracerClientBuilder` or fields on
+  `connect`, and tests the timeout-fires path with an
+  in-process stalling `TcpListener`.
 - **Reconnect / backoff.** If the remote side drops, the
   iterator yields `Err(Io)` and stops. Reconnection is the
   consumer's concern. A future helper that wraps a

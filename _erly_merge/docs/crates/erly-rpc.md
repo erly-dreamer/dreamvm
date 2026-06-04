@@ -679,16 +679,32 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   Speculative optimisation without a benchmark is not warranted.
 - **Oracle reply-match coverage.** The v0.1 oracle pins
   the encode side only (bytes OTP emits when calling into
-  rex). Promoting the match path to an oracle scenario
+  rex). Promoting the legacy match path to an oracle scenario
   requires the probe to construct and send the reply envelope
-  back -- plumbing that adds xtask complexity without uncovering
-  bugs the unit tests do not already catch. Engineering reason:
-  lands if a regression surfaces that hand-built inputs miss
-  (e.g. an OTP-side shape change to the alias-mref encoding).
+  back to erly's fake node over the reverse connection direction.
+  *Engineering reason:* the probe must know the synthesised
+  `[alias|Mref]` reference erly emitted in the outbound
+  `RegSend`, which requires the probe to capture erly's outbound
+  bytes, extract the reference, and reply with a matching
+  `DOP_ALIAS_SEND` or `DOP_SEND` carrying `{[alias|Mref],
+  Reply}` back across the same session. The `gen-rpc-oracle`
+  harness is presently unidirectional (it captures OTP-emitted
+  bytes toward erly, not erly-emitted bytes toward a fake peer);
+  adding the reverse direction is a concrete xtask session
+  change. The unit tests already cover the alias-mref match
+  shape against hand-built inputs; the erpc scenario covers the
+  modern reply path end-to-end. *Trigger:* the probe gains
+  bidirectional session support (needed independently if any
+  future scenario requires reply-side capture), or an OTP
+  release changes the `[alias|Mref]` cons-cell wire encoding
+  and the unit tests miss it.
 - **`{badrpc, _}` and `nodes/0` empty-list oracle scenarios.**
   These exercise the reply-parsing path, which is unit-tested
-  already. Lands alongside the reply-side oracle extension
-  above.
+  already. *Engineering reason:* both shapes arrive as ordinary
+  `DOP_SEND { to: self_pid, message: ... }` replies and require
+  the same reverse-direction probe plumbing as the legacy
+  reply-match entry above. *Trigger:* lands alongside the
+  reply-side oracle extension above.
 - **Async request shapes (`rpc:async_call`, `rpc:nb_yield`,
   `rpc:yield`).** These are thin wrappers over `erpc:send_request`
   / `erpc:receive_response`: the wire shape is identical to

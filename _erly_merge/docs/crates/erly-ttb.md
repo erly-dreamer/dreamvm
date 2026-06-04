@@ -381,10 +381,10 @@ clock-skew correction (TTB does not do it either).
   so partial-session tooling can flag the omission.
   *Engineering reason:* wrap-segment ordering requires reading
   the disk_log `.idx` sidecar (which `erly-disk-log` already
-  parses) and threading per-segment offsets; the current
-  consumer profile (a forensic snapshot from a single trace
-  recording) doesn't typically use wrap. Lands when a consumer
-  with a multi-segment wrap session surfaces.
+  parses) and threading per-segment offsets into the merge
+  path. The dependency on `erly-disk-log`'s `.idx` reader
+  being stable enough to depend on is the concrete blocker.
+  Trigger: `erly-disk-log` reaches `ready` status.
 - **Streaming merge iterator.** v0.1 returns
   `Vec<NodeTraceEvent>` from `read_merged`. *Engineering
   reason:* the merge requires holding one frame from each
@@ -402,10 +402,22 @@ clock-skew correction (TTB does not do it either).
   rewrites `Pid` slots in each emitted event tuple as
   `{Pid, RegisteredName, Node}` triples using the pid-info
   ETS table. v0.1 surfaces the raw events plus the pid-info
-  map separately; consumers join. *Engineering reason:* the
-  rewrite is a presentation-layer concern. A
-  `TtbSession::resolve_pid(&Pid) -> Option<PidInfo>`
-  accessor lands when a consumer surfaces.
+  map separately; consumers join via
+  `TtbMetadata::pid_info`. *Engineering reason:* enrichment
+  can happen at decode time (rewriting `TraceEvent` fields,
+  requiring `TraceEvent` to grow optional-name slots) or at
+  query time (a `resolve_pid` accessor on `TtbSession`).
+  The accessor approach keeps events wire-faithful and
+  avoids mutating the `TraceEvent` type, but the exact
+  accessor signature (`resolve_pid`, a richer `PidDetails`
+  return, or a structured join API) needs a design pass
+  before it lands. The v0.1 wire-faithful shape is
+  deliberately chosen to avoid committing to the enrichment
+  API pre-1.0. Trigger: a focused chunk deciding the
+  enrichment API shape and implementing
+  `TtbSession::resolve_pid(&Pid) -> Option<&PidInfo>` plus
+  tests covering registered, global, and MFA pid-info
+  variants.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
 - **Hex-comparison oracle upgrade.** The oracle currently
@@ -414,12 +426,15 @@ clock-skew correction (TTB does not do it either).
   type to the `{trace, ...}` / `{trace_ts, ...}` tuple shape
   that `ttb:format/1` emits. Building that mapping across all
   `TraceEventKind` variants is a non-trivial presentation-layer
-  task. *Engineering reason:* the bridge has no existing
-  consumer; the scope doc's "format_handler projection" entry
-  already defers the presentation concern. Lands when a
-  consumer surfaces wanting the dbg-tuple rendering, at which
-  point the bridge earns its place and the oracle upgrades from
-  count-based to hex-comparison in the same change.
+  task. *Engineering reason:* the mapping requires iterating
+  all `TraceEventKind` variants and encoding each to its OTP
+  dbg-tuple wire shape -- that is a separate, non-trivial
+  encoding pass distinct from the decoding work in v0.1. The
+  count-only oracle is a weaker but valid differential check
+  for the decode-only domain this crate covers. Trigger: the
+  "format_handler projection" deferred entry lands (the same
+  change introduces the dbg-tuple bridge, at which point the
+  oracle upgrade is the natural companion).
 
 ## Definition of done for v0.1
 
@@ -529,8 +544,9 @@ Layer 4 composition crate. Per-file parsers are sans-io
    `.idx` reader. Until then, single-segment is the
    v0.1 contract.
 2. **Pid-info enrichment.** v0.1 surfaces raw events plus
-   the pid-info map; a `resolve_pid` accessor lands when
-   a consumer surfaces. Reversible.
+   the pid-info map; enrichment is deferred pending an API-
+   shape decision (see the deferred entry in Out of scope).
+   Reversible before 1.0.
 3. **Per-event node tagging vs separate streams.** The
    merged shape carries `(node, event)` pairs. The
    alternative is `Vec<(Atom, Vec<TraceEvent>)>`

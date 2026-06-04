@@ -1696,8 +1696,7 @@ loop) is invisible to us since we are the responder, not the
 executor. Extending the responder to be reachable via
 `spawn_request` so modern `rpc:call` / `erpc:call` clients see
 the same values is a real chunk (see Open question 11),
-deferred until a consumer surfaces who needs that broader
-reachability.
+deferred for the engineering reasons described there.
 
 The shape contract:
 
@@ -2571,11 +2570,29 @@ trigger for revisiting.
     it is heavier than a small wire-recognizer. Generalises
     to other commonly-rpc-called BIFs (`erlang:whereis`,
     `erlang:registered`, `erlang:system_info`, etc.) once
-    the recogniser table exists. Deferred until a consumer
-    surfaces who needs modern-`rpc:call` reachability; the
-    `gen_server:call` against rex path
-    (and `rpc:block_call`, see *`process_info` responder
-    semantics* above) cover the deliberate path today.
+    the recogniser table exists. *Engineering reason for
+    deferral:* steps (b)-(d) above cross into the
+    monitor / link signal layer: the synthesised pid must be
+    allocated, its monitor-by entry must be recorded (so the
+    `MONITOR_P_EXIT` we emit is OTP-faithful), and the exit
+    signal fan-out must fire correctly when the synthesised pid
+    is dropped. That is the same lifecycle machinery the
+    accepted-spawn path exercises; reusing it for an
+    erpc-responder table requires threading the synthesised-pid
+    lifecycle through `dispatch_spawn_request` rather than
+    through the consumer's `reply_spawn_request` path, which
+    is a non-trivial internal refactor. Additionally, a proper
+    erpc-recogniser table (one entry per handleable BIF) needs
+    a design pass so the recognition logic stays O(1) and the
+    table is extensible without touching the dispatch core.
+    *Trigger:* the erpc responder work becomes justified when
+    a realotp test confirms that modern `rpc:call` / `erpc:call`
+    from an OTP peer cannot reach the `process_info` responder
+    at all, and a consumer's deployment requires those callers
+    to get real answers rather than the `rpc:block_call` fallback.
+    The `gen_server:call` against rex path (and `rpc:block_call`,
+    see *`process_info` responder semantics* above) remain the
+    supported deliberate path until then.
 
 12. **`#[doc(hidden)] pub` test-seam policy.** Seven seams
     exist in the v0.1 surface:

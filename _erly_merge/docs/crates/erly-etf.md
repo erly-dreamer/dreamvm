@@ -371,9 +371,13 @@ call site, not persisted.
    `List` / `Map`, not in structured positions (node atom, module,
    function). OTP substitutes these; we exclude them in
    `collect_atoms` since the encoder cannot substitute them yet.
-   Full parity needs threading an atom-encoding hook through
-   `erly_etf::encode_term`. Trigger: workload where Pid- or
-   Export-heavy dist traffic measurably loses to OTP on hit rate.
+   Full parity requires threading an atom-encoding hook through
+   `erly_etf::encode_term` so that the cache-aware caller can
+   intercept identity-type atom slots during encode. That hook
+   design sits at the `erly-erldist` boundary (where the per-
+   connection atom cache lives), not here. Deferred to the
+   `erly-erldist` atom-cache encoder chunk; unblocking work
+   is owned by that crate, not by erly-etf.
 
 ## Notes on design choices
 
