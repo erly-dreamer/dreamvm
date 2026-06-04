@@ -278,6 +278,16 @@ bytes of a real OTP reply.
   Sans-io; no `Adapter`, no `SystemInfoClient`.
 - **Lifecycle / reply-unwrapping invariants** live in
   `erly-system-info-blocking::tests`.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`,
+  7 tests): generative structural assertions over the encoder
+  input space. Covers `encode_system_info_call` (10 atom-key
+  variants), `encode_statistics_call` (9 StatisticsKey
+  variants), `encode_memory_one_call` (9 MemoryType variants),
+  `encode_nodes_filtered_call` (5 leaf NodeFilter variants),
+  `encode_nodes_with_info_call` (filter x options
+  combinations), and `encode_system_flag_call`
+  BacktraceDepth/FullsweepAfter (full u32 range, exercising
+  both Integer and BigInt encoding paths).
 - **Real-OTP integration** lives in the blocking crate.
   The `-blocking` crate inherits oracle discipline from this
   crate per ADR 0016 (adapter-crate carve-out).
