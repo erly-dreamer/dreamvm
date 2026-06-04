@@ -43,7 +43,9 @@ pub use bdd::substitute::{
     substitute_in_module_opaques, substitute_params, substitute_params_at_indices,
 };
 pub use ctx::{Type, TypeCtx};
-pub use kind::{AtomKind, FloatLit, IntBound, IntRange, MapShape, ParamId, TypeKind};
+pub use kind::{
+    AtomKind, FloatLit, ImproperListAtom, IntBound, IntRange, MapShape, ParamId, TypeKind,
+};
 pub use ops::{
     arithmetic_promotion, inf, is_empty, is_empty_in, is_subtype, is_subtype_in, negate, sup,
     unary_arithmetic_promotion,

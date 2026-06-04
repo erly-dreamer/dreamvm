@@ -129,6 +129,40 @@ pub enum TypeKind {
     Negation(Type),
 }
 
+/// The payload of [`AtomKind::ImproperList`].
+///
+/// Wraps `(head, term)` for the recursive list atom
+/// `mu X. term | Cons(head, X)`. The constructor is crate-private so
+/// callers outside `erly-types` cannot fabricate an `ImproperListAtom`
+/// without going through [`TypeCtx`](crate::ctx::TypeCtx)'s validated
+/// constructors. The accessor methods are `pub` so external consumers
+/// (oracle emitters, pretty-printers, view layers) can read the fields
+/// after matching on [`AtomKind::ImproperList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImproperListAtom {
+    head: Type,
+    term: Type,
+}
+
+impl ImproperListAtom {
+    /// Crate-private constructor. All callers outside this crate must
+    /// go through [`TypeCtx::improper_list_tail`] or the higher-level
+    /// improper-list constructors.
+    pub(crate) fn new(head: Type, term: Type) -> Self {
+        Self { head, term }
+    }
+
+    /// The head element type: every spine element is drawn from `head`.
+    pub fn head(&self) -> Type {
+        self.head
+    }
+
+    /// The termination type: the spine ends with a value from `term`.
+    pub fn term(&self) -> Type {
+        self.term
+    }
+}
+
 /// Atomic (leaf) types. Compound types like tuples and functions are
 /// still "atomic" at this level because they appear as a single decision
 /// in the BDD.
@@ -163,13 +197,15 @@ pub enum AtomKind {
     /// readability.
     ProperList(Type),
     /// A non-empty, possibly-improper list with a custom termination.
-    /// `ImproperList(head, term)` is the recursive type
-    /// `mu X. term | Cons(head, X)`: a spine of one-or-more `head`
-    /// elements ending in some value drawn from `term`. This is OTP's
+    /// The payload is an [`ImproperListAtom`] newtype; use
+    /// [`TypeCtx::improper_list_tail`] (or the higher-level constructors)
+    /// to build one -- the newtype's constructor is crate-private so
+    /// the structural invariant is enforced by construction.
+    ///
+    /// Semantically: `mu X. term | Cons(head, X)`, i.e. OTP's
     /// `?nonempty_list(Contents, Termination)` / `?list(Contents,
-    /// Termination, ?nonempty_qual)` (`erl_types.erl`): every spine
-    /// element shares `head`, and `term` is the (uniform) termination
-    /// value-set.
+    /// Termination, ?nonempty_qual)` (`erl_types.erl`): a spine of
+    /// one-or-more `head` elements ending in a value from `term`.
     ///
     /// Distinct from [`AtomKind::ProperList`], which fixes the
     /// termination at `nil`. `ProperList(H)` is semantically
@@ -179,7 +215,7 @@ pub enum AtomKind {
     /// `ImproperList(H, term)` includes the non-empty proper lists of
     /// `H`; the cross-atom rules in the BDD machinery decide those
     /// relationships.
-    ImproperList(Type, Type),
+    ImproperList(ImproperListAtom),
     /// A map type with required, optional, and rest entries.
     Map(MapShape),
     /// A function: domain types and a return type.

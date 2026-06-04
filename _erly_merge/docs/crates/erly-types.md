@@ -167,6 +167,15 @@ outside view. `pretty::render` (re-exported as `render`) reconstructs a
 human-readable type from a BDD in Erlang-canonical form; dialect-aware
 rendering is `erly-dialect`'s job, not this crate's.
 
+`AtomKind::ImproperList` carries an `ImproperListAtom` newtype (not a raw
+`(Type, Type)` pair). `ImproperListAtom` has `pub fn head(&self) -> Type`
+and `pub fn term(&self) -> Type` accessors; its constructor is
+`pub(crate)`. External consumers pattern-match on the variant and read
+fields via the accessors; they cannot fabricate an `ImproperListAtom`
+without going through `TypeCtx::improper_list_tail` or the higher-level
+constructors. This is the structural-invariant enforcement that was
+previously deferred.
+
 ### Widening
 
 `WideningParams` (built directly or from a `WideningPreset`) is passed to
@@ -222,19 +231,6 @@ rendering is `erly-dialect`'s job, not this crate's.
   cross-implementation check, but `Descr` is not a stable public API and
   wiring it is its own infra task. The lattice laws (property tests) are
   the v0.1 correctness spine; this is a future hardening option.
-- **`ImproperList` raw-atom structural invariant.** `improper_list`,
-  `improper_list_tail`, `maybe_improper_list`, and
-  `nonempty_maybe_improper_list` each encode the tail as a raw BDD atom
-  internally; soundness depends on that atom always being allocated through
-  `TypeCtx` (convention enforced by the constructor, not by the type
-  system). A soundness-via-construction enforcement would make the raw atom
-  crate-private and expose only a validated newtype (analogous to the
-  `SpawnedPid` pattern elsewhere in the workspace). *Engineering reason:*
-  the refactor is mechanical but touches the BDD encoding layer and its
-  round-trip tests; the convention holds today and the existing lattice
-  proptests (4096+ cases) surface violations. *Trigger:* the parallel
-  lattice solver or any consumer that constructs `TypeCtx` BDD nodes
-  directly (not through the public constructor API).
 
 ## Definition of done for v0.1
 

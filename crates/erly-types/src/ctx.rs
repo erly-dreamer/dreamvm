@@ -17,7 +17,7 @@ use erly_symbols::{Atom, TypeRef};
 
 use crate::bdd::body::TypeBodyTable;
 use crate::bdd::node::BddNode;
-use crate::kind::{AtomKind, IntBound, IntRange, MapShape, ParamId, TypeKind};
+use crate::kind::{AtomKind, ImproperListAtom, IntBound, IntRange, MapShape, ParamId, TypeKind};
 use crate::widening::WideningParams;
 
 /// A hash-consed type in the lattice: an index into a [`TypeCtx`] arena.
@@ -418,7 +418,7 @@ impl TypeCtx {
     /// shape. The raw atom is exposed for oracle round-tripping and other
     /// tooling that must reconstruct the exact atom it observed.
     pub fn improper_list_tail(&self, head: Type, term: Type) -> Type {
-        self.positive_atom(AtomKind::ImproperList(head, term))
+        self.positive_atom(AtomKind::ImproperList(ImproperListAtom::new(head, term)))
     }
 
     /// `nonempty_improper_list(head, term)`: one-or-more `head` elements

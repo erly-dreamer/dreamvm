@@ -760,10 +760,10 @@ fn emit_atom(ctx: &TypeCtx, atom: &AtomKind) -> Result<String, String> {
         // Cons(head, X)`. Emit via the raw constructor so the regenerated
         // node is byte-identical; the wrapping `improper_list` /
         // `maybe_improper_list` constructors would change the shape.
-        AtomKind::ImproperList(head, term) => format!(
+        AtomKind::ImproperList(il) => format!(
             "ctx.improper_list_tail({}, {})",
-            emit_type(ctx, *head)?,
-            emit_type(ctx, *term)?
+            emit_type(ctx, il.head())?,
+            emit_type(ctx, il.term())?
         ),
         AtomKind::Map(shape) => emit_map(ctx, shape)?,
         AtomKind::Function(domain, range) => {

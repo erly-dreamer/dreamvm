@@ -14,7 +14,7 @@ use crate::bdd::apply::{bdd_and, bdd_not};
 use crate::bdd::node::BddNode;
 use crate::bdd::order::cmp_atom;
 use crate::ctx::{Type, TypeCtx};
-use crate::kind::{AtomKind, IntBound, IntRange, MapShape};
+use crate::kind::{AtomKind, ImproperListAtom, IntBound, IntRange, MapShape};
 
 /// Decide emptiness for a BDD-encoded type.
 ///
@@ -1049,7 +1049,7 @@ fn check_list_kind(
         .positive
         .iter()
         .chain(line.negative.iter())
-        .any(|a| matches!(a, AtomKind::ImproperList(_, _)));
+        .any(|a| matches!(a, AtomKind::ImproperList(_)));
     if has_improper {
         return check_list_kind_with_improper(ctx, line, assumptions, current_module);
     }
@@ -1236,7 +1236,7 @@ fn check_list_kind_with_improper(
     // Also cut every bare ImproperList node, for recurrences where the
     // atom reappears alone (no surrounding intersection).
     for a in line.positive.iter().chain(line.negative.iter()) {
-        if matches!(a, AtomKind::ImproperList(_, _)) {
+        if matches!(a, AtomKind::ImproperList(_)) {
             rec_assumptions.insert(ctx.positive_atom(a.clone()), true);
         }
     }
@@ -1246,14 +1246,14 @@ fn check_list_kind_with_improper(
     let mut acc = ctx.any();
     for p in &line.positive {
         let pos = match p {
-            AtomKind::ImproperList(h, t) => unfold_improper(ctx, *h, *t),
+            AtomKind::ImproperList(il) => unfold_improper(ctx, il.head(), il.term()),
             other => ctx.positive_atom(other.clone()),
         };
         acc = bdd_and(ctx, acc, pos);
     }
     for n in &line.negative {
         let pos = match n {
-            AtomKind::ImproperList(h, t) => unfold_improper(ctx, *h, *t),
+            AtomKind::ImproperList(il) => unfold_improper(ctx, il.head(), il.term()),
             other => ctx.positive_atom(other.clone()),
         };
         acc = bdd_and(ctx, acc, bdd_not(ctx, pos));
@@ -1267,7 +1267,7 @@ fn check_list_kind_with_improper(
 /// `ImproperList` atom node itself, which the caller cuts with an
 /// assume-empty assumption so the surrounding emptiness walk terminates.
 fn unfold_improper(ctx: &TypeCtx, head: Type, term: Type) -> Type {
-    let il = ctx.positive_atom(AtomKind::ImproperList(head, term));
+    let il = ctx.positive_atom(AtomKind::ImproperList(ImproperListAtom::new(head, term)));
     let cons = ctx.cons(head, il);
     ctx.union(vec![term, cons])
 }
@@ -1648,7 +1648,7 @@ fn top_kind(a: &AtomKind) -> Option<TopKind> {
         // it must not participate in cross-kind disjointness. Excluded
         // from the partition (like UserType / Opaque) so the leaf decides
         // its relationships via the unfold in `check_list_kind`.
-        A::ImproperList(_, _) => return None,
+        A::ImproperList(_) => return None,
         A::Map(_) => TopKind::Map,
         A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => TopKind::Function,
         A::Pid => TopKind::Pid,

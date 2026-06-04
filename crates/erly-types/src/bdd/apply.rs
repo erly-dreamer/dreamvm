@@ -335,7 +335,7 @@ fn atom_top_kind(a: &AtomKind) -> Option<AtomTopKind> {
         // (any kind), so it must never be declared cross-kind disjoint.
         // Returning `None` defers every ImproperList cross-case to the leaf
         // (mirrors UserType / Opaque).
-        A::ImproperList(_, _) => return None,
+        A::ImproperList(_) => return None,
         A::Map(_) => AtomTopKind::Map,
         A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => AtomTopKind::Function,
         A::Pid => AtomTopKind::Pid,
@@ -645,13 +645,13 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
         // invariant the proptest campaign checks. Mirrors the Function ∩
         // Function deferral: keep both atoms in the line and let
         // `check_list_kind` decide emptiness/subtype via the unfold.
-        (A::ImproperList(_, _), A::ImproperList(_, _))
-        | (A::ImproperList(_, _), A::EmptyList)
-        | (A::EmptyList, A::ImproperList(_, _))
-        | (A::ImproperList(_, _), A::Cons(_, _))
-        | (A::Cons(_, _), A::ImproperList(_, _))
-        | (A::ImproperList(_, _), A::ProperList(_))
-        | (A::ProperList(_), A::ImproperList(_, _)) => None,
+        (A::ImproperList(_), A::ImproperList(_))
+        | (A::ImproperList(_), A::EmptyList)
+        | (A::EmptyList, A::ImproperList(_))
+        | (A::ImproperList(_), A::Cons(_, _))
+        | (A::Cons(_, _), A::ImproperList(_))
+        | (A::ImproperList(_), A::ProperList(_))
+        | (A::ProperList(_), A::ImproperList(_)) => None,
 
         (A::Pid, A::Pid) => Some(ctx.pid()),
         (A::Port, A::Port) => Some(ctx.port()),

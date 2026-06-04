@@ -60,7 +60,7 @@ fn kind_rank(a: &AtomKind) -> u32 {
         A::Tuple(_) => RANK_TUPLE,
         A::TupleAny => RANK_TUPLE_ANY,
         // Unified list-kind slot; cmp_within_kind distinguishes variants.
-        A::EmptyList | A::Cons(_, _) | A::ProperList(_) | A::ImproperList(_, _) => RANK_LIST,
+        A::EmptyList | A::Cons(_, _) | A::ProperList(_) | A::ImproperList(_) => RANK_LIST,
         A::Map(_) => RANK_MAP,
         A::Function(_, _) => RANK_FUNCTION,
         A::FunctionAny => RANK_FUNCTION_ANY,
@@ -93,17 +93,15 @@ fn cmp_within_kind(a: &AtomKind, b: &AtomKind) -> Ordering {
         (A::EmptyList, A::EmptyList) => Ordering::Equal,
         (A::Cons(h1, t1), A::Cons(h2, t2)) => cmp_type(*h1, *h2).then_with(|| cmp_type(*t1, *t2)),
         (A::ProperList(e1), A::ProperList(e2)) => cmp_type(*e1, *e2),
-        (A::ImproperList(h1, t1), A::ImproperList(h2, t2)) => {
-            cmp_type(*h1, *h2).then_with(|| cmp_type(*t1, *t2))
+        (A::ImproperList(a), A::ImproperList(b)) => {
+            cmp_type(a.head(), b.head()).then_with(|| cmp_type(a.term(), b.term()))
         }
-        (A::EmptyList, A::Cons(_, _) | A::ProperList(_) | A::ImproperList(_, _)) => Ordering::Less,
-        (A::Cons(_, _) | A::ProperList(_) | A::ImproperList(_, _), A::EmptyList) => {
-            Ordering::Greater
-        }
-        (A::Cons(_, _), A::ProperList(_) | A::ImproperList(_, _)) => Ordering::Less,
-        (A::ProperList(_) | A::ImproperList(_, _), A::Cons(_, _)) => Ordering::Greater,
-        (A::ProperList(_), A::ImproperList(_, _)) => Ordering::Less,
-        (A::ImproperList(_, _), A::ProperList(_)) => Ordering::Greater,
+        (A::EmptyList, A::Cons(_, _) | A::ProperList(_) | A::ImproperList(_)) => Ordering::Less,
+        (A::Cons(_, _) | A::ProperList(_) | A::ImproperList(_), A::EmptyList) => Ordering::Greater,
+        (A::Cons(_, _), A::ProperList(_) | A::ImproperList(_)) => Ordering::Less,
+        (A::ProperList(_) | A::ImproperList(_), A::Cons(_, _)) => Ordering::Greater,
+        (A::ProperList(_), A::ImproperList(_)) => Ordering::Less,
+        (A::ImproperList(_), A::ProperList(_)) => Ordering::Greater,
 
         (A::Map(m1), A::Map(m2)) => cmp_map_shape(m1, m2),
         (A::Function(d1, r1), A::Function(d2, r2)) => {

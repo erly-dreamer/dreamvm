@@ -20,7 +20,7 @@ use erly_symbols::{ModuleRef, TypeRef};
 use crate::bdd::apply::{bdd_and, bdd_not, bdd_or, mk_branch};
 use crate::bdd::node::BddNode;
 use crate::ctx::{Type, TypeCtx};
-use crate::kind::{AtomKind, MapShape, ParamId};
+use crate::kind::{AtomKind, ImproperListAtom, MapShape, ParamId};
 
 /// Substitute `Param` atoms in `t` according to `subst`. Parameter IDs not
 /// present in the map are preserved as-is.
@@ -103,10 +103,10 @@ fn substitute_atom(
             substitute_inner(ctx, *t, subst, memo),
         ),
         A::ProperList(e) => A::ProperList(substitute_inner(ctx, *e, subst, memo)),
-        A::ImproperList(h, t) => A::ImproperList(
-            substitute_inner(ctx, *h, subst, memo),
-            substitute_inner(ctx, *t, subst, memo),
-        ),
+        A::ImproperList(il) => A::ImproperList(ImproperListAtom::new(
+            substitute_inner(ctx, il.head(), subst, memo),
+            substitute_inner(ctx, il.term(), subst, memo),
+        )),
         A::Function(domain, range) => A::Function(
             domain
                 .iter()
@@ -315,9 +315,10 @@ fn substitute_atom_opaques(
         A::Tuple(elems) => A::Tuple(elems.iter().map(|e| rec(ctx, *e, memo, visiting)).collect()),
         A::Cons(h, t) => A::Cons(rec(ctx, *h, memo, visiting), rec(ctx, *t, memo, visiting)),
         A::ProperList(e) => A::ProperList(rec(ctx, *e, memo, visiting)),
-        A::ImproperList(h, t) => {
-            A::ImproperList(rec(ctx, *h, memo, visiting), rec(ctx, *t, memo, visiting))
-        }
+        A::ImproperList(il) => A::ImproperList(ImproperListAtom::new(
+            rec(ctx, il.head(), memo, visiting),
+            rec(ctx, il.term(), memo, visiting),
+        )),
         A::Function(domain, range) => A::Function(
             domain
                 .iter()
