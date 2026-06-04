@@ -163,12 +163,7 @@ enum Mode {
     /// Used by `erly-node-blocking` / `erly-rpc` tests that need to verify
     /// `trap_exit = true` vs `trap_exit = false` consumer routing without
     /// booting a real OTP peer.
-    WithExit {
-        from: Pid,
-        to: Pid,
-        reason: Term,
-        emitted: bool,
-    },
+    WithExit { pending: Option<(Pid, Pid, Term)> },
     /// One-shot multi-pid fanout delivery. The first `poll` drains
     /// `pending` and emits all N `DistEvent::Message` events at once;
     /// subsequent polls return `[]`. `send` silently records into
@@ -552,10 +547,7 @@ impl MockAdapter {
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::WithExit {
-                from,
-                to,
-                reason,
-                emitted: false,
+                pending: Some((from, to, reason)),
             },
         };
         (adapter, sent)
@@ -699,24 +691,16 @@ impl Adapter for MockAdapter {
         match &mut self.mode {
             Mode::Failing => Ok(vec![]),
             Mode::Ticking => Ok(vec![DistEvent::Tick]),
-            Mode::WithExit {
-                from,
-                to,
-                reason,
-                emitted,
-            } => {
-                if !*emitted {
-                    let event = DistEvent::Message(Box::new(DistMessage::Exit {
-                        from: from.clone(),
-                        to: to.clone(),
-                        reason: reason.clone(),
-                        trace_token: None,
-                    }));
-                    *emitted = true;
-                    Ok(vec![event])
-                } else {
-                    Ok(vec![])
-                }
+            Mode::WithExit { pending } => {
+                let Some((from, to, reason)) = pending.take() else {
+                    return Ok(vec![]);
+                };
+                Ok(vec![DistEvent::Message(Box::new(DistMessage::Exit {
+                    from,
+                    to,
+                    reason,
+                    trace_token: None,
+                }))])
             }
             Mode::Fanout { pending } => {
                 let Some(pairs) = pending.take() else {
