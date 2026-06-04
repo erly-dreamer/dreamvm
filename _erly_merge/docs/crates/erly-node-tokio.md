@@ -1,6 +1,6 @@
 # erly-node-tokio
 
-**Status**: in-progress (Wave 6 of the concurrency buildout)
+**Status**: ready (v0.1)
 
 **Layer**: 7 (composes erly-symbols L1, erly-erldist L4,
 erly-erldist-tokio L5)
@@ -391,17 +391,6 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   `cargo build --workspace`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo xtask check-layers`,
   `cargo test -p erly-node-tokio`.
-
-**Remaining gap before Status flip to `ready (v0.1)`:**
-
-- `LinkTarget` (from `erly-node-substrate`) is used in the public
-  signatures of `Node::link` / `Node::unlink` but is not
-  re-exported from `erly-node-tokio::lib.rs`. The scope doc
-  claims `LinkTarget (re-export)`. Consumers calling these
-  methods must currently add `erly-node-substrate` as a
-  direct dependency to name the type. One-line fix:
-  add `pub use erly_node_substrate::LinkTarget;` to `lib.rs`.
-  Status stays `in-progress` until this lands.
 
 ## Performance budget
 

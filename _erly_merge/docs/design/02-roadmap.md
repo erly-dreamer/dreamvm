@@ -474,7 +474,7 @@ when the crate actually lands. Scope docs at
 | `erly-cluster-fanout`         | 7    | 5     | ready (v0.1) |
 | `erly-node-substrate`         | 6    | 4.7   | anticipated (NodeSubstrate seam; Wave-5 prerequisite, ADR 0034) |
 | `erly-node-blocking`          | 7    | 5     | ready (v0.1) |
-| `erly-node-tokio`             | 7    | 6     | in-progress (Mode A/B/C substrate live; DoD + perf budget pending before ready) |
+| `erly-node-tokio`             | 7    | 6     | ready (v0.1) |
 | `erly-file-host-{core,blocking,tokio}` | 8 | 4.8 | ready (v0.1) |
 | `erly-app-control-{blocking,tokio}` | 8 | 8   | anticipated (application:load/start/stop host; sibling of erly-app-runtime codec) |
 | `erly-genserver-{core,blocking,tokio}` | 8 | 5,7 | ready (v0.1) |
