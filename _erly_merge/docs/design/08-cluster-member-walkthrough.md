@@ -1,13 +1,10 @@
 # 08: Cluster-member walkthrough
 
-> **Status: target shape, not buildable today.** This
-> walkthrough references crates that exist as drafted scope
-> docs but have not been implemented yet: `erly-node-tokio`,
+> **Status: buildable.** All crates referenced in this
+> walkthrough are `Status: ready`: `erly-node-tokio`,
 > `erly-genserver-tokio`, `erly-supervisor-host-tokio`,
-> `erly-pg-host-tokio`. The example sketches the shape these
-> crates will compose into. Per the buildout plan, those
-> crates land across Waves 5 -- 8. Read this doc as design
-> intent; do not paste-and-run.
+> `erly-pg-host-tokio`. The tokio path shown here is the
+> primary path; the blocking variant is at the end of the doc.
 
 This document is a worked end-to-end example of building a
 Rust-side BEAM cluster member using the erly toolbox. It
@@ -397,24 +394,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The blocking variant runs the gen_server's `handle_call`
 on a worker thread from the supervisor's thread pool (the
-gen_server `CallReply::Defer` pattern, ADR 0023: the worker
-channels the `Send` `GenCallEnvelope` + reply back to the
-drive thread, which calls `Node::reply_gen_call`). The Node's
-single drive thread handles dist I/O; worker threads handle
-gen_server callbacks. Latency for a `gen_server:call` from a
-peer is one cross-thread channel hop.
+gen_server `CallReply::Defer` pattern -- the consumer-
+controlled deferred-reply principle, ADR 0023, with the
+mechanism per the genserver-blocking implementation: the
+worker channels the `Send` `GenCallEnvelope` + reply back
+to the drive thread, which calls `Node::reply_gen_call`).
+The Node's single drive thread handles dist I/O; worker
+threads handle gen_server callbacks. Latency for a
+`gen_server:call` from a peer is one cross-thread channel
+hop.
 
 ## Where to go next
 
 - ADR 0031 -- the host crate family overview.
-- `docs/crates/erly-node-tokio.md` (future) -- Node API
-  reference.
-- `docs/crates/erly-genserver-tokio.md` (future) -- callback
-  trait reference and OTP-fidelity notes.
-- `docs/crates/erly-supervisor-host-tokio.md` (future)  -- 
-  restart strategies, intensity, child specs.
-- `docs/crates/erly-pg-host-tokio.md` (future) -- pg scope
-  semantics, OTP version pinning.
-
-This walkthrough will be revisited as the host crates land
-and the scope-doc references above materialise.
+- `docs/crates/erly-node-tokio.md` -- Node API reference.
+- `docs/crates/erly-genserver-tokio.md` -- callback trait
+  reference and OTP-fidelity notes.
+- `docs/crates/erly-supervisor-host-tokio.md` -- restart
+  strategies, intensity, child specs.
+- `docs/crates/erly-pg-host-tokio.md` -- pg scope semantics,
+  OTP version pinning.
