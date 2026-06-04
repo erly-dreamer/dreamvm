@@ -529,8 +529,10 @@ impl SignalDispatch {
 /// Remove the first `{'DOWN', Ref, process, _, _}` message from a mailbox
 /// where the ref matches `target_ref`.
 ///
-/// Used by `demonitor(Ref, [flush])`.
-fn flush_down_message(mailbox: &mut Mailbox, target_ref: &ErlRef) {
+/// Used by `demonitor(Ref, [flush])` on both the live-target and dead-target
+/// paths -- a dead target has already queued the DOWN, and the post-reply
+/// `gen_server:call` demonitor must scrub it.
+pub(crate) fn flush_down_message(mailbox: &mut Mailbox, target_ref: &ErlRef) {
     // Scan the entire mailbox (save-pointer bypass via a full scan).
     // `Mailbox::drain` takes ownership; swap with a fresh mailbox, drain,
     // filter, and re-push into the original.

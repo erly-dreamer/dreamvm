@@ -866,8 +866,18 @@ impl ProcessTable {
 
     /// Cancel a monitor from `observer_pid`.
     ///
-    /// Returns `false` if either PID is not in the table. `flush` removes any
-    /// pending DOWN from the observer's mailbox.
+    /// Returns `false` only when the OBSERVER itself is missing -- a dead
+    /// observer has nothing to demonitor. If the observer is live but the
+    /// target has already exited, the observer's `monitors_out[ref]` is
+    /// cleared and (with `flush = true`) any already-delivered DOWN is
+    /// scrubbed from the observer's mailbox -- matching OTP's
+    /// `demonitor(Ref, [flush])` semantics where a dead target is the
+    /// expected case in `gen_server:call`'s timeout-safety pattern.
+    ///
+    /// OTP source: `erts_proc_sig_send_demonitor` (`erl_proc_sig_queue.c`).
+    /// The target-side cleanup is a no-op when the target is already
+    /// gone; OTP returns the same observer-side outcome whether the
+    /// target lived or not.
     pub fn demonitor(
         &mut self,
         observer_pid: &ErlPid,
@@ -875,21 +885,34 @@ impl ProcessTable {
         mref: &MonitorRef,
         flush: bool,
     ) -> bool {
-        if !self.processes.contains_key(observer_pid) || !self.processes.contains_key(target_pid) {
+        if !self.processes.contains_key(observer_pid) {
             return false;
         }
         let obs_pid = observer_pid.clone();
         let tgt_pid = target_pid.clone();
 
-        if let Some(mut observer) = self.processes.remove(&obs_pid) {
-            if let Some(target) = self.processes.get_mut(&tgt_pid) {
-                SignalDispatch::demonitor(&mut observer, target, mref, flush);
-                self.processes.insert(obs_pid, observer);
-                return true;
+        let Some(mut observer) = self.processes.remove(&obs_pid) else {
+            return false;
+        };
+        if let Some(target) = self.processes.get_mut(&tgt_pid) {
+            // Live-target path: clear both sides + flush.
+            SignalDispatch::demonitor(&mut observer, target, mref, flush);
+        } else {
+            // Dead-target path: observer-side cleanup only. Removes the
+            // stale `monitors_out[ref]` entry and, if `flush = true`,
+            // scrubs the already-delivered DOWN that exit_process queued
+            // when the target died. Without this, `gen_server:call`'s
+            // post-reply demonitor leaves the DOWN sitting in the
+            // mailbox for the next `receive` to surface as an unexpected
+            // message.
+            let monitor_ref = &mref.0;
+            observer.monitors_out.remove(monitor_ref);
+            if flush {
+                crate::signals::flush_down_message(&mut observer.mailbox, monitor_ref);
             }
-            self.processes.insert(obs_pid, observer);
         }
-        false
+        self.processes.insert(obs_pid, observer);
+        true
     }
 
     // -----------------------------------------------------------------------
@@ -1743,6 +1766,62 @@ mod tests {
         assert!(t.get(&observer).unwrap().monitors_out.is_empty());
         // monitors_in is keyed by ref; verify the ref was removed.
         assert!(!t.get(&target).unwrap().monitors_in.contains_key(&r));
+    }
+
+    #[test]
+    fn demonitor_dead_target_with_flush_clears_observer_state_and_scrubs_down() {
+        // OTP: `demonitor(Ref, [flush])` against an already-dead target must
+        // clear the observer's monitors_out + scrub the queued DOWN from the
+        // mailbox. This is the gen_server:call timeout-safety pattern:
+        // monitor the callee, send the request, receive either the reply or
+        // a DOWN, then demonitor with flush to scrub any race-window DOWN.
+        // Before the fix, demonitor returned false on a dead target and left
+        // monitors_out + the DOWN dangling.
+        let mut t = table();
+        let observer = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let r = make_ref(3);
+        let mref = t.monitor(&observer, &target, r.clone()).unwrap();
+
+        // Target exits abnormally; exit_process delivers a DOWN to observer.
+        t.exit_process(&target, ExitReason::Abnormal(Term::from(99i64)));
+        assert_eq!(
+            t.get(&observer).unwrap().mailbox.len(),
+            1,
+            "observer must receive a DOWN when target exits"
+        );
+
+        // Now the observer (still alive) calls demonitor with flush.
+        let ok = t.demonitor(&observer, &target, &mref, true);
+        assert!(
+            ok,
+            "demonitor on a live observer must succeed even when target is dead"
+        );
+        assert!(
+            t.get(&observer).unwrap().monitors_out.is_empty(),
+            "monitors_out must be cleared on the dead-target path"
+        );
+        assert_eq!(
+            t.get(&observer).unwrap().mailbox.len(),
+            0,
+            "queued DOWN must be scrubbed by flush"
+        );
+    }
+
+    #[test]
+    fn demonitor_dead_observer_returns_false() {
+        // The observer-missing case is the only path that still returns false:
+        // a dead observer has no state to clean up.
+        let mut t = table();
+        let observer = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let r = make_ref(4);
+        let mref = t.monitor(&observer, &target, r).unwrap();
+        t.exit_process(&observer, ExitReason::Normal);
+        assert!(
+            !t.demonitor(&observer, &target, &mref, true),
+            "demonitor on a dead observer returns false"
+        );
     }
 
     // -----------------------------------------------------------------------
