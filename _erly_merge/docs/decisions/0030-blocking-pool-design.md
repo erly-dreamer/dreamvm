@@ -1,8 +1,6 @@
 # 0030: Blocking pool design (adapter waker + thread-per-peer)
 
-Status: Partially implemented (Phase 1 -- waker pilot landed;
-        Phase 2 -- pool rebuild + consumer migration -- deferred
-        to the trigger in the pool scope doc)
+Status: Accepted
 Date: 2026-05-24
 
 ## Implementation status (post-pilot amendment)

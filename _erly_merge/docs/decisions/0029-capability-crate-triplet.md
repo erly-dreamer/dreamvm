@@ -1,6 +1,6 @@
 # 0029: Capability crate triplet (codec + sync + async client)
 
-Status: Proposed
+Status: Accepted
 Date: 2026-05-24
 
 ## Context

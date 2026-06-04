@@ -1,6 +1,6 @@
 # 0028: Async runtime strategy
 
-Status: Proposed
+Status: Accepted
 Date: 2026-05-24
 
 ## Context

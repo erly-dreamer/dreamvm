@@ -1,6 +1,6 @@
 # 0032: Naming convention (adapter-suffix everywhere)
 
-Status: Proposed
+Status: Accepted
 Date: 2026-05-24
 
 ## Context

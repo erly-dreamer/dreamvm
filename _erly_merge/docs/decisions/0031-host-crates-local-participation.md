@@ -1,6 +1,6 @@
 # 0031: Host crates for local protocol participation
 
-Status: Proposed (amended by ADR 0034)
+Status: Accepted (amended by ADR 0034)
 Date: 2026-05-24
 
 > **Amended by ADR 0034.** The host crates described below are **not**
