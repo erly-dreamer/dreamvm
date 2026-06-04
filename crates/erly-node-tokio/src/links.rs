@@ -54,6 +54,13 @@ impl LinkRegistry {
         self.links.len()
     }
 
+    /// All pids currently tracked by the registry (each pid that has at least
+    /// one live link). Used by `on_peer_disconnect` to iterate all known pids
+    /// and filter to local ones without a separate subscribed-pid snapshot.
+    pub(crate) fn all_pids(&self) -> Vec<Pid> {
+        self.links.keys().cloned().collect()
+    }
+
     /// Remove `pid` from the registry entirely and return all pids that were
     /// linked to it.
     pub(crate) fn remove_pid(&mut self, pid: &Pid) -> Vec<Pid> {

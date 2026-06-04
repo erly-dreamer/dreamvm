@@ -324,14 +324,15 @@ impl Node {
 
     /// Establish a monitor from `from` to `target`.
     ///
-    /// At v0.1 (Mode A) this allocates a reference and records the entry in
-    /// the monitor registry. `MonitorDown` events are fired for local-pid
-    /// targets when `Node::exit` is called on that pid.
+    /// Allocates a fresh local reference. For a remote pid target, sends
+    /// `DistMessage::MonitorP` to the peer if connected and records the monitor
+    /// locally. `MonitorDown` events are fired when the remote process sends
+    /// `MonitorPExit` / `PayloadMonitorPExit`, or when the peer node
+    /// disconnects (reason `noconnection`).
     ///
-    /// Note: for a *remote* target (a pid on another node) the outbound
-    /// `MonitorP` wire-send is not yet wired, so this fires `DOWN` only on
-    /// nodedown of the target's node (reason `noconnection`), not when the
-    /// remote process itself exits while the node stays up.
+    /// For a local pid target, records the monitor locally; DOWN fires via
+    /// [`Node::exit`] on that pid. For a local registered name, fires an
+    /// immediate `noproc` DOWN if the name is unregistered.
     pub async fn monitor(&self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         self.core.lock().await.monitor(from, target)
     }
@@ -339,20 +340,14 @@ impl Node {
     /// Establish a monitor from `from` (a local pid) to the registered name
     /// `name` on the peer node `target_node`.
     ///
-    /// Equivalent to `erlang:monitor(process, {Name, TargetNode})`. The target
-    /// node is recorded alongside the monitor so a `DOWN` with reason
+    /// Equivalent to `erlang:monitor(process, {Name, TargetNode})`. Sends
+    /// `DistMessage::MonitorP` to `target_node` if currently connected. The
+    /// target node is recorded alongside the monitor so a `DOWN` with reason
     /// `noconnection` and object `{Name, TargetNode}` fires to `from` when
     /// `target_node` disconnects.
     ///
-    /// At v0.1 (Mode A) the wire-send of `DistMessage::MonitorP` to the peer is
-    /// deferred -- consistent with [`Node::monitor`] -- so the monitor is
-    /// recorded locally and the `noconnection` DOWN fires on nodedown. If
-    /// `target_node` is not currently connected, the monitor is still recorded;
-    /// a DOWN fires if that peer later connects and disconnects.
-    ///
-    /// Note: until outbound `MonitorP` is wired, this fires `DOWN` only on
-    /// nodedown of `target_node`, not when the remote process registered under
-    /// `name` exits while the node stays up.
+    /// If `target_node` is not currently connected, the monitor is still
+    /// recorded; a DOWN fires if that peer later connects and disconnects.
     pub async fn monitor_named(
         &self,
         from: Pid,
@@ -367,8 +362,9 @@ impl Node {
 
     /// Remove a monitor by reference.
     ///
-    /// Suppresses future `MonitorDown` for the given ref. At v0.1 (Mode A)
-    /// no wire DemonitorP is sent for remote monitors.
+    /// Sends `DistMessage::DemonitorP` to the peer that owns the monitored
+    /// process (if connected). Suppresses future `MonitorDown` for the given
+    /// ref.
     pub async fn demonitor(&self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
         self.core.lock().await.demonitor(from, ref_)
     }
@@ -402,11 +398,19 @@ impl Node {
     }
 
     /// Establish a link from `from` to `to`.
+    ///
+    /// For a remote `to` pid whose node is currently connected, sends
+    /// `DistMessage::Link` to the peer. Records the link locally regardless,
+    /// so nodedown EXIT fires even if the wire-send races a disconnect.
     pub async fn link(&self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
         self.core.lock().await.link(from, to)
     }
 
     /// Remove a link from `from` to `to`.
+    ///
+    /// For a remote target, generates an unlink-id and sends
+    /// `DistMessage::UnlinkId` to the peer if connected, then removes the
+    /// entry immediately (v0.1: no ack-wait).
     pub async fn unlink(&self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
         self.core.lock().await.unlink(from, to)
     }

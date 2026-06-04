@@ -486,7 +486,19 @@ impl NodeCore {
         }
     }
 
-    /// Deliver monitor DOWN signals when a peer node disconnects.
+    /// Deliver EXIT and DOWN signals when a peer node disconnects.
+    ///
+    /// ## Link EXIT (nodedown)
+    ///
+    /// OTP fires `{'EXIT', RemotePid, noconnection}` to every local pid linked
+    /// to a pid on the disconnected node (`dist.c:2244-2271` and `dist.c:304`,
+    /// `erts_proc_sig_send_exit` with `am_noconnection`). For each local pid
+    /// we find links whose other endpoint lives on `peer`; the full OTP exit-
+    /// signal rule applies (`noconnection` is not `normal`, so non-trapping
+    /// processes are killed). Mirrors `erly-node-blocking::on_peer_disconnect`
+    /// link loop (node.rs:3427-3446).
+    ///
+    /// ## Monitor DOWN (noconnection)
     ///
     /// Mirrors OTP `dist.c:304-324` `monitor_connection_down`: for every
     /// monitor whose origin (the local watcher) was monitoring a process on
@@ -513,6 +525,39 @@ impl NodeCore {
         let noconnection =
             Term::Atom(Atom::from_utf8(b"noconnection").expect("noconnection is valid UTF-8"));
 
+        // -----------------------------------------------------------------------
+        // Link EXIT (nodedown)
+        //
+        // Iterate all pids in the link registry. For each local pid, check
+        // whether any of its linked partners lives on the disconnected peer;
+        // if so, deliver `{'EXIT', remote_pid, noconnection}` and remove the
+        // link entry. The `noconnection` reason is not `normal`, so non-trapping
+        // local pids are killed (matching OTP dist.c:2244-2271 and
+        // erly-node-blocking::on_peer_disconnect link loop node.rs:3427-3446).
+        //
+        // We iterate all tracked pids and filter to local ones so we only
+        // process links we own; remote->remote links are not our concern.
+        let all_pids: Vec<Pid> = self.links.all_pids();
+        for local_pid in &all_pids {
+            if !self.is_local_pid(local_pid) {
+                continue;
+            }
+            // Snapshot the linked-to set before mutating.
+            let linked: Vec<Pid> = self.links.linked_to(local_pid);
+            for remote_pid in linked {
+                if NodeName::parse(remote_pid.node().as_str()).is_ok_and(|n| n == *peer) {
+                    self.links.remove(local_pid, &remote_pid);
+                    // Deliver the nodedown EXIT using the full OTP exit-signal
+                    // rule (`noconnection` is not `normal`, so non-trapping pids
+                    // are killed here). `deliver_inbound_exit` handles cascade
+                    // (monitors + linked pids of the killed local pid).
+                    self.deliver_inbound_exit(local_pid, remote_pid, noconnection.clone());
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // Monitor DOWN (noconnection)
         let all_refs: Vec<Ref> = self.monitor_registry.keys().cloned().collect();
         for ref_ in all_refs {
             let Some(entry) = self.monitor_registry.get(&ref_) else {
@@ -901,9 +946,10 @@ impl NodeCore {
 
     /// Establish a monitor from `from` to `target`.
     ///
-    /// Allocates a reference and records the entry in the monitor registry.
-    /// At v0.1 (Mode A) the wire-send for remote monitors is deferred; only
-    /// local-pid monitors fire `MonitorDown` events (via `exit`).
+    /// Allocates a fresh local reference. For a remote pid target, sends
+    /// `DistMessage::MonitorP` to the peer if connected, then records in the
+    /// monitor registry. For a local pid target, records only -- no dist
+    /// message needed (`fire_monitor_down_for_pid` fires DOWN on local exit).
     ///
     /// For `MonitorTarget::Name`: the name is always a LOCAL registered name
     /// here (remote-named monitoring is the off-trait `monitor_named` path).
@@ -913,10 +959,24 @@ impl NodeCore {
     /// a subsequent exit on that pid fires DOWN -- the DOWN object carries
     /// `{Name, node()}`, built by `fire_local_monitor_down` from the stored
     /// `MonitorTarget::Name` (the same shape inbound named monitors take).
+    ///
+    /// Mirrors `erly-node-blocking::NodeCore::monitor` (node.rs:1120-1173).
     pub(crate) fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
         match target {
             MonitorTarget::Pid(to) => {
+                // For a remote pid: send MonitorP to the peer if connected.
+                // Local pids: record only, no dist message needed.
+                if let Some(peer_node) = pid_node_name(&to) {
+                    let msg = DistMessage::MonitorP {
+                        from: from.clone(),
+                        to: MonitorTarget::Pid(to.clone()),
+                        ref_: ref_.clone(),
+                    };
+                    if let Err(e) = self.send_to_peer_tx(&peer_node, msg) {
+                        let _ = e;
+                    }
+                }
                 self.monitor_registry.insert(
                     ref_.clone(),
                     MonitorEntry {
@@ -955,11 +1015,10 @@ impl NodeCore {
     /// consults it to fire `{'DOWN', Ref, process, {Name, Node}, noconnection}`
     /// to `from` when `target_node` disconnects.
     ///
-    /// The wire-send of `DistMessage::MonitorP` to the peer is deferred at v0.1
-    /// (Mode A), consistent with [`NodeCore::monitor`]: the monitor is recorded
-    /// locally and the `noconnection` DOWN fires on nodedown. If `target_node`
-    /// is not currently connected, the entry is still recorded; a DOWN fires if
-    /// that peer later connects and disconnects.
+    /// Sends `DistMessage::MonitorP` to `target_node` if connected. If not
+    /// connected, the entry is still recorded; a DOWN fires if that peer later
+    /// connects and disconnects. Mirrors `erly-node-blocking::NodeCore::
+    /// monitor_named` (node.rs:1182-1202).
     pub(crate) fn monitor_named(
         &mut self,
         from: Pid,
@@ -967,6 +1026,13 @@ impl NodeCore {
         target_node: NodeName,
     ) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
+        // Send MonitorP to the peer if connected; silently skip if absent.
+        let msg = DistMessage::MonitorP {
+            from: from.clone(),
+            to: MonitorTarget::Name(name.clone()),
+            ref_: ref_.clone(),
+        };
+        let _ = self.send_to_peer_tx(&target_node, msg);
         self.named_target_node
             .insert(ref_.clone(), target_node.clone());
         self.monitor_registry.insert(
@@ -981,30 +1047,47 @@ impl NodeCore {
 
     /// Remove a monitor by reference.
     ///
-    /// If the target was a remote pid, no wire DemonitorP is sent at v0.1
-    /// (Mode A). Removing a local monitor suppresses the pending `MonitorDown`
-    /// that would fire if the process exits later. Also clears any
-    /// `named_target_node` side-map entry recorded by `monitor_named`, and the
+    /// Sends `DistMessage::DemonitorP` if the target was on a remote peer.
+    /// Removing a local monitor suppresses the pending `MonitorDown` that
+    /// would fire if the process exits later. Clears any `named_target_node`
+    /// side-map entry recorded by `monitor_named`, and the
     /// `name_targeted_by_pid` reverse-index entry recorded by
-    /// `record_name_targeted_monitor` (the locally-resolved name-target case).
-    /// Without the latter cleanup, `name_targeted_by_pid` would retain a stale
-    /// `resolved_pid -> [ref_]` bucket that grows unboundedly under repeated
-    /// monitor-then-demonitor on the same long-lived named process.
-    pub(crate) fn demonitor(&mut self, _from: Pid, ref_: Ref) -> Result<(), NodeError> {
-        self.named_target_node.remove(&ref_);
+    /// `record_name_targeted_monitor`.
+    ///
+    /// OTP sends `DOP_DEMONITOR_P` for both `is_external_pid` and name targets
+    /// (`bif.c:520-585`, `dist.c:1551-1567`). Mirrors
+    /// `erly-node-blocking::NodeCore::demonitor` (node.rs:1222-1240).
+    pub(crate) fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
+        // Read the recorded target node for named-remote monitors BEFORE
+        // removing named_target_node (remove clears it).
+        let named_node = self.named_target_node.remove(&ref_);
         // The removed entry's target tells us whether the reverse index needs
         // sweeping: pid-targeted monitors never enter `name_targeted_by_pid`,
         // only the locally-resolved name-targeted form does (see
         // `record_name_targeted_monitor`). The inner `refs.retain` evicts only
         // the specific globally-unique ref; sibling refs in the same bucket
         // (other watchers monitoring the same resolved pid by name) survive.
-        if let Some(entry) = self.monitor_registry.remove(&ref_)
-            && matches!(entry.target, MonitorTarget::Name(_))
-        {
-            self.name_targeted_by_pid.retain(|_, refs| {
-                refs.retain(|r| r != &ref_);
-                !refs.is_empty()
-            });
+        if let Some(entry) = self.monitor_registry.remove(&ref_) {
+            if matches!(entry.target, MonitorTarget::Name(_)) {
+                self.name_targeted_by_pid.retain(|_, refs| {
+                    refs.retain(|r| r != &ref_);
+                    !refs.is_empty()
+                });
+            }
+            // Send DemonitorP to the peer if the monitor was remote.
+            let target_node = match &entry.target {
+                MonitorTarget::Pid(to_pid) => pid_node_name(to_pid),
+                MonitorTarget::Name(_) => named_node,
+            };
+            if let Some(node) = target_node {
+                let msg = DistMessage::DemonitorP {
+                    from,
+                    to: entry.target,
+                    ref_,
+                };
+                // Best-effort; silently drop if peer is gone.
+                let _ = self.send_to_peer_tx(&node, msg);
+            }
         }
         Ok(())
     }
@@ -1249,10 +1332,9 @@ impl NodeCore {
     /// Establish a link from `from` to `to`.
     ///
     /// For a local pid target: record in the link registry.
-    /// For a remote pid target: record in the link registry (no wire-send).
-    ///
-    /// Outbound Link/UnlinkId wire-send deferred (see scope doc), consistent
-    /// with monitor wire-send.
+    /// For a remote pid target: record in the link registry and send
+    /// `DistMessage::Link` to the peer if connected. Mirrors
+    /// `erly-node-blocking::NodeCore::link` (node.rs:1055-1081).
     pub(crate) fn link(
         &mut self,
         from: Pid,
@@ -1264,8 +1346,22 @@ impl NodeCore {
                 Ok(())
             }
             erly_node_substrate::LinkTarget::RemotePid(to_pid) => {
-                // Outbound Link wire-send deferred (see scope doc), consistent
-                // with monitor wire-send deferral.
+                // Send Link to the peer if connected; record regardless so we
+                // track intent even when the peer is absent.
+                if let Ok(peer_node) = NodeName::parse(to_pid.node().as_str()) {
+                    let msg = DistMessage::Link {
+                        from: from.clone(),
+                        to: to_pid.clone(),
+                    };
+                    if let Err(e) = self.send_to_peer_tx(&peer_node, msg) {
+                        // Only fail if the peer is connected but the channel is
+                        // broken (drive task exited). Absent peer is silently
+                        // tolerated -- matching the blocking sibling (which also
+                        // skips the send when `peer_registry.get_mut` returns
+                        // None). PeerNotConnected is therefore not bubbled up.
+                        let _ = e;
+                    }
+                }
                 self.links.add(from, to_pid);
                 Ok(())
             }
@@ -1274,8 +1370,10 @@ impl NodeCore {
 
     /// Remove a link from `from` to `to`.
     ///
-    /// Outbound Link/UnlinkId wire-send deferred (see scope doc), consistent
-    /// with monitor wire-send.
+    /// For a remote target: generates the next unlink-id, sends
+    /// `DistMessage::UnlinkId` to the peer if connected, and removes the
+    /// entry from the registry immediately (v0.1: no ack-wait). Mirrors
+    /// `erly-node-blocking::NodeCore::unlink` (node.rs:1084-1108).
     pub(crate) fn unlink(
         &mut self,
         from: Pid,
@@ -1287,8 +1385,16 @@ impl NodeCore {
                 Ok(())
             }
             erly_node_substrate::LinkTarget::RemotePid(to_pid) => {
-                // Outbound UnlinkId wire-send deferred (see scope doc),
-                // consistent with monitor wire-send deferral.
+                if let Ok(peer_node) = NodeName::parse(to_pid.node().as_str()) {
+                    let id = self.process_registry.next_unlink_id();
+                    let msg = DistMessage::UnlinkId {
+                        id,
+                        from: from.clone(),
+                        to: to_pid.clone(),
+                    };
+                    // Best-effort; silently drop if peer is gone.
+                    let _ = self.send_to_peer_tx(&peer_node, msg);
+                }
                 self.links.remove(&from, &to_pid);
                 Ok(())
             }
@@ -2144,7 +2250,16 @@ mod tests {
         let reason = Term::Atom(Atom::from_utf8(b"crash").expect("valid atom"));
         core.exit(local_pid.clone(), reason.clone()).expect("exit");
 
-        match rx.try_recv().expect("outbound message queued") {
+        // Drain the Link wire-send (queued by core.link above) before
+        // checking the exit signal. The outbound Link is new behaviour;
+        // these tests focus on the exit-signal variant, not the Link.
+        let first = rx.try_recv().expect("outbound message queued");
+        assert!(
+            matches!(&first, DistMessage::Link { .. }),
+            "first message must be the outbound Link; got {first:?}"
+        );
+
+        match rx.try_recv().expect("outbound exit message queued") {
             DistMessage::PayloadExit {
                 from,
                 to,
@@ -2194,7 +2309,14 @@ mod tests {
         let reason = Term::Atom(Atom::from_utf8(b"crash").expect("valid atom"));
         core.exit(local_pid.clone(), reason.clone()).expect("exit");
 
-        match rx.try_recv().expect("outbound message queued") {
+        // Drain the Link wire-send before checking the exit signal.
+        let first = rx.try_recv().expect("outbound message queued");
+        assert!(
+            matches!(&first, DistMessage::Link { .. }),
+            "first message must be the outbound Link; got {first:?}"
+        );
+
+        match rx.try_recv().expect("outbound exit message queued") {
             DistMessage::Exit {
                 from,
                 to,
