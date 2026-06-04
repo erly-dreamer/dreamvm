@@ -1,0 +1,101 @@
+# app_runtime_oracle.toml -- committed differential oracle for
+# erly-app-runtime's BIF decoders (which_applications, loaded_applications,
+# get_all_env, get_all_key, get_application, get_key).
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-app-runtime-oracle
+#
+# OTP (mise-pinned canonical): 29.0.1
+# Probe:   crates/xtask/oracles/app-runtime/probe.erl
+# Inputs:  crates/xtask/oracles/app-runtime/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description  -- scenario label
+#   bif          -- BIF called
+#   call_arg     -- BIF arg (app/module atom or '-')
+#   reply_hex    -- term_to_binary hex of the raw rpc:call reply
+
+[[entry]]
+description = "which_applications list shape"
+bif = "which_applications"
+call_arg = "-"
+reply_hex = "836c00000002680377067374646c69626b0010455254532020435843203133382031306b0003382e30680377066b65726e656c6b0010455254532020435843203133382031306b000631312e302e316a"
+
+[[entry]]
+description = "loaded_applications includes oracle_app"
+bif = "loaded_applications"
+call_arg = "-"
+reply_hex = "836c00000003680377067374646c69626b0010455254532020435843203133382031306b0003382e30680377066b65726e656c6b0010455254532020435843203133382031306b000631312e302e316803770a6f7261636c655f6170706b00174f7261636c652074657374206170706c69636174696f6e6b0005312e322e336a"
+
+[[entry]]
+description = "get_all_env known app returns proplist"
+bif = "get_all_env"
+call_arg = "oracle_app"
+reply_hex = "836c00000002680277046b657931770568656c6c6f680277046b657932612a6a"
+
+[[entry]]
+description = "get_all_env unknown app returns empty list"
+bif = "get_all_env_unknown"
+call_arg = "-"
+reply_hex = "836a"
+
+[[entry]]
+description = "get_all_key known app returns Some with all keys"
+bif = "get_all_key"
+call_arg = "oracle_app"
+reply_hex = "83680277026f6b6c0000000d6802770b6465736372697074696f6e6b00174f7261636c652074657374206170706c69636174696f6e6802770269646b000b6f7261636c652d69642d316802770376736e6b0005312e322e33680277076d6f64756c65736c00000002770c6f7261636c655f6d6f645f61770c6f7261636c655f6d6f645f626a680277046d6178506164680277046d6178547708696e66696e6974796802770a726567697374657265646c00000001770f6f7261636c655f7265675f6e616d656a68027715696e636c756465645f6170706c69636174696f6e736a680277156f7074696f6e616c5f6170706c69636174696f6e736a6802770c6170706c69636174696f6e736c0000000277066b65726e656c77067374646c69626a68027703656e766c00000002680277046b657931770568656c6c6f680277046b657932612a6a680277036d6f646802770c6f7261636c655f6d6f645f616a6802770c73746172745f7068617365736c0000000268027704696e69746a68027702676f6a6a6a"
+
+[[entry]]
+description = "get_all_key unknown app returns undefined"
+bif = "get_all_key_unknown"
+call_arg = "-"
+reply_hex = "837709756e646566696e6564"
+
+[[entry]]
+description = "get_application module known returns Some atom"
+bif = "get_application_mod"
+call_arg = "oracle_mod_a"
+reply_hex = "83680277026f6b770a6f7261636c655f617070"
+
+[[entry]]
+description = "get_key description returns String"
+bif = "get_key_description"
+call_arg = "oracle_app"
+reply_hex = "83680277026f6b6b00174f7261636c652074657374206170706c69636174696f6e"
+
+[[entry]]
+description = "get_key vsn returns String"
+bif = "get_key_vsn"
+call_arg = "oracle_app"
+reply_hex = "83680277026f6b6b0005312e322e33"
+
+[[entry]]
+description = "get_key modules returns AtomList"
+bif = "get_key_modules"
+call_arg = "oracle_app"
+reply_hex = "83680277026f6b6c00000002770c6f7261636c655f6d6f645f61770c6f7261636c655f6d6f645f626a"
+
+[[entry]]
+description = "get_key applications returns AtomList"
+bif = "get_key_applications"
+call_arg = "oracle_app"
+reply_hex = "83680277026f6b6c0000000277066b65726e656c77067374646c69626a"
+
+[[entry]]
+description = "get_key env returns Env proplist"
+bif = "get_key_env"
+call_arg = "oracle_app"
+reply_hex = "83680277026f6b6c00000002680277046b657931770568656c6c6f680277046b657932612a6a"
+
+[[entry]]
+description = "get_key mod returns Mod Some"
+bif = "get_key_mod"
+call_arg = "oracle_app"
+reply_hex = "83680277026f6b6802770c6f7261636c655f6d6f645f616a"
+
+[[entry]]
+description = "get_key unknown app returns undefined"
+bif = "get_key_undefined"
+call_arg = "-"
+reply_hex = "837709756e646566696e6564"

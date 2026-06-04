@@ -20,6 +20,7 @@ pub mod cache;
 pub mod shared;
 
 mod app_resource;
+mod app_runtime;
 mod appup;
 mod atom;
 mod beam_disasm;
@@ -67,6 +68,7 @@ mod ttb;
 mod types_stdlib;
 
 pub use app_resource::*;
+pub use app_runtime::*;
 pub use appup::*;
 pub use atom::*;
 pub use beam_disasm::*;

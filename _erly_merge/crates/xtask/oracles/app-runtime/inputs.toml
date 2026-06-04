@@ -1,0 +1,117 @@
+# inputs.toml -- curated oracle scenarios for erly-app-runtime.
+#
+# Goal: one scenario per distinct decode branch in the application BIF
+# decoder surface. The probe loads a synthetic `oracle_app` with known
+# catalogue values so get_all_key, get_key, and get_all_env return
+# controlled, stable values that the Rust oracle test can pin exactly.
+#
+# Decoder branches covered:
+#   which_applications    -> Vec<ApplicationEntry> (list of 3-tuples)
+#   loaded_applications   -> Vec<ApplicationEntry> (same wire shape)
+#   get_all_env known app -> Vec<(Atom, Term)> non-empty proplist
+#   get_all_env unknown   -> Vec<(Atom, Term)> empty (unknown app => [])
+#   get_all_key known app -> Some(AppKeys) with full key set
+#   get_all_key unknown   -> None (undefined)
+#   get_application(Mod)  -> Some(Atom) -- module->app lookup
+#   get_key(_, description)  -> Some(ApplicationKeyValue::String)
+#   get_key(_, vsn)          -> Some(ApplicationKeyValue::String)
+#   get_key(_, modules)      -> Some(ApplicationKeyValue::AtomList)
+#   get_key(_, applications) -> Some(ApplicationKeyValue::AtomList)
+#   get_key(_, env)          -> Some(ApplicationKeyValue::Env)
+#   get_key(_, mod)          -> Some(ApplicationKeyValue::Mod(Some(_)))
+#   get_key unknown app      -> None (undefined)
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   bif          -- see probe.erl for the full bif name set
+#   call_arg     -- atom string arg, or "-" when unused
+
+# ---------------------------------------------------------------------------
+# which_applications / loaded_applications
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "which_applications list shape"
+bif         = "which_applications"
+call_arg    = "-"
+
+[[input]]
+description = "loaded_applications includes oracle_app"
+bif         = "loaded_applications"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# get_all_env
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_all_env known app returns proplist"
+bif         = "get_all_env"
+call_arg    = "oracle_app"
+
+[[input]]
+description = "get_all_env unknown app returns empty list"
+bif         = "get_all_env_unknown"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# get_all_key
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_all_key known app returns Some with all keys"
+bif         = "get_all_key"
+call_arg    = "oracle_app"
+
+[[input]]
+description = "get_all_key unknown app returns undefined"
+bif         = "get_all_key_unknown"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# get_application(Module)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_application module known returns Some atom"
+bif         = "get_application_mod"
+call_arg    = "oracle_mod_a"
+
+# ---------------------------------------------------------------------------
+# get_key per distinct decoder branch
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_key description returns String"
+bif         = "get_key_description"
+call_arg    = "oracle_app"
+
+[[input]]
+description = "get_key vsn returns String"
+bif         = "get_key_vsn"
+call_arg    = "oracle_app"
+
+[[input]]
+description = "get_key modules returns AtomList"
+bif         = "get_key_modules"
+call_arg    = "oracle_app"
+
+[[input]]
+description = "get_key applications returns AtomList"
+bif         = "get_key_applications"
+call_arg    = "oracle_app"
+
+[[input]]
+description = "get_key env returns Env proplist"
+bif         = "get_key_env"
+call_arg    = "oracle_app"
+
+[[input]]
+description = "get_key mod returns Mod Some"
+bif         = "get_key_mod"
+call_arg    = "oracle_app"
+
+[[input]]
+description = "get_key unknown app returns undefined"
+bif         = "get_key_undefined"
+call_arg    = "-"

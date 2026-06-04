@@ -40,6 +40,20 @@
 //!                              Escape hatch: append `<!-- allowed-no-consumer -->`
 //!                              to an entry that is genuinely speculative-ergonomics
 //!                              and legitimately has no consumer yet.
+//!   gen-app-runtime-oracle     Regenerate the erly-app-runtime BIF-decoder oracle by
+//!                              driving `oracles/app-runtime/probe.erl`: starts one real
+//!                              OTP peer node, loads a synthetic `oracle_app` via
+//!                              `application:load/1` with known catalogue values, invokes
+//!                              each curated BIF (which_applications, loaded_applications,
+//!                              get_all_env, get_all_key, get_application, get_key) via
+//!                              rpc:call, and captures the raw reply as `term_to_binary`
+//!                              hex. 14 scenarios covering all distinct decoder branches
+//!                              (Vec<ApplicationEntry>, proplist, Some(AppKeys), None,
+//!                              Some(Atom), ApplicationKeyValue String/AtomList/Env/Mod,
+//!                              None for unknown app). Runs under the mise-pinned OTP.
+//!                              Writes `app_runtime_oracle.toml` under
+//!                              `crates/erly-app-runtime/tests/fixtures/`. Requires `mise`
+//!                              and a reachable `epmd`. See ADR 0008.
 //!   gen-atom-oracle            Regenerate the erly-symbols atom oracle by driving
 //!                              `oracles/atom/probe.erl` against the curated input set
 //!                              in `oracles/atom/inputs.toml`. Requires OTP on PATH
@@ -504,6 +518,7 @@ fn main() {
         Some("check-badrpc-discipline") => exit_on_err(cmd_check_badrpc_discipline()),
         Some("check-anticipated-stub") => exit_on_err(cmd_check_anticipated_stub()),
         Some("check-fixtures-compile") => exit_on_err(cmd_check_fixtures_compile()),
+        Some("gen-app-runtime-oracle") => exit_on_err(oracle::gen_app_runtime_oracle()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
         Some("gen-elixir-dbgi-oracle") => exit_on_err(oracle::gen_elixir_dbgi_oracle()),
@@ -596,6 +611,7 @@ fn usage() {
          check-scope-docs, check-badrpc-discipline, check-anticipated-stub, \
          check-fixtures-compile, \
          sync-fixture-cache, \
+         gen-app-runtime-oracle, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-beam-disasm-oracle, gen-cookie-oracle, \
          gen-companion-beams, \
