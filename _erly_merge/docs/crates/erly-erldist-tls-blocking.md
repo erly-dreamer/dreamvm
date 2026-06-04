@@ -905,9 +905,11 @@ deferred for concrete engineering reasons.
   check-layers`.
 - Real-OTP integration test at
   `crates/erly-erldist-tls-blocking/tests/realotp.rs`:
-  `#[ignore]`-gated; starts a real `epmd` daemon plus a full
-  OTP node configured with `inet_tls_dist` (kernel config
-  pointing at a test cert chain committed under
+  self-skipping via `OtpFixture::start` (returns `None`
+  when the toolchain is absent; runs in standard `cargo
+  test` when present). Starts a real `epmd` daemon plus a
+  full OTP node configured with `inet_tls_dist` (kernel
+  config pointing at a test cert chain committed under
   `tests/fixtures/tls/`), performs `connect`, sends a
   `RegSend` to `rex` (a minimal `rpc:call`-shaped
   envelope), receives the reply, asserts shape. The test
@@ -924,11 +926,11 @@ deferred for concrete engineering reasons.
 
 ## Test strategy
 
-- **Unit tests against an in-process TLS harness.** A
-  `tests/test_tls_dist.rs` helper spawns a `TcpListener` in a
-  thread, terminates TLS with a test cert chain (generated
-  at test time via the `rcgen` dev-dependency, or loaded
-  from committed fixtures under `tests/fixtures/tls/`), and
+- **Unit tests against an in-process TLS harness.**
+  `tests/unit.rs` spawns a `TcpListener` in a thread,
+  terminates TLS with a test cert chain (generated at test
+  time via the `rcgen` dev-dependency, or loaded from
+  committed fixtures under `tests/fixtures/tls/`), and
   replays canonical handshake bytes for the curated
   scenarios. The harness is *not* a re-implementation of the
   dist protocol; it is a per-test scripted byte-emitter
@@ -953,13 +955,23 @@ deferred for concrete engineering reasons.
   sensible config is produced, plus error-path tests
   (`ConfigError::Io` on missing file) against the four
   helper functions.
+- **ADR 0030 waker tests.** `tests/waker.rs` verifies that
+  the waker interrupt mechanism fires correctly under
+  blocked-send and blocked-recv scenarios, and that
+  `close`-under-waker leaves the adapter in a clean state.
+- **Transport-swap parity test.** `tests/adapter_swap.rs`
+  encodes a `RegSend` through the plaintext adapter and
+  decodes via the TLS adapter (and vice versa), confirming
+  the dist-wire shape is transport-agnostic.
 - **Real-OTP integration test (ADR 0016 adapter posture).**
-  `tests/realotp.rs` -- `#[ignore]` by default. Starts a
-  real `epmd` plus a real OTP node with `inet_tls_dist`
-  configured against a committed test cert chain. Performs
-  `connect`, runs an `rpc:call`-equivalent `RegSend` round-
-  trip, verifies the reply matches. Owns both processes via
-  RAII; pins the load-bearing live-differential behaviour.
+  `tests/realotp.rs` -- self-skipping via `OtpFixture::start`
+  (returns `None` when the toolchain is absent; runs in
+  standard `cargo test` when present). Starts a real `epmd`
+  plus a real OTP node with `inet_tls_dist` configured
+  against a committed test cert chain. Performs `connect`,
+  runs an `rpc:call`-equivalent `RegSend` round-trip,
+  verifies the reply matches. Owns both processes via RAII;
+  pins the load-bearing live-differential behaviour.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle
   carve-out), adapters do not commit oracle TOMLs. The
   wire-format oracle lives in `erly-erldist`; the
