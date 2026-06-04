@@ -370,11 +370,11 @@ In-DREAM cleanup blocked on concrete dependencies.
   state-mutation + `DispatchStep`). Worth a real chunk; defer until
   the ProcessBif divergence forces it.
 
-- **Hand-rolled BIF crates -- 3 of 6 migrated.**
+- **Hand-rolled BIF crates -- 5 of 6 migrated.**
   dreamvm-bif-asn1 (014c5fa+1acc0e1), dreamvm-bif-crypto
-  (bfaa192), dreamvm-bif-file (a16a26f) landed this session.
-  Remaining: dreamvm-bif-inet (in flight), dreamvm-bif-ssl
-  (in flight), dreamvm-bif-pg (deferred -- struct-dispatch path
+  (bfaa192), dreamvm-bif-file (a16a26f), dreamvm-bif-ssl
+  (7586242), dreamvm-bif-inet (93ea984) landed this session.
+  Remaining: dreamvm-bif-pg (deferred -- struct-dispatch path
   per `block-on-elimination-survey.md`).
 
 ## Known issues (latent)
