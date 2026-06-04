@@ -47,19 +47,28 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Axis-3 batch 3 follow-on (2 entries) + axis-4 batch 2
-  polish (3 entries).** Batch 3 drift: erly-eprof-tokio
-  `EprofScope::AllProcesses` reply-unwrapping test gap (the
-  blocking gap was closed; tokio sibling has its own
-  reply-unwrapping path that's untested); erly-node-tokio
-  test-strategy omits `tests/substrate.rs` + `tests/
-  pending_events_notify.rs`. Axis-4 polish: erl-rewrite
-  `#[ignore]` claim vs escript_available self-skip; spec /
-  relup / appup ADR 0010 reasoning present but ADR number
-  not cited.
-- **Periodic-audit continuation.** Axis-2 batch 2 (next slice
-  of docs / readmes), axis-3 batch 4, axis-4 batch 3 -- the
-  per-axis sweeps continue.
+- **Axis-4 batch 3 blockers (4 entries).** Phase-9.5 BIF codec
+  crates `erly-process-info`, `erly-persistent-term`,
+  `erly-supervisor` all cite "per ADR 0016, no codec oracle"
+  -- a direct contradiction of ADR 0016 itself (which excludes
+  BIF reply parsing from the adapter carve-out) and ADR 0017
+  (which mandates oracles on the sans-io family). Plus
+  `erly-system-info` has no oracle and no citation. Fix: add
+  ADR-0008 oracles to these four crates OR cite a real carve-
+  out reason if one applies.
+- **Axis-2 batch 2 follow-on (19 entries).** Concurrency-
+  direction docs (06, 07, 02-roadmap waves, 00-overview,
+  01-architecture) were planning artifacts never updated post-
+  shipping. Strategy retrospective pass: convert planning
+  language to past tense (closes 10+ findings); flip ADR
+  0028-0032 status from Proposed to Accepted (1 finding
+  covers 5 ADRs); fix 3 stale crate-name references; 2 dead
+  cross-doc paths; 2 within-doc table inconsistencies.
+- **Axis-3 batch 4 follow-on (1 entry).** erly-cprof-blocking
+  DoD says `#[ignore]` but code uses OtpFixture self-skip.
+  Quick scope-doc fix.
+- **Periodic-audit continuation.** Axis-3 batch 5, axis-4
+  batch 4, axis-2 batch 3.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
   Needed before cover-tokio's form-patch + ClusterCoverSession
   deferrals can close.
@@ -86,45 +95,43 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-2 fixes + axis-3-b2 fixes + axis-3-b3 + axis-4-b2 wave
-(2026-06).** Four parallel chunks landed (15 commits).
+**Axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2 wave
+(2026-06).** Four parallel chunks landed (8 commits).
 
-- **Axis-2 batch 1 drift fixes (6 commits).** All 12 findings
-  closed: by-design.md outside-repo `~/audits/...` citations
-  dropped; node-tokio / cover-blocking / cluster-mutate /
-  pg-host past-tense rewrites; CLAUDE.md ADR-range
-  (0001-0027) replaced with pointer to
-  `docs/decisions/README.md` + 0033-0036 descriptions;
-  ADR 0023 / SpawnHandler superseded by ADR 0035 noted
-  (incl. inside the ADR file's Status line); bootstrap.md
-  "Current state" + "First implementation steps" rewritten
-  to reflect shipped waves; erpc-host predecessor count
-  fix.
-- **Axis-3 batch 2 drift fixes (4 commits).** erldist-tls-
-  blocking `#[ignore]` claim removed + missing test files
-  added; otp-harness "no tests/" claim updated to describe
-  the 5 self-skipping integration tests; erldist
-  `erldist_unit.rs` -> `handshake_unit.rs` +
-  `connection_unit.rs`; rpc-tokio test bullet clarified
-  (live coverage inherited from erldist-tokio's
-  sibling_equivalence_oracle, no per-driver realotp test).
-- **Axis-3 batch 3 (1 commit).** 12-crate tokio slice. 2
-  drift findings: erly-eprof-tokio AllProcesses two-step
-  unwrapping test gap (mirrors batch 1's blocking gap);
-  erly-node-tokio test-strategy omits `substrate.rs` +
-  `pending_events_notify.rs`. Cross-cutting positives:
-  zero `#[ignore]` everywhere; uniform MockAsyncAdapter;
-  ADR 0016 oracle carve-outs consistently cited.
-- **Axis-4 batch 2 (1 commit).** 12-crate format/protocol
-  slice. 0 blockers. 3 polish gaps (erl-rewrite #[ignore]
-  claim, spec / relup / appup ADR 0010 reasoning needs
-  ADR number citation).
+- **Axis-3 batch 3 + axis-4 batch 2 polish fixes (4 commits).**
+  All actionable findings closed: erly-eprof-tokio
+  AllProcesses two-step expansion test added (real code
+  change; tokio AsyncClient round-trip path now covered);
+  erly-node-tokio test-strategy lists substrate.rs +
+  pending_events_notify.rs; erly-erl-rewrite #[ignore] claim
+  corrected to escript_available self-skip; erly-spec /
+  erly-relup / erly-appup ADR 0010 citations added.
+- **Axis-3 batch 4 (1 commit, 16 crates).** BIF codec + sys
+  family + per-bif blocking-only clients. 1 drift only
+  (erly-cprof-blocking #[ignore] claim). erly-msacc has
+  proper ADR-0008 oracle.
+- **Axis-4 batch 3 (1 commit, 12 crates).** Phase-9.5 BIF
+  codec slice. **4 BLOCKERS** found: erly-process-info,
+  erly-persistent-term, erly-supervisor all cite ADR 0016
+  to avoid a codec oracle -- direct contradiction of ADR
+  0016 itself (which excludes BIF reply parsing) and ADR
+  0017 (mandates oracles on sans-io). erly-system-info has
+  no oracle and no citation. erly-port-info is the model:
+  oracle absent but honestly framed as deferred-with-
+  reason under ADR 0008.
+- **Axis-2 batch 2 (1 commit, 12 docs).** 19 findings -- the
+  concurrency-direction documentation (06, 07, 02-roadmap,
+  00-overview, 01-architecture) is a wholesale planning-
+  artifact-never-updated situation. ADRs 0028-0032 still
+  marked Proposed despite being shipped. A "strategy
+  retrospective" rewrite pass would close 10+ findings.
 
 **Prior chunks (detail in git log):**
+
+2026-06 axis-2 fixes + axis-3-b2 fixes + axis-3-b3 +
+axis-4-b2 wave;
 2026-06 axis-2 batch 1 + axis-3 batch 2 + axis-4 batch 1 +
 eprof-golden-tests wave;
-
-**Prior chunks (detail in git log):**
 2026-06 batch-13+14 drifts + with_adapter sweep + harness-TLS
 fixes + axis-3 batch 1;
 2026-06 axis-1 closure + batch-12 drift fixes + TLS-inbound
