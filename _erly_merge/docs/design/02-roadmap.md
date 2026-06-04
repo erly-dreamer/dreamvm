@@ -460,9 +460,9 @@ when the crate actually lands. Scope docs at
 | `erly-dist-pool-types`        | 4    | 1.5   | ready (v0.1) |
 | `erly-epmd-blocking`          | 5    | 4     | ready (v0.1) |
 | `erly-epmd-tokio`             | 5    | 2     | ready (v0.1) |
-| `erly-erldist-tokio`          | 5    | 2     | in progress (Wave 2 of the concurrency buildout) |
-| `erly-erldist-tls-tokio`      | 5    | 2     | in progress (Wave 2 of the concurrency buildout) |
-| `erly-rpc-tokio`              | 5    | 2     | in progress (Wave 2 of the concurrency buildout) |
+| `erly-erldist-tokio`          | 5    | 2     | ready (v0.1) |
+| `erly-erldist-tls-tokio`      | 5    | 2     | ready (v0.1) |
+| `erly-rpc-tokio`              | 5    | 2     | ready (v0.1) |
 | `erly-erldist-blocking`       | 5    | 4     | ready (v0.1) |
 | `erly-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
 | `erly-cluster`                | 6    | 5     | ready (v0.1) |
