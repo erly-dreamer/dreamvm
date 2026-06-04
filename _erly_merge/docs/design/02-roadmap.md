@@ -486,6 +486,7 @@ when the crate actually lands. Scope docs at
 | `erly-io-host-{core,blocking,tokio}` | 8 | 9   | ready (v0.1) |
 | `erly-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `erly-cluster-tokio`          | 7    | 4     | ready (v0.1) |
+| `erly-cover-tokio`            | 7    | 4     | ready (v0.1) |
 | `erly-cover-types`            | 4    | 9     | ready (v0.1) |
 | `erly-erl-rewrite`            | 3    | 6     | ready (v0.1) |
 | `erly-spec`                   | 3    | 6     | ready (v0.1) |
