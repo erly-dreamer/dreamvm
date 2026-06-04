@@ -532,7 +532,6 @@ pub enum ReplyParseError {
     UnexpectedShape { context: &'static str, got: TermDescription },
     BadAtomConstruction { source: erly_symbols::AtomError },
     NoSuchProcess { call: &'static str },
-    NoSuchModule { call: &'static str },
     NoSuchApplication { call: &'static str },
     AlreadyStarted { app: Atom },
     AlreadyRegistered { name: Atom },
