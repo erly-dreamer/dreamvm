@@ -262,13 +262,22 @@ scope-doc updates.
   `erts_proc_sig_send_monitor` (`erl_proc_sig_queue.c`); dist
   routing: `dist.c:DOP_MONITOR_P`.
 
-- **`strip_creation()` zeros creation on inbound SEND `to`
-  pid for table lookup.** Mirrors OTP `erts_pid2proc` -- v0.5
-  single-tenant is correct. Multi-tenant or production
-  stale-pid-after-restart detection needs to compare creation
-  against the EPMD-issued value rather than always succeed.
-  Promote when multi-tenant primitives land (v0.6+ per
-  `~/projects/dreamvm-docs/multi-tenant-security/`).
+- **`strip_creation()` zeros creation on every inbound dist
+  pid used as a ProcessTable / DistLinkTable / DistMonitor-
+  Table key.** Sites: SEND / SEND_SENDER (340b001), Link /
+  UnlinkId / Exit / Exit2 / PayloadExit / PayloadExit2 /
+  MonitorP / DemonitorP / MonitorPExit / PayloadMonitorPExit
+  (340372a), plus the dist_links + dist_monitors connection-
+  state insert / remove sites (3ba4037). Mirrors OTP
+  `erts_pid2proc` semantics: DREAM mints local pids with
+  creation=0, inbound pids carry the EPMD-assigned creation;
+  without stripping, every cross-node link / exit / monitor /
+  send silently dropped. v0.5 single-tenant is correct.
+  Multi-tenant or production stale-pid-after-restart detection
+  needs to compare creation against the EPMD-issued value
+  rather than always succeed. Promote when multi-tenant
+  primitives land (v0.6+ per `~/projects/dreamvm-docs/multi-
+  tenant-security/`).
 
 - **Match-spec guard surface is partial.** `compile_guard`
   supports `==` / `=:=` / `/=` / `=/=` / `<` / `>` / `=<` /
