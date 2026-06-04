@@ -621,13 +621,11 @@ for what the harness owes those consumers.
    `MultiMockAdapter::new(peers: Vec<PeerInfo>)` in
    `erly_otp_harness::multi_mock` (under the `mock` feature).
    Builds one `MockAdapter::new(vec![])` per peer and keeps a
-   parallel `Vec<(PeerInfo, Rc<RefCell<Vec<DistMessage>>>>)>`
-   index pointing at the same buffers (`PeerInfo` does not
-   implement `Hash`; linear scan is negligible for test sizes).
-   `sent_for(&peer)` returns the per-peer `Rc` clone for keyed
-   lookup. Each adapter defaults to record-only mode; re-wrap any
-   slot via the regular `MockAdapter` constructors for scripted
-   shapes.
+   parallel `HashMap<PeerInfo, Rc<RefCell<Vec<DistMessage>>>>`
+   index pointing at the same buffers. `sent_for(&peer)` returns
+   the per-peer `Rc` clone for keyed lookup. Each adapter
+   defaults to record-only mode; re-wrap any slot via the
+   regular `MockAdapter` constructors for scripted shapes.
 7. **TLS cert verifier hooks.** Scenarios that drive
    consumer-supplied `ServerCertVerifier` /
    `ClientCertVerifier` callbacks for

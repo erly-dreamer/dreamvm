@@ -2,8 +2,8 @@
 //!
 //! [`MultiMockAdapter`] builds N peer-distinct [`MockAdapter`] instances
 //! in one call, each with its own independent recording buffer and scripting
-//! modes. A parallel `HashMap<PeerInfo, Rc<RefCell<Vec<DistMessage>>>>` index
-//! lets tests look up per-peer sends by peer identity rather than by Vec slot.
+//! modes. A parallel keyed index lets tests look up per-peer sends by peer
+//! identity rather than by Vec slot.
 //!
 //! Intended consumer: `erly-dist-pool-blocking`'s pool tests, which need to
 //! drive N peers in one test, each scriptable independently, and inspect per-
@@ -31,6 +31,7 @@
 //! materialises.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use erly_erldist::{DistMessage, PeerInfo};
@@ -73,15 +74,11 @@ pub struct MultiMockAdapter {
     /// One adapter per peer, in the same order as the `peers` vec supplied
     /// to [`MultiMockAdapter::new`].
     pub adapters: Vec<MockAdapter>,
-    /// Keyed index: `(PeerInfo, Rc<RefCell<Vec<DistMessage>>>)` pairs.
-    ///
-    /// `PeerInfo` does not implement `Hash`, so this is a `Vec` with
-    /// linear-scan lookup via `PartialEq`. For the test-code sizes
-    /// (typically 2-10 peers) this is negligible overhead.
+    /// Keyed index: `PeerInfo -> Rc<RefCell<Vec<DistMessage>>>`.
     ///
     /// Each `Rc` points at the same buffer the corresponding adapter in
     /// `adapters` writes into on each `send` call.
-    pub sent_by_peer: Vec<(PeerInfo, Rc<RefCell<Vec<DistMessage>>>)>,
+    pub sent_by_peer: HashMap<PeerInfo, Rc<RefCell<Vec<DistMessage>>>>,
 }
 
 impl MultiMockAdapter {
@@ -92,16 +89,17 @@ impl MultiMockAdapter {
     /// into the keyed index. The resulting adapter vec is in the same
     /// order as `peers`.
     ///
-    /// Duplicate peers (same `PeerInfo`) result in multiple entries in
-    /// `sent_by_peer`; `sent_for` returns the first match. Each adapter
-    /// in `adapters` still has its own independent buffer. Callers should
-    /// supply distinct peers to avoid ambiguity.
+    /// Duplicate peers (same `PeerInfo`) collapse in the `sent_by_peer`
+    /// map: only the last-inserted entry's buffer is reachable via
+    /// `sent_for`. Each adapter in `adapters` still has its own
+    /// independent buffer (accessible by Vec index). Callers should
+    /// supply distinct peers to avoid this ambiguity.
     pub fn new(peers: Vec<PeerInfo>) -> Self {
         let mut adapters = Vec::with_capacity(peers.len());
-        let mut sent_by_peer = Vec::with_capacity(peers.len());
+        let mut sent_by_peer = HashMap::with_capacity(peers.len());
         for peer in peers {
             let (adapter, sent) = MockAdapter::new(vec![]);
-            sent_by_peer.push((peer, sent));
+            sent_by_peer.insert(peer, sent);
             adapters.push(adapter);
         }
         Self {
@@ -118,10 +116,7 @@ impl MultiMockAdapter {
     /// Callers can `borrow()` the inner `Vec` to inspect recorded messages
     /// after driving the test.
     pub fn sent_for(&self, peer: &PeerInfo) -> Option<Rc<RefCell<Vec<DistMessage>>>> {
-        self.sent_by_peer
-            .iter()
-            .find(|(p, _)| p == peer)
-            .map(|(_, rc)| rc.clone())
+        self.sent_by_peer.get(peer).cloned()
     }
 }
 
