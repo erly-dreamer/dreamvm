@@ -36,6 +36,41 @@ use erly_symbols::Pid as ErlPid;
 
 use crate::term_conv::etf_to_dream;
 
+// ---------------------------------------------------------------------------
+// Local-pid creation normalization
+// ---------------------------------------------------------------------------
+
+/// Normalize an inbound-from-dist pid for local process-table lookup.
+///
+/// DREAM's `PidGenerator` mints local pids with `creation = 0`. When a peer
+/// node receives one of those pids (after `LocalNodeIdentity::resolve` has
+/// stamped the EPMD creation onto it) and later sends a message *back* to
+/// that pid, the `to` field in the SEND / SEND_SENDER control tuple carries
+/// the EPMD-assigned creation (e.g. `creation = 4`). DREAM's process table
+/// stores the canonical key with `creation = 0`, so the HashMap lookup
+/// misses and the message is silently dropped.
+///
+/// OTP avoids this entirely: OTP's internal pid representation omits
+/// `creation` -- it lives only in the external (wire) format for node-
+/// incarnation disambiguation. `erts_pid2proc` ignores creation for any pid
+/// whose node matches the local node.
+///
+/// DREAM v0.5 uses `ErlPid` (which includes `creation`) as the process-table
+/// key, so we mirror OTP's behaviour here: zero the `creation` of any
+/// locally-destined pid before the table lookup. This is safe because:
+/// - SEND / SEND_SENDER are only delivered from a peer that has already
+///   resolved we are the correct node via the dist handshake.
+/// - DREAM v0.5 is single-tenant and does not need stale-pid detection
+///   across node restarts.
+///
+/// OTP source: `erts_pid2proc` in `erl_process.c` -- internal pids have no
+/// creation in the process-slot key; external creation is only checked for
+/// remote pids. `erts_proc_lookup` (dist.c fast path) follows the same
+/// route: `is_internal_pid` + slot lookup, no creation comparison.
+fn strip_creation(pid: ErlPid) -> ErlPid {
+    ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0)
+}
+
 /// Trace pg / data_publisher protocol payloads at the router boundary.
 /// Gated on `DREAMVM_TRACE_PG_PAYLOAD`. Default off; no-op when unset.
 ///
@@ -277,7 +312,13 @@ pub fn route_message(
             trace_pg_payload(&message, "SEND", to.node().as_str(), to.id());
             match etf_to_dream(&message, atom_table) {
                 Ok(dream_msg) => {
-                    let target = to.clone();
+                    // Strip the EPMD-assigned creation from `to` before the
+                    // table lookup: DREAM mints local pids with creation=0,
+                    // but a peer stamps the EPMD creation on any local pid
+                    // before sending it back. The process table key uses
+                    // creation=0, so the lookup would miss without the strip.
+                    // See `strip_creation` for the OTP analogue.
+                    let target = strip_creation(to);
                     // `deliver_external` enqueues, flips Waiting -> Runnable,
                     // and queues the wakeup -- the shape every
                     // outside-the-slot delivery path uses. Without the
@@ -309,7 +350,8 @@ pub fn route_message(
             trace_pg_payload(&message, "SEND_SENDER", to.node().as_str(), to.id());
             match etf_to_dream(&message, atom_table) {
                 Ok(dream_msg) => {
-                    let target = to.clone();
+                    // Strip EPMD creation before table lookup (same as SEND above).
+                    let target = strip_creation(to);
                     if table.deliver_external(&target, dream_msg) {
                         RouteOutcome::Delivered { to: target }
                     } else {

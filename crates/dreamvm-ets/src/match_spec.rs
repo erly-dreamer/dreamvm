@@ -478,6 +478,24 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
                 let sub: Result<Vec<_>, _> = inner.iter().map(compile_expr).collect();
                 return Ok(Expr::Tuple(sub?));
             }
+            // `{const, Value}` -- an explicit constant in guard/body position.
+            //
+            // OTP: `erl_db_util.c::dmc_expr` handles `{const, Value}` as a
+            // "constant wrapper" that forces the value to be treated as a
+            // literal rather than a pattern variable. This is used by
+            // Phoenix.Tracker.State's match-spec guards to embed runtime values
+            // (e.g. `{:/=, :"$5", {:const, remote_ref}}`) -- without `const`,
+            // a tuple like `{name, vsn}` in guard position would be
+            // misinterpreted as a function call.
+            //
+            // OTP source: `erl_db_util.c` `dmc_expr` -- the `{const, Expr}`
+            // arm emits `matchPushC` (push-constant) + `matchReturn`.
+            if elems.len() == 2
+                && let Some(op) = atom_name(&elems[0])
+                && op == "const"
+            {
+                return Ok(Expr::Literal(elems[1].clone()));
+            }
             // `{element, N, E}` -- the one supported function call.
             if elems.len() == 3
                 && let Some(op) = atom_name(&elems[0])

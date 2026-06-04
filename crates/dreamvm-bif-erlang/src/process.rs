@@ -1417,21 +1417,46 @@ fn bif_monitor_2(
 
     match resolved {
         Ok(target_erl) => {
-            // Gate on `is_alive` so an Exiting target observably matches
-            // the dead-target path (immediate DOWN with reason `noproc`),
-            // mirroring OTP's trap-and-sync semantics. `table.monitor`
-            // returns None for absent entries but accepts Exiting ones,
-            // which would leave a stale monitor record on a corpse and
-            // skip the DOWN delivery. See `ProcessTable::is_alive`.
-            if !table.is_alive(&target_erl)
+            // Remote-pid path: if target is on a different node, do not
+            // check the local process table -- the target is not registered
+            // there. Firing an immediate `noproc` DOWN for a live remote
+            // pid (because it is absent from the LOCAL table) breaks pg.erl's
+            // monitor-based remote-peer tracking: pg monitors the remote
+            // scope-process pid, and an immediate noproc DOWN causes pg to
+            // tear down the remote entry immediately after setting it up,
+            // creating an add/remove cycle that keeps the pg ETS table in a
+            // perpetual 1-pid (local-only) state and prevents cross-node
+            // PubSub broadcasts.
+            //
+            // OTP source: `erts_proc_sig_send_monitor` (`erl_proc_sig_queue.c`)
+            // -- for a remote pid it routes the monitor signal to the dist
+            // channel (`erts_dist_seq_send`), never through the local lookup
+            // path. The immediate `noproc` DOWN fires ONLY when the pid is
+            // provably local AND dead.
+            //
+            // v0.5 limitation: DREAM does not yet implement the dist monitor
+            // signal (`DEMONITOR_P` / `MONITOR_P_EXIT` dist ops); the monitor
+            // reference is returned but the DOWN never fires on remote-process
+            // death or connection drop. For pg.erl this is acceptable: pg's
+            // monitor is purely for cleanup on node failure, which is already
+            // handled by `nodedown`. A stale remote entry causes no harm at
+            // v0.5 scale; the cleanup gap is a known deferred item.
+            let is_remote = target_erl.node() != table.local_node();
+            if is_remote {
+                // Remote pid: return ref, no local monitor setup, no noproc.
+                // The monitor "exists" in name but never fires in this v0.5
+                // implementation. This is correct per the OTP spec: a monitor
+                // on a remote pid must NOT fire noproc unless the dist link
+                // confirms the process is absent.
+            } else if !table.is_alive(&target_erl)
                 || table
                     .monitor(&caller_erl, &target_erl, mref.clone())
                     .is_none()
             {
-                // Target is dead: deliver immediate DOWN with reason `noproc`.
-                // OTP: `erl_proc_sig_queue.c` -- when the target does not exist,
-                // `erts_proc_sig_send_monitor` detects dead pid and sends DOWN
-                // immediately.
+                // Local target is dead: deliver immediate DOWN with reason
+                // `noproc`. OTP: `erl_proc_sig_queue.c` -- when the target
+                // does not exist, `erts_proc_sig_send_monitor` detects dead
+                // pid and sends DOWN immediately.
                 deliver_immediate_down(caller, &mref, &target_erl, "noproc", table);
             } else {
                 // Push Signal::Monitor into the target's signal queue.
