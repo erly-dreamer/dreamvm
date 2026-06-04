@@ -51,25 +51,14 @@ due. Each item below is "do this and a whole class of bugs goes away"
 rather than "this specific bug needs fixing." Ranked by what unblocks
 the most other work first.
 
-- **Eliminate sync `Handle::block_on` from BIF bodies.** The
-  trap+resume substrate (`async_bif::arm` + scheduler drain) is
-  BEAM-correct: the parked process doesn't block other processes.
-  The parallel sync `block_on` pattern (`run_blocking_io` in
-  `dreamvm-bif-inet/src/tcp.rs`, the listen/close shims, the pg
-  scope `block_on`, `dreamvm-port`'s many call sites) is NOT
-  BEAM-correct: it blocks the scheduler thread for the duration
-  of the async call, freezing every other BEAM process. **Most
-  of these exist because the BIF uses tokio types for syscalls
-  that are actually synchronous** (close, peer_addr,
-  local_addr). The bif_listen shim already shows the cleanup
-  shape: `std::net::TcpListener::bind` + `from_std`. Doing the
-  same for close/peer_addr/local_addr lets us delete
-  `run_blocking_io` entirely. **For genuine async (recv, send,
-  accept, pg queries), use trap_io.** Single chunk of work per
-  BIF crate; total ~6-10 BIF crates. Highest priority because
-  Phase 6.3 specifically hit a deadlock class this would have
-  prevented, and because it removes the deepest tokio/scheduler
-  coexistence friction.
+- **Eliminate sync `Handle::block_on` from BIF bodies.** Chunks
+  1-4 LANDED across this session: dreamvm-bif-inet (d2a2d83),
+  dreamvm-bif-ssl (57a9bd7), dreamvm-port (270051a), per the
+  5-chunk plan in `block-on-elimination-survey.md`. Remaining:
+  dreamvm-bif-pg (chunk 5, substantial because `PgBifDispatch`
+  is struct-dispatch not the `BifFn` pointer table; needs
+  `Arc<PgScope>` threading + `Send + 'static` bound
+  verification). Promote when the pg chunk lands.
 
 - **Move trap state onto the `Process`; kill the global
   `async_bif::registry`.** Today the trap registry is a global
@@ -176,33 +165,6 @@ Each is a real architecture chunk -- not blocked, just substantial.
 Scope each before opening as a chunk; they need real per-crate
 scope-doc updates.
 
-- **nodedown delivery never fires for BIF-style subscribers.**
-  `DreamNode::deliver_nodedown_to_subscribers` (production cascade
-  path, called from the dist-link cleanup) iterates
-  `self.node_monitors: Vec<NodeMonitor>` -- but `self.node_monitors`
-  is ONLY populated by direct calls to `DreamNode::monitor_nodes`,
-  which today are exclusively from in-process integration tests
-  (`tls_mesh.rs`, `node::tests`). Real production processes that
-  call `:net_kernel.monitor_nodes(true)` route through
-  `process_flag(monitor_nodes, true)`, which increments
-  `Process.flags.monitor_nodes_count` (and now also
-  `monitor_nodes_with_info_count` per the v0.5 closure of #35) --
-  but never touches `self.node_monitors`. Net effect: production
-  subscribers get nodeup messages (via `drain_pending_nodeups`
-  which reads ProcessTable flags) but NEVER nodedown messages.
-  **Real BEAM-compat gap.** `:global` / `:global_group` / any
-  Phoenix-style code relying on nodedown delivery silently misses
-  it. **Fix:** unify the two tracking mechanisms. Either
-  populate `self.node_monitors` from the BIF (the BIF would need a
-  hook back to DreamNode) or rewrite
-  `deliver_nodedown_to_subscribers` to walk the ProcessTable like
-  `drain_pending_nodeups` does. The ProcessTable-walking shape is
-  cleaner because it inherits the same per-pid subscription model
-  used by nodeup. Pre-v0.5 G1a "crash handling" tests passed
-  because they assert EPMD-level visibility, not subscriber
-  delivery. Promote to active when any consumer needs nodedown
-  semantics (likely first thing v0.6 substrate work).
-
 - **`prim_tty.tty_create/1` undefined-function noise survives the
   `load_nif` stub.** The v0.5 `load_nif/2` stub (#33) closes the
   `on_load` gate, but the actual NIF-stub function bodies
@@ -216,37 +178,6 @@ scope-doc updates.
   backlog's original (b) -- wire the supervision tree to drop
   `prim_tty` / `standard_error` from the default child set when
   no user driver is configured.
-
-- **Supervisor receives unexpected DOWN messages during Phoenix
-  boot.** Observed in the Z4 cold-start trace
-  (`crates/dreamvm-acceptance/tests/perf.rs`):
-
-      [error] Supervisor received unexpected message: {:DOWN, ...}
-      [info] [logger: :got_unexpected_message, message: {:DOWN, ...}]
-
-  These are signals firing to processes that are no longer the
-  intended watcher -- possibly a monitor-cleanup-on-supervisor-
-  restart gap, possibly a missed nodedown-monitor wakeup, possibly
-  the same root cause as `Inspect.Reference` ArgumentError noise.
-  Diagnostic: trace `Signal::Down` at push time; cross-reference
-  the receiver pid against its registered name + status. Real
-  bug, but the supervisor restart logic absorbs it -- noise, not a
-  blocker. Promote when investigating any signal-delivery
-  divergence post-v0.5.
-
-- **Match-spec `eval_expr` returns bare `Term`; arithmetic + BIF
-  guards need `Option<Term>`.** v0.5's #39 close shipped the
-  type-test + boolean short-circuit surface (`andalso`, `orelse`,
-  `xor` + `is_reference` / `is_port` / `is_function` / `is_map` /
-  `is_boolean`) but explicitly skipped arithmetic
-  (`+`, `-`, `*`, `div`, `rem`) + bitwise + BIF guards
-  (`size`, `length`, `tuple_size`, `byte_size`, `bit_size`,
-  `map_size`, `hd`, `tl`, `node`, `self`, `abs`, `float`,
-  `round`, `trunc`) because those can fail (badarg) and `eval_expr`
-  needs to propagate that as guard-fail. **Fix:** `eval_expr ->
-  Option<Term>` + `eval_guard`'s comparison arms short-circuit on
-  `None`. Adds the missing surface incrementally per OTP's
-  `erl_db_util.c::dmc_guard_bif`.
 
 - **`apply_fun` cannot park on closure-side receive.** HO BIFs
   (`lists:foldl/foldr/map/foreach/...`, `maps:fold/map/filter/...`,
@@ -332,23 +263,6 @@ scope-doc updates.
   primitives land (v0.6+ per `~/projects/dreamvm-docs/multi-
   tenant-security/`).
 
-- **Match-spec guard surface is partial.** `compile_guard`
-  supports `==` / `=:=` / `/=` / `=/=` / `<` / `>` / `=<` /
-  `>=` / `is_integer` / `is_atom` / `is_float` / `is_list` /
-  `is_tuple` / `is_binary` / `is_pid` / `is_number` / `not` /
-  `and` / `or`. Missing common operators a real `.beam`
-  consumer would emit: `andalso` / `orelse` (short-circuit
-  boolean), `is_reference` / `is_port` / `is_function` /
-  `is_map` / `is_boolean`, arithmetic (`+` / `-` / `*` / `div`
-  / `rem`), bitwise (`band` / `bor` / `bxor` / `bnot` / `bsl`
-  / `bsr`), BIF guards (`size` / `length` / `tuple_size` /
-  `byte_size` / `bit_size` / `hd` / `tl` / `node` / `self`),
-  `xor`. The `{const, V}` expr arm landed in `340b001` to
-  unblock Phoenix.Tracker.State guards; the broader surface
-  gap remains. **Fix:** sweep `erl_db_util.c::dmc_guard` for
-  the full opcode set; bring across the arithmetic + bitwise +
-  BIF arms incrementally. Promote when any next dep / fixture
-  raises `BadArg` on ets:select/select_delete/match.
 
 
 ## Performance gaps (wait for profile / Z4 budget miss)
