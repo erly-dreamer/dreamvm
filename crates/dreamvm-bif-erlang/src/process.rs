@@ -1186,18 +1186,27 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     if !table.is_alive(&target_erl) {
         let noproc_reason = cached_atom!("noproc");
         let target_pid = Pid::new(target_erl.clone());
-        // DREAMVM_TRACE_EXIT_TO covers the synthesised noproc exit that
-        // link/1 delivers to the *caller* when the target is dead. The
-        // signal recipient is the caller (the linking process), not the
-        // dead target -- so match on the caller's registered name.
-        if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+        // Exit-to trace: covers the synthesised noproc exit that link/1
+        // delivers to the *caller* when the target is dead. The signal
+        // recipient is the caller (the linking process), not the dead
+        // target -- so match on the caller's registered name. Enable with:
+        //   DREAM_LOG=dreamvm_bif_erlang::exit_to=trace \
+        //   DREAMVM_TRACE_EXIT_TO=<registered-name>
+        if tracing::enabled!(target: "dreamvm_bif_erlang::exit_to", tracing::Level::TRACE)
+            && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
+        {
             let to_label = table
                 .registered_name(&caller_erl)
                 .map(|atom| atom.as_str().to_string());
             if to_label.as_deref() == Some(target_name.as_str()) {
-                eprintln!(
-                    "dreamvm-exit-to from={:?} to={:?}:{} reason=Abnormal(noproc) via=link/1-dead-target",
-                    target_erl, caller_erl, target_name,
+                tracing::trace!(
+                    target: "dreamvm_bif_erlang::exit_to",
+                    from = ?target_erl,
+                    to = ?caller_erl,
+                    to_name = %target_name,
+                    reason = "Abnormal(noproc)",
+                    via = "link/1-dead-target",
+                    "exit_to",
                 );
             }
         }
@@ -1327,13 +1336,17 @@ pub fn do_exit_2(
     // self-exit case here.
     let normal_kills = caller.inner() == target;
 
-    // DREAMVM_TRACE_EXIT_TO matches the registered name of the *target*
-    // process and emits a line whenever an exit signal lands on it. The
-    // link-propagation site in `ProcessTable::exit_process` has its own
-    // copy of this trace (it walks links rather than a single target);
-    // this site is the `exit/2` BIF leg. Together they cover the two
-    // ways a process gets a non-self exit signal in v0.5.
-    if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+    // Exit-to trace: matches the registered name of the *target* process
+    // and emits an event whenever an exit signal lands on it. The link-
+    // propagation site in `ProcessTable::exit_process` has its own copy
+    // of this trace (it walks links rather than a single target); this
+    // site is the `exit/2` BIF leg. Together they cover the two ways a
+    // process gets a non-self exit signal in v0.5. Enable with:
+    //   DREAM_LOG=dreamvm_bif_erlang::exit_to=trace \
+    //   DREAMVM_TRACE_EXIT_TO=<registered-name>
+    if tracing::enabled!(target: "dreamvm_bif_erlang::exit_to", tracing::Level::TRACE)
+        && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
+    {
         let to_label = table
             .registered_name(target)
             .map(|atom| atom.as_str().to_string());
@@ -1342,9 +1355,14 @@ pub fn do_exit_2(
                 .registered_name(caller.inner())
                 .map(|atom| format!("{:?}:{}", caller.inner(), atom.as_str()))
                 .unwrap_or_else(|| format!("{:?}", caller.inner()));
-            eprintln!(
-                "dreamvm-exit-to from={from_label} to={:?}:{} reason={exit_reason:?} via=exit/2",
-                target, target_name,
+            tracing::trace!(
+                target: "dreamvm_bif_erlang::exit_to",
+                from = %from_label,
+                to = ?target,
+                to_name = %target_name,
+                reason = ?exit_reason,
+                via = "exit/2",
+                "exit_to",
             );
         }
     }

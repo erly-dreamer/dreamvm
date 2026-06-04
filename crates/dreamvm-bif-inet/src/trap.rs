@@ -64,12 +64,12 @@ where
             handle.spawn(async move {
                 let result = fut.await;
                 let send_result = tx.send(result);
-                if async_bif::trap_trace_enabled() {
-                    eprintln!(
-                        "dreamvm-trap-future owner={owner_for_trace:?} send_ok={}",
-                        send_result.is_ok()
-                    );
-                }
+                tracing::trace!(
+                    target: "dreamvm_resources::trap",
+                    owner = ?owner_for_trace,
+                    send_ok = send_result.is_ok(),
+                    "trap_future_send",
+                );
             });
             async_bif::arm(owner, rx);
             async_bif::set_pending_trap();

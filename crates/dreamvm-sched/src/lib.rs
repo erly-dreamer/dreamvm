@@ -1333,8 +1333,8 @@ impl Scheduler {
                 // path's class + reason + first stack frame -- the diagnostic
                 // info a dispatch-only trace loses. Enable with
                 // `DREAMVM_TRACE_EXCEPTIONS=1` (sibling to
-                // `DREAMVM_TRACE_TRAPS`; dispatch tracing moved to
-                // `DREAM_LOG=dreamvm_interp=trace` in chunk 1 of task #73).
+                // `DREAM_LOG=dreamvm_interp=trace` (chunk 1 of task #73) /
+                // `DREAM_LOG=dreamvm_sched::trap_resume=trace` (chunk 3)).
                 // Reads the env var on every call (cold path; once per
                 // uncaught exception), so the gate is observable mid-process
                 // without a restart -- this site is rare enough that the var
@@ -1648,20 +1648,27 @@ impl Scheduler {
             self.atom_table.intern("shutdown").expect("atom table cap"),
         ));
         for (_app, master) in masters {
-            // DREAMVM_TRACE_EXIT_TO: node teardown delivers `shutdown` to each
+            // Exit-to trace: node teardown delivers `shutdown` to each
             // remaining application master. Match on the master's registered
-            // name so the delivery is observable.
-            if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+            // name so the delivery is observable. Enable with:
+            //   DREAM_LOG=dreamvm_sched::exit_to=trace \
+            //   DREAMVM_TRACE_EXIT_TO=<registered-name>
+            if tracing::enabled!(target: "dreamvm_sched::exit_to", tracing::Level::TRACE)
+                && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
+            {
                 let to_label = self
                     .table
                     .registered_name(&master)
                     .map(|atom| atom.as_str().to_string());
                 if to_label.as_deref() == Some(target_name.as_str()) {
-                    eprintln!(
-                        "dreamvm-exit-to from={:?} to={:?}:{} reason=Abnormal(shutdown) via=node-teardown",
-                        from.inner(),
-                        master,
-                        target_name,
+                    tracing::trace!(
+                        target: "dreamvm_sched::exit_to",
+                        from = ?from.inner(),
+                        to = ?master,
+                        to_name = %target_name,
+                        reason = "Abnormal(shutdown)",
+                        via = "node-teardown",
+                        "exit_to",
                     );
                 }
             }
@@ -1996,7 +2003,6 @@ impl Scheduler {
                     .unwrap_or(false)
             });
         }
-        let trace = async_bif::trap_trace_enabled();
         for completed in async_bif::drain() {
             let pid: ErlPid = completed.owner.into_inner();
 
@@ -2012,10 +2018,13 @@ impl Scheduler {
             let observed_status = self.table.get(&pid).map(|p| p.status.clone());
             let is_trap_parked = matches!(observed_status, Some(ProcessStatus::TrapWaiting));
             if !is_trap_parked {
-                if trace {
+                if tracing::enabled!(target: "dreamvm_sched::trap_resume", tracing::Level::TRACE) {
                     let label = self.fmt_pid(&pid);
-                    eprintln!(
-                        "dreamvm-trap-resume pid={label} -> drop (status={observed_status:?})"
+                    tracing::trace!(
+                        target: "dreamvm_sched::trap_resume",
+                        pid = %label,
+                        status = ?observed_status,
+                        "trap_resume_drop_status",
                     );
                 }
                 // Exited / killed mid-trap: drop the result (matches OTP -- a
@@ -2024,10 +2033,12 @@ impl Scheduler {
             }
 
             if self.pool.get_task_mut(&pid).is_none() {
-                if trace {
-                    eprintln!(
-                        "dreamvm-trap-resume pid={} -> drop (no task)",
-                        self.fmt_pid(&pid)
+                if tracing::enabled!(target: "dreamvm_sched::trap_resume", tracing::Level::TRACE) {
+                    let label = self.fmt_pid(&pid);
+                    tracing::trace!(
+                        target: "dreamvm_sched::trap_resume",
+                        pid = %label,
+                        "trap_resume_drop_no_task",
                     );
                 }
                 // No task: the process exited between parking and resume.
@@ -2039,8 +2050,13 @@ impl Scheduler {
                 proc.status = ProcessStatus::Runnable;
             }
             self.sync_task_priority(&pid);
-            if trace {
-                eprintln!("dreamvm-trap-resume pid={} -> wake", self.fmt_pid(&pid));
+            if tracing::enabled!(target: "dreamvm_sched::trap_resume", tracing::Level::TRACE) {
+                let label = self.fmt_pid(&pid);
+                tracing::trace!(
+                    target: "dreamvm_sched::trap_resume",
+                    pid = %label,
+                    "trap_resume_wake",
+                );
             }
             self.pool.wake(pid.clone());
         }

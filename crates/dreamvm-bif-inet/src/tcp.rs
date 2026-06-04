@@ -814,17 +814,20 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
         });
 
     if let Some((cell, owner, local_addr)) = listener_info {
-        // DREAMVM_TRACE_LISTENER_CLOSE: emit a pid-keyed line so the
-        // corresponding `dreamvm-trap-drain owner=... -> DISCONNECTED` event
-        // (which fires when the parked acceptor's tx sender dies) can be
-        // back-traced to the close that caused it. `owner` is the listener's
-        // recorded owner pid (set at listen/2 time).
-        if std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some() {
-            eprintln!(
-                "dreamvm-trap-listener-close pid={owner:?} port={} kind=tcp",
-                local_addr.port()
-            );
-        }
+        // Listener-close trace: emit a pid-keyed event so the corresponding
+        // `dreamvm-trap-drain owner=... -> DISCONNECTED` event (which fires
+        // when the parked acceptor's tx sender dies) can be back-traced to
+        // the close that caused it. `owner` is the listener's recorded owner
+        // pid (set at listen/2 time). Enable with:
+        //   DREAM_LOG=dreamvm_bif_inet::listener_close=trace
+        tracing::trace!(
+            target: "dreamvm_bif_inet::listener_close",
+            pid = ?owner,
+            port = local_addr.port(),
+            kind = "tcp",
+            site = "bif_close",
+            "listener_close",
+        );
         listener_close(&cell);
         listener_table()
             .lock()
@@ -937,14 +940,15 @@ pub fn close_owned_sockets_for_owner(
         })
         .collect();
 
-    let trace_listener_close = std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some();
     for (key, cell, local_addr) in listener_victims {
-        if trace_listener_close {
-            eprintln!(
-                "dreamvm-trap-listener-close pid={owner:?} port={} kind=tcp",
-                local_addr.port()
-            );
-        }
+        tracing::trace!(
+            target: "dreamvm_bif_inet::listener_close",
+            pid = ?owner,
+            port = local_addr.port(),
+            kind = "tcp",
+            site = "owner_eol",
+            "listener_close",
+        );
         listener_close(&cell);
         listener_table()
             .lock()

@@ -1036,15 +1036,18 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
         });
 
     if let Some((cell, owner, local_addr)) = listener_info {
-        // DREAMVM_TRACE_LISTENER_CLOSE: see matching comment in
+        // Listener-close trace: see matching comment in
         // `dreamvm-bif-inet::tcp::bif_close_1_inner`. Same semantics;
-        // `owner` is the TLS listener's recorded owner pid.
-        if std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some() {
-            eprintln!(
-                "dreamvm-trap-listener-close pid={owner:?} port={} kind=tls",
-                local_addr.port()
-            );
-        }
+        // `owner` is the TLS listener's recorded owner pid. Enable with:
+        //   DREAM_LOG=dreamvm_bif_ssl::listener_close=trace
+        tracing::trace!(
+            target: "dreamvm_bif_ssl::listener_close",
+            pid = ?owner,
+            port = local_addr.port(),
+            kind = "tls",
+            site = "bif_close",
+            "listener_close",
+        );
         // Sync: takes the Option<Arc<TcpListener>> out of the cell.
         tls_listener_close(&cell);
         tls_listener_table()
@@ -1158,14 +1161,15 @@ pub fn close_owned_sockets_for_owner(
             })
             .collect();
 
-    let trace_listener_close = std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some();
     for (key, cell, local_addr) in listener_victims {
-        if trace_listener_close {
-            eprintln!(
-                "dreamvm-trap-listener-close pid={owner:?} port={} kind=tls",
-                local_addr.port()
-            );
-        }
+        tracing::trace!(
+            target: "dreamvm_bif_ssl::listener_close",
+            pid = ?owner,
+            port = local_addr.port(),
+            kind = "tls",
+            site = "owner_eol",
+            "listener_close",
+        );
         tls_listener_close(&cell);
         tls_listener_table()
             .lock()

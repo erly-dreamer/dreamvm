@@ -823,6 +823,7 @@ dependencies = [
  "regex",
  "serde",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]
@@ -853,6 +854,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -954,6 +956,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]
@@ -1078,6 +1081,7 @@ dependencies = [
  "rustls-pemfile",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1321,6 +1325,7 @@ dependencies = [
  "erly-symbols",
  "serde",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]
@@ -1329,6 +1334,7 @@ version = "0.4.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
+ "tracing",
 ]
 
 [[package]]
@@ -1378,6 +1384,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]

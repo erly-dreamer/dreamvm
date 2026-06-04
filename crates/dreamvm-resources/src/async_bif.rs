@@ -175,29 +175,13 @@ pub fn current_pid() -> Option<Pid> {
 /// replacement indicates a stale entry from a prior, abandoned trap and dropping
 /// it is the safe choice).
 pub fn arm(owner: Pid, rx: Receiver<TrapResult>) {
-    if trap_trace_enabled() {
-        eprintln!("dreamvm-trap-arm owner={owner:?}");
-    }
+    tracing::trace!(
+        target: "dreamvm_resources::trap",
+        owner = ?owner,
+        "trap_arm",
+    );
     let mut reg = registry().lock().expect("async-bif registry poisoned");
     reg.pending.insert(owner, PendingTrap { rx });
-}
-
-/// Env-gated trap-substrate instrumentation toggle.
-///
-/// Returns `true` when `DREAMVM_TRACE_TRAPS=1` is set in the
-/// process environment. Tracing emits per-arm and per-drain
-/// diagnostic lines on stderr so an iter loop can see whether a
-/// trap-parked process is alive, completed, or stuck. Off by
-/// default; zero-cost when off.
-///
-/// Sibling to `dreamvm-interp::dispatch_trace::trace_enabled`
-/// (`DREAMVM_TRACE_DISPATCH`). Distinct env var so trap
-/// telemetry can be tuned independently of the per-call dispatch
-/// stream, which is far higher-volume.
-pub fn trap_trace_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("DREAMVM_TRACE_TRAPS").is_ok())
 }
 
 /// Drain every trap whose driver task has completed, returning the resumable
@@ -212,21 +196,26 @@ pub fn trap_trace_enabled() -> bool {
 pub fn drain() -> Vec<CompletedTrap> {
     use std::sync::mpsc::TryRecvError;
 
-    let trace = trap_trace_enabled();
     let mut out = Vec::new();
     let mut reg = registry().lock().expect("async-bif registry poisoned");
     let mut done: Vec<Pid> = Vec::new();
 
-    if trace && !reg.pending.is_empty() {
-        eprintln!("dreamvm-trap-drain pending={}", reg.pending.len());
+    if !reg.pending.is_empty() {
+        tracing::trace!(
+            target: "dreamvm_resources::trap",
+            pending = reg.pending.len(),
+            "trap_drain_pending",
+        );
     }
 
     for (owner, trap) in reg.pending.iter() {
         match trap.rx.try_recv() {
             Ok(result) => {
-                if trace {
-                    eprintln!("dreamvm-trap-drain owner={owner:?} -> ok");
-                }
+                tracing::trace!(
+                    target: "dreamvm_resources::trap",
+                    owner = ?owner,
+                    "trap_drain_ok",
+                );
                 out.push(CompletedTrap {
                     owner: owner.clone(),
                     result,
@@ -237,11 +226,11 @@ pub fn drain() -> Vec<CompletedTrap> {
                 // Driver task still running; leave the process parked.
             }
             Err(TryRecvError::Disconnected) => {
-                if trace {
-                    eprintln!(
-                        "dreamvm-trap-drain owner={owner:?} -> DISCONNECTED (driver task dropped sender)"
-                    );
-                }
+                tracing::trace!(
+                    target: "dreamvm_resources::trap",
+                    owner = ?owner,
+                    "trap_drain_disconnected",
+                );
                 // Driver task dropped its sender without producing a result (it
                 // panicked or was cancelled). Resume the process with
                 // `{error, closed}` rather than leak a permanently-parked
@@ -296,20 +285,29 @@ pub fn retain<F>(mut keep: F)
 where
     F: FnMut(&Pid) -> bool,
 {
-    let trace = trap_trace_enabled();
     let mut reg = registry().lock().expect("async-bif registry poisoned");
-    if trace {
+    // Emit a per-drop trace when the target level is active; skip the before/
+    // after bookkeeping entirely otherwise (cheaper than the old trace flag).
+    if tracing::enabled!(target: "dreamvm_resources::trap", tracing::Level::TRACE) {
         let before = reg.pending.len();
         reg.pending.retain(|owner, _| {
             let k = keep(owner);
             if !k {
-                eprintln!("dreamvm-trap-retain DROP owner={owner:?}");
+                tracing::trace!(
+                    target: "dreamvm_resources::trap",
+                    owner = ?owner,
+                    "trap_retain_drop",
+                );
             }
             k
         });
-        let after = reg.pending.len();
-        if before != after {
-            eprintln!("dreamvm-trap-retain dropped={}", before - after);
+        let dropped = before - reg.pending.len();
+        if dropped > 0 {
+            tracing::trace!(
+                target: "dreamvm_resources::trap",
+                dropped,
+                "trap_retain_summary",
+            );
         }
     } else {
         reg.pending.retain(|owner, _| keep(owner));

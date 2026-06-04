@@ -47,6 +47,7 @@ dreamvm-etf = { path = "../dreamvm-etf" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

@@ -499,8 +499,8 @@ impl ProcessTable {
     /// The atom name a pid is registered under, if any.
     ///
     /// Returns `None` for unregistered pids. Used by diagnostic traces
-    /// (`DREAMVM_TRACE_EXIT_TO`) that want to surface a human-readable
-    /// label for a target process.
+    /// (the `exit_to` family at `DREAM_LOG=dreamvm_*::exit_to=trace`)
+    /// that want to surface a human-readable label for a target process.
     pub fn registered_name(&self, pid: &ErlPid) -> Option<erly_symbols::Atom> {
         self.id_to_name
             .get(&RegName::Pid(pid.clone()))
@@ -1113,34 +1113,48 @@ impl ProcessTable {
         // recipients.)
         // Lift name lookup BEFORE the loop: the borrow of `self.id_to_name`
         // would clash with the per-link `processes.get_mut` in the loop body.
-        let exit_signal_trace_target = std::env::var("DREAMVM_TRACE_EXIT_TO").ok();
-        let trace_match: Option<Vec<ErlPid>> = exit_signal_trace_target.as_deref().map(|target| {
-            links
+        // Exit-to trace: link-propagation leg of `exit_process`. Walks the
+        // exiting process's links and emits an event per link whose
+        // registered name matches `DREAMVM_TRACE_EXIT_TO`. Gated on
+        // `tracing::enabled!` so the name lookups + Vec build compile away
+        // when no subscriber is active at TRACE. Enable with:
+        //   DREAM_LOG=dreamvm_process::exit_to=trace \
+        //   DREAMVM_TRACE_EXIT_TO=<registered-name>
+        if tracing::enabled!(target: "dreamvm_process::exit_to", tracing::Level::TRACE)
+            && let Ok(target) = std::env::var("DREAMVM_TRACE_EXIT_TO")
+        {
+            let matches: Vec<ErlPid> = links
                 .iter()
                 .filter(|link_pid| {
                     self.id_to_name
                         .get(&RegName::Pid((*link_pid).clone()))
-                        .map(|n| n.atom().as_str() == target)
+                        .map(|n| n.atom().as_str() == target.as_str())
                         .unwrap_or(false)
                 })
                 .cloned()
-                .collect()
-        });
-        if let Some(matches) = &trace_match {
-            let from_label = self
-                .id_to_name
-                .get(&RegName::Pid(pid.clone()))
-                .map(|n| format!("{pid:?}:{}", n.atom().as_str()))
-                .unwrap_or_else(|| format!("{pid:?}"));
-            for link_pid in matches {
-                let to_label = self
+                .collect();
+            if !matches.is_empty() {
+                let from_label = self
                     .id_to_name
-                    .get(&RegName::Pid(link_pid.clone()))
-                    .map(|n| format!("{link_pid:?}:{}", n.atom().as_str()))
-                    .unwrap_or_else(|| format!("{link_pid:?}"));
-                eprintln!(
-                    "dreamvm-exit-to from={from_label} to={to_label} reason={reason:?} is_normal={is_normal}"
-                );
+                    .get(&RegName::Pid(pid.clone()))
+                    .map(|n| format!("{pid:?}:{}", n.atom().as_str()))
+                    .unwrap_or_else(|| format!("{pid:?}"));
+                for link_pid in &matches {
+                    let to_label = self
+                        .id_to_name
+                        .get(&RegName::Pid(link_pid.clone()))
+                        .map(|n| format!("{link_pid:?}:{}", n.atom().as_str()))
+                        .unwrap_or_else(|| format!("{link_pid:?}"));
+                    tracing::trace!(
+                        target: "dreamvm_process::exit_to",
+                        from = %from_label,
+                        to = %to_label,
+                        reason = ?reason,
+                        is_normal,
+                        via = "link-prop",
+                        "exit_to",
+                    );
+                }
             }
         }
         for link_pid in &links {

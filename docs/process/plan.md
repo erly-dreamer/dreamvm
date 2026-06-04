@@ -176,13 +176,17 @@ multiple sessions:
   `dreamvm-cli --help` reference doc.  Source: `backlog.md`
   *Post-v0.5 doc gaps from G2 personas*.
 
-The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
-`DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name` (covers
-`exit/2` BIF leg + dist-inbound + link-to-dead),
+The trap-substrate diagnostics (`DREAM_LOG=dreamvm_resources::trap=trace`
+for arm/drain/retain/future-send; `dreamvm_bif_ssl::tls_accept=trace`
+for TLS handshake; `dreamvm_sched::trap_resume=trace` for wake/drop;
+`dreamvm_bif_inet::listener_close` + `dreamvm_bif_ssl::listener_close`
+for listener teardown; `dreamvm_bif_erlang::exit_to`,
+`dreamvm_distribution::exit_to`, `dreamvm_process::exit_to`,
+`dreamvm_sched::exit_to` for `exit/2` BIF leg + dist-inbound + link-
+to-dead + node-teardown; `DREAMVM_TRACE_EXCEPTIONS`,
 `DREAMVM_TRACE_IOLIST_BADARG`, `DREAMVM_TRACE_SEND`,
 `DREAMVM_TRACE_DIST_SEND`, `DREAMVM_TRACE_NODEUP`,
-`dreamvm-tls-accept`, `dreamvm-trap-drain ... -> DISCONNECTED`,
-`dreamvm-trap-resume pid=... -> wake|drop`) + the single-daemon
+`dreamvm-trap-drain ... -> DISCONNECTED`) + the single-daemon
 no-dist variant + `cleanup_owned_ets_tables` are durable infra;
 they stay on `main` to keep the next iter cheap.
 

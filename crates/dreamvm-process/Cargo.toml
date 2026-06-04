@@ -18,6 +18,7 @@ dreamvm-timer = { path = "../dreamvm-timer" }
 # `erlang:function_exported/3` queries via &mut ProcessTable.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 erly-symbols = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 serde = { workspace = true }

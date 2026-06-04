@@ -167,8 +167,6 @@ pub async fn tls_listener_accept(
     cell: &TlsListenerCell,
     acceptor: &TlsAcceptor,
 ) -> Result<(TlsStream<tokio::net::TcpStream>, SocketAddr), std::io::Error> {
-    let trace = std::env::var("DREAMVM_TRACE_TRAPS").is_ok();
-
     // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
     let listener_arc: Option<Arc<TcpListener>> =
         cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -184,22 +182,27 @@ pub async fn tls_listener_accept(
 
     // Await the TCP accept outside the lock.
     let (tcp_stream, peer_addr) = listener.accept().await?;
-    if trace {
-        eprintln!("dreamvm-tls-accept tcp ok peer={peer_addr}");
-    }
+    tracing::trace!(
+        target: "dreamvm_bif_ssl::tls_accept",
+        peer = %peer_addr,
+        "tls_accept_tcp_ok",
+    );
 
     // Drive the TLS handshake outside the listener lock.
     let tls_result = acceptor.accept(tcp_stream).await;
-    if trace {
-        match &tls_result {
-            Ok(_) => eprintln!("dreamvm-tls-accept tls ok peer={peer_addr}"),
-            Err(e) => {
-                eprintln!(
-                    "dreamvm-tls-accept tls err peer={peer_addr} kind={:?} {e}",
-                    e.kind()
-                )
-            }
-        }
+    match &tls_result {
+        Ok(_) => tracing::trace!(
+            target: "dreamvm_bif_ssl::tls_accept",
+            peer = %peer_addr,
+            "tls_accept_tls_ok",
+        ),
+        Err(e) => tracing::trace!(
+            target: "dreamvm_bif_ssl::tls_accept",
+            peer = %peer_addr,
+            kind = ?e.kind(),
+            error = %e,
+            "tls_accept_tls_err",
+        ),
     }
     let tls_stream = tls_result?;
     Ok((tls_stream, peer_addr))

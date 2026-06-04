@@ -631,8 +631,16 @@ pub(crate) fn apply_events_to_table(
                 reason: reason_term,
                 link_exit,
             } => {
-                // `registered_name` takes `&erly_symbols::Pid`.
-                if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+                // Exit-to trace: dist-inbound leg, fires before the signal
+                // is pushed onto the local target. `registered_name` takes
+                // `&erly_symbols::Pid`. Enable with:
+                //   DREAM_LOG=dreamvm_distribution::exit_to=trace \
+                //   DREAMVM_TRACE_EXIT_TO=<registered-name>
+                if tracing::enabled!(
+                    target: "dreamvm_distribution::exit_to",
+                    tracing::Level::TRACE
+                ) && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
+                {
                     let to_label = table
                         .registered_name(to.inner())
                         .map(|atom| atom.as_str().to_string());
@@ -642,9 +650,15 @@ pub(crate) fn apply_events_to_table(
                         } else {
                             "dist-exit/2"
                         };
-                        eprintln!(
-                            "dreamvm-exit-to from={from:?} to={to:?}:{target_name} \
-                             reason={reason_term:?} link_exit={link_exit} via={via}",
+                        tracing::trace!(
+                            target: "dreamvm_distribution::exit_to",
+                            from = ?from,
+                            to = ?to,
+                            to_name = %target_name,
+                            reason = ?reason_term,
+                            link_exit,
+                            via,
+                            "exit_to",
                         );
                     }
                 }
@@ -1365,13 +1379,17 @@ fn push_exit_signal(
     reason: ExitReason,
     link_exit: bool,
 ) -> RouteOutcome {
-    // DREAMVM_TRACE_EXIT_TO matches the registered name of the local
-    // target receiving a cross-node exit signal (DOP_EXIT / DOP_EXIT2 /
-    // their PAYLOAD variants). Lookup uses the stripped creation key
-    // because the table is indexed without creation; the trace fires
-    // before push_signal_to performs the same lookup, so a match here
-    // proves the inbound signal will reach the table.
-    if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+    // Exit-to trace: matches the registered name of the local target
+    // receiving a cross-node exit signal (DOP_EXIT / DOP_EXIT2 / their
+    // PAYLOAD variants). Lookup uses the stripped creation key because
+    // the table is indexed without creation; the trace fires before
+    // push_signal_to performs the same lookup, so a match here proves
+    // the inbound signal will reach the table. Enable with:
+    //   DREAM_LOG=dreamvm_distribution::exit_to=trace \
+    //   DREAMVM_TRACE_EXIT_TO=<registered-name>
+    if tracing::enabled!(target: "dreamvm_distribution::exit_to", tracing::Level::TRACE)
+        && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
+    {
         let key = strip_creation(to.clone());
         let to_label = table
             .registered_name(&key)
@@ -1382,8 +1400,15 @@ fn push_exit_signal(
             } else {
                 "dist-exit/2"
             };
-            eprintln!(
-                "dreamvm-exit-to from={from:?} to={key:?}:{target_name} reason={reason:?} link_exit={link_exit} via={via}",
+            tracing::trace!(
+                target: "dreamvm_distribution::exit_to",
+                from = ?from,
+                to = ?key,
+                to_name = %target_name,
+                reason = ?reason,
+                link_exit,
+                via,
+                "exit_to",
             );
         }
     }
