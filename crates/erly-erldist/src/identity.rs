@@ -90,7 +90,7 @@ impl HandshakeIdentity {
 /// via [`NodeName::parse`] (validated as a syntactically correct node
 /// name); `creation` is read verbatim from the wire (ADR 0012 accepts
 /// creation=0).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerInfo {
     /// The full node name of the remote peer.
     pub name: NodeName,
