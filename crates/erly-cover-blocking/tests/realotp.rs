@@ -4,8 +4,9 @@
 //!   cargo test -p erly-cover-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
-//! toolchain, OTP 27+). Self-skip gracefully via the `if !epmd_available()`
-//! guard and `OtpFixture::start` returning `None` when either binary is absent.
+//! toolchain). Self-skip gracefully: `OtpFixture::start` returns `None`
+//! when either binary is absent or when `code:coverage_support/0` reports
+//! no BEAMASM support (native-path tests).
 //!
 //! # Design
 //!
@@ -40,26 +41,13 @@ use erly_erldist_blocking::DistConnection;
 use erly_etf::Term;
 use erly_otp_harness::{
     OtpFixture, OtpNodeSpec, elixir_command, elixir_ebin_path, elixirc_available, epmd_available,
-    erl_available, expected_otp_major, otp_command, selected_elixir_version, selected_otp_version,
-    try_with_retry,
+    erl_available, otp_command, selected_elixir_version, try_with_retry,
 };
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
 fn a(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
-fn selected_otp_major() -> u32 {
-    selected_otp_version()
-        .as_deref()
-        .and_then(|version| version.split('.').next())
-        .and_then(|major| major.parse::<u32>().ok())
-        .unwrap_or_else(expected_otp_major)
-}
-
-fn native_coverage_available() -> bool {
-    selected_otp_major() >= 27
 }
 
 fn elixir_matrix_required() -> bool {
@@ -131,6 +119,7 @@ fn start_cover_node(name: &str, tmpdir: &str) -> Option<OtpFixture> {
     );
     OtpFixture::start(
         &OtpNodeSpec::new(name)
+            .with_coverage_support()
             .eval(eval)
             .readiness_timeout(Duration::from_secs(15)),
     )
@@ -219,12 +208,6 @@ fn drive_covworker(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result<(
 /// exclusive `&mut` to `sess_rpc`/`sess_conn`; reload and drive use `aux_*`.
 #[test]
 fn native_function_mode_begin_snapshot_reset_end() {
-    if !native_coverage_available() {
-        return;
-    }
-    if !epmd_available() || !erl_available() {
-        return;
-    }
     let tmpdir = "/tmp/erly_cov_fn1";
     if prepare_covworker(tmpdir).is_err() {
         return; // Skip if erlc is not available.
@@ -323,12 +306,6 @@ fn native_function_mode_begin_snapshot_reset_end() {
 /// snapshot: go/0 has call_count == Some(3).
 #[test]
 fn native_function_counters_mode_snapshot_has_call_counts() {
-    if !native_coverage_available() {
-        return;
-    }
-    if !epmd_available() || !erl_available() {
-        return;
-    }
     let tmpdir = "/tmp/erly_cov_fc1";
     if prepare_covworker(tmpdir).is_err() {
         return;
@@ -401,12 +378,6 @@ fn native_function_counters_mode_snapshot_has_call_counts() {
 /// drive 3 -> snapshot has line hits for covworker.
 #[test]
 fn native_line_mode_snapshot_has_line_hits() {
-    if !native_coverage_available() {
-        return;
-    }
-    if !epmd_available() || !erl_available() {
-        return;
-    }
     let tmpdir = "/tmp/erly_cov_line1";
     if prepare_covworker(tmpdir).is_err() {
         return;
@@ -476,12 +447,6 @@ fn native_line_mode_snapshot_has_line_hits() {
 /// drive 3 -> snapshot: at least one LineCoverage has call_count > 0.
 #[test]
 fn native_line_counters_mode_snapshot_has_call_counts() {
-    if !native_coverage_available() {
-        return;
-    }
-    if !epmd_available() || !erl_available() {
-        return;
-    }
     let tmpdir = "/tmp/erly_cov_lc1";
     if prepare_covworker(tmpdir).is_err() {
         return;
