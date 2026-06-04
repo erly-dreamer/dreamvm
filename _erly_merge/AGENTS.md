@@ -501,6 +501,20 @@ expensive mistakes.
   local copy because the buildout template's `error.rs` is
   read selectively; check `erly-supervisor` for the canonical
   idiom before shipping a sibling.
+- **Forgetting to re-export `TermDescription` in a phase-9.5
+  CLIENT crate's `error.rs`.** Distinct from the previous pitfall
+  (which is about codec crates): a *client* crate (`-blocking` or
+  `-tokio`) that carries `UnexpectedReply { term: TermDescription }`
+  (or any error variant where `TermDescription` appears as a public
+  field) must `pub use erly_etf::TermDescription;` at the crate
+  root so consumers pattern-matching the variant can name the type
+  without adding `erly-etf` as a direct dep. The
+  erly-anchor-tokio fresh-eyes review (2026-06) caught the gap;
+  a workspace-wide sweep then found 13 sibling crates with the
+  same hole (6 tokio, 7 blocking). Pattern: when widening a
+  variant to carry `TermDescription`, the same commit adds the
+  `pub use` re-export. Check `erly-supervisor-blocking` /
+  `erly-supervisor-tokio` for the canonical idiom.
 - **Hand-rolling `expect_*` / `decode_string` helpers in a new
   phase-9.5 BIF-codec crate.** The canonical set lives in
   `erly-etf`: `expect_atom`, `expect_bool`, `expect_nonneg_integer`,
