@@ -508,3 +508,129 @@ fn session_integrity_is_accessible_after_strict_open() {
         "single-node-typical fixture should identify as a TTB session"
     );
 }
+
+// ------------------------------------------------------------------
+// TtbSession::resolve_pid tests
+// ------------------------------------------------------------------
+
+/// Write a `.ti` file containing one `{node, node_name}` config frame
+/// plus one `{pid, {Pid, Info}}` frame.
+fn write_ti_with_pid(dir: &Path, stem: &str, node_name: &str, pid: &Pid, info_term: &Term) {
+    let config_term = Term::Tuple(vec![
+        Term::Atom("node".parse().unwrap()),
+        Term::Atom(node_name.parse().unwrap()),
+    ]);
+    let pid_term = Term::Tuple(vec![
+        Term::Atom("pid".parse().unwrap()),
+        Term::Tuple(vec![Term::Pid(pid.clone()), info_term.clone()]),
+    ]);
+    let mut bytes = frame_short(&config_term);
+    bytes.extend_from_slice(&frame_short(&pid_term));
+    let ti_path = dir.join(format!("{stem}.ti"));
+    std::fs::write(&ti_path, &bytes).expect("write .ti");
+    // Empty trace file so strict open succeeds.
+    std::fs::write(dir.join(stem), b"").expect("write trace");
+}
+
+fn make_pid_with_num(num: u32) -> Pid {
+    Pid::new(
+        "nonode@nohost".parse::<Atom>().expect("valid atom"),
+        num,
+        0,
+        1,
+    )
+}
+
+#[test]
+fn resolve_pid_registered_returns_registered_name() {
+    // Drive off the real single-node-typical fixture which contains
+    // several registered-name pids (init, kernel_sup, user, etc.).
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/single-node-typical");
+    let session = erly_ttb::open(&path).expect("opens");
+
+    // The fixture captures the ttb_control pid under the registered name
+    // 'ttb_control'. Look it up by the pid recorded in the metadata.
+    let node = &session.nodes()[0];
+    let (registered_pid, expected_info) = node
+        .metadata
+        .pid_info
+        .iter()
+        .find(|(_, info)| matches!(info, PidInfo::Registered(_)))
+        .expect("fixture must contain at least one Registered pid");
+
+    let resolved = session
+        .resolve_pid(registered_pid)
+        .expect("resolve_pid must return Some for a pid in the table");
+    assert_eq!(
+        resolved, expected_info,
+        "resolved info must match stored info"
+    );
+    assert!(
+        matches!(resolved, PidInfo::Registered(_)),
+        "expected Registered variant, got {resolved:?}"
+    );
+}
+
+#[test]
+fn resolve_pid_global_returns_global_info() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid = make_pid_with_num(100);
+    // {Pid, {global, registry_name}}
+    let info_term = Term::Tuple(vec![small_atom("global"), small_atom("my_global_registry")]);
+    write_ti_with_pid(tmp.path(), "node@host-log", "node@host", &pid, &info_term);
+
+    let session = erly_ttb::open(tmp.path()).expect("opens");
+    let resolved = session
+        .resolve_pid(&pid)
+        .expect("resolve_pid must return Some for a pid in the table");
+    assert!(
+        matches!(resolved, PidInfo::Global(_)),
+        "expected Global variant, got {resolved:?}"
+    );
+}
+
+#[test]
+fn resolve_pid_mfa_returns_mfa_info() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid = make_pid_with_num(200);
+    // {Pid, {Module, Function, Arity}}
+    let info_term = Term::Tuple(vec![
+        small_atom("my_module"),
+        small_atom("start"),
+        integer(0),
+    ]);
+    write_ti_with_pid(tmp.path(), "node@host-log", "node@host", &pid, &info_term);
+
+    let session = erly_ttb::open(tmp.path()).expect("opens");
+    let resolved = session
+        .resolve_pid(&pid)
+        .expect("resolve_pid must return Some for a pid in the table");
+    match resolved {
+        PidInfo::Mfa {
+            module,
+            function,
+            arity,
+        } => {
+            assert_eq!(module.as_str(), "my_module");
+            assert_eq!(function.as_str(), "start");
+            assert_eq!(*arity, 0);
+        }
+        other => panic!("expected Mfa variant, got {other:?}"),
+    }
+}
+
+#[test]
+fn resolve_pid_unknown_returns_none() {
+    // Use the real fixture; ask for a pid that is not in the table.
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/single-node-typical");
+    let session = erly_ttb::open(&path).expect("opens");
+
+    // Pid with num=9999 is not in the fixture.
+    let unknown = make_pid_with_num(9999);
+    assert!(
+        session.resolve_pid(&unknown).is_none(),
+        "resolve_pid should return None for a pid not in the table"
+    );
+}

@@ -113,6 +113,13 @@ impl TtbSession {
     /// node. Mirrors `ttb:format/1`'s default merge path.
     pub fn read_merged(&self)
         -> Result<Vec<NodeTraceEvent>, TtbError>;
+
+    /// Look up a pid's recorded process info from the session's
+    /// captured pid-info table. Lookup is by exact Pid match;
+    /// returns the last recorded entry (last-wins, per OTP's
+    /// ttb:prepare/1 semantics). Returns None if the pid is not
+    /// in any node's captured table.
+    pub fn resolve_pid(&self, pid: &Pid) -> Option<&PidInfo>;
 }
 
 /// Diagnostic report for a TTB session directory. Produced by
@@ -398,26 +405,6 @@ clock-skew correction (TTB does not do it either).
   be a custom function the user supplies. v0.1 returns the
   raw `TraceEvent` shape; consumers wanting a formatted-text
   rendering write their own handler over the iterator.
-- **Pid-info enrichment of per-event pids.** `ttb:format/1`
-  rewrites `Pid` slots in each emitted event tuple as
-  `{Pid, RegisteredName, Node}` triples using the pid-info
-  ETS table. v0.1 surfaces the raw events plus the pid-info
-  map separately; consumers join via
-  `TtbMetadata::pid_info`. *Engineering reason:* enrichment
-  can happen at decode time (rewriting `TraceEvent` fields,
-  requiring `TraceEvent` to grow optional-name slots) or at
-  query time (a `resolve_pid` accessor on `TtbSession`).
-  The accessor approach keeps events wire-faithful and
-  avoids mutating the `TraceEvent` type, but the exact
-  accessor signature (`resolve_pid`, a richer `PidDetails`
-  return, or a structured join API) needs a design pass
-  before it lands. The v0.1 wire-faithful shape is
-  deliberately chosen to avoid committing to the enrichment
-  API pre-1.0. Trigger: a focused chunk deciding the
-  enrichment API shape and implementing
-  `TtbSession::resolve_pid(&Pid) -> Option<&PidInfo>` plus
-  tests covering registered, global, and MFA pid-info
-  variants.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
 - **Hex-comparison oracle upgrade.** The oracle currently
@@ -543,10 +530,10 @@ Layer 4 composition crate. Per-file parsers are sans-io
    the multi-segment walker over `erly-disk-log`'s
    `.idx` reader. Until then, single-segment is the
    v0.1 contract.
-2. **Pid-info enrichment.** v0.1 surfaces raw events plus
-   the pid-info map; enrichment is deferred pending an API-
-   shape decision (see the deferred entry in Out of scope).
-   Reversible before 1.0.
+2. **Pid-info enrichment.** v0.1 surfaces raw events plus the
+   pid-info map; `TtbSession::resolve_pid` joins them at
+   query time. Events stay wire-faithful; the `TraceEvent`
+   type is not mutated. Reversible before 1.0.
 3. **Per-event node tagging vs separate streams.** The
    merged shape carries `(node, event)` pairs. The
    alternative is `Vec<(Atom, Vec<TraceEvent>)>`

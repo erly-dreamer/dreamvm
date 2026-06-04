@@ -10,8 +10,8 @@ use erly_trace_events::{Timestamp, TraceEvent};
 
 use crate::error::TtbError;
 use crate::integrity::{IntegrityIssue, SessionIntegrity, inspect};
-use crate::metadata::TtbMetadata;
-use erly_symbols::Atom;
+use crate::metadata::{PidInfo, TtbMetadata};
+use erly_symbols::{Atom, Pid};
 
 /// One node's entry in a TTB session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +64,43 @@ impl TtbSession {
             .find(|n| &n.node == node)
             .ok_or_else(|| TtbError::UnknownNode { name: node.clone() })?;
         read_node_events(entry)
+    }
+
+    /// Look up a pid's recorded process info from the session's
+    /// captured pid-info table.
+    ///
+    /// The lookup is by exact [`Pid`] match (no node-name fuzzing or
+    /// partial-field comparison). Returns the *last* recorded entry
+    /// for that pid across all nodes -- matching OTP's last-wins
+    /// semantics from `ttb:prepare/1` (`ttb.erl:1645`): "The last
+    /// definition for a Pid will overwrite any previous definitions."
+    ///
+    /// Returns `None` if the pid does not appear in any node's
+    /// captured pid-info table. This happens for pids that were not
+    /// active when the tracer registered them, pids that exited
+    /// before registration, or pids in trace events that were emitted
+    /// outside the registered window.
+    ///
+    /// The three [`PidInfo`] cases a caller may encounter:
+    /// - [`PidInfo::Registered`] -- the pid held a registered name at
+    ///   capture time (e.g. `init`, `kernel_sup`).
+    /// - [`PidInfo::Global`] -- the pid was registered in
+    ///   `:global`'s table under a global name.
+    /// - [`PidInfo::Mfa`] -- the pid's initial call was captured as
+    ///   `{Module, Function, Arity}` (anonymous processes and
+    ///   spawn-return interception via `observer_backend.erl:768-791`).
+    /// - [`PidInfo::Other`] -- a pid-info shape not covered by the
+    ///   above; preserved verbatim for forward-compatibility.
+    pub fn resolve_pid(&self, pid: &Pid) -> Option<&PidInfo> {
+        let mut found: Option<&PidInfo> = None;
+        for node in &self.nodes {
+            for (p, info) in &node.metadata.pid_info {
+                if p == pid {
+                    found = Some(info);
+                }
+            }
+        }
+        found
     }
 
     /// Read all events across all nodes, merged in timestamp
