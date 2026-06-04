@@ -531,16 +531,24 @@ fn try_flush_write_buf<T: BlockingTransport>(
 /// 2. Checks the dead-peer deadline (`now - last_read_at > net_ticktime`).
 /// 3. Flushes the write buffer opportunistically.
 /// 4. Sends a tick frame if the tick interval has elapsed.
-/// 5. Reads available bytes from the transport.
-/// 6. Feeds read bytes through `Connection::feed_bytes`.
-/// 7. Loops until `timeout` elapses or at least one event is ready.
+/// 5. Waits for the socket or the wakeup pipe via `select(2)`.
+/// 6. If the wakeup pipe fired, drains it and returns empty (caller
+///    re-loops to drain commands).
+/// 7. If the socket fired, reads available bytes from the transport.
+/// 8. Feeds read bytes through `Connection::feed_bytes`.
+/// 9. Loops until `timeout` elapses or at least one event is ready.
 ///
 /// Returns `Ok(Vec<DistEvent>)`, possibly empty if `timeout` elapsed
-/// without inbound data. Returns `Err(PeerNotResponding)` if the dead-peer
-/// deadline fires.
+/// without inbound data or the waker fired. Returns `Err(PeerNotResponding)`
+/// if the dead-peer deadline fires.
+///
+/// `wakeup_rx` is the read end of the wakeup descriptor from the owning
+/// adapter. `select(2)` watches it alongside the socket so `wake()` calls
+/// on the adapter's `PipeWaker` interrupt a blocked poll promptly.
 pub fn poll<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,
+    wakeup_rx: std::os::unix::io::BorrowedFd<'_>,
     timeout: Duration,
 ) -> Result<Vec<DistEvent>, DriverError> {
     let deadline = deadline_after(timeout);
@@ -668,30 +676,83 @@ pub fn poll<T: BlockingTransport>(
             }
         }
 
-        // Step 5: compute read timeout and read.
+        // Step 5: wait via select(2) over the socket and the wakeup pipe.
+        //
+        // select replaces the old `set_read_timeout` + blocking-read pattern.
+        // Two fds are watched:
+        //   - `transport.socket_fd()`: the TCP (or TLS-over-TCP) socket.
+        //   - `wakeup_rx`: the wakeup descriptor from the owning adapter.
+        //
+        // `wake()` writes to the write end of the wakeup descriptor; `select`
+        // returns immediately when the read end is readable, which lets us
+        // drain the pipe and return empty so the caller can service commands.
+        // The tick / dead-peer / outer-deadline timings are preserved: the
+        // select slice is capped at the next meaningful deadline.
         let now3 = Instant::now();
         let remaining = deadline.saturating_duration_since(now3);
         if remaining.is_zero() {
             return Ok(Vec::new());
         }
 
-        let tick_deadline = state.last_write_at + tick_interval;
         let dead_deadline = state.last_read_at + state.tick.net_ticktime;
-
-        let until_tick = tick_deadline.saturating_duration_since(now3);
         let until_dead = dead_deadline.saturating_duration_since(now3);
 
-        // Cap the inner read timeout at the next deadline (tick or dead-peer)
-        // so we wake up on time. A 1 ms floor prevents busy-spin when a
-        // deadline has already passed; apply it after the min so the cap
-        // actually constrains the wait.
-        let read_timeout = remaining
-            .min(state.tick.poll_interval)
-            .min(until_tick)
+        // select slice: cap at next meaningful deadline (tick / dead-peer /
+        // outer caller timeout / poll_interval). `poll_select_slice` handles
+        // the tick-interval and poll_interval caps; we add the dead-peer cap
+        // so we wake up to fire PeerNotResponding on schedule. A 1 ms floor
+        // prevents busy-spin when a deadline has just expired.
+        let select_slice = state
+            .poll_select_slice(now3, remaining)
             .min(until_dead)
             .max(Duration::from_millis(1));
 
-        let _ = transport.set_read_timeout(Some(read_timeout));
+        let socket_fd = transport.socket_fd();
+        let socket_ready;
+        let wakeup_ready;
+        {
+            use crate::waker::{FdSet, drain_wakeup, duration_to_timeval, select};
+            let mut rfds = FdSet::new();
+            rfds.insert(socket_fd);
+            rfds.insert(wakeup_rx);
+            let mut tv = duration_to_timeval(select_slice);
+            // Errors from select itself (EINTR, EBADF after close) are treated
+            // as timeout: re-enter the loop which will detect the deadline or
+            // the dead-peer timer on the next step 2 check.
+            let _ = select(None, Some(&mut rfds), None, None, Some(&mut tv));
+            socket_ready = rfds.contains(socket_fd);
+            wakeup_ready = rfds.contains(wakeup_rx);
+            if wakeup_ready {
+                drain_wakeup(wakeup_rx);
+            }
+        }
+
+        // Wakeup-only: the caller signalled us to stop waiting. Return empty
+        // so the caller can drain its command queue. This is the interrupt path
+        // that replaces the old 100 ms short-slice workaround in the pool tier.
+        if wakeup_ready && !socket_ready {
+            if Instant::now() >= deadline {
+                return Ok(Vec::new());
+            }
+            return Ok(Vec::new());
+        }
+
+        // Neither fd fired (select timed out): check deadline and re-loop for
+        // tick / dead-peer checks.
+        if !socket_ready {
+            if Instant::now() >= deadline {
+                return Ok(Vec::new());
+            }
+            continue;
+        }
+
+        // Socket is ready: read non-blocking. The socket is readable so the
+        // read should not block; the transport does not hold a read timeout
+        // from a previous path, so we issue the read directly.
+        // Set a minimal read timeout as a last-resort guard against a spurious
+        // select wake where the read would block anyway (e.g. on macOS with
+        // SO_RCVLOWAT). The 1 ms timeout is shorter than any test budget.
+        let _ = transport.set_read_timeout(Some(Duration::from_millis(1)));
         let n = match transport.read(&mut state.read_buf) {
             Ok(0) => {
                 // Peer closed the TCP connection cleanly (sent TCP FIN).
@@ -714,6 +775,10 @@ pub fn poll<T: BlockingTransport>(
             }
             Ok(n) => n,
             Err(e) if is_timeout_error(&e) => {
+                // Spurious select wake (possible on some POSIX platforms):
+                // select said the socket was ready but the read timed out.
+                // Re-enter the loop; the outer deadline check will fire if
+                // this keeps repeating.
                 if Instant::now() >= deadline {
                     return Ok(Vec::new());
                 }
@@ -858,6 +923,7 @@ pub fn send<T: BlockingTransport>(
 pub fn send_blocking<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,
+    wakeup_rx: std::os::unix::io::BorrowedFd<'_>,
     msg: DistMessage,
     deadline: Instant,
 ) -> Result<(), DriverError> {
@@ -916,7 +982,7 @@ pub fn send_blocking<T: BlockingTransport>(
                     .tick
                     .poll_interval
                     .min(deadline.saturating_duration_since(Instant::now()));
-                match poll(state, transport, poll_dur) {
+                match poll(state, transport, wakeup_rx, poll_dur) {
                     Ok(events) => {
                         if requeue_poll_events(state, events) {
                             return Err(DriverError::Closed);
@@ -936,7 +1002,7 @@ pub fn send_blocking<T: BlockingTransport>(
                     .tick
                     .poll_interval
                     .min(deadline.saturating_duration_since(Instant::now()));
-                match poll(state, transport, poll_dur) {
+                match poll(state, transport, wakeup_rx, poll_dur) {
                     Ok(events) => {
                         if requeue_poll_events(state, events) {
                             return Err(DriverError::Closed);
@@ -1026,6 +1092,7 @@ fn probe_identity(
 pub fn health_check<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,
+    wakeup_rx: std::os::unix::io::BorrowedFd<'_>,
     timeout: Duration,
 ) -> Result<Duration, DriverError> {
     use erly_etf::Term;
@@ -1129,7 +1196,7 @@ pub fn health_check<T: BlockingTransport>(
         let poll_dur = state.tick.poll_interval.min(remaining);
         // `?` propagates transport / closed errors; `non_probe_buf` is
         // dropped on that path (the connection is dead, re-injection is moot).
-        let events = poll(state, transport, poll_dur)?;
+        let events = poll(state, transport, wakeup_rx, poll_dur)?;
 
         let mut events_iter = events.into_iter();
         while let Some(event) = events_iter.next() {
@@ -1318,6 +1385,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::io;
+    use std::os::unix::io::AsFd;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1360,10 +1428,71 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Test wakeup pipes
+    // -----------------------------------------------------------------------
+
+    /// Create a `WakeupPipe` to pass as `wakeup_rx` in test poll/send_blocking
+    /// calls. The rx end is what the driver watches; the tx end is dropped here
+    /// because tests that exercise wakeup semantics live in tests/waker.rs.
+    fn test_wakeup_pipe() -> crate::waker::WakeupPipe {
+        crate::waker::WakeupPipe::new()
+    }
+
+    // -----------------------------------------------------------------------
+    // Fake socket fd -- pre-signaled pipe for scripted transports
+    // -----------------------------------------------------------------------
+
+    /// A pre-signaled socketpair read end.
+    ///
+    /// The write end has a single byte written to it at construction so the
+    /// read end is always "readable" from select's perspective. This lets the
+    /// driver's select(2) immediately return the socket as ready in tests, after
+    /// which the scripted transport's `read()` impl returns the programmed data
+    /// (or a timeout error when the queue is exhausted).
+    ///
+    /// The underlying byte is never consumed by `transport.read()` (which reads
+    /// from the scripted queue, not the actual fd), so select sees the fd as
+    /// readable on every loop iteration. That is fine for test correctness:
+    /// tests that want select to block use the short outer deadlines in `poll`.
+    struct FakeSocketFd {
+        rx: std::os::unix::io::OwnedFd,
+        // Write end kept alive so the rx is never EOF-closed.
+        #[allow(dead_code)]
+        tx: std::os::unix::io::OwnedFd,
+    }
+
+    impl FakeSocketFd {
+        fn new() -> Self {
+            use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+            let (rx, tx) = socketpair(
+                AddressFamily::Unix,
+                SockType::Stream,
+                None,
+                SockFlag::SOCK_CLOEXEC,
+            )
+            .expect("FakeSocketFd socketpair");
+            // Write one byte so the rx is always readable.
+            let _ = nix::unistd::write(tx.as_fd(), &[1u8]);
+            Self { rx, tx }
+        }
+
+        fn borrow(&self) -> std::os::unix::io::BorrowedFd<'_> {
+            use std::os::unix::io::AsFd;
+            self.rx.as_fd()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ScriptedTransport
+    // -----------------------------------------------------------------------
+
     /// A scripted `BlockingTransport` for driver unit tests.
     ///
     /// Reads return queued byte slices one at a time; writes are silently
-    /// accepted. Timeout-setting calls are no-ops.
+    /// accepted. Timeout-setting calls are no-ops. `socket_fd` returns a
+    /// pre-signaled pipe fd so the driver's `select(2)` always returns the
+    /// socket as ready without blocking.
     struct ScriptedTransport {
         /// Bytes to return from successive `read` calls. Each `read`
         /// returns at most one entry from the front of the queue.
@@ -1375,6 +1504,8 @@ mod tests {
         /// Whether `write` calls (try_flush) should timeout.
         write_timeout_all: bool,
         saved_write_timeout: Cell<Option<Duration>>,
+        /// Pre-signaled pipe so select(2) immediately sees the socket as ready.
+        fake_fd: FakeSocketFd,
     }
 
     impl ScriptedTransport {
@@ -1386,6 +1517,7 @@ mod tests {
                 write_fail: false,
                 write_timeout_all: false,
                 saved_write_timeout: Cell::new(None),
+                fake_fd: FakeSocketFd::new(),
             }
         }
 
@@ -1400,6 +1532,7 @@ mod tests {
                 write_fail: false,
                 write_timeout_all: false,
                 saved_write_timeout: Cell::new(None),
+                fake_fd: FakeSocketFd::new(),
             }
         }
     }
@@ -1456,6 +1589,10 @@ mod tests {
 
         fn shutdown_write(&mut self) -> io::Result<()> {
             Ok(())
+        }
+
+        fn socket_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
+            self.fake_fd.borrow()
         }
     }
 
@@ -1527,10 +1664,17 @@ mod tests {
         let partial_bytes = vec![0x00, 0x00, 0x10]; // 3 bytes, incomplete header
 
         let mut transport = ScriptedTransport::with_read(partial_bytes);
+        let wakeup = test_wakeup_pipe();
 
         // Run one poll iteration with a short timeout. The scripted read
         // returns the 3 partial bytes, then times out (no more data).
-        let _ = poll(&mut state, &mut transport, Duration::from_millis(20));
+        use std::os::unix::io::AsFd;
+        let _ = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(20),
+        );
 
         // After receiving ANY bytes, `last_read_at` must have advanced past
         // the initial value -- even though no event was decoded.
@@ -1587,9 +1731,16 @@ mod tests {
         // causing the tick bytes to be queued into write_buf.
         let mut transport = ScriptedTransport::idle();
         transport.write_timeout_all = true;
+        let wakeup = test_wakeup_pipe();
 
         // Run a poll iteration (very short -- we just want the tick-send step).
-        let _ = poll(&mut state, &mut transport, Duration::from_millis(10));
+        use std::os::unix::io::AsFd;
+        let _ = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        );
 
         // For a hidden peer, the tick-send branch was entered: tick bytes
         // (4 zero bytes) were queued into write_buf when the direct write
@@ -1634,8 +1785,15 @@ mod tests {
 
         let mut transport = ScriptedTransport::idle();
         transport.write_timeout_all = true;
+        let wakeup = test_wakeup_pipe();
 
-        let _ = poll(&mut state, &mut transport, Duration::from_millis(10));
+        use std::os::unix::io::AsFd;
+        let _ = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        );
 
         // For a visible peer, the hidden-peer special case must NOT fire:
         // write_buf must not have grown by a tick frame.
@@ -1679,6 +1837,7 @@ mod tests {
         // stalls and we enter the poll branch.
         let mut transport = ScriptedTransport::idle();
         transport.write_timeout_all = true;
+        let wakeup = test_wakeup_pipe();
 
         // Build a minimal message.
         let from_pid = Pid::new(local(), 0, 0, 1);
@@ -1693,7 +1852,8 @@ mod tests {
         // via write-deadline if the fix is absent, not via the send_blocking
         // deadline.
         let deadline = Instant::now() + Duration::from_secs(5);
-        let result = send_blocking(&mut state, &mut transport, msg, deadline);
+        use std::os::unix::io::AsFd;
+        let result = send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline);
 
         // Must propagate PeerNotResponding (or the Closed variant that
         // wraps it), NOT Timeout { stage: Write }.
@@ -1721,6 +1881,8 @@ mod tests {
         /// `try_flush_write_buf` returns with the buffer still non-empty and
         /// `send_blocking`'s flush loop is forced into its poll branch.
         write_stall: Cell<bool>,
+        /// Pre-signaled pipe so select(2) immediately sees the socket as ready.
+        fake_fd: FakeSocketFd,
     }
 
     impl DripTransport {
@@ -1731,6 +1893,7 @@ mod tests {
                 read_queue: RefCell::new(q),
                 saved_write_timeout: Cell::new(None),
                 write_stall: Cell::new(false),
+                fake_fd: FakeSocketFd::new(),
             }
         }
     }
@@ -1784,6 +1947,9 @@ mod tests {
         fn shutdown_write(&mut self) -> io::Result<()> {
             Ok(())
         }
+        fn socket_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
+            self.fake_fd.borrow()
+        }
     }
 
     /// Encode a `RegSend` from a peer-side `Connection` into the wire bytes our
@@ -1829,6 +1995,7 @@ mod tests {
 
         let inbound = inbound_regsend_frame(flags);
         let mut transport = DripTransport::new(inbound);
+        let wakeup = test_wakeup_pipe();
 
         let out = DistMessage::RegSend {
             from: Pid::new(local(), 0, 0, 1),
@@ -1839,13 +2006,19 @@ mod tests {
 
         // Generous deadline so the slow one-byte-per-write drain completes.
         let deadline = Instant::now() + Duration::from_secs(5);
-        send_blocking(&mut state, &mut transport, out, deadline)
+        use std::os::unix::io::AsFd;
+        send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), out, deadline)
             .expect("send_blocking drains and returns Ok");
 
         // The inbound message must survive: it was read during a flush-loop
         // poll and re-queued. The next poll returns it.
-        let events = poll(&mut state, &mut transport, Duration::from_millis(10))
-            .expect("poll after send_blocking");
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        )
+        .expect("poll after send_blocking");
         assert!(
             events.iter().any(|e| matches!(e, DistEvent::Message(_))),
             "inbound message arriving during send_blocking must be observable on \
@@ -1876,11 +2049,18 @@ mod tests {
         let mut state = make_state(flags, clock, t0);
 
         let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
         close(&mut state, &mut transport).expect("close succeeds");
 
         // The lifecycle close event must have been emitted.
-        let events =
-            poll(&mut state, &mut transport, Duration::from_millis(10)).expect("poll after close");
+        use std::os::unix::io::AsFd;
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        )
+        .expect("poll after close");
         assert!(
             events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
             "poll after close must return DistEvent::Closed; got events: {events:?}"
@@ -2127,14 +2307,21 @@ mod tests {
         let flags = DFlags::default();
         let mut state = make_state(flags, clock, t0);
         let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
 
         // Advance the fake clock past net_ticktime (200ms) so the dead-peer
         // check fires on the next poll iteration.
         FakeClock::advance(&shared, Duration::from_millis(250));
 
         // poll returns Ok (Closed event in the vec), not Err, on first fire.
-        let events = poll(&mut state, &mut transport, Duration::from_millis(10))
-            .expect("first poll should return Ok with Closed event");
+        use std::os::unix::io::AsFd;
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        )
+        .expect("first poll should return Ok with Closed event");
         assert!(
             events
                 .iter()
@@ -2211,6 +2398,7 @@ mod tests {
 
         struct EofTransport {
             queue: std::cell::RefCell<std::collections::VecDeque<io::Result<Vec<u8>>>>,
+            fake_fd: FakeSocketFd,
         }
 
         impl io::Read for EofTransport {
@@ -2249,15 +2437,26 @@ mod tests {
             fn shutdown_write(&mut self) -> io::Result<()> {
                 Ok(())
             }
+            fn socket_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
+                self.fake_fd.borrow()
+            }
         }
 
         let mut transport = EofTransport {
             queue: std::cell::RefCell::new(read_queue),
+            fake_fd: FakeSocketFd::new(),
         };
 
         // poll returns Ok (Closed event in the vec) on first peer-EOF.
-        let events = poll(&mut state, &mut transport, Duration::from_millis(100))
-            .expect("peer-EOF poll should return Ok with Closed event");
+        let wakeup = test_wakeup_pipe();
+        use std::os::unix::io::AsFd;
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(100),
+        )
+        .expect("peer-EOF poll should return Ok with Closed event");
         assert!(
             events
                 .iter()

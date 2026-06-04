@@ -1,5 +1,6 @@
 use std::io;
 use std::net::{Shutdown, TcpStream};
+use std::os::unix::io::BorrowedFd;
 use std::time::Duration;
 
 /// I/O surface abstraction for the blocking distribution driver.
@@ -28,6 +29,17 @@ pub trait BlockingTransport: io::Read + io::Write {
     /// Best-effort; callers discard errors. For TLS transports this should
     /// include a `close_notify` alert before the TCP half-close.
     fn shutdown_write(&mut self) -> io::Result<()>;
+
+    /// The underlying socket file descriptor.
+    ///
+    /// Used by `driver::poll` to pass the socket alongside the wakeup-pipe fd
+    /// to `select(2)`. The returned `BorrowedFd` must remain valid for the
+    /// duration of the `select` call; it is not stored beyond it.
+    ///
+    /// For TLS transports the fd is the underlying TCP socket (the TLS layer
+    /// is transparent to `select`; once the TCP socket is readable, the
+    /// transport's `read` drives the TLS handshake and decryption internally).
+    fn socket_fd(&self) -> BorrowedFd<'_>;
 }
 
 impl BlockingTransport for TcpStream {
@@ -45,5 +57,10 @@ impl BlockingTransport for TcpStream {
 
     fn shutdown_write(&mut self) -> io::Result<()> {
         TcpStream::shutdown(self, Shutdown::Write)
+    }
+
+    fn socket_fd(&self) -> BorrowedFd<'_> {
+        use std::os::unix::io::AsFd;
+        self.as_fd()
     }
 }

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::TcpStream;
+use std::os::unix::io::AsFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,9 +35,8 @@ pub struct DistConnection {
     pub(crate) socket: Option<TcpStream>,
     pub(crate) state: BlockingDistState,
     /// Read end of the wakeup descriptor (eventfd on Linux/Android/FreeBSD;
-    /// socketpair read end elsewhere). Reserved for a future non-blocking
-    /// poll variant that interrupts a blocked read via this fd.
-    #[allow(dead_code)]
+    /// socketpair read end elsewhere). Watched by `select(2)` inside
+    /// `Adapter::poll` so `wake()` calls interrupt a blocked poll promptly.
     pub(crate) wakeup_rx: std::os::unix::io::OwnedFd,
     /// Write end of the wakeup descriptor, shared with [`PipeWaker`] clones via
     /// `Arc`. The adapter holds this so it can hand it to `waker()` calls.
@@ -161,7 +161,14 @@ impl DistConnection {
         deadline: Instant,
     ) -> Result<(), DistBlockingError> {
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
-        driver::send_blocking(&mut self.state, socket, msg, deadline).map_err(Into::into)
+        driver::send_blocking(
+            &mut self.state,
+            socket,
+            self.wakeup_rx.as_fd(),
+            msg,
+            deadline,
+        )
+        .map_err(Into::into)
     }
 
     /// Send a minimal health-check probe to the peer's `rex` server and
@@ -176,7 +183,8 @@ impl DistConnection {
     ///   unexpected shape.
     pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, DistBlockingError> {
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
-        driver::health_check(&mut self.state, socket, timeout).map_err(Into::into)
+        driver::health_check(&mut self.state, socket, self.wakeup_rx.as_fd(), timeout)
+            .map_err(Into::into)
     }
 
     /// Drive the connection for up to `timeout`.
@@ -195,7 +203,7 @@ impl DistConnection {
     /// deadline fires.
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
-        driver::poll(&mut self.state, socket, timeout).map_err(Into::into)
+        driver::poll(&mut self.state, socket, self.wakeup_rx.as_fd(), timeout).map_err(Into::into)
     }
 
     /// Flush pending writes and close the connection gracefully.
@@ -259,18 +267,17 @@ impl Adapter for DistConnection {
         DistConnection::send(self, msg)
     }
 
-    /// Poll for inbound events, blocking until `timeout` elapses or data
-    /// arrives.
+    /// Poll for inbound events, blocking until `timeout` elapses, inbound
+    /// data arrives, or `waker().wake()` is called.
     ///
-    /// Currently a thin delegate to the inner [`driver::poll`]; the waker is
-    /// surfaced for type-compatibility with consumers but the per-`poll`
-    /// interruption-via-`wake()` is best-effort (a non-blocking adapter
-    /// rewrite would deliver hard-real-time wake semantics). The blocking
-    /// pool tier (Wave 3) wakes between operations using the cmd channel +
-    /// short poll slices rather than mid-`poll`.
+    /// Implements the ADR 0030 contract: `select(2)` watches both the TCP
+    /// socket and the wakeup pipe. A `wake()` call writes to the pipe, which
+    /// causes `select` to return immediately; the driver drains the pipe and
+    /// returns empty events so the caller (e.g. the dist pool's worker loop)
+    /// can service pending commands without waiting out the full timeout.
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
-        driver::poll(&mut self.state, socket, timeout).map_err(Into::into)
+        driver::poll(&mut self.state, socket, self.wakeup_rx.as_fd(), timeout).map_err(Into::into)
     }
 
     fn waker(&self) -> PipeWaker {

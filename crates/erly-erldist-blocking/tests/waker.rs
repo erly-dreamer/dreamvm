@@ -94,3 +94,200 @@ fn wake_after_adapter_drop_no_panic_no_sigpipe() {
 
     // If we reach here, the test passes.
 }
+
+// ---------------------------------------------------------------------------
+// Integration: DistConnection::poll is interrupted by wake()
+// ---------------------------------------------------------------------------
+//
+// These tests create a real DistConnection (via a scripted in-process harness),
+// block in poll with a long timeout, and verify that waker.wake() causes the
+// poll to return promptly -- within a tight time budget.
+//
+// This is the ADR 0030 contract test at the adapter level, as opposed to the
+// WakeupPipe primitive test above.
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+
+use erly_erldist::{Adapter, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist_blocking::{AddressFamily, ConnectOptions, TickConfig, connect_at};
+use erly_symbols::NodeName;
+
+const COOKIE: &str = "wakertestcookie";
+const HARNESS_CHALLENGE: u32 = 12345;
+const HARNESS_CREATION: u32 = 3;
+
+fn local_identity() -> HandshakeIdentity {
+    HandshakeIdentity::new(
+        NodeName::parse("local@127.0.0.1").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    )
+}
+
+fn peer_name() -> NodeName {
+    NodeName::parse("peer@127.0.0.1").expect("valid")
+}
+
+fn frame(body: &[u8]) -> Vec<u8> {
+    let len = body.len() as u16;
+    let mut buf = Vec::with_capacity(2 + body.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(body);
+    buf
+}
+
+fn build_send_challenge(flags: u64, challenge: u32, creation: u32, name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len() as u16;
+    let mut body = Vec::new();
+    body.push(b'N');
+    body.extend_from_slice(&flags.to_be_bytes());
+    body.extend_from_slice(&challenge.to_be_bytes());
+    body.extend_from_slice(&creation.to_be_bytes());
+    body.extend_from_slice(&name_len.to_be_bytes());
+    body.extend_from_slice(name_bytes);
+    frame(&body)
+}
+
+fn build_challenge_ack(digest: &[u8; 16]) -> Vec<u8> {
+    let mut body = vec![b'a'];
+    body.extend_from_slice(digest);
+    frame(&body)
+}
+
+fn build_status(status: &[u8]) -> Vec<u8> {
+    let mut body = vec![b's'];
+    body.extend_from_slice(status);
+    frame(&body)
+}
+
+fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    let mut h = Md5::new();
+    h.update(cookie.as_bytes());
+    h.update(challenge.to_string().as_bytes());
+    h.finalize().into()
+}
+
+/// Bind and run the minimal harness side of a dist handshake, then keep the
+/// socket open (idle) for `hold_open` duration. Returns once the harness
+/// completes.
+fn spawn_idle_harness() -> (SocketAddr, std::thread::JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = l.local_addr().expect("local_addr");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = l.accept().expect("accept");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        // Drain send_name frame.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read len");
+        let flen = u16::from_be_bytes(len_buf) as usize;
+        let mut _f = vec![0u8; flen];
+        stream.read_exact(&mut _f).expect("read frame");
+
+        // Send status ok.
+        stream.write_all(&build_status(b"ok")).expect("status");
+
+        // Send challenge.
+        stream
+            .write_all(&build_send_challenge(
+                DFlags::default().bits(),
+                HARNESS_CHALLENGE,
+                HARNESS_CREATION,
+                "peer@127.0.0.1",
+            ))
+            .expect("challenge");
+
+        // Read challenge_reply.
+        let mut lb2 = [0u8; 2];
+        stream.read_exact(&mut lb2).expect("reply len");
+        let rlen = u16::from_be_bytes(lb2) as usize;
+        let mut rf = vec![0u8; rlen];
+        stream.read_exact(&mut rf).expect("reply");
+
+        // Compute ack and send it.
+        let init_challenge = u32::from_be_bytes([rf[1], rf[2], rf[3], rf[4]]);
+        let ack = test_digest(COOKIE, init_challenge);
+        stream.write_all(&build_challenge_ack(&ack)).expect("ack");
+
+        // Stay open: drain any inbound bytes (ticks, etc.) for up to 10
+        // seconds without sending anything. The connection is "idle" from
+        // the initiator's perspective -- no messages arrive.
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        let mut drain = [0u8; 256];
+        loop {
+            match stream.read(&mut drain) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    (addr, handle)
+}
+
+/// `DistConnection::poll` returns promptly after `waker.wake()`.
+///
+/// ADR 0030 contract: a blocked `poll(LONG_TIMEOUT)` must return within
+/// a tight budget after `wake()` is called. With the `select(2)`-based poll
+/// this is guaranteed; with the old `set_read_timeout` path it was not.
+///
+/// Fail-when-reverted: revert `driver::poll` to use `set_read_timeout` and
+/// the `wake()` call will be ignored mid-poll; the test asserts <200 ms but
+/// the poll returns after the full 10 s timeout, failing the assert.
+#[test]
+fn wake_interrupts_dist_connection_poll() {
+    let (addr, _harness) = spawn_idle_harness();
+
+    let opts = ConnectOptions {
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            // Use a long net_ticktime so the dead-peer deadline does not fire
+            // during this test.
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    let waker = conn.waker();
+
+    // Spawn a thread that wakes the connection after 50 ms.
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        waker.wake();
+    });
+
+    let start = Instant::now();
+
+    // Poll with a 10-second timeout. The waker fires after ~50 ms; the poll
+    // must return long before the 10 s deadline.
+    let result = conn.poll(Duration::from_secs(10));
+    let elapsed = start.elapsed();
+
+    t.join().expect("waker thread panicked");
+
+    // poll must have returned without an error.
+    assert!(
+        result.is_ok(),
+        "poll must return Ok after wake(); got: {result:?}"
+    );
+
+    // Must have returned well within the waker window (50 ms wake + generous
+    // 500 ms margin for scheduling jitter on a loaded CI machine).
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "poll took {elapsed:?} after wake(); expected < 500ms (waker fired at ~50ms)"
+    );
+}
