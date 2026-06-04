@@ -1941,3 +1941,41 @@ or in a new `erly-node-blocking::test_support` module behind a feature
 gate. The scope-doc entry stays in *Pending implementation* with this
 layering observation recorded; reshaping is a Node-side design call,
 not a harness call.
+
+## Why isn't `MockAdapter::with_handshake_cert` a `MockAdapter` mode?
+
+The harness's *Pending implementation* mode 7
+(`docs/crates/erly-otp-harness.md`) reads as if the mode would drive a
+consumer-supplied TLS cert verifier callback with a known certificate
+chain so the verifier hook fires against controlled input.
+
+The implementation cannot land as a `MockAdapter` mode because the
+`ServerCertVerifier` / `ClientCertVerifier` traits live in
+`erly-erldist-tls-blocking::config` and fire **inside the TLS
+handshake** -- before the dist channel exists. `MockAdapter` implements
+`erly_erldist::Adapter` -- the sans-io tier that operates
+**post-handshake**, receiving already-decoded distribution messages,
+ticks, bad frames, and close events. The two layers never meet at a
+point where a `MockAdapter` mode could observe or drive the cert-
+verifier hook.
+
+Concretely: `DistConnection` in `erly-erldist-blocking` performs the
+TLS handshake via rustls before the `DistConnection::poll` loop (and
+therefore before any `Adapter::poll` call) begins. The verifier
+callback runs inside the rustls handshake machinery, which does not
+interact with the `Adapter` trait at all.
+
+The right test scaffolding is a separate `MockCertVerifier` that
+implements `ServerCertVerifier` / `ClientCertVerifier`, records which
+cert chains were presented, and returns scripted results
+(`CertificateVerificationResult::Valid` or a scripted error). This mock
+lives at the TLS-tier, not the `Adapter` tier:
+
+- In `erly-erldist-tls-blocking`'s own test module, verifying the
+  handshake layer in isolation against a mock verifier, or
+- In a future `erly-otp-harness::mock_tls` feature-gated module if
+  the pattern proves useful across multiple TLS-consumer crates.
+
+The scope-doc entry stays in *Pending implementation* with this
+layering observation recorded; the eventual test scaffolding is a
+TLS-tier verifier mock, not an `Adapter`-tier mode.
