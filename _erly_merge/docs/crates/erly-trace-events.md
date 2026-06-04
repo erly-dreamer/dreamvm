@@ -909,6 +909,14 @@ exposed via `TraceEvent::Drop(N)` with the count.
   time bounded). `parse_event` total on any
   `erly_etf::Term` (proptest-generated terms): returns either
   `Ok(TraceEvent)` or `Err(TraceError)`, never panics.
+- **ADR 0018 probe tests** (`tests/probe.rs`, 16 tests):
+  positive cases for each of the four committed fixture types
+  (basic-procs, call-return, gc-events, send-recv); negative
+  cases for 12 foreign formats (halt-log, wrap-log, fprof
+  trace, cprof ETF, DETS, ETS snapshot, Gleam cache, BEAM IFF,
+  ETF nil, crash dump, empty bytes, all-zeros); mutual-exclusion
+  property relative to `erly-fprof::probe` and
+  `erly-disk-log::probe` verified inline.
 - **No fuzz target at v0.1.** The proptest covering "never
   panics on any byte sequence" is the close-substitute. A
   cargo-fuzz target lands when a proptest failure surfaces a
