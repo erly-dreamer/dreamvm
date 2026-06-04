@@ -316,7 +316,14 @@ Trusts the configured adapter; same as `erly-rpc-blocking`.
 - Property tests for multi-pending dispatch correctness.
 - Cancellation-safety at each await point.
 - Driver-panic / adapter-error propagation.
-- OtpFixture integration via `erly-erldist-tokio` adapter.
+- No per-driver realotp test in this crate. Live OTP
+  differential coverage is provided at the stack level by
+  `erly-erldist-tokio`'s `sibling_equivalence_oracle` test,
+  which connects both the blocking and tokio adapters to a
+  real OTP peer and compares post-handshake state. Per ADR
+  0016 the oracle for the adapter tier lives in
+  `erly-erldist`; a dedicated per-driver realotp test is not
+  required here.
 
 ## Performance budget
 
