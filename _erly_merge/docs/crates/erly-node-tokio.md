@@ -1,6 +1,6 @@
 # erly-node-tokio
 
-**Status**: anticipated (Wave 6 of the concurrency buildout)
+**Status**: in-progress (Wave 6 of the concurrency buildout)
 
 **Layer**: 7 (composes erly-symbols L1, erly-erldist L4,
 erly-erldist-tokio L5)
