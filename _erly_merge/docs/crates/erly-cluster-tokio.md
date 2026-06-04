@@ -1,6 +1,6 @@
 # `erly-cluster-tokio`
 
-**Status**: anticipated (Wave 4 of the concurrency buildout)
+**Status**: in-progress (Wave 4 of the concurrency buildout; DoD + Performance-budget authorship pending before ready)
 
 Async tokio client for BEAM-cluster introspection. The async counterpart of
 `erly-cluster-blocking`. Drives the same `erly-cluster` codec

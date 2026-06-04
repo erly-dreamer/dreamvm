@@ -4399,17 +4399,23 @@ fn src_file_is_nontrivial(content: &str) -> bool {
 
 /// Parse the bare status keyword from a scope doc `Status:` line.
 ///
-/// Handles both `Status: anticipated (...)` (plain) and
-/// `**Status:** anticipated (...)` (bold) forms.
+/// Handles three forms:
+/// - `Status: anticipated (...)` (plain)
+/// - `**Status:** anticipated (...)` (bold with colon inside markers)
+/// - `**Status**: anticipated (...)` (bold with colon outside markers)
 fn parse_scope_status(content: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim();
-        // Plain form: `Status: <value>`
-        if let Some(rest) = trimmed.strip_prefix("Status:") {
+        // Bold-with-colon-outside form: `**Status**: <value>`
+        if let Some(rest) = trimmed.strip_prefix("**Status**:") {
             return Some(rest.trim().to_string());
         }
-        // Bold form: `**Status:** <value>`
+        // Bold-with-colon-inside form: `**Status:** <value>`
         if let Some(rest) = trimmed.strip_prefix("**Status:**") {
+            return Some(rest.trim().to_string());
+        }
+        // Plain form: `Status: <value>`
+        if let Some(rest) = trimmed.strip_prefix("Status:") {
             return Some(rest.trim().to_string());
         }
     }
