@@ -347,7 +347,9 @@ fn phase6_endpoint_binds_on_https_port() {
     });
 
     if let Err(e) = outcome {
-        panic!("phase6 https probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1):\n  {e}");
+        panic!(
+            "phase6 https probe: apply crashed (run with DREAM_LOG=dreamvm_interp=trace):\n  {e}"
+        );
     }
 
     // ADR 0012: Rust ApplicationController::is_running no longer populated

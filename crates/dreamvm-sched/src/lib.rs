@@ -1333,11 +1333,12 @@ impl Scheduler {
                 // path's class + reason + first stack frame -- the diagnostic
                 // info a dispatch-only trace loses. Enable with
                 // `DREAMVM_TRACE_EXCEPTIONS=1` (sibling to
-                // `DREAMVM_TRACE_DISPATCH` / `DREAMVM_TRACE_TRAPS`). Reads the
-                // env var on every call (cold path; once per uncaught
-                // exception), so the gate is observable mid-process without a
-                // restart -- this site is rare enough that the var lookup is
-                // free.
+                // `DREAMVM_TRACE_TRAPS`; dispatch tracing moved to
+                // `DREAM_LOG=dreamvm_interp=trace` in chunk 1 of task #73).
+                // Reads the env var on every call (cold path; once per
+                // uncaught exception), so the gate is observable mid-process
+                // without a restart -- this site is rare enough that the var
+                // lookup is free.
                 if std::env::var("DREAMVM_TRACE_EXCEPTIONS").is_ok() {
                     let frame0 = exc.captured_stack.as_deref().and_then(|s| {
                         if let dreamvm_term::Repr::Cons(pair) = &s.0 {
@@ -1438,8 +1439,8 @@ impl Scheduler {
                 //   MFA it was *trying* to resolve, never naming the
                 //   load error on the (different) module. Route the
                 //   error to the trace stream so a
-                //   `DREAMVM_TRACE_DISPATCH=1` run surfaces "load failed:
-                //   UnknownBif erlang:band/2" directly.
+                //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
+                //   failed: UnknownBif erlang:band/2" directly.
                 dreamvm_interp::trace_autoload_entry(module.atom().as_str());
                 let load = self.ensure_module_loaded(&module);
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {

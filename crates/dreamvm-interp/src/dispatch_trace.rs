@@ -1,49 +1,51 @@
-//! Env-gated dispatch instrumentation (Phase 0, task #71).
+//! Structured dispatch instrumentation via the `tracing` crate.
 //!
 //! The empirical OTP/Elixir/Phoenix boot loop (plan Phases 3-5) is a "boot
 //! -> observe next `undef` -> implement -> repeat" cycle; to be tractable
 //! each iteration must name its own next target. This trace surface is the
-//! instrument: when `DREAMVM_TRACE_DISPATCH=1` is set in the environment,
-//! every cross-module dispatch decision emits a single line to stderr with
-//! the dispatch site, the target `M:F/A`, and the outcome
-//! (`bif` / `process_bif` / `user_module` / `autoload` / `undef`).
+//! instrument: every cross-module dispatch decision emits a `tracing::trace!`
+//! event at target `"dreamvm_interp::dispatch"`.
 //!
-//! Disabled by default: when the env var is unset / empty / `0`, every
-//! `trace(...)` call is an inlined atomic load + early return (no
-//! formatting cost). One reflection-style check at process startup
-//! latches the decision via `OnceLock`.
+//! Disabled by default: `tracing`'s callsite-filter mechanism gates the
+//! events at compile-callsite level -- when no subscriber has enabled the
+//! target+level, the cost is a single atomic load (cheaper than the old
+//! `OnceLock` gate). Enable for a run with:
 //!
-//! Output shape:
-//!
-//! ```text
-//! dreamvm-dispatch CallExt lists:member/2 -> bif
-//! dreamvm-dispatch Apply foo:bar/1 -> autoload
-//! dreamvm-dispatch CallExtOnly missing_mod:nope/0 -> undef
+//! ```sh
+//! DREAM_LOG=dreamvm_interp=trace cargo test -p dreamvm --test phase3_otp_boot \
+//!   -- --nocapture
 //! ```
 //!
-//! Why stderr (not `tracing`): the trace is a diagnostic for the
-//! interpreter's hottest path; pulling the `tracing` crate into
-//! `dreamvm-interp` would add a feature-gated dep solely for this. A bare
-//! `eprintln!` keeps the surface contained and the cost zero when the gate
-//! is off.
+//! ## Event fields
+//!
+//! - `pid` -- the dispatching process's id (u64), if inside a dispatch slot.
+//! - `site` -- the opcode arm or intercept name (e.g. `"CallExt"`, `"Apply"`).
+//! - `module` / `function` / `arity` -- the target MFA.
+//! - `outcome` -- one of `bif`, `process_bif`, `intercept`, `user_module`,
+//!   `autoload`, `undef`.
+//!
+//! ## Pid attribution
+//!
+//! `TracePidGuard::install(pid)` is called by the dispatch loop at every slot
+//! entry and records the current pid in a thread-local. `trace(...)` reads it
+//! to add the `pid` field. Nested guards (the `apply_fun` recursion path) save
+//! and restore the outer value so re-entries attribute correctly.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
 
 thread_local! {
-    /// The currently-dispatching process's pid label, for the trace line.
+    /// The currently-dispatching process's pid label, for the trace event.
     ///
     /// Iter-36 follow-up: the iter 32 diagnostic needed me to grep dispatch
     /// trace output by pid to disentangle the parent's and child's calls
     /// (no pid in the line meant manually correlating with `id:` substring
     /// matches). A thread-local holding the current pid lets the existing
-    /// `trace(...)` call sites stay unchanged while every emitted line
-    /// gains a `pid=...` field.
+    /// `trace(...)` call sites stay unchanged while every emitted event
+    /// gains a `pid` field.
     ///
     /// Set at the top of `dispatch_loop` (via [`set_current_pid`]); read
-    /// by [`trace`] when the env gate is on. Disabled (`None`) outside a
-    /// dispatch slot -- the trace line simply omits the pid field then.
-    /// Holding a `u64` (the pid id) avoids cloning a `Pid` term on a
+    /// by [`trace`] on each event. Disabled (`None`) outside a dispatch
+    /// slot. Holding a `u64` (the pid id) avoids cloning a `Pid` term on a
     /// thread-local; the id is sufficient for grep-correlation.
     static CURRENT_PID: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -99,7 +101,7 @@ impl Drop for TracePidGuard {
     }
 }
 
-/// Dispatch outcome emitted on a trace line.
+/// Dispatch outcome emitted as a structured field on each trace event.
 #[derive(Debug, Clone, Copy)]
 pub enum DispatchOutcome {
     /// Dispatched as a `BifTable` BIF (the static registry, e.g. `lists:member/2`).
@@ -110,7 +112,7 @@ pub enum DispatchOutcome {
     /// BIF tables (`application_controller:*` -> Rust controller,
     /// `code:*` -> Rust code-server registry, scheduler-state-aware
     /// `erlang:*` / `erts_internal:*` -- see `dispatch_runtime_bif`, etc.).
-    /// The module name in the trace line names which intercept fired.
+    /// The module name in the trace event names which intercept fired.
     Intercept,
     /// Dispatched into a loaded user module's body.
     UserModule,
@@ -121,7 +123,7 @@ pub enum DispatchOutcome {
 }
 
 impl DispatchOutcome {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Bif => "bif",
             Self::ProcessBif => "process_bif",
@@ -133,59 +135,51 @@ impl DispatchOutcome {
     }
 }
 
-/// One-time check of the `DREAMVM_TRACE_DISPATCH` env var.
-///
-/// Truthy values (`1`, `true`, case-insensitive, leading/trailing whitespace
-/// ignored): trace is on. Anything else (including unset): off.
-///
-/// **Process-lifetime latch.** The decision is read from the environment on
-/// the first `trace(...)` call and cached in `ENABLED` for the rest of the
-/// process. A test that programmatically toggles `DREAMVM_TRACE_DISPATCH`
-/// after the first dispatch will see no effect; the env var must be set
-/// *before* the process starts. This is intentional: the alternative is a
-/// per-call `std::env::var` lookup on the interpreter's hottest path, which
-/// would defeat the zero-cost-when-off claim. The diagnostic is invoked from
-/// the command line at process start (`DREAMVM_TRACE_DISPATCH=1 cargo test
-/// ...`) and there is no in-process use case for toggling it.
-fn trace_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("DREAMVM_TRACE_DISPATCH") {
-        Ok(v) => {
-            let s = v.trim().to_ascii_lowercase();
-            matches!(s.as_str(), "1" | "true" | "yes" | "on")
-        }
-        Err(_) => false,
-    })
-}
-
-/// Emit a dispatch-trace line if `DREAMVM_TRACE_DISPATCH` is enabled.
+/// Emit a structured dispatch trace event at `tracing::Level::TRACE`.
 ///
 /// `site` is the opcode arm or intercept name (e.g. `"CallExt"`, `"Apply"`,
 /// `"erlang:apply/3 (call)"`); `module`/`function`/`arity` is the target
 /// MFA the dispatch resolved to.
 ///
-/// `#[inline(always)]` so the trace-enabled atomic-load + early-return
-/// folds into each dispatch arm at any opt level; the zero-cost claim
-/// becomes a compiler obligation rather than an optimizer wager.
+/// The event target is `"dreamvm_interp::dispatch"` so subscribers can
+/// filter it independently of other interp traces. Enable with:
+///
+/// ```text
+/// DREAM_LOG=dreamvm_interp::dispatch=trace
+/// ```
+///
+/// or at the broader interp level:
+///
+/// ```text
+/// DREAM_LOG=dreamvm_interp=trace
+/// ```
 #[inline(always)]
 pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: DispatchOutcome) {
-    if !trace_enabled() {
-        return;
-    }
-    let pid_label = CURRENT_PID.with(|c| c.get());
-    match pid_label {
-        Some(pid) => eprintln!(
-            "dreamvm-dispatch pid={pid} {site} {module}:{function}/{arity} -> {outcome}",
-            outcome = outcome.as_str()
+    let pid = CURRENT_PID.with(|c| c.get());
+    match pid {
+        Some(pid) => tracing::trace!(
+            target: "dreamvm_interp::dispatch",
+            pid,
+            site,
+            module,
+            function,
+            arity,
+            outcome = outcome.as_str(),
+            "dispatch"
         ),
-        None => eprintln!(
-            "dreamvm-dispatch {site} {module}:{function}/{arity} -> {outcome}",
-            outcome = outcome.as_str()
+        None => tracing::trace!(
+            target: "dreamvm_interp::dispatch",
+            site,
+            module,
+            function,
+            arity,
+            outcome = outcome.as_str(),
+            "dispatch"
         ),
     }
 }
 
-/// Emit an autoload-failure diagnostic if `DREAMVM_TRACE_DISPATCH` is enabled.
+/// Emit an autoload-failure diagnostic trace event.
 ///
 /// Distinct from [`trace`]'s per-dispatch-site stream: this fires from the
 /// scheduler's autoload arm when `ensure_module_loaded` returned `Err(_)`
@@ -199,58 +193,54 @@ pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: Disp
 /// "autoload-then-undef on an exported function" when the real cause was
 /// a load failure on a different file. Surfacing the error here cuts
 /// diagnosis time from "write a one-shot probe to load the suspect .beam"
-/// to "read the trace line."
-///
-/// The shape is `dreamvm-autoload-error {module}: {detail}` on stderr so
-/// it interleaves with the existing `dreamvm-dispatch` stream and is grep-
-/// addressable.
+/// to "read the trace event."
 pub fn trace_autoload_error(module: &str, error: &str) {
-    if !trace_enabled() {
-        return;
-    }
-    eprintln!("dreamvm-autoload-error {module}: {error}");
+    tracing::trace!(
+        target: "dreamvm_interp::dispatch",
+        module,
+        error,
+        "autoload-error"
+    );
 }
 
-/// Emit an autoload-entry diagnostic when `DREAMVM_TRACE_DISPATCH` is enabled.
+/// Emit an autoload-entry trace event.
 ///
 /// Paired with [`trace_autoload_exit`] to bracket the time spent inside
 /// `ensure_module_loaded`. Without the bracket pair, a parked autoload (a
 /// transitive chain that fans out into many `.beam` lowerings, or a slow
 /// lowering) and a hung post-autoload execution path look identical from the
-/// outside: the dispatch trace shows the `-> autoload` line and then nothing.
+/// outside: the dispatch trace shows the `-> autoload` event and then nothing.
 /// With the bracket, the empirical iter loop can tell apart "autoload took
 /// 5s" from "autoload was fast but the next instruction stalled."
 pub fn trace_autoload_entry(module: &str) {
-    if !trace_enabled() {
-        return;
-    }
-    eprintln!("dreamvm-autoload-entry {module}");
+    tracing::trace!(
+        target: "dreamvm_interp::dispatch",
+        module,
+        "autoload-entry"
+    );
 }
 
-/// Emit an autoload-exit diagnostic.
+/// Emit an autoload-exit trace event.
 ///
 /// Fires after `ensure_module_loaded` returns regardless of outcome
 /// (success, NoFile, or Err); the outcome string discriminates. Paired
 /// with [`trace_autoload_entry`] so a trace can be timed by counting
-/// `dreamvm-dispatch` lines between the entry and exit, or by reading
-/// the wall-clock between them.
+/// `dreamvm_interp::dispatch` events between the entry and exit.
 pub fn trace_autoload_exit(module: &str, outcome: &str) {
-    if !trace_enabled() {
-        return;
-    }
-    eprintln!("dreamvm-autoload-exit {module} -> {outcome}");
+    tracing::trace!(
+        target: "dreamvm_interp::dispatch",
+        module,
+        outcome,
+        "autoload-exit"
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The trace is env-gated: a single one-shot smoke test over the in-process
-    /// `trace_enabled` decision proves the latch + outcome rendering at least
-    /// compiles and produces the documented shape. Cannot exercise the
-    /// env-on branch directly because `OnceLock` would latch a per-process
-    /// answer for every later test in this binary, so we drive the formatting
-    /// half independently of the gate.
+    /// The outcome strings remain stable -- they are the `outcome` field
+    /// values consumers filter on in their subscriber configs.
     #[test]
     fn outcome_strings_match_documented_shape() {
         assert_eq!(DispatchOutcome::Bif.as_str(), "bif");

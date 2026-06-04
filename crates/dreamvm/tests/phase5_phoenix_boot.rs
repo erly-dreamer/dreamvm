@@ -138,7 +138,9 @@ fn phase5_application_ensure_all_started_phoenix() {
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {
-        panic!("phase5 probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}");
+        panic!(
+            "phase5 probe: apply crashed (run with DREAM_LOG=dreamvm_interp=trace for trace):\n  {e}"
+        );
     }
 
     let (ctrl, _ets) = sched.application_env_mut();

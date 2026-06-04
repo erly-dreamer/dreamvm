@@ -174,19 +174,21 @@ fn phase4_application_ensure_all_started_elixir() {
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {
-        panic!("phase4 probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}");
+        panic!(
+            "phase4 probe: apply crashed (run with DREAM_LOG=dreamvm_interp=trace for trace):\n  {e}"
+        );
     }
 
     let (ctrl, _ets) = sched.application_env_mut();
     assert!(
         ctrl.is_running("elixir"),
         "phase4 probe: apply returned normally but elixir is NOT running. \
-         Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace to \
+         Re-run with DREAM_LOG=dreamvm_interp=trace and inspect the dispatch trace to \
          name the new iteration surface."
     );
     assert!(
         ctrl.is_running("logger"),
         "phase4 probe: elixir runs but `:logger` is NOT running. \
-         Re-run with DREAMVM_TRACE_DISPATCH=1 to see the boot surface."
+         Re-run with DREAM_LOG=dreamvm_interp=trace to see the boot surface."
     );
 }

@@ -144,7 +144,7 @@ fn phase4_user_handler_fires_on_log_call() {
     if let Err(e) = outcome {
         panic!(
             "phase4_user_handler_fires: boot/log call crashed \
-             (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}"
+             (run with DREAM_LOG=dreamvm_interp=trace for trace):\n  {e}"
         );
     }
 
@@ -159,6 +159,6 @@ fn phase4_user_handler_fires_on_log_call() {
         "phase4_user_handler_fires: logger:log/2 call did not produce an event in the \
          ring buffer. The handler chain did not fire through dream_log_handler:log/2. \
          before={before_count} after={after_count}. Run with \
-         DREAMVM_TRACE_DISPATCH=1 to inspect the dispatch trace."
+         DREAM_LOG=dreamvm_interp=trace to inspect the dispatch trace."
     );
 }

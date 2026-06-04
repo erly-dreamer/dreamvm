@@ -349,7 +349,9 @@ fn phase6_endpoint_binds_on_per_node_port() {
     });
 
     if let Err(e) = outcome {
-        panic!("phase6 probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}");
+        panic!(
+            "phase6 probe: apply crashed (run with DREAM_LOG=dreamvm_interp=trace for trace):\n  {e}"
+        );
     }
 
     // ADR 0012: the Rust ApplicationController::is_running is no longer

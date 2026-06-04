@@ -1016,6 +1016,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]
@@ -1164,6 +1165,7 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]

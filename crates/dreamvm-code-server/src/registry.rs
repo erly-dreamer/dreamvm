@@ -409,13 +409,6 @@ impl CodeServer {
             return Ok(EnsureLoaded::AlreadyLoaded);
         }
 
-        // Phase 6.3 instrumentation: time each phase of the load when
-        // DREAMVM_TRACE_DISPATCH is enabled. A "fast autoload chain that
-        // looks like a hang from the outside" vs "one module's lowering
-        // is genuinely slow" are indistinguishable in the dispatch trace
-        // without this. Honours the same env latch as the dispatch tracer.
-        let trace = std::env::var_os("DREAMVM_TRACE_DISPATCH").is_some();
-
         let beam_path = path
             .which(module)
             .ok_or_else(|| CodeServerError::NoFile(module.as_str().to_string()))?;
@@ -425,27 +418,38 @@ impl CodeServer {
             detail: e.to_string(),
         })?;
 
-        let t_parse = std::time::Instant::now();
+        // Phase 6.3 instrumentation: time each phase of the load.
+        // Timings are gated behind a tracing::enabled! check so the
+        // Instant::now() calls compile away when no subscriber is active at
+        // target "dreamvm_code_server::load" / TRACE. Enable with:
+        //   DREAM_LOG=dreamvm_code_server=trace
+        let timed = tracing::enabled!(
+            target: "dreamvm_code_server::load",
+            tracing::Level::TRACE
+        );
+
+        let t_parse = timed.then(std::time::Instant::now);
         let repr = dreamvm_loader::parse_beam(&bytes).map_err(|e| CodeServerError::Parse {
             module: module.as_str().to_string(),
             detail: e.to_string(),
         })?;
-        let parse_elapsed = t_parse.elapsed();
+        let parse_elapsed = t_parse.map(|t| t.elapsed());
 
-        let t_lower = std::time::Instant::now();
+        let t_lower = timed.then(std::time::Instant::now);
         let dream_module = lower(&repr).map_err(|e| CodeServerError::Lower {
             module: module.as_str().to_string(),
             detail: e.to_string(),
         })?;
-        let lower_elapsed = t_lower.elapsed();
+        let lower_elapsed = t_lower.map(|t| t.elapsed());
 
-        if trace {
-            eprintln!(
-                "dreamvm-load {} -> {} bytes (parse {:?} / lower {:?})",
-                module.as_str(),
-                bytes.len(),
-                parse_elapsed,
-                lower_elapsed,
+        if timed {
+            tracing::trace!(
+                target: "dreamvm_code_server::load",
+                module = module.as_str(),
+                bytes = bytes.len(),
+                parse_us = parse_elapsed.map(|d| d.as_micros()),
+                lower_us = lower_elapsed.map(|d| d.as_micros()),
+                "load"
             );
         }
 

@@ -22,7 +22,7 @@
 //! future BIF / dispatch change regresses the boot:
 //!
 //! ```sh
-//! DREAMVM_TRACE_DISPATCH=1 cargo test -p dreamvm --test phase3_otp_boot \
+//! DREAM_LOG=dreamvm_interp=trace cargo test -p dreamvm --test phase3_otp_boot \
 //!   -- --nocapture
 //! ```
 //!
@@ -102,8 +102,8 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 ///   names the failing M:F/A.
 /// - Apply *returned normally* but `is_running("kernel") == false`: the body
 ///   returned an error term (e.g. `{error, {bad_config, _}}`) without
-///   crashing. Re-run with `DREAMVM_TRACE_DISPATCH=1` and read the dispatch
-///   trace tail to name the next BIF/call gap.
+///   crashing. Re-run with `DREAM_LOG=dreamvm_interp=trace` and read the
+///   dispatch trace tail to name the next BIF/call gap.
 ///
 /// When `is_running("kernel")` flips green, drop the `#[ignore]` attribute
 /// in the same commit and Phase 3 joins the regular gate.
@@ -159,7 +159,9 @@ fn phase3_application_ensure_all_started_kernel() {
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {
-        panic!("phase3 probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}");
+        panic!(
+            "phase3 probe: apply crashed (run with DREAM_LOG=dreamvm_interp=trace for trace):\n  {e}"
+        );
     }
 
     // The apply returning normally is necessary but not sufficient: the body
@@ -172,7 +174,7 @@ fn phase3_application_ensure_all_started_kernel() {
     assert!(
         ctrl.is_running("kernel"),
         "phase3 probe: apply returned normally but kernel is NOT running. \
-         Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace to \
+         Re-run with DREAM_LOG=dreamvm_interp=trace and inspect the dispatch trace to \
          name the new iteration surface; update the probe's panic / iteration \
          comments to match."
     );
