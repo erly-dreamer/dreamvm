@@ -10,6 +10,7 @@ description = "rustls-backed :ssl API surface for TLS in DREAM (v0.4 C2)"
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # dreamvm-bif-inet (layer 6) provides the shared K1 blocking-I/O trap helper
 # (`trap_io`). Downward edge from ssl (layer 7) -> inet (layer 6).
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }

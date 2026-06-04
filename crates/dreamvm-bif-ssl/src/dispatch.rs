@@ -14,11 +14,11 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::tls::{
-    bif_accept_1_inner, bif_accept_2_inner, bif_close_1_inner, bif_controlling_process_2_inner,
-    bif_getopts_2_inner, bif_getstat_1_inner, bif_getstat_2_inner, bif_handshake_1_inner,
-    bif_handshake_2_inner, bif_listen_2_inner, bif_negotiated_protocol_1_inner,
-    bif_peercert_1_inner, bif_peername_1_inner, bif_recv_2_inner, bif_recv_3_inner,
-    bif_send_2_inner, bif_setopts_2_inner, bif_sockname_1_inner, bif_transport_accept_1_inner,
+    bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_controlling_process_2_shim,
+    bif_getopts_2_shim, bif_getstat_1_shim, bif_getstat_2_shim, bif_handshake_1_shim,
+    bif_handshake_2_shim, bif_listen_2_shim, bif_negotiated_protocol_1_shim, bif_peercert_1_shim,
+    bif_peername_1_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim,
+    bif_sockname_1_shim, bif_transport_accept_1_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -76,105 +76,6 @@ const NEGOTIATED_PROTOCOL_COST: u32 = 3;
 
 /// `ssl:getstat/{1,2}` -- builds a stub stats list; pure term construction.
 const GETSTAT_COST: u32 = 3;
-
-// ---------------------------------------------------------------------------
-// Per-arity shims
-// ---------------------------------------------------------------------------
-
-fn shim_listen_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_listen_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_transport_accept_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_transport_accept_1_inner(args[0].clone())
-}
-
-fn shim_handshake_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_handshake_1_inner(args[0].clone())
-}
-
-fn shim_handshake_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_handshake_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_accept_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_accept_1_inner(args[0].clone())
-}
-
-fn shim_accept_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_accept_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_send_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_send_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_recv_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_recv_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_recv_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_recv_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_close_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_close_1_inner(args[0].clone())
-}
-
-fn shim_peercert_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_peercert_1_inner(args[0].clone())
-}
-
-fn shim_controlling_process_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_controlling_process_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_setopts_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_setopts_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_getopts_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_getopts_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_sockname_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_sockname_1_inner(args[0].clone())
-}
-
-fn shim_peername_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_peername_1_inner(args[0].clone())
-}
-
-fn shim_negotiated_protocol_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_negotiated_protocol_1_inner(args[0].clone())
-}
-
-fn shim_getstat_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_getstat_1_inner(args[0].clone())
-}
-
-fn shim_getstat_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_getstat_2_inner(args[0].clone(), args[1].clone())
-}
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -238,154 +139,151 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "listen",
         arity: 2,
         cost: LISTEN_COST,
-        func: shim_listen_2,
+        func: bif_listen_2_shim,
     },
     BifEntry {
         module: "ssl",
         function: "transport_accept",
         arity: 1,
         cost: TRANSPORT_ACCEPT_COST,
-        func: shim_transport_accept_1,
+        func: bif_transport_accept_1_shim,
     },
     BifEntry {
         module: "ssl",
         function: "handshake",
         arity: 1,
         cost: HANDSHAKE_COST,
-        func: shim_handshake_1,
+        func: bif_handshake_1_shim,
     },
     BifEntry {
         module: "ssl",
         function: "handshake",
         arity: 2,
         cost: HANDSHAKE_COST,
-        func: shim_handshake_2,
+        func: bif_handshake_2_shim,
     },
     BifEntry {
         module: "ssl",
         function: "accept",
         arity: 1,
         cost: ACCEPT_COST,
-        func: shim_accept_1,
+        func: bif_accept_1_shim,
     },
     BifEntry {
         module: "ssl",
         function: "accept",
         arity: 2,
         cost: ACCEPT_COST,
-        func: shim_accept_2,
+        func: bif_accept_2_shim,
     },
     BifEntry {
         module: "ssl",
         function: "send",
         arity: 2,
         cost: SEND_COST,
-        func: shim_send_2,
+        func: bif_send_2_shim,
     },
     BifEntry {
         module: "ssl",
         function: "recv",
         arity: 2,
         cost: RECV_COST,
-        func: shim_recv_2,
+        func: bif_recv_2_shim,
     },
     BifEntry {
         module: "ssl",
         function: "recv",
         arity: 3,
         cost: RECV_COST,
-        func: shim_recv_3,
+        func: bif_recv_3_shim,
     },
     BifEntry {
         module: "ssl",
         function: "close",
         arity: 1,
         cost: CLOSE_COST,
-        func: shim_close_1,
+        func: bif_close_1_shim,
     },
     BifEntry {
         module: "ssl",
         function: "peercert",
         arity: 1,
         cost: PEERCERT_COST,
-        func: shim_peercert_1,
+        func: bif_peercert_1_shim,
     },
     BifEntry {
         module: "ssl",
         function: "controlling_process",
         arity: 2,
         cost: CONTROLLING_PROCESS_COST,
-        func: shim_controlling_process_2,
+        func: bif_controlling_process_2_shim,
     },
     BifEntry {
         module: "ssl",
         function: "setopts",
         arity: 2,
         cost: SETOPTS_COST,
-        func: shim_setopts_2,
+        func: bif_setopts_2_shim,
     },
     BifEntry {
         module: "ssl",
         function: "getopts",
         arity: 2,
         cost: GETOPTS_COST,
-        func: shim_getopts_2,
+        func: bif_getopts_2_shim,
     },
     // ssl:sockname/1 -- local address + port of a TLS listener or socket.
     // Phase 6.2: Bandit / ThousandIsland calls this to discover the bound
     // port after `ssl:listen/2` returns; OTP's clause-based dispatch on
     // `#sslsocket{}` records can never match DREAM's Resource-backed
-    // listen result, so we shim it natively. See `tls::bif_sockname_1_inner`.
+    // listen result, so we shim it natively. See `tls::bif_sockname_1`.
     BifEntry {
         module: "ssl",
         function: "sockname",
         arity: 1,
         cost: SOCKNAME_COST,
-        func: shim_sockname_1,
+        func: bif_sockname_1_shim,
     },
     // ssl:peername/1 -- peer address + port of a connected TLS socket.
     // Phase 6.3: Bandit's `DelegatingHandler:init/1` calls this immediately
     // after acquiring the accepted socket; OTP's clause-based dispatch on
     // `#sslsocket{}` records can never match DREAM's Resource-backed
-    // socket, so we shim it natively. See `tls::bif_peername_1_inner`.
+    // socket, so we shim it natively. See `tls::bif_peername_1`.
     BifEntry {
         module: "ssl",
         function: "peername",
         arity: 1,
         cost: PEERNAME_COST,
-        func: shim_peername_1,
+        func: bif_peername_1_shim,
     },
     // ssl:negotiated_protocol/1 -- the ALPN-negotiated application protocol.
     // Phase 6.3: Bandit's `InitialHandler.handle_connection/2` calls this to
     // choose between HTTP/1.1 and HTTP/2; OTP routes through ssl_gen_statem,
     // which DREAM's Resource-backed socket has no equivalent of. See
-    // `tls::bif_negotiated_protocol_1_inner`.
+    // `tls::bif_negotiated_protocol_1`.
     BifEntry {
         module: "ssl",
         function: "negotiated_protocol",
         arity: 1,
         cost: NEGOTIATED_PROTOCOL_COST,
-        func: shim_negotiated_protocol_1,
+        func: bif_negotiated_protocol_1_shim,
     },
     // ssl:getstat/{1,2} -- stub stats. Bandit / ThousandIsland call this
-    // during socket close for telemetry. OTP dispatches on the
-    // `#sslsocket{}` record shape, which DREAM's Resource-backed socket
-    // can never match -- the resulting function_clause kills the Bandit
-    // handler mid-close and aborts in-flight WS frames. See
-    // `tls::bif_getstat_1_inner` for the full rationale.
+    // during connection lifecycle; OTP returns inet statistics, DREAM
+    // returns a synthesized minimal list.
     BifEntry {
         module: "ssl",
         function: "getstat",
         arity: 1,
         cost: GETSTAT_COST,
-        func: shim_getstat_1,
+        func: bif_getstat_1_shim,
     },
     BifEntry {
         module: "ssl",
         function: "getstat",
         arity: 2,
         cost: GETSTAT_COST,
-        func: shim_getstat_2,
+        func: bif_getstat_2_shim,
     },
 ];
 
