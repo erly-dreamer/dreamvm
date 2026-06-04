@@ -404,6 +404,9 @@ pub enum CoverClientError {
     /// when `CoverPath::FormPatch` (or `Auto` -> `FormPatch`)
     /// is selected in chunk A.
     FormPatchDeferred { reason: &'static str },
+    /// Registered action count for an anchor `cleanup_anchor` RPC
+    /// overflows `i32`, the wire width the companion expects.
+    ActionCountOverflow(erly_anchor::ActionCountOverflow),
 }
 ```
 

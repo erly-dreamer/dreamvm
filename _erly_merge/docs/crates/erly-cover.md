@@ -214,6 +214,13 @@ pub enum CoverError {
     /// was negative or out of range.
     #[error("invalid integer in {field}: {detail}")]
     InvalidInteger { field: &'static str, detail: String },
+
+    /// An item at `item_index` matched the OTP 26 `{Module, Clauses}`
+    /// clause-data shape, which OTP 27+ `cover:import/1` itself rejects
+    /// with `function_clause`. Surfaces as a typed error rather than
+    /// coercing to a bump. See *Out of scope -- Out of domain* for the
+    /// OTP 26 coverage-data situation.
+    Otp26ClauseDataNotSupported { item_index: usize },
 }
 ```
 
