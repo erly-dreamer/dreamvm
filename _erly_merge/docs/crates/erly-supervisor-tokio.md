@@ -75,6 +75,17 @@ accessors, one peer accessor, one graceful shutdown method, one error type
   `erly-node-tokio` at layer 7). Lands when the first node-hosted tokio
   consumer materialises and `erly-node-tokio` reaches readiness.
 
+#### Timeout accessors
+
+```text
+// Per-client RPC timeout (default 5 s). Applies to every async BIF method.
+pub fn rpc_timeout(&self) -> Duration;
+pub fn set_rpc_timeout(&mut self, timeout: Duration);
+```
+
+These accessors mirror the blocking sibling's surface; per-call timeouts
+surface as `SupervisorClientError::RpcTimeout` when exceeded.
+
 ### Async BIF methods
 
 All eight methods are `async fn`, taking `&self`. Each encodes via the
