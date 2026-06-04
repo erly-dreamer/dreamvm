@@ -1,0 +1,281 @@
+# `dream.toml` schema reference
+
+`dream.toml` is DREAM's single-file front door for VM-level knobs:
+node identity, cookie, code paths, logging, crashdump, scheduler
+threads, distribution (TLS + port range + EPMD), cluster seed nodes,
+and the OTP application auto-start list.
+
+**What it does NOT configure:** OTP application environment (AppEnv).
+That is `sys.config`'s domain. `dream.toml` configures *the VM*;
+`sys.config` configures *the applications running on the VM*.
+
+## Precedence
+
+Each field resolves highest-wins across four independent rungs:
+
+    CLI flags  >  environment variables  >  dream.toml  >  built-in defaults
+
+A field absent from `dream.toml` does not override a higher-
+precedence source and does not shadow the built-in default. The
+`[dist] epmd` key is also overridable at the CLI level via
+`--epmd-address`.
+
+Source: `crates/dreamvm-config/src/vm_config.rs`, `resolve()`.
+
+## Top-level keys
+
+### `node`
+
+- **Type:** string (`name@host` or `name` for short names)
+- **Default:** absent (non-distributed node, `nonode@nohost`)
+- **Required:** no
+- **CLI override:** `--name` / `--sname`
+- **Env override:** `DREAM_NODE`
+
+The Erlang node name. Absent means a non-distributed node. Short
+names (`-sname` shape) are set via `--sname` at the CLI; the config
+file carries the resolved name string.
+
+### `cookie`
+
+- **Type:** string
+- **Default:** absent (falls back to `~/.erlang.cookie` at dist start)
+- **Required:** no
+- **CLI override:** `--cookie`
+- **Env override:** `DREAM_COOKIE` or `ERL_COOKIE`
+
+The distribution cookie. Absent means the `~/.erlang.cookie` file
+default, matching OTP's behaviour.
+
+## `[code]` table
+
+### `[code] paths`
+
+- **Type:** array of path strings
+- **Default:** `[]`
+- **Required:** no
+- **CLI override:** none (use `-pa` / `-pz` / `ERL_LIBS` at the CLI)
+
+Additional ebin directories the daemon's code server adds to the
+code path at boot. These sit at precedence rung 3 of the ADR 0010
+path order: below `-pa` / `ERL_LIBS` (CLI rung), above the `.boot`
+`{path,...}` entries. Relative paths are resolved relative to the
+daemon's working directory.
+
+Example:
+
+    [code]
+    paths = ["_build/prod/lib/my_app/ebin", "_build/prod/lib/phoenix/ebin"]
+
+## `[logging]` table
+
+### `[logging] level`
+
+- **Type:** string
+- **Legal values:** `emergency`, `alert`, `critical`, `error`,
+  `warning`, `notice`, `info`, `debug` (OTP logger primary levels)
+- **Default:** `"notice"` (matches OTP `logger_server.erl`)
+- **Required:** no
+- **CLI override:** `--log-level`
+- **Env override:** `DREAM_LOG_LEVEL`
+
+The primary log level fed to `dreamvm-logging::configure`. The CLI
+and env rungs override this.
+
+### `[logging] ring_capacity`
+
+- **Type:** positive integer
+- **Default:** `1024` (mirrors `dreamvm-logging::ring::DEFAULT_CAPACITY`)
+- **Required:** no
+- **CLI override:** none (deployment tuning value)
+
+The recent-event ring-buffer capacity. No CLI or env rung -- this
+is a deployment tuning value set in the file.
+
+## `[crashdump]` table
+
+### `[crashdump] enabled`
+
+- **Type:** boolean
+- **Default:** `true` (matches `erl`'s default: writes `erl_crash.dump`)
+- **Required:** no
+
+Whether a crashdump is written on a fatal fault.
+
+### `[crashdump] path`
+
+- **Type:** path string
+- **Default:** absent (`erl_crash.dump` in the working directory,
+  matching `erl`'s default when `ERL_CRASH_DUMP` is unset)
+- **Required:** no
+
+Output path for the crashdump file.
+
+## `[scheduler]` table
+
+### `[scheduler] schedulers`
+
+- **Type:** positive integer
+- **Default:** absent (one per logical CPU, matching `erl +S`)
+- **Required:** no
+
+Number of scheduler threads. Absent means one scheduler per logical
+CPU, the OTP default.
+
+## `[dist]` table
+
+Distribution knobs. All keys are optional. The TLS keys are
+all-or-nothing: if any one of `tls_cert`, `tls_key`, `tls_ca` is
+present, all three must be present. A half-specified TLS section
+is a loud parse error rather than a silent fall-back to plaintext.
+
+### `[dist] port_min` and `[dist] port_max`
+
+- **Type:** `u16` each
+- **Default:** absent (ephemeral port chosen by OTP `inet_dist`)
+- **Required:** no, but `port_min` and `port_max` must both be present
+  (or both absent); `port_min <= port_max` required.
+- **ADR:** no dedicated ADR; mirrors `inet_dist_listen_min/max`
+
+Pins the distribution listen port to a specific range. The
+acceptance harness uses `port_min = port_max = <port>` to assign
+a single deterministic port per daemon. A half-specified range (only
+`port_min` or only `port_max`) is a parse error.
+
+### `[dist] epmd`
+
+- **Type:** `"host:port"` string (a bare `"host"` without a port is
+  rejected at parse time)
+- **Default:** absent (resolves to `127.0.0.1:4369`, OTP default)
+- **Required:** no
+- **CLI override:** `--epmd-address`
+
+The EPMD daemon address. A non-default value lets a node register
+with a private EPMD on an ephemeral port -- the knob the acceptance
+harness uses to avoid contending for the well-known port 4369 when
+running in parallel with other dist clusters. The CLI flag wins over
+this key.
+
+### `[dist] tls_cert`
+
+- **Type:** path string (PEM certificate chain)
+- **Default:** absent (plaintext distribution)
+- **Required:** if any TLS key is present, all three must be present
+
+This node's certificate chain (PEM).
+
+### `[dist] tls_key`
+
+- **Type:** path string (PEM private key)
+- **Default:** absent
+- **Required:** with `tls_cert` and `tls_ca`
+
+This node's private key (PEM), matching `tls_cert`.
+
+### `[dist] tls_ca`
+
+- **Type:** path string (PEM CA bundle)
+- **Default:** absent
+- **Required:** with `tls_cert` and `tls_key`
+
+The CA bundle (PEM) used to verify the peer's certificate chain.
+
+### `[dist] tls_verify`
+
+- **Type:** string, `"mutual"` or `"server"`
+- **Default:** `"mutual"` when the cert/key/CA are present
+- **Required:** no (but only valid when cert/key/CA are set)
+
+Verify posture for dist TLS:
+- `"mutual"` -- both ends present and verify certificates (mTLS).
+  The production clustered posture.
+- `"server"` -- the initiator verifies the acceptor's cert; the
+  acceptor does not require a client cert.
+
+A `tls_verify` entry without `tls_cert`/`tls_key`/`tls_ca` is a
+parse error.
+
+## `[cluster]` table
+
+### `[cluster] seed_nodes`
+
+- **Type:** array of `"name@host"` strings
+- **Default:** `[]`
+- **Required:** no
+
+Node names the daemon dials on boot and reconnects to on drop,
+forming a static dist mesh. Mirrors the `libcluster` static-seed
+pattern and OTP's `-kernel sync_nodes_optional`. A node's own name
+in the list is dialed-and-ignored. Order is preserved; every seed
+is dialed.
+
+## `[boot]` table
+
+### `[boot] start_apps`
+
+- **Type:** array of OTP application name strings
+- **Default:** `[]`
+- **Required:** no
+- **ADR:** ADR 0012
+
+OTP application names the daemon boots via
+`application:ensure_all_started/1` after the `.boot` script (if
+any) completes. Executed in order; each call blocks until the
+application tree is fully started. An empty list is a no-op (apps
+must be started by the `.boot` script itself or over the wire).
+
+Note: the `controller` knob from ADR 0011's initial draft is
+removed (ADR 0012). The OTP application controller is the canonical
+and only boot path.
+
+## Validation rules
+
+Parse errors are loud (`deny_unknown_fields`); a typo'd key is a
+config error, not a silently-ignored setting.
+
+| Rule | Error |
+| ---- | ----- |
+| Unknown top-level or table key | `ConfigError::Toml` |
+| `port_min` without `port_max` (or vice-versa) | `ConfigError::BadPortRange` |
+| `port_min > port_max` | `ConfigError::BadPortRange` |
+| Any one of `tls_cert`/`tls_key`/`tls_ca` present without all three | `ConfigError::IncompleteTls` |
+| `tls_verify` set without cert/key/CA | `ConfigError::IncompleteTls` |
+| `tls_verify` value other than `"mutual"` or `"server"` | `ConfigError::BadTlsVerify` |
+| `[dist] epmd` not a valid `host:port` address | `ConfigError::BadEpmdAddress` |
+
+## Full example
+
+    node = "n1@127.0.0.1"
+    cookie = "mycluster"
+
+    [code]
+    paths = [
+      "_build/prod/lib/my_app/ebin",
+      "_build/prod/lib/phoenix/ebin",
+    ]
+
+    [logging]
+    level = "info"
+    ring_capacity = 4096
+
+    [crashdump]
+    enabled = true
+    path = "/var/log/dream/n1.dump"
+
+    [scheduler]
+    schedulers = 4
+
+    [dist]
+    port_min = 9100
+    port_max = 9100
+    epmd = "127.0.0.1:14369"
+    tls_cert = "/etc/dream/n1.pem"
+    tls_key  = "/etc/dream/n1.key"
+    tls_ca   = "/etc/dream/ca.pem"
+    tls_verify = "mutual"
+
+    [cluster]
+    seed_nodes = ["n2@127.0.0.1", "n3@127.0.0.1"]
+
+    [boot]
+    start_apps = ["my_app"]

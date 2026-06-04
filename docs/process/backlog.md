@@ -511,11 +511,6 @@ OR a v0.6 docs sprint that prioritises external adopter UX.
   replacement, `vm.args`/`rel/env.sh` flag translation table,
   whether `+S`/`+P`/`+K`/`-name`/`-setcookie` work verbatim.
   Source: Persona 1.
-- **`dream.toml` schema reference.**  ADR 0011's example showed
-  `[boot] controller`; ADR 0012 removed it; there is no current
-  consolidated reference for what `dream.toml` accepts today.
-  Needed: a schema doc covering every section + key + default +
-  legal value range.  Source: Persona 2.
 - **Deploy guide.**  systemd unit + k8s manifest examples,
   foreground/signal/exit-code contract, pidfile/working-dir/log-
   destination defaults, restart-on-crash story.  Source:
@@ -537,16 +532,6 @@ OR a v0.6 docs sprint that prioritises external adopter UX.
   Needed: a matrix of stdlib + Phoenix-stack module coverage with
   per-module status (faithful / stubbed / unimplemented).
   Source: Persona 1.
-- **Alt-BEAM comparison table.**  Persona 3 (the evaluator)
-  noted that DREAM's overview dismisses Lumen/Erjang as "stalled"
-  but does not characterise Lumen's MLIR/AOT vs DREAM's
-  Cranelift JIT, nor GleamVM/Caramel.  A short table (~half page)
-  comparing architectural choices closes this.  Source: Persona 3.
-- **`acceptance/` README.**  The acceptance app directory has
-  no README explaining how it is launched on DREAM, what it
-  proves, or how to extend it.  A short README covering the
-  Counter + PubSub + Presence assertions + run instructions
-  closes this.  Source: Persona 1.
 - **CONTRIBUTING + community surface.**  No issue tracker link,
   contributor guide, security contact, or maintainer-response
   SLA.  Trigger: external interest, which the 1.0 trigger names
