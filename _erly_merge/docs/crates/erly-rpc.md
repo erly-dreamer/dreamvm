@@ -121,6 +121,23 @@ only difference is whether the state machine owns a fabricated
 identity or a hosted one; state-machine logic does not branch
 on which constructor was used.
 
+### Shared types
+
+- `pub struct RpcEnvelope { module: Atom, function: Atom, args: Term, label: &'static str }`
+  -- a fully-encoded RPC call descriptor shared across all phase-9.5
+  codec siblings (`erly-net-kernel`, `erly-global`, `erly-supervisor`,
+  etc.). Each sibling exposes encoder functions that return this type;
+  the caller feeds it directly to `Rpc::call(env.module, env.function,
+  env.args)`. Defined here so the type is identical across crates with
+  no conversion overhead (ADR 0011 consolidation-sweep discipline).
+- `pub fn is_badrpc(term: &Term) -> Option<&Term>`
+  -- the canonical `{badrpc, Reason}` detector. Returns `Some(reason)`
+  when `term` is a 2-tuple whose first element is the atom `badrpc`;
+  `None` otherwise. Every `parse_*_reply` in a phase-9.5 BIF-codec
+  crate MUST call this before success-path pattern matching (per the
+  `is_badrpc` pitfall in CLAUDE.md). Lifted from `erly-cluster` so all
+  phase-9.5 codecs share the same check rather than each duplicating it.
+
 ### Entry points
 
 - `pub fn Rpc::new(local: LocalCaller, spawn_negotiated: bool) -> Rpc`
