@@ -106,7 +106,7 @@ use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
-use dreamvm_resources::{async_bif, socket_delivery};
+use dreamvm_resources::{DistEvent, async_bif, socket_delivery};
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -1744,6 +1744,164 @@ impl Scheduler {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // apply_dist_events -- drain a DistEvent batch into ProcessTable (task #5)
+    // -----------------------------------------------------------------------
+
+    /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
+    ///
+    /// This is the scheduler-drain half of the task-#5 collect+apply split.
+    /// The dist coordinator calls `collect_dist_events` to push events onto a
+    /// `DistInboxSender` without touching the `ProcessTable`; the scheduler
+    /// calls this method at slot entry (chunk 3+) to perform all `ProcessTable`
+    /// mutations.
+    ///
+    /// At chunk 2 this method is also called directly by the node coordinator's
+    /// `poll_all` compatibility path via `process_table_mut()`. It will move
+    /// into `run_one` in chunk 3 when `&mut ProcessTable` is removed from
+    /// `DreamNode::poll_all`.
+    ///
+    /// # Q1 -- noproc MONITOR_P_EXIT reply
+    ///
+    /// When a `MonitorP` event finds the target pid absent, OTP replies with
+    /// `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`). The scheduler
+    /// cannot send wire-level control messages directly (no socket handle). At
+    /// chunk 2, `apply_events_to_table` in `dreamvm-distribution` (layer 8)
+    /// still handles the noproc reply in the `route_events` path. This method
+    /// handles only the pure `ProcessTable` mutations; noproc reply generation
+    /// via the scheduler-only path is deferred to chunk 4.
+    ///
+    /// # Q3 -- DEMONITOR_P async window
+    ///
+    /// OTP also has an async window between a peer sending `DEMONITOR_P` and
+    /// the target draining the signal (demonitor is async at the target's
+    /// signal drain in OTP). DREAM-faithful: a spurious DOWN arriving in this
+    /// window is silently ignored by the local monitor-resolve logic (unknown
+    /// ref -> drop). Confirmed BEAM-compat.
+    pub fn apply_dist_events(&mut self, events: Vec<DistEvent>) {
+        use dreamvm_process::signal_queue::Signal;
+
+        for event in events {
+            match event {
+                DistEvent::Send { to, msg } => {
+                    // `deliver_external` takes `&erly_symbols::Pid`.
+                    self.table.deliver_external(to.inner(), msg);
+                }
+
+                DistEvent::RegSend { to_name, msg } => {
+                    // Resolve name via the scheduler's own atom table. `by_name`
+                    // is a pure lookup (no intern side effect).
+                    let Some(name_idx) = self.atom_table.by_name(&to_name) else {
+                        continue;
+                    };
+                    let Some(dreamvm_process::RegName::Pid(target)) =
+                        self.table.whereis_name(&name_idx)
+                    else {
+                        continue;
+                    };
+                    // `target` from `RegName::Pid` is `erly_symbols::Pid`.
+                    self.table.deliver_external(&target, msg);
+                }
+
+                DistEvent::Exit {
+                    to,
+                    from,
+                    reason: reason_term,
+                    link_exit,
+                } => {
+                    let exit_reason = term_to_exit_reason_sched(reason_term);
+                    // `Signal::Exit.from` is `dreamvm_term::Pid` -- `from` already is.
+                    let signal = Signal::Exit {
+                        from,
+                        reason: exit_reason,
+                        link_exit,
+                        normal_kills: false,
+                    };
+                    let key = dreamvm_distribution_strip_creation(to);
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                }
+
+                DistEvent::Link { to, from } => {
+                    // `Signal::Link.from` is `dreamvm_term::Pid`.
+                    let signal = Signal::Link { from };
+                    let key = dreamvm_distribution_strip_creation(to);
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                }
+
+                DistEvent::MonitorP { to, ref_, by } => {
+                    // `Signal::Monitor.ref_id` is `erly_symbols::Ref`;
+                    // `Signal::Monitor.by` is `dreamvm_term::Pid`.
+                    let signal = Signal::Monitor {
+                        ref_id: ref_.clone().into_inner(),
+                        by,
+                    };
+                    let key = dreamvm_distribution_strip_creation(to.clone());
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                    // Noproc case: the DOP_MONITOR_P_EXIT reply is generated by
+                    // `apply_events_to_table` in the layer-8 `route_events` path
+                    // at chunk 2. The scheduler-only path (chunk 3+) will queue
+                    // the reply via a dedicated pending queue (Q1).
+                }
+
+                DistEvent::DemonitorP { to, ref_ } => {
+                    let key = dreamvm_distribution_strip_creation(to);
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        // `monitors_in` keyed by `erly_symbols::Ref`.
+                        proc.monitors_in.remove(ref_.inner());
+                    }
+                }
+
+                DistEvent::MonitorPExit {
+                    to,
+                    ref_,
+                    from,
+                    reason,
+                } => {
+                    let key = dreamvm_distribution_strip_creation(to.clone());
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        // `Signal::Down.ref_id` is `erly_symbols::Ref`;
+                        // `.pid` is `dreamvm_term::Pid`.
+                        let signal = Signal::Down {
+                            ref_id: ref_.into_inner(),
+                            pid: from,
+                            reason,
+                        };
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                }
+
+                DistEvent::Unlink { to, from, id } => {
+                    // `Signal::Unlink.from` is `dreamvm_term::Pid`.
+                    let signal = Signal::Unlink { from: from.clone() };
+                    let key = dreamvm_distribution_strip_creation(to.clone());
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key.clone());
+                        if id != 0 {
+                            // UNLINK_ID_ACK reply: generated by the layer-8 path
+                            // (`apply_events_to_table`). The scheduler-only path
+                            // (chunk 3+) will queue the reply. For now it is
+                            // handled by the route_events fallback (Q2 compat).
+                        }
+                    }
+                }
+
+                // NodeUp / NodeDown originate from the coordinator lifecycle.
+                DistEvent::NodeUp { .. } | DistEvent::NodeDown { .. } => {}
+            }
+        }
+    }
+
     /// Deliver async socket (A7) and port messages into owner mailboxes, then
     /// wake any parked owners.
     ///
@@ -2513,6 +2671,50 @@ impl Scheduler {
             self.pool.wake(pid);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// apply_dist_events helpers (task #5 chunk 2)
+// ---------------------------------------------------------------------------
+
+/// Convert a DREAM `Term` carrying an exit reason to `ExitReason`.
+///
+/// Mirrors `dreamvm_distribution::router::etf_term_to_exit_reason` but
+/// operates on an already-decoded DREAM `Term` (the Q5 resolution: raw
+/// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
+/// Used by `Scheduler::apply_dist_events` when processing `DistEvent::Exit`.
+fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
+    match &reason.0 {
+        Repr::Atom(idx) => {
+            let name = idx.atom().as_str();
+            if name == "kill" {
+                return ExitReason::Kill;
+            }
+            if name == "normal" {
+                return ExitReason::Normal;
+            }
+            ExitReason::Abnormal(reason)
+        }
+        _ => ExitReason::Abnormal(reason),
+    }
+}
+
+/// Normalise an inbound-from-dist pid for local process-table lookup.
+///
+/// Mirrors `dreamvm_distribution::router::strip_creation`: DREAM mints local
+/// pids with `creation = 0`, but peers stamp the EPMD-assigned creation before
+/// sending the pid back. The process-table key uses `creation = 0`, so the
+/// lookup misses without stripping. Inlined here so `Scheduler::apply_dist_events`
+/// does not depend on `dreamvm-distribution` (layer 8).
+///
+/// Takes `dreamvm_term::Pid` (the type used in `DistEvent`) and returns
+/// `erly_symbols::Pid` (the type used in `ProcessTable`).
+///
+/// OTP source: `erts_pid2proc` in `erl_process.c` -- no creation comparison
+/// for local pids.
+fn dreamvm_distribution_strip_creation(pid: dreamvm_term::Pid) -> ErlPid {
+    let inner = pid.into_inner();
+    ErlPid::new(inner.node().clone(), inner.id(), inner.serial(), 0)
 }
 
 // ---------------------------------------------------------------------------

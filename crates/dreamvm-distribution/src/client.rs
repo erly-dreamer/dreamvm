@@ -26,6 +26,9 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::ProcessTable;
+// `DreamDistEvent` = the DREAM-internal event type from `dreamvm-resources`.
+// `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
+use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
 use dreamvm_term::{Pid as DreamPid, Term};
 use erly_erldist_tls_tokio::{TlsConnectOptions, connect as tls_connect};
 use erly_erldist_tokio::{
@@ -38,7 +41,7 @@ use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 use crate::error::DistError;
 use crate::local_identity::LocalNodeIdentity;
-use crate::router::{RouteOutcome, route_message};
+use crate::router::{RouteOutcome, apply_events_to_table, collect_dist_events, route_message};
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::DistTransport;
@@ -312,11 +315,30 @@ impl PeerConnection {
     /// Route a batch of gathered events (the `ProcessTable` phase).
     ///
     /// The *second* phase: records connection-level link/monitor state, routes
-    /// each `DistEvent::Message` via `router::route_message`, flushes any reply
-    /// (e.g. `UNLINK_ID_ACK`) back over this connection, and reports a close
+    /// each `DistEvent::Message` by first collecting into a [`DreamDistEvent`]
+    /// via [`collect_dist_events`] (no `ProcessTable` touch), then applying via
+    /// [`apply_events_to_table`], flushing any reply (e.g. `UNLINK_ID_ACK`)
+    /// back over this connection, and reporting a close
     /// ([`DistEvent::Closed`]/[`DistEvent::BadFrame`]) as a [`NodeDownCause`] in
     /// [`PollOutcome::closed`]. Splitting gather from route lets the node drive
     /// the I/O wait concurrently while keeping routing single-threaded.
+    ///
+    /// # Structural change (task #5 chunk 2)
+    ///
+    /// Previously this function called `route_message` directly (which mutated
+    /// `ProcessTable` inline). It now uses the two-phase collect+apply pattern:
+    /// `collect_dist_events` pushes a `DreamDistEvent` into a per-message
+    /// temporary inbox (no `ProcessTable` side effects); `apply_events_to_table`
+    /// drains that inbox and performs the `ProcessTable` mutations. This split
+    /// is the precursor to chunk 3, where the dist side pushes to a persistent
+    /// inbox and the scheduler drains at slot entry.
+    ///
+    /// # Connection-level recording (Q2)
+    ///
+    /// Connection-level `dist_links` / `dist_monitors` recording on
+    /// `PeerConnection` still happens here (before the collect call), per the
+    /// design's "option (a)" resolution: only `ProcessTable` writes move to the
+    /// scheduler; connection-level bookkeeping stays dist-side.
     pub async fn route_events(
         &mut self,
         events: Vec<DistEvent>,
@@ -327,19 +349,17 @@ impl PeerConnection {
         for event in events {
             match event {
                 DistEvent::Message(msg) => {
-                    // Record connection-level link/monitor state before routing,
-                    // so the node coordinator can drive the reverse DOP_EXIT /
-                    // DOP_MONITOR_P_EXIT when the local target later exits
-                    // (F-0007 / F-0008) and the nodedown fan-out (C4) when the
-                    // peer drops. The local-side recording (links / monitors_in)
-                    // happens in the signal drain via route_message.
+                    // --- Q2: connection-level recording (dist-side, before collect) ---
+                    // Record link/monitor state on `PeerConnection` so the node
+                    // coordinator can drive the reverse DOP_EXIT / DOP_MONITOR_P_EXIT
+                    // when a local target exits (F-0007 / F-0008), and the nodedown
+                    // fan-out (C4) when the peer drops. Only `ProcessTable` writes
+                    // move to the scheduler; this stays dist-side per design Q2(a).
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
-                            // Strip EPMD creation on `to` so the table key
-                            // matches the local pid (creation=0) when the
-                            // local process later exits and `notify_local_
-                            // exit` looks up by that local pid. See
-                            // `router::strip_creation`.
+                            // Strip EPMD creation on `to` so the table key matches
+                            // the local pid (creation=0) when the process later exits
+                            // and `notify_local_exit` looks up by that local pid.
                             self.dist_links
                                 .insert(crate::router::strip_creation(to.clone()), from.clone());
                         }
@@ -363,31 +383,52 @@ impl PeerConnection {
                         }
                         _ => {}
                     }
-                    let outcome = route_message(msg, proc_table, atom_table);
-                    match outcome {
-                        RouteOutcome::Delivered { .. }
-                        | RouteOutcome::SignalPushed { .. }
-                        | RouteOutcome::MonitorRemoved { .. } => {
-                            routed += 1;
+
+                    // --- Phase 1: collect (no ProcessTable touch) ---
+                    // Push to a temporary per-message inbox. A single wire message
+                    // produces at most one DreamDistEvent; using the inbox here is
+                    // the structural precursor to the persistent inbox in chunk 3.
+                    let (tx, rx) = DistInbox::new();
+                    let pushed = collect_dist_events(msg.as_ref(), atom_table, &tx);
+                    drop(tx);
+
+                    if pushed {
+                        // --- Phase 2: apply (ProcessTable mutations + wire replies) ---
+                        let dream_events: Vec<DreamDistEvent> = rx.drain();
+                        let replies = apply_events_to_table(dream_events, proc_table, atom_table);
+                        routed += 1;
+
+                        // Flush any wire-level replies (UNLINK_ID_ACK, noproc
+                        // MONITOR_P_EXIT) back to the peer.
+                        //
+                        // Exempt from C4c local-node resolution: these replies echo
+                        // identity fields the *remote* peer addressed (the UNLINK_ID
+                        // from/to, the MONITOR_P_EXIT from = the to the peer
+                        // monitored), which already carry DREAM's registered node as
+                        // the peer observed them on the inbound frame.
+                        for reply in replies {
+                            self.conn.send(reply).await?;
                         }
-                        RouteOutcome::SignalPushedWithReply { reply, .. }
-                        | RouteOutcome::ReplyOnly { reply } => {
-                            // E.g. UNLINK_ID_ACK, or a MONITOR_P_EXIT noproc
-                            // reply: flush the reply back to the peer on the
-                            // same connection.
-                            //
-                            // Exempt from C4c local-node resolution: this reply
-                            // echoes identity fields the *remote* peer addressed
-                            // (the UNLINK_ID `from`/`to`, the MONITOR_P_EXIT
-                            // `from` = the `to` the peer monitored), which already
-                            // carry DREAM's registered node as the peer observed
-                            // them on the inbound frame -- not freshly minted
-                            // `nonode@nohost` local pids, so there is nothing to
-                            // substitute.
-                            self.conn.send(*reply).await?;
-                            routed += 1;
+                    } else {
+                        // Message was skipped (deferred op / conversion error).
+                        // Fall back to the old route_message shim for any message
+                        // type not yet handled by collect_dist_events (e.g.
+                        // SpawnRequest, AliasSend, AltactSigSend). These return
+                        // RouteOutcome::Skipped and produce no side effects.
+                        let outcome = route_message(msg, proc_table, atom_table);
+                        match outcome {
+                            RouteOutcome::SignalPushedWithReply { reply, .. }
+                            | RouteOutcome::ReplyOnly { reply } => {
+                                self.conn.send(*reply).await?;
+                                routed += 1;
+                            }
+                            RouteOutcome::Delivered { .. }
+                            | RouteOutcome::SignalPushed { .. }
+                            | RouteOutcome::MonitorRemoved { .. } => {
+                                routed += 1;
+                            }
+                            RouteOutcome::Dropped | RouteOutcome::Skipped { .. } => {}
                         }
-                        RouteOutcome::Dropped | RouteOutcome::Skipped { .. } => {}
                     }
                 }
                 DistEvent::Closed { reason } => {

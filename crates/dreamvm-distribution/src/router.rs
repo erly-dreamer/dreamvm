@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{ExitReason, ProcessTable, RegName, signal_queue::Signal};
+use dreamvm_resources::{DistEvent, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Repr, Term};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::Pid as ErlPid;
@@ -210,6 +211,511 @@ fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
         _ => {}
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// collect_dist_events -- push DistEvents without touching ProcessTable
+// ---------------------------------------------------------------------------
+
+/// Push one decoded distribution message onto a [`DistInboxSender`] as a
+/// [`DistEvent`], without touching `ProcessTable`.
+///
+/// This is the dist-coordinator half of the task-#5 decoupling: all ETF->DREAM
+/// term conversion and `strip_creation` normalization happen here; the
+/// scheduler receives ready-to-apply values via the inbox and performs all
+/// `ProcessTable` mutations itself at slot entry.
+///
+/// # Connection-level recording (Q2)
+///
+/// Per the design, the dist side STILL records `dist_links` / `dist_monitors`
+/// on the `PeerConnection` before pushing the `DistEvent` (the "option (a)"
+/// resolution). Only the `ProcessTable` writes move to the scheduler. Callers
+/// that need connection-level recording (i.e. `PeerConnection::route_events`)
+/// perform that recording before calling this function.
+///
+/// # Noproc MONITOR_P (Q1)
+///
+/// `collect_dist_events` always pushes `DistEvent::MonitorP` without checking
+/// pid liveness -- no `ProcessTable` is available here. The
+/// [`apply_events_to_table`] function handles the noproc case by synthesising
+/// a `MONITOR_P_EXIT noproc` reply. `Scheduler::apply_dist_events` (layer 7)
+/// queues the noproc reply onto `ProcessTable::pending_dist_sends` for the
+/// daemon to flush next loop iteration (chunk 3+ wiring).
+///
+/// # REG_SEND name resolution
+///
+/// `DistEvent::RegSend` carries the registered name as a raw `String` rather
+/// than an `AtomIndex`. The scheduler resolves the name at drain time via its
+/// own `AtomTable` + `ProcessTable::whereis_name`. The atom-table interning
+/// step is skipped here to avoid the `Result` that intern can return; a name
+/// the local node has never seen cannot name a live process, so it will drop
+/// silently at the scheduler side (matching OTP behaviour).
+///
+/// # Return value
+///
+/// `true` when at least one `DistEvent` was pushed; `false` for messages that
+/// are skipped entirely (deferred ops, unsupported variants, conversion errors).
+pub fn collect_dist_events(
+    msg: &DistMessage,
+    atom_table: &Arc<AtomTable>,
+    inbox: &DistInboxSender,
+) -> bool {
+    // `DistEvent` pids/refs use `dreamvm_term` wrappers (ADR 0004); `DistMessage`
+    // uses `erly_symbols` types directly. `.into()` converts via the From impls
+    // in `dreamvm_term::identity`. `strip_creation` operates on `erly_symbols::Pid`
+    // and the result is wrapped for the `DistEvent` field.
+    match msg {
+        // -------------------------------------------------------------------
+        // SEND -- deliver a message to a local pid by pid.
+        // -------------------------------------------------------------------
+        DistMessage::Send { to, message, .. } => {
+            trace_pg_payload(message, "SEND", to.node().as_str(), to.id());
+            match etf_to_dream(message, atom_table) {
+                Ok(dream_msg) => {
+                    inbox.push(DistEvent::Send {
+                        to: strip_creation(to.clone()).into(),
+                        msg: dream_msg,
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // SEND_SENDER -- same delivery path as SEND, sender pid for tracing.
+        // -------------------------------------------------------------------
+        DistMessage::SendSender { to, message, .. } => {
+            trace_pg_payload(message, "SEND_SENDER", to.node().as_str(), to.id());
+            match etf_to_dream(message, atom_table) {
+                Ok(dream_msg) => {
+                    inbox.push(DistEvent::Send {
+                        to: strip_creation(to.clone()).into(),
+                        msg: dream_msg,
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // REG_SEND -- deliver a message to a locally-registered name.
+        //
+        // The registered name is pushed as a raw String; the scheduler or
+        // apply_events_to_table resolves it to a pid at drain time.
+        // -------------------------------------------------------------------
+        DistMessage::RegSend {
+            to_name, message, ..
+        } => {
+            trace_pg_payload(message, "REG_SEND", to_name.as_str(), 0);
+            match etf_to_dream(message, atom_table) {
+                Ok(dream_msg) => {
+                    inbox.push(DistEvent::RegSend {
+                        to_name: to_name.as_str().to_owned(),
+                        msg: dream_msg,
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // EXIT (link-propagated) -- DOP_EXIT.
+        // -------------------------------------------------------------------
+        DistMessage::Exit {
+            from, to, reason, ..
+        } => match etf_to_dream(reason, atom_table) {
+            Ok(reason_term) => {
+                inbox.push(DistEvent::Exit {
+                    to: strip_creation(to.clone()).into(),
+                    from: from.clone().into(),
+                    reason: reason_term,
+                    link_exit: true,
+                });
+                true
+            }
+            Err(_) => false,
+        },
+
+        // -------------------------------------------------------------------
+        // EXIT2 -- direct erlang:exit/2 (not link-propagated).
+        // -------------------------------------------------------------------
+        DistMessage::Exit2 {
+            from, to, reason, ..
+        } => match etf_to_dream(reason, atom_table) {
+            Ok(reason_term) => {
+                inbox.push(DistEvent::Exit {
+                    to: strip_creation(to.clone()).into(),
+                    from: from.clone().into(),
+                    reason: reason_term,
+                    link_exit: false,
+                });
+                true
+            }
+            Err(_) => false,
+        },
+
+        // -------------------------------------------------------------------
+        // PAYLOAD_EXIT / PAYLOAD_EXIT2 -- payload variants.
+        // -------------------------------------------------------------------
+        DistMessage::PayloadExit {
+            from, to, reason, ..
+        } => match etf_to_dream(reason, atom_table) {
+            Ok(reason_term) => {
+                inbox.push(DistEvent::Exit {
+                    to: strip_creation(to.clone()).into(),
+                    from: from.clone().into(),
+                    reason: reason_term,
+                    link_exit: true,
+                });
+                true
+            }
+            Err(_) => false,
+        },
+
+        DistMessage::PayloadExit2 {
+            from, to, reason, ..
+        } => match etf_to_dream(reason, atom_table) {
+            Ok(reason_term) => {
+                inbox.push(DistEvent::Exit {
+                    to: strip_creation(to.clone()).into(),
+                    from: from.clone().into(),
+                    reason: reason_term,
+                    link_exit: false,
+                });
+                true
+            }
+            Err(_) => false,
+        },
+
+        // -------------------------------------------------------------------
+        // LINK -- remote process establishes a link to a local one.
+        // -------------------------------------------------------------------
+        DistMessage::Link { from, to } => {
+            inbox.push(DistEvent::Link {
+                to: strip_creation(to.clone()).into(),
+                from: from.clone().into(),
+            });
+            true
+        }
+
+        // -------------------------------------------------------------------
+        // MONITOR_P (pid target) -- remote process monitors a local one.
+        // Name-targeted monitors stay deferred (same as the old path).
+        // -------------------------------------------------------------------
+        DistMessage::MonitorP { from, to, ref_ } => match to {
+            MonitorTarget::Pid(target_pid) => {
+                inbox.push(DistEvent::MonitorP {
+                    to: strip_creation(target_pid.clone()).into(),
+                    ref_: ref_.clone().into(),
+                    by: from.clone().into(),
+                });
+                true
+            }
+            MonitorTarget::Name(_) => false,
+        },
+
+        // -------------------------------------------------------------------
+        // DEMONITOR_P (pid target) -- remote process removes a monitor.
+        // -------------------------------------------------------------------
+        DistMessage::DemonitorP { to, ref_, .. } => match to {
+            MonitorTarget::Pid(watched) => {
+                inbox.push(DistEvent::DemonitorP {
+                    to: strip_creation(watched.clone()).into(),
+                    ref_: ref_.clone().into(),
+                });
+                true
+            }
+            MonitorTarget::Name(_) => false,
+        },
+
+        // -------------------------------------------------------------------
+        // MONITOR_P_EXIT -- a monitored remote process exited.
+        // -------------------------------------------------------------------
+        DistMessage::MonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        } => {
+            let from_pid = match from {
+                MonitorTarget::Pid(p) => p.clone(),
+                MonitorTarget::Name(_) => return false,
+            };
+            match etf_to_dream(reason, atom_table) {
+                Ok(reason_term) => {
+                    inbox.push(DistEvent::MonitorPExit {
+                        to: strip_creation(to.clone()).into(),
+                        ref_: ref_.clone().into(),
+                        from: from_pid.into(),
+                        reason: reason_term,
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // PAYLOAD_MONITOR_P_EXIT -- payload variant of MONITOR_P_EXIT.
+        // -------------------------------------------------------------------
+        DistMessage::PayloadMonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        } => {
+            let from_pid = match from {
+                MonitorTarget::Pid(p) => p.clone(),
+                MonitorTarget::Name(_) => return false,
+            };
+            match etf_to_dream(reason, atom_table) {
+                Ok(reason_term) => {
+                    inbox.push(DistEvent::MonitorPExit {
+                        to: strip_creation(to.clone()).into(),
+                        ref_: ref_.clone().into(),
+                        from: from_pid.into(),
+                        reason: reason_term,
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // UNLINK_ID -- OTP-23 unlink protocol.
+        // -------------------------------------------------------------------
+        DistMessage::UnlinkId { id, from, to } => {
+            inbox.push(DistEvent::Unlink {
+                to: strip_creation(to.clone()).into(),
+                from: from.clone().into(),
+                id: *id,
+            });
+            true
+        }
+
+        // All other variants are skipped (deferred or no-op at this version).
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// apply_events_to_table -- apply a batch of DistEvents to ProcessTable
+// ---------------------------------------------------------------------------
+
+/// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
+///
+/// This is the receiving half of `collect_dist_events`: it performs the
+/// `ProcessTable` mutations that `route_message` used to do inline, now driven
+/// by the `DistEvent` enum rather than the raw `DistMessage`.
+///
+/// # Return value
+///
+/// Returns the list of reply messages that must be sent back to the peer on
+/// the same connection:
+///
+/// - `DistMessage::MonitorPExit { reason: noproc }` when a `MonitorP` event
+///   finds the target pid absent (OTP `dist.c:2379-2412`).
+/// - `DistMessage::UnlinkIdAck` for `Unlink` events with a non-zero `id`
+///   (OTP `erl_proc_sig_queue.c:2753`).
+///
+/// The caller (`PeerConnection::route_events`) is responsible for flushing
+/// these replies back over the wire.
+///
+/// # Layer note
+///
+/// This function lives in `dreamvm-distribution` (layer 8) because it needs
+/// both `ProcessTable` (layer 6) and `DistMessage` (from `erly-erldist-tokio`).
+/// `Scheduler::apply_dist_events` (layer 7) performs the equivalent mutations
+/// without generating wire-level reply messages -- that is the chunk-3+ path
+/// where the scheduler drives the inbox at slot entry.
+pub(crate) fn apply_events_to_table(
+    events: Vec<DistEvent>,
+    table: &mut ProcessTable,
+    atom_table: &Arc<AtomTable>,
+) -> Vec<DistMessage> {
+    // `DistEvent` pids/refs use `dreamvm_term` wrappers; `ProcessTable`
+    // and `Signal` types use `erly_symbols` types directly (ErlPid / ErlRef).
+    // `.into_inner()` / `.inner()` unwrap the wrappers for table lookups and
+    // signal construction; `strip_creation` runs on the unwrapped `erly_symbols::Pid`.
+    let mut replies: Vec<DistMessage> = Vec::new();
+    for event in events {
+        match event {
+            DistEvent::Send { to, msg } => {
+                // `deliver_external` takes `&erly_symbols::Pid`.
+                table.deliver_external(to.inner(), msg);
+            }
+
+            DistEvent::RegSend { to_name, msg } => {
+                // Resolve the registered name. `by_name` is a pure lookup (no
+                // interning side effect); a name the local node has never seen
+                // cannot name a live process, so drop silently.
+                let Some(name_idx) = atom_table.by_name(&to_name) else {
+                    continue;
+                };
+                let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
+                    continue;
+                };
+                // `target` is `erly_symbols::Pid` (from `RegName::Pid`).
+                table.deliver_external(&target, msg);
+            }
+
+            DistEvent::Exit {
+                to,
+                from,
+                reason: reason_term,
+                link_exit,
+            } => {
+                // `registered_name` takes `&erly_symbols::Pid`.
+                if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+                    let to_label = table
+                        .registered_name(to.inner())
+                        .map(|atom| atom.as_str().to_string());
+                    if to_label.as_deref() == Some(target_name.as_str()) {
+                        let via = if link_exit {
+                            "dist-link-prop"
+                        } else {
+                            "dist-exit/2"
+                        };
+                        eprintln!(
+                            "dreamvm-exit-to from={from:?} to={to:?}:{target_name} \
+                             reason={reason_term:?} link_exit={link_exit} via={via}",
+                        );
+                    }
+                }
+                let exit_reason = term_to_exit_reason(reason_term);
+                // `Signal::Exit.from` is `dreamvm_term::Pid` -- `from` is already that.
+                let signal = Signal::Exit {
+                    from,
+                    reason: exit_reason,
+                    link_exit,
+                    normal_kills: false,
+                };
+                let key = strip_creation(to.into_inner());
+                if let Some(proc) = table.get_mut(&key) {
+                    proc.push_signal(signal);
+                    table.pending_wakeups.push(key);
+                }
+            }
+
+            DistEvent::Link { to, from } => {
+                // `Signal::Link.from` is `dreamvm_term::Pid`.
+                let signal = Signal::Link { from };
+                let key = strip_creation(to.into_inner());
+                if let Some(proc) = table.get_mut(&key) {
+                    proc.push_signal(signal);
+                    table.pending_wakeups.push(key);
+                }
+            }
+
+            DistEvent::MonitorP { to, ref_, by } => {
+                // `Signal::Monitor.ref_id` is `erly_symbols::Ref`; `ref_` is `dreamvm_term::Ref`.
+                let signal = Signal::Monitor {
+                    ref_id: ref_.clone().into_inner(),
+                    by: by.clone(),
+                };
+                let key = strip_creation(to.clone().into_inner());
+                if let Some(proc) = table.get_mut(&key) {
+                    proc.push_signal(signal);
+                    table.pending_wakeups.push(key);
+                } else {
+                    // Target absent: synthesise noproc reply per OTP
+                    // dist.c:2379-2412. `DistMessage.to` and `from` are
+                    // `erly_symbols::Pid`; unwrap the `dreamvm_term` wrappers.
+                    let noproc = erly_etf::Term::Atom(
+                        erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
+                    );
+                    replies.push(DistMessage::MonitorPExit {
+                        from: MonitorTarget::Pid(to.into_inner()),
+                        to: by.into_inner(),
+                        ref_: ref_.into_inner(),
+                        reason: noproc,
+                    });
+                }
+            }
+
+            DistEvent::DemonitorP { to, ref_ } => {
+                let key = strip_creation(to.into_inner());
+                if let Some(proc) = table.get_mut(&key) {
+                    // `monitors_in` keyed by `erly_symbols::Ref`.
+                    proc.monitors_in.remove(ref_.inner());
+                }
+                // Target gone: no-op (OTP semantics).
+            }
+
+            DistEvent::MonitorPExit {
+                to,
+                ref_,
+                from,
+                reason,
+            } => {
+                let key = strip_creation(to.clone().into_inner());
+                if let Some(proc) = table.get_mut(&key) {
+                    // `Signal::Down.ref_id` is `erly_symbols::Ref`; `pid` is `dreamvm_term::Pid`.
+                    let signal = Signal::Down {
+                        ref_id: ref_.into_inner(),
+                        pid: from,
+                        reason,
+                    };
+                    proc.push_signal(signal);
+                    table.pending_wakeups.push(key);
+                }
+            }
+
+            DistEvent::Unlink { to, from, id } => {
+                // `Signal::Unlink.from` is `dreamvm_term::Pid`.
+                let signal = Signal::Unlink { from: from.clone() };
+                let key = strip_creation(to.clone().into_inner());
+                if let Some(proc) = table.get_mut(&key) {
+                    proc.push_signal(signal);
+                    table.pending_wakeups.push(key.clone());
+                    if id != 0 {
+                        // UNLINK_ID_ACK: from = our local pid (to), to = remote (from).
+                        // `DistMessage.from` and `.to` are `erly_symbols::Pid`.
+                        replies.push(DistMessage::UnlinkIdAck {
+                            id,
+                            from: to.into_inner(),
+                            to: from.into_inner(),
+                        });
+                    }
+                }
+                // Dead pid: silent drop, no ack.
+            }
+
+            // NodeUp / NodeDown originate from the coordinator lifecycle, not
+            // from individual wire messages. No-op here.
+            DistEvent::NodeUp { .. } | DistEvent::NodeDown { .. } => {}
+        }
+    }
+    replies
+}
+
+// ---------------------------------------------------------------------------
+// Term -> ExitReason conversion (dist-event path)
+// ---------------------------------------------------------------------------
+
+/// Convert a DREAM `Term` carrying an exit reason to [`ExitReason`].
+///
+/// Used by [`apply_events_to_table`] when processing [`DistEvent::Exit`]
+/// events, where the reason is stored as a `Term` (the Q5 resolution: raw
+/// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
+fn term_to_exit_reason(reason: Term) -> ExitReason {
+    match &reason.0 {
+        Repr::Atom(idx) => {
+            let name = idx.atom().as_str();
+            if name == "kill" {
+                return ExitReason::Kill;
+            }
+            if name == "normal" {
+                return ExitReason::Normal;
+            }
+            ExitReason::Abnormal(reason)
+        }
+        _ => ExitReason::Abnormal(reason),
+    }
 }
 
 /// The outcome of routing a single incoming distribution message.
@@ -1556,5 +2062,126 @@ mod tests {
 
         let outcome = route_message(msg, &mut table, &at);
         assert!(matches!(outcome, RouteOutcome::SignalPushed { .. }));
+    }
+
+    // -----------------------------------------------------------------------
+    // collect_dist_events tests (task #5 chunk 2)
+    // -----------------------------------------------------------------------
+
+    /// `SEND` on the wire pushes exactly one `DistEvent::Send` onto the inbox.
+    ///
+    /// Verifies the basic collect path: ETF conversion + strip_creation happen
+    /// inside `collect_dist_events`, not in the caller. The inbox sender/receiver
+    /// pair confirms the event arrives and carries the correct target pid (with
+    /// creation stripped) and the decoded message term.
+    #[test]
+    fn collect_dist_events_pushes_send() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let pid = {
+            let mut table = process_table(&at);
+            // Spawn to get a valid local pid, then give it an EPMD creation so
+            // we can verify strip_creation zeroes it back on collection.
+            let raw = spawn_pid(&mut table);
+            ErlPid::new(raw.node().clone(), raw.id(), raw.serial(), 7)
+        };
+
+        let msg = DistMessage::Send {
+            to: pid.clone(),
+            message: EtfTerm::Integer(42),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(pushed, "SEND must push a DistEvent");
+
+        let drained = rx.drain();
+        assert_eq!(drained.len(), 1);
+        match &drained[0] {
+            dreamvm_resources::DistEvent::Send { to, msg: m } => {
+                // creation must be stripped to 0.
+                assert_eq!(
+                    to.inner().creation(),
+                    0,
+                    "strip_creation must zero creation"
+                );
+                assert_eq!(to.inner().id(), pid.id(), "pid id preserved");
+                assert!(
+                    matches!(m.0, dreamvm_term::Repr::Int(42)),
+                    "message term must be Int(42)"
+                );
+            }
+            other => panic!("expected DistEvent::Send, got {other:?}"),
+        }
+    }
+
+    /// `EXIT` on the wire pushes `DistEvent::Exit` with the reason as a raw
+    /// `Term`, not an `ExitReason`. This is the Q5 design choice: `DistEvent`
+    /// stays at layer 5 by carrying raw `Term`s for exit reasons.
+    ///
+    /// Also confirms `link_exit` is set correctly for DOP_EXIT vs DOP_EXIT2:
+    /// - `DOP_EXIT` (link-propagated) sets `link_exit = true`.
+    /// - `DOP_EXIT2` (direct `exit/2`) sets `link_exit = false`.
+    #[test]
+    fn collect_dist_events_pushes_exit_with_term_reason() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let to_pid = make_erl_pid("nonode@nohost");
+        let from_pid = make_erl_pid("remote@host");
+
+        // DOP_EXIT -> link_exit = true, reason as Term (not ExitReason).
+        let msg_link = DistMessage::Exit {
+            from: from_pid.clone(),
+            to: to_pid.clone(),
+            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
+            trace_token: None,
+        };
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg_link, &at, &tx);
+        drop(tx);
+        assert!(pushed);
+        let events = rx.drain();
+        match &events[0] {
+            DistEvent::Exit {
+                link_exit: true,
+                reason,
+                ..
+            } => {
+                // Reason must be a Term (atom `shutdown`), not ExitReason.
+                assert!(
+                    matches!(&reason.0, dreamvm_term::Repr::Atom(_)),
+                    "exit reason must be a raw Term atom"
+                );
+            }
+            other => panic!("DOP_EXIT must push Exit{{link_exit:true}}; got {other:?}"),
+        }
+
+        // DOP_EXIT2 -> link_exit = false.
+        let msg_direct = DistMessage::Exit2 {
+            from: from_pid.clone(),
+            to: to_pid.clone(),
+            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
+            trace_token: None,
+        };
+        let (tx2, rx2) = DistInbox::new();
+        collect_dist_events(&msg_direct, &at, &tx2);
+        drop(tx2);
+        let events2 = rx2.drain();
+        assert!(
+            matches!(
+                &events2[0],
+                DistEvent::Exit {
+                    link_exit: false,
+                    ..
+                }
+            ),
+            "DOP_EXIT2 must push Exit{{link_exit:false}}"
+        );
     }
 }
