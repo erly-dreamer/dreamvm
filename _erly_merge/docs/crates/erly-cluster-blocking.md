@@ -269,6 +269,10 @@ earned.
 
 ## Test strategy
 
+- **No oracle file.** Per ADR 0016 (adapter-crate carve-out),
+  wire-format oracles live one layer down in `erly-erldist`;
+  this wrapper adds no new wire interpretation. The real-OTP
+  integration test is the live differential.
 - **Unit tests** for the error-mapping `From` impls and the lifecycle
   invariants.
 - **Mock-adapter tests** (`tests/lifecycle.rs`) confirm call

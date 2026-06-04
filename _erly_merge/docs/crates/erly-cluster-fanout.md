@@ -554,12 +554,14 @@ peers) is out of scope.
   and node lifecycles via RAII guards mirroring
   `erly-erldist-blocking::tests::realotp` and
   `erly-dist-pool-blocking::tests::realotp`.
-- **No oracle file.** Per ADR 0016, composition / adapter
-  crates inherit oracles from their dependencies. The
-  wire-format truth lives in `erly-erldist` and
-  `erly-rpc`; the per-verb reply shapes are exercised by
-  `erly-cluster`'s tests; the live differential surface is
-  the integration test.
+- **No oracle file.** This crate adds no wire-format
+  interpretation; fleet operation is a composition of
+  `erly-cluster` session verbs over pool-managed connections.
+  Oracle coverage lives in `erly-erldist` (oracle-backed) and
+  `erly-cluster` (inline-parsing oracle gap documented in the
+  batch-4 audit); the per-verb reply shapes are exercised by
+  `erly-cluster`'s tests. The integration test is the live
+  differential.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Same
   trigger as the parallel-fan-out deferred entry above.
 

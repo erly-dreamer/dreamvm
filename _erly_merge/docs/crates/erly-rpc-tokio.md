@@ -290,8 +290,10 @@ at the pool tier and above, and `erly-rpc-tokio` is below it.
 
 - [x] `just preflight` passes.
 - [x] Layer 5 in xtask layer map.
-- [x] Inherits `erly-rpc`'s ADR 0008 oracle (state machine
-  semantics).
+- [x] Correctness pinned by the sibling-equivalence oracle in
+  `erly-erldist-tokio` (blocking and tokio adapters against the
+  same live OTP peer) and the `erly-rpc`-backed unit tests for
+  the drive-loop and cancellation paths.
 - [x] Sibling-equivalence tests vs `erly-rpc-blocking::drive`:
   same inputs produce same outputs.
 - [x] Cancellation-safety tests on all async methods.
@@ -316,14 +318,18 @@ Trusts the configured adapter; same as `erly-rpc-blocking`.
 - Property tests for multi-pending dispatch correctness.
 - Cancellation-safety at each await point.
 - Driver-panic / adapter-error propagation.
-- No per-driver realotp test in this crate. Live OTP
-  differential coverage is provided at the stack level by
-  `erly-erldist-tokio`'s `sibling_equivalence_oracle` test,
-  which connects both the blocking and tokio adapters to a
-  real OTP peer and compares post-handshake state. Per ADR
-  0016 the oracle for the adapter tier lives in
-  `erly-erldist`; a dedicated per-driver realotp test is not
-  required here.
+- No ADR-0008 differential oracle, and not via a carve-out:
+  ADR 0008 governs format and protocol crates, and this crate
+  is neither. It encodes nothing and decodes nothing -- it
+  drives `erly-rpc`'s state machine (whose wire-envelope shapes
+  are pinned by `erly-rpc`'s own oracle) and threads
+  already-decoded reply `Term`s through. There is no wire
+  surface of its own to pin, so ADR 0008 does not apply.
+  Live OTP differential coverage is provided at the stack
+  level by `erly-erldist-tokio`'s `sibling_equivalence_oracle`
+  test (blocking and tokio adapters against the same live OTP
+  peer); a dedicated per-driver realotp test is not required
+  here.
 
 ## Performance budget
 

@@ -233,11 +233,11 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 - **Per-call timeout overrides.** v0.1 carries a client-wide default plus
   `set_timeout`. Per-call overrides are mechanical but multiply the surface;
   lands if a consumer surfaces the need.
-- **Differential oracle.** Not applicable per ADR 0016; this is a view crate
-  (the wire-format oracle lives in `erly-cluster`, `erly-etf`, and the codec
-  siblings it aggregates). `ClusterTokioClient` exercises the same codec paths
-  as `erly-cluster-blocking`; the blocking sibling's real-OTP integration tests
-  are the cross-codec defense.
+- **Differential oracle.** Not applicable per ADR 0016 (adapter-crate
+  carve-out); the wire-format oracle lives in `erly-cluster`, `erly-etf`,
+  and the codec siblings it aggregates. `ClusterTokioClient` exercises the
+  same codec paths as `erly-cluster-blocking`; the blocking sibling's
+  real-OTP integration tests are the cross-codec defense.
 
 ## Definition of done for v0.1
 
@@ -282,7 +282,7 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
   sibling's real-OTP integration suite exercises the same codec paths; no
   async-specific OTP scenario has emerged that the mock suite cannot cover.
   Deferred until a consumer surfaces the need.
-- No oracle file per ADR 0016 (view-crate carve-out; wire-format oracle
+- No oracle file per ADR 0016 (adapter-crate carve-out; wire-format oracle
   lives in `erly-cluster`, `erly-etf`, and the codec siblings).
 - Layer 7 entry in `crates/xtask/src/main.rs::layer_map`.
 - Scope-doc Status `ready (v0.1)` and `02-roadmap.md` row updated.
@@ -304,8 +304,8 @@ total call latency on a localhost peer.
   invariants, round-trip calls, outbound-drain verification, all error paths,
   all five `drive_codec` methods, deadline path, cancellation safety.
   Uses `erly_otp_harness::mock_async::MockAsyncAdapter`.
-- **No oracle file.** Per ADR 0016: view crate; inherits oracle from
-  `erly-cluster` and `erly-etf`.
+- **No oracle file.** Per ADR 0016 (adapter-crate carve-out); inherits
+  oracle from `erly-cluster` and `erly-etf`.
 - **No real-OTP integration test at v0.1.** The blocking sibling's integration
   suite covers the codec paths. Deferred until a tokio-specific OTP scenario
   surfaces.
@@ -348,7 +348,7 @@ practice the BEAM RPC model is request-reply and calls are sequential).
 ## Cross-references
 
 - ADR 0009 -- same-layer DAG rule.
-- ADR 0016 -- view-crate oracle carve-out.
+- ADR 0016 -- adapter-crate oracle carve-out.
 - ADR 0017 -- sans-io / -live split pattern.
 - ADR 0022 -- identity sources (standalone vs Node-bound constructors).
 - ADR 0026 -- `NodeDownReason` payload on `NodeDown`.
