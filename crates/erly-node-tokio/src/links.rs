@@ -48,6 +48,12 @@ impl LinkRegistry {
             .unwrap_or_default()
     }
 
+    /// Number of distinct pids tracked (each pid with at least one link has
+    /// one entry). Used only by test seams.
+    pub(crate) fn tracked_pid_count(&self) -> usize {
+        self.links.len()
+    }
+
     /// Remove `pid` from the registry entirely and return all pids that were
     /// linked to it.
     pub(crate) fn remove_pid(&mut self, pid: &Pid) -> Vec<Pid> {

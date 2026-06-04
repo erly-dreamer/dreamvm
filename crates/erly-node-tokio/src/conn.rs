@@ -334,9 +334,10 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         }
         // Op 1: LINK -- inbound record. The peer established a link from a
         // remote pid to one of our local pids.
-        // Mirrors blocking node.rs:1967-1970.
+        // If `to` is dead, reply EXIT(noproc) and record nothing.
+        // Mirrors blocking node.rs DistMessage::Link arm.
         DistMessage::Link { from, to } => {
-            core.record_inbound_link(from, to);
+            core.record_inbound_link(from, to, peer_name);
         }
         // Op 35: UNLINK_ID -- remove the link and send the ack.
         // Mirrors blocking node.rs:1971-1982.

@@ -428,6 +428,13 @@ impl NodeCore {
         self.name_targeted_by_pid.len()
     }
 
+    /// Test seam: number of distinct pids tracked by the link registry
+    /// (each pid with at least one live link contributes one entry).
+    /// Lets tests assert that inbound `DOP_LINK` to a dead pid records nothing.
+    pub(crate) fn link_tracked_pid_count(&self) -> usize {
+        self.links.tracked_pid_count()
+    }
+
     /// Record a name-targeted monitor with a resolved local pid.
     ///
     /// Two call sites:
@@ -1191,12 +1198,37 @@ impl NodeCore {
         self.mailbox_manager.unsubscribe(pid);
     }
 
-    /// Record an inbound `DOP_LINK`: the peer established a link from `from`
+    /// Handle an inbound `DOP_LINK`: the peer established a link from `from`
     /// (remote pid) to `to` (local pid).
     ///
-    /// Mirrors `erly-node-blocking::node.rs:1967-1969`.
-    pub(crate) fn record_inbound_link(&mut self, from: Pid, to: Pid) {
-        self.links.add(from, to);
+    /// OTP-faithful: if `to` is not alive, queue an immediate
+    /// `DOP_EXIT(noproc)` back to `from` via the peer sender and record
+    /// nothing. Otherwise record the link.
+    ///
+    /// OTP reference: `dist.c:2244-2271`. When `erts_proc_sig_send_link`
+    /// fails (process not found), OTP calls
+    /// `erts_dsig_send_exit(&ctx, to, from, am_noproc)`.
+    ///
+    /// Mirrors `erly-node-blocking::node.rs` `DistMessage::Link` arm.
+    pub(crate) fn record_inbound_link(&mut self, from: Pid, to: Pid, peer: &NodeName) {
+        use erly_erldist::DistMessage;
+        use erly_etf::Term;
+        use erly_symbols::Atom;
+
+        if self.is_local_pid(&to) && !self.mailbox_manager.contains(&to) {
+            // Dead local pid. Reply EXIT(noproc) to the linking peer pid.
+            let noproc = Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8");
+            let exit_msg = DistMessage::Exit {
+                from: to,
+                to: from,
+                reason: Term::Atom(noproc),
+                trace_token: None,
+            };
+            let _ = self.send_to_peer_tx(peer, exit_msg);
+            // Record nothing.
+        } else {
+            self.links.add(from, to);
+        }
     }
 
     /// Remove the link between `from` and `to` for an inbound `DOP_UNLINK_ID`,

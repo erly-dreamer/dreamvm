@@ -451,6 +451,15 @@ impl Node {
         self.core.lock().await.name_targeted_by_pid_len()
     }
 
+    /// Test seam: number of distinct pids tracked by the link registry.
+    ///
+    /// Used to assert that inbound `DOP_LINK` to a dead local pid records
+    /// nothing in the link registry (the count stays at baseline).
+    #[doc(hidden)]
+    pub async fn _test_link_tracked_pid_count(&self) -> usize {
+        self.core.lock().await.link_tracked_pid_count()
+    }
+
     /// Acquire a synchronous [`NodeSubstrate`](crate::NodeSubstrate) guard.
     ///
     /// Awaits the core lock and returns a [`crate::NodeSubstrateGuard`] that

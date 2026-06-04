@@ -659,3 +659,88 @@ async fn mode_b_inbound_monitor_p_unresolvable_name_records_nothing() {
         baseline, after,
     );
 }
+
+/// Inbound `DOP_LINK` whose `to` pid is dead must send `EXIT(noproc)` back to
+/// the linking peer and record nothing in the link registry.
+///
+/// OTP reference: `dist.c:2244-2271` (DOP_LINK handler). When
+/// `erts_proc_sig_send_link` fails because the target process does not exist,
+/// OTP calls `erts_dsig_send_exit(&ctx, to, from, am_noproc)`.
+///
+/// Before the fix: `record_inbound_link` called `self.links.add(from, to)`
+/// unconditionally, leaving an orphan entry and never notifying the peer.
+#[tokio::test]
+async fn mode_b_inbound_link_to_dead_pid_sends_exit_noproc() {
+    let server = Node::start_no_epmd(test_config("erly-link-dead-server@127.0.0.1"))
+        .await
+        .expect("server start_no_epmd");
+    let client = Node::new(test_config("erly-link-dead-client@127.0.0.1")).expect("client new");
+    let server_name = server.name().clone();
+
+    let handle = client
+        .connect_to_addr(
+            server_name,
+            server.listen_addr().expect("server listen addr"),
+        )
+        .await
+        .expect("client connect_to_addr");
+    wait_for_peer(&server, client.name()).await;
+
+    // Allocate a server-local pid but do NOT subscribe it -- it is dead.
+    let dead_server_pid = server.local_pid().await;
+    assert!(
+        !server.is_process_alive(&dead_server_pid).await,
+        "unsubscribed pid must not be alive"
+    );
+
+    // Allocate a client-side pid and subscribe a trap_exit mailbox so we can
+    // observe the inbound EXIT(noproc) reply the server sends back.
+    let (client_linking_pid, mut client_mailbox) = client
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: true,
+        })
+        .await;
+
+    let baseline = server._test_link_tracked_pid_count().await;
+
+    // Client sends Link { from: client_pid, to: dead_server_pid }.
+    handle
+        .send_raw(DistMessage::Link {
+            from: client_linking_pid.clone(),
+            to: dead_server_pid.clone(),
+        })
+        .expect("send Link");
+
+    // Server should reply EXIT(noproc); the client node delivers it to the
+    // client_linking_pid's mailbox as a MailboxEvent::Exit.
+    let event = tokio::time::timeout(Duration::from_secs(2), client_mailbox.recv())
+        .await
+        .expect("mailbox recv timeout -- EXIT(noproc) was not delivered")
+        .expect("mailbox recv");
+
+    match &event {
+        MailboxEvent::Exit { from, reason } => {
+            assert_eq!(
+                from, &dead_server_pid,
+                "EXIT from must be the dead server pid"
+            );
+            assert!(
+                matches!(reason, erly_etf::Term::Atom(a) if a.as_str() == "noproc"),
+                "EXIT reason must be noproc; got {reason:?}"
+            );
+        }
+        other => panic!("expected Exit(noproc), got {other:?}"),
+    }
+
+    // Allow the server's drive task to process the message before checking.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let after = server._test_link_tracked_pid_count().await;
+    assert_eq!(
+        after, baseline,
+        "inbound Link to dead pid must record nothing; link_tracked_pid_count: \
+         {} -> {}",
+        baseline, after,
+    );
+}
