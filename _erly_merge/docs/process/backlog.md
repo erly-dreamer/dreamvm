@@ -44,22 +44,20 @@ this doc becomes a graveyard.
   time. Worth a `docs/process/loop.md` discipline note + a memory
   entry for subagent briefs.
 
-- **Phase-9.5 BIF-codec oracle implementation -- 10 crates queued.**
-  All 10 are now reframed to honest deferred-with-engineering-reason
-  posture. Axis-4-b3 (2026-06): erly-process-info, erly-persistent-term,
-  erly-supervisor, erly-system-info. Axis-4-b4 (2026-06): erly-app-runtime,
-  erly-net-kernel, erly-pg, erly-global (BIF codec crates; same ADR 0016
-  miscitation pattern); erly-cluster and erly-cluster-mutate (layer-6
-  composition crates; inline ets / verb reply parsing unclassified, ADR
-  0015 / ADR 0016 miscited as carve-outs). Implementation is its own
-  chunk per crate. Recommended sequencing for the BIF codec crates:
-  persistent-term (simplest) -> supervisor -> process-info -> system-info
-  (largest at 50+ key variants) -> app-runtime -> net-kernel -> pg ->
-  global. The cluster / cluster-mutate inline-parsing oracles depend on
-  lifecycle-mutating fixture setup not yet in the xtask framework; those
-  trail the BIF codec oracle chunks. Each chunk: xtask
-  `gen-<crate>-oracle` subcommand + escript probe + committed TOML
-  fixture + `tests/oracle.rs`.
+- **Phase-9.5 BIF-codec oracle implementation -- closed 2026-06.**
+  All 11 queued oracles shipped this session: the 8 BIF-codec sans-io
+  crates (erly-persistent-term pilot, then supervisor, process-info,
+  system-info, app-runtime, net-kernel, pg, global), plus the 2
+  layer-6 inline-parsing cases (erly-cluster's ets parsers and
+  erly-cluster-mutate's verb parsers; lifecycle-mutating fixture
+  setup landed via probe helpers compiled at probe-time), plus
+  erly-code (a BIF-codec sans-io crate whose deferral was honest
+  but unqueued; surfaced by axis-4-b5 audit and dispatched in the
+  same wave). Each chunk shipped xtask `gen-<crate>-oracle` +
+  escript probe + committed TOML + `tests/oracle.rs`. Round-trip
+  proptest gap for system-info, process-info, app-runtime, code
+  closed in the same wave; app-runtime BadRpc-test gap also closed
+  per fresh-eyes review.
 
 - **Scope-doc-vs-code coherence sweep (post-audit follow-up).** The
   2026-06-03 audit round surfaced scope-doc-vs-code drift in eight
