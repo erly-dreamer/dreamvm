@@ -47,7 +47,7 @@ members = [
     "crates/dreamvm-bif-pg",
     "crates/dreamvm-timer",
     # v0.5 new crates (W0 stub burst; implementations land in B1/B2/B3/C6).
-    "crates/dreamvm-application",
+    # ADR 0012: dreamvm-application removed from main; preserved on rust-ac branch.
     "crates/dreamvm-config",
     "crates/dreamvm-logging",
     "crates/dreamvm-host-runtime",

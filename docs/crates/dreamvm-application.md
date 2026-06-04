@@ -1,8 +1,10 @@
 # dreamvm-application
 
-Status: ready
-Milestone: v0.5 (B1, B1b)
-Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+Status: **removed from main** (ADR 0012: Rust-AC sunset). Preserved on the
+`rust-ac` branch. The `ApplicationController` and related types moved to
+`dreamvm-sched/src/application_controller.rs`.
+Milestone: v0.5 (B1, B1b); removed ADR 0012 (2026-06-04)
+Layer: 7 (was)
 
 ## What this crate is
 

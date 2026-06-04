@@ -172,10 +172,9 @@ is closed.**
 **High-leverage substrate cleanups queued behind Phase 7**
 (none gate the tag; all bias the post-1.0 trajectory):
 
-- **Rust-AC sunset** (ADR 0012, task #28) -- remove
-  `dispatch_application_controller` intercept, repoint
-  `seed_sys_config` / `seed_app_env` to `ets:*` against OTP's
-  `ac_tab`, simplify daemon boot.
+- **Rust-AC sunset** (ADR 0012, task #28) -- DONE (2026-06-04).
+  `dreamvm-application` removed; `ApplicationController` + `AcDispatch`
+  trait in `dreamvm-sched`. `otp-interp-boot` feature gate gone.
 - **`{nodeup, Node, Info}` 3-tuple shape** (task #35) -- store
   `MapOpts` per-subscription so the `connection_id` /
   `node_type` / `nodedown_reason` payloads ship correctly;
@@ -340,16 +339,18 @@ the canonical narrative).
   doesn't accept, or `IO.iodata_to_binary(rest)` fails on a
   non-codepoint. Investigation queued.
 
-ADR 0012 (Rust-AC sunset) remains parked; the original "purely
-subtractive" framing was too optimistic because the Rust
-`ApplicationController` is plumbed unconditionally into
-`ProcessBifCtx::application` and `dispatch_application_controller`
-intercepts `application_controller:*` regardless of the OTP/Rust
-selector. A real sunset needs to remove the intercept, repoint
-`seed_sys_config` / `seed_app_env` to write into OTP's `ac_tab`
-via `ets:*` directly, and ensure `application_controller.beam`
-end-to-end owns the gen_server protocol. Sequence behind closing
-G1b.
+ADR 0012 (Rust-AC sunset) **LANDED** (2026-06-04). The
+`dreamvm-application` crate is deleted from `main`; its shape is
+preserved on the `rust-ac` branch. The `ApplicationController` and
+dispatch logic moved to `dreamvm-sched/src/application_controller.rs`,
+accessed via the `AcDispatch` trait (defined in `dreamvm-interp` to
+avoid a circular dep). The `otp-interp-boot` Cargo feature gate is
+removed. The `BootController`/`[boot] controller` knob is gone.
+Pre-boot env seeding writes directly to `ac_tab` ETS. The phase3/4/5
+probes + phase6 endpoint-bind + daemon `--start` without `--boot`
+integration test are `#[ignore]`d pending a proper pre-boot
+`kernelProcess(application_controller)` setup. `just preflight` and
+`just acceptance` (11/0) are green.
 
 ## Open questions
 

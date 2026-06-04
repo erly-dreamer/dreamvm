@@ -42,13 +42,13 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-sched.md`.
 
-#[cfg(feature = "otp-interp-boot")]
+mod application_controller;
 mod boot_executor;
 mod pool;
 mod queue;
 mod task;
 
-#[cfg(feature = "otp-interp-boot")]
+pub use application_controller::{ApplicationController, StartType, StartedApp};
 pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use pool::Pool;
 pub use queue::Priority;
@@ -74,10 +74,26 @@ pub use task::Task;
 /// constant becomes deletable.
 pub const BEAM_INTERP_STACK_SIZE: usize = 32 * 1024 * 1024;
 
+/// DREAM-shipped boot-script driver (`dreamvm_boot_driver.beam`).
+///
+/// Pre-registered by `Scheduler::new` so `BootExecutor::run` can always
+/// find it regardless of the configured code path. Moved here from
+/// `dreamvm-application` on ADR 0012 (Rust-AC sunset).
+pub const BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot_driver.beam");
+
+/// DREAM-shipped application-master boot protocol (`dreamvm_app_master.beam`).
+///
+/// Pre-registered by `Scheduler::new`. The `dreamvm_app_master` BEAM module
+/// is the callback bridge used by the Rust-AC's `start_application` redirect.
+/// It is still pre-loaded so that any residual reference to it (e.g. in a
+/// loaded `.beam` from the OTP path that calls `whereis(dreamvm_app_master)`)
+/// does not produce `undef`. Moved here from `dreamvm-application` on ADR
+/// 0012 (Rust-AC sunset).
+pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_app_master.beam");
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dreamvm_application::ApplicationController;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
@@ -341,14 +357,14 @@ pub struct Scheduler {
     /// The scheduler holds the authoritative `PortTable`; callers that need
     /// to open ports should obtain a `&mut PortTable` via `port_table_mut()`.
     port_table: PortTable,
-    /// The node's `application_controller` (B1).
+    /// Scheduler-side application-controller state (ADR 0012 stripped version).
     ///
-    /// Owns the `ac_tab` env table and tracks loaded/started applications.
-    /// Threaded into each slot's `ProcessBifCtx` so the dispatch loop can
-    /// intercept `application_controller:*` calls. The controller's pid is a
-    /// registered (`application_controller`) placeholder process in the table;
-    /// it owns `ac_tab` and is the link target for application masters but
-    /// never executes BEAM code itself.
+    /// Owns the pre-boot `ac_tab` env table and tracks started applications
+    /// for the Rust-side start-type exit policy. The placeholder pid is
+    /// registered as `application_controller` so pre-boot `gen_server:call`s
+    /// from OTP code reach it (calls wedge without the Rust-AC intercept;
+    /// tests that trigger this are `#[ignore]`d pending a proper pre-boot
+    /// `kernelProcess(application_controller)` setup).
     application_controller: ApplicationController,
     /// On-demand code loading: the runtime module registry + search path (D1b).
     ///
@@ -437,12 +453,15 @@ impl Scheduler {
         // (the prior shape leaked exports across Scheduler instances).
         table.set_export_lookup(Arc::clone(&export_registry) as _);
 
-        // Spawn + register the application_controller placeholder process. OTP
-        // starts `application_controller` as a registered process at boot
-        // (kernel's first child); DREAM spawns a non-runnable placeholder that
-        // owns `ac_tab` and is the link target for application masters. It
-        // carries no spawn_intent, so `drain_spawn_intents` never gives it a
-        // Task -- it exists only as a registered pid + ETS owner.
+        // Spawn a placeholder process for the local ApplicationController's
+        // `ac_tab` ETS ownership. The placeholder is also registered as
+        // `application_controller` so that pre-boot `gen_server:call`s from OTP
+        // code (via `application:set_env/3`, `application:ensure_all_started/1`)
+        // reach a known pid. ADR 0012: the Rust-AC intercept that answered those
+        // calls synchronously is gone; calls to the placeholder now behave as
+        // gen_server:call to a non-responsive process (wedge or timeout).
+        // The phase3/4/5 probes that hit this path are `#[ignore]`d pending a
+        // proper pre-boot kernelProcess(application_controller) setup.
         let controller_pid = table.spawn(SpawnOpts::default());
         let ac_name = atom_table
             .intern("application_controller")
@@ -469,8 +488,8 @@ impl Scheduler {
         // application:start.
         let module_table = preload_embedded_modules(
             &[
-                ("dreamvm_app_master", dreamvm_application::APP_MASTER_BEAM),
-                ("dreamvm_boot_driver", dreamvm_application::BOOT_DRIVER_BEAM),
+                ("dreamvm_app_master", APP_MASTER_BEAM),
+                ("dreamvm_boot_driver", BOOT_DRIVER_BEAM),
                 // The DREAM OTP logger handler: `dream_log_handler:log/2` is
                 // called by `logger_backend` for every event that passes the
                 // handler-chain filters. Preloaded so it is available immediately
@@ -482,6 +501,16 @@ impl Scheduler {
             &export_registry,
         );
 
+        let mut ets_registry = EtsRegistry::new();
+        let mut application_controller = ApplicationController::new(controller_pid);
+        // Pre-create `ac_tab` so `ets:insert(ac_tab, ...)` calls from boot
+        // script preambles find the table already present. ADR 0012:
+        // `make_logger_preamble` uses direct ETS insert instead of
+        // `application:set_env` (which would require a running
+        // `application_controller` gen_server that isn't up yet at preamble
+        // time).
+        application_controller.ensure_ac_tab(&mut ets_registry, &atom_table);
+
         Self {
             pool: Pool::new(),
             table,
@@ -492,11 +521,11 @@ impl Scheduler {
             maps_ho_bif_table: MapsHoBifTable::new(),
             ets_bif_table: EtsBifTable::new(),
             ets_ho_bif_table: EtsHoBifTable::new(),
-            ets_registry: EtsRegistry::new(),
+            ets_registry,
             module_table,
             export_registry,
             port_table: PortTable::new(),
-            application_controller: ApplicationController::new(controller_pid),
+            application_controller,
             code_server: CodeServer::new(),
             code_path: CodePath::new(),
             init_args: dreamvm_interp::InitArgs::new(),
@@ -963,11 +992,18 @@ impl Scheduler {
                 ets_registry: Some(&mut self.ets_registry),
                 ets_ho_bif_table: Some(&self.ets_ho_bif_table),
                 module_table: Some(Arc::clone(&self.module_table)),
-                application: Some(&mut self.application_controller),
                 code_server: Some(&mut self.code_server),
                 code_path: Some(&mut self.code_path),
                 loaded_modules: Vec::new(),
                 init_args: Some(&self.init_args),
+                // ADR 0012: minimal read-only AC query for is_running/1 and
+                // which_applications/0 / loaded_applications/0 intercepts.
+                // Prevents gen_server:call wedge on placeholder before OTP AC
+                // starts. The Rust-side tracking answers these queries; write
+                // operations fall through to the real OTP gen_server.
+                ac_query: Some(
+                    &mut self.application_controller as &mut dyn dreamvm_interp::AcDispatch,
+                ),
             };
             // K1: publish the running pid so a blocking-I/O BIF that traps can
             // recover its own pid to arm its trap under the correct owner. Set
@@ -2609,11 +2645,11 @@ mod tests {
 
     #[test]
     fn new_scheduler_has_no_runnable_tasks_but_hosts_the_application_controller() {
-        // B1: the scheduler boots with the application_controller registered as
-        // a placeholder process (matching OTP, where it is kernel's first
-        // child). It carries no spawn_intent, so it is not a runnable Task --
-        // process_count (the run queue) is 0 -- but it does occupy a registered
-        // pid in the process table so whereis(application_controller) resolves.
+        // ADR 0012: the scheduler still spawns + registers the
+        // `application_controller` placeholder (for pre-boot `gen_server:call`
+        // routing and `ac_tab` ownership). The Rust-AC intercept is removed;
+        // calls to the placeholder now wedge if the AC gen_server isn't running.
+        // The placeholder is not a runnable Task (no spawn_intent).
         let sched = make_scheduler_with_atom_table(AtomTable::default());
         assert_eq!(
             sched.process_count(),
@@ -2637,7 +2673,7 @@ mod tests {
         // the OTP {application_terminated, App, Reason} shape. (A permanent app
         // takes the node down on ANY exit, including normal -- OTP
         // application_controller.erl:1249-1251.)
-        use dreamvm_application::StartType;
+        use crate::StartType;
         let atom_table = AtomTable::default();
         let (module, _func_idx) = trivial_module(&atom_table, "permmaster", 0);
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -2686,7 +2722,7 @@ mod tests {
         // A `temporary` app's master exiting does NOT take the node down: the
         // process exits normally and the scheduler reports Exited, not
         // NodeTerminated (OTP application_controller.erl:1243-1245).
-        use dreamvm_application::StartType;
+        use crate::StartType;
         let atom_table = AtomTable::default();
         let (module, _func_idx) = trivial_module(&atom_table, "tempmaster", 0);
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -2717,7 +2753,7 @@ mod tests {
         // NodeTerminated, mirroring OTP application_controller:terminate/2
         // (application_controller.erl:1263). Pre-fix the other apps were left
         // alive in the about-to-die VM.
-        use dreamvm_application::StartType;
+        use crate::StartType;
         let atom_table = AtomTable::default();
         let (module, _func_idx) = trivial_module(&atom_table, "permmaster", 0);
         let mut sched = make_scheduler_with_atom_table(atom_table);

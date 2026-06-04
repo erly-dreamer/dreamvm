@@ -13,7 +13,6 @@ workspace = true
 # VM knobs + config-file ingestion.
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-application = { path = "../dreamvm-application" }
 dreamvm-ets = { path = "../dreamvm-ets" }
 # erly_etf::Term -> dreamvm Term conversion for seeding ac_tab (L5, downward).
 dreamvm-etf = { path = "../dreamvm-etf" }

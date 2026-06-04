@@ -8,9 +8,15 @@
 //!
 //! 1. Start `logger_server` as a kernel process so `logger:add_handler/3`
 //!    finds a live gen_server to call.
-//! 2. Set the kernel env `logger = [{handler, default, undefined}]` to
-//!    suppress OTP's default `logger_std_h` handler (its `logger_olp` /
-//!    `logger_sup` supervision is substrate DREAM does not fully wire).
+//! 2. Seed the kernel `logger` env to suppress OTP's default `logger_std_h`
+//!    handler (its `logger_olp` / `logger_sup` supervision is substrate
+//!    DREAM does not fully wire).
+//!    ADR 0012: use `ets:insert(ac_tab, ...)` directly instead of
+//!    `application:set_env/3`, which requires the `application_controller`
+//!    gen_server to be running. Since `ac_tab` is a named public ETS table
+//!    pre-created by `Scheduler::new`, a direct `ets:insert` writes the env
+//!    without going through the gen_server. The OTP `ac_tab` object format
+//!    is `{{env, App, Key}, Val}` (a 2-tuple keyed by a 3-tuple).
 //! 3. Register `dream_log_handler` as the `dream_ring_buffer` handler so
 //!    events route into `backend::emit` (ring buffer + `tracing` bridge).
 //!
@@ -44,20 +50,34 @@ pub fn make_logger_preamble(include_logger_server: bool) -> Vec<BootInstruction>
             args: vec![],
         }));
     }
+    // ADR 0012: seed `kernel.logger` directly into `ac_tab` via `ets:insert`
+    // instead of `application:set_env/3` (which requires the
+    // `application_controller` gen_server to be running -- it isn't yet at
+    // preamble time). The format matches OTP's `ac_tab` object shape:
+    // `{{env, App, Key}, Val}`.
     out.push(BootInstruction::Apply(ApplyEntry {
-        module: atom(b"application"),
-        function: atom(b"set_env"),
+        module: atom(b"ets"),
+        function: atom(b"insert"),
         args: vec![
-            EtfTerm::Atom(atom(b"kernel")),
-            EtfTerm::Atom(atom(b"logger")),
-            EtfTerm::List {
-                elements: vec![EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(atom(b"handler")),
-                    EtfTerm::Atom(atom(b"default")),
-                    EtfTerm::Atom(atom(b"undefined")),
-                ])],
-                tail: Box::new(EtfTerm::Nil),
-            },
+            EtfTerm::Atom(atom(b"ac_tab")),
+            // {{env, kernel, logger}, [{handler, default, undefined}]}
+            EtfTerm::Tuple(vec![
+                // Key: {env, kernel, logger}
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom(b"env")),
+                    EtfTerm::Atom(atom(b"kernel")),
+                    EtfTerm::Atom(atom(b"logger")),
+                ]),
+                // Val: [{handler, default, undefined}]
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(atom(b"handler")),
+                        EtfTerm::Atom(atom(b"default")),
+                        EtfTerm::Atom(atom(b"undefined")),
+                    ])],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            ]),
         ],
     }));
     out.push(BootInstruction::Apply(ApplyEntry {

@@ -35,7 +35,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 # layer 9 (a same-layer cli->node DAG edge per ADR 0001), all downward or
 # same-layer from the CLI at layer 9. (application/ets are reachable
 # transitively via sched; the CLI never names them directly.)
-dreamvm-sched = { path = "../dreamvm-sched", default-features = false }
+dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-node = { path = "../dreamvm-node" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
@@ -54,13 +54,6 @@ clap = { workspace = true }
 # the workspace set (additive; does not affect other crates).
 tokio = { workspace = true, features = ["signal"] }
 
-[features]
-# `otp-interp-boot`: compile in the OTP-path `.boot`-script executor that drives
-# the real OTP `init` / `application_controller` bootstrap in the interpreter
-# (ADR 0011). Default-on for the workstation build; excluded from the pure-Rust
-# single-binary build. Forwarded to `dreamvm-sched`.
-default = ["otp-interp-boot"]
-otp-interp-boot = ["dreamvm-sched/otp-interp-boot"]
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

@@ -34,6 +34,8 @@
 //!                             full regeneration, not a spot-check)
 //!   dreamvm-bif-pg         -- gen-pg-oracle       (pg_oracle.toml)
 //!   dreamvm-application    -- gen-application-oracle (application_env_oracle.toml)
+//!                             ADR 0012: crate removed from main; oracle preserved for
+//!                             potential rust-ac branch revival, run against live OTP.
 //!   dreamvm-logging        -- gen-logger-oracle   (logger_oracle.toml)
 //!
 //! Hand-curated oracles (no OTP spot-check generator; documented reason):

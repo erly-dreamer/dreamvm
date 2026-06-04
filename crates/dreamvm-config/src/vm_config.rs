@@ -50,7 +50,7 @@ pub struct VmConfig {
     pub dist: DistConfig,
     /// Cluster-formation knobs (the seed nodes the daemon dials on boot).
     pub cluster: ClusterConfig,
-    /// Boot-path selector (ADR 0011: dual application-controller).
+    /// Boot config: auto-start list (ADR 0012: OTP path is the only path).
     pub boot: BootConfig,
 }
 
@@ -130,37 +130,13 @@ pub struct ClusterConfig {
     pub seed_nodes: Vec<String>,
 }
 
-/// Boot-path selector: which application-controller path runs at node boot.
+/// `[boot]` config: OTP application names to auto-start after the `.boot`
+/// script (if any) has run.
 ///
-/// ADR 0011 (dual application-controller): DREAM ships two coexisting paths.
-/// The OTP path runs the real OTP `application_controller.erl` / `init` in the
-/// interpreter, driven by the `.boot`-script executor in
-/// `dreamvm-code-server::boot.rs`; the Rust path runs `dreamvm-application`'s
-/// native controller. The OTP path is the BEAM-faithful default and the v0.5
-/// headline boot driver. The selector is a boot-time decision (the controller
-/// identity is fixed for the life of the node), not a per-application toggle.
-///
-/// When the OTP-interp boot path is compiled out (the pure-Rust single-binary
-/// build, gated by the `otp-interp-boot` Cargo feature on `dreamvm-sched`),
-/// `"otp"` falls back to the Rust path with a startup diagnostic. A default
-/// build has both compiled in and honours the selector as written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BootController {
-    /// Run OTP's `application_controller.erl` / `init` via the `.boot`-script
-    /// executor. The BEAM-faithful v0.5 default.
-    #[default]
-    Otp,
-    /// Run `dreamvm-application`'s Rust-native `ApplicationController`. The
-    /// pure-Rust single-binary substrate; selected for benchmarking and for the
-    /// build that excludes the OTP-interp boot path.
-    Rust,
-}
-
-/// `[boot]` config: which application-controller path drives node boot.
+/// ADR 0012: the `controller = "otp" | "rust"` knob is removed. The OTP path
+/// is the canonical and only boot path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BootConfig {
-    /// `[boot] controller = "otp" | "rust"`. Default `"otp"` (ADR 0011).
-    pub controller: BootController,
     /// `[boot] start_apps = ["kernel", "my_app"]`. OTP application names to
     /// boot via `application:ensure_all_started/1` after the `.boot` script
     /// (if any) has run. Executed in order; each call blocks until the
@@ -252,12 +228,12 @@ pub struct DreamToml {
     pub boot: BootTable,
 }
 
-/// `[boot]` table: `controller = "otp" | "rust"`, `start_apps = ["app"]`.
+/// `[boot]` table: `start_apps = ["app"]`.
+///
+/// ADR 0012: the `controller` knob is removed; the OTP path is canonical.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BootTable {
-    /// `controller = "otp"` (default) | `"rust"`. ADR 0011.
-    pub controller: Option<String>,
     /// `start_apps = ["kernel", "my_app"]`. OTP application names to boot via
     /// `application:ensure_all_started/1` after the `.boot` script (if any).
     /// An absent / empty list is a no-op (apps started over the wire or by the
@@ -355,9 +331,6 @@ pub enum ConfigError {
     /// `[dist] epmd` did not parse as a `host:port` socket address.
     #[error("dream.toml [dist]: epmd must be a \"host:port\" address, got {0:?}")]
     BadEpmdAddress(String),
-    /// `[boot] controller` was neither `"otp"` nor `"rust"`.
-    #[error("dream.toml [boot]: controller must be \"otp\" or \"rust\", got {0:?}")]
-    BadBootController(String),
 }
 
 impl DreamToml {
@@ -408,13 +381,6 @@ impl DreamToml {
         {
             return Err(ConfigError::BadEpmdAddress(epmd.clone()));
         }
-        // Validate the boot controller eagerly: an unrecognised value is a
-        // parse-time error, not a surprise fall-back at boot.
-        if let Some(c) = &parsed.boot.controller
-            && parse_boot_controller(c).is_none()
-        {
-            return Err(ConfigError::BadBootController(c.clone()));
-        }
         Ok(parsed)
     }
 }
@@ -432,17 +398,6 @@ fn parse_tls_verify(s: &str) -> Option<DistTlsVerify> {
     match s {
         "mutual" => Some(DistTlsVerify::MutualAuth),
         "server" => Some(DistTlsVerify::ServerAuth),
-        _ => None,
-    }
-}
-
-/// Parse a `[boot] controller` string into a [`BootController`]. Returns `None`
-/// for an unrecognised value (the caller maps that to
-/// [`ConfigError::BadBootController`]).
-fn parse_boot_controller(s: &str) -> Option<BootController> {
-    match s {
-        "otp" => Some(BootController::Otp),
-        "rust" => Some(BootController::Rust),
         _ => None,
     }
 }
@@ -614,18 +569,10 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         seed_nodes: file.cluster.seed_nodes.clone(),
     };
 
-    // Boot controller + start_apps: file-only (no CLI/env rung -- a
-    // deployment-time decision). `parse` already validated the string shape,
-    // so an unknown value cannot reach here; an absent value falls through to
-    // the default ("otp"). `start_apps` is taken verbatim from the file;
-    // CLI-supplied apps are appended + deduped later in the daemon layer.
+    // Boot start_apps: file-only (no CLI/env rung -- a deployment-time
+    // decision). CLI-supplied apps are appended + deduped later in the daemon.
+    // ADR 0012: the `controller` knob is gone; OTP path is the only path.
     let boot = BootConfig {
-        controller: file
-            .boot
-            .controller
-            .as_deref()
-            .and_then(parse_boot_controller)
-            .unwrap_or_default(),
         start_apps: file.boot.start_apps.clone(),
     };
 
@@ -663,41 +610,11 @@ mod tests {
         assert_eq!(cfg.dist.port_range, None);
         assert_eq!(cfg.dist.epmd, None);
         assert!(cfg.cluster.seed_nodes.is_empty());
-        // ADR 0011: the OTP path is the BEAM-faithful default.
-        assert_eq!(cfg.boot.controller, BootController::Otp);
+        // ADR 0012: OTP path is canonical; no controller field.
+        assert!(cfg.boot.start_apps.is_empty());
     }
 
-    // -- [boot] controller (ADR 0011) ----------------------------------------
-
-    #[test]
-    fn boot_controller_defaults_to_otp() {
-        let parsed = DreamToml::parse("").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &parsed);
-        assert_eq!(cfg.boot.controller, BootController::Otp);
-    }
-
-    #[test]
-    fn boot_controller_rust_is_honoured() {
-        let parsed = DreamToml::parse("[boot]\ncontroller = \"rust\"\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &parsed);
-        assert_eq!(cfg.boot.controller, BootController::Rust);
-    }
-
-    #[test]
-    fn boot_controller_otp_is_honoured() {
-        let parsed = DreamToml::parse("[boot]\ncontroller = \"otp\"\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &parsed);
-        assert_eq!(cfg.boot.controller, BootController::Otp);
-    }
-
-    #[test]
-    fn boot_controller_unknown_is_a_loud_error() {
-        let err = DreamToml::parse("[boot]\ncontroller = \"java\"\n").unwrap_err();
-        match err {
-            ConfigError::BadBootController(s) => assert_eq!(s, "java"),
-            other => panic!("expected BadBootController, got {other:?}"),
-        }
-    }
+    // -- [boot] start_apps (ADR 0012: controller knob removed) ---------------
 
     #[test]
     fn start_apps_empty_by_default() {
@@ -718,13 +635,11 @@ mod tests {
     }
 
     #[test]
-    fn start_apps_and_controller_coexist() {
-        let parsed = DreamToml::parse(
-            "[boot]\ncontroller = \"rust\"\nstart_apps = [\"dream_acceptance\"]\n",
-        )
-        .expect("parses");
+    fn start_apps_parse_with_no_controller_field() {
+        // ADR 0012: controller knob removed; start_apps still works.
+        let parsed =
+            DreamToml::parse("[boot]\nstart_apps = [\"dream_acceptance\"]\n").expect("parses");
         let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &parsed);
-        assert_eq!(cfg.boot.controller, BootController::Rust);
         assert_eq!(cfg.boot.start_apps, vec!["dream_acceptance"]);
     }
 

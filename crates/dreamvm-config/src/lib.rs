@@ -9,25 +9,18 @@
 //!    scheduler/dist settings -- parsed from `dream.toml` and layered with CLI
 //!    flags and environment variables. `dream.toml` configures *the VM*.
 //! 2. **OTP application-env ingestion** ([`seed`]): turning parsed
-//!    `sys.config` / `.app` resources into env objects and seeding them into
-//!    the `ac_tab` table owned by `dreamvm-application` (B1), at boot order.
-//!    `sys.config` configures *the applications running on the VM*.
+//!    `sys.config` / `.app` resources into `{{env, App, Key}, Val}` ETS
+//!    objects written into `ac_tab` before the OTP boot script starts. The
+//!    real OTP `application_controller.beam` finds pre-populated env on first
+//!    read. `sys.config` configures *the applications running on the VM*.
 //!
-//! ### The env get/set surface is B1's, not a B2 BIF set
+//! ### The env get/set surface
 //!
-//! The original scope contract anticipated this crate owning
-//! `application:get_env/set_env/...` as a `#[bif]` set. **B1 subsumed that.**
-//! The committed `application.beam` shim delegates `get_env`/`set_env`/
-//! `unset_env`/`get_all_env`/`get_key` to `application_controller:*`, and the
-//! interpreter intercepts those exports and routes them into
-//! [`dreamvm_application::ApplicationController`] (the same interception pattern
-//! `ets:*` uses). So the read/write path already works without a B2 BIF crate.
-//!
-//! B2's job at the env table is therefore *ingestion only*: seed `ac_tab`
-//! **through B1's `ApplicationController` API** ([`seed_sys_config`] /
-//! [`seed_app_env`]) before each `application:start`. A subsequent
-//! `application:get_env` -- routed through B1's interception -- observes the
-//! seeded value. No env BIF is defined here.
+//! With ADR 0012 (Rust-AC sunset), the OTP `application_controller.beam` runs
+//! directly in the interpreter and manages `ac_tab` itself. B2's job is
+//! *ingestion only*: pre-seed `ac_tab` via [`seed_sys_config`] /
+//! [`seed_app_env`] before the boot script starts, so the OTP controller
+//! finds the operator's env on first read. No env BIF is defined here.
 //!
 //! ## Precedence
 //!
@@ -77,10 +70,10 @@
 //!
 //! Layer 7. Depends on `dreamvm-term` (4), `dreamvm-atom-table` (5),
 //! `dreamvm-etf` (5, `erly_etf::Term` -> DREAM-term conversion for seeding),
-//! `dreamvm-application` (7, same-layer DAG -- the `ac_tab` accessor), and
-//! `dreamvm-ets` (7, the shared registry the controller's env table lives in),
-//! plus the sans-io parsers `erly-config` (sys.config/vm.args) and
-//! `erly-app-resource` (`.app`).
+//! `dreamvm-ets` (7, same-layer DAG -- the `ac_tab` ETS table), plus the
+//! sans-io parsers `erly-config` (sys.config/vm.args) and
+//! `erly-app-resource` (`.app`). ADR 0012: `dreamvm-application` dep removed;
+//! env seeding writes directly to ETS.
 //!
 //! ## Scope doc
 //!
@@ -92,14 +85,12 @@ mod seed;
 mod vm_args;
 mod vm_config;
 
-pub use seed::{
-    LoadAppError, SeedError, app_to_keys, load_app_keys_from_source, seed_app_env, seed_sys_config,
-};
+pub use seed::{LoadAppError, SeedError, seed_app_env, seed_sys_config};
 pub use vm_args::vm_arg_value;
 pub use vm_config::{
-    BootConfig, BootController, BootTable, CliOverrides, CodeTable, ConfigError, CrashdumpConfig,
-    CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides,
-    LoggingConfig, LoggingTable, SchedulerConfig, SchedulerTable, VmConfig, resolve,
+    BootConfig, BootTable, CliOverrides, CodeTable, ConfigError, CrashdumpConfig, CrashdumpTable,
+    DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, LoggingConfig,
+    LoggingTable, SchedulerConfig, SchedulerTable, VmConfig, resolve,
 };
 
 #[cfg(test)]

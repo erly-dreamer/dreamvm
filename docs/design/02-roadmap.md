@@ -55,7 +55,7 @@ microcontroller) are post-headline.
 | dreamvm-jit-cranelift  | 11    | --     | --     | --     | ready  | grow   |
 | dreamvm-rust-process   | 7     | --     | --     | --     | ready  | grow   |
 | dreamvm-types          | 6     | --     | --     | --     | ready  | stable |
-| dreamvm-application    | 7     | --     | --     | --     | --     | new    |
+| dreamvm-application    | 7     | --     | --     | --     | --     | **removed (ADR 0012; rust-ac branch)** |
 | dreamvm-config         | 7     | --     | --     | --     | --     | new    |
 | dreamvm-logging        | 7     | --     | --     | --     | --     | new    |
 | dreamvm-host-runtime   | 8     | --     | --     | --     | --     | new    |
@@ -238,30 +238,27 @@ The phases:
 
 ### Dual application-controller (ADR 0011)
 
-DREAM keeps **two** application-controller paths. The **OTP path** (the
-faithful default) runs the real OTP `application_controller.erl` / `init`
-via the `.boot`-script executor in `dreamvm-code-server::boot.rs`
-(consuming `erly-boot-script`) -- this is what boots Phoenix exactly as
-C BEAM does, and the v0.5 headline driver. The **Rust-native path**
-(`dreamvm-application`) is a selectable alternative + benchmark substrate
-+ the seed of the pure-Rust single binary. They coexist via a Cargo
-feature gate + a `dream.toml` `[boot] controller = otp|rust` runtime
-selector (OTP default). The pure-Rust single-binary build excludes the
-OTP-interp boot path. `dreamvm-application` is
-temporary-pending-convergence onto erly's OTP-service hosts (the north
-star, below), not a permanent fork.
+**ADR 0012 (Rust-AC sunset, 2026-06-04)**: the OTP path is the **canonical
+and only** application-controller path on `main`. The Rust-native path
+(`dreamvm-application`) is removed from `main` and preserved on the
+`rust-ac` branch (long-lived, unmerged) for future revival if the
+post-v0.5 north-star convergence work ever activates. The OTP path runs
+the real OTP `application_controller.erl` / `init` via the `.boot`-script
+executor in `dreamvm-code-server::boot.rs` (consuming `erly-boot-script`)
+-- this is what boots Phoenix exactly as C BEAM does, and the v0.5
+headline driver. The `otp-interp-boot` Cargo feature gate is also removed
+(the OTP path is now the only path; nothing to feature-gate).
 
 **Crates** (built; the BEAM-node half):
-- `dreamvm-application` (the Rust-native controller path, ADR 0011).
-- `dreamvm-config` (`dream.toml`/`VmConfig` + the
-  `application:get_env/set_env/...` BIFs; `sys.config` ingestion).
+- `dreamvm-config` (`dream.toml`/`VmConfig` + `sys.config` ingestion;
+  env seeding writes directly to `ac_tab` ETS per ADR 0012).
 - `dreamvm-logging` (structured logging; tracing-based, not OTel).
 - `dreamvm-host-runtime` (layer-8 adapter wrapping `erly-pg-host-tokio`).
 
 **Crates** (the boot-substrate program):
 - `dreamvm-bif-file` (Phase 1; thin wrapper over `erly-file-host`).
-- The OTP `.boot` executor + dual-AC selector land in
-  `dreamvm-code-server` (Phase 2, ADR 0011), not a new crate.
+- The OTP `.boot` executor lands in `dreamvm-code-server` (Phase 2,
+  ADR 0011), not a new crate.
 
 Scope reconciliation: JIT Tier 2 (type-specialized dispatch) and the
 ThroughputPolicy second `SchedulingPolicy` are deferred to v0.6 (see
@@ -291,12 +288,12 @@ The pure-Rust single-binary DREAM = **erly's OTP-service hosts (on the
 (supervisor / gen_server / `application_controller` logic) become generic
 over a `NodeSubstrate` trait (the keystone seam, brief §3); DREAM's
 scheduler/process-table implement it (`dreamvm-node-substrate`). The Rust
-OTP services converge into erly over time, and `dreamvm-application`'s
-bespoke controller converges away (it is temporary-pending-convergence,
-ADR 0011). The Cargo-feature build that excludes the OTP-interp boot path
-is the single-binary build. This realizes the pure-Rust + hybrid vision
-(native Rust processes getting the full BEAM treatment alongside
-interpreted BEAM; M:N vs 1:1 process models selectable). Also long-term:
+OTP services converge into erly over time. ADR 0012 preserves the Rust-AC
+substrate on the `rust-ac` branch (long-lived, unmerged); a revival needs
+a fresh ADR with a real trigger (erly's `NodeSubstrate` seam must be ready).
+This realizes the pure-Rust + hybrid vision (native Rust processes getting
+the full BEAM treatment alongside interpreted BEAM; M:N vs 1:1 process
+models selectable). Also long-term:
 migrate pure BIF computation (lists/maps/binary/string/crypto) into erly
 as reusable primitives, DREAM keeping dispatch/cost wrappers. See ADR
 0011, `docs/stewardship/erly-boundary.md`, and

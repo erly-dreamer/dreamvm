@@ -34,12 +34,13 @@ use crate::oracle::{mise_available, read_pinned_otp_version, workspace_root};
 /// `verify-fixtures` passes operate on.
 ///
 /// `dreamvm-test-fixtures` holds the bulk of the `.erl` fixtures used by tests
-/// (the historical home); `dreamvm-application` holds production fixtures
-/// embedded into the runtime (`dreamvm_app_master.beam` -- DREAM-shipped
-/// application-master boot protocol, used by `Scheduler::new` to pre-register
-/// the start_application redirect target). Each location has its own
-/// `.provenance.toml` so source-hash churn in one does not invalidate the
-/// other.
+/// (the historical home); `dreamvm-sched` holds production fixtures embedded
+/// into the runtime (`dreamvm_app_master.beam` + `dreamvm_boot_driver.beam`
+/// -- DREAM-shipped boot-protocol modules, used by `Scheduler::new` to
+/// pre-register the start_application redirect target and boot executor).
+/// ADR 0012: these fixtures moved from `dreamvm-application` to `dreamvm-sched`.
+/// Each location has its own `.provenance.toml` so source-hash churn in one
+/// does not invalidate the other.
 struct FixtureLocation {
     /// Display label for diagnostic output.
     label: &'static str,
@@ -64,17 +65,12 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
                 .join("dreamvm-test-fixtures")
                 .join("fixtures"),
         },
-        FixtureLocation {
-            label: "dreamvm-application",
-            sources_dir: workspace_root
-                .join("crates")
-                .join("dreamvm-application")
-                .join("sources"),
-            fixtures_dir: workspace_root
-                .join("crates")
-                .join("dreamvm-application")
-                .join("fixtures"),
-        },
+        // ADR 0012: dreamvm-application removed from main; its production
+        // fixtures (dreamvm_app_master + dreamvm_boot_driver) moved to
+        // dreamvm-sched. The sources are preserved on the rust-ac branch.
+        // TODO: add a FixtureLocation for dreamvm-sched/fixtures once the
+        // .erl sources are copied there (currently the .beam files are
+        // the source of truth via the rust-ac branch copy).
         FixtureLocation {
             label: "dreamvm-logging",
             sources_dir: workspace_root

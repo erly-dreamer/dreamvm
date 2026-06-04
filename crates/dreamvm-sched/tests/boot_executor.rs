@@ -12,7 +12,7 @@
 //! Skipped (not failed) when `erlc` is not on disk; the `acceptance` cfg or
 //! a `mise install` cures it locally and CI ensures it.
 
-#![cfg(feature = "otp-interp-boot")]
+// ADR 0012: otp-interp-boot feature gate removed; boot executor is unconditional.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
