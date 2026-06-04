@@ -167,7 +167,7 @@ earned (deferred-with-trigger per ADR 0015).
   async-driven surface.
 - **Error-type unit tests** (`src/error.rs`): verify `From<DriveError<E>>`
   and `From<PersistentTermError>` conversions inline; no real adapter needed.
-- **Oracle posture**: N/A per ADR 0036 (view-crate oracle inheritance). This
+- **Oracle posture**: N/A per ADR 0016 (adapter-crate oracle carve-out). This
   crate introduces no new wire decoding -- it is a thin async driver over the
   same codec as `erly-persistent-term-blocking`. The codec oracle is
   `erly-persistent-term-blocking::tests::realotp`. No separate realotp test
@@ -207,8 +207,8 @@ access across tasks does not require `Mutex`.
 - **No realotp test at this tier.** The async drive loop and the codec are
   already validated by the blocking sibling's realotp test against OTP;
   duplicating a network test that would exercise identical wire logic is
-  engineering cost without differential value. Per ADR 0036, a view crate
-  inherits its codec's oracle discipline.
+  engineering cost without differential value. Per ADR 0016 (adapter-crate
+  oracle carve-out), a view crate inherits its codec's oracle discipline.
 - **Re-exporting codec surface.** `lib.rs` re-exports the sans-io codec's
   public functions and types so tokio consumers do not need a separate
   `erly-persistent-term` dep. Per ADR 0017's API-stability commitment and
