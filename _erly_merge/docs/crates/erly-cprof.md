@@ -319,6 +319,14 @@ Shape errors map to `InvalidShape` / `InvalidCount` /
   same comparison shape as the parser produces.
 - **Property tests.** `proptest`: arbitrary bytes never
   panic for `parse_bytes`.
+- **ADR 0018 probe tests.** `tests/probe.rs` (20 tests):
+  positive cases for each of the three committed ETF fixtures
+  and for cprof bytes captured from a real session; negative
+  cases for 16 foreign formats (fprof trace, eprof text,
+  DETS, disk-log, BEAM IFF, ETF nil, ETF atom-only, crash
+  dump, Gleam cache, ETS snapshot, msacc ETF, boot script,
+  empty bytes, all-zeros, truncated prefix, exact 4-byte
+  magic).
 
 ## Runtime stance
 

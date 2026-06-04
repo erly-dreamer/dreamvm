@@ -569,6 +569,12 @@ is bounded by declared sizes; ETF decode inherits
   panic (`parse` returns either `Ok` or `Err`; if `Ok`, the
   iterator yields a bounded sequence of `Result<DetsObject,
   DetsError>` without panicking).
+- **ADR 0018 probe tests.** `tests/probe.rs` (16 tests):
+  positive cases for the three committed DETS fixture types;
+  negative cases for 13 foreign formats (fprof trace, eprof
+  text, ETS snapshot, disk-log halt-log, BEAM IFF, ETF nil,
+  crash dump, Gleam cache, msacc ETF, boot script, empty
+  bytes, all-zeros, 7-byte truncation).
 
 ## Runtime stance
 

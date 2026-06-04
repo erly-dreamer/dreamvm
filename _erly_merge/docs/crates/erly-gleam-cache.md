@@ -618,6 +618,11 @@ follow-on knob if a real fixture exposes a non-default need.
   xtask is the regeneration entry point; bumping the pinned
   Gleam version is the trigger for regeneration. A section in
   `docs/by-design.md` records the rationale.
+- **ADR 0018 probe tests.** `tests/probe.rs` (16 tests):
+  positive cases for each of the five committed `.cache`
+  fixtures; negative cases for 11 foreign formats (halt-log,
+  DETS, BEAM IFF, ETF terms, cprof ETF, msacc ETF, eprof
+  text, boot script, crash dump, ETS snapshot, empty bytes).
 - **No fuzz target.** Cap'n Proto's `capnp` crate fuzzes its
   own decoder upstream; the field-walk we add on top is
   bounded by the schema's structural shape.

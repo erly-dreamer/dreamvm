@@ -374,6 +374,14 @@ surface as typed `EtsSnapshotError` without panicking.
   metadata + trailer values).
 - **Property tests.** `proptest`: arbitrary bytes never
   panic for `parse`.
+- **ADR 0018 probe tests.** `tests/probe.rs` (18 tests):
+  positive cases for each of the five real fixture table types
+  (set-typical, bag-typical, empty-set, named-table,
+  ordered-set); positive cases for bare halt-log and mnesia
+  DCL bytes (distinguishes probe-true from parse-success);
+  negative cases for 11 foreign formats (BEAM IFF, cprof ETF,
+  msacc ETF, boot script, DETS, Gleam cache, crashdump, empty
+  bytes, all-zeros, 3-byte truncation, exact 4-byte magic).
 
 ## Runtime stance
 

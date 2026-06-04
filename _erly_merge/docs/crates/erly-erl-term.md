@@ -367,10 +367,11 @@ boundary.
   lists (proper, improper, nested); maps. Per-error-variant
   tests: each `ParseErrorKind` reachable via a constructed
   malformed input.
-- **Real-fixture round-trip.** Decode every committed `.appup`
-  / `.relup` / `.rel` fixture from the three consumer crates;
-  assert the resulting `Term` matches the ETF blob the
-  existing probe escripts produce.
+- **Real-fixture round-trip.** `tests/realfixture.rs`
+  (2 tests). Decode every committed `.appup` / `.relup` /
+  `.rel` fixture from the three consumer crates; assert the
+  resulting `Term` matches the ETF blob the existing probe
+  escripts produce.
 - **Differential oracle.** `cargo xtask gen-erl-term-oracle`
   runs an Erlang escript that calls `file:consult/1` on a
   curated input set, encodes the resulting terms via
@@ -384,6 +385,14 @@ boundary.
   excluding `Term::Map`; assert `parse_term(print_term(t))`
   produces a structurally-equal `Term`. Map round-trip via
   per-shape unit tests.
+- **ADR 0018 probe tests.** `tests/probe.rs` (30 tests):
+  positive cases for each term form accepted by the parser
+  (bare atom, quoted atom, integer, float, tuple, list,
+  binary, multi-term file); negative cases for 22 binary
+  formats confirming probe returns false and does not
+  conflict with other binary-format probes. Consumers must
+  run this probe last, after all binary-format probes, per
+  the ADR 0018 contract.
 - **No fuzz target at v0.1.** A targeted fuzz harness over
   the parser surface is the right next step once the corpus
   stabilises (likely a follow-on release). The xtask
