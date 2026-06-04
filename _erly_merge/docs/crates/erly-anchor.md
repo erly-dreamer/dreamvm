@@ -204,12 +204,6 @@ impl<'a, A: erly_erldist::Adapter> Anchor<'a, A> {
         timeout: Duration,
     ) -> Result<(), AnchorError<A::Error>>;
 
-    /// Minimum sensible cleanup timeout for an anchor with
-    /// `action_count` registered actions. Use to size
-    /// `cleanup_now` correctly without bringing a hard-coded
-    /// constant into the call site.
-    pub fn min_cleanup_timeout(action_count: usize) -> Duration;
-
     /// Terminate the peer-side anchor WITHOUT running its
     /// actions. The handle is consumed; the synchronous
     /// reply confirms the anchor has exited cleanly. Use
@@ -234,6 +228,41 @@ impl<A: erly_erldist::Adapter> Drop for Anchor<'_, A> {
     /// errors. Drop swallows errors per the foundation
     /// rule.
 }
+
+/// Minimum sensible cleanup timeout for an anchor with
+/// `action_count` registered actions. Re-exported from
+/// `anchor.rs` alongside `Anchor`. Use to size
+/// `cleanup_now` correctly without bringing a hard-coded
+/// constant into the call site.
+pub fn min_cleanup_timeout(action_count: usize) -> Duration;
+
+/// Compile-time minimum companion library version this build
+/// enforces. `Anchor::install` probes `erly_companion:version/0`
+/// and rejects peers whose companion version is below this floor.
+pub const MIN_COMPANION_VERSION: u32;
+```
+
+### Low-level argument builders
+
+Re-exported at the crate root for consumers that stash only the
+`anchor_pid` rather than holding the full `Anchor` handle (e.g.
+`erly-cover-blocking`, which may hand off the pid across a
+boundary and later need to send the cleanup or update RPC args):
+
+```text
+/// Encode the `args` term for `erly_companion:cleanup_anchor/2`.
+/// Returns `Err(ActionCountOverflow)` if `action_count` does not
+/// fit in `i32` (the wire width the companion expects).
+pub fn args_cleanup_anchor(
+    anchor_pid: &Pid,
+    action_count: usize,
+) -> Result<Term, ActionCountOverflow>;
+
+/// Encode the `args` term for `erly_companion:update_anchor/2`.
+pub fn args_update_anchor(
+    anchor_pid: &Pid,
+    actions: Vec<CleanupAction>,
+) -> Term;
 ```
 
 ### Error type
@@ -341,6 +370,13 @@ pub enum CompanionError {
     /// or more actions failed. All actions were attempted
     /// (no short-circuit); each failure is an `ActionFailure`.
     CleanupFailed { failures: Vec<ActionFailure> },
+}
+
+pub struct ActionFailure {
+    /// The action term the companion tried to execute.
+    pub action: Term,
+    /// The reason the action failed (per-action error from the peer).
+    pub reason: Term,
 }
 ```
 
