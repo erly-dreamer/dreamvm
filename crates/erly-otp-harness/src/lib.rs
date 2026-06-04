@@ -62,6 +62,8 @@ pub mod multi_mock;
 #[cfg(feature = "mock-tokio")]
 pub mod mock_async;
 
+pub mod otp_tls;
+
 /// Environment variable used by release-matrix tests to select the
 /// Erlang toolchain for `epmd`, `erl`, and `erlc` subprocesses.
 pub const OTP_VERSION_ENV: &str = "ERLY_OTP_VERSION";
@@ -583,6 +585,23 @@ pub struct OtpNodeSpec {
     /// `OtpFixture::start` to return `None` -- the same self-skip
     /// shape as a missing toolchain. Default: `false`.
     pub with_coverage_support: bool,
+    /// When `Some`, boot the peer with `inet_tls_dist` enabled.
+    ///
+    /// `OtpFixture::start` renders a per-fixture `ssl_dist.conf` from
+    /// the supplied `OtpTlsConfig` and threads
+    /// `-proto_dist inet_tls -ssl_dist_optfile <path>` into the `erl`
+    /// boot args. The rendered file is written to a per-fixture tempdir
+    /// that stays on disk for the node's lifetime.
+    ///
+    /// Migration target for
+    /// `erly-erldist-tls-blocking::tests/realotp.rs`, which currently
+    /// hand-rolls `EpmdGuard::start` + TLS boot args outside the
+    /// `OtpFixture` lifecycle. With `with_tls`, consumers get the full
+    /// `OtpFixture` API (`compile_and_load`, `wait_for_applications`,
+    /// `connect_options`, etc.) on a TLS-enabled peer.
+    ///
+    /// Default: `None` (plaintext dist).
+    pub tls: Option<otp_tls::OtpTlsConfig>,
 }
 
 impl OtpNodeSpec {
@@ -599,6 +618,7 @@ impl OtpNodeSpec {
             otp_version: selected_otp_version(),
             with_companion_library: false,
             with_coverage_support: false,
+            tls: None,
         }
     }
 
@@ -700,6 +720,23 @@ impl OtpNodeSpec {
         self.with_coverage_support = true;
         self
     }
+
+    /// Boot the peer with `inet_tls_dist` enabled.
+    ///
+    /// `OtpFixture::start` renders a per-fixture `ssl_dist.conf` from
+    /// `cfg` via `otp_tls::render_ssl_dist_conf`, writes it to a
+    /// per-fixture tempdir, and threads
+    /// `-proto_dist inet_tls -ssl_dist_optfile <path>` into the `erl`
+    /// boot args.  The tempdir stays on disk for the node's lifetime.
+    ///
+    /// Migration target for
+    /// `erly-erldist-tls-blocking::tests/realotp.rs`, which currently
+    /// hand-rolls the TLS boot sequence outside the `OtpFixture`
+    /// lifecycle.
+    pub fn with_tls(mut self, cfg: otp_tls::OtpTlsConfig) -> Self {
+        self.tls = Some(cfg);
+        self
+    }
 }
 
 /// A booted-and-ready epmd + erl pair.
@@ -708,12 +745,13 @@ impl OtpNodeSpec {
 /// `_node` is first so the `erl` child is killed before the `epmd`
 /// daemon; that matches the historical per-crate guard ordering and
 /// keeps the dist port alive while the node shuts down.
-/// `_companion_tempdir` is last so the tempdir backing the
-/// companion `.beam` is cleaned up only after the node has exited
-/// and can no longer attempt to read from it (the node loads the
-/// `.beam` into memory at boot via `-pa`, so the cleanup is
-/// functionally benign in any order, but correct ordering removes
-/// any theoretical race on very slow nodes).
+/// `_companion_tempdir` and `_tls_conf_tempdir` are declared last so
+/// they drop AFTER `_node`: the booted `erl` process loads
+/// `erly_companion.beam` into memory at boot (so companion cleanup
+/// is functionally benign in any order, but correct ordering removes
+/// any theoretical race on very slow nodes), and reads
+/// `ssl_dist.conf` for its lifetime (so the file must stay on disk
+/// until after the node process exits).
 #[derive(Debug)]
 pub struct OtpFixture {
     _node: OtpNodeGuard,
@@ -724,6 +762,9 @@ pub struct OtpFixture {
     peer_node_name: NodeName,
     otp_version: Option<String>,
     _companion_tempdir: Option<tempfile::TempDir>,
+    /// Tempdir holding the per-fixture `ssl_dist.conf`. `None` when
+    /// TLS is not enabled. Declared last so it outlives `_node`.
+    _tls_conf_tempdir: Option<tempfile::TempDir>,
 }
 
 impl OtpFixture {
@@ -854,6 +895,33 @@ impl OtpFixture {
         for pa_path in &spec.extra_pa {
             cmd.arg("-pa").arg(pa_path);
         }
+        // If TLS is requested, render ssl_dist.conf into a per-fixture
+        // tempdir and thread the -proto_dist / -ssl_dist_optfile args.
+        // The tempdir handle is kept alive (returned as part of the
+        // fixture) so the conf file stays on disk for the node's lifetime.
+        let tls_conf_tempdir = if let Some(tls_cfg) = &spec.tls {
+            let tmpdir = match tempfile::TempDir::new() {
+                Ok(d) => d,
+                Err(e) => {
+                    return fixture_unavailable(
+                        spec,
+                        format!("failed to create TLS conf tempdir: {e}"),
+                    );
+                }
+            };
+            let conf_content = otp_tls::render_ssl_dist_conf(tls_cfg);
+            let conf_path = tmpdir.path().join("ssl_dist.conf");
+            if let Err(e) = std::fs::write(&conf_path, conf_content) {
+                return fixture_unavailable(spec, format!("failed to write ssl_dist.conf: {e}"));
+            }
+            cmd.arg("-proto_dist")
+                .arg("inet_tls")
+                .arg("-ssl_dist_optfile")
+                .arg(conf_path.to_str().expect("tempdir path is valid UTF-8"));
+            Some(tmpdir)
+        } else {
+            None
+        };
         let erl_child = match cmd.arg("-eval").arg(&spec.eval).spawn() {
             Ok(child) => child,
             Err(e) => return fixture_unavailable(spec, format!("failed to spawn erl: {e}")),
@@ -901,6 +969,7 @@ impl OtpFixture {
             peer_node_name,
             otp_version: spec.otp_version.clone(),
             _companion_tempdir: companion_tempdir,
+            _tls_conf_tempdir: tls_conf_tempdir,
         };
 
         // EPMD readiness confirms net_kernel is listening, but the

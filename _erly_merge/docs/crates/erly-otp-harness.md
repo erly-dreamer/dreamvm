@@ -651,12 +651,22 @@ for what the harness owes those consumers.
    in `OtpFixture` for correct Drop order). Unsupported OTP majors
    skip via `fixture_unavailable`. Covered by
    `crates/erly-otp-harness/tests/companion_library.rs`.
-2. **TLS dist enablement.**
-   `OtpFixture::with_tls(TlsConfig)` builder method that
-   starts the OTP node with `inet_tls_dist` enabled via the
-   `-proto_dist inet_tls` / `-ssl_dist_optfile <path>`
-   command-line shape. Required for
-   `erly-erldist-tls-blocking::tests/realotp.rs`.
+2. **TLS dist enablement.** ~~`OtpFixture::with_tls(TlsConfig)`
+   builder method that starts the OTP node with `inet_tls_dist`
+   enabled via the `-proto_dist inet_tls` /
+   `-ssl_dist_optfile <path>` command-line shape. Required for
+   `erly-erldist-tls-blocking::tests/realotp.rs`.~~ Shipped:
+   `OtpNodeSpec::with_tls(OtpTlsConfig)` (builder on the spec,
+   not the fixture). `OtpTlsConfig` carries CA + server + client
+   cert/key paths, a `verify_peer` toggle (default `true`), and a
+   `tls_versions` list (default `[Tls1_2, Tls1_3]`). At fixture
+   start the harness renders `ssl_dist.conf` via
+   `otp_tls::render_ssl_dist_conf` into a per-fixture tempdir and
+   threads `-proto_dist inet_tls -ssl_dist_optfile <path>` into
+   the `erl` boot args. The tempdir is held in a Drop-ordered
+   `OtpFixture` field (declared last, outlives `_node`) so the
+   conf file stays on disk for the node's lifetime. Migration
+   target: `erly-erldist-tls-blocking::tests/realotp.rs`.
 3. **Multi-node fixture.** `OtpFixture::start_cluster(n)`
    returning `Vec<OtpFixture>` with peers pre-connected via
    `net_kernel:connect_node/1`. The single existing deferral
