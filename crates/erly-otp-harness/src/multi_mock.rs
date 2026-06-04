@@ -30,9 +30,9 @@
 //! add a `from_specs` constructor if the per-peer customisation use case
 //! materialises.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use erly_erldist::{DistMessage, PeerInfo};
 
@@ -74,11 +74,11 @@ pub struct MultiMockAdapter {
     /// One adapter per peer, in the same order as the `peers` vec supplied
     /// to [`MultiMockAdapter::new`].
     pub adapters: Vec<MockAdapter>,
-    /// Keyed index: `PeerInfo -> Rc<RefCell<Vec<DistMessage>>>`.
+    /// Keyed index: `PeerInfo -> Arc<Mutex<Vec<DistMessage>>>`.
     ///
     /// Each `Rc` points at the same buffer the corresponding adapter in
     /// `adapters` writes into on each `send` call.
-    pub sent_by_peer: HashMap<PeerInfo, Rc<RefCell<Vec<DistMessage>>>>,
+    pub sent_by_peer: HashMap<PeerInfo, Arc<Mutex<Vec<DistMessage>>>>,
 }
 
 impl MultiMockAdapter {
@@ -111,11 +111,11 @@ impl MultiMockAdapter {
     /// Return a clone of the recording-buffer `Rc` for `peer`, or `None`
     /// if `peer` was not in the original `peers` list.
     ///
-    /// The returned `Rc<RefCell<Vec<DistMessage>>>` points at the same
+    /// The returned `Arc<Mutex<Vec<DistMessage>>>` points at the same
     /// buffer the corresponding adapter writes into on each `send` call.
     /// Callers can `borrow()` the inner `Vec` to inspect recorded messages
     /// after driving the test.
-    pub fn sent_for(&self, peer: &PeerInfo) -> Option<Rc<RefCell<Vec<DistMessage>>>> {
+    pub fn sent_for(&self, peer: &PeerInfo) -> Option<Arc<Mutex<Vec<DistMessage>>>> {
         self.sent_by_peer.get(peer).cloned()
     }
 }
@@ -184,23 +184,23 @@ mod tests {
         let buf_c = multi.sent_for(&peer_c).expect("peer_c in index");
 
         assert_eq!(
-            buf_a.borrow().len(),
+            buf_a.lock().unwrap().len(),
             1,
             "peer_a should have 1 recorded send"
         );
         assert_eq!(
-            buf_b.borrow().len(),
+            buf_b.lock().unwrap().len(),
             1,
             "peer_b should have 1 recorded send"
         );
         assert_eq!(
-            buf_c.borrow().len(),
+            buf_c.lock().unwrap().len(),
             1,
             "peer_c should have 1 recorded send"
         );
 
         // The message payloads are the right ones.
-        match &buf_a.borrow()[0] {
+        match &buf_a.lock().unwrap()[0] {
             DistMessage::RegSend { message, .. } => {
                 assert_eq!(
                     *message,
@@ -210,7 +210,7 @@ mod tests {
             }
             other => panic!("expected RegSend for peer_a, got {other:?}"),
         }
-        match &buf_b.borrow()[0] {
+        match &buf_b.lock().unwrap()[0] {
             DistMessage::RegSend { message, .. } => {
                 assert_eq!(
                     *message,
@@ -220,7 +220,7 @@ mod tests {
             }
             other => panic!("expected RegSend for peer_b, got {other:?}"),
         }
-        match &buf_c.borrow()[0] {
+        match &buf_c.lock().unwrap()[0] {
             DistMessage::RegSend { message, .. } => {
                 assert_eq!(
                     *message,
@@ -255,12 +255,12 @@ mod tests {
         let buf_b = multi.sent_for(&peer_b).expect("peer_b in index");
 
         assert_eq!(
-            buf_a.borrow().len(),
+            buf_a.lock().unwrap().len(),
             2,
             "peer_a should have 2 recorded sends"
         );
         assert_eq!(
-            buf_b.borrow().len(),
+            buf_b.lock().unwrap().len(),
             0,
             "peer_b should have 0 recorded sends"
         );
@@ -304,7 +304,7 @@ mod tests {
 
         // But the send was recorded.
         let buf = multi.sent_for(&peer).expect("peer in index");
-        assert_eq!(buf.borrow().len(), 1, "expected one recorded send");
+        assert_eq!(buf.lock().unwrap().len(), 1, "expected one recorded send");
     }
 
     // -----------------------------------------------------------------------

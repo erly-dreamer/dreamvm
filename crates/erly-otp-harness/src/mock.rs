@@ -28,10 +28,9 @@
 //! that constructor is consumer-specific (one per crate) and the rest
 //! of the scaffolding is what every crate was duplicating.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use erly_erldist::{AdapterWaker, DistEvent, DistMessage, NodeDownReason, PeerInfo};
@@ -94,7 +93,7 @@ impl std::error::Error for MockError {}
 /// phase-9.5 live-wrapper crates are generic over via
 /// `Live<A: Adapter>`).
 pub struct MockAdapter {
-    sent: Rc<RefCell<Vec<DistMessage>>>,
+    sent: Arc<Mutex<Vec<DistMessage>>>,
     mode: Mode,
 }
 
@@ -212,8 +211,8 @@ impl MockAdapter {
     /// subsequent `poll` pops one reply from `replies` and delivers it
     /// as an `AliasSend` carrying the alias extracted from the most
     /// recent `RegSend`. If the queue is empty, `poll` returns `[]`.
-    pub fn new(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn new(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::Replies {
@@ -236,8 +235,8 @@ impl MockAdapter {
     /// Use this for per-error-variant tests that need to assert the
     /// live wrapper surfaces an adapter-send failure as its own
     /// `Adapter(_)` error variant.
-    pub fn failing() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn failing() -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::Failing,
@@ -260,8 +259,8 @@ impl MockAdapter {
     /// [`Rpc::on_event`]: erly_rpc::Rpc::on_event
     /// [`Rpc::on_disconnect`]: erly_rpc::Rpc::on_disconnect
     /// [`Status::Unknown`]: erly_rpc::Status::Unknown
-    pub fn dropping_after_send() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn dropping_after_send() -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::DroppingAfterSend {
@@ -287,7 +286,7 @@ impl MockAdapter {
     /// Subsequent polls return `[]`. The close carries
     /// [`NodeDownReason::ConnectionClosed`]; use
     /// [`MockAdapter::closing_with_reason`] to model a different reason.
-    pub fn closing() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+    pub fn closing() -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
         Self::closing_with_reason(NodeDownReason::ConnectionClosed)
     }
 
@@ -295,8 +294,8 @@ impl MockAdapter {
     /// carries `reason`. Lets pool-style consumers assert that an OTP
     /// nodedown reason (e.g. `NetTickTimeout`) maps onto the right
     /// consumer-facing down-reason.
-    pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::Closing {
@@ -315,8 +314,8 @@ impl MockAdapter {
     /// inbound ticks register as liveness -- e.g. that a peer ticking
     /// faster than the periodic-liveness-probe interval is never probed.
     /// `send` silently records into `sent`.
-    pub fn ticking() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn ticking() -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::Ticking,
@@ -374,7 +373,7 @@ impl MockAdapter {
     pub fn with_inbound_call(
         target: Atom,
         payload: Term,
-    ) -> (Self, Rc<RefCell<Vec<DistMessage>>>, Pid, Term) {
+    ) -> (Self, Arc<Mutex<Vec<DistMessage>>>, Pid, Term) {
         let mock_node = atom("mockpeer@nohost");
 
         // Fabricate a stable peer pid: mockpeer@nohost, id=100, serial=0, creation=1.
@@ -403,7 +402,7 @@ impl MockAdapter {
             trace_token: None,
         };
 
-        let sent = Rc::new(RefCell::new(Vec::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::InboundCall {
@@ -424,8 +423,8 @@ impl MockAdapter {
     /// (orphan-zone) RPC's reply is lost to a dist-channel close,
     /// and the consumer is expected to surface its "orphan with
     /// disconnect-fired" error variant.
-    pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::RepliesThenDrop {
@@ -461,8 +460,8 @@ impl MockAdapter {
     /// send; the first `poll` observes `pending_polls == 0` without
     /// decrementing it (saturating-sub from zero is zero). Models a
     /// peer whose sends drain immediately.
-    pub fn with_slow_drain(per_send_polls: u32) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn with_slow_drain(per_send_polls: u32) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::SlowDrain {
@@ -500,8 +499,8 @@ impl MockAdapter {
     /// `pairs` vec and returns all N events in one batch; subsequent
     /// polls return `[]`. An empty `pairs` input yields `[]` on every
     /// poll.
-    pub fn with_fanout(pairs: Vec<(Pid, Term)>) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn with_fanout(pairs: Vec<(Pid, Term)>) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::Fanout {
@@ -542,8 +541,8 @@ impl MockAdapter {
     ///     subscription-routing logic,
     /// (c) it matches the pattern used by other modes that wrap
     ///     multi-field `DistMessage` variants (e.g. `RegSend`).
-    pub fn with_exit(from: Pid, to: Pid, reason: Term) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
-        let sent = Rc::new(RefCell::new(Vec::new()));
+    pub fn with_exit(from: Pid, to: Pid, reason: Term) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::WithExit {
@@ -581,7 +580,7 @@ impl Adapter for MockAdapter {
             Mode::Failing => Err(MockError("send failure")),
             Mode::Replies { pending_alias, .. } => {
                 *pending_alias = extract_alias(&msg);
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
             Mode::DroppingAfterSend { closed_emitted } => {
@@ -595,33 +594,33 @@ impl Adapter for MockAdapter {
                 if *closed_emitted {
                     return Err(MockError("send after channel close"));
                 }
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
             Mode::Closing { closed_emitted, .. } => {
                 if *closed_emitted {
                     return Err(MockError("send after channel close"));
                 }
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
             Mode::Ticking => {
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
             Mode::WithExit { .. } => {
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
             Mode::Fanout { .. } => {
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
             Mode::SlowDrain {
                 per_send_polls,
                 pending_polls,
             } => {
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 *pending_polls = pending_polls.saturating_add(*per_send_polls);
                 Ok(())
             }
@@ -641,12 +640,12 @@ impl Adapter for MockAdapter {
                 } else {
                     *pending_alias = extract_alias(&msg);
                 }
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
             Mode::InboundCall { .. } => {
                 // Capture the consumer's reply without synthesising anything back.
-                self.sent.borrow_mut().push(msg);
+                self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
         }
@@ -719,7 +718,7 @@ impl Adapter for MockAdapter {
                 Ok(events)
             }
             Mode::DroppingAfterSend { closed_emitted } => {
-                if !*closed_emitted && !self.sent.borrow().is_empty() {
+                if !*closed_emitted && !self.sent.lock().unwrap().is_empty() {
                     *closed_emitted = true;
                     Ok(vec![DistEvent::Closed {
                         reason: NodeDownReason::ConnectionClosed,
@@ -762,7 +761,7 @@ impl Adapter for MockAdapter {
             } => {
                 if !replies.is_empty() {
                     synthesise_alias_reply(pending_alias, replies)
-                } else if !*closed_emitted && !self.sent.borrow().is_empty() {
+                } else if !*closed_emitted && !self.sent.lock().unwrap().is_empty() {
                     *closed_emitted = true;
                     Ok(vec![DistEvent::Closed {
                         reason: NodeDownReason::ConnectionClosed,
@@ -1055,7 +1054,7 @@ mod tests {
         );
 
         // Both sends should have been recorded.
-        assert_eq!(sent.borrow().len(), 2, "expected two recorded sends");
+        assert_eq!(sent.lock().unwrap().len(), 2, "expected two recorded sends");
     }
 
     #[test]
@@ -1083,7 +1082,10 @@ mod tests {
         let result = adapter.send(msg);
         assert!(result.is_err(), "expected send to fail, got Ok");
         // Nothing should have been recorded (send fails before reaching recorder).
-        assert!(sent.borrow().is_empty(), "sent handle should be empty");
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "sent handle should be empty"
+        );
     }
 
     #[test]
@@ -1173,7 +1175,7 @@ mod tests {
         );
 
         // Both sends recorded.
-        assert_eq!(sent.borrow().len(), 2, "expected two recorded sends");
+        assert_eq!(sent.lock().unwrap().len(), 2, "expected two recorded sends");
     }
 
     // -----------------------------------------------------------------------
@@ -1236,7 +1238,7 @@ mod tests {
         adapter.send(msg).expect("send should succeed");
 
         // Recorded in the shared handle.
-        assert_eq!(sent.borrow().len(), 1, "expected one recorded send");
+        assert_eq!(sent.lock().unwrap().len(), 1, "expected one recorded send");
     }
 
     #[test]
@@ -1375,7 +1377,7 @@ mod tests {
 
         adapter.send(reply_msg).expect("send ok");
 
-        let recorded = sent.borrow();
+        let recorded = sent.lock().unwrap();
         assert_eq!(recorded.len(), 1, "expected one recorded reply");
         assert!(
             matches!(recorded[0], DistMessage::AliasSend { .. }),
@@ -1525,7 +1527,7 @@ mod tests {
         let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
         adapter.send(msg).expect("send should succeed");
 
-        assert_eq!(sent.borrow().len(), 1, "expected one recorded send");
+        assert_eq!(sent.lock().unwrap().len(), 1, "expected one recorded send");
     }
 
     // -----------------------------------------------------------------------
@@ -1540,7 +1542,7 @@ mod tests {
         let mut rpc = mock_rpc();
         let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
         adapter.send(msg).expect("send ok");
-        assert_eq!(sent.borrow().len(), 1, "message should be recorded");
+        assert_eq!(sent.lock().unwrap().len(), 1, "message should be recorded");
         // One poll should still return empty (no events in this mode).
         let events = adapter.poll(NO_WAIT).expect("poll ok");
         assert!(events.is_empty(), "expected empty events, got {events:?}");
@@ -1559,7 +1561,7 @@ mod tests {
         let mut rpc = mock_rpc();
         let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
         adapter.send(msg).expect("send ok");
-        assert_eq!(sent.borrow().len(), 1, "message recorded after send");
+        assert_eq!(sent.lock().unwrap().len(), 1, "message recorded after send");
         assert_eq!(
             adapter._test_pending_polls(),
             3,
@@ -1587,7 +1589,7 @@ mod tests {
         let msg_b = make_named_call(&mut rpc, "server", Term::Atom(atom("req_b")));
         adapter.send(msg_a).expect("first send ok");
         adapter.send(msg_b).expect("second send ok");
-        assert_eq!(sent.borrow().len(), 2, "both messages recorded");
+        assert_eq!(sent.lock().unwrap().len(), 2, "both messages recorded");
         assert_eq!(
             adapter._test_pending_polls(),
             4,
@@ -1614,7 +1616,7 @@ mod tests {
         // Capture variant discriminant before sending (msg is moved).
         let is_reg_send = matches!(msg, DistMessage::RegSend { .. });
         adapter.send(msg).expect("send ok");
-        let recorded = sent.borrow();
+        let recorded = sent.lock().unwrap();
         assert_eq!(recorded.len(), 1, "expected one recorded send");
         assert!(
             is_reg_send && matches!(recorded[0], DistMessage::RegSend { .. }),
