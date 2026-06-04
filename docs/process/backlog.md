@@ -319,21 +319,31 @@ In-DREAM cleanup blocked on concrete dependencies.
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
-- **`fresh_ref` mints refs with `nonode@nohost` regardless of live
-  identity.** `crates/dreamvm-bif-erlang/src/process.rs:124`
-  (`nonode_atom`) is the node atom embedded in every synthesised
-  monitor/timer ref. When the node is distributed and the ref
-  escapes over the wire, OTP expects the ref to carry the LIVE node
-  atom (the sending node's name) so the receiver can route DOP_
-  signals back to the right local table. Today's v0.5 G1b passes,
-  so SOMETHING is substituting the node atom on the wire encode
-  path (likely a `strip_node` / `swap_node` step in
-  `dreamvm-etf`) -- but the substitution is not documented and
-  could rot silently. **Fix**: either (a) audit the wire-encode
-  path and document the substitution as a load-bearing invariant,
-  or (b) change `fresh_ref` to take a `&Scheduler` / `&ProcessTable`
-  argument and embed the live identity. Option (a) is the v0.5
-  posture; option (b) is the v1.0 BEAM-compat-strict shape.
+- **`fresh_ref` `nonode@nohost` sentinel.** CLOSED this session
+  via option (a) -- commit `082b0fc` documents the wire-encode
+  substitution at `dreamvm-distribution::local_identity::resolve`
+  as a load-bearing invariant + adds `fresh_ref_carries_nonode_
+  sentinel` / `fresh_ref_is_unique_across_calls` tests pinning
+  the BIF behaviour. OTP analogue is
+  `_unchecked_internal_ref_node`/`erts_this_node` --
+  `dmc_expr`-style substitution at the local-to-wire boundary.
+
+- **`ProcessTable::new()` uses `nonode@nohost` pid_gen by
+  default.** Surfaced by the dist-monitor end-to-end test
+  (`multi_peer_remote_monitor.rs`): when test paths construct a
+  `ProcessTable` via `::new()` rather than `::with_pid_gen(...)`,
+  local pids embed `nonode@nohost`. Inbound dist signals carry the
+  EPMD-registered node atom in their `to` field. `strip_creation`
+  strips the creation tag but not the node atom, so the lookup
+  fails: the inbound DOP_MONITOR_P_EXIT or DOP_SEND silently
+  drops. In production daemons the `Scheduler::with_node`
+  plumbing already installs a live pid_gen on ProcessTable, so
+  acceptance is unaffected; the gap is test-only. **Fix**:
+  the dist test helpers should call `ProcessTable::with_pid_gen(
+  PidGenerator::new(node_atom), ...)` consistently. The
+  `multi_peer_remote_monitor.rs` test does this in its
+  `MonitorNode::start` setup. Promote to a real fix if a third
+  dist-integration test pulls the pattern.
 
 - **PendingDistMonitor + reconnect race.** The dist monitor BIF
   queues a `PendingDistMonitor` for the daemon's next drain. If
@@ -357,20 +367,20 @@ a cold pickup sees them.
 
 
 - **`Inspect.Reference.inspect/2` raises ArgumentError under
-  the Phoenix logger crash translator -- TWO FIXES APPLIED,
-  ROOT CAUSE STILL ELSEWHERE.** First fix: `ref/pid/port_to_list`
-  emit OTP-shape (`0` in node slot). Second fix: moved to
-  process-BIFs so the local check reads the live local node
-  atom from ProcessTable (the sentinel comparison was wrong
-  after the `Scheduler::with_node` plumbing landed). Despite
-  both, the ArgumentError persists. The failure is either
-  upstream of the BIF (a different invocation path, a
-  non-Reference value hitting the same handler via a
-  protocol-dispatch oddity) or downstream
-  (`IO.iodata_to_binary` rejecting subtle data). Next
-  investigation: env-gate a tracer at `bif_ref_to_list_proc`
-  entry to log what gets passed -- if the impl is never called
-  for the failing refs, the dispatch is going somewhere else.
+  the Phoenix logger crash translator -- COSMETIC, ACCEPTABLE
+  FOR v0.5+.** After the f0ad2e7 `{const, V}` fix landed and
+  Phoenix.Tracker.Shard stopped restart-storming, the
+  ArgumentError still surfaces during daemon startup (when
+  `:standard_error_sup` terminates due to the prim_tty undef
+  cascade -- which is itself non-load-bearing under `nouser`
+  mode). OTP's logger formatter falls back when Inspect crashes,
+  so the log event is still consumed: acceptance is fully green
+  (11/0) with the noise present. **Status**: cosmetic; acceptable
+  as long as no real consumer path triggers it. The
+  `DREAMVM_TRACE_REF_TO_LIST` diagnostic from commit `4408960`
+  remains in place for the day a non-cosmetic trigger surfaces.
+  Promote when a logger-translator failure interacts with
+  load-bearing telemetry.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
