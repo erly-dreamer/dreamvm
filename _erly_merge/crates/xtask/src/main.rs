@@ -338,7 +338,7 @@
 //!                              properties, fixes one via `ets:safe_fixtable/2`, then
 //!                              invokes `ets:all/0`, `ets:info/1`, and `ets:info/2`
 //!                              (fixed + safe_fixed_monotonic_time) via rpc:call.
-//!                              11 scenarios covering all distinct decoder branches:
+//!                              12 scenarios covering all distinct decoder branches:
 //!                              EtsTableId Reference/Name dispatch; EtsType set/bag/
 //!                              ordered_set; EtsProtection public/protected/private;
 //!                              missing-table undefined; fixed true/false/undefined;

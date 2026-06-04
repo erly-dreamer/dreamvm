@@ -67,7 +67,7 @@ routing several submodules through sans-io codec sibling crates
   reply parsing: `tests/fixtures/cluster_ets_oracle.toml`
   (regenerate with `cargo xtask gen-cluster-ets-oracle`);
   oracle test at `tests/oracle_ets.rs` -- runs by default.
-  11 scenarios cover all distinct decode branches in `parse_all`,
+  12 scenarios cover all distinct decode branches in `parse_all`,
   `parse_info`, `parse_fixed`, and `parse_fixation`.
 
 **Deferred (not blocking ready):**
@@ -830,7 +830,7 @@ record of what the ready bar required lives in git history.
 - Committed ADR-0008 differential oracle for the `ets` inline
   parsers at `crates/erly-cluster/tests/fixtures/
   cluster_ets_oracle.toml` (regenerate with `cargo xtask
-  gen-cluster-ets-oracle`). 11 scenarios cover all distinct
+  gen-cluster-ets-oracle`). 12 scenarios cover all distinct
   decode branches: `EtsTableId` Reference/Name dispatch;
   `EtsType` set/bag/ordered_set; `EtsProtection`
   public/protected/private; missing-table `undefined`;
@@ -880,8 +880,8 @@ record of what the ready bar required lives in git history.
   table fixed -- the `rex` worker dies and releases it). The
   integration test is the live differential for the full crate
   surface. For the codec-sibling-delegated verbs, the sibling
-  oracles cover the reply-shape truth; for the `ets` inline
-  parsing, the oracle is deferred (see *Deferred*).
+  oracles cover the reply-shape truth; the `ets` inline parsing
+  has its own committed oracle (see the next bullet).
 - **Differential oracle for `ets` inline parsing.**
   `tests/oracle_ets.rs` (runs by default). Committed oracle at
   `tests/fixtures/cluster_ets_oracle.toml`; regenerate with
