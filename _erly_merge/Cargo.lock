@@ -1057,11 +1057,14 @@ dependencies = [
 name = "erly-dist-pool-blocking"
 version = "0.0.0"
 dependencies = [
+ "crossbeam-channel",
  "erly-dist-pool-types",
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
  "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-blocking",
  "erly-symbols",
  "rand 0.9.4",
  "thiserror",

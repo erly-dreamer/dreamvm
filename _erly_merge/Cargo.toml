@@ -246,3 +246,6 @@ trait-variant = "0.1"
 # nix provides POSIX wrappers (eventfd, socketpair, select) for the blocking
 # adapter waker (ADR 0030). Used by erly-erldist-blocking and the TLS sibling.
 nix = { version = "0.31", default-features = false, features = ["poll", "socket", "event"] }
+# crossbeam-channel is the workspace mpsc/bounded-channel policy for the
+# blocking pool's cmd/event/reply channels (ADR 0030 thread-per-peer).
+crossbeam-channel = "0.5"
