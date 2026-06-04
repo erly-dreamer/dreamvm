@@ -61,9 +61,16 @@ typed error type for malformed input.
 ### Input shape
 
 ```text
+pub const SCHEMA_FLOOR: Version;
 pub fn probe(bytes: &[u8]) -> bool;
 pub fn parse(bytes: &[u8]) -> Result<ModuleInterface, GleamCacheError>;
 ```
+
+`SCHEMA_FLOOR` is the vendored minimum Gleam schema version this crate
+understands (matching the pinned Gleam release in `mise.toml`). Consumers
+can inspect it to determine compatibility before calling `parse`; it is
+also the value the `UnsupportedVersion { crate_schema: SCHEMA_FLOOR, ... }`
+error variant carries when a cache's `required_version` exceeds the floor.
 
 `probe` returns `true` if `bytes` look like a Gleam `.cache` file.
 Decodes the first Cap'n Proto packed group (the two-word message header)
