@@ -1253,9 +1253,19 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
                 ),
                 &atom_table,
             );
-            scheduler
-                .process_table_mut()
-                .deliver_external(&entry.watcher, down);
+            let table = scheduler.process_table_mut();
+            table.deliver_external(&entry.watcher, down);
+
+            // Audit B2 (2026-06-04): the noconnection DOWN is a one-shot
+            // signal; the watcher's `monitors_out[ref]` MUST also be
+            // cleared, otherwise a later `erlang:demonitor/1,2` on the
+            // ref walks a stale entry pointing at the unreachable target.
+            // Use the dead-target arm of `demonitor` (flush=false because
+            // we just delivered the DOWN; no mailbox scrub needed) -- it
+            // does exactly the observer-side cleanup we want without
+            // touching any remote-side state.
+            let mref = dreamvm_process::MonitorRef(entry.ref_.clone());
+            table.demonitor(&entry.watcher, &entry.target, &mref, false);
         }
     }
 }
