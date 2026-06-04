@@ -38,9 +38,12 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   with the borrow lifetime gone. The full set mirrors `Session`:
   `process_list`, `process_info`, `registered`, `whereis`, `is_alive`,
   `which_applications`, `loaded_applications`, `supervision_tree`,
-  `application_master`, `ets_all`, `ets_info`, `ets_first_keys`,
+  `application_master`, `application_master_child`, `count_children`,
+  `code_all_loaded`, `code_module_status_all`,
+  `ets_all`, `ets_info`, `ets_fixed`, `ets_fixation`, `ets_first_keys`,
   `system_info_one`, `system_info`, `memory`, `statistics`,
-  `schedulers_online`, `nodes`, `nodes_connected`, `nodes_filtered`,
+  `schedulers_online`, `system_flag`,
+  `nodes`, `nodes_connected`, `nodes_filtered`,
   `net_kernel_state`, `peer_node_name`, `net_ticktime`,
   `globally_registered_names`, `whereis_globally`.
 - `ClusterClientError` -- the blocking error type, wrapping the sans-io
@@ -142,11 +145,27 @@ impl<A: Adapter> ClusterClient<A> {
         keys: process::ProcessInfoKeys,
     ) -> Result<Option<process::ProcessInfo>, ClusterClientError>;
     // ... (full set per the Session surface) ...
+    pub fn application_master_child(
+        &mut self,
+        master: Pid,
+    ) -> Result<Option<Pid>, ClusterClientError>;
+    pub fn count_children(
+        &mut self,
+        root: app::SupervisorRef,
+    ) -> Result<app::ChildCounts, ClusterClientError>;
+    pub fn code_all_loaded(&mut self) -> Result<Vec<code::ModuleEntry>, ClusterClientError>;
+    pub fn code_module_status_all(
+        &mut self,
+    ) -> Result<Vec<(Atom, code::ModuleStatus)>, ClusterClientError>;
     pub fn ets_first_keys(
         &mut self,
         table: ets::EtsTableId,
         max: usize,
     ) -> Result<Vec<Term>, ClusterClientError>;
+    pub fn system_flag(
+        &mut self,
+        flag: system::SystemFlag,
+    ) -> Result<system::SystemFlagPrevious, ClusterClientError>;
     pub fn net_kernel_state(&mut self) -> Result<erly_net_kernel::DistState, ClusterClientError>;
     // ... etc ...
 }
@@ -209,11 +228,10 @@ observed in the same poll batch.
 
 - `ClusterClient::connect`, `with_adapter`, `peer`, `close`, `probe`,
   `set_timeout` implemented per the surface above.
-- One typed method per `erly-cluster::Session` verb (26 methods: the
-  original 23 plus `ets_fixed` / `ets_fixation` / `nodes_connected`,
-  spanning process / app / ets / system / net_kernel / global domains).
-  Each delegates by constructing a local `Session` over `&mut self`'s
-  adapter + rpc borrows.
+- One typed method per `erly-cluster::Session` verb (32 methods
+  spanning process / app / code / ets / system / net_kernel / global
+  domains). Each delegates by constructing a local `Session` over
+  `&mut self`'s adapter + rpc borrows.
 - `ClusterClientError` with `From<SessionError<DistBlockingError>>`,
   `From<DistBlockingError>` (for `Connect`), `From<ZeroCreation>`,
   and the blocking-only `RpcTimeout` / `NodeDown` variants.
