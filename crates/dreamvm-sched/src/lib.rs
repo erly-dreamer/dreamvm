@@ -3755,4 +3755,540 @@ mod tests {
             "woken process must be dequeued again"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // apply_dist_events tests (task #5 chunk 2 audit T1)
+    // -----------------------------------------------------------------------
+
+    /// Construct a remote `ErlPid` from a node name string.
+    ///
+    /// Uses pid id=99999 to avoid colliding with any pids that the scheduler
+    /// might allocate during initialization (which start from low ids).
+    fn make_erl_pid_remote(node: &str) -> ErlPid {
+        let node_atom = erly_symbols::Atom::from_utf8(node.as_bytes()).unwrap();
+        ErlPid::new(node_atom, 99999, 0, 0)
+    }
+
+    /// Construct an `erly_symbols::Ref` suitable for use as a monitor ref.
+    fn make_erl_ref_sched(n: u32) -> erly_symbols::Ref {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
+        erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
+    }
+
+    /// Spawn a process into the scheduler's process table and set its status to
+    /// `Waiting` so that `deliver_external` will flip it to `Runnable` and
+    /// record a wakeup entry.  Returns the spawned `ErlPid`.
+    ///
+    /// Using `process_table_mut().spawn()` (not `Scheduler::spawn`) avoids
+    /// needing a full `DreamModule` just to get a pid into the table.
+    fn spawn_waiting_pid(sched: &mut Scheduler) -> ErlPid {
+        use dreamvm_process::{ProcessStatus, SpawnOpts};
+        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&pid)
+            .expect("freshly spawned")
+            .status = ProcessStatus::Waiting;
+        pid
+    }
+
+    /// `apply_dist_events` with `DistEvent::Send` to a live pid delivers the
+    /// message to the process mailbox and records a wakeup entry.
+    #[test]
+    fn apply_send_live_target_delivers_message() {
+        use dreamvm_term::{Pid as DreamPid, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let pid = spawn_waiting_pid(&mut sched);
+        let dream_pid = DreamPid::new(pid.clone());
+
+        sched.apply_dist_events(vec![DistEvent::Send {
+            to: dream_pid,
+            msg: Term(Repr::Int(42)),
+        }]);
+
+        let proc = sched.process_table().get(&pid).unwrap();
+        assert_eq!(proc.mailbox.len(), 1, "Send must land in mailbox");
+        assert!(
+            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "Send to Waiting process must record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::Send` to a dead pid is a silent
+    /// no-op: the message is dropped and no wakeup is recorded.
+    #[test]
+    fn apply_send_dead_target_is_noop() {
+        use dreamvm_term::{Pid as DreamPid, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let dead = make_erl_pid_remote("nonode@nohost");
+        // Drain any init-time wakeups before the test event.
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::Send {
+            to: DreamPid::new(dead),
+            msg: Term(Repr::Int(1)),
+        }]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "Send to dead pid must not record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::RegSend` to a registered name
+    /// delivers the message to the resolved pid's mailbox.
+    #[test]
+    fn apply_reg_send_live_name_delivers_message() {
+        use dreamvm_term::Repr;
+
+        let atom_table = AtomTable::default();
+        let name_idx = atom_table.intern("my_service").unwrap();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let pid = spawn_waiting_pid(&mut sched);
+        sched
+            .process_table_mut()
+            .register_name(name_idx, pid.clone())
+            .unwrap();
+
+        sched.apply_dist_events(vec![DistEvent::RegSend {
+            to_name: "my_service".to_string(),
+            msg: Term(Repr::Int(77)),
+        }]);
+
+        let proc = sched.process_table().get(&pid).unwrap();
+        assert_eq!(proc.mailbox.len(), 1, "RegSend must land in mailbox");
+    }
+
+    /// `apply_dist_events` with `DistEvent::RegSend` to an unregistered name
+    /// is silently dropped -- no panic, no wakeup.
+    #[test]
+    fn apply_reg_send_unknown_name_is_noop() {
+        use dreamvm_term::Repr;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Drain any init-time wakeups before the test event.
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::RegSend {
+            to_name: "nobody_registered_this".to_string(),
+            msg: Term(Repr::Int(0)),
+        }]);
+
+        // No process table entry, no wakeup -- just a silent drop.
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "RegSend to unknown name must not record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::Exit` (link-propagated) pushes a
+    /// `Signal::Exit` with `link_exit=true` onto the target's signal queue.
+    #[test]
+    fn apply_exit_link_exit_pushes_signal_to_live_target() {
+        use dreamvm_process::ExitReason;
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::{Pid as DreamPid, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let pid = spawn_waiting_pid(&mut sched);
+        let from = make_erl_pid_remote("remote@host");
+        let from_dream = DreamPid::new(from);
+
+        // kill atom -> ExitReason::Kill to verify the conversion path fires.
+        let reason_term = Term(Repr::Atom(sched.atom_table().intern("kill").unwrap()));
+
+        sched.apply_dist_events(vec![DistEvent::Exit {
+            to: DreamPid::new(pid.clone()),
+            from: from_dream,
+            reason: reason_term,
+            link_exit: true,
+        }]);
+
+        let proc = sched.process_table_mut().get_mut(&pid).unwrap();
+        let sig = proc.next_signal().expect("Exit signal must be queued");
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    link_exit: true,
+                    reason: ExitReason::Kill,
+                    ..
+                }
+            ),
+            "link-propagated Exit must carry link_exit=true and Kill reason; got {sig:?}"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::Exit` to a dead pid is a silent
+    /// no-op -- no process to deliver to.
+    #[test]
+    fn apply_exit_dead_target_is_noop() {
+        use dreamvm_term::{Pid as DreamPid, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let dead = make_erl_pid_remote("nonode@nohost");
+        let from = make_erl_pid_remote("remote@host");
+
+        let reason_term = Term(Repr::Atom(sched.atom_table().intern("normal").unwrap()));
+
+        // Drain any init-time wakeups before the test event.
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::Exit {
+            to: DreamPid::new(dead),
+            from: DreamPid::new(from),
+            reason: reason_term,
+            link_exit: false,
+        }]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "Exit to dead pid must not record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::Link` pushes a `Signal::Link` onto
+    /// the live target's signal queue and records a wakeup entry.
+    #[test]
+    fn apply_link_live_target_pushes_signal() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::Pid as DreamPid;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let pid = spawn_waiting_pid(&mut sched);
+        let from = make_erl_pid_remote("remote@host");
+
+        sched.apply_dist_events(vec![DistEvent::Link {
+            to: DreamPid::new(pid.clone()),
+            from: DreamPid::new(from),
+        }]);
+
+        let proc = sched.process_table_mut().get_mut(&pid).unwrap();
+        let sig = proc.next_signal().expect("Link signal must be queued");
+        assert!(
+            matches!(sig, Signal::Link { .. }),
+            "DistEvent::Link must push Signal::Link; got {sig:?}"
+        );
+        assert!(
+            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "Link to Waiting process must record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::Link` to a dead pid is a silent
+    /// no-op.
+    #[test]
+    fn apply_link_dead_target_is_noop() {
+        use dreamvm_term::Pid as DreamPid;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let dead = make_erl_pid_remote("nonode@nohost");
+        let from = make_erl_pid_remote("remote@host");
+
+        // Drain any init-time wakeups before the test event.
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::Link {
+            to: DreamPid::new(dead),
+            from: DreamPid::new(from),
+        }]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "Link to dead pid must not record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::MonitorP` pushes a `Signal::Monitor`
+    /// onto the live target's signal queue and records a wakeup.
+    #[test]
+    fn apply_monitor_p_live_target_pushes_signal() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let pid = spawn_waiting_pid(&mut sched);
+        let watcher = make_erl_pid_remote("watcher@host");
+        let ref_ = make_erl_ref_sched(55);
+
+        sched.apply_dist_events(vec![DistEvent::MonitorP {
+            to: DreamPid::new(pid.clone()),
+            ref_: DreamRef::new(ref_),
+            by: DreamPid::new(watcher),
+        }]);
+
+        let proc = sched.process_table_mut().get_mut(&pid).unwrap();
+        let sig = proc.next_signal().expect("Monitor signal must be queued");
+        assert!(
+            matches!(sig, Signal::Monitor { .. }),
+            "DistEvent::MonitorP must push Signal::Monitor; got {sig:?}"
+        );
+        assert!(
+            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "MonitorP to Waiting process must record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::MonitorP` to a dead pid is a
+    /// no-op in the scheduler path (the noproc reply is generated by the
+    /// layer-8 `apply_events_to_table` at chunk 2; the scheduler-only path
+    /// defers it to chunk 4+).
+    #[test]
+    fn apply_monitor_p_dead_target_is_noop() {
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let dead = make_erl_pid_remote("nonode@nohost");
+        let watcher = make_erl_pid_remote("watcher@host");
+        let ref_ = make_erl_ref_sched(91);
+
+        // Drain any init-time wakeups before the test event.
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::MonitorP {
+            to: DreamPid::new(dead),
+            ref_: DreamRef::new(ref_),
+            by: DreamPid::new(watcher),
+        }]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "MonitorP to dead pid must not produce a wakeup (noproc reply deferred)"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::DemonitorP` removes the `monitors_in`
+    /// entry from the live watched process.
+    #[test]
+    fn apply_demonitor_p_live_target_removes_entry() {
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let watched = sched.process_table_mut().spawn(SpawnOpts::default());
+        let watcher = make_erl_pid_remote("watcher@host");
+        let ref_ = make_erl_ref_sched(64);
+
+        // Pre-populate monitors_in as the MonitorP drain path would.
+        sched
+            .process_table_mut()
+            .get_mut(&watched)
+            .unwrap()
+            .monitors_in
+            .insert(ref_.clone(), watcher.clone());
+
+        sched.apply_dist_events(vec![DistEvent::DemonitorP {
+            to: DreamPid::new(watched.clone()),
+            ref_: DreamRef::new(ref_.clone()),
+        }]);
+
+        assert!(
+            !sched
+                .process_table()
+                .get(&watched)
+                .unwrap()
+                .monitors_in
+                .contains_key(&ref_),
+            "DemonitorP must remove the monitors_in entry"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::DemonitorP` to a dead pid is a
+    /// silent no-op (nothing to remove, no panic).
+    #[test]
+    fn apply_demonitor_p_dead_target_is_noop() {
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let dead = make_erl_pid_remote("nonode@nohost");
+        let ref_ = make_erl_ref_sched(7);
+
+        // Must not panic.
+        sched.apply_dist_events(vec![DistEvent::DemonitorP {
+            to: DreamPid::new(dead),
+            ref_: DreamRef::new(ref_),
+        }]);
+    }
+
+    /// `apply_dist_events` with `DistEvent::MonitorPExit` pushes a
+    /// `Signal::Down` onto the live watcher's signal queue and records a wakeup.
+    #[test]
+    fn apply_monitor_p_exit_live_target_pushes_down_signal() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let watcher_pid = spawn_waiting_pid(&mut sched);
+        let watched = make_erl_pid_remote("remote@host");
+        let ref_ = make_erl_ref_sched(77);
+        let reason = Term(Repr::Atom(sched.atom_table().intern("normal").unwrap()));
+
+        sched.apply_dist_events(vec![DistEvent::MonitorPExit {
+            to: DreamPid::new(watcher_pid.clone()),
+            ref_: DreamRef::new(ref_),
+            from: DreamPid::new(watched),
+            reason,
+        }]);
+
+        let proc = sched.process_table_mut().get_mut(&watcher_pid).unwrap();
+        let sig = proc.next_signal().expect("Down signal must be queued");
+        assert!(
+            matches!(sig, Signal::Down { .. }),
+            "DistEvent::MonitorPExit must push Signal::Down; got {sig:?}"
+        );
+        assert!(
+            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "MonitorPExit to Waiting process must record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::MonitorPExit` to a dead watcher
+    /// is a silent no-op.
+    #[test]
+    fn apply_monitor_p_exit_dead_target_is_noop() {
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let dead = make_erl_pid_remote("nonode@nohost");
+        let watched = make_erl_pid_remote("remote@host");
+        let ref_ = make_erl_ref_sched(88);
+        let reason = Term(Repr::Atom(sched.atom_table().intern("noproc").unwrap()));
+
+        // Drain any init-time wakeups before the test event.
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::MonitorPExit {
+            to: DreamPid::new(dead),
+            ref_: DreamRef::new(ref_),
+            from: DreamPid::new(watched),
+            reason,
+        }]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "MonitorPExit to dead pid must not record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::Unlink` (id != 0) pushes a
+    /// `Signal::Unlink` onto the live target's signal queue and records a wakeup.
+    ///
+    /// The UNLINK_ID_ACK reply is generated by the layer-8 `apply_events_to_table`
+    /// at chunk 2; the scheduler path silently omits the reply (chunk 4+).
+    #[test]
+    fn apply_unlink_live_target_pushes_signal() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::Pid as DreamPid;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let pid = spawn_waiting_pid(&mut sched);
+        let from = make_erl_pid_remote("remote@host");
+
+        sched.apply_dist_events(vec![DistEvent::Unlink {
+            to: DreamPid::new(pid.clone()),
+            from: DreamPid::new(from),
+            id: 42,
+        }]);
+
+        let proc = sched.process_table_mut().get_mut(&pid).unwrap();
+        let sig = proc.next_signal().expect("Unlink signal must be queued");
+        assert!(
+            matches!(sig, Signal::Unlink { .. }),
+            "DistEvent::Unlink must push Signal::Unlink; got {sig:?}"
+        );
+        assert!(
+            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "Unlink to Waiting process must record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::Unlink` to a dead pid is a silent
+    /// no-op -- no signal pushed, no wakeup recorded.
+    #[test]
+    fn apply_unlink_dead_target_is_noop() {
+        use dreamvm_term::Pid as DreamPid;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let dead = make_erl_pid_remote("nonode@nohost");
+        let from = make_erl_pid_remote("remote@host");
+
+        // Drain any init-time wakeups before the test event.
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_dist_events(vec![DistEvent::Unlink {
+            to: DreamPid::new(dead),
+            from: DreamPid::new(from),
+            id: 7,
+        }]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "Unlink to dead pid must not record a wakeup"
+        );
+    }
+
+    /// `apply_dist_events` with `DistEvent::NodeUp` and `DistEvent::NodeDown` are
+    /// coordinator-driven lifecycle events that the scheduler-side apply ignores.
+    /// Neither must panic or mutate process state.
+    #[test]
+    fn apply_node_up_down_are_noop() {
+        use dreamvm_resources::DistInboxNodeDownCause;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Drain any init-time wakeups before the test events.
+        sched.process_table_mut().take_pending_wakeups();
+
+        // Must not panic.
+        sched.apply_dist_events(vec![
+            DistEvent::NodeUp {
+                node: "other@host".to_string(),
+            },
+            DistEvent::NodeDown {
+                node: "gone@host".to_string(),
+                cause: DistInboxNodeDownCause::ConnectionClosed,
+                link_pairs: vec![],
+                local_monitors: vec![],
+            },
+        ]);
+
+        assert!(
+            sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "NodeUp/NodeDown must not record wakeups"
+        );
+    }
 }
