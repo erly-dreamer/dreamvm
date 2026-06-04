@@ -784,25 +784,35 @@ opportunity, but per the trust model that is out of scope.
 
 ## Test strategy
 
-- **Unit tests** for recipe encoding (ETF golden blobs),
-  limits enforcement (including the `read_timeout >
-  max_duration` constructor rejection), error-variant
-  coverage, and the `Drop`-cleanup path via a mock
-  control-plane adapter (records the
-  `dbg:stop_clear/0` envelope).
-- **Real-fixture integration test pair** against the
-  mise-pinned OTP toolchain:
-  1. *Happy path + iterate-to-completion*: escript boots
-     a named node and a small workload; the test connects,
-     runs a recipe with `max_events = N`, asserts the
-     event stream matches the expected per-tag/per-MFA
-     shape and post-condition `trace_info` returns
-     `{traced, false}` after `Drop`.
-  2. *Explicit stop mid-session*: connect, start a recipe,
-     consume a few events, call `stop()`, assert
-     `TraceSummary::stop_reason == UserStop` and
-     post-condition trace state is clear within one RPC
-     round-trip.
+- **Recipe encoding** (`tests/recipe_encoding.rs`,
+  24 tests): golden ETF blobs for each `PatternAction`
+  variant, each `PatternScope` variant, each
+  `ProcessSelector` variant, limits encoding, and
+  `Pattern::Raw(Term)` validation.
+- **Cleanup** (`tests/cleanup.rs`, 3 tests): `Drop`
+  issues the `dbg:stop_clear` RPC; explicit `stop()` issues
+  it immediately; double-cleanup is harmless (no extra RPC
+  envelope).
+- **BadRpc routing** (`tests/badrpc_routing.rs`, 2 tests):
+  `{badrpc, Reason}` reply surfaces as
+  `TraceClientError::RemoteRefused`.
+- **NodeDown routing** (`tests/nodedown_routing.rs`,
+  1 test): dist channel close during a pending RPC surfaces
+  as `TraceClientError::NodeDown`.
+- **Adapter errors** (`tests/adapter_errors.rs`, 2 tests):
+  `MockAdapter::failing()` surfaces
+  `TraceClientError::Adapter` on send failure.
+- **Real-OTP integration** (`tests/realotp.rs`, 3 tests):
+  happy-path iterate-to-completion, explicit stop
+  mid-session, post-condition trace state cleared. Uses
+  `OtpFixture::start(...) -> Option` returning `None` when
+  the OTP toolchain is absent; no `#[ignore]`.
+- **Inline unit tests**: `src/session.rs` (15 tests,
+  `Limits` enforcement -- max_events, max_duration,
+  read_timeout, constructor rejection); `src/limits.rs`
+  (4 tests, per-limit-combination boundary cases);
+  `src/error.rs` (2 tests, `TraceClientError::Display`
+  correctness).
 - **No separate oracle file.** Per ADR 0016: the
   wire-format and event-shape oracles are owned by
   `erly-trace-events` (which inherits `erly-etf`'s
@@ -810,13 +820,13 @@ opportunity, but per the trust model that is out of scope.
   and lifecycle ownership, neither of which carries the
   format-decoder bias risk that motivated ADR 0008. The
   golden-ETF unit tests exercise recipe encoding
-  exhaustively; the integration test pair exercises
-  lifecycle end-to-end.
+  exhaustively; the integration test exercises lifecycle
+  end-to-end.
 - **No fuzz target.** The wire-format fuzzing risk is owned
   by `erly-trace-events` and `erly-etf`; this crate adds
   recipe encoding (a fixed enumeration the unit tests
-  cover) and lifecycle wrapping (covered by the
-  integration test pair).
+  cover) and lifecycle wrapping (covered by the integration
+  tests).
 - **No proptest at v0.1.** Recipe combinatorics are small
   enough to enumerate in unit tests; the hot path's
   per-byte property tests live in the upstream parsers.
