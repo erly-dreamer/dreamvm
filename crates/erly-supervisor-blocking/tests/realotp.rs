@@ -1109,5 +1109,14 @@ fn supervisor_live_start_child_typed_builder_against_real_otp() {
         "expected AlreadyStarted on duplicate typed start_child; got {start_again:?}"
     );
 
+    // -- terminate_child + delete_child (cleanup discipline) --
+    live.terminate_child(sup_ref.clone(), Term::Atom(worker3_atom.clone()))
+        .expect("terminate_child worker3");
+    eprintln!("terminate_child(worker3): ok");
+
+    live.delete_child(sup_ref.clone(), Term::Atom(worker3_atom.clone()))
+        .expect("delete_child worker3");
+    eprintln!("delete_child(worker3): ok");
+
     live.close();
 }
