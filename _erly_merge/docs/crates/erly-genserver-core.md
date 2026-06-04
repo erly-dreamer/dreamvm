@@ -193,6 +193,10 @@ this crate; neither requires that this crate know about their runtimes.
 - [x] The cross-substrate genericity tests (`StubSubstrate` from
       `erly-node-substrate-conformance` driving `dispatch_event` +
       `apply_outcome`) live here (`tests/cross_substrate.rs`).
+- [x] Callback-dispatch unit tests (`tests/callback_dispatch.rs`,
+      11 tests): `GenServer` trait dispatch without node I/O --
+      call/cast/info/sys routing, `terminate` lifecycle, init teardown,
+      and `Killed`-mailbox forwarding.
 - [x] `cargo xtask check-layers` accepts `erly-genserver-core` at layer 8.
 - [x] `just preflight` green.
 

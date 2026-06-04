@@ -471,11 +471,27 @@ Tests are split by concern:
   substrate-generic state machine and closure-out protocol driven over
   `StubSubstrate` (no `Node`, no mailbox, no clock). This is the ADR-0034
   seam proof: the restart logic runs byte-identical over a foreign scheduler.
-  Tests include: `one_for_all` group restart (multi-child sequential
-  termination + deferred restart), `request_terminate_child` +
-  `escalate_in_flight` + DOWN-driven completion, the buffered-sibling-DOWN
-  regression (two near-simultaneous failures under `one_for_all`), and the
-  idle-precondition guard.
+  Ten tests covering three groupings:
+  - Original four: `group_restart_runs_over_foreign_substrate`
+    (`one_for_all` multi-child sequential termination + deferred
+    restart), `terminate_child_escalation_over_foreign_substrate`
+    (`request_terminate_child` + `escalate_in_flight` + DOWN-driven
+    completion), `buffered_sibling_down_does_not_strand_group_restart`
+    (two near-simultaneous failures under `one_for_all`), and
+    `mutating_ops_rejected_mid_termination_over_foreign_substrate`
+    (idle-precondition guard).
+  - F-0003 regression guards (two tests): `terminate_permanent_child_
+    retains_spec_as_not_running` (spec retained as not-running after
+    terminate on a running child); `terminate_non_running_permanent_
+    child_retains_spec_and_cancels_restart` (pending-starts cleanup
+    when terminating a child that is not yet running).
+  - F-0007 regression guards (four tests): `register_ignored_child_
+    retains_spec_for_non_temporary` and `register_ignored_child_drops_
+    temporary_spec` (Ignored start outcome on register path for
+    permanent vs temporary children); `apply_start_outcome_ignored_
+    retains_non_temporary_spec_on_restart` and `apply_start_outcome_
+    ignored_retains_transient_spec_on_restart` (Ignored outcome on
+    restart path for non-temporary and transient specs).
 - **Bridge tests** prove the per-runtime wiring (sync closure invocation,
   async closure invocation, mailbox-recv ownership, `drive_pending` deadline
   pump, `MailboxEvent::Killed` intercept). See

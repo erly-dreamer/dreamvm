@@ -352,11 +352,13 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
 
 - **Real fixtures.** Committed BEAMs covering: an Erlang module
   (small + idiomatic), an Elixir module (with `:elixir_erl`
-  Dbgi), a Gleam module (Erlang-emitted target), and an OTP-28
-  module (uncompressed `LitT`). Stored under
-  `crates/erly-beam-format/tests/fixtures/`. The
-  cross-language Gleam fixture from `erly-symbols` is reused
-  where it fits.
+  Dbgi), a Gleam module (Erlang-emitted target), an OTP-28
+  module (uncompressed `LitT`), and `otp29_md5_chunks.beam`
+  (OTP 29, exercises `Recs` and `DbgB` significant chunk
+  parsing and `module_md5` over a 4-chunk MD5 significant
+  set). Stored under `crates/erly-beam-format/tests/fixtures/`.
+  The cross-language Gleam fixture from `erly-symbols` is
+  reused where it fits.
 - **Decode unit tests.** Hand-constructed canonical BEAM bytes
   for the IFF parser's reject cases (truncation, bad magic,
   non-ASCII chunk id, chunk size > form size, missing atom
@@ -379,6 +381,11 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   produce equivalent values per chunk type. The oracle is the
   proof that our chunk decoders match `beam_lib`; the realfixture
   tests are the proof that we handle real-world variance.
+- **ADR 0018 probe tests** (`tests/probe.rs`, 12 tests):
+  positive case on a real BEAM fixture; negative cases for 9
+  other format families (ETF, DETS, disk_log, Gleam cache,
+  crashdump, eprof, cover_data, bloom_filter, appup); and an
+  empty-input edge case.
 - **Fuzz target.** Deferred to a follow-on item, mirroring
   `erly-etf`. The IFF parser's reject cases are exhaustively
   named in unit tests; `flate2` carries its own fuzzing record;

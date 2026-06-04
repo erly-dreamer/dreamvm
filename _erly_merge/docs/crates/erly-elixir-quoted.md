@@ -354,7 +354,12 @@ No public error type at v0.1.
     all four module-relationship calls, nested modules, both
     body shapes, default args). Maintain manually.
   - hand-rolled `simple_elixir_quoted.ex`: minimal happy path.
-  Both fixtures must compile under the `mise.toml`-pinned
+  - hand-rolled `short_form_module.ex`: exercises
+    `defmodule Foo, do: body` one-liner (short-form) modules
+    with `use`, function, and alias declarations. Exercises
+    the `body_span: None` path for short-form `do:` syntax vs
+    the `Some(...)` path for `do ... end` long-form.
+  All three fixtures must compile under the `mise.toml`-pinned
   toolchain (`check-fixtures-compile` gate covers this).
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
 - `probe()` per ADR 0018.
@@ -384,7 +389,7 @@ recovers from syntax errors; the scanner trusts that recovery.
 
 - **Unit tests** (`tests/forms.rs`, `tests/names.rs`,
   `tests/positions.rs`): per the DoD bullet list.
-- **Real fixtures** (`tests/realfixture.rs`): two committed
+- **Real fixtures** (`tests/realfixture.rs`): three committed
   `.ex` files; assert structural counts + spot-check known
   module/function presence.
 - **No differential oracle.** Running Elixir's own

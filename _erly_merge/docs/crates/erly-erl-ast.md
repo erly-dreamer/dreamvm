@@ -670,13 +670,20 @@ or carry explicit engineering-bounded deferral:
   `erly-beam-format` surfaces as `DebugInfo::Elixir { metadata,
   specs }`, not `DebugInfo::Erlang`. Anything in scope here is
   by construction Erlang-compiler output.
-- **Round-trip property tests.** `tests/roundtrip.rs`. Per-form
-  proptest generators (literals as leaves, compound shapes
-  bounded to depth <= 3) compose into a `Module` generator.
-  Top-level invariant: `parse_forms(encode(arbitrary_module))
-  == arbitrary_module` after Anno-normalisation. Pretty-printer
-  parseability is covered by the round-trip real-OTP fixture
-  tests, not by the structural oracle below.
+- **Round-trip property tests.** `tests/proptest_round_trip.rs`.
+  Per-form proptest generators (literals as leaves, compound
+  shapes bounded to depth <= 3) compose into a `Module`
+  generator. Top-level invariant: `parse_forms(encode(arbitrary_
+  module)) == arbitrary_module` after Anno-normalisation.
+  Pretty-printer parseability is covered by the round-trip
+  real-OTP fixture tests, not by the structural oracle below.
+- **Pretty-printer round-trip via OTP recompile**
+  (`tests/round_trip_realotp.rs`, 7 tests): parse `Dbgi` ->
+  `Module`, pretty-print, feed through `round_trip_probe.erl`,
+  parse back, compare under Anno-equivalence. Self-skips via
+  `escript_available()` when the BEAM toolchain is absent.
+- **Printer unit tests** (`tests/printer_unit.rs`, 96 tests):
+  per-form pretty-printer output assertions.
 - **Differential oracle (ADR 0008).** `tests/erl_ast_oracle.rs`.
   `mise exec -- cargo xtask gen-erl-ast-oracle` drives
   `oracles/erl-ast/probe.erl` over a curated source list. The
