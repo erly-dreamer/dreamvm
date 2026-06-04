@@ -150,7 +150,9 @@ until the reply arrives. Bounded by `DEFAULT_RPC_TIMEOUT`; returns
 ## Out of scope
 
 - **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6).
-- **Differential oracle** -- not applicable; this is a view crate per ADR 0016.
+- **Differential oracle** -- not applicable; this is an adapter
+  crate per ADR 0016. The wire-format oracle lives in `erly-fprof`
+  and `erly-etf`.
 - **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain.
 - **Trace file transfer** -- out of domain; retrieval is the operator's concern.

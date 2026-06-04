@@ -285,8 +285,9 @@ constructor was used.
   `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`, `ConnectOptions`;
   `FprofProcs`.
 - Four test files: `wire_encoding`, `lifecycle`, `reply_unwrapping`
-  (all run without `#[ignore]`); `realotp` (all `#[ignore]` due to
-  `fprof:profile/1` io:format hang).
+  (all run without `#[ignore]`); `realotp` (`OtpFixture` self-skip
+  when `epmd`/`erl` are absent; the `fprof:profile/1` io:format hang
+  was resolved by the gleader bootstrap fix, see Open question 5).
 - Roadmap row flipped to `ready (v0.1)`.
 - `("erly-fprof-blocking", 5)` in `crates/xtask/src/main.rs::layer_map`.
 - `crates/erly-fprof-blocking` in root `Cargo.toml` members.
@@ -319,9 +320,14 @@ never panics on unexpected input from the peer.
   propagation; guard rails for empty filename and zero duration.
 - **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`): all ok /
   non-ok reply paths; connection remains usable after error.
-- **Real-OTP tests** (`tests/realotp.rs`): `#[ignore]`; full
-  trace -> stop -> profile_file cycle against a live ephemeral OTP
-  node; asserts `Ok(())` for both sample and fine-grained paths.
+- **Real-OTP tests** (`tests/realotp.rs`): `OtpFixture` self-skip
+  when `epmd`/`erl` are absent; full trace -> stop -> profile_file
+  cycle against a live ephemeral OTP node; asserts `Ok(())` for
+  both sample and fine-grained paths.
+- **No oracle file.** Per ADR 0016 (adapter-crate carve-out): the
+  wire-format oracle lives in `erly-fprof` and `erly-etf`. This
+  crate threads codec bytes through the dist adapter without
+  re-interpreting OTP reply terms.
 
 ## Open questions
 

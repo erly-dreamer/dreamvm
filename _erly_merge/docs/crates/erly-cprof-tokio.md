@@ -187,8 +187,9 @@ itself exits unexpectedly mid-call.
   The layer rule prevents `CprofTokioClient` (layer 5) from depending on
   `erly-node-tokio` (layer 7). Per ADR 0025, Node-bound construction
   lands as `Node::start_cprof_tokio` on `erly-node-tokio`.
-- **Differential oracle** -- not applicable; this is a view crate per
-  ADR 0016. The wire-format oracle lives in `erly-cprof` and `erly-etf`.
+- **Differential oracle** -- not applicable; this is an adapter
+  crate per ADR 0016. The wire-format oracle lives in `erly-cprof`
+  and `erly-etf`.
 - **Connection pooling** -- out of domain; compose with
   `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain.
@@ -275,8 +276,8 @@ itself exits unexpectedly mid-call.
   drive BIF methods through `MockAsyncAdapter`; exercise `BadRpc`,
   `UnexpectedReply`, `NodeDown`, `InvalidWindow`, and `sample` cleanup
   paths.
-- **No oracle file.** Per ADR 0016: view crate; wire-format oracle lives
-  in `erly-cprof` and `erly-etf`.
+- **No oracle file.** Per ADR 0016 (adapter-crate carve-out):
+  the wire-format oracle lives in `erly-cprof` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the async path; the same
   wire protocol is covered end-to-end by the blocking sibling's
   `tests/realotp.rs`. Deferred; see Out of scope.

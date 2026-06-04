@@ -840,7 +840,8 @@ crate does.
   replies for each native BIF and each cover-RPC; one test
   per `CoverClientError` variant.
 - **Real-OTP integration tests** (`tests/realotp.rs`,
-  `#[ignore]`-gated): full lifecycle on OTP 27 (native) and
+  `OtpFixture` self-skip + `elixirc_available` probe when the
+  pinned toolchain is absent): full lifecycle on OTP 27 (native) and
   OTP 26 (form-patch). Elixir-line-coverage scenario
   asserts the `Auto` path resolves to `FormPatch` and the
   resulting snapshot is non-empty. Cross-language scenario

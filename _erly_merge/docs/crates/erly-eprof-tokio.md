@@ -207,8 +207,9 @@ async-specific notes:
   The layer rule prevents `EprofTokioClient` (layer 5) from depending on
   `erly-node-tokio` (layer 7). Per ADR 0025, Node-bound construction
   lands as `Node::start_eprof_tokio` on `erly-node-tokio`.
-- **Differential oracle** -- not applicable; this is a view crate per
-  ADR 0016. The wire-format oracle lives in `erly-eprof` and `erly-etf`.
+- **Differential oracle** -- not applicable; this is an adapter
+  crate per ADR 0016. The wire-format oracle lives in `erly-eprof`
+  and `erly-etf`.
 - **`eprof:profile/1..6`** -- out of domain; same as the blocking sibling.
 - **`eprof:dump/0` / `eprof:dump_data/0`** -- out of domain.
 - **File-based analysis with custom paths** -- out of domain for the
