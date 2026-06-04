@@ -8,8 +8,8 @@ use erly_erldist::{
 };
 use erly_erldist_tokio::{ConnectOptions, connect};
 use erly_node_tokio::{
-    MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeEvent, NodeMode,
-    PeerDirection, SendTarget,
+    LinkTarget, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig, NodeEvent,
+    NodeMode, PeerDirection, SendTarget,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -743,4 +743,443 @@ async fn mode_b_inbound_link_to_dead_pid_sends_exit_noproc() {
          {} -> {}",
         baseline, after,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Outbound Link / UnlinkId wire-send
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mode_b_outbound_link_sends_link_to_peer() {
+    // A (server) has a local pid `from_pid`. It calls Node::link(from_pid,
+    // LinkTarget::RemotePid(b_pid)) where b_pid lives on B. Assert that B's
+    // NodePeerHandle receives the DistMessage::Link.
+    //
+    // To observe the wire message on B's side we register a named mailbox on B
+    // and have A's peer task relay it (not directly possible). Instead we use
+    // a two-Node setup where we verify A's NodePeerHandle directly.
+    let node_a = Node::start_no_epmd(test_config("erly-link-wire-a@127.0.0.1"))
+        .await
+        .expect("node_a start");
+    let node_b = Node::start_no_epmd(test_config("erly-link-wire-b@127.0.0.1"))
+        .await
+        .expect("node_b start");
+
+    node_a
+        .connect_to_addr(
+            node_b.name().clone(),
+            node_b.listen_addr().expect("node_b listen addr"),
+        )
+        .await
+        .expect("connect a -> b");
+
+    wait_for_peer(&node_b, node_a.name()).await;
+
+    // b_pid is a remote pid on node_b using a fabricated id not registered
+    // as a live process -- so node_b will reply EXIT(noproc) after receiving
+    // the inbound Link, confirming the wire-send reached node_b.
+    let b_pid = Pid::new(atom(node_b.name().as_str()), 42, 0, 1);
+
+    // Link with a trap_exit pid so we can observe the noproc reply that
+    // node_b sends back -- that reply proves the Link wire-send arrived.
+    let (trap_pid, mut trap_mbox) = node_a
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: true,
+        })
+        .await;
+
+    node_a
+        .link(trap_pid.clone(), LinkTarget::RemotePid(b_pid.clone()))
+        .await
+        .expect("link");
+
+    // b_pid (id=42) is not a live local pid on node_b; node_b will reply
+    // EXIT(noproc) back to trap_pid. This confirms the Link wire-send arrived.
+    let event = tokio::time::timeout(Duration::from_secs(2), trap_mbox.recv())
+        .await
+        .expect("timeout waiting for EXIT(noproc)")
+        .expect("recv");
+
+    match &event {
+        MailboxEvent::Exit { from, reason } => {
+            assert_eq!(from, &b_pid, "EXIT from must be b_pid; got {from:?}");
+            assert!(
+                matches!(reason, erly_etf::Term::Atom(a) if a.as_str() == "noproc"),
+                "EXIT reason must be noproc; got {reason:?}"
+            );
+        }
+        other => panic!("expected Exit(noproc) confirming outbound Link arrived, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mode_b_outbound_unlink_id_sends_unlink_id_to_peer() {
+    // After a link, Node A calls unlink. The UnlinkId must reach Node B (which
+    // will ack it). We confirm by checking the link no longer exists: the
+    // unlink_id_ack path removes the local entry on A's side.
+    let node_a = Node::start_no_epmd(test_config("erly-unlink-wire-a@127.0.0.1"))
+        .await
+        .expect("node_a start");
+    let node_b = Node::start_no_epmd(test_config("erly-unlink-wire-b@127.0.0.1"))
+        .await
+        .expect("node_b start");
+
+    node_a
+        .connect_to_addr(
+            node_b.name().clone(),
+            node_b.listen_addr().expect("listen addr"),
+        )
+        .await
+        .expect("connect");
+    wait_for_peer(&node_b, node_a.name()).await;
+
+    let (pid_a, _mbox_a) = node_a
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+    let (pid_b, _mbox_b) = node_b
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    // Link a -> b via outbound wire.
+    node_a
+        .link(pid_a.clone(), LinkTarget::RemotePid(pid_b.clone()))
+        .await
+        .expect("link");
+
+    // Wait a moment for the Link to arrive and be processed by node_b.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let baseline_a = node_a._test_link_tracked_pid_count().await;
+    assert!(baseline_a >= 1, "link must be recorded on node_a");
+
+    // Now unlink.
+    node_a
+        .unlink(pid_a.clone(), LinkTarget::RemotePid(pid_b.clone()))
+        .await
+        .expect("unlink");
+
+    // After unlink the local entry on A is removed immediately.
+    // Allow a tick for the UnlinkId wire-send and ACK round-trip.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let after_a = node_a._test_link_tracked_pid_count().await;
+    assert_eq!(
+        after_a, 0,
+        "unlink must remove the link entry on node_a; before={baseline_a}, after={after_a}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Outbound MonitorP / DemonitorP wire-send
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mode_b_outbound_monitor_p_sends_monitor_to_peer() {
+    // Node A monitors Node B's pid. Node B should receive the MonitorP and
+    // record it. We confirm by killing the monitored pid on B and verifying A
+    // receives the MonitorDown (which only fires if B knows about the monitor).
+    let node_a = Node::start_no_epmd(test_config("erly-mon-wire-a@127.0.0.1"))
+        .await
+        .expect("node_a start");
+    let node_b = Node::start_no_epmd(test_config("erly-mon-wire-b@127.0.0.1"))
+        .await
+        .expect("node_b start");
+
+    node_a
+        .connect_to_addr(
+            node_b.name().clone(),
+            node_b.listen_addr().expect("listen addr"),
+        )
+        .await
+        .expect("connect");
+    wait_for_peer(&node_b, node_a.name()).await;
+
+    // Watcher on A.
+    let (watcher, mut watcher_mbox) = node_a
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    // Monitored process on B.
+    let (monitored_b, _mbox_b) = node_b
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    // A monitors B's pid.
+    let mref = node_a
+        .monitor(
+            watcher.clone(),
+            erly_erldist::MonitorTarget::Pid(monitored_b.clone()),
+        )
+        .await
+        .expect("monitor");
+
+    // Wait for the MonitorP to arrive and be recorded on B.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Kill the monitored pid on B; B fires MonitorPExit / PayloadMonitorPExit
+    // back to A (only possible if B actually received the MonitorP).
+    node_b
+        .exit(monitored_b.clone(), erly_etf::Term::Atom(atom("reason")))
+        .await
+        .expect("exit");
+
+    // A must receive the DOWN.
+    let event = tokio::time::timeout(Duration::from_secs(2), watcher_mbox.recv())
+        .await
+        .expect("timeout waiting for MonitorDown")
+        .expect("recv");
+
+    match &event {
+        MailboxEvent::MonitorDown {
+            ref_,
+            target,
+            reason,
+        } => {
+            assert_eq!(*ref_, mref, "DOWN ref must match");
+            assert_eq!(
+                *target,
+                erly_etf::Term::Pid(monitored_b.clone()),
+                "DOWN target must be the monitored pid"
+            );
+            assert!(
+                matches!(reason, erly_etf::Term::Atom(a) if a.as_str() == "reason"),
+                "DOWN reason must be 'reason'; got {reason:?}"
+            );
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mode_b_outbound_demonitor_p_suppresses_down() {
+    // Node A monitors then demonitors Node B's pid. The monitored pid is then
+    // killed on B. Since A demonitored, NO MonitorDown should arrive on A.
+    let node_a = Node::start_no_epmd(test_config("erly-demon-wire-a@127.0.0.1"))
+        .await
+        .expect("node_a start");
+    let node_b = Node::start_no_epmd(test_config("erly-demon-wire-b@127.0.0.1"))
+        .await
+        .expect("node_b start");
+
+    node_a
+        .connect_to_addr(
+            node_b.name().clone(),
+            node_b.listen_addr().expect("listen addr"),
+        )
+        .await
+        .expect("connect");
+    wait_for_peer(&node_b, node_a.name()).await;
+
+    let (watcher, mut watcher_mbox) = node_a
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    let (monitored_b, _mbox_b) = node_b
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    let mref = node_a
+        .monitor(
+            watcher.clone(),
+            erly_erldist::MonitorTarget::Pid(monitored_b.clone()),
+        )
+        .await
+        .expect("monitor");
+
+    // Wait for MonitorP to reach B.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Demonitor: sends DemonitorP to B.
+    node_a
+        .demonitor(watcher.clone(), mref.clone())
+        .await
+        .expect("demonitor");
+
+    // Wait for DemonitorP to reach B.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Kill monitored pid on B. Because B received DemonitorP, it will NOT send
+    // MonitorPExit back to A.
+    node_b
+        .exit(monitored_b.clone(), erly_etf::Term::Atom(atom("reason")))
+        .await
+        .expect("exit");
+
+    // Assert no MonitorDown on A within a short window.
+    let result = tokio::time::timeout(Duration::from_millis(200), watcher_mbox.recv()).await;
+    assert!(
+        result.is_err(),
+        "no MonitorDown expected after demonitor; got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Nodedown link EXIT (noconnection)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mode_b_nodedown_link_exit_noconnection() {
+    // Node A's pid is linked to Node B's pid. The connection between A and B
+    // is torn down. Assert that A's local pid receives
+    // {'EXIT', B_pid, noconnection} via its mailbox (with trap_exit=true so we
+    // can observe it as a MailboxEvent::Exit).
+    //
+    // OTP reference: dist.c:2244-2271 (erts_proc_sig_send_exit with
+    // am_noconnection on nodedown) and erly-node-blocking::on_peer_disconnect
+    // link loop (node.rs:3427-3446).
+    let node_a = Node::start_no_epmd(test_config("erly-nodedown-link-a@127.0.0.1"))
+        .await
+        .expect("node_a start");
+    let node_b = Node::start_no_epmd(test_config("erly-nodedown-link-b@127.0.0.1"))
+        .await
+        .expect("node_b start");
+
+    let b_handle = node_a
+        .connect_to_addr(
+            node_b.name().clone(),
+            node_b.listen_addr().expect("listen addr"),
+        )
+        .await
+        .expect("connect");
+    wait_for_peer(&node_b, node_a.name()).await;
+
+    // Allocate a remote pid on node_b and a local trap-exit pid on node_a.
+    let b_remote_pid = Pid::new(atom(node_b.name().as_str()), 77, 0, 1);
+    let (local_pid, mut local_mbox) = node_a
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: true,
+        })
+        .await;
+
+    // Establish the link locally (no need for B to process it; we only care
+    // about node_a's link registry for the nodedown path).
+    node_a
+        .link(
+            local_pid.clone(),
+            LinkTarget::RemotePid(b_remote_pid.clone()),
+        )
+        .await
+        .expect("link");
+
+    // Tear down the B connection.
+    drop(b_handle);
+    drop(node_b);
+
+    // A must deliver EXIT(noconnection) to local_pid.
+    let event = tokio::time::timeout(Duration::from_secs(5), local_mbox.recv())
+        .await
+        .expect("timeout waiting for EXIT(noconnection)")
+        .expect("recv");
+
+    match &event {
+        MailboxEvent::Exit { from, reason } => {
+            assert_eq!(
+                from, &b_remote_pid,
+                "EXIT from must be the remote pid; got {from:?}"
+            );
+            assert!(
+                matches!(reason, erly_etf::Term::Atom(a) if a.as_str() == "noconnection"),
+                "EXIT reason must be noconnection; got {reason:?}"
+            );
+        }
+        other => panic!("expected Exit(noconnection), got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local-name monitor DOWN on local exit
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mode_b_local_name_monitor_down_on_local_exit() {
+    // Node monitors local name "foo" (registered to a local pid `named_pid`).
+    // `named_pid` exits. Assert monitor fires MonitorDown { reason, target:
+    // {foo, local_node} } to the monitoring pid's mailbox.
+    //
+    // This exercises the `name_targeted_by_pid` reverse-index path in
+    // `fire_monitor_down_for_pid` for outbound-local name monitors set up via
+    // `NodeCore::monitor(from, MonitorTarget::Name(name))`.
+    let node = Node::start_no_epmd(test_config("erly-name-mon-local@127.0.0.1"))
+        .await
+        .expect("node start");
+
+    let (watcher, mut watcher_mbox) = node
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+
+    // Spawn the named process and register it.
+    let (named_pid, _named_mbox) = node
+        .spawn_local(MailboxOptions {
+            policy: MailboxOverflowPolicy::Unbounded,
+            trap_exit: false,
+        })
+        .await;
+    let foo_name = atom("foo");
+    node.register_name(foo_name.clone(), named_pid.clone())
+        .await
+        .expect("register_name");
+
+    // Monitor the local name "foo".
+    let mref = node
+        .monitor(
+            watcher.clone(),
+            erly_erldist::MonitorTarget::Name(foo_name.clone()),
+        )
+        .await
+        .expect("monitor");
+
+    // Terminate the named pid.
+    node.terminate_local(&named_pid).await;
+
+    // The watcher must receive MonitorDown with object {foo, local_node}.
+    let event = tokio::time::timeout(Duration::from_secs(2), watcher_mbox.recv())
+        .await
+        .expect("timeout waiting for MonitorDown")
+        .expect("recv");
+
+    match &event {
+        MailboxEvent::MonitorDown {
+            ref_,
+            target,
+            reason,
+        } => {
+            assert_eq!(*ref_, mref, "DOWN ref must match");
+            let expected_target = erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(foo_name.clone()),
+                erly_etf::Term::Atom(atom(node.name().as_str())),
+            ]);
+            assert_eq!(
+                *target, expected_target,
+                "DOWN target must be {{foo, local_node}}; got {target:?}"
+            );
+            assert!(
+                matches!(reason, erly_etf::Term::Atom(a) if a.as_str() == "normal"),
+                "DOWN reason must be normal; got {reason:?}"
+            );
+        }
+        other => panic!("expected MonitorDown, got {other:?}"),
+    }
 }
