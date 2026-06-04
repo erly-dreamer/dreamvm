@@ -266,13 +266,15 @@ docs and bumped deliberately with regenerated fixtures. See
   `erly-<capability>-host-{blocking,tokio}` for hosts.
   Per ADR 0032.
 - "Build a `erly-X-tokio` against an unstable Node API"
-  -> wait; host-tier-1-blocking lands first and stabilises
-  the Node API surface before `erly-node-tokio` rewrite.
-- "Add the live `XLive::connect` client to a sans-io BIF
-  codec crate" -> decline; the codec and the live client live
-  in separate crates per ADR 0017. (Applies to phase-9.5
-  BIF-query wrapper pairs; lifecycle-oriented `-blocking` crates
-  like `erly-trace-blocking` stay single-crate.)
+  -> `erly-node-tokio` is `ready (v0.1)` and the host-tier-1
+  crates have shipped; build `-tokio` capability clients against
+  the stable Node API surface per ADR 0028.
+- "Add the `-blocking` client entry point `connect()` to a
+  sans-io BIF codec crate" -> decline; the codec and the
+  `-blocking` client live in separate crates per ADR 0017.
+  (Applies to phase-9.5 BIF-query wrapper pairs; lifecycle-
+  oriented `-blocking` crates like `erly-trace-blocking` stay
+  single-crate.)
 - "This out-of-scope item is just because no erly crate
   consumes it" -> wrong reason; run the tool-builder test.
 - "Defer this in-domain feature until a consumer anchors the
@@ -351,7 +353,7 @@ For deeper orientation (when designing or evaluating proposals):
    principle stands, the surface changed; 0024 closes
    ADR 0017's deferred multi-family question by establishing
    `with_node(&Node)` as the canonical multi-family adapter-
-   sharing entry point on phase-9.5 `-live` wrappers, with
+   sharing entry point on phase-9.5 `-blocking` clients, with
    `connect` for standalone and `with_adapter` for non-default
    transports (TLS, bespoke); 0025 amends ADR 0024 by hosting
    the Node-bound constructor on `erly-node-blocking` as
