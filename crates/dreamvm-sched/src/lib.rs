@@ -2391,13 +2391,13 @@ impl Scheduler {
                 .expect("atom cap"),
         ));
 
-        let primary_config = Term(Repr::Map(vec![
+        let primary_config = Term::map_from_pairs(vec![
             (mk_atom("level"), mk_atom("notice")),
             (mk_atom("filter_default"), mk_atom("log")),
             (mk_atom("filters"), Term::nil()),
             (mk_atom("handlers"), Term::nil()),
-            (mk_atom("metadata"), Term(Repr::Map(Vec::new()))),
-        ]));
+            (mk_atom("metadata"), Term::map_from_sorted(Vec::new())),
+        ]);
 
         let row = Term(Repr::Tuple(vec![primary_key, primary_config]));
 

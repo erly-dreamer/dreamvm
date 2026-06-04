@@ -771,6 +771,29 @@ impl Term {
         Term(Repr::Map(deduped))
     }
 
+    /// Construct a map `Term` from key-value pairs whose key order the
+    /// caller asserts is already correct.
+    ///
+    /// Sibling of [`Self::map_from_pairs`] for hot paths where the caller
+    /// has already established the sort + dedup invariant by construction
+    /// (e.g. cloning an existing map and inserting via `binary_search_by`,
+    /// or decoding a fixed-shape literal in lexicographic order). Saves a
+    /// per-call `sort` over the no-op-cost `map_from_pairs` would do.
+    ///
+    /// Under `debug_assertions`, the invariant is checked at construction:
+    /// strictly-ascending keys, no duplicates. The check fires in tests +
+    /// `cargo run` (debug) and disappears under `cargo build --release`.
+    /// A violation indicates a bug at the call site -- prefer
+    /// [`Self::map_from_pairs`] when the order is genuinely unknown.
+    #[inline]
+    pub fn map_from_sorted(pairs: Vec<(Term, Term)>) -> Term {
+        debug_assert!(
+            pairs.windows(2).all(|w| w[0].0 < w[1].0),
+            "map_from_sorted: keys must be strictly-ascending in BEAM term order (use map_from_pairs if order is unknown)",
+        );
+        Term(Repr::Map(pairs))
+    }
+
     /// Construct a binary `Term` from owned bytes.
     ///
     /// Corresponds to BEAM's `BINARY_EXT`. DREAM's binary representation is

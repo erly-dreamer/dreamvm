@@ -265,7 +265,11 @@ impl PgHostBifDispatch {
             let group = single_etf_to_dream(&group_etf, &self.atom_table)?;
             pairs.push((group, etf_pids_to_dream_list(pids)));
         }
-        let snapshot_map = Term(Repr::Map(pairs));
+        // pg's monitor_scope snapshot is an arbitrarily-ordered iteration over
+        // the host's group ETS; `map_from_pairs` sorts + dedups so the
+        // resulting `#{Group => [Pid]}` map satisfies the Repr::Map sort-key
+        // invariant required for is_map_key / maps:get downstream.
+        let snapshot_map = Term::map_from_pairs(pairs);
         Ok(Term(Repr::Tuple(vec![
             erl_ref_to_dream(ref_),
             snapshot_map,

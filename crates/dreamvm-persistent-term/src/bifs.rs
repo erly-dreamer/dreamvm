@@ -184,5 +184,5 @@ pub fn persistent_term_info_0_inner() -> Result<Term, Exception> {
     // `atom("count")` vs `atom("memory")`: sorted BEAM term order for atoms
     // is lexicographic. "count" < "memory" lexicographically.
     let pairs = vec![(count_key, count_val), (memory_key, memory_val)];
-    Ok(Term(Repr::Map(pairs)))
+    Ok(Term::map_from_sorted(pairs))
 }
