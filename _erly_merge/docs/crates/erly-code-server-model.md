@@ -202,9 +202,35 @@ pub enum DeleteOutcome {
     /// No `current` to delete. Snapshot unchanged.
     NoCurrent,
 }
+
+/// Predict the outcome of `code:atomic_load/1` -- load a batch of
+/// modules atomically. Strict, not auto-purging: `erlang:finish_loading/1`
+/// returns `{not_purged, Ms}` for any module whose both version slots are
+/// occupied (`curr.code_hdr && old.code_hdr`, `beam_bif_load.c:446`), so
+/// the entire batch aborts if any module would require an auto-purge.
+/// A deleted-state module (`current=None`) does NOT abort: `curr.code_hdr`
+/// is NULL so the `&&` short-circuits and the load yields
+/// `LoadedIntoDeletedSlot`. On abort the snapshot is unchanged; on success
+/// per-module `LoadOutcome`s are reported (never `LoadedWithAutoPurge`).
+pub fn would_atomic_load(
+    snap: &Snapshot,
+    modules: &[(Atom, ModuleVersion)],
+) -> (Snapshot, AtomicLoadOutcome);
+
+pub enum AtomicLoadOutcome {
+    /// All modules loaded successfully. Per-module outcomes are listed
+    /// in the same order as the input slice; `LoadedWithAutoPurge` never
+    /// appears on the success path.
+    Loaded { outcomes: Vec<(Atom, LoadOutcome)> },
+
+    /// One or more modules had both version slots occupied and would
+    /// have required auto-purge. The entire batch was rejected;
+    /// snapshot unchanged. Lists the modules that blocked.
+    NotPurged { blocked: Vec<Atom> },
+}
 ```
 
-The state-machine rule the four operations enforce together:
+The state-machine rule the operations enforce together:
 **a module has at most two live versions at any time** -- a
 current (the one new fully-qualified calls reach) and an old
 (the one processes that haven't yet made an FQ call still
@@ -291,6 +317,16 @@ pub fn versions_present(snap: &Snapshot) -> BTreeSet<(Atom, ModuleVersion)>;
 /// old code for `module` according to the snapshot's
 /// `holders_of_old` field?
 pub fn is_holding_old(snap: &Snapshot, pid: &Pid, module: &Atom) -> bool;
+
+/// Strict variant modelling `code:load_file/1` semantics. Returns
+/// `false` whenever both version slots are occupied (current and
+/// old), regardless of holder count. `code:load_file/1` does NOT
+/// auto-purge (unlike `code:load_binary/3` with Purge=true); if
+/// both slots are full it returns `{error, not_purged}` immediately.
+/// Use `is_safe_to_load` for `load_binary`-style semantics where
+/// auto-purge is acceptable and the safety question is whether any
+/// holders would be killed.
+pub fn is_safe_to_load_file(snap: &Snapshot, module: &Atom) -> bool;
 ```
 
 These are pure predicate accessors; they exist as named entries
@@ -355,23 +391,9 @@ node satisfy these invariants by construction.
 
 ### Must build before ready
 
-(None outstanding.) `code:atomic_load/1` shipped as
-`would_atomic_load(snap, &[(Atom, ModuleVersion)]) -> (Snapshot,
-AtomicLoadOutcome)`. **Refinement to the original framing:** atomic_load
-is *strict*, not auto-purging -- the underlying `erlang:finish_loading/1`
-returns `{not_purged, Ms}` for any module with *both* version slots
-occupied (`curr.code_hdr && old.code_hdr`, `beam_bif_load.c:446`),
-rather than purging the old. That is exactly the case `would_load`
-reports as `LoadOutcome::LoadedWithAutoPurge`, so the operation runs
-`would_load` per module and aborts the whole batch
-(`AtomicLoadOutcome::NotPurged`, snapshot unchanged) if any module would
-auto-purge. A deleted-state module (`current=None`) does NOT abort:
-`curr.code_hdr` is NULL so the guard does not fire and the load yields
-`LoadedIntoDeletedSlot`. Otherwise it applies
-all and reports per-module `LoadOutcome`s (never `LoadedWithAutoPurge` on
-the success path). Failure conditions outside the version-slot model
-(`sticky_directory`, `pending_on_load`, `badfile`) are not represented --
-the same boundary `would_load` already draws.
+(None outstanding.) All originally-planned items shipped as part of
+v0.1: `would_atomic_load` / `AtomicLoadOutcome` are in the Operations
+block above; `is_safe_to_load_file` is in the Predicate queries block above.
 
 ### Deferred (with engineering reason)
 
