@@ -143,12 +143,13 @@ integer arity from captured args via `StackFrameArity::Arity(u8)
 `send`, `receive`, `timeout` for built-in pseudo-operations
 alongside `{M,F,A}` tuples (the `erlang.erl` type spec is
 incomplete; see `erl_bif_info.c` lines 2216-2221);
-`ProcessStatus` is a 5-variant enum (`exiting`,
-`garbage_collecting`, `waiting`, `running`, `runnable`) decoded
-from the `status` item; `ProcessPriority` is a 4-variant enum
-(`low`, `normal`, `high`, `max`) decoded from the `priority`
-item; `MessageQueueData` is a 3-variant enum (`off_heap`,
-`on_heap`, `mixed`) decoded from the `message_queue_data` item.
+`ProcessStatus` is a 6-variant enum (`exiting`,
+`garbage_collecting`, `waiting`, `running`, `runnable`,
+`suspended`) decoded from the `status` item; `ProcessPriority`
+is a 4-variant enum (`low`, `normal`, `high`, `max`) decoded
+from the `priority` item; `MessageQueueData` is a 2-variant
+enum (`off_heap`, `on_heap`) decoded from the
+`message_queue_data` item.
 Full field-by-field documentation lives in the source
 (`src/types.rs`).
 
