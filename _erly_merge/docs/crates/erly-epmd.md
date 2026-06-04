@@ -461,9 +461,6 @@ registration; `accepted()` must be checked.
   - long-name node (a node registered with a name near the
     255-byte cap, exercising the length-field accounting on
     both `ALIVE2_REQ` and `PORT2_RESP`);
-  - non-empty `extra` echoed in `PORT2_RESP` (a node registered
-    with a few bytes of `Extra`, exercising the trailing
-    `extralen + extra` accounting at `epmd_srv.c:888-891`);
   - kill OK (an EPMD with no registered nodes accepts
     `KILL_REQ`) and kill NO (an EPMD with one registered node
     refuses, daemon source `epmd_srv.c:1025-1029`).

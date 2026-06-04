@@ -383,11 +383,14 @@ crate does not pick these up.
   `crates/erly-epmd-blocking/tests/realotp.rs`: starts a
   real `epmd` daemon (via `mise.toml`-pinned OTP), exercises
   every entry point against it, asserts structural shape.
-  The test is `#[ignore]`-gated by default if the toolchain is
-  unavailable so contributors without OTP get green local
-  gates; the live-differential posture per ADR 0016
-  (adapter-crate oracle carve-out) is the discipline (no
-  oracle file).
+  Tests self-skip via inline `epmd_available()` probe --
+  when `epmd` is absent from PATH the tests return early
+  (pass without running) so contributors without OTP get
+  green local gates; the live-differential posture per ADR
+  0016 (adapter-crate oracle carve-out) is the discipline
+  (no oracle file). Run with
+  `cargo test -p erly-epmd-blocking --test realotp`; no
+  `--ignored` flag needed.
 - Unit tests against a hand-rolled in-process EPMD test
   harness (a `TcpListener` thread that emits canonical
   bytes) covering: register success, register rejected,
@@ -449,15 +452,17 @@ crate does not pick these up.
   surfaces), `RegistrationRejected` (peer emits non-zero
   result), `InvalidEnv` (parse failure).
 - **Real-OTP integration test (ADR 0016 adapter posture).**
-  `tests/realotp.rs` -- `#[ignore]` by default; when run with
-  `cargo test -p erly-epmd-blocking --test realotp -- --ignored`
-  it spins up an `epmd` from the `mise.toml`-pinned OTP
-  toolchain on a free port, exercises register / port_please
-  / names / kill against it, and asserts structural results.
-  The test owns the `epmd` lifecycle (`Child::kill` on
-  drop). This is the live-differential surface for the
-  adapter; ADR 0016 explicitly allows it in lieu of an
-  oracle.
+  `tests/realotp.rs` -- self-skip via inline `epmd_available()`
+  probe; each test returns early (passing without running) when
+  `epmd` is absent from PATH. Run with
+  `cargo test -p erly-epmd-blocking --test realotp`; no
+  `--ignored` flag needed. The test spins up an `epmd` from
+  the `mise.toml`-pinned OTP toolchain on a free port,
+  exercises register / port_please / names / kill against it,
+  and asserts structural results. The test owns the `epmd`
+  lifecycle (`Child::kill` on drop). This is the live-
+  differential surface for the adapter; ADR 0016 explicitly
+  allows it in lieu of an oracle.
 - **`Drop` semantics test.** The integration test creates an
   `EpmdRegistration`, drops it, then runs `names` against
   the same EPMD and asserts the registered name is gone.

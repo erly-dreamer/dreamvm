@@ -243,7 +243,7 @@ Notes:
 
 ## Test strategy
 
-- **Hand-curated unit tests.** Five integration test files in
+- **Hand-curated unit tests.** Six integration test files in
   `crates/erly-dialect/tests/`, each covering one axis:
   `erlang_render.rs`, `elixir_render.rs`, `gleam_render.rs` (all three
   dialects' rendering rules with explicit expected strings), `depth_cap.rs`
