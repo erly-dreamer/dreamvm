@@ -1104,6 +1104,7 @@ dependencies = [
  "dreamvm-test-harness",
  "erly-symbols",
  "num-bigint",
+ "num-traits",
  "serde",
  "toml 0.8.23",
 ]

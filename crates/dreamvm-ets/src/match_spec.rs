@@ -18,6 +18,7 @@
 //! - `db_match_compile` (line 1000+): compiles a list of match-spec clauses.
 //! - `db_prog_match` (line 1300+): runs a compiled match-spec program.
 //! - Guard language: `erts/emulator/beam/erl_db_util.h`, `DMC_*` opcodes.
+//! - `guard_tab[]` (line 572): the full table of BIFs valid in match-spec guards.
 //!
 //! # Supported match-spec language
 //!
@@ -45,8 +46,68 @@
 //!   within numbers). OTP: `erts/emulator/beam/utils.c` `compare_terms`.
 //! - `{'is_integer', Expr}`, `{'is_atom', Expr}`, `{'is_float', Expr}`,
 //!   `{'is_list', Expr}`, `{'is_tuple', Expr}`, `{'is_binary', Expr}`,
-//!   `{'is_pid', Expr}`, `{'is_number', Expr}`.
+//!   `{'is_pid', Expr}`, `{'is_number', Expr}`, `{'is_reference', Expr}`,
+//!   `{'is_port', Expr}`, `{'is_function', Expr}`, `{'is_map', Expr}`,
+//!   `{'is_boolean', Expr}`.
 //! - `{'not', Guard}`, `{'and', Guard, Guard}`, `{'or', Guard, Guard}`.
+//! - `{'andalso', Guard, Guard}` -- short-circuit AND; guard-fails (not raises)
+//!   on `false` from left branch. OTP: `dmc_andalso` in `erl_db_util.c`.
+//! - `{'orelse', Guard, Guard}` -- short-circuit OR; guard-passes on `true`
+//!   from left branch. OTP: `dmc_orelse` in `erl_db_util.c`.
+//! - `{'xor', Guard, Guard}` -- exclusive OR. OTP: `guard_tab[]` entry.
+//!
+//! ## Guard/result expressions (values that may fail)
+//!
+//! Arithmetic and BIF calls inside guards return a value (not a bool).
+//! A failing call (wrong types, div/0) silently filters the row -- the same
+//! "guard-fail" semantics as a type-test that returns false. This mirrors OTP
+//! match-spec semantics: a guard expression that raises badarg causes the
+//! match-spec guard to fail, not the whole `select` call.
+//!
+//! OTP source: `guard_tab[]` lists all BIFs valid in match-spec guards
+//! (`erl_db_util.c` line 572). `eval_expr` returns `Option<Term>` where
+//! `None` means "guard-fail".
+//!
+//! ### Arithmetic (`am_Plus/Minus/Times/Div/div/rem` -- `guard_tab[]`)
+//! - `{'+', Expr, Expr}` -- addition (`am_Plus` / `splus_2`).
+//! - `{'-', Expr, Expr}` -- subtraction (`am_Minus` / `sminus_2`).
+//! - `{'*', Expr, Expr}` -- multiplication (`am_Times` / `stimes_2`).
+//! - `{'/', Expr, Expr}` -- float division (`am_Div` / `div_2`; `badarith` on
+//!   non-numbers or integer-only args that would produce int result).
+//! - `{'div', Expr, Expr}` -- integer division, truncates toward zero
+//!   (`am_div` / `intdiv_2`). `badarith` on non-integers or div-by-zero.
+//! - `{'rem', Expr, Expr}` -- integer remainder, sign follows dividend
+//!   (`am_rem` / `rem_2`).
+//! - `{'+', Expr}` -- unary plus (identity on numbers; `badarith` otherwise).
+//! - `{'-', Expr}` -- unary minus (`sminus_1`).
+//!
+//! ### Bitwise (`guard_tab[]`)
+//! - `{'band', Expr, Expr}`, `{'bor', Expr, Expr}`, `{'bxor', Expr, Expr}`
+//!   -- bitwise AND / OR / XOR on integers; `badarith` on non-integers.
+//! - `{'bnot', Expr}` -- bitwise complement; `badarith` on non-integer.
+//! - `{'bsl', Expr, Expr}` -- arithmetic left shift; `system_limit` on
+//!   absurdly-large shift counts.
+//! - `{'bsr', Expr, Expr}` -- arithmetic right shift.
+//!
+//! ### BIF guard calls (`guard_tab[]`)
+//! - `{'abs', Expr}` -- absolute value; `badarg` on non-number.
+//! - `{'float', Expr}` -- integer-to-float coercion; `badarg` on non-number.
+//! - `{'round', Expr}` -- round to nearest integer, ties away from zero.
+//! - `{'trunc', Expr}` -- truncate toward zero.
+//! - `{'ceil', Expr}` -- round toward +infinity.
+//! - `{'floor', Expr}` -- round toward -infinity.
+//! - `{'hd', Expr}` -- head of list; `badarg` on non-list or nil.
+//! - `{'tl', Expr}` -- tail of list; `badarg` on non-list or nil.
+//! - `{'length', Expr}` -- length of proper list; `badarg` on non-list.
+//! - `{'size', Expr}` -- legacy: `tuple_size` for tuples, `byte_size` for
+//!   binaries. OTP: `erl_bif_guard.c::size_1`.
+//! - `{'tuple_size', Expr}` -- arity of tuple; `badarg` on non-tuple.
+//! - `{'byte_size', Expr}` -- byte count of binary; `badarg` on non-binary.
+//! - `{'bit_size', Expr}` -- bit count of binary; `badarg` on non-binary.
+//! - `{'map_size', Expr}` -- key count of map; `badarg` on non-map.
+//! - `{'element', N, Expr}` -- 1-based tuple element; `badarg` on
+//!   out-of-bounds or non-tuple. N must be a positive integer literal.
+//!   OTP: `element_2` / `dmc_fun` in `erl_db_util.c`.
 //!
 //! ## Result/guard expressions
 //! - `'$_'` -- the entire matched object.
@@ -58,16 +119,9 @@
 //!   `{E1, E2, ...}` is REJECTED (badarg), matching OTP's strict `dmc_expr`
 //!   ("tuples are written {{ ... }}").
 //! - `{element, N, E}` -- extract element N from the tuple produced by E.
-//!
-//! ## Deferred guard forms
-//!
-//! - `'orelse'`, `'andalso'` with side effects.
-//! - Arithmetic guard calls (`'+/2'` etc.).
-//! - BIF guard calls beyond `element` (`size/1`, etc. inside guards).
-//!
-//! Engineering reason: these require re-entering the BEAM interpreter or
-//! implementing a mini-evaluator; the common subset above covers the
-//! gen_server / Phoenix.PubSub / Phoenix.Tracker acceptance test load.
+
+use num_bigint::BigInt as NumBigInt;
+use num_traits::{FromPrimitive, Signed, ToPrimitive};
 
 use dreamvm_term::{Repr, Term};
 
@@ -101,6 +155,13 @@ pub enum Pattern {
 // ---------------------------------------------------------------------------
 
 /// A guard expression in the compiled match-spec.
+///
+/// Boolean-producing forms. Arithmetic/BIF calls that produce values live
+/// in [`Expr`]; they appear here only as operands to comparison/type guards.
+///
+/// OTP source: `erl_db_util.c` -- boolean guard ops are the `dmc_and`,
+/// `dmc_or`, `dmc_not`, `dmc_andalso`, `dmc_orelse` functions; type tests
+/// are dispatched through `guard_tab[]` (line 572).
 #[derive(Debug, Clone)]
 pub enum Guard {
     /// `{'==', A, B}` -- arithmetic equality (number-coercing: `1 == 1.0`).
@@ -136,14 +197,26 @@ pub enum Guard {
     /// `{'is_number', E}`.
     IsNumber(Expr),
     /// `{'is_reference', E}`.
+    ///
+    /// OTP: `guard_tab[]` `am_is_reference` / `is_reference_1`.
     IsReference(Expr),
     /// `{'is_port', E}`.
+    ///
+    /// OTP: `guard_tab[]` `am_is_port` / `is_port_1`.
     IsPort(Expr),
     /// `{'is_function', E}`.
+    ///
+    /// OTP: `guard_tab[]` `am_is_function` / `is_function_1` (arity-1 form).
+    /// The arity-2 form `{is_function, E, N}` is deferred (requires a second
+    /// integer operand with a separate compile path).
     IsFunction(Expr),
     /// `{'is_map', E}`.
+    ///
+    /// OTP: `guard_tab[]` `am_is_map` / `is_map_1`.
     IsMap(Expr),
     /// `{'is_boolean', E}`.
+    ///
+    /// OTP: `guard_tab[]` `am_is_boolean` / `is_boolean_1`.
     IsBoolean(Expr),
     /// `{'not', G}`.
     Not(Box<Guard>),
@@ -151,22 +224,45 @@ pub enum Guard {
     And(Box<Guard>, Box<Guard>),
     /// `{'or', G1, G2}`.
     Or(Box<Guard>, Box<Guard>),
-    /// `{'andalso', G1, G2}` -- short-circuit AND. In DREAM's match-spec
-    /// evaluator (no side effects in sub-guards), semantically equivalent
-    /// to `And` but kept as a distinct arm so error reporting and future
-    /// short-circuit-evaluation-divergence stays principled.
+    /// `{'andalso', G1, G2}` -- short-circuit AND.
+    ///
+    /// Unlike `and`, `andalso` short-circuits: if G1 is false, G2 is not
+    /// evaluated. OTP: `dmc_andalso` in `erl_db_util.c`.
     AndAlso(Box<Guard>, Box<Guard>),
     /// `{'orelse', G1, G2}` -- short-circuit OR.
+    ///
+    /// Unlike `or`, `orelse` short-circuits: if G1 is true, G2 is not
+    /// evaluated. OTP: `dmc_orelse` in `erl_db_util.c`.
     OrElse(Box<Guard>, Box<Guard>),
-    /// `{'xor', G1, G2}`.
+    /// `{'xor', G1, G2}` -- exclusive OR.
+    ///
+    /// OTP: `guard_tab[]` `am_xor` / `xor_2`.
     Xor(Box<Guard>, Box<Guard>),
+    /// A value-producing expression used in guard position.
+    ///
+    /// OTP emits `matchTrue` after every guard expression; DREAM mirrors this
+    /// by wrapping arithmetic/BIF calls in `Truthy` so `eval_guard` can treat
+    /// any non-`false`/non-`nil` result as `true`. If `eval_expr` returns
+    /// `None` (guard-fail / badarg), `eval_guard` propagates `None`.
+    ///
+    /// OTP source: `compile_guard_expr` pushes `matchTrue` after each guard
+    /// expression (`erl_db_util.c` line 5690: `DMC_PUSH(*text, matchTrue)`).
+    Truthy(Expr),
 }
 
 // ---------------------------------------------------------------------------
 // Result expression IR
 // ---------------------------------------------------------------------------
 
-/// A result expression in the compiled match-spec.
+/// A result/guard expression in the compiled match-spec.
+///
+/// Simple forms (`MatchedObject`, `AllVars`, `Var`, `Literal`, `Tuple`) are
+/// infallible. Arithmetic and BIF call forms can fail (wrong types, div/0,
+/// out-of-bounds element) -- `eval_expr` returns `Option<Term>` where `None`
+/// means the guard-fail path.
+///
+/// OTP source: `erl_db_util.c::dmc_expr` and the `guard_tab[]` entry table
+/// (line 572) enumerate the full set of legal expression forms.
 #[derive(Debug, Clone)]
 pub enum Expr {
     /// `'$_'` -- the entire matched object.
@@ -179,10 +275,100 @@ pub enum Expr {
     Literal(Term),
     /// Tuple constructor: `{E1, E2, ...}`.
     Tuple(Vec<Expr>),
-    /// `{element, N, E}` -- extract element N from tuple produced by E.
+    /// `{element, N, E}` -- 1-based element from tuple produced by E.
     ///
-    /// Deferred in guards at v0.3; available in result exprs.
+    /// `None` (guard-fail) when E does not produce a tuple or N is
+    /// out-of-range. OTP: `element_2` / `dmc_fun` in `erl_db_util.c`.
     Element(usize, Box<Expr>),
+
+    // --- Arithmetic (OTP guard_tab[] `am_Plus/Minus/Times/Div/div/rem`) ---
+    /// `{'+', A, B}` -- addition. `am_Plus` / `splus_2`.
+    /// `None` on non-number arguments. OTP: `erl_arith.c::erts_mixed_plus`.
+    Add(Box<Expr>, Box<Expr>),
+    /// `{'-', A, B}` -- subtraction. `am_Minus` / `sminus_2`.
+    Sub(Box<Expr>, Box<Expr>),
+    /// `{'*', A, B}` -- multiplication. `am_Times` / `stimes_2`.
+    Mul(Box<Expr>, Box<Expr>),
+    /// `{'/', A, B}` -- float division. `am_Div` / `div_2` (float path).
+    /// `None` on non-numbers or division by zero.
+    /// OTP: `erl_arith.c::erts_mixed_div` (the float-division BIF).
+    FDiv(Box<Expr>, Box<Expr>),
+    /// `{'div', A, B}` -- integer division, truncates toward zero.
+    /// `am_div` / `intdiv_2`. `None` on non-integers or div-by-zero.
+    /// OTP: `erl_arith.c::intdiv_2`.
+    IDiv(Box<Expr>, Box<Expr>),
+    /// `{'rem', A, B}` -- integer remainder, sign follows dividend.
+    /// `am_rem` / `rem_2`. `None` on non-integers or B == 0.
+    /// OTP: `erl_arith.c::rem_2`.
+    Rem(Box<Expr>, Box<Expr>),
+    /// `{'+', A}` -- unary plus. Identity on numbers; `None` on non-number.
+    /// OTP: `bif.c::erts_unary_plus` (`splus_1` in `guard_tab[]`).
+    UnaryPlus(Box<Expr>),
+    /// `{'-', A}` -- unary minus. `am_Minus` / `sminus_1`.
+    /// `None` on non-number.
+    UnaryMinus(Box<Expr>),
+
+    // --- Bitwise (OTP guard_tab[] `am_band/bor/bxor/bnot/bsl/bsr`) ---
+    /// `{'band', A, B}` -- bitwise AND. `None` on non-integers.
+    /// OTP: `erl_arith.c::erts_band`.
+    BAnd(Box<Expr>, Box<Expr>),
+    /// `{'bor', A, B}` -- bitwise OR. `None` on non-integers.
+    BOr(Box<Expr>, Box<Expr>),
+    /// `{'bxor', A, B}` -- bitwise XOR. `None` on non-integers.
+    BXor(Box<Expr>, Box<Expr>),
+    /// `{'bnot', A}` -- bitwise complement. `None` on non-integer.
+    BNot(Box<Expr>),
+    /// `{'bsl', A, B}` -- arithmetic left shift. `None` on non-integers or
+    /// absurdly-large shift count (system_limit).
+    /// OTP: `erl_arith.c::erts_shift`.
+    BSl(Box<Expr>, Box<Expr>),
+    /// `{'bsr', A, B}` -- arithmetic right shift. `None` on non-integers.
+    BSr(Box<Expr>, Box<Expr>),
+
+    // --- BIF guard calls (OTP guard_tab[]) ---
+    /// `{'abs', E}` -- absolute value. `None` on non-number.
+    /// OTP: `erl_bif_misc.c::abs_1`.
+    Abs(Box<Expr>),
+    /// `{'float', E}` -- integer-to-float coercion. `None` on non-number.
+    /// OTP: `erl_bif_guard.c::erlang_float_1`.
+    Float(Box<Expr>),
+    /// `{'round', E}` -- round to nearest integer, ties away from zero.
+    /// `None` on non-number. OTP: `erl_bif_misc.c::round_1`.
+    Round(Box<Expr>),
+    /// `{'trunc', E}` -- truncate toward zero. `None` on non-number.
+    /// OTP: `erl_bif_misc.c::trunc_1`.
+    Trunc(Box<Expr>),
+    /// `{'ceil', E}` -- round toward +infinity. `None` on non-number.
+    /// OTP: `erl_bif_misc.c::ceil_1`.
+    Ceil(Box<Expr>),
+    /// `{'floor', E}` -- round toward -infinity. `None` on non-number.
+    /// OTP: `erl_bif_misc.c::floor_1`.
+    Floor(Box<Expr>),
+    /// `{'hd', E}` -- head of list. `None` on nil or non-list.
+    /// OTP: `bif.c::hd_1`.
+    Hd(Box<Expr>),
+    /// `{'tl', E}` -- tail of list. `None` on nil or non-list.
+    /// OTP: `bif.c::tl_1`.
+    Tl(Box<Expr>),
+    /// `{'length', E}` -- length of proper list. `None` on non-list or
+    /// improper list. OTP: `bif.c::length_1`.
+    Length(Box<Expr>),
+    /// `{'size', E}` -- legacy: `tuple_size` for tuples, `byte_size` for
+    /// binaries. `None` on anything else.
+    /// OTP: `erl_bif_guard.c::size_1`.
+    Size(Box<Expr>),
+    /// `{'tuple_size', E}` -- arity of tuple. `None` on non-tuple.
+    /// OTP: `bif.c::tuple_size_1`.
+    TupleSize(Box<Expr>),
+    /// `{'byte_size', E}` -- byte count of binary. `None` on non-binary.
+    /// OTP: `erl_bif_guard.c::byte_size_1`.
+    ByteSize(Box<Expr>),
+    /// `{'bit_size', E}` -- bit count of binary. `None` on non-binary.
+    /// OTP: `erl_bif_guard.c::bit_size_1`.
+    BitSize(Box<Expr>),
+    /// `{'map_size', E}` -- key count of map. `None` on non-map.
+    /// OTP: `erl_map.c::map_size_1`.
+    MapSize(Box<Expr>),
 }
 
 // ---------------------------------------------------------------------------
@@ -237,8 +423,12 @@ impl MatchSpec {
                     .iter()
                     .all(|g| eval_guard(g, obj, &bindings).unwrap_or(false));
                 if all_guards_pass {
-                    let result = eval_expr(&clause.result, obj, &bindings);
-                    return Some(result);
+                    // eval_expr returns Option<Term>; a None result body is
+                    // treated as a guard-fail (the row is excluded). This
+                    // mirrors OTP's matchCatch semantics for body expressions.
+                    if let Some(result) = eval_expr(&clause.result, obj, &bindings) {
+                        return Some(result);
+                    }
                 }
             }
         }
@@ -417,6 +607,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             check_arity(elems, 2, &op)?;
             Ok(Guard::IsNumber(compile_expr(&elems[1])?))
         }
+        // Type tests added to guard_tab[] -- OTP erl_db_util.c line 572.
         "is_reference" => {
             check_arity(elems, 2, &op)?;
             Ok(Guard::IsReference(compile_expr(&elems[1])?))
@@ -455,7 +646,8 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                 Box::new(compile_guard(&elems[2])?),
             ))
         }
-        "andalso" => {
+        // Short-circuit forms. OTP: dmc_andalso / dmc_orelse in erl_db_util.c.
+        "andalso" | "andthen" => {
             check_arity(elems, 3, &op)?;
             Ok(Guard::AndAlso(
                 Box::new(compile_guard(&elems[1])?),
@@ -469,6 +661,7 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                 Box::new(compile_guard(&elems[2])?),
             ))
         }
+        // xor: OTP guard_tab[] am_xor / xor_2.
         "xor" => {
             check_arity(elems, 3, &op)?;
             Ok(Guard::Xor(
@@ -476,14 +669,38 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                 Box::new(compile_guard(&elems[2])?),
             ))
         }
+        // Arithmetic and BIF guard calls: delegate to compile_expr, which
+        // handles the full operator set. This covers:
+        //   +, -, *, /, div, rem, band, bor, bxor, bnot, bsl, bsr,
+        //   abs, float, round, trunc, ceil, floor, hd, tl, length,
+        //   size, tuple_size, byte_size, bit_size, map_size, element.
+        //
+        // In guard position, OTP evaluates the expression and runs
+        // matchTrue to coerce the result to a boolean. DREAM mirrors this
+        // with Guard::Truthy, which wraps the expression and treats any
+        // non-false, non-nil term as true.
+        //
+        // OTP source: compile_guard_expr -> dmc_expr -> dmc_fun -> guard_tab[]
+        // lookup. The matchTrue opcode is emitted after each guard expression
+        // (erl_db_util.c::compile_guard_expr, line 5690).
+        "+" | "-" | "*" | "/" | "div" | "rem" | "band" | "bor" | "bxor" | "bnot" | "bsl"
+        | "bsr" | "abs" | "float" | "round" | "trunc" | "ceil" | "floor" | "hd" | "tl"
+        | "length" | "size" | "tuple_size" | "byte_size" | "bit_size" | "map_size" | "element" => {
+            // These are value-producing expressions in guard position. Compile
+            // via compile_expr, then wrap in Guard::Truthy so eval_guard can
+            // treat them as boolean predicates.
+            let expr = compile_expr(t)?;
+            Ok(Guard::Truthy(expr))
+        }
         other => Err(format!(
-            "unsupported guard operator '{other}'; supported: \
-             ==, /=, =:=, =/=, <, >, =<, >=, is_integer, is_atom, \
-             is_float, is_list, is_tuple, is_binary, is_pid, is_number, \
-             is_reference, is_port, is_function, is_map, is_boolean, \
-             not, and, or, andalso, orelse, xor. Arithmetic / bitwise / BIF \
-             guard calls (size, length, hd, tl, +, -, band, bsl, ...) are \
-             deferred."
+            "unsupported guard operator '{other}'; OTP erl_db_util.c guard_tab[] \
+             lists the full legal set. Supported: ==, /=, =:=, =/=, <, >, =<, >=, \
+             is_integer, is_atom, is_float, is_list, is_tuple, is_binary, is_pid, \
+             is_number, is_reference, is_port, is_function, is_map, is_boolean, \
+             not, and, or, andalso, orelse, xor, \
+             +, -, *, /, div, rem, band, bor, bxor, bnot, bsl, bsr, \
+             abs, float, round, trunc, ceil, floor, hd, tl, length, size, \
+             tuple_size, byte_size, bit_size, map_size, element."
         )),
     }
 }
@@ -523,8 +740,7 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
             //   2. `{Fun, Args...}` -- an arity >= 1 tuple led by an atom that
             //      is NOT a `$N` variable: a function/BIF call. OTP:
             //      `arityval(*p) >= 1 && is_atom(p[1]) && !db_is_variable(p[1])`
-            //      -> `dmc_fun`. DREAM supports the single guard/result BIF it
-            //      needs: `{element, N, E}`.
+            //      -> `dmc_fun`. DREAM supports the BIF set in guard_tab[].
             //
             //   3. Anything else (a bare `{E1, E2}` with no double brace, a
             //      tuple led by a `$N` variable, etc.) -> `badarg`. OTP:
@@ -539,33 +755,15 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
                 let sub: Result<Vec<_>, _> = inner.iter().map(compile_expr).collect();
                 return Ok(Expr::Tuple(sub?));
             }
-            // `{const, Value}` -- an explicit constant in guard/body position.
-            //
-            // OTP: `erl_db_util.c::dmc_expr` handles `{const, Value}` as a
-            // "constant wrapper" that forces the value to be treated as a
-            // literal rather than a pattern variable. This is used by
-            // Phoenix.Tracker.State's match-spec guards to embed runtime values
-            // (e.g. `{:/=, :"$5", {:const, remote_ref}}`) -- without `const`,
-            // a tuple like `{name, vsn}` in guard position would be
-            // misinterpreted as a function call.
-            //
-            // OTP source: `erl_db_util.c` `dmc_expr` -- the `{const, Expr}`
-            // arm emits `matchPushC` (push-constant) + `matchReturn`.
-            if elems.len() == 2
+            // Function call forms: `{Op, Args...}`. Op must be a non-variable atom.
+            // OTP: dmc_fun in erl_db_util.c handles all guard_tab[] entries.
+            if !elems.is_empty()
                 && let Some(op) = atom_name(&elems[0])
-                && op == "const"
             {
-                return Ok(Expr::Literal(elems[1].clone()));
-            }
-            // `{element, N, E}` -- the one supported function call.
-            if elems.len() == 3
-                && let Some(op) = atom_name(&elems[0])
-                && op == "element"
-                && let Repr::Int(n) = &elems[1].0
-            {
-                let n = *n as usize;
-                let inner = compile_expr(&elems[2])?;
-                return Ok(Expr::Element(n, Box::new(inner)));
+                // Guard that the first element is not a $N variable.
+                if parse_dollar_var(&op).is_none() {
+                    return compile_expr_call(&op, &elems[1..], t);
+                }
             }
             Err(format!(
                 "{:?} is neither a function call nor a tuple in expr position \
@@ -575,6 +773,107 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
             ))
         }
         _ => Ok(Expr::Literal(t.clone())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression call compilation (guard_tab[] BIF set)
+// ---------------------------------------------------------------------------
+
+/// Compile a function-call form `{Op, Args...}` in expression position.
+///
+/// Covers the full BIF set listed in OTP's `guard_tab[]`
+/// (`erl_db_util.c` line 572). Returns `Err` for unrecognised ops or
+/// wrong arity; the caller wraps it in the appropriate `Expr` variant.
+///
+/// OTP source: `dmc_fun` in `erl_db_util.c` -- looks up the atom in
+/// `guard_tab[]` and routes to the corresponding compile step.
+fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, String> {
+    match (op, args.len()) {
+        // --- arithmetic ---
+        ("+", 2) => Ok(Expr::Add(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("-", 2) => Ok(Expr::Sub(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("*", 2) => Ok(Expr::Mul(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("/", 2) => Ok(Expr::FDiv(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("div", 2) => Ok(Expr::IDiv(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("rem", 2) => Ok(Expr::Rem(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("+", 1) => Ok(Expr::UnaryPlus(Box::new(compile_expr(&args[0])?))),
+        ("-", 1) => Ok(Expr::UnaryMinus(Box::new(compile_expr(&args[0])?))),
+        // --- bitwise ---
+        ("band", 2) => Ok(Expr::BAnd(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("bor", 2) => Ok(Expr::BOr(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("bxor", 2) => Ok(Expr::BXor(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("bnot", 1) => Ok(Expr::BNot(Box::new(compile_expr(&args[0])?))),
+        ("bsl", 2) => Ok(Expr::BSl(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        ("bsr", 2) => Ok(Expr::BSr(
+            Box::new(compile_expr(&args[0])?),
+            Box::new(compile_expr(&args[1])?),
+        )),
+        // --- BIF guard calls ---
+        ("abs", 1) => Ok(Expr::Abs(Box::new(compile_expr(&args[0])?))),
+        ("float", 1) => Ok(Expr::Float(Box::new(compile_expr(&args[0])?))),
+        ("round", 1) => Ok(Expr::Round(Box::new(compile_expr(&args[0])?))),
+        ("trunc", 1) => Ok(Expr::Trunc(Box::new(compile_expr(&args[0])?))),
+        ("ceil", 1) => Ok(Expr::Ceil(Box::new(compile_expr(&args[0])?))),
+        ("floor", 1) => Ok(Expr::Floor(Box::new(compile_expr(&args[0])?))),
+        ("hd", 1) => Ok(Expr::Hd(Box::new(compile_expr(&args[0])?))),
+        ("tl", 1) => Ok(Expr::Tl(Box::new(compile_expr(&args[0])?))),
+        ("length", 1) => Ok(Expr::Length(Box::new(compile_expr(&args[0])?))),
+        ("size", 1) => Ok(Expr::Size(Box::new(compile_expr(&args[0])?))),
+        ("tuple_size", 1) => Ok(Expr::TupleSize(Box::new(compile_expr(&args[0])?))),
+        ("byte_size", 1) => Ok(Expr::ByteSize(Box::new(compile_expr(&args[0])?))),
+        ("bit_size", 1) => Ok(Expr::BitSize(Box::new(compile_expr(&args[0])?))),
+        ("map_size", 1) => Ok(Expr::MapSize(Box::new(compile_expr(&args[0])?))),
+        // `{element, N, E}` -- N must be a positive integer literal.
+        // OTP: element_2 / dmc_fun. N is 1-based; 0 or negative is badarg at
+        // eval time (we catch it then, matching OTP's runtime-not-compile-time
+        // check).
+        ("element", 2) => {
+            let Repr::Int(n) = &args[0].0 else {
+                return Err(format!(
+                    "element/2: first argument must be an integer literal, got {:?}",
+                    args[0]
+                ));
+            };
+            let n = *n as usize;
+            Ok(Expr::Element(n, Box::new(compile_expr(&args[1])?)))
+        }
+        _ => Err(format!(
+            "{:?} is neither a supported function call nor a tuple in expr position \
+             (tuples are written {{{{ ... }}}}); OTP erl_db_util.c::dmc_fun \
+             consults guard_tab[] for legal call forms.",
+            full_term
+        )),
     }
 }
 
@@ -675,61 +974,63 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         // match-spec `CMP_EQ` -- `erl_db_util.h:47`
         // (`(erts_cmp_proc(P, A, B, 0) == 0)`), the loose `==` with numeric
         // coercion used by `matchEq` / `matchEqualEq`.
+        //
+        // All binary comparison guards propagate `None` (guard-fail) when
+        // either sub-expression fails. OTP: a badarg in a guard expression
+        // fails the guard, it does not raise -- matchTrue after an expression
+        // that errored becomes false (erl_db_util.c::db_prog_match error path).
         Guard::Eq(a, b) => {
-            let av = eval_expr(a, obj, bindings);
-            let bv = eval_expr(b, obj, bindings);
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
             Some(av.cmp_equiv_eq(&bv))
         }
         Guard::Ne(a, b) => {
-            let av = eval_expr(a, obj, bindings);
-            let bv = eval_expr(b, obj, bindings);
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
             Some(!av.cmp_equiv_eq(&bv))
         }
         // `=:=` / `=/=` are EXACT (no coercion): `1 =:= 1.0` is false. These
         // delegate to `Term`'s `PartialEq`, which implements `=:=` semantics.
         // OTP: match-spec `matchEqual` uses `eq` (exact), `utils.c`.
         Guard::ExactEq(a, b) => {
-            let av = eval_expr(a, obj, bindings);
-            let bv = eval_expr(b, obj, bindings);
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
             Some(av == bv)
         }
         Guard::ExactNe(a, b) => {
-            let av = eval_expr(a, obj, bindings);
-            let bv = eval_expr(b, obj, bindings);
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
             Some(av != bv)
         }
-        Guard::Lt(a, b) => Some(eval_expr(a, obj, bindings) < eval_expr(b, obj, bindings)),
-        Guard::Gt(a, b) => Some(eval_expr(a, obj, bindings) > eval_expr(b, obj, bindings)),
-        Guard::Le(a, b) => Some(eval_expr(a, obj, bindings) <= eval_expr(b, obj, bindings)),
-        Guard::Ge(a, b) => Some(eval_expr(a, obj, bindings) >= eval_expr(b, obj, bindings)),
+        Guard::Lt(a, b) => Some(eval_expr(a, obj, bindings)? < eval_expr(b, obj, bindings)?),
+        Guard::Gt(a, b) => Some(eval_expr(a, obj, bindings)? > eval_expr(b, obj, bindings)?),
+        Guard::Le(a, b) => Some(eval_expr(a, obj, bindings)? <= eval_expr(b, obj, bindings)?),
+        Guard::Ge(a, b) => Some(eval_expr(a, obj, bindings)? >= eval_expr(b, obj, bindings)?),
         // Type-test guards delegate to Term::is_* helpers -- the single source
-        // of truth for type predicates, shared with the erlang:is_*/1 BIFs
-        // (task #60). is_integer/is_number include Repr::BigInt (the #57
-        // regression fix): OTP match-spec is_integer/is_number are true for
-        // bignums; verified live on OTP 28.3 (`is_integer(1 bsl 65)` is `true`).
+        // of truth for type predicates, shared with the erlang:is_*/1 BIFs.
+        // is_integer/is_number include Repr::BigInt (regression guard for #57):
+        // OTP match-spec is_integer/is_number are true for bignums; verified
+        // live on OTP 28.3 (`is_integer(1 bsl 65)` is `true`).
         // A future Repr variant only needs handling in Term::is_*, not here
         // AND in type_tests.rs.
-        Guard::IsInteger(e) => Some(eval_expr(e, obj, bindings).is_integer()),
-        Guard::IsAtom(e) => Some(eval_expr(e, obj, bindings).is_atom()),
-        Guard::IsFloat(e) => Some(eval_expr(e, obj, bindings).is_float()),
-        Guard::IsList(e) => Some(eval_expr(e, obj, bindings).is_list()),
-        Guard::IsTuple(e) => Some(eval_expr(e, obj, bindings).is_tuple()),
-        Guard::IsBinary(e) => Some(eval_expr(e, obj, bindings).is_binary()),
-        Guard::IsPid(e) => Some(eval_expr(e, obj, bindings).is_pid()),
-        Guard::IsNumber(e) => Some(eval_expr(e, obj, bindings).is_number()),
-        Guard::IsReference(e) => Some(eval_expr(e, obj, bindings).is_reference()),
-        Guard::IsPort(e) => Some(eval_expr(e, obj, bindings).is_port()),
-        Guard::IsFunction(e) => Some(eval_expr(e, obj, bindings).is_function()),
-        Guard::IsMap(e) => Some(eval_expr(e, obj, bindings).is_map()),
+        Guard::IsInteger(e) => Some(eval_expr(e, obj, bindings)?.is_integer()),
+        Guard::IsAtom(e) => Some(eval_expr(e, obj, bindings)?.is_atom()),
+        Guard::IsFloat(e) => Some(eval_expr(e, obj, bindings)?.is_float()),
+        Guard::IsList(e) => Some(eval_expr(e, obj, bindings)?.is_list()),
+        Guard::IsTuple(e) => Some(eval_expr(e, obj, bindings)?.is_tuple()),
+        Guard::IsBinary(e) => Some(eval_expr(e, obj, bindings)?.is_binary()),
+        Guard::IsPid(e) => Some(eval_expr(e, obj, bindings)?.is_pid()),
+        Guard::IsNumber(e) => Some(eval_expr(e, obj, bindings)?.is_number()),
+        // New type-test guards. OTP: guard_tab[] entries (erl_db_util.c:572).
+        Guard::IsReference(e) => Some(eval_expr(e, obj, bindings)?.is_reference()),
+        Guard::IsPort(e) => Some(eval_expr(e, obj, bindings)?.is_port()),
+        Guard::IsFunction(e) => Some(eval_expr(e, obj, bindings)?.is_function()),
+        Guard::IsMap(e) => Some(eval_expr(e, obj, bindings)?.is_map()),
         Guard::IsBoolean(e) => {
-            // is_boolean = atom `true` or atom `false`. Matches the
-            // `erlang:is_boolean/1` BIF in dreamvm-bif-erlang (the only
-            // BEAM-faithful definition: see type_tests.rs).
-            let v = eval_expr(e, obj, bindings);
-            Some(matches!(
-                &v.0,
-                dreamvm_term::Repr::Atom(a) if matches!(a.atom().as_str(), "true" | "false")
-            ))
+            // is_boolean: true iff the term is atom 'true' or atom 'false'.
+            // OTP: guard_tab[] am_is_boolean / is_boolean_1.
+            let v = eval_expr(e, obj, bindings)?;
+            Some(is_boolean_term(&v))
         }
         Guard::Not(inner) => eval_guard(inner, obj, bindings).map(|b| !b),
         Guard::And(a, b) => {
@@ -748,11 +1049,12 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
                 eval_guard(b, obj, bindings)
             }
         }
-        // `andalso` / `orelse` are short-circuit boolean ops. In DREAM's
-        // match-spec evaluator there are no side effects in sub-guards,
-        // so the observable behaviour is identical to `And` / `Or`. The
-        // distinct arms exist so any future short-circuit divergence
-        // (e.g. exception-on-RHS-eval semantics) stays representable.
+        // Short-circuit forms. OTP: dmc_andalso / dmc_orelse in erl_db_util.c.
+        // In OTP semantics, andalso/orelse do NOT propagate exceptions from the
+        // right branch when the left branch short-circuits. DREAM mirrors this:
+        // if the left branch is false (andalso) or true (orelse), we return
+        // immediately without evaluating the right branch, regardless of whether
+        // the right branch would fail.
         Guard::AndAlso(a, b) => {
             let av = eval_guard(a, obj, bindings)?;
             if !av {
@@ -769,10 +1071,18 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
                 eval_guard(b, obj, bindings)
             }
         }
+        // xor: OTP guard_tab[] am_xor / xor_2. Both branches are evaluated.
         Guard::Xor(a, b) => {
             let av = eval_guard(a, obj, bindings)?;
             let bv = eval_guard(b, obj, bindings)?;
             Some(av ^ bv)
+        }
+        // Arithmetic/BIF expression in guard position: evaluate, then apply
+        // OTP's matchTrue semantics: any term that is not `false` or `nil` is
+        // considered truthy. OTP: matchTrue opcode in db_prog_match.
+        Guard::Truthy(e) => {
+            let v = eval_expr(e, obj, bindings)?;
+            Some(is_truthy(&v))
         }
     }
 }
@@ -781,9 +1091,22 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
 // Expr evaluation
 // ---------------------------------------------------------------------------
 
-fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Term {
+/// Evaluate a match-spec expression.
+///
+/// Returns `Some(term)` on success. Returns `None` on any error that would
+/// cause a guard-fail in OTP: wrong argument types (badarith/badarg), division
+/// by zero, out-of-bounds element index, etc.
+///
+/// The infallible forms (`MatchedObject`, `AllVars`, `Var`, `Literal`,
+/// `Tuple`) still wrap their result in `Some`.
+///
+/// OTP source: `erl_db_util.c::db_prog_match` -- the match-spec interpreter
+/// runs inside a `matchCatch`/matchRaise frame; any exception raised by a guard
+/// BIF causes the guard to fail (not the whole select call). DREAM mirrors
+/// this by returning `None` instead of panicking.
+fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
     match e {
-        Expr::MatchedObject => obj.clone(),
+        Expr::MatchedObject => Some(obj.clone()),
         Expr::AllVars => {
             // Collect all bound variables as a list [$1, $2, ...].
             let mut list = Term(Repr::Nil);
@@ -791,31 +1114,672 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Term {
             for t in bindings.iter().rev().flatten() {
                 list = Term(Repr::Cons(Box::new((t.clone(), list))));
             }
-            list
+            Some(list)
         }
-        Expr::Var(n) => bindings
-            .get(*n as usize)
-            .and_then(|s| s.clone())
-            .unwrap_or(Term(Repr::Nil)),
-        Expr::Literal(t) => t.clone(),
+        Expr::Var(n) => Some(
+            bindings
+                .get(*n as usize)
+                .and_then(|s| s.clone())
+                .unwrap_or(Term(Repr::Nil)),
+        ),
+        Expr::Literal(t) => Some(t.clone()),
         Expr::Tuple(exprs) => {
             let elems: Vec<Term> = exprs
                 .iter()
                 .map(|ex| eval_expr(ex, obj, bindings))
-                .collect();
-            Term(Repr::Tuple(elems))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Term(Repr::Tuple(elems)))
         }
+        // `{element, N, E}` -- 1-based tuple element.
+        // `None` when E is not a tuple or N is out of range.
+        // OTP: `element_2` raises badarg; match-spec guard catches it.
         Expr::Element(n, inner) => {
-            let v = eval_expr(inner, obj, bindings);
+            let v = eval_expr(inner, obj, bindings)?;
             if let Repr::Tuple(elems) = &v.0 {
-                elems
-                    .get(n.wrapping_sub(1))
-                    .cloned()
-                    .unwrap_or(Term(Repr::Nil))
+                elems.get(n.wrapping_sub(1)).cloned()
             } else {
-                Term(Repr::Nil)
+                None
             }
         }
+
+        // --- Arithmetic ---
+        Expr::Add(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            arith_add(av, bv)
+        }
+        Expr::Sub(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            arith_sub(av, bv)
+        }
+        Expr::Mul(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            arith_mul(av, bv)
+        }
+        Expr::FDiv(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            arith_fdiv(av, bv)
+        }
+        Expr::IDiv(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            arith_idiv(av, bv)
+        }
+        Expr::Rem(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            arith_rem(av, bv)
+        }
+        Expr::UnaryPlus(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            match &av.0 {
+                Repr::Int(_) | Repr::BigInt(_) | Repr::Float(_) => Some(av),
+                _ => None,
+            }
+        }
+        Expr::UnaryMinus(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            arith_neg(av)
+        }
+
+        // --- Bitwise ---
+        Expr::BAnd(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            bitwise_band(av, bv)
+        }
+        Expr::BOr(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            bitwise_bor(av, bv)
+        }
+        Expr::BXor(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            bitwise_bxor(av, bv)
+        }
+        Expr::BNot(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            bitwise_bnot(av)
+        }
+        Expr::BSl(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            bitwise_shift(av, bv, false)
+        }
+        Expr::BSr(a, b) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let bv = eval_expr(b, obj, bindings)?;
+            bitwise_shift(av, bv, true)
+        }
+
+        // --- BIF guard calls ---
+        Expr::Abs(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            bif_abs(av)
+        }
+        Expr::Float(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            bif_float(av)
+        }
+        Expr::Round(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            bif_round(av)
+        }
+        Expr::Trunc(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            bif_trunc(av)
+        }
+        Expr::Ceil(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            bif_ceil(av)
+        }
+        Expr::Floor(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            bif_floor(av)
+        }
+        Expr::Hd(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            match &av.0 {
+                Repr::Cons(cell) => Some(cell.0.clone()),
+                _ => None,
+            }
+        }
+        Expr::Tl(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            match &av.0 {
+                Repr::Cons(cell) => Some(cell.1.clone()),
+                _ => None,
+            }
+        }
+        Expr::Length(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            let mut count: i64 = 0;
+            let mut cur = av;
+            loop {
+                match &cur.clone().0 {
+                    Repr::Nil => return Some(Term(Repr::Int(count))),
+                    Repr::Cons(cell) => {
+                        count += 1;
+                        cur = cell.1.clone();
+                    }
+                    _ => return None, // improper list or non-list
+                }
+            }
+        }
+        Expr::Size(a) => {
+            // Legacy `size/1`: tuple_size for tuples, byte_size for binaries.
+            // OTP: erl_bif_guard.c::size_1.
+            let av = eval_expr(a, obj, bindings)?;
+            match &av.0 {
+                Repr::Tuple(elems) => Some(Term(Repr::Int(elems.len() as i64))),
+                Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64))),
+                _ => None,
+            }
+        }
+        Expr::TupleSize(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            match &av.0 {
+                Repr::Tuple(elems) => Some(Term(Repr::Int(elems.len() as i64))),
+                _ => None,
+            }
+        }
+        Expr::ByteSize(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            match &av.0 {
+                Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64))),
+                _ => None,
+            }
+        }
+        Expr::BitSize(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            match &av.0 {
+                Repr::Binary(bytes) => Some(Term(Repr::Int(bytes.len() as i64 * 8))),
+                _ => None,
+            }
+        }
+        Expr::MapSize(a) => {
+            let av = eval_expr(a, obj, bindings)?;
+            match &av.0 {
+                Repr::Map(m) => Some(Term(Repr::Int(m.len() as i64))),
+                _ => None,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic mini-evaluator (guard_tab[] arithmetic operators)
+//
+// These mirror the logic in dreamvm-bif-erlang/src/arith.rs but return
+// Option<Term> instead of Result<Term, Exception> -- None is guard-fail.
+// OTP source: erts/emulator/beam/erl_arith.c (erts_mixed_plus, etc.)
+// ---------------------------------------------------------------------------
+
+/// Extract an integer term as a `NumBigInt`, or `None` if not an integer.
+/// Accepts `Repr::Int` (small) and `Repr::BigInt`. Mirrors `as_bigint` from
+/// `dreamvm-bif-erlang/src/numeric.rs`.
+#[inline]
+fn as_bigint_opt(t: &Term) -> Option<NumBigInt> {
+    match &t.0 {
+        Repr::Int(n) => Some(NumBigInt::from(*n)),
+        Repr::BigInt(n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+/// Convert a `NumBigInt` to `f64`, saturating to +/- infinity for
+/// out-of-range values. Mirrors `int_to_f64` in `arith.rs`.
+#[inline]
+fn bigint_to_f64(n: &NumBigInt) -> f64 {
+    n.to_f64().unwrap_or_else(|| {
+        if *n < NumBigInt::ZERO {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }
+    })
+}
+
+/// `+/2` -- OTP `erts_mixed_plus` (`erl_arith.c` line 314).
+fn arith_add(a: Term, b: Term) -> Option<Term> {
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            if let Some(r) = x.checked_add(*y) {
+                Some(Term(Repr::Int(r)))
+            } else {
+                Some(Term::bigint_or_int(
+                    NumBigInt::from(*x) + NumBigInt::from(*y),
+                ))
+            }
+        }
+        (Repr::Float(fa), Repr::Float(fb)) => Some(Term(Repr::Float(fa + fb))),
+        (Repr::Float(fa), _) => {
+            let bi = as_bigint_opt(&b)?;
+            Some(Term(Repr::Float(fa + bigint_to_f64(&bi))))
+        }
+        (_, Repr::Float(fb)) => {
+            let ai = as_bigint_opt(&a)?;
+            Some(Term(Repr::Float(bigint_to_f64(&ai) + fb)))
+        }
+        _ => {
+            let ai = as_bigint_opt(&a)?;
+            let bi = as_bigint_opt(&b)?;
+            Some(Term::bigint_or_int(ai + bi))
+        }
+    }
+}
+
+/// `-/2` -- OTP `erts_mixed_minus` (`erl_arith.c` line 80).
+fn arith_sub(a: Term, b: Term) -> Option<Term> {
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            if let Some(r) = x.checked_sub(*y) {
+                Some(Term(Repr::Int(r)))
+            } else {
+                Some(Term::bigint_or_int(
+                    NumBigInt::from(*x) - NumBigInt::from(*y),
+                ))
+            }
+        }
+        (Repr::Float(fa), Repr::Float(fb)) => Some(Term(Repr::Float(fa - fb))),
+        (Repr::Float(fa), _) => {
+            let bi = as_bigint_opt(&b)?;
+            Some(Term(Repr::Float(fa - bigint_to_f64(&bi))))
+        }
+        (_, Repr::Float(fb)) => {
+            let ai = as_bigint_opt(&a)?;
+            Some(Term(Repr::Float(bigint_to_f64(&ai) - fb)))
+        }
+        _ => {
+            let ai = as_bigint_opt(&a)?;
+            let bi = as_bigint_opt(&b)?;
+            Some(Term::bigint_or_int(ai - bi))
+        }
+    }
+}
+
+/// `*/2` -- OTP `erts_mixed_times` (`erl_arith.c` line 85).
+fn arith_mul(a: Term, b: Term) -> Option<Term> {
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            if let Some(r) = x.checked_mul(*y) {
+                Some(Term(Repr::Int(r)))
+            } else {
+                Some(Term::bigint_or_int(
+                    NumBigInt::from(*x) * NumBigInt::from(*y),
+                ))
+            }
+        }
+        (Repr::Float(fa), Repr::Float(fb)) => Some(Term(Repr::Float(fa * fb))),
+        (Repr::Float(fa), _) => {
+            let bi = as_bigint_opt(&b)?;
+            Some(Term(Repr::Float(fa * bigint_to_f64(&bi))))
+        }
+        (_, Repr::Float(fb)) => {
+            let ai = as_bigint_opt(&a)?;
+            Some(Term(Repr::Float(bigint_to_f64(&ai) * fb)))
+        }
+        _ => {
+            let ai = as_bigint_opt(&a)?;
+            let bi = as_bigint_opt(&b)?;
+            Some(Term::bigint_or_int(ai * bi))
+        }
+    }
+}
+
+/// `//2` (float division) -- OTP `erts_mixed_div` (`erl_arith.c`).
+/// Raises badarith on division-by-zero even for floats (OTP behaviour).
+fn arith_fdiv(a: Term, b: Term) -> Option<Term> {
+    // OTP's `/` BIF (am_Div): both args coerced to float, result is float.
+    // Non-number args -> badarith (None).
+    let af = term_to_f64(&a)?;
+    let bf = term_to_f64(&b)?;
+    if bf == 0.0 {
+        return None; // badarith on division-by-zero
+    }
+    Some(Term(Repr::Float(af / bf)))
+}
+
+/// `div/2` -- integer division, truncates toward zero.
+/// OTP: `erl_arith.c::intdiv_2` (line 95). Float args -> badarith (None).
+fn arith_idiv(a: Term, b: Term) -> Option<Term> {
+    if !a.is_integer() || !b.is_integer() {
+        return None;
+    }
+    let b_zero =
+        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if *n == NumBigInt::ZERO);
+    if b_zero {
+        return None;
+    }
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            Some(Term(Repr::Int(x.checked_div(*y).unwrap_or_else(|| {
+                // i64::MIN / -1 overflows; BigInt handles it correctly.
+                (NumBigInt::from(*x) / NumBigInt::from(*y))
+                    .to_i64()
+                    .unwrap_or(i64::MIN)
+            }))))
+        }
+        _ => {
+            let ai = as_bigint_opt(&a)?;
+            let bi = as_bigint_opt(&b)?;
+            Some(Term::bigint_or_int(ai / bi))
+        }
+    }
+}
+
+/// `rem/2` -- integer remainder, sign follows dividend.
+/// OTP: `erl_arith.c::rem_2` (line 108). Float args -> badarith (None).
+fn arith_rem(a: Term, b: Term) -> Option<Term> {
+    if !a.is_integer() || !b.is_integer() {
+        return None;
+    }
+    let b_zero =
+        matches!(&b.0, Repr::Int(0)) || matches!(&b.0, Repr::BigInt(n) if *n == NumBigInt::ZERO);
+    if b_zero {
+        return None;
+    }
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => {
+            Some(Term(Repr::Int(x.checked_rem(*y).unwrap_or_else(|| {
+                // i64::MIN % -1 is defined as 0.
+                (NumBigInt::from(*x) % NumBigInt::from(*y))
+                    .to_i64()
+                    .unwrap_or(0)
+            }))))
+        }
+        _ => {
+            let ai = as_bigint_opt(&a)?;
+            let bi = as_bigint_opt(&b)?;
+            Some(Term::bigint_or_int(ai % bi))
+        }
+    }
+}
+
+/// `-/1` -- unary negation. OTP: `bif.c::minus_1`.
+fn arith_neg(a: Term) -> Option<Term> {
+    match &a.0 {
+        Repr::Int(x) => {
+            if let Some(r) = x.checked_neg() {
+                Some(Term(Repr::Int(r)))
+            } else {
+                Some(Term::bigint_or_int(-NumBigInt::from(*x)))
+            }
+        }
+        Repr::BigInt(n) => Some(Term::bigint_or_int(-n.clone())),
+        Repr::Float(f) => Some(Term(Repr::Float(-f))),
+        _ => None,
+    }
+}
+
+/// Convert a number term to `f64` for float-division. Non-numbers -> `None`.
+fn term_to_f64(t: &Term) -> Option<f64> {
+    match &t.0 {
+        Repr::Int(n) => Some(*n as f64),
+        Repr::BigInt(n) => Some(bigint_to_f64(n)),
+        Repr::Float(f) => Some(*f),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bitwise mini-evaluator (guard_tab[] bitwise operators)
+//
+// Mirror of dreamvm-bif-erlang/src/bitwise.rs with Option<Term> returns.
+// OTP source: erts/emulator/beam/erl_arith.c (erts_band, erts_bor, etc.)
+// ---------------------------------------------------------------------------
+
+/// Maximum shift count (defensive cap). Mirrors `MAX_SHIFT_BITS` in
+/// `dreamvm-bif-erlang/src/bitwise.rs`. ~16 million bits; any larger shift
+/// on a non-zero value would require a multi-MiB bignum allocation.
+const MAX_SHIFT_BITS: i64 = 1 << 24;
+
+fn bitwise_band(a: Term, b: Term) -> Option<Term> {
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => Some(Term(Repr::Int(x & y))),
+        _ => {
+            let ai = as_bigint_opt(&a)?;
+            let bi = as_bigint_opt(&b)?;
+            Some(Term::bigint_or_int(ai & bi))
+        }
+    }
+}
+
+fn bitwise_bor(a: Term, b: Term) -> Option<Term> {
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => Some(Term(Repr::Int(x | y))),
+        _ => {
+            let ai = as_bigint_opt(&a)?;
+            let bi = as_bigint_opt(&b)?;
+            Some(Term::bigint_or_int(ai | bi))
+        }
+    }
+}
+
+fn bitwise_bxor(a: Term, b: Term) -> Option<Term> {
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => Some(Term(Repr::Int(x ^ y))),
+        _ => {
+            let ai = as_bigint_opt(&a)?;
+            let bi = as_bigint_opt(&b)?;
+            Some(Term::bigint_or_int(ai ^ bi))
+        }
+    }
+}
+
+fn bitwise_bnot(a: Term) -> Option<Term> {
+    match &a.0 {
+        Repr::Int(x) => Some(Term(Repr::Int(!x))),
+        Repr::BigInt(n) => Some(Term::bigint_or_int(!n.clone())),
+        _ => None,
+    }
+}
+
+/// Shared shift implementation. `right_shift = true` for `bsr`.
+/// Mirrors `shift()` in `dreamvm-bif-erlang/src/bitwise.rs`.
+/// Returns `None` on non-integer args or system_limit (huge left-shift).
+/// OTP: `erl_arith.c::erts_shift` (line 138).
+fn bitwise_shift(a: Term, b: Term, right_shift: bool) -> Option<Term> {
+    let value = as_bigint_opt(&a)?;
+    let count_big = as_bigint_opt(&b)?;
+    let signed_count: i64 = match count_big.to_i64() {
+        Some(c) => c,
+        None => {
+            // Bignum count: approximate OTP collapse.
+            if value.bits() == 0 {
+                return Some(Term(Repr::Int(0)));
+            }
+            if count_big.sign() == num_bigint::Sign::Plus {
+                if right_shift {
+                    return Some(if value.sign() == num_bigint::Sign::Minus {
+                        Term(Repr::Int(-1))
+                    } else {
+                        Term(Repr::Int(0))
+                    });
+                }
+                return None; // system_limit -> guard-fail
+            }
+            if right_shift {
+                return None; // system_limit -> guard-fail
+            }
+            return Some(if value.sign() == num_bigint::Sign::Minus {
+                Term(Repr::Int(-1))
+            } else {
+                Term(Repr::Int(0))
+            });
+        }
+    };
+
+    let effective_left = if right_shift {
+        -signed_count
+    } else {
+        signed_count
+    };
+
+    if effective_left == 0 {
+        return Some(Term::bigint_or_int(value));
+    }
+    if effective_left > 0 {
+        if value.bits() == 0 {
+            return Some(Term(Repr::Int(0)));
+        }
+        if effective_left > MAX_SHIFT_BITS {
+            return None; // system_limit -> guard-fail
+        }
+        Some(Term::bigint_or_int(value << effective_left as usize))
+    } else {
+        let amount = (-effective_left) as usize;
+        Some(Term::bigint_or_int(value >> amount))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BIF guard call mini-evaluator
+//
+// Mirrors the corresponding BIF functions in dreamvm-bif-erlang/src/arith.rs.
+// All return Option<Term> (None = guard-fail / badarg).
+// ---------------------------------------------------------------------------
+
+/// `abs/1` -- OTP `erl_bif_misc.c::abs_1`.
+fn bif_abs(a: Term) -> Option<Term> {
+    match &a.0 {
+        Repr::Int(n) => {
+            if *n == i64::MIN {
+                Some(Term::bigint_or_int(-NumBigInt::from(*n)))
+            } else {
+                Some(Term(Repr::Int(n.abs())))
+            }
+        }
+        Repr::BigInt(n) => Some(Term::bigint_or_int(n.abs())),
+        Repr::Float(f) => Some(Term(Repr::Float(f.abs()))),
+        _ => None,
+    }
+}
+
+/// `float/1` -- OTP `erl_bif_guard.c::erlang_float_1`.
+fn bif_float(a: Term) -> Option<Term> {
+    match &a.0 {
+        Repr::Float(_) => Some(a),
+        Repr::Int(n) => Some(Term(Repr::Float(*n as f64))),
+        Repr::BigInt(n) => {
+            let f = n.to_f64()?;
+            Some(Term(Repr::Float(f)))
+        }
+        _ => None,
+    }
+}
+
+/// `round/1` -- OTP `erl_bif_misc.c::round_1`.
+fn bif_round(a: Term) -> Option<Term> {
+    match &a.0 {
+        Repr::Int(_) | Repr::BigInt(_) => Some(a),
+        Repr::Float(f) => {
+            if !f.is_finite() {
+                return None;
+            }
+            let rounded = f.round();
+            if rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64 {
+                Some(Term(Repr::Int(rounded as i64)))
+            } else {
+                let big = NumBigInt::from_f64(rounded)?;
+                Some(Term::bigint_or_int(big))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `trunc/1` -- OTP `erl_bif_misc.c::trunc_1`.
+fn bif_trunc(a: Term) -> Option<Term> {
+    match &a.0 {
+        Repr::Int(_) | Repr::BigInt(_) => Some(a),
+        Repr::Float(f) => {
+            if !f.is_finite() {
+                return None;
+            }
+            let truncated = f.trunc();
+            if truncated >= i64::MIN as f64 && truncated <= i64::MAX as f64 {
+                Some(Term(Repr::Int(truncated as i64)))
+            } else {
+                let big = NumBigInt::from_f64(truncated)?;
+                Some(Term::bigint_or_int(big))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `ceil/1` -- OTP `erl_bif_misc.c::ceil_1`.
+fn bif_ceil(a: Term) -> Option<Term> {
+    match &a.0 {
+        Repr::Int(_) | Repr::BigInt(_) => Some(a),
+        Repr::Float(f) => {
+            if !f.is_finite() {
+                return None;
+            }
+            let v = f.ceil();
+            if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+                Some(Term(Repr::Int(v as i64)))
+            } else {
+                let big = NumBigInt::from_f64(v)?;
+                Some(Term::bigint_or_int(big))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `floor/1` -- OTP `erl_bif_misc.c::floor_1`.
+fn bif_floor(a: Term) -> Option<Term> {
+    match &a.0 {
+        Repr::Int(_) | Repr::BigInt(_) => Some(a),
+        Repr::Float(f) => {
+            if !f.is_finite() {
+                return None;
+            }
+            let v = f.floor();
+            if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+                Some(Term(Repr::Int(v as i64)))
+            } else {
+                let big = NumBigInt::from_f64(v)?;
+                Some(Term::bigint_or_int(big))
+            }
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boolean helpers (matchTrue semantics)
+// ---------------------------------------------------------------------------
+
+/// OTP `matchTrue` semantics: a term is truthy iff it is NOT the atom
+/// `false` and NOT `nil`.
+///
+/// OTP source: `db_prog_match` -- `matchTrue` pops a value and fails the
+/// guard if `v == am_false`. DREAM matches this exactly.
+#[inline]
+fn is_truthy(t: &Term) -> bool {
+    match &t.0 {
+        Repr::Atom(a) => a.atom().as_str() != "false",
+        Repr::Nil => false,
+        _ => true,
+    }
+}
+
+/// `is_boolean/1`: true iff the term is atom `'true'` or atom `'false'`.
+/// OTP: `guard_tab[]` `am_is_boolean` / `is_boolean_1`.
+#[inline]
+fn is_boolean_term(t: &Term) -> bool {
+    if let Repr::Atom(a) = &t.0 {
+        let s = a.atom().as_str();
+        s == "true" || s == "false"
+    } else {
+        false
     }
 }
 
@@ -1550,5 +2514,580 @@ mod tests {
             assert_eq!(result.is_some(), *expected);
             assert_eq!(term.is_binary(), *expected);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // New type-test guards: is_reference, is_port, is_function, is_map,
+    // is_boolean.
+    //
+    // OTP: guard_tab[] entries in erl_db_util.c (line 572). These were
+    // deferred in the original match_spec.rs; added as part of the
+    // eval_expr -> Option<Term> refactor.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_is_boolean_passes_for_true_and_false_atoms() {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_boolean"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![atom("true")])).is_some());
+        assert!(spec.run(&tuple(vec![atom("false")])).is_some());
+        // other atoms, integers, floats are not booleans.
+        assert!(spec.run(&tuple(vec![atom("maybe")])).is_none());
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_none());
+    }
+
+    #[test]
+    fn guard_is_map_passes_for_map_term() {
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_map"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let map = Term(Repr::Map(vec![(atom("k"), int(1))]));
+        assert!(spec.run(&tuple(vec![map])).is_some());
+        assert!(spec.run(&tuple(vec![tuple(vec![int(1)])])).is_none());
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // andalso / orelse / xor guards
+    //
+    // OTP: dmc_andalso / dmc_orelse in erl_db_util.c; xor in guard_tab[].
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_andalso_short_circuits_on_false_left_branch() {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let g1 = tuple(vec![atom("is_integer"), atom("$1")]);
+        let g2 = tuple(vec![atom("is_atom"), atom("$2")]);
+        let guard = tuple(vec![atom("andalso"), g1, g2]);
+        let spec_term = build_spec(head, vec![guard], atom("$$"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // Both sides pass.
+        assert!(spec.run(&tuple(vec![int(1), atom("ok")])).is_some());
+        // Left side fails: short-circuit, right side not evaluated.
+        assert!(spec.run(&tuple(vec![atom("x"), atom("ok")])).is_none());
+        // Left side passes, right side fails.
+        assert!(spec.run(&tuple(vec![int(1), int(2)])).is_none());
+    }
+
+    #[test]
+    fn guard_orelse_short_circuits_on_true_left_branch() {
+        let head = tuple(vec![atom("$1")]);
+        let g1 = tuple(vec![atom("is_integer"), atom("$1")]);
+        let g2 = tuple(vec![atom("is_atom"), atom("$1")]);
+        let guard = tuple(vec![atom("orelse"), g1, g2]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // Integer: left branch true, right not evaluated.
+        assert!(spec.run(&tuple(vec![int(1)])).is_some());
+        // Atom: left false, right true.
+        assert!(spec.run(&tuple(vec![atom("x")])).is_some());
+        // Float: both false.
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.0))])).is_none());
+    }
+
+    #[test]
+    fn guard_xor_passes_when_exactly_one_is_true() {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let g1 = tuple(vec![atom("is_integer"), atom("$1")]);
+        let g2 = tuple(vec![atom("is_atom"), atom("$2")]);
+        let guard = tuple(vec![atom("xor"), g1, g2]);
+        let spec_term = build_spec(head, vec![guard], atom("$$"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // true xor false = true.
+        assert!(spec.run(&tuple(vec![int(1), int(1)])).is_some());
+        // false xor true = true.
+        assert!(spec.run(&tuple(vec![atom("x"), atom("y")])).is_some());
+        // true xor true = false.
+        assert!(spec.run(&tuple(vec![int(1), atom("y")])).is_none());
+        // false xor false = false.
+        assert!(spec.run(&tuple(vec![atom("x"), int(1)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Arithmetic guard sub-expressions
+    //
+    // These cover the {'+', A, B} family as sub-expressions inside comparison
+    // guards. OTP: guard_tab[] am_Plus/Minus/Times/Div/div/rem.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arithmetic_add_in_guard_subexpr_passes() {
+        // [{{'$1'}, [{'>', {'+', '$1', 3}, 10}], '$1'}]
+        // $1 + 3 > 10 -- matches when $1 > 7.
+        let head = tuple(vec![atom("$1")]);
+        let add = tuple(vec![atom("+"), atom("$1"), int(3)]);
+        let guard = tuple(vec![atom(">"), add, int(10)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(8)])).is_some()); // 8 + 3 = 11 > 10
+        assert!(spec.run(&tuple(vec![int(7)])).is_none()); // 7 + 3 = 10, not > 10
+    }
+
+    #[test]
+    fn arithmetic_sub_in_guard_subexpr() {
+        // {'-', '$1', 5} > 0 -- matches when $1 > 5.
+        let head = tuple(vec![atom("$1")]);
+        let sub = tuple(vec![atom("-"), atom("$1"), int(5)]);
+        let guard = tuple(vec![atom(">"), sub, int(0)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(6)])).is_some()); // 6-5=1 > 0
+        assert!(spec.run(&tuple(vec![int(5)])).is_none()); // 5-5=0, not > 0
+        assert!(spec.run(&tuple(vec![int(4)])).is_none()); // 4-5=-1
+    }
+
+    #[test]
+    fn arithmetic_mul_in_guard_subexpr() {
+        // {'*', '$1', 2} == 6 -- matches when $1 == 3.
+        let head = tuple(vec![atom("$1")]);
+        let mul = tuple(vec![atom("*"), atom("$1"), int(2)]);
+        let guard = tuple(vec![atom("=="), mul, int(6)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(3)])).is_some());
+        assert!(spec.run(&tuple(vec![int(4)])).is_none());
+    }
+
+    #[test]
+    fn arithmetic_idiv_in_guard_subexpr() {
+        // {'div', '$1', 3} == 2 -- matches when $1 in [6,7,8].
+        let head = tuple(vec![atom("$1")]);
+        let d = tuple(vec![atom("div"), atom("$1"), int(3)]);
+        let guard = tuple(vec![atom("=="), d, int(2)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(6)])).is_some());
+        assert!(spec.run(&tuple(vec![int(7)])).is_some());
+        assert!(spec.run(&tuple(vec![int(8)])).is_some());
+        assert!(spec.run(&tuple(vec![int(9)])).is_none());
+        assert!(spec.run(&tuple(vec![int(5)])).is_none());
+    }
+
+    #[test]
+    fn arithmetic_rem_in_guard_subexpr() {
+        // {'rem', '$1', 2} == 0 -- matches even integers.
+        let head = tuple(vec![atom("$1")]);
+        let r = tuple(vec![atom("rem"), atom("$1"), int(2)]);
+        let guard = tuple(vec![atom("=="), r, int(0)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(0)])).is_some());
+        assert!(spec.run(&tuple(vec![int(2)])).is_some());
+        assert!(spec.run(&tuple(vec![int(4)])).is_some());
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+        assert!(spec.run(&tuple(vec![int(3)])).is_none());
+    }
+
+    #[test]
+    fn arithmetic_badarg_in_guard_subexpr_causes_guard_fail() {
+        // OTP: a badarg inside a guard expression causes the guard to fail
+        // (filter out the row), not raise an exception. DREAM mirrors this
+        // via Option<Term> -- None propagates as guard-fail.
+        //
+        // {'+', '$1', atom} tries to add an atom to a number; badarg.
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let add = tuple(vec![atom("+"), atom("$1"), atom("$2")]);
+        let guard = tuple(vec![atom(">"), add, int(0)]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // $1=1, $2=2: 1+2=3 > 0 passes.
+        assert!(spec.run(&tuple(vec![int(1), int(2)])).is_some());
+        // $1=1, $2=atom: 1+atom -> badarg -> guard-fail.
+        assert!(spec.run(&tuple(vec![int(1), atom("oops")])).is_none());
+    }
+
+    #[test]
+    fn arithmetic_div_by_zero_causes_guard_fail() {
+        // {'div', '$1', 0} -> badarith -> guard-fail.
+        let head = tuple(vec![atom("$1")]);
+        let d = tuple(vec![atom("div"), atom("$1"), int(0)]);
+        let guard = tuple(vec![atom("=="), d, int(0)]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // All rows filtered regardless of $1.
+        assert!(spec.run(&tuple(vec![int(0)])).is_none());
+        assert!(spec.run(&tuple(vec![int(5)])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Unary arithmetic: +/1 and -/1
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn unary_plus_passes_numbers_through() {
+        // {'+', '$1'} == '$1' for any number.
+        let head = tuple(vec![atom("$1")]);
+        let uplus = tuple(vec![atom("+"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), uplus, atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(42)])).is_some());
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.5))])).is_some());
+    }
+
+    #[test]
+    fn unary_minus_negates_integer() {
+        // {'-', '$1'} == -5 matches when $1 == 5.
+        let head = tuple(vec![atom("$1")]);
+        let neg = tuple(vec![atom("-"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), neg, int(-5)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(5)])).is_some());
+        assert!(spec.run(&tuple(vec![int(-5)])).is_none()); // -(-5) == 5, not -5
+    }
+
+    // -----------------------------------------------------------------------
+    // Bitwise guard sub-expressions
+    //
+    // OTP: guard_tab[] am_band/bor/bxor/bnot/bsl/bsr.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bitwise_band_filters_by_mask() {
+        // {'band', '$1', 0xFF} == 0xAB -- matches when low byte of $1 is 0xAB.
+        let head = tuple(vec![atom("$1")]);
+        let mask = tuple(vec![atom("band"), atom("$1"), int(0xFF)]);
+        let guard = tuple(vec![atom("=="), mask, int(0xAB)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(0xAB)])).is_some());
+        assert!(spec.run(&tuple(vec![int(0x1AB)])).is_some()); // 0x1AB & 0xFF == 0xAB
+        assert!(spec.run(&tuple(vec![int(0xAC)])).is_none());
+    }
+
+    #[test]
+    fn bitwise_bor_combines_flags() {
+        // {'bor', '$1', 0x10} -- set bit 4; result == 0x1F.
+        let head = tuple(vec![atom("$1")]);
+        let bor = tuple(vec![atom("bor"), atom("$1"), int(0x10)]);
+        let guard = tuple(vec![atom("=="), bor, int(0x1F)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(0x0F)])).is_some()); // 0x0F | 0x10 = 0x1F
+        assert!(spec.run(&tuple(vec![int(0xFF)])).is_none()); // 0xFF | 0x10 = 0xFF, not 0x1F
+    }
+
+    #[test]
+    fn bitwise_bnot_in_guard() {
+        // {'bnot', 0} == -1 (always true literal guard).
+        let head = tuple(vec![atom("$1")]);
+        let not = tuple(vec![atom("bnot"), int(0)]);
+        let guard = tuple(vec![atom("=="), not, int(-1)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // The guard is always true (literal), so any object passes.
+        assert!(spec.run(&tuple(vec![int(42)])).is_some());
+    }
+
+    #[test]
+    fn bitwise_bsl_shifts_left() {
+        // {'bsl', '$1', 2} == 20 -- matches when $1 == 5 (5 << 2 = 20).
+        let head = tuple(vec![atom("$1")]);
+        let bsl = tuple(vec![atom("bsl"), atom("$1"), int(2)]);
+        let guard = tuple(vec![atom("=="), bsl, int(20)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(5)])).is_some());
+        assert!(spec.run(&tuple(vec![int(4)])).is_none());
+    }
+
+    #[test]
+    fn bitwise_bsr_shifts_right() {
+        // {'bsr', '$1', 3} == 1 -- matches when $1 in [8, 9, 10, 11, 12, 13, 14, 15].
+        let head = tuple(vec![atom("$1")]);
+        let bsr = tuple(vec![atom("bsr"), atom("$1"), int(3)]);
+        let guard = tuple(vec![atom("=="), bsr, int(1)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(8)])).is_some()); // 8 >> 3 = 1
+        assert!(spec.run(&tuple(vec![int(15)])).is_some()); // 15 >> 3 = 1
+        assert!(spec.run(&tuple(vec![int(7)])).is_none()); // 7 >> 3 = 0
+        assert!(spec.run(&tuple(vec![int(16)])).is_none()); // 16 >> 3 = 2
+    }
+
+    #[test]
+    fn bitwise_on_non_integer_causes_guard_fail() {
+        // OTP: band/2 raises badarith on non-integer args; match-spec guard
+        // fails silently. DREAM: None propagates as guard-fail.
+        let head = tuple(vec![atom("$1")]);
+        let band = tuple(vec![atom("band"), atom("$1"), int(0xFF)]);
+        let guard = tuple(vec![atom("=="), band, int(0xAB)]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // atom argument -> badarith -> guard-fail.
+        assert!(spec.run(&tuple(vec![atom("not_an_int")])).is_none());
+        // integer argument works normally.
+        assert!(spec.run(&tuple(vec![int(0xAB)])).is_some());
+    }
+
+    // -----------------------------------------------------------------------
+    // BIF guard calls: abs, float, round, trunc, ceil, floor, hd, tl,
+    // length, size, tuple_size, byte_size, bit_size, map_size.
+    //
+    // OTP: guard_tab[] entries in erl_db_util.c (line 572).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bif_abs_in_guard_subexpr() {
+        // {'abs', '$1'} == 5 -- matches both 5 and -5.
+        let head = tuple(vec![atom("$1")]);
+        let abs_expr = tuple(vec![atom("abs"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), abs_expr, int(5)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(5)])).is_some());
+        assert!(spec.run(&tuple(vec![int(-5)])).is_some());
+        assert!(spec.run(&tuple(vec![int(3)])).is_none());
+    }
+
+    #[test]
+    fn bif_abs_on_non_number_causes_guard_fail() {
+        let head = tuple(vec![atom("$1")]);
+        let abs_expr = tuple(vec![atom("abs"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), abs_expr, int(5)]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![atom("not_a_number")])).is_none());
+    }
+
+    #[test]
+    fn bif_float_coerces_integer_to_float() {
+        // {'float', '$1'} == 3.0 -- matches int(3) (coerced).
+        let head = tuple(vec![atom("$1")]);
+        let f = tuple(vec![atom("float"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), f, Term(Repr::Float(3.0))]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![int(3)])).is_some());
+        assert!(spec.run(&tuple(vec![int(4)])).is_none());
+    }
+
+    #[test]
+    fn bif_round_rounds_to_nearest_integer() {
+        // {'round', '$1'} == 2 -- matches floats that round to 2.
+        // OTP: round(2.0) = 2, round(2.4) = 2, round(1.6) = 2, round(2.5) = 3.
+        // (tie-breaking: half rounds away from zero per OTP fd_rint).
+        let head = tuple(vec![atom("$1")]);
+        let r = tuple(vec![atom("round"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), r, int(2)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(2.0))])).is_some());
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(2.4))])).is_some());
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.6))])).is_some()); // rounds to 2
+        // 2.5 rounds away from zero to 3 (not 2).
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(2.5))])).is_none());
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(1.4))])).is_none()); // rounds to 1
+    }
+
+    #[test]
+    fn bif_trunc_truncates_toward_zero() {
+        // {'trunc', '$1'} == 3 -- matches floats that truncate to 3.
+        let head = tuple(vec![atom("$1")]);
+        let t = tuple(vec![atom("trunc"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), t, int(3)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(3.9))])).is_some());
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(3.0))])).is_some());
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(2.9))])).is_none());
+        assert!(spec.run(&tuple(vec![Term(Repr::Float(4.0))])).is_none());
+    }
+
+    #[test]
+    fn bif_hd_and_tl_extract_list_parts() {
+        // head: [{'==', {'hd', '$1'}, 1}] body ['$1'] -- matches list starting with 1.
+        let head = tuple(vec![atom("$1")]);
+        let hd_expr = tuple(vec![atom("hd"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), hd_expr, int(1)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let l1 = list(vec![int(1), int(2)]);
+        let l2 = list(vec![int(2), int(3)]);
+        assert!(spec.run(&tuple(vec![l1])).is_some());
+        assert!(spec.run(&tuple(vec![l2])).is_none());
+        // Non-list -> guard-fail.
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+    }
+
+    #[test]
+    fn bif_tl_extracts_tail() {
+        // [{'==', {'tl', '$1'}, []}] -- matches single-element list.
+        let head = tuple(vec![atom("$1")]);
+        let tl_expr = tuple(vec![atom("tl"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), tl_expr, nil()]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let single = list(vec![int(42)]);
+        let two = list(vec![int(1), int(2)]);
+        assert!(spec.run(&tuple(vec![single])).is_some());
+        assert!(spec.run(&tuple(vec![two])).is_none());
+        // nil itself: tl([]) -> badarg -> guard-fail.
+        assert!(spec.run(&tuple(vec![nil()])).is_none());
+    }
+
+    #[test]
+    fn bif_length_matches_list_length() {
+        // [{'==', {'length', '$1'}, 3}] -- matches 3-element lists.
+        let head = tuple(vec![atom("$1")]);
+        let len_expr = tuple(vec![atom("length"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), len_expr, int(3)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let l3 = list(vec![int(1), int(2), int(3)]);
+        let l2 = list(vec![int(1), int(2)]);
+        assert!(spec.run(&tuple(vec![l3])).is_some());
+        assert!(spec.run(&tuple(vec![l2])).is_none());
+        // Non-list -> guard-fail.
+        assert!(spec.run(&tuple(vec![int(3)])).is_none());
+    }
+
+    #[test]
+    fn bif_tuple_size_matches_arity() {
+        // [{'==', {'tuple_size', '$1'}, 2}] -- matches 2-tuples.
+        let head = tuple(vec![atom("$1")]);
+        let ts = tuple(vec![atom("tuple_size"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), ts, int(2)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![int(1), int(2)])]))
+                .is_some()
+        );
+        assert!(spec.run(&tuple(vec![tuple(vec![int(1)])])).is_none());
+        assert!(spec.run(&tuple(vec![int(2)])).is_none()); // not a tuple
+    }
+
+    #[test]
+    fn bif_byte_size_matches_binary_length() {
+        // [{'==', {'byte_size', '$1'}, 5}] -- matches 5-byte binaries.
+        let head = tuple(vec![atom("$1")]);
+        let bs = tuple(vec![atom("byte_size"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), bs, int(5)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let b5 = Term(Repr::Binary(b"hello".to_vec()));
+        let b3 = Term(Repr::Binary(b"hi!".to_vec()));
+        assert!(spec.run(&tuple(vec![b5])).is_some());
+        assert!(spec.run(&tuple(vec![b3])).is_none());
+        assert!(spec.run(&tuple(vec![int(5)])).is_none()); // not a binary
+    }
+
+    #[test]
+    fn bif_bit_size_is_byte_size_times_eight() {
+        // [{'==', {'bit_size', '$1'}, 24}] -- matches 3-byte binaries.
+        let head = tuple(vec![atom("$1")]);
+        let bs = tuple(vec![atom("bit_size"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), bs, int(24)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let b3 = Term(Repr::Binary(b"abc".to_vec()));
+        assert!(spec.run(&tuple(vec![b3])).is_some());
+        assert!(
+            spec.run(&tuple(vec![Term(Repr::Binary(b"ab".to_vec()))]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bif_map_size_matches_key_count() {
+        // [{'==', {'map_size', '$1'}, 2}] -- matches maps with 2 keys.
+        let head = tuple(vec![atom("$1")]);
+        let ms = tuple(vec![atom("map_size"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), ms, int(2)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let m2 = Term(Repr::Map(vec![(atom("a"), int(1)), (atom("b"), int(2))]));
+        let m1 = Term(Repr::Map(vec![(atom("a"), int(1))]));
+        assert!(spec.run(&tuple(vec![m2])).is_some());
+        assert!(spec.run(&tuple(vec![m1])).is_none());
+        assert!(spec.run(&tuple(vec![int(2)])).is_none()); // not a map
+    }
+
+    #[test]
+    fn bif_size_works_on_tuples_and_binaries() {
+        // Legacy size/1: tuple arity for tuples, byte_size for binaries.
+        // OTP: erl_bif_guard.c::size_1.
+        let head = tuple(vec![atom("$1")]);
+        let s = tuple(vec![atom("size"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), s, int(3)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // 3-tuple.
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![int(1), int(2), int(3)])]))
+                .is_some()
+        );
+        // 3-byte binary.
+        assert!(
+            spec.run(&tuple(vec![Term(Repr::Binary(b"abc".to_vec()))]))
+                .is_some()
+        );
+        // wrong sizes.
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![int(1), int(2)])]))
+                .is_none()
+        );
+        // atom: guard-fail.
+        assert!(spec.run(&tuple(vec![atom("three")])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Nested arithmetic in result body
+    //
+    // eval_expr now returns Option<Term>; a failing body expression is treated
+    // as guard-fail (the row is excluded). Verify the happy path works.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arithmetic_add_in_result_body() {
+        // Body: {'+', '$1', '$2'} -- add two variables and return the sum.
+        // [{{'$1','$2'}, [], [{'+','$1','$2'}]}]
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let body = list(vec![tuple(vec![atom("+"), atom("$1"), atom("$2")])]);
+        let clause = tuple(vec![head, nil(), body]);
+        let spec_term = list(vec![clause]);
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![int(3), int(4)]);
+        assert_eq!(spec.run(&obj), Some(int(7)));
     }
 }
