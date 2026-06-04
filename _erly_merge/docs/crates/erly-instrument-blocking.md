@@ -473,19 +473,36 @@ on malformed remote responses).
 
 ## Test strategy
 
-- **Unit tests** for options encoding (golden ETF blobs),
-  reply unwrapping (each of `{ok, _}` / `{error,
-  not_enabled}` / malformed / decode-mismatch), and
-  per-error-variant coverage.
-- **Mock-adapter test** confirms call sequencing and
-  per-call independence (no leaked state between
-  `allocations` and `carriers` on the same connection).
-- **Real-fixture integration test** against the
-  mise-pinned OTP toolchain: connect, call `allocations` and
-  `carriers` with default options, assert non-empty
-  results matching the upstream `instrument` shapes. Per
-  ADR 0016, no separate oracle file; the format-decoder
-  bias risk is owned by `erly-instrument`.
+- **Options encoding** (`tests/options_encoding.rs`,
+  19 tests): golden ETF blobs for each `AllocationsOptions`
+  and `CarriersOptions` field combination and each
+  `AllocationFlags` permutation.
+- **Reply unwrapping** (`tests/reply_unwrapping.rs`,
+  12 tests): `{ok, Term}` -> decoded value;
+  `{error, not_enabled}` -> `NotEnabled`; malformed shape ->
+  `UnexpectedReply`; decode mismatch -> `Decode { source }`.
+- **Cleanup and reentrance** (`tests/cleanup.rs`, 4 tests):
+  `allocations -> carriers -> allocations` sequence on one
+  `InstrumentClient` (Behavioural guarantee 2: reentrant in
+  sequence); `Drop` sends no extra envelopes; connection
+  stays usable after a `Decode` error.
+- **Adapter errors** (`tests/adapter_errors.rs`, 2 tests):
+  `InstrumentClientError::Adapter` when
+  `MockAdapter::failing()` is wired; exercises the
+  `send_msg` error path.
+- **Real-OTP integration** (`tests/realotp.rs`, 2 tests):
+  happy-path `allocations` + `carriers` with default options
+  against the mise-pinned OTP node. Uses
+  `OtpFixture::start(...) -> Option` returning `None` when
+  the OTP toolchain is absent; no `#[ignore]`. Per ADR 0016,
+  no separate oracle file; the format-decoder bias risk is
+  owned by `erly-instrument`.
+- **Inline unit tests**: `src/error.rs` (10 tests,
+  per-`InstrumentClientError` variant `Display` and `From`
+  impl coverage); `src/client.rs` (5 tests, internal
+  state-machine guards); `src/options.rs` (16 tests,
+  options-encoding helpers covering every `AllocationsOptions`
+  and `CarriersOptions` field path).
 - **No fuzz target.** Wire-format fuzzing is owned by
   `erly-trace-events` (n/a here -- different format),
   `erly-etf`, and `erly-instrument`; this crate adds

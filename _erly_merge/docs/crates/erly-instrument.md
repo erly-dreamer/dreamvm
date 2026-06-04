@@ -412,18 +412,22 @@ benchmarks deferred.
 
 ## Test strategy
 
-- **Unit tests.** Per-error-variant tests using hand-built
-  `erly_etf::Term` values; `NotEnabled` envelope
-  recognition; mfa-origin / pid-origin / port-origin shape
-  decoding; empty-list carrier `allocations` field
-  acceptance; histogram-arity preservation.
+- **Unit tests** (`tests/unit.rs`, 32 tests + 2 proptest!
+  blocks): per-error-variant tests using hand-built
+  `erly_etf::Term` values; `NotEnabled` envelope recognition;
+  mfa-origin / pid-origin / port-origin shape decoding;
+  empty-list carrier `allocations` field acceptance;
+  histogram-arity preservation.
 - **Real fixtures.** Three committed ETF blobs generated
   by the probe against the pinned OTP toolchain.
-- **Differential oracle.** Per ADR 0008. Probe decodes ETF
-  via `binary_to_term/1` and emits the same comparison shape
-  as the parser produces.
-- **Property tests.** `proptest`: arbitrary bytes never
-  panic for either entry point.
+- **Differential oracle** (`tests/oracle.rs`, 1 test): per
+  ADR 0008. Probe decodes ETF via `binary_to_term/1` and
+  emits the same comparison shape as the parser produces,
+  asserting histogram-start, width, origin/carrier counts,
+  sorted block-type atom sets, and `unscanned_seen` flag
+  against three committed ETF fixtures.
+- **Property tests.** `proptest` (in `tests/unit.rs`):
+  arbitrary bytes never panic for either entry point.
 
 ## Runtime stance
 
