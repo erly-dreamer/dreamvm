@@ -77,6 +77,13 @@ term-shape failures.
 pub fn from_tarball_bytes(bytes: &[u8]) -> Result<Release<'_>, ReleaseError>;
 pub fn from_rel_term(term: &erly_etf::Term) -> Result<RelSpec, ReleaseError>;
 pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError>;
+
+/// Pre-decompress a gzip-wrapped byte slice without walking the tar
+/// archive. Returns a `Cow<[u8]>` -- borrowed for uncompressed input,
+/// owned (decompressed) for gzip input. Useful when a consumer wants
+/// to decompress once and then inspect raw tar bytes or pass them
+/// to multiple downstream consumers independently.
+pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Cow<[u8]>, ReleaseError>;
 ```
 
 `from_tarball_bytes` is the primary entry. It decompresses the
@@ -188,6 +195,18 @@ pub struct RelApplication {
 `ApplicationStartType` is re-exported from `erly-appup`
 (identical enum: `Permanent | Transient | Temporary | Load |
 None`).
+
+### Re-exports
+
+```text
+pub use erly_beam_format::ParsedBeam;
+pub use erly_beam_format::BeamError;
+```
+
+`ParsedBeam` and `BeamError` are re-exported so consumers that want
+to parse the BEAM bytes in `ApplicationDir::beams` do not need a
+direct `erly-beam-format` dependency. `ParsedBeam` is the primary
+entry point for BEAM-chunk analysis; `BeamError` is its error type.
 
 ### `ReleaseError`
 
@@ -514,10 +533,10 @@ Four load-bearing decisions:
   per the trust model -- not because we expect malicious
   input, but because the fail-clean contract for downstream
   consumers is worth pennies.
-- **Flat-string `SourceParse { detail }` over structured
-  `SourceParse(erly_erl_term::ParseError)`.** Same trade-off
-  as `erly-appup` and `erly-relup`: `from_rel_source_bytes`
-  keeps `ReleaseError` decoupled from `erly-erl-term`'s
-  internal error type. Position info is in the message;
-  consumers wanting structured access call
-  `erly_erl_term::parse_term` directly.
+- **Typed `SourceParse { source: erly_erl_term::ParseError }`.**
+  `from_rel_source_bytes` surfaces the typed `erly_erl_term::ParseError`
+  directly, preserving source position (`line`, `col`) and failure kind
+  without string-flattening. Consistent with `RelSourceDecode`'s typed
+  field. (The original design note suggested a flat `detail: String` to
+  keep `ReleaseError` decoupled from `erly-erl-term`'s error type; the
+  code was subsequently widened to carry the typed source.)
