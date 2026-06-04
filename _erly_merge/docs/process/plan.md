@@ -169,35 +169,49 @@ across ~26 fix commits).
 
 ## Recent discoveries
 
-Routed from the axis-1-closure wave (2026-06):
+Routed from the four-axis saturation-sweep wave (2026-06):
 
-- **Axis-1 is closed.** Fourteen batches covered all 149 scope
-  docs. Total finding count ~110 across all batches (estimated;
-  the per-batch numbers were noisy because of overlap on
-  batches 13+14). Highest-yield patterns -- now systematically
-  guardable -- were anticipated-stub (caught by the gate)
-  and ADR-0024 `with_adapter` undocumented (workspace pattern
-  worth a sweep). Three real engineering bugs surfaced as
-  side-effects: erly-cluster-tokio missing re-exports
-  (WhereisTarget, NodeName), erly-app-runtime-blocking
-  `rpc_timeout` accessors not public, erly-edoc `probe()`
-  missing.
+- **All four periodic-audit axes reached coverage saturation.**
+  Axis-1 (scope-doc-vs-code, 14 batches) closed first; axis-3
+  (test discipline, 12 batches) reached saturation 2026-06;
+  axis-4 (oracle discipline, 11 batches) reached saturation
+  2026-06. Axis-2 (cross-crate prose) covered 5 batches across
+  major docs + ADRs; remaining content is small and stable.
+  See `docs/process/periodic-audit.md` for next-round cadence.
 
-- **The next audit axes** (per `docs/process/periodic-audit.md`):
-  axis-2 (cross-crate prose / by-design / readme drift), axis-3
-  (test discipline -- realotp self-skip vs `#[ignore]` vs
-  fabricated-stub returns), axis-4 (oracle discipline -- which
-  format/protocol crates lack ADR-0008 differentials). These
-  could be the next periodic-audit waves; they're orthogonal
-  to axis 1.
+- **Recurring patterns identified across axes:** ADR 0010
+  ("view crate") vs ADR 0016 ("adapter-crate carve-out")
+  template-copy mislabel (16+ instances across batches 6-11);
+  bare `Per ADR 0016` citations missing the "(adapter-crate
+  oracle carve-out)" label (5+); stale `#[ignore]` claims
+  where code uses OtpFixture self-skip (4+); missing
+  oracle-discipline statements on blocking-sibling adapter
+  crates (3+); missing ADR-0036 bridge-inheritance citations
+  (4+ bridge pairs). Workspace-wide ADR-citation sweep + tokio
+  re-export sweep dispatched 2026-06 to close all remaining
+  instances proactively rather than per-batch.
 
-- **`with_adapter` workspace sweep candidate.** ADR 0024
-  established `with_adapter` as the canonical multi-family
-  adapter-sharing entry point on phase-9.5 `-live` (now
-  `-blocking`) wrappers. Many scope docs don't document it.
-  A scripted scope-doc patch like the rpc_timeout sweep would
-  close most instances. Trigger: pull when the recurring
-  drift becomes irritating.
+- **One residual latent bug worth flagging.** The EPMD-race
+  fix (2026-06) reduces the cross-binary realotp flake to
+  statistical noise via probe + retry, but does NOT eliminate
+  the rare false-positive case where a process's `port_please`
+  probe hits a WINNING peer's epmd (returning `NotFound`) and
+  proceeds against the wrong daemon. Per-binary FIXTURE_START_LOCK
+  + 5-attempt retry makes 5 consecutive collisions vanishingly
+  rare; a single-shared-epmd architecture is the only fix that
+  eliminates the residual. Trigger: a flake recurs that survives
+  the retry loop, or a workspace-level single-epmd consumer
+  surfaces. See `docs/process/backlog.md` Known bugs (Closed
+  2026-06) for the resolved-but-residual note.
+
+- **Pattern for future oracle authors with stateful BIFs:**
+  cluster-mutate's verb probe (2026-06) compiles a helper Erlang
+  module (`oracle_target`, `oracle_app`) on the peer via
+  `code:load_binary/3` to host stable processes and apps across
+  scenarios. ETS oracles use the same pattern (a "guardian"
+  process owns long-lived ETS tables). Document this as a
+  reference pattern when the next stateful-BIF codec oracle
+  lands (likely erly-sys; queued in backlog).
 
 ## Eventually
 
