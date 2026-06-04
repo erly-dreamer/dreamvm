@@ -68,8 +68,10 @@ best-effort, and rejecting every connection in that state is harsher than
 the gate's contract warrants.
 
 Acceptor-side integration test against a real OTP node (`tests/realotp.rs`
-acceptor half) is `#[ignore]`-gated pending scheduling; the unit-level
-acceptor tests cover the wire sequence against the in-process harness.
+acceptor half) is not yet scripted; when written it will self-skip via
+inline toolchain checks (project discipline: no `#[ignore]`-gating); the
+unit-level acceptor tests cover the wire sequence against the in-process
+harness.
 
 ## Scope
 
@@ -963,16 +965,15 @@ deferred for concrete engineering reasons.
   `cargo xtask check-layers`.
 - Real-OTP integration test at
   `crates/erly-erldist-blocking/tests/realotp.rs`:
-  `#[ignore]`-gated; starts a real `epmd` daemon plus a
-  full OTP node. Initiator half: performs `connect`,
-  sends a `RegSend` to `rex` (a minimal `rpc:call`-shaped
-  envelope), receives the reply, asserts shape. Acceptor
-  half: calls `bind`, then drives an OTP node to initiate
-  a `net_kernel:connect_node/1` against the registered
-  port; the test accepts, completes the handshake, and
-  verifies the inbound `RegSend` shape end-to-end. Both
-  halves own their daemon and node lifecycles via RAII
-  guards. The integration test is the live differential
+  self-skips via inline `epmd`/`erl` availability checks
+  when the OTP toolchain is absent; runs by default when
+  present (project discipline, no `#[ignore]`-gating).
+  Initiator half: performs `connect`, sends a `RegSend`
+  to `rex` (a minimal `rpc:call`-shaped envelope),
+  receives the reply, asserts shape. The test owns the
+  daemon and node lifecycle via RAII guards. Acceptor
+  half is not yet scripted (deferred; see Out of scope
+  item 6). The integration test is the live differential
   per ADR 0016 (adapter-crate oracle carve-out).
 - Unit tests against an in-process scripted-dist harness
   (a `TcpListener` thread that emits canonical
@@ -1113,9 +1114,11 @@ deferred for concrete engineering reasons.
   malformed bytes; lifecycle errors by manipulating the
   harness timing.
 - **Real-OTP integration test (ADR 0016 adapter
-  posture).** `tests/realotp.rs` -- `#[ignore]` by
-  default. Starts a real `epmd` daemon plus a real OTP
-  node, performs `connect`, runs an
+  posture).** `tests/realotp.rs` -- self-skips via
+  inline `epmd`/`erl` availability checks when the OTP
+  toolchain is absent; runs by default when present (no
+  `#[ignore]`-gating). Starts a real `epmd` daemon plus
+  a real OTP node, performs `connect`, runs an
   `rpc:call`-equivalent `RegSend` round-trip, verifies
   the reply matches. The test owns both processes via
   RAII; pins the load-bearing live-differential
@@ -1198,9 +1201,10 @@ removed rather than kept for history.
 6. **Acceptor-side real-OTP integration test.** The
    `tests/realotp.rs` acceptor half (OTP node initiates
    `net_kernel:connect_node/1` against our `DistListener`) is
-   `#[ignore]`-gated and not yet scripted. Trigger: add when
-   scheduling the integration test run or when the multi-OTP
-   CI matrix lands.
+   not yet scripted; when added it will self-skip via inline
+   toolchain checks (project discipline: no `#[ignore]`-gating).
+   Trigger: add when scheduling the integration test run or
+   when the multi-OTP CI matrix lands.
 7. **realotp test migration to `OtpFixture`.** The integration
    tests predate `OtpFixture` and use a hand-rolled erl spawn +
    `thread::sleep(500ms)` readiness probe. `erly-erldist-blocking`
