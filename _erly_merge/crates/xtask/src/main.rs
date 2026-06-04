@@ -432,6 +432,16 @@
 //!                              `supervisor_oracle.toml` under
 //!                              `crates/erly-supervisor/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd`. See ADR 0008.
+//!   gen-pg-oracle              Regenerate the erly-pg BIF-decoder oracle by driving
+//!                              `oracles/pg/probe.erl`: starts one real OTP peer node, starts
+//!                              a named pg scope, spawns two long-lived member pids, joins them
+//!                              into known groups, and captures raw rpc:call replies as
+//!                              `term_to_binary` hex. 9 scenarios covering all decoder branches
+//!                              (which_groups populated/empty/unknown-badrpc, get_members
+//!                              multi/single/absent/unknown-scope, get_local_members
+//!                              populated/absent). Writes `pg_oracle.toml` under
+//!                              `crates/erly-pg/tests/fixtures/`. Requires `mise` and a
+//!                              reachable `epmd`. See ADR 0008.
 //!   gen-pg-host-oracle         Regenerate the erly-pg-host peer-broadcast oracle by driving
 //!                              `oracles/pg-host/probe.erl`: two `peer`-started OTP nodes run
 //!                              the real `pg` / `data_publisher` protocol; captures the
@@ -591,6 +601,7 @@ fn main() {
         Some("gen-net-kernel-oracle") => exit_on_err(oracle::gen_net_kernel_oracle()),
         Some("gen-persistent-term-oracle") => exit_on_err(oracle::gen_persistent_term_oracle()),
         Some("gen-process-info-oracle") => exit_on_err(oracle::gen_process_info_oracle()),
+        Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
         Some("gen-supervisor-oracle") => exit_on_err(oracle::gen_supervisor_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
@@ -649,6 +660,7 @@ fn usage() {
          gen-net-kernel-oracle, \
          gen-persistent-term-oracle, \
          gen-process-info-oracle, \
+         gen-pg-oracle, \
          gen-pg-host-oracle, \
          gen-supervisor-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \

@@ -1,0 +1,79 @@
+# inputs.toml -- curated oracle scenarios for erly-pg.
+#
+# Goal: one scenario per distinct decode branch in the pg BIF decoder surface.
+# The probe starts a named scope (oracle_scope) on the peer, spawns two
+# long-lived member pids, and joins them into known groups before querying.
+#
+# Decoder branches covered:
+#   which_groups known scope       -> Vec<Term> non-empty (atom groups)
+#   which_groups empty scope       -> Vec<Term> empty list (no groups joined)
+#   which_groups unknown scope     -> Err(BadRpc) -- ETS badarg, no try/catch
+#   get_members populated group    -> Vec<Pid> multi-member
+#   get_members single-member      -> Vec<Pid> single element
+#   get_members absent group       -> Vec<Pid> empty (ok([]))
+#   get_members unknown scope      -> Vec<Pid> empty (ok([])) -- ETS badarg caught
+#   get_local_members populated    -> Vec<Pid> -- members are local to peer
+#   get_local_members absent group -> Vec<Pid> empty
+#   get_local_members unknown scope -> Vec<Pid> empty
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   bif          -- see probe.erl for the full bif name set
+#   call_arg     -- always "-" (scope and group are hardcoded in the probe)
+
+# ---------------------------------------------------------------------------
+# which_groups scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "which_groups known scope returns group list"
+bif         = "which_groups_default"
+call_arg    = "-"
+
+[[input]]
+description = "which_groups empty scope returns empty list"
+bif         = "which_groups_empty"
+call_arg    = "-"
+
+[[input]]
+description = "which_groups unknown scope returns badrpc"
+bif         = "which_groups_unknown"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# get_members scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_members populated group returns two pids"
+bif         = "get_members_populated"
+call_arg    = "-"
+
+[[input]]
+description = "get_members single member group returns one pid"
+bif         = "get_members_single"
+call_arg    = "-"
+
+[[input]]
+description = "get_members absent group returns empty list"
+bif         = "get_members_empty"
+call_arg    = "-"
+
+[[input]]
+description = "get_members unknown scope returns empty list"
+bif         = "get_members_unknown"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# get_local_members scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_local_members populated group returns pids"
+bif         = "get_local_members_pop"
+call_arg    = "-"
+
+[[input]]
+description = "get_local_members absent group returns empty list"
+bif         = "get_local_members_empty"
+call_arg    = "-"
