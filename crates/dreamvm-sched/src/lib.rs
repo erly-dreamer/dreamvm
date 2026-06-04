@@ -4261,19 +4261,53 @@ mod tests {
     }
 
     /// `apply_dist_events` with `DistEvent::NodeUp` and `DistEvent::NodeDown` are
-    /// coordinator-driven lifecycle events that the scheduler-side apply ignores.
-    /// Neither must panic or mutate process state.
+    /// coordinator-driven lifecycle events that the scheduler-side apply ignores
+    /// at chunk 2. A future chunk (3+) may consume the `link_pairs` /
+    /// `local_monitors` payloads to synthesise EXIT / DOWN signals; today the
+    /// arm is a deliberate no-op.
+    ///
+    /// This test passes NodeUp + NodeDown with populated payloads (a real local
+    /// pid in `link_pairs` and `local_monitors`, plus pre-existing `monitors_in`
+    /// on the same process) and asserts that NOTHING on the process table
+    /// changes: no signals queued, no wakeups recorded, monitors_in untouched.
+    /// The point is to prove the no-op is genuine against realistic input, not
+    /// just that the empty-payload case doesn't panic.
     #[test]
     fn apply_node_up_down_are_noop() {
+        use dreamvm_process::SpawnOpts;
         use dreamvm_resources::DistInboxNodeDownCause;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
+        // Spawn a local process; this is the watcher / link-holder a future
+        // chunk-3 fan-out would target.
+        let local = sched.process_table_mut().spawn(SpawnOpts::default());
+        let remote = make_erl_pid_remote("gone@host");
+        let monitor_ref = make_erl_ref_sched(101);
+
+        // Pre-populate monitors_in with one entry so we can detect any mutation.
+        sched
+            .process_table_mut()
+            .get_mut(&local)
+            .unwrap()
+            .monitors_in
+            .insert(monitor_ref.clone(), remote.clone());
+
+        // Snapshot pre-state: signal queue presence + monitors_in entry.
+        let pre_has_signals = sched
+            .process_table()
+            .get(&local)
+            .unwrap()
+            .has_pending_signals();
+        let pre_monitor_count = sched.process_table().get(&local).unwrap().monitors_in.len();
+
         // Drain any init-time wakeups before the test events.
         sched.process_table_mut().take_pending_wakeups();
 
-        // Must not panic.
+        // Apply NodeUp + NodeDown with realistic non-empty payloads -- the
+        // exact shapes a future chunk-3 fan-out would consume.
         sched.apply_dist_events(vec![
             DistEvent::NodeUp {
                 node: "other@host".to_string(),
@@ -4281,14 +4315,40 @@ mod tests {
             DistEvent::NodeDown {
                 node: "gone@host".to_string(),
                 cause: DistInboxNodeDownCause::ConnectionClosed,
-                link_pairs: vec![],
-                local_monitors: vec![],
+                link_pairs: vec![(DreamPid::new(local.clone()), DreamPid::new(remote.clone()))],
+                local_monitors: vec![(
+                    DreamPid::new(local.clone()),
+                    DreamRef::new(monitor_ref.clone()),
+                    DreamPid::new(remote.clone()),
+                )],
             },
         ]);
 
+        // No wakeups recorded -- the arm did not touch pending_wakeups.
         assert!(
             sched.process_table_mut().take_pending_wakeups().is_empty(),
-            "NodeUp/NodeDown must not record wakeups"
+            "NodeUp/NodeDown must not record wakeups even with populated payloads"
+        );
+
+        let proc = sched.process_table().get(&local).unwrap();
+
+        // Signal queue unchanged: if no signals were queued before, none after.
+        assert_eq!(
+            proc.has_pending_signals(),
+            pre_has_signals,
+            "NodeUp/NodeDown must not push any signal onto the link-holder's queue"
+        );
+
+        // monitors_in unchanged: same count, same entry still present.
+        assert_eq!(
+            proc.monitors_in.len(),
+            pre_monitor_count,
+            "NodeUp/NodeDown must not mutate monitors_in"
+        );
+        assert_eq!(
+            proc.monitors_in.get(&monitor_ref),
+            Some(&remote),
+            "pre-existing monitors_in entry must survive untouched"
         );
     }
 }
