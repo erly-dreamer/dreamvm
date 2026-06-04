@@ -448,6 +448,22 @@
 //!                              `process_info_oracle.toml` under
 //!                              `crates/erly-process-info/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd`. See ADR 0008.
+//!   gen-cluster-mutate-oracle  Regenerate the erly-cluster-mutate inline verb reply-
+//!                              parser oracle by driving
+//!                              `oracles/cluster-mutate/probe.erl`: starts one real
+//!                              OTP peer node, compiles and loads oracle_target (looper
+//!                              module) and oracle_app (minimal OTP application), applies
+//!                              setup ops per scenario (spawn_looper, trap_exit_false,
+//!                              start/stop oracle_app, suspend, register/unregister), and
+//!                              captures raw rpc:call replies as `term_to_binary` hex.
+//!                              15 scenarios covering all inline decoder branches (exit/2
+//!                              alive/normal, process_flag trap_exit bool/priority atom,
+//!                              suspend_process, resume_process, register ok/badarg,
+//!                              unregister ok/badarg, application start ok/already_started,
+//!                              application stop ok/not_started). Runs under the mise-pinned
+//!                              OTP. Writes `cluster_mutate_oracle.toml` under
+//!                              `crates/erly-cluster-mutate/tests/fixtures/`. Requires
+//!                              `mise` and a reachable `epmd`. See ADR 0008.
 //!   gen-supervisor-oracle      Regenerate the erly-supervisor BIF-decoder oracle by
 //!                              driving `oracles/supervisor/probe.erl`: starts one real
 //!                              OTP peer node, compiles and loads an inline supervisor
@@ -649,6 +665,7 @@ fn main() {
         Some("gen-pg-oracle") => exit_on_err(oracle::gen_pg_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
         Some("gen-supervisor-oracle") => exit_on_err(oracle::gen_supervisor_oracle()),
+        Some("gen-cluster-mutate-oracle") => exit_on_err(oracle::gen_cluster_mutate_oracle()),
         Some("gen-global-oracle") => exit_on_err(oracle::gen_global_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
         Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
@@ -710,6 +727,7 @@ fn usage() {
          gen-process-info-oracle, \
          gen-pg-oracle, \
          gen-pg-host-oracle, \
+         gen-cluster-mutate-oracle, \
          gen-supervisor-oracle, \
          gen-global-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \

@@ -1,0 +1,136 @@
+# inputs.toml -- curated oracle scenarios for erly-cluster-mutate inline verb
+# reply parsers (exit, process_flag, suspend_process, resume_process,
+# register, unregister, application:start, application:stop).
+#
+# The probe spawns long-lived looper processes on the peer (always registered
+# under cm_oracle_looper) and a minimal oracle_app application for the
+# application scenarios. All operations on the looper go through its registered
+# name so the probe never passes a remote pid from the control node to the peer.
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   bif          -- see probe.erl invoke_bif/2 for the full list
+#   setup        -- ';'-separated setup ops applied before the BIF call:
+#                   spawn_named        -- spawn oracle_target:loop/0 and register
+#                                        it as cm_oracle_looper on the peer
+#                   kill_cm_looper     -- kill cm_oracle_looper (wait 20ms)
+#                   unregister_safe    -- unregister cm_oracle_looper (catch error)
+#                   suspend_cm_looper  -- suspend_process(whereis(cm_oracle_looper))
+#                   start_oracle_app   -- application:start(oracle_app) on peer
+#                   stop_oracle_app    -- application:stop(oracle_app) (ignore error)
+#                   (empty string means no setup)
+#   call_arg     -- unused for all scenarios; "-" by convention
+
+# ---------------------------------------------------------------------------
+# erlang:exit/2 -- reply is always `true` on success
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "exit/2 alive pid kill returns true"
+bif         = "exit_alive"
+setup       = "spawn_named"
+call_arg    = "-"
+
+[[input]]
+description = "exit/2 normal reason on alive pid returns true"
+bif         = "exit_normal"
+setup       = "spawn_named"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# erlang:process_flag/2 -- reply is the PREVIOUS flag value
+# ---------------------------------------------------------------------------
+
+# Boolean branch: trap_exit returns the previous bool (false -> true).
+# rex worker starts with trap_exit = false (OTP default).
+[[input]]
+description = "process_flag trap_exit false-to-true returns false"
+bif         = "process_flag_trap_exit_to_true"
+setup       = ""
+call_arg    = "-"
+
+# Boolean branch: now set trap_exit false (old value was true from previous call).
+[[input]]
+description = "process_flag trap_exit true-to-false returns true"
+bif         = "process_flag_trap_exit_to_false"
+setup       = ""
+call_arg    = "-"
+
+# Atom branch: priority returns the old atom value (normal by default).
+[[input]]
+description = "process_flag priority normal-to-high returns atom normal"
+bif         = "process_flag_priority_to_high"
+setup       = ""
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# erlang:suspend_process/1 and erlang:resume_process/1
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "suspend_process alive looper returns true"
+bif         = "suspend_alive"
+setup       = "spawn_named"
+call_arg    = "-"
+
+[[input]]
+description = "resume_process suspended looper returns true"
+bif         = "resume_alive"
+setup       = "spawn_named"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# erlang:register/2 and erlang:unregister/1
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "register/2 ok returns true"
+bif         = "register_ok"
+setup       = "unregister_safe"
+call_arg    = "-"
+
+[[input]]
+description = "register/2 already registered returns badrpc badarg"
+bif         = "register_badarg"
+setup       = ""
+call_arg    = "-"
+
+[[input]]
+description = "unregister/1 ok returns true"
+bif         = "unregister_ok"
+setup       = "spawn_named"
+call_arg    = "-"
+
+[[input]]
+description = "unregister/1 name absent returns badrpc badarg"
+bif         = "unregister_badarg"
+setup       = "unregister_safe"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# application:start/1 and application:stop/1
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "application start/1 ok"
+bif         = "app_start_ok"
+setup       = "stop_oracle_app"
+call_arg    = "-"
+
+[[input]]
+description = "application start/1 already_started"
+bif         = "app_already_started"
+setup       = "start_oracle_app"
+call_arg    = "-"
+
+[[input]]
+description = "application stop/1 ok"
+bif         = "app_stop_ok"
+setup       = "start_oracle_app"
+call_arg    = "-"
+
+[[input]]
+description = "application stop/1 not_started"
+bif         = "app_stop_not_started"
+setup       = "stop_oracle_app"
+call_arg    = "-"

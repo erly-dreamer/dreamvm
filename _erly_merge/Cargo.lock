@@ -785,6 +785,8 @@ dependencies = [
  "erly-rpc",
  "erly-supervisor",
  "erly-symbols",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]

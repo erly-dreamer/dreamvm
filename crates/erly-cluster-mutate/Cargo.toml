@@ -30,3 +30,5 @@ erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-otp-harness = { path = "../erly-otp-harness", features = ["mock"] }
 erly-cluster = { path = "../erly-cluster" }
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }

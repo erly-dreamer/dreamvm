@@ -1,0 +1,124 @@
+# cluster_mutate_oracle.toml -- committed differential oracle for
+# erly-cluster-mutate's inline verb reply parsers (exit, process_flag,
+# suspend_process, resume_process, register, unregister,
+# application:start, application:stop).
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-cluster-mutate-oracle
+#
+# OTP (mise-pinned canonical): 29.0.1
+# Probe:   crates/xtask/oracles/cluster-mutate/probe.erl
+# Inputs:  crates/xtask/oracles/cluster-mutate/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description  -- scenario label
+#   bif          -- BIF called
+#   setup        -- setup ops applied before the call
+#   call_arg     -- BIF arg ('-' when unused)
+#   reply_hex    -- term_to_binary hex of the raw rpc:call reply
+
+[[entry]]
+description = "exit/2 alive pid kill returns true"
+bif = "exit_alive"
+setup = "spawn_named"
+call_arg = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "exit/2 normal reason on alive pid returns true"
+bif = "exit_normal"
+setup = "spawn_named"
+call_arg = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "process_flag trap_exit false-to-true returns false"
+bif = "process_flag_trap_exit_to_true"
+setup = ""
+call_arg = "-"
+reply_hex = "83770566616c7365"
+
+[[entry]]
+description = "process_flag trap_exit true-to-false returns true"
+bif = "process_flag_trap_exit_to_false"
+setup = ""
+call_arg = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "process_flag priority normal-to-high returns atom normal"
+bif = "process_flag_priority_to_high"
+setup = ""
+call_arg = "-"
+reply_hex = "8377066e6f726d616c"
+
+[[entry]]
+description = "suspend_process alive looper returns true"
+bif = "suspend_alive"
+setup = "spawn_named"
+call_arg = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "resume_process suspended looper returns true"
+bif = "resume_alive"
+setup = "spawn_named"
+call_arg = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "register/2 ok returns true"
+bif = "register_ok"
+setup = "unregister_safe"
+call_arg = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "register/2 already registered returns badrpc badarg"
+bif = "register_badarg"
+setup = ""
+call_arg = "-"
+reply_hex = "83680277066261647270636802770445584954680277066261646172676c000000026804770665726c616e67770872656769737465726c000000027710636d5f6f7261636c655f6c6f6f706572587718636d5f6f7261636c655f70656572403132372e302e302e310000006b000000006a21ed906a6c000000016802770a6572726f725f696e666f74000000027705636175736577046e6f6e6577066d6f64756c65770f65726c5f657274735f6572726f72736a6804770d6f7261636c655f746172676574770e72656769737465725f667265736861016c000000026802770466696c656b00116f7261636c655f7461726765742e65726c680277046c696e6561366a6a"
+
+[[entry]]
+description = "unregister/1 ok returns true"
+bif = "unregister_ok"
+setup = "spawn_named"
+call_arg = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "unregister/1 name absent returns badrpc badarg"
+bif = "unregister_badarg"
+setup = "unregister_safe"
+call_arg = "-"
+reply_hex = "83680277066261647270636802770445584954680277066261646172676c000000016804770665726c616e67770a756e72656769737465726c000000017710636d5f6f7261636c655f6c6f6f7065726a6c000000016802770a6572726f725f696e666f740000000177066d6f64756c65770f65726c5f657274735f6572726f72736a6a"
+
+[[entry]]
+description = "application start/1 ok"
+bif = "app_start_ok"
+setup = "stop_oracle_app"
+call_arg = "-"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "application start/1 already_started"
+bif = "app_already_started"
+setup = "start_oracle_app"
+call_arg = "-"
+reply_hex = "83680277056572726f726802770f616c72656164795f73746172746564770a6f7261636c655f617070"
+
+[[entry]]
+description = "application stop/1 ok"
+bif = "app_stop_ok"
+setup = "start_oracle_app"
+call_arg = "-"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "application stop/1 not_started"
+bif = "app_stop_not_started"
+setup = "stop_oracle_app"
+call_arg = "-"
+reply_hex = "83680277056572726f726802770b6e6f745f73746172746564770a6f7261636c655f617070"
