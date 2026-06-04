@@ -361,12 +361,18 @@ pub struct Process {
     /// Monitors this process has placed on other processes.
     ///
     /// Key: the `ErlRef` issued when the monitor was created.
-    /// Value: the monitored process's canonical PID.
+    /// Value: the monitored process's canonical PID.  May be a local pid or
+    /// a remote pid -- remote refs are recorded here so `erlang:demonitor`
+    /// can look up the target and queue a `DOP_DEMONITOR_P` for the daemon
+    /// to emit.  Without that record, demonitor on a remote ref would
+    /// silently return "monitor already cancelled" and leave the
+    /// connection's `local_monitors` entry dangling.
     ///
-    /// Populated by `monitor`, drained by `demonitor` and by `exit_process`
-    /// (each monitor-out is removed when this process exits, without delivering
-    /// DOWN -- the monitored process gets demonitor notification instead;
-    /// v0.2 skips the notification since we have no process table lookup yet).
+    /// Populated by `monitor` (local) and by the `bif_monitor_2` remote-pid
+    /// arm.  Drained by `demonitor` and by `exit_process` (the e4fa562
+    /// fix walks this map to clean `monitors_in` entries on local targets;
+    /// remote targets are handled by the dist-side
+    /// `DistLocalMonitorTable::drain_by_watcher`).
     pub monitors_out: HashMap<ErlRef, ErlPid>,
 
     /// Monitors other processes have placed on this process.
