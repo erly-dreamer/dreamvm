@@ -168,6 +168,37 @@ template-propagated classes surface; prune ones that stop recurring.
    `plan.md` / `backlog.md` / scope-doc split hold over time; without it the
    queue just grows in a different file.
 
+9. **Open-questions mechanism-claim drift.** Many scope-doc *Open
+   questions* explain a problem by naming a *mechanism* (e.g. "blocks
+   on `-noshell` boot because user_drv has no shell"). Months later,
+   the same problem investigated under realotp turns out to have a
+   different mechanism (the real eprof / fprof hang was group-leader
+   inheritance from the rpc:call worker, not `-noshell` -- the dead-
+   pid GL footgun documented in `upstream-footguns.md`). The text
+   in the Open Q is then doubly stale: it diagnoses the wrong cause,
+   AND -- because the mitigation followed the wrong diagnosis -- the
+   real fix shipped under a different framing. Sweep: for each Open Q
+   that names a *mechanism* (vs an open *design* question), confirm
+   the cited mechanism is the one that actually fires. If the real
+   mechanism is now elsewhere (footguns doc, an ADR), rewrite the
+   Open Q to point at the right diagnosis. Tell: an Open Q that has
+   sat unresolved for multiple audits while siblings hit the *same
+   observable problem* is the strong signal that the diagnosis is the
+   wrong one. The 2026-06 sweep's `erly-eprof-blocking` Open Q5
+   rewrite (`-noshell` -> GL inheritance) is the worked example.
+
+10. **`Status: anticipated` + empty `src/` = correctly anticipated,
+    not a flip candidate.** Methodology note for axis 1: when sweeping
+    `Status: anticipated` crates for readiness-flip candidates, check
+    `src/` first. A crate at `anticipated` with 0 `src/` (or just
+    `lib.rs`-as-manifest) is genuinely anticipated and must NOT be
+    flipped; the readiness pass should leave it alone. The 2026-06
+    tokio readiness sweep originally false-positive flagged
+    `erly-app-control` (0 `src/`, DREAM as named future consumer) as
+    needing a flip. Only `Status: anticipated` + non-stub `src/` is
+    the actual flip target. The future CI-gate enhancement (mentioned
+    in `backlog.md`) will mechanise this check.
+
 ## Routing findings
 
 Findings go through the same routing as `loop.md` step 6: bugs /
