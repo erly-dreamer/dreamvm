@@ -316,6 +316,13 @@ behaviour; substrate-generic state-machine coverage lives in
   `with_node_dynamic` time; `which_children` reports `id = undefined`.
 - `simple_one_for_one_terminate_child_by_id_rejected` -- `terminate_child`
   by id on `SimpleOneForOne` returns `SimpleOneForOneTerminateByPid`.
+- `killed_during_one_for_all_group_restart_drains_cleanly` -- a
+  `MailboxEvent::Killed` arriving while a `OneForAll` group restart is
+  in progress drains cleanly; returns
+  `Err(SupervisorTerminated { reason })` after completing the in-flight
+  drain. This is a distinct scenario from
+  `killed_event_intercepted_not_routed_as_exit` (which tests the simple
+  case with no in-flight restart).
 
 ---
 

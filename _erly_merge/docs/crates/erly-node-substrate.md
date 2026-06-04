@@ -456,6 +456,12 @@ implementors and the de-risking spike (ADR 0034):
   shape (the synchronous signatures, the `Send + Sync` reply-handle bound)
   so a future edit that sneaks a `recv` / `async fn` onto the trait fails
   the doc-test, not just review.
+- **Inline `decode_gen_call_tag` tests** (`src/value_types.rs`, 5 tests):
+  `GenCallTag` bare mref and alias cons-cell encoding shapes;
+  non-matching atom, wrong-arity tuple, and improper-list rejection.
+  These are the load-bearing coverage for the two distinct OTP encoding
+  shapes that `GenCallEnvelope::try_from_term` (and every substrate host
+  handling `$gen_call`) relies on.
 - No ADR-0008 differential oracle: this crate has no wire or format
   surface to differentially test. The wire fidelity lives in the Node
   crates and the codec crates beneath them.

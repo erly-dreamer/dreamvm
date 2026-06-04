@@ -119,7 +119,7 @@ v0.1 ships:
   collapse).
 - Result-envelope construction for `return` and `error`/`erpc_panic` shapes
   matching the blocking sibling's wire shape.
-- 8 unit tests in `tests/dispatch.rs` over `StubSubstrate` (no
+- 9 unit tests in `tests/dispatch.rs` over `StubSubstrate` (no
   concrete-Node dependency; tokio tests use `#[tokio::test]`).
 - `tests/realotp.rs`: live differential -- a real OTP-issued `erpc:call/4`
   round-trips through the substrate-generic host via a tokio `Node` and the
@@ -145,7 +145,7 @@ the exemplar table.
 Interim pinning (cross-substrate state-machine tests per ADR 0036 criterion
 3a/3c):
 
-- `tests/dispatch.rs` -- 8 unit tests over the foreign `StubSubstrate`
+- `tests/dispatch.rs` -- 9 unit tests over the foreign `StubSubstrate`
   (no concrete-Node dependency; uses `#[tokio::test]`).
 - `tests/realotp.rs` -- live OTP differential; self-skips without a BEAM
   toolchain (OtpFixture discipline, never `#[ignore]`).
@@ -211,7 +211,7 @@ client) without bouncing off a dispatch thread.
 
 ## Test coverage
 
-`tests/dispatch.rs` -- 8 unit tests, driving the generic `handle_event`
+`tests/dispatch.rs` -- 9 unit tests, driving the generic `handle_event`
 and related methods over the foreign `StubSubstrate`:
 
 - `non_erpc_mfa_is_refused`: handler rejects non-erpc MFAs.
@@ -235,3 +235,20 @@ tokio node and receiving the async handler result. The drive loop uses
 `handle_node_events` / `drain_results` on it, exercising the full
 `NodeSubstrate`-generic path against live OTP. Self-skips without a BEAM
 toolchain (OtpFixture discipline, never `#[ignore]`).
+
+**Inline term-builder and decoder tests** (`src/host.rs`, 8 tests):
+cover `build_error_term`, `build_panic_term`, and `decode_erpc_call`
+directly, distinct from the end-to-end coverage in `tests/dispatch.rs`:
+
+- `build_error_term_has_one_frame_stack_with_called_mfa`: error-reply
+  term carries a one-frame stack with the called MFA.
+- `build_panic_term_has_one_frame_stack_with_called_mfa`: panic-reply
+  term carries a one-frame stack with the called MFA.
+- `build_error_term_frame_carries_args`: the frame in the error-reply
+  term carries the original argument list.
+- `non_erpc_mfa_refuses_with_system_limit`: non-erpc MFA returns
+  `RefusedReason::WrongMfa`.
+- `valid_erpc_request_decodes_ok`: well-formed request round-trips.
+- `arg_list_wrong_length_refuses_with_argument_list_decode_failure`.
+- `non_list_args_refuses_with_argument_list_decode_failure`.
+- `non_ref_first_element_refuses_with_argument_list_decode_failure`.

@@ -501,25 +501,33 @@ model.
 
 ## Test strategy
 
-- **Unit tests.** Per-state-transition tests covering every
-  documented outcome variant. Hand-constructed snapshots
-  with one or two modules; assert the (snapshot, outcome)
-  pair after each operation.
-- **Property tests.** A `proptest` generator over snapshot
-  shapes (modules with various current/old/holder
-  configurations) and operation sequences. Properties:
+- **Per-outcome unit tests** (`tests/unit.rs`, 51 tests): each test
+  asserts a hand-constructed `(snapshot, outcome)` pair after one
+  operation, covering every documented outcome variant.
+- **Structural invariant proptests** (`tests/proptest.rs`, 2 cases):
+  generative tests over arbitrary `Snapshot` shapes and operation
+  sequences. Properties:
   - Two-version invariant after every operation.
   - Holders-without-old invariant after every operation.
   - `validate()` clean after every operation.
   - Auto-purge `killed` set equals the previous
     `holders_of_old` set when load forces auto-purge.
-- **No oracle.** Per ADR 0010 (view-crate inheritance
-  criterion), this is a *logic* crate, not a format /
-  protocol decoder. There is no canonical OTP
-  implementation to differential against -- OTP's
-  `code_server.erl` runs a live process; reading its source
-  for the rules is what this crate already does. Property
-  tests + per-rule unit tests are the discipline.
+- **OTP post-condition fidelity proptests** (`tests/otp_fidelity.rs`,
+  9 cases): post-conditions from `beam_bif_load.c` and
+  `code_server.erl` encoded as checkable proptest invariants (the
+  `not_purged` guard at line 446 of `code_server.erl`, the
+  `beam_make_current_old` skip at lines 2468-2475, the
+  `erts_finish_loading` write-curr-only at line 307, the
+  `do_finish_loading` atomic-load pass). Explicitly separated from
+  `tests/proptest.rs` because their failure mode is "OTP semantics
+  wrong," not "snapshot shape invalid."
+- **Inline error tests** (`src/error.rs`, 1 test): `Display` format
+  for one error variant.
+- **No oracle.** This crate models the code-server state machine from
+  first principles; there is no format or protocol byte surface to
+  differential test against, and `code_server.erl` is a live process
+  whose rules this crate encodes from source reading rather than from
+  captured bytes. ADR 0008 does not apply.
 - **No fuzz target.** Input space is bounded by the
   `Snapshot` constructor's invariants; the property tests
   exercise the state space adequately.

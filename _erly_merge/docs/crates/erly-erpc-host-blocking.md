@@ -299,6 +299,22 @@ the substrate-generic host, and the OTP caller observes the handler's return
 value via the spawned pid's `'DOWN'` reason. Self-skips without a BEAM
 toolchain (OtpFixture discipline, never `#[ignore]`).
 
+**Inline decoder tests** (`src/host.rs`, 5 tests): exercise
+`decode_erpc_call` -- the private decoder that validates the
+`[Ref, M, F, ArgList]` argument structure of an incoming
+`SPAWN_REQUEST` -- directly, distinct from the dispatch-level coverage
+in `tests/dispatch.rs`:
+
+- `non_erpc_mfa_refuses_with_system_limit`: a non-erpc MFA returns
+  `RefusedReason::WrongMfa`.
+- `valid_erpc_request_decodes_ok`: a well-formed request round-trips.
+- `arg_list_wrong_length_refuses_with_argument_list_decode_failure`:
+  wrong arg-list length is rejected.
+- `non_list_args_refuses_with_argument_list_decode_failure`: non-list
+  args are rejected.
+- `non_ref_first_element_refuses_with_argument_list_decode_failure`:
+  first element not a ref is rejected.
+
 ### End-to-end round-trip against real OTP
 
 The host delivers the erpc result by calling `Node::exit(pid, exit_term)` on

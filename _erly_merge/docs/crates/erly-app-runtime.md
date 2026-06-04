@@ -407,6 +407,15 @@ adversarial-input expectations.
   versions via binary encoding), `parse_get_all_env_reply`
   (Vec<(Atom, Term)> proplist), `parse_get_application_reply`
   (Some(Atom) and None / undefined paths).
+- **Inline decoder tests** (`src/decoding.rs`, 13 tests): per-`parse_*_reply`
+  function unit cases, including the `None`-from-`undefined` return path
+  and the `Option<Option<T>>` shape for `mod_callback` / `start_phases`.
+  These are the most specific coverage for boundary cases that the oracle
+  fixtures exercise only end-to-end.
+- **Inline error tests** (`src/error.rs`, 7 tests): per-`AppRuntimeError`
+  variant construction and `Display` / `From` impl coverage.
+- **Inline type tests** (`src/types.rs`, 4 tests): `ApplicationKey` variant
+  accessor correctness; `AppKeys` field-presence round-trips.
 - **Live-driven invariants** (in `erly-app-runtime-blocking::
   tests::lifecycle` / `reply_unwrapping`): mock-adapter tests
   cover lifecycle invariants (reentrant in sequence, no extra
