@@ -545,11 +545,11 @@
 //!                              source files (pub fn / pub struct / pub enum, or
 //!                              more than 20 substantive lines). A crate with no
 //!                              src/ directory at all is a genuine stub and passes.
-//!                              NOT wired into the default preflight because known
-//!                              instances are queued for DoD walks; included in
-//!                              preflight-matrix as a periodic sweep. Wire into
-//!                              default preflight once flagged crates have been
-//!                              walked and flipped.
+//!                              Wired into the default preflight (2026-06: the
+//!                              6 flagged crates from the anticipated-stub
+//!                              survey were walked through ADR-0005 and
+//!                              flipped to ready (v0.1); only `erly-app-control`
+//!                              remains as a genuine stub).
 //!   check-fixtures-compile     Compile every hand-rolled source fixture under
 //!                              `crates/*/tests/fixtures/` against the mise.toml-pinned
 //!                              toolchain. Catches drift where a fixture is syntactically
