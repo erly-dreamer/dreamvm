@@ -1498,6 +1498,15 @@ fn bif_monitor_2(
                 // DOP_MONITOR_P_EXIT or nodedown can resolve the ref back
                 // to this watcher and deliver the DOWN.
                 //
+                // ALSO record the ref in the caller's `monitors_out`. The
+                // ProcessTable-side record is what `erlang:demonitor/{1,2}`
+                // looks up to find the target pid; without it, the BIF
+                // would treat a remote-ref demonitor as a no-op (ref not
+                // found, monitor already cancelled). The local record is
+                // independent of the connection-side `local_monitors`
+                // (which the dist substrate maintains for inbound
+                // DOP_MONITOR_P_EXIT routing).
+                //
                 // OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_
                 // monitor` (`{DOP_MONITOR_P, Local pid, Remote pid, Ref}`).
                 let target_node = target_erl.node().as_str().to_string();
@@ -1509,6 +1518,11 @@ fn bif_monitor_2(
                         target: target_erl.clone(),
                         ref_: mref.clone(),
                     });
+                if let Some(caller_proc) = table.get_mut(&caller_erl) {
+                    caller_proc
+                        .monitors_out
+                        .insert(mref.clone(), target_erl.clone());
+                }
             } else if !table.is_alive(&target_erl)
                 || table
                     .monitor(&caller_erl, &target_erl, mref.clone())
@@ -1741,6 +1755,24 @@ fn demonitor_impl(
         .and_then(|p| p.monitors_out.get(&erl_ref).cloned());
 
     let was_active = if let Some(tgt) = target_erl {
+        // Remote-pid target: queue a `DOP_DEMONITOR_P` for the daemon to
+        // emit (and to remove the local-origin entry from the
+        // connection's `local_monitors` table). The local-side
+        // bookkeeping below still runs: `monitors_out[ref]` is removed
+        // from the caller via `table.demonitor`'s dead-target arm
+        // (b4a05ea closed that path); `flush` scrubs any
+        // already-delivered DOWN.
+        if tgt.node() != table.local_node() {
+            let target_node = tgt.node().as_str().to_string();
+            table
+                .pending_dist_demonitors
+                .push(dreamvm_process::PendingDistDemonitor {
+                    target_node,
+                    watcher: caller_erl.clone(),
+                    target: tgt.clone(),
+                    ref_: erl_ref.clone(),
+                });
+        }
         table.demonitor(&caller_erl, &tgt, &mref, flush)
     } else {
         // Ref not found: monitor was already cancelled.

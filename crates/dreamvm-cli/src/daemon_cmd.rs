@@ -984,6 +984,7 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         //     on the next peer poll.
         flush_pending_dist_sends(node, scheduler).await;
         flush_pending_dist_monitors(node, scheduler).await;
+        flush_pending_dist_demonitors(node, scheduler).await;
 
         // 3b. Deliver `{nodeup, Node}` to monitor_nodes subscribers for
         //     any peer that joined since the last drain. Required by
@@ -1256,6 +1257,31 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
                 .process_table_mut()
                 .deliver_external(&entry.watcher, down);
         }
+    }
+}
+
+/// Drain `pending_dist_demonitors` and route each via
+/// `DreamNode::send_demonitor_p` (which emits the wire DOP_DEMONITOR_P
+/// AND removes the local-origin entry from the connection's
+/// `local_monitors` table). If the peer is no longer connected the
+/// dist substrate has already cleaned up via the nodedown synthesis
+/// path (`nodedown_fanout`'s walk over `local_monitors`); the
+/// `Ok(false)` from `send_demonitor_p` is silently absorbed since
+/// there is no peer to inform.
+async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_demonitors();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        let _ = node
+            .send_demonitor_p(
+                &entry.target_node,
+                &entry.watcher,
+                &entry.target,
+                &entry.ref_,
+            )
+            .await;
     }
 }
 

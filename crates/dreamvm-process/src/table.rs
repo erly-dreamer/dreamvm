@@ -212,6 +212,28 @@ pub struct PendingDistSend {
     pub msg: Term,
 }
 
+/// One pending outbound `DOP_DEMONITOR_P` to a remote peer.
+///
+/// Produced by `erlang:demonitor/1,2` when the monitor's target pid lives
+/// on a remote node. The BIF only sees `&mut ProcessTable`, so it parks
+/// the demonitor intent here; the daemon drains the queue and calls
+/// `DreamNode::send_demonitor_p(target_node, &watcher, &target, ref_)`
+/// which both emits the wire frame and removes the local-origin entry
+/// from the connection's `local_monitors` table.
+///
+/// Mirrors the `PendingDistMonitor` queue that the setup half uses.
+#[derive(Debug, Clone)]
+pub struct PendingDistDemonitor {
+    /// The remote node's name. Resolved at drain time against the peer pool.
+    pub target_node: String,
+    /// The local watcher pid (the demonitor caller).
+    pub watcher: ErlPid,
+    /// The remote target pid being demonitored.
+    pub target: ErlPid,
+    /// The monitor reference being cancelled.
+    pub ref_: ErlRef,
+}
+
 /// One pending outbound `DOP_MONITOR_P` to a remote pid.
 ///
 /// Produced by `erlang:monitor/2,3` when the target pid lives on a remote
@@ -312,6 +334,11 @@ pub struct ProcessTable {
     /// with reason `noconnection` to the watcher.
     pub pending_dist_monitors: Vec<PendingDistMonitor>,
 
+    /// Pending outbound `DOP_DEMONITOR_P` requests accumulated by
+    /// `erlang:demonitor/{1,2}` when the monitor's target is a remote
+    /// pid. Mirrors `pending_dist_monitors`.
+    pub pending_dist_demonitors: Vec<PendingDistDemonitor>,
+
     /// Process alias table.
     ///
     /// Maps an alias `ErlRef` to the owning `ErlPid`. Aliases are created by
@@ -390,6 +417,7 @@ impl ProcessTable {
             pending_wakeups: Vec::new(),
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
+            pending_dist_demonitors: Vec::new(),
             alias_table: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
@@ -407,6 +435,7 @@ impl ProcessTable {
             pending_wakeups: Vec::new(),
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
+            pending_dist_demonitors: Vec::new(),
             alias_table: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
@@ -456,6 +485,15 @@ impl ProcessTable {
     /// `local_monitors` table for later DOWN delivery.
     pub fn take_pending_dist_monitors(&mut self) -> Vec<PendingDistMonitor> {
         std::mem::take(&mut self.pending_dist_monitors)
+    }
+
+    /// Drain accumulated `PendingDistDemonitor` entries. Daemon-side
+    /// counterpart to `take_pending_dist_monitors`: each entry is routed
+    /// through `DreamNode::send_demonitor_p` to emit `DOP_DEMONITOR_P`
+    /// and remove the local-origin entry from the connection's
+    /// `local_monitors` table.
+    pub fn take_pending_dist_demonitors(&mut self) -> Vec<PendingDistDemonitor> {
+        std::mem::take(&mut self.pending_dist_demonitors)
     }
 
     /// The atom name a pid is registered under, if any.
