@@ -427,6 +427,17 @@ parsing their own appups.
   through ETF round-trip is `erly-etf`'s problem; we just
   verify our slice is faithful for the shapes appups commonly
   carry -- atoms, integers, lists, tuples, binaries).
+- **Oracle posture (ADR 0008 + ADR 0010 inherit).** Nothing in
+  this crate is wire-format; inputs come from `erly_etf::Term`
+  (oracle-backed). Core logic is walking the term shape and
+  materialising defaults. Per ADR 0010's "inherits" criterion,
+  the real-fixture corpus + round-trip property tests substitute
+  for a standalone oracle TOML; the OTP-side correctness check
+  comes via `gen-appup-fixtures` running `file:consult/1` on
+  each input. The seven-arity `update` dispatch (the
+  bias-risk-adjacent step) is pinned by dedicated unit tests
+  for each arity-to-default mapping. `erly-appup` is an
+  explicit exemplar in the ADR 0010 decision record.
 - **No fuzz target.** Input space is bounded by `erly-etf`'s
   `Term`, which already has fuzz coverage at its layer. Adding
   one here would re-test the same surface.

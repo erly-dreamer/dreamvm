@@ -340,6 +340,14 @@ caveat applies.
   `from_term(to_term(instr)) == Ok(original)` for the relup
   context (3-tuple-per-entry, no regex versions). Re-use
   erly-appup's per-variant generator helpers.
+- **Oracle posture (ADR 0008 + ADR 0010 inherit).** Nothing in
+  this crate is wire-format; inputs come from `erly_etf::Term`
+  (oracle-backed) and `erly-erl-term` (oracle-backed). Core
+  logic is structural selection over already-validated inputs.
+  Per ADR 0010's "inherits" criterion, the real-fixture corpus
+  + round-trip property tests substitute for a standalone oracle
+  TOML; the OTP-side correctness check comes via
+  `gen-relup-fixtures` running `file:consult/1` on each input.
 - **No fuzz target.** Input space bounded by `erly-etf`.
 
 ## Runtime stance
