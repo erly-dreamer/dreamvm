@@ -76,6 +76,27 @@ sequenced later in the wave plan.
 
 ## Last completed
 
+**Axis-4 ADR-citation proactive sweep (2026-06).**
+
+Workspace-wide sweep after axis-4 audit batches 1-11 reached
+saturation (149/149 crates). Four recurring patterns eliminated
+in one pass across all remaining scope docs (1 commit, 12 files):
+
+- **Pattern 1 (1 instance):** "view crate per ADR 0016" mislabel
+  -- ADR 0016 is adapter-crate carve-out; ADR 0010 is view-crate
+  criterion. Fixed in erly-eprof-tokio.
+- **Pattern 2 (1 instance):** Wrong ADR number -- "ADR 0010
+  adapter-crate oracle carve-out" in erly-pg-host-core; corrected
+  to ADR 0016.
+- **Pattern 3 (11 instances):** Bare "Per ADR 0016" citations
+  expanded to include "(adapter-crate oracle carve-out)" label
+  across erly-tracer-client, erly-trace-blocking, erly-pg-blocking,
+  erly-app-runtime-{blocking,tokio}, erly-instrument-{blocking,tokio},
+  erly-process-info-{blocking,tokio}, erly-supervisor-blocking.
+- **Pattern 4 (1 instance):** "view over" prose adjacent to ADR
+  0016 in erly-process-info-tokio oracle-posture block; clarified
+  to "adapter wrapper over" to avoid ADR 0010 ambiguity.
+
 **Axis-4 batch 10 fix wave (2026-06).**
 
 - **BLOCKER closed (erly-sys):** Reframed oracle absence from incorrect
