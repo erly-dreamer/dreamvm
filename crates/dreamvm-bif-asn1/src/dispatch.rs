@@ -18,8 +18,8 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
-use crate::ber::{decode_ber_tlv, encode_ber_tlv};
-use crate::per::encode_per_complete;
+use crate::ber::{decode_ber_tlv_shim, encode_ber_tlv_shim};
+use crate::per::encode_per_complete_shim;
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -28,25 +28,6 @@ use crate::per::encode_per_complete;
 /// BIF function pointer type (matches the shape used in `dreamvm-bif-erlang`
 /// and `dreamvm-bif-lists`).
 pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
-
-// ---------------------------------------------------------------------------
-// Shims (extract args, call inner)
-// ---------------------------------------------------------------------------
-
-fn shim_encode_per_complete(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    encode_per_complete(args[0].clone())
-}
-
-fn shim_decode_ber_tlv(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    decode_ber_tlv(args[0].clone())
-}
-
-fn shim_encode_ber_tlv(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    encode_ber_tlv(args[0].clone())
-}
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -81,21 +62,21 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "encode_per_complete",
         arity: 1,
         cost: 10,
-        func: shim_encode_per_complete,
+        func: encode_per_complete_shim,
     },
     BifEntry {
         module: "asn1rt_nif",
         function: "decode_ber_tlv",
         arity: 1,
         cost: 10,
-        func: shim_decode_ber_tlv,
+        func: decode_ber_tlv_shim,
     },
     BifEntry {
         module: "asn1rt_nif",
         function: "encode_ber_tlv",
         arity: 1,
         cost: 10,
-        func: shim_encode_ber_tlv,
+        func: encode_ber_tlv_shim,
     },
 ];
 

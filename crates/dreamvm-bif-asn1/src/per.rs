@@ -81,6 +81,12 @@ const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
 /// observable behaviour is a normal `{error, Code}` return -- verified against
 /// OTP 28.3: `asn1rt_nif:encode_per_complete(<<99>>)` returns `{error, 49}`
 /// as a value, not an exit.
+#[dreamvm_bif_macro::bif(
+    module = "asn1rt_nif",
+    name = "encode_per_complete",
+    arity = 1,
+    cost = 10
+)]
 pub fn encode_per_complete(input_term: Term) -> Result<Term, Exception> {
     // OTP: enif_inspect_iolist_as_binary -- accepts binaries and iolists.
     // Line 1208. Returns badarg only when the term cannot be flattened.

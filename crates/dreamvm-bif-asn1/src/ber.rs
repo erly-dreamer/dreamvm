@@ -307,6 +307,7 @@ fn decode_tlv(
 ///
 /// OTP source: `decode_ber_tlv_raw` (NIF, lines 1259-1274) wrapped by
 /// `decode_ber_tlv/1` (`asn1rt_nif.erl:97-103`).
+#[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "decode_ber_tlv", arity = 1, cost = 10)]
 pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
     let bytes = match flatten_iolist(&bin_term) {
         Some(b) => b,
@@ -338,6 +339,7 @@ pub fn decode_ber_tlv(bin_term: Term) -> Result<Term, Exception> {
 /// (lines 1027-1099). The NIF returns `{error, EncodeErr}` where `EncodeErr`
 /// is `ASN1_ERROR` (-1) on any structural failure; the exported function is
 /// the NIF itself, so this is a normal return value, not an exception.
+#[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "encode_ber_tlv", arity = 1, cost = 10)]
 pub fn encode_ber_tlv(tlv_term: Term) -> Result<Term, Exception> {
     let mut out: Vec<u8> = Vec::with_capacity(64);
     match encode_tlv_into(&tlv_term, &mut out) {
