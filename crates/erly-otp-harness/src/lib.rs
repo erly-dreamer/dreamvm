@@ -55,6 +55,9 @@ use erly_symbols::{Atom, NodeName};
 #[cfg(feature = "mock")]
 pub mod mock;
 
+#[cfg(feature = "mock")]
+pub mod multi_mock;
+
 #[cfg(feature = "mock-tokio")]
 pub mod mock_async;
 
