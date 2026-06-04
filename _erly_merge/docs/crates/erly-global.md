@@ -251,11 +251,11 @@ expectations.
 
 ## Test strategy
 
-- **Unit tests of decoders** (`tests/decoding.rs`): construct
-  reply `Term` values directly and call `parse_*_reply`
+- **Unit tests of decoders** (`tests/decoding.rs`, 20 tests):
+  construct reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
   Sans-io; no `Adapter`, no `GlobalClient`.
-- **Unit tests of encoders** (`tests/encoding.rs`): call
+- **Unit tests of encoders** (`tests/encoding.rs`, 12 tests): call
   `encode_*_call` and assert the `(module, function, args)`
   shape directly. Sans-io.
 - **Blocking-driven invariants** (in `erly-global-blocking::
@@ -268,19 +268,22 @@ expectations.
   queries `whereis_name` and `registered_names`, and asserts
   the expected shape. The `-blocking` crate inherits oracle
   discipline per ADR 0016 (adapter-crate carve-out).
-- **Differential oracle** (`tests/oracle.rs`): decodes the
+- **Differential oracle** (`tests/oracle.rs`, 1 test): decodes the
   committed `global_oracle.toml` bytes via erly-etf, feeds each
   entry through `parse_registered_names_reply` or
   `parse_whereis_name_reply`, and asserts typed shape. Pid
   identity assertions are self-consistent against the captured
   bytes (not byte-equal across regenerations). Runs by default;
   no live OTP required at test time.
-- **Round-trip property tests** (`tests/proptest_round_trip.rs`):
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`,
+  3 tests):
   proptest generators for arbitrary name-term lists
   (`registered_names`) and arbitrary `Pid`/`undefined` values
   (`whereis_name`); assert that `build_term(x) |> parse_*_reply`
   recovers `x` unchanged. Covers the full legal input space, not
   just the hand-curated unit-test cases.
+- **Inline error tests** (`src/error.rs`, 2 tests):
+  `GlobalError` display and derive correctness.
 
 ## Runtime stance
 

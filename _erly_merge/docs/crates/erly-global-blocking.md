@@ -175,24 +175,28 @@ trigger per ADR 0015).
 
 ## Test strategy
 
-- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`): drive each blocking method through
-  `erly_otp_harness::mock::MockAdapter` with canned replies;
-  assert lifecycle invariants and reply-shape envelopes. Pure
-  decoder edge-cases live next to the codec in
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`
+  (7 tests), `tests/reply_unwrapping.rs` (12 tests)): drive each
+  blocking method through `erly_otp_harness::mock::MockAdapter`
+  with canned replies; assert lifecycle invariants and reply-shape
+  envelopes. Pure decoder edge-cases live next to the codec in
   `erly-global::tests::decoding`; this crate covers the
   blocking-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`, self-skips
-  via `OtpFixture::start` when `epmd`/`erl` are absent): runs
-  the two BIFs end-to-end against an
-  ephemeral `erl` node from `erly-otp-harness::OtpFixture`.
-  The realotp test boots the peer with an `-eval` expression
-  that spawns a long-lived process and globally-registers it
-  under a known name. The test then queries
-  `whereis_name(known_name)` (expects `Some(pid)`),
-  `registered_names()` (expects the known name to appear),
-  and `whereis_name(no_such_name)` (expects `None`). Per ADR
-  0016, no separate oracle file.
+- **Real-OTP integration test** (`tests/realotp.rs`, 1 test,
+  self-skips via `OtpFixture::start` when `epmd`/`erl` are
+  absent): runs the two BIFs end-to-end against an ephemeral
+  `erl` node from `erly-otp-harness::OtpFixture`. The realotp
+  test boots the peer with an `-eval` expression that spawns a
+  long-lived process and globally-registers it under a known
+  name. The test then queries `whereis_name(known_name)` (expects
+  `Some(pid)`), `registered_names()` (expects the known name to
+  appear), and `whereis_name(no_such_name)` (expects `None`). Per
+  ADR 0016, no separate oracle file.
+- **Inline error tests** (`src/error.rs`, 7 tests): per-variant
+  `Display` and `From` impl coverage for `GlobalClientError`,
+  including `from_global_error_lifts_bad_rpc`,
+  `from_global_error_flattens_unexpected_reply`, and
+  `connect_error_displays_source_message`.
 
 ## Runtime stance
 
