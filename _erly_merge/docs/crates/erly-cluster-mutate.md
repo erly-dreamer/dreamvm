@@ -1,244 +1,760 @@
 # erly-cluster-mutate
 
-Status: anticipated
+Status: anticipated (design resolved; awaiting trigger to implement)
 Release: v0.1
 Layer: 6 (see xtask layer map; depends on `erly-symbols`,
-`erly-etf`, `erly-rpc`, `erly-erldist`)
-
-This is a **stub** scope doc: enough shape to anchor design
-conversations and signal intent, not a full design contract.
-The v0.1 surface will be nailed down before implementation
-starts; until then, the entries below are sketches, not
-commitments. The surface is sized against the tool-builder
-test (see `docs/stewardship/scope-and-completeness.md`), not
-against any specific internal consumer.
+`erly-etf`, `erly-rpc`, `erly-erldist`; delegates to the
+ready ADR-0017 codec siblings `erly-code`, `erly-supervisor`)
 
 ## What this crate is
 
-The mutating sibling of `erly-cluster`. Where `erly-cluster`
-is the read-only typed BIF-wrapper toolkit for cluster
-introspection (`process_info`, `which_applications`, `ets:info`,
-`system_info`, ...), `erly-cluster-mutate` covers the mutating
-operations: `erlang:exit/2`, `erlang:suspend_process/1`,
-`erlang:resume_process/1`, `code:purge/1`, `code:soft_purge/1`,
-`application:start/1`, `application:stop/1`, `erlang:process_flag/2`,
-`erlang:register/2`, `erlang:unregister/1`. Same
-`(PendingId, DistMessage, ReplyParser)` triple shape as the
-read-only sibling; same `Session` ergonomics layer; same trust
-posture (cookie-authenticated peer at the dist layer).
+The mutating sibling of `erly-cluster`. Where `erly-cluster` is
+the read-only typed BIF-wrapper toolkit for cluster introspection,
+`erly-cluster-mutate` covers the verbs that change remote-peer
+state: exit signals, process suspension, code purge, application
+lifecycle, name registration, and per-process flag writes.
 
 The split from `erly-cluster` is a separation-of-concerns scope
-cut, not a deferral. Tools reaching for a read-only
-introspection toolkit should not have mutation primitives in the
-same surface as a side-channel of trust; mixing them invites the
-"I imported the introspection crate, why is `exit/2` in scope"
-class of footgun. A long-running Rust-side service that needs to
-mutate cluster state -- a deployment controller staging a
-rolling restart, a partition-aware cache eviction service
-poking processes during failover, a code-load-coordination
-service that purges old module versions in lockstep across
-peers -- reaches for `erly-cluster-mutate`. Tools that only
-read reach for `erly-cluster` and never see the mutation
-surface.
+cut, not a deferral. Tools reaching for a read-only introspection
+toolkit should not have mutation primitives in the same surface;
+mixing them creates a side-channel of trust ("I imported the
+introspection crate, why is `exit/2` in scope"). A long-running
+Rust-side service that needs to mutate cluster state -- a
+deployment controller staging a rolling restart, a
+partition-aware cache eviction service poking processes during
+failover, a code-load-coordination service purging old module
+versions in lockstep across peers -- reaches for this crate. Tools
+that only read reach for `erly-cluster` and never see the
+mutation surface.
 
-The crate stays sans-io and adapter-agnostic for the same
-reasons `erly-cluster` does: consumers thread the
-`DistMessage` through whichever `erly-erldist` adapter they
-have. No transport, no runtime, no state beyond what each
-`rpc:call` carries.
+Same sans-io shape as `erly-cluster`: each verb is a
+`(PendingId, DistMessage, ReplyParser<T>)` triple. The consumer
+threads the `DistMessage` through whichever `erly-erldist`
+adapter they have. A `MutateSession` ergonomics layer collapses
+the (build, send, poll, parse) dance for the synchronous case.
+No transport, no runtime, no state beyond what each `rpc:call`
+carries.
 
-Reference: `~/github/erlang/otp/lib/kernel/src/erlang.erl`
-(exit, suspend_process, resume_process, process_flag, register,
-unregister), `~/github/erlang/otp/lib/kernel/src/code.erl`
-(purge, soft_purge), `~/github/erlang/otp/lib/kernel/src/application.erl`
-(start, stop). Each BIF gets its wire shape verified against
-the OTP source before the v0.1 surface is finalized.
+References:
+
+- `erts/preloaded/src/erlang.erl` -- `exit/2`, `exit/3`
+  (signal-options form), `suspend_process/1,2`, `resume_process/1`,
+  `process_flag/2` (self-flag form), `process_flag/3` (remote
+  `save_calls` form), `register/2`, `unregister/1`.
+- `lib/kernel/src/code.erl` -- `purge/1`, `soft_purge/1`
+  (codec already in `erly-code`; delegated here).
+- `lib/kernel/src/application.erl` -- `start/1,2`, `stop/1`,
+  `ensure_started/1,2` (wire shape verified against that file).
+- `lib/stdlib/src/supervisor.erl` -- `restart_child/2`,
+  `terminate_child/2`, `delete_child/2`, `start_child/2`
+  (codec already in `erly-supervisor`; delegated here).
+
+## Resolved open questions
+
+### 1. Full vs curated mutation surface
+
+**Decision: CURATED, expanding on consumer demand.**
+
+The full documented mutating BIF surface across `erlang`, `code`,
+`application`, and `supervisor` is wide. Shipping every last
+verb upfront (e.g. `set_net_ticktime/1,2`, `erlang:system_flag`,
+`global:re_register_name`, `code:load_binary`) would mix verbs
+that serve fundamentally different tool profiles into a single
+flat surface, making the crate feel shapeless.
+
+The tool-builder test is the deciding criterion. The curated
+set below covers the verbs a *cluster operations tool* (rolling
+restart controller, process-level debugger, hot-code deploy
+coordinator, partition-recovery service) reaches for against a
+remote OTP peer. `set_net_ticktime` is the archetypal
+diagnostic-mode verb that goes in a separate `erly-net-kernel-
+mutate` crate when it earns one (see Deferred). `code:load_binary`
+is HCR-safety territory (`erly-rollout`); it is out of domain
+here. Verbs in-domain for this crate but not yet demanded by
+any named profile land in Deferred with explicit engineering
+reason.
+
+The five submodules (`process`, `code`, `app`, `name`, `flag`)
+map to the five clusters of concern a cluster-mutation tool
+reaches for. Each submodule stays internally coherent. Adding
+a sixth submodule later (e.g. `net_kernel_mutate` once
+`set_net_ticktime` earns consumer demand) does not break the
+existing surface.
+
+Justification against the simplicity discipline: three similar
+verbs per submodule > premature merge; each submodule's concerns
+are distinct enough to keep separate rather than flatten. The
+five-submodule structure mirrors `erly-cluster` exactly, which
+consumers using both crates already know.
+
+### 2. Process-flag enum split
+
+**Decision: FLAT ENUM, typed per-variant payload, `FlagValue`
+sum type gated by variant.**
+
+OTP's `process_flag/2` (self-target) accepts 10 documented
+flag atoms plus the deliberately-undocumented `monitor_nodes`
+form (which uses `process_flag/2` under the hood but is a
+`net_kernel` concern). The typed enum is flat; the variant's
+associated value is typed per-flag.
+
+The resource-vs-behaviour split the stub proposed would add
+abstraction without a load-bearing reason pre-1.0. A consumer
+reaching for `ProcessFlag::Priority(PriorityLevel::High)` does
+not benefit from it living in a `BehaviourFlag` sub-enum vs
+sitting at the top level. If a post-v0.1 extension wave finds
+the flat enum unwieldy (e.g. 30 variants), grouping earns its
+place then.
+
+The remote `process_flag/3` form (`Pid, save_calls, N`) is a
+separate verb (`flag::set_save_calls(rpc, pid, n)`) because the
+`/3` form is scoped to a single flag (`save_calls` only per
+`erlang.erl:5517-5521`) and takes a `Pid` argument -- the
+self-modifying `/2` shape is structurally different. Merging
+them into a single `set_flag` entry point would require an
+awkward enum that branches on whether a `Pid` is present.
+
+Flags modelled at v0.1 (from `erlang.erl:8308-8343`, all
+documented):
+
+- `TrapExit(bool)` -- `trap_exit`
+- `Priority(PriorityLevel)` -- `low | normal | high | max`
+- `MinHeapSize(u64)` -- `min_heap_size`
+- `MinBinVheapSize(u64)` -- `min_bin_vheap_size`
+- `MaxHeapSize(MaxHeapSize)` -- the structured map form
+- `MessageQueueData(MessageQueueData)` -- `off_heap | on_heap`
+- `SaveCalls(u32)` -- `0..10000`; self-target form only
+- `Sensitive(bool)` -- `sensitive`
+- `FullsweepAfter(u32)` -- `fullsweep_after`
+- `AsyncDist(bool)` -- `async_dist`
+
+`ErrorHandler(Atom)` (the `error_handler` flag) is deferred --
+it redirects undefined-function calls and auto-loading; misuse
+cascades across the node in non-obvious ways. Tool-builder
+test: a cluster operations tool almost never touches this flag;
+a node-configuration tool that does needs its own documented
+safety story. See Deferred.
+
+The `{monitor_nodes, _}` form of `process_flag` is out of
+domain: it is `net_kernel`'s mechanism, not a general-purpose
+process flag. `net_kernel:monitor_nodes/1,2` is the documented
+API; the `process_flag` form is an implementation detail.
+
+### 3. Application start type
+
+**Decision: EXPOSE ALL THREE TYPES explicitly; no default hiding.**
+
+OTP's `application:start/2` takes `Type :: restart_type()` which
+is `permanent | transient | temporary` (`application.erl:74`).
+`start/1` defaults to `temporary` (`application.erl:489-490`).
+
+The typed surface exposes both forms:
+
+```text
+pub fn start(rpc: &mut Rpc, app: Atom)
+    -> Result<(PendingId, DistMessage, ReplyParser<AppStartResult>),...>;
+
+pub fn start_typed(rpc: &mut Rpc, app: Atom, start_type: AppStartType)
+    -> Result<(PendingId, DistMessage, ReplyParser<AppStartResult>),...>;
+```
+
+`start` calls `application:start/1` (OTP default = `temporary`).
+`start_typed` calls `application:start/2` with the explicit type.
+
+Rationale: hiding the `Type` axis behind a single function would
+force callers who want `permanent` or `transient` semantics to
+know which underlying OTP function name to reach for. Exposing
+both functions makes the contract explicit -- `start` is for
+cases where the caller wants OTP's default behaviour; `start_typed`
+is for cases where the caller has an opinion. The type names
+follow OTP spelling: `Permanent`, `Transient`, `Temporary` as
+variants of `AppStartType`.
+
+OTP semantics documented per `application.erl:521-529`:
+
+- `permanent`: application crash brings down the whole node.
+- `transient`: abnormal termination brings down the node; normal
+  exit is reported only.
+- `temporary` (default): any termination is reported only.
+
+`ensure_started(app)` / `ensure_started_typed(app, type)` are
+also in scope -- these wrap `application:ensure_started/1,2` and
+return `Ok(())` for already-started applications rather than
+`Err(AlreadyStarted)`. The same type-pair pattern applies.
+
+### 4. Relationship to `erly-authorization`
+
+**Decision: NO SEAM IN THIS CRATE; `erly-authorization` wraps
+the session, not the verbs.**
+
+`erly-authorization` is anticipated (roadmap, post-buildout),
+but its scope doc does not exist yet and no consumer has asked
+for capability-tier gating. Baking an authorization seam into
+`erly-cluster-mutate` now would be speculative API hardening
+before we know the shape -- exactly the pre-1.0 pattern the
+stewardship doc warns against.
+
+The natural seam is the `MutateSession` layer: an
+`AuthorizedMutateSession<A, P>` wrapper in a future
+`erly-cluster-mutate-auth` crate (or as a `erly-authorization`
+integration module) that gates per-verb calls through a policy.
+The underlying `(PendingId, DistMessage, ReplyParser)` triple
+functions and the `MutateSession` struct stay policy-free; the
+authorization layer wraps from the outside.
+
+This is the same "local complexity > global complexity" principle
+that keeps `erly-cluster`'s `Session` policy-free: consumers
+that need gating add it at the composition boundary, not inside
+the toolkit crate.
 
 ## Scope
 
-Submodule structure mirrors `erly-cluster`:
+Submodule structure mirrors `erly-cluster`. Each verb follows
+the same pattern as the read-only sibling:
 
-- `process` -- per-process mutations: `exit(Pid, Reason)`,
-  `suspend(Pid)`, `resume(Pid)`. Verified against
-  `erlang.erl` exit/2 and suspend_process/1 specs.
-- `code` -- module-table mutations: `purge(Module)`,
-  `soft_purge(Module)`. Verified against `code.erl`. The HCR-
-  safety / hot-code-load lattice is out of scope here; this
-  crate exposes the primitives, safety analysis is a
-  higher-tier consumer's concern.
-- `app` -- application lifecycle: `start(App)`, `stop(App)`.
-  Verified against `application.erl`. The richer
-  `application:start/2` (with `Type` and `permanent | transient
-  | temporary`) is a v0.1 candidate; the surface is small
-  enough to ship full.
-- `name` -- name-registration mutations: `register(Name, Pid)`,
-  `unregister(Name)`. Verified against `erlang.erl`. The
-  `global` and `pg` registries are separate concerns
-  (`erly-global` already ships read-side; the mutation side
-  earns a sibling pair when a consumer surfaces).
-- `flag` -- per-process flag mutations: `set_flag(Pid, Flag,
-  Value)`. The flag enum is small (`trap_exit`, `priority`,
-  `min_heap_size`, ...) and finite per `erlang.erl`. Per-flag
-  typed value shapes mirror the introspection side's
-  `ProcessInfo` field types.
+```text
+pub fn <verb>(
+    rpc: &mut Rpc,
+    args: <Args>,
+) -> Result<(PendingId, DistMessage, ReplyParser<T>), MutateError>;
+```
 
-Per-verb sketches (the names; argument and reply types get
-nailed down at scope-doc finalization):
+### `process` submodule
 
-- `process::exit(rpc, pid, reason) -> (PendingId, DistMessage, ReplyParser<()>)`
-- `process::suspend(rpc, pid) -> (...)`
-- `process::resume(rpc, pid) -> (...)`
-- `code::purge(rpc, module) -> (..., ReplyParser<bool>)`
-- `code::soft_purge(rpc, module) -> (..., ReplyParser<bool>)`
-- `app::start(rpc, app) -> (..., ReplyParser<Result<(), AppStartError>>)`
-- `app::stop(rpc, app) -> (..., ReplyParser<Result<(), AppStopError>>)`
-- `name::register(rpc, name, pid) -> (..., ReplyParser<bool>)`
-- `name::unregister(rpc, name) -> (..., ReplyParser<bool>)`
-- `flag::set_flag(rpc, pid, flag, value) -> (..., ReplyParser<FlagPriorReturn>)`
+```text
+pub fn exit(rpc: &mut Rpc, pid: Pid, reason: Term)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
 
-Each verb's reply parser surfaces `{badrpc, _}` and OTP error
-tuples as typed `MutateError` variants -- `NoSuchProcess`,
-`NoSuchModule`, `NoSuchApplication`, `AlreadyStarted`,
-`AlreadyRegistered`, etc. -- per the OTP source's documented
-return shapes.
+pub fn exit_opts(rpc: &mut Rpc, pid: Pid, reason: Term, opts: ExitOpts)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
 
-`Session` ergonomics layer mirrors `erly-cluster`: one method
-per submodule verb, collapsing the build / send / poll / parse
-dance into a single call. Re-exports `Adapter` from
-`erly-erldist`. No new I/O surface added at this tier.
+pub fn suspend(rpc: &mut Rpc, pid: Pid)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
+
+pub fn suspend_opts(rpc: &mut Rpc, pid: Pid, opts: SuspendOpts)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
+
+pub fn resume(rpc: &mut Rpc, pid: Pid)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
+```
+
+`exit` wraps `erlang:exit/2`. Reply is always `true` on OTP's
+side when the call completes (the signal is sent; delivery is
+asynchronous). The parser surfaces `BadRpc` for the `{badrpc,
+_}` envelope; there is no typed-error return from OTP on this
+verb.
+
+`exit_opts` wraps `erlang:exit/3` (the signal-options form
+added in OTP 26; `erlang.erl:2653`). `ExitOpts` mirrors OTP's
+option list: currently `priority` only. The two-arg and
+three-arg forms are separate functions because `exit_opts` is
+OTP-26+ and callers operating against older peers need to know
+which form to use.
+
+`suspend` wraps `erlang:suspend_process/1`. `suspend_opts`
+wraps `erlang:suspend_process/2` with the `asynchronous`,
+`unless_suspending`, and `no_suspending` option atoms
+(`erlang.erl:6367-6390`). Reply: `true` on success; error
+surfaced as `MutateError::NoSuchProcess` when OTP raises
+`badarg`.
+
+`resume` wraps `erlang:resume_process/1`. Reply: `true`.
+
+### `code` submodule
+
+```text
+pub fn purge(rpc: &mut Rpc, module: Atom)
+    -> Result<(PendingId, DistMessage, ReplyParser<PurgeResult>), MutateError>;
+
+pub fn soft_purge(rpc: &mut Rpc, module: Atom)
+    -> Result<(PendingId, DistMessage, ReplyParser<SoftPurgeResult>), MutateError>;
+```
+
+Both functions delegate their wire encoding and reply decoding
+to `erly-code` (the ready layer-4 ADR-0017 codec). Types
+`PurgeResult` and `SoftPurgeResult` are `pub use
+erly_code::PurgeResult` and `pub use erly_code::SoftPurgeResult`.
+
+`purge` kills processes still running old code. `soft_purge`
+declines and returns `BlockedByProcess` if any process is
+still running the old code. The HCR-safety / hot-code-reload
+lattice is out of domain here; this crate exposes the primitives,
+safety analysis is a higher-tier consumer's concern.
+
+### `app` submodule
+
+```text
+pub fn start(rpc: &mut Rpc, app: Atom)
+    -> Result<(PendingId, DistMessage, ReplyParser<AppStartResult>), MutateError>;
+
+pub fn start_typed(rpc: &mut Rpc, app: Atom, start_type: AppStartType)
+    -> Result<(PendingId, DistMessage, ReplyParser<AppStartResult>), MutateError>;
+
+pub fn ensure_started(rpc: &mut Rpc, app: Atom)
+    -> Result<(PendingId, DistMessage, ReplyParser<AppStartResult>), MutateError>;
+
+pub fn ensure_started_typed(rpc: &mut Rpc, app: Atom, start_type: AppStartType)
+    -> Result<(PendingId, DistMessage, ReplyParser<AppStartResult>), MutateError>;
+
+pub fn stop(rpc: &mut Rpc, app: Atom)
+    -> Result<(PendingId, DistMessage, ReplyParser<AppStopResult>), MutateError>;
+```
+
+`AppStartType` is `Permanent | Transient | Temporary` per OTP's
+`restart_type()` type (`application.erl:74`). See Q3 resolution
+above for the semantic differences between the three types.
+
+`AppStartResult` is `Ok` or a typed error:
+`NotStarted { dep: Atom }` (missing required dependency),
+`AlreadyStarted`, `BadApplication`, or `OtherError(Term)` for
+unclassified OTP errors.
+
+`AppStopResult` mirrors the `{ok} | {error, Reason}` shape from
+`application:stop/1`. `NotStarted` is the primary error.
+
+**Boundary note:** `erly-app-control` (layer-8, host tier) owns
+the *local* application-controller logic for a Rust-side BEAM
+node. This submodule owns the *remote* RPC path to an existing
+OTP peer's application controller. The two crates do not overlap:
+`erly-app-control` hosts the controller; `erly-cluster-mutate`
+calls into a peer's existing controller.
+
+### `name` submodule
+
+```text
+pub fn register(rpc: &mut Rpc, name: Atom, pid: Pid)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
+
+pub fn unregister(rpc: &mut Rpc, name: Atom)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
+```
+
+Both wrap `erlang:register/2` and `erlang:unregister/1`
+respectively. OTP returns `true` on success and raises `badarg`
+on failure (name already registered, pid not alive, name is an
+atom reserved by the system). The parsers surface:
+`MutateError::AlreadyRegistered`, `MutateError::NoSuchProcess`
+(pid not alive), `MutateError::BadArg` for system-reserved
+names.
+
+`global` and `pg` registries are separate concerns (`erly-global`
+ships the read side; the mutation side earns a sibling when a
+consumer surfaces the need). This submodule is the local
+`erlang:register/2` surface only.
+
+### `flag` submodule
+
+```text
+pub fn set_flag(rpc: &mut Rpc, pid: Pid, flag: ProcessFlag)
+    -> Result<(PendingId, DistMessage, ReplyParser<ProcessFlag>), MutateError>;
+
+pub fn set_save_calls(rpc: &mut Rpc, pid: Pid, n: u32)
+    -> Result<(PendingId, DistMessage, ReplyParser<u32>), MutateError>;
+```
+
+`set_flag` wraps `erlang:process_flag/2` (self-target form) called
+via RPC on the remote pid's node. The reply is the previous value
+of the flag, typed as `ProcessFlag`. OTP raises `badarg` on an
+unknown flag or bad value; the parser surfaces
+`MutateError::BadArg`.
+
+`set_save_calls` wraps `erlang:process_flag/3` (the only `/3`
+form; `erlang.erl:5517-5521`: `Pid, save_calls, N`). The reply
+is the previous `save_calls` value as `u32`.
+
+`ProcessFlag` is a flat enum (see Q2 resolution above):
+
+```text
+pub enum ProcessFlag {
+    TrapExit(bool),
+    Priority(PriorityLevel),
+    MinHeapSize(u64),
+    MinBinVheapSize(u64),
+    MaxHeapSize(MaxHeapSizeOpts),
+    MessageQueueData(MessageQueueData),
+    SaveCalls(u32),
+    Sensitive(bool),
+    FullsweepAfter(u32),
+    AsyncDist(bool),
+}
+
+pub enum PriorityLevel { Low, Normal, High, Max }
+pub enum MessageQueueData { OffHeap, OnHeap }
+
+pub struct MaxHeapSizeOpts {
+    pub size: u64,
+    pub kill: Option<bool>,
+    pub error_logger: Option<bool>,
+    pub include_shared_binaries: Option<bool>,
+}
+```
+
+`PriorityLevel::Max` is modelled because OTP documents it (the
+type spec includes it), even though OTP notes it is reserved for
+internal use. Callers that set `max` priority on a remote process
+own that decision.
+
+### `supervisor` submodule
+
+```text
+pub fn start_child(rpc: &mut Rpc, sup: SupervisorRef, spec_or_args: Term)
+    -> Result<(PendingId, DistMessage, ReplyParser<StartChildResult>), MutateError>;
+
+pub fn restart_child(rpc: &mut Rpc, sup: SupervisorRef, id: Term)
+    -> Result<(PendingId, DistMessage, ReplyParser<RestartChildResult>), MutateError>;
+
+pub fn terminate_child(rpc: &mut Rpc, sup: SupervisorRef, id: Term)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
+
+pub fn delete_child(rpc: &mut Rpc, sup: SupervisorRef, id: Term)
+    -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
+```
+
+All four delegate their wire encoding and reply decoding to
+`erly-supervisor` (the ready layer-4 ADR-0017 codec). Types
+`SupervisorRef`, `StartChildResult`, `RestartChildResult` are
+`pub use erly_supervisor::{SupervisorRef, StartChildResult,
+RestartChildResult}`. `ChildId` is `Term` (same as
+`erly-supervisor`'s encoding; any term can be a child id).
+
+`start_child` is included because a deployment controller that
+dynamically manages a `simple_one_for_one` supervisor must be
+able to add children. It pairs with `terminate_child` and
+`delete_child` for cleanup.
+
+The read side (`which_children`, `count_children`, `get_childspec`)
+stays in `erly-cluster`. This submodule is the mutation surface
+only.
+
+### `MutateSession` ergonomics layer
+
+```text
+pub struct MutateSession<'a, A> {
+    rpc: &'a mut Rpc,
+    adapter: &'a mut A,
+}
+
+pub use erly_erldist::Adapter;
+
+impl<'a, A: Adapter> MutateSession<'a, A> {
+    pub fn new(rpc: &'a mut Rpc, adapter: &'a mut A) -> Self;
+
+    // process submodule methods
+    pub fn exit(&mut self, pid: Pid, reason: Term, timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+    pub fn exit_opts(&mut self, pid: Pid, reason: Term,
+                     opts: ExitOpts, timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+    pub fn suspend(&mut self, pid: Pid, timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+    pub fn suspend_opts(&mut self, pid: Pid, opts: SuspendOpts,
+                        timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+    pub fn resume(&mut self, pid: Pid, timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+
+    // code submodule methods
+    pub fn purge(&mut self, module: Atom, timeout: Duration)
+        -> Result<PurgeResult, SessionError<A::Error>>;
+    pub fn soft_purge(&mut self, module: Atom, timeout: Duration)
+        -> Result<SoftPurgeResult, SessionError<A::Error>>;
+
+    // app submodule methods
+    pub fn start_app(&mut self, app: Atom, timeout: Duration)
+        -> Result<AppStartResult, SessionError<A::Error>>;
+    pub fn start_app_typed(&mut self, app: Atom, start_type: AppStartType,
+                           timeout: Duration)
+        -> Result<AppStartResult, SessionError<A::Error>>;
+    pub fn ensure_started_app(&mut self, app: Atom, timeout: Duration)
+        -> Result<AppStartResult, SessionError<A::Error>>;
+    pub fn ensure_started_app_typed(&mut self, app: Atom,
+                                    start_type: AppStartType, timeout: Duration)
+        -> Result<AppStartResult, SessionError<A::Error>>;
+    pub fn stop_app(&mut self, app: Atom, timeout: Duration)
+        -> Result<AppStopResult, SessionError<A::Error>>;
+
+    // name submodule methods
+    pub fn register(&mut self, name: Atom, pid: Pid, timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+    pub fn unregister(&mut self, name: Atom, timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+
+    // flag submodule methods
+    pub fn set_flag(&mut self, pid: Pid, flag: ProcessFlag, timeout: Duration)
+        -> Result<ProcessFlag, SessionError<A::Error>>;
+    pub fn set_save_calls(&mut self, pid: Pid, n: u32, timeout: Duration)
+        -> Result<u32, SessionError<A::Error>>;
+
+    // supervisor submodule methods
+    pub fn start_child(&mut self, sup: SupervisorRef, spec_or_args: Term,
+                       timeout: Duration)
+        -> Result<StartChildResult, SessionError<A::Error>>;
+    pub fn restart_child(&mut self, sup: SupervisorRef, id: Term,
+                         timeout: Duration)
+        -> Result<RestartChildResult, SessionError<A::Error>>;
+    pub fn terminate_child(&mut self, sup: SupervisorRef, id: Term,
+                           timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+    pub fn delete_child(&mut self, sup: SupervisorRef, id: Term,
+                        timeout: Duration)
+        -> Result<(), SessionError<A::Error>>;
+}
+```
+
+`MutateSession` follows the same (build, send, poll, parse)
+collapse as `erly-cluster::Session`. Consumers using both
+`erly-cluster::Session` and `MutateSession` against the same
+connection build separate session objects over the shared
+`rpc` and `adapter`.
+
+The `Adapter` trait is re-exported from `erly-erldist`
+(identical to the re-export in `erly-cluster`). No new I/O
+surface.
+
+### Error types
+
+```text
+pub enum MutateError {
+    InvalidArgument { reason: &'static str },
+    Encode(erly_rpc::SpawnNotNegotiated),
+}
+
+pub enum SessionError<E> {
+    Mutate(MutateError),
+    Adapter(E),
+    Timeout,
+    BadReply { reason: ReplyParseError },
+    BadRpc(Term),
+    NodeDown { reason: Option<NodeDownReason> },
+}
+
+pub enum ReplyParseError {
+    UnexpectedShape { context: &'static str, got: TermDescription },
+    BadAtomConstruction { source: erly_symbols::AtomError },
+    NoSuchProcess { call: &'static str },
+    NoSuchModule { call: &'static str },
+    NoSuchApplication { call: &'static str },
+    AlreadyStarted { app: Atom },
+    AlreadyRegistered { name: Atom },
+    BadArg { call: &'static str, reason: TermDescription },
+    BadRpc { call: &'static str, reason: Box<Term> },
+}
+```
+
+`TermDescription` is `pub use erly_etf::TermDescription` (the
+canonical type per the CLAUDE.md pitfall; no local copy).
+
+`NodeDownReason` mirrors the ADR-0026 payload (`ConnectionClosed
+| NetTickTimeout | SendNetTickFailed`); re-exported from
+`erly-erldist` where it lives.
 
 ## Out of scope
 
 ### Out of domain
 
-- **Read-only introspection.** That is `erly-cluster`. The
-  split is the whole point.
-- **Arbitrary code injection / loading.** Loading a module's
-  bytecode onto the peer (`code:load_binary/3`, `code:load_file/1`)
-  is HCR-safety territory. The mutation primitives in this
-  crate operate on modules already in the peer's code path;
-  the act of *putting* a module there is a different concern
-  with its own safety analysis (eventually `erly-rollout`).
-- **Distributed locks / coordination primitives.** Mutating
-  cluster state across N peers safely requires coordination
-  (consensus, leases, fencing tokens) that is a separate
-  concern. This crate provides the single-peer primitives;
-  multi-peer fan-out lives in `erly-cluster-fanout` with the
-  caller's own coordination policy.
-- **Salsa, async runtimes, logging.** Same stance as
-  `erly-cluster`. Sans-io per ADR 0002.
+- **Read-only introspection.** `erly-cluster` owns that.
+- **Arbitrary code loading.** `code:load_binary/3`,
+  `code:load_file/1` inject new code into the peer's code
+  path. This is HCR-safety territory (`erly-rollout`). The
+  mutation primitives here operate on modules already in the
+  peer's code path; loading a module into the peer is a
+  different concern with its own safety analysis.
+- **Distributed locks / multi-peer coordination.** Mutating
+  cluster state safely across N peers requires coordination
+  (consensus, leases, fencing tokens). This crate provides
+  single-peer primitives; multi-peer fan-out with caller-
+  supplied coordination lives in `erly-cluster-fanout`.
+- **`net_kernel` mutation verbs** (`set_net_ticktime/1,2`,
+  `connect_node/1`, `disconnect_node/1`). These operate on the
+  distribution layer, not on application or process state.
+  A `erly-net-kernel-mutate` crate (or extension of
+  `erly-net-kernel`) is the right home; see Deferred.
+- **`global` and `pg` registry mutations.**
+  `global:re_register_name/3`, `global:unregister_name/1`,
+  `pg:join/2,3`, `pg:leave/2,3`. The global/pg read sides live
+  in `erly-global`; the mutation sides earn sibling crates when
+  a consumer profile surfaces the need.
+- **`erlang:system_flag/2`.** Mutates node-wide settings
+  (scheduler count, allocation strategy, max processes, etc.).
+  Out of domain: the blast radius is the whole node, not a
+  process or application. A dedicated `erly-system-mutate`
+  crate is the right home when the tool-builder test is met.
+- **Application lifecycle on a Rust-side host node.**
+  `erly-app-control` (layer 8, anticipated) owns the local
+  application-controller logic. This crate's `app` submodule
+  covers remote RPC calls to a real OTP peer's controller.
+- **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
+  Consumers pick their adapter.
 
 ### Deferred (with engineering reason)
 
-To be enumerated at scope-doc finalization. Candidates include
-the full vs minimal mutation surface tradeoff (does v0.1 cover
-every documented mutating BIF, or the curated subset above);
-the answer depends on which subset surfaces real consumer
-demand first.
+- **`process_flag(error_handler, module())`.** In domain (it is
+  a documented `process_flag/2` variant; `erlang.erl:8314-8316`).
+  Engineering reason: setting `error_handler` redirects
+  undefined-function dispatch and auto-loading for the target
+  process; misuse causes subtle node-wide cascades
+  (`erlang.erl:8080-8082`: "use this flag with substantial
+  caution, as code auto-loading depends on the correct operation
+  of the error handling module"). A production tool almost never
+  sets this remotely. This is the only flag deferred; the other
+  nine are shipped. **Trigger:** a consumer profile surfaces that
+  needs it (a remote process's error-handler needs replacing as
+  part of a surgical debugging workflow).
+- **`net_kernel` mutation verbs** (`set_net_ticktime/1,2`,
+  `connect_node/1`, `disconnect_node/1`, `monitor_nodes/1,2`).
+  In domain for a cluster-mutation crate in the broad sense, but
+  these operate at the distribution layer, not the
+  process/application/module layer this crate covers. Engineering
+  reason: the surface is small but cohesive with `erly-net-kernel`
+  (the read-side codec), not with the verbs here. Keeping them
+  co-located with their read-side codec (or in a thin sibling)
+  avoids split doc ownership. **Trigger:** a consumer profile
+  surfaces the need for remote ticktime control or forced
+  connect/disconnect; at that point `erly-net-kernel` grows a
+  mutate surface or a thin `erly-net-kernel-mutate` crate is
+  added.
+- **`exit_opts` OTP-26+ guard.** The `erlang:exit/3` form was
+  added in OTP 26. `exit_opts` ships in v0.1 but callers on
+  older peers get a `BadRpc` at runtime. A compile-time version
+  gate or a `try_exit_opts` that issues the `/2` form as a
+  fallback earns its place when a consumer that needs cross-
+  version compatibility surfaces. Engineering reason: OTP version
+  gating at the codec tier requires plumbing the target OTP
+  version through as a parameter; that is a workspace-wide
+  design question not yet resolved. **Trigger:** cross-version
+  consumer appears.
+- **Async-adapter bridge (`erly-cluster-mutate-tokio`-style).**
+  The `Adapter` trait makes async adapters straightforward. v0.1
+  ships against the blocking adapter. Engineering reason: the
+  tokio-side adapter (`erly-erldist-tokio`) is not yet stable.
+  **Trigger:** `erly-erldist-tokio` lands and stabilises the
+  `Adapter` trait shape for async callers.
+- **`erly-authorization` capability-tier gating.** See Q4
+  resolution above. Engineering reason: `erly-authorization`
+  does not have a scope doc; co-designing the seam before the
+  outer crate exists would bake speculative API into a
+  foundation-tier crate. **Trigger:** `erly-authorization` scope
+  doc is finalized and the `AuthorizedMutateSession` wrapper
+  is designed at the composition boundary.
 
-## Definition of done
+## Behavioural guarantees
 
-Not enumerated at stub level. The full DoD lands when scope-doc
-finalization picks the v0.1 surface and the implementation
-chunk is queued.
+- Every function is a pure builder: it constructs the
+  `DistMessage` and returns the `ReplyParser`; no side effects
+  on the local process, no I/O.
+- The `ReplyParser` is total over the v0.1 OTP documented
+  reply shapes for each verb: every documented return value
+  decodes; unexpected shapes return `ReplyParseError` with a
+  precise `context` string and a `TermDescription`.
+- `is_badrpc` detection runs on every `parse_*_reply` before
+  pattern-matching on the success shape (per the CLAUDE.md
+  pitfall; canonical idiom from `erly-supervisor`).
+- No `panic!` on user input; no `unwrap` outside tests.
+- `Send + Sync + 'static` on all public types.
 
 ## Trust model
 
 Cookie-authenticated peer at the dist layer, same as
-`erly-cluster`. Mutation operations have higher blast radius
-than introspection (exit/2 can kill a process; application:stop
-can take down a subtree; code:purge can stop a running fun),
-but the trust-tier discipline does not change: the consumer
-owns the authorization decision. A consumer that needs
-capability-based gating between "read this cluster" and
-"mutate this cluster" reaches for `erly-authorization` when
-it lands (see roadmap, *Future foundation work (post-buildout)*).
+`erly-cluster`. Mutation operations have higher blast radius than
+introspection (`exit/2` can kill a process; `application:stop`
+can take down a subtree; `code:purge` kills processes running old
+code), but the trust-tier discipline does not change: the consumer
+owns the authorization decision.
+
+A consumer that needs capability-based gating between "read this
+cluster" and "mutate this cluster" adds that at the session
+composition layer; see Q4 resolution and the Deferred entry for
+`erly-authorization`.
 
 Same-access caveat per `stewardship/trust-model.md`: a user
-attacking themselves (their own cookie, their own configured
-peer) is out of scope.
+attacking themselves (their own cookie, their own configured peer)
+is out of scope.
 
 ## Performance budget
 
-Not benchmarked at stub level. The mutation path is the same
-RPC round-trip shape as introspection; per-call overhead is
-dominated by the underlying dist round trip. Hot-loop usage
-is unlikely (mutations are by definition one-shot operations,
-not polling loops); "don't be embarrassing" is the bar.
+- Workload: sparse. Mutation operations are inherently one-shot
+  (you do not poll `exit/2` in a loop). Per-session call count
+  is low: a rolling-restart controller issues at most O(N)
+  operations for N processes or applications.
+- Budget: per-call overhead dominated by the RPC round trip.
+  The crate's own work (term construction, term destructuring)
+  is microseconds; "don't be embarrassing" is the bar.
+- Benchmarks: not earned. If a workload surfaces that is latency-
+  sensitive (e.g. coordinating a large-scale purge across many
+  modules in rapid succession), reconsider.
 
-## Test strategy
-
-Same shape as `erly-cluster`:
+## Test discipline
 
 - **Unit tests** per submodule, per verb: hand-construct the
-  reply Term that OTP would emit, feed through the parser,
-  assert the typed result. Per `MutateError` variant: hand-
-  construct a malformed or error reply, assert the specific
-  error.
-- **Real-OTP integration test** (`tests/realotp.rs`,
-  `#[ignore]`-gated). Spins up `epmd` + an OTP node, performs
-  every v0.1 mutating verb against it, asserts the post-
-  mutation state via a follow-up `erly-cluster` introspection
-  call (e.g. `exit(Pid, kill)` followed by
-  `process::is_alive(Pid)` returning false). The mutate +
-  read pairing is the natural integration shape.
-- **No oracle file at this layer.** The wire-format truth
-  lives in `erly-rpc` / `erly-erldist`; the integration test
-  is the live differential for the mutation surface.
+  reply `Term` OTP emits, feed through the parser, assert the
+  typed result. Per `ReplyParseError` variant: hand-construct
+  a malformed or error reply, assert the specific error.
+  `is_badrpc` detection tested with a synthetic `{badrpc, _}`
+  term per verb.
+- **Session-layer tests** (`tests/session.rs`). Exercises
+  `MutateSession` against `MockAdapter` (from
+  `erly_otp_harness::mock`, the canonical shared mock per the
+  CLAUDE.md pitfall). Coverage: smoke-path for each submodule;
+  one test per `SessionError` variant.
+- **Real-OTP integration test** (`tests/realotp.rs`). Self-skips
+  via `OtpFixture::start` returning `None` when `epmd`/`erl` are
+  absent (self-skip discipline, not `#[ignore]`-gating, per
+  project discipline). Spins up `epmd` + an OTP node, performs
+  every v0.1 mutating verb against it, asserts post-mutation
+  state via a follow-up `erly-cluster` introspection call
+  (e.g. `exit(pid, kill)` followed by `process::is_alive(pid)`
+  returning `false`; `soft_purge(module)` followed by
+  `code::module_status` returning `not_loaded`). The mutate +
+  read pairing is the natural integration shape; `erly-cluster`
+  is a dev-dependency for the integration test.
+- **No oracle file at this layer.** The wire-format truth lives
+  in `erly-rpc` / `erly-erldist` (which are oracle-backed);
+  the integration test is the live differential for the
+  mutation surface (ADR 0016 adapter-crate carve-out applies).
+  The `erly-code` and `erly-supervisor` codec siblings own the
+  oracle surfaces for `purge`/`soft_purge` and supervisor
+  verbs respectively.
 
 ## Runtime stance
 
-Sans-io per ADR 0002. Pure data + parsers.
-`Send + Sync + 'static`. Std-only at the public surface plus
-`erly-symbols`, `erly-etf`, `erly-rpc`, `erly-erldist`.
+Sans-io per ADR 0002. Pure data + parsers. `Send + Sync +
+'static`. Std-only at the public surface plus `erly-symbols`,
+`erly-etf`, `erly-rpc`, `erly-erldist` (for `Adapter`,
+`DistMessage`, `DistEvent`, `NodeDownReason`), `erly-code`
+(delegated codec for `purge`/`soft_purge`), and `erly-supervisor`
+(delegated codec for the supervisor mutation verbs).
 
-## Notes on shape
+The canonical `impl Adapter for DistConnection` lives in
+`erly-erldist-blocking`; consumers wanting that wiring add it
+as their own dep. This crate stays runtime-agnostic.
 
-- **Mirrors `erly-cluster`'s sans-io single-adapter shape.**
-  Same `(PendingId, DistMessage, ReplyParser)` triple, same
-  `Session` ergonomics layer, same `Adapter` trait re-export
-  from `erly-erldist`. Consumers using both crates against
-  the same connection do not see two different APIs.
-- **Separation from `erly-cluster` is deliberate.** The
-  trust-tier separation (introspection vs mutation) is the
-  load-bearing reason for the split. A future
-  `erly-authorization` crate gates tier-2+ operations across
-  the toolbox; `erly-cluster-mutate` is one of its primary
-  subjects.
-- **No companion library required for v0.1.** The mutation
-  BIFs are stock OTP; no `erly_companion` peer-side helper is
-  needed for the curated v0.1 surface. If a future verb
-  requires peer-side composition (e.g. atomic "suspend then
-  set flag then resume"), the companion library is the
-  natural home, same as `ets::first_keys` and
-  `erly-anchor`.
+## Definition of done
+
+- The six submodules (`process`, `code`, `app`, `name`, `flag`,
+  `supervisor`) implemented per the public surface above.
+  No `unsafe`, no `panic!` on user input, no `unwrap` outside
+  tests.
+- `MutateSession` ergonomics layer re-exports `Adapter` from
+  `erly-erldist`; all session methods collapse the
+  (build, send, poll, parse) dance correctly.
+- `erly-code` and `erly-supervisor` types re-exported at the
+  correct submodule paths; no local duplicates.
+- Reply parsers total over the v0.1 OTP surface; every
+  documented reply shape decodes; unexpected shapes return
+  `ReplyParseError` with a precise `context`. `is_badrpc`
+  detection on every `parse_*_reply`.
+- Real-OTP integration test at `crates/erly-cluster-mutate/
+  tests/realotp.rs`: self-skips when `epmd`/`erl` absent; runs
+  by default otherwise. Every v0.1 verb exercised; post-mutation
+  state verified via `erly-cluster` introspection.
+- Unit tests: every parser happy path; every `ReplyParseError`
+  variant; every `MutateError` variant. Session tests against
+  `MockAdapter`: every `SessionError` variant pinned.
+- Layer 6 entry in `crates/xtask/src/main.rs::layer_map`.
+  All five preflight gates green.
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated.
 
 ## Open questions
 
-These get answered at scope-doc finalization:
-
-1. **Full vs curated v0.1 mutation surface.** Ship every
-   documented mutating BIF in the five submodules, or curate
-   to the subset that the first consumer demands? The
-   tool-builder test pulls toward "ship the full set"; the
-   simplicity discipline pulls toward "ship what is forced."
-   The answer depends on which mutation-shaped consumer
-   surfaces first.
-2. **`process_flag` flag set.** OTP's per-process flag set is
-   finite but spans behavioural axes (`trap_exit`, `priority`,
-   `save_calls`, `sensitive`, `monitor_nodes`) and resource
-   axes (`min_heap_size`, `min_bin_vheap_size`,
-   `max_heap_size`). The typed flag enum may want to split
-   along that axis or stay flat; decide at finalization.
-3. **Application start type.** `application:start/2` takes a
-   `Type` argument (`permanent | transient | temporary`)
-   that determines what happens to the supervision tree on
-   application crash. The typed surface either exposes the
-   axis (`app::start_with_type(rpc, app, type)`) or picks a
-   default; pick at finalization.
-4. **Relationship to `erly-authorization`.** The two crates
-   are co-designed: this crate's verbs are subjects of the
-   other's tier-2+ gating. The seam (does the gate live on
-   the Session method, on the underlying verb, or on a
-   wrapping `AuthorizedSession`?) gets nailed down when both
-   scope docs are finalized together.
+None. All four stub open questions resolved above.
