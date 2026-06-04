@@ -117,12 +117,34 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   `nodes/1,2` arg shapes.
 - `SystemFlag` -- mutating flags (`MicrostateAccounting`,
   `MultiScheduling`, ...) with their typed value shapes.
+  Associated payload types carried by `SystemFlag` and
+  `SystemFlagPrevious` variants:
+  - `MicrostateAccountingAction` -- the `enable | disable |
+    reset` action value sent to
+    `system_flag(microstate_accounting, Action)`.
+  - `MultiSchedulingBlockState` -- the `blocked | blocked_normal
+    | unblocked` state carried by the `MultiScheduling` arm of
+    `SystemFlagPrevious` when the current flag value is a block
+    state.
+  - `MultiSchedulingState` -- the `blocked | blocked_normal |
+    enabled | disabled` state carried by the `MultiScheduling`
+    arm when the current value is a scheduler-state.
 - `SystemInfoValue` -- typed union per key: `String`,
   `UnsignedInteger`, `Integer`, `Boolean`, `EmuFlavor`,
   `BuildKind`, `LogicalProcessors`, `TimeOffset`,
   `TimeWarpMode`, `HeapSizes`, `OpaqueTerm` (for keys whose
   reply shape is complex and deferred to consumer-side
-  decoding).
+  decoding), plus the following variant payload types:
+  - `DynamicTrace` -- payload of `SystemInfoValue::DynamicTrace`;
+    decoded from `system_info(dynamic_trace)`. Variants:
+    `None`, `Dtrace`, `Systemtap`.
+  - `MultiSchedulingStatus` -- payload of
+    `SystemInfoValue::MultiScheduling`; decoded from
+    `system_info(multi_scheduling)`. Variants: `Enabled`,
+    `Blocked`, `BlockedNormal`, `Disabled`.
+  - `SystemLogger` -- payload of `SystemInfoValue::SystemLogger`;
+    decoded from `system_info(system_logger)`. Variants:
+    `Logger`, `Undefined`, `Pid(Pid)`.
 - `StatisticsValue` -- typed union per statistics key.
 - `MemorySnapshot` -- 9 typed `Option<u64>` fields for the
   full `memory()` proplist.
