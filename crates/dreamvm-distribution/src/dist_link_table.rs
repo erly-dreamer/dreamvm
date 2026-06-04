@@ -273,6 +273,31 @@ impl DistLocalMonitorTable {
             .collect()
     }
 
+    /// Drain all entries where the watcher is `watcher_pid`.
+    ///
+    /// Returns the drained `(ref, remote_target)` pairs. Used when the local
+    /// watcher exits: DREAM must send `DOP_DEMONITOR_P` to the remote peer for
+    /// each outstanding monitor, so the peer can clean up the monitored process's
+    /// `monitors_in` entry rather than holding a stale monitor forever.
+    ///
+    /// # OTP citation
+    ///
+    /// `erl_proc_sig_queue.c::erts_proc_exit_handle_monitor`: when the watcher
+    /// (origin) exits, OTP walks the origin monitor set and, for each remote
+    /// target, calls `erts_dsig_send_demonitor` (which emits `DOP_DEMONITOR_P`).
+    pub fn drain_by_watcher(&mut self, watcher_pid: &ErlPid) -> Vec<(ErlRef, ErlPid)> {
+        let mut drained = Vec::new();
+        self.monitors.retain(|(ref_, watcher, target)| {
+            if watcher == watcher_pid {
+                drained.push((ref_.clone(), target.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        drained
+    }
+
     /// Number of recorded local-origin monitors (for tests and diagnostics).
     pub fn len(&self) -> usize {
         self.monitors.len()
@@ -449,5 +474,77 @@ mod tests {
 
         t.remove(&ref_);
         assert!(t.is_empty(), "demonitor drops the local-origin entry");
+    }
+
+    // -----------------------------------------------------------------------
+    // drain_by_watcher (watcher-exit cleanup for dist monitors)
+    // -----------------------------------------------------------------------
+
+    /// `drain_by_watcher` returns and removes every entry where the given pid is
+    /// the watcher, leaving entries for other watchers intact.
+    ///
+    /// OTP: `erts_proc_exit_handle_monitor` walks the origin-monitor set and
+    /// emits `DOP_DEMONITOR_P` for each remote entry when the watcher exits.
+    #[test]
+    fn drain_by_watcher_removes_matching_entries_and_leaves_others() {
+        let mut t = DistLocalMonitorTable::new();
+        let watcher1 = pid("dream@host", 1);
+        let watcher2 = pid("dream@host", 2);
+        let target1 = pid("otp@host", 9);
+        let target2 = pid("otp@host", 10);
+        let ref1 = mref(1);
+        let ref2 = mref(2);
+        let ref3 = mref(3);
+
+        t.insert(ref1.clone(), watcher1.clone(), target1.clone());
+        t.insert(ref2.clone(), watcher1.clone(), target2.clone());
+        t.insert(ref3.clone(), watcher2.clone(), target1.clone());
+
+        // Drain watcher1's two monitors.
+        let drained = t.drain_by_watcher(&watcher1);
+        assert_eq!(drained.len(), 2, "both watcher1 monitors must be drained");
+        assert!(drained.iter().any(|(r, t)| r == &ref1 && t == &target1));
+        assert!(drained.iter().any(|(r, t)| r == &ref2 && t == &target2));
+
+        // watcher2's entry must survive.
+        assert_eq!(t.len(), 1, "only watcher2's monitor remains");
+        assert!(
+            t.contains(&ref3),
+            "watcher2's ref must still be in the table"
+        );
+    }
+
+    /// `drain_by_watcher` on a watcher with no entries returns an empty vec
+    /// and leaves the table intact.
+    #[test]
+    fn drain_by_watcher_noop_for_unknown_watcher() {
+        let mut t = DistLocalMonitorTable::new();
+        let watcher = pid("dream@host", 1);
+        let no_match = pid("dream@host", 99);
+        let ref_ = mref(5);
+        t.insert(ref_.clone(), watcher, pid("otp@host", 2));
+
+        let drained = t.drain_by_watcher(&no_match);
+        assert!(drained.is_empty(), "no entries for an unknown watcher");
+        assert_eq!(t.len(), 1, "original entry untouched");
+    }
+
+    /// After `drain_by_watcher`, the table reports no `downs_on_nodedown` for
+    /// the drained watcher -- the entries are fully removed, not just hidden.
+    #[test]
+    fn drain_by_watcher_entries_absent_from_nodedown() {
+        let mut t = DistLocalMonitorTable::new();
+        let watcher = pid("dream@host", 1);
+        let target = pid("otp@host", 9);
+        let ref_ = mref(42);
+        t.insert(ref_.clone(), watcher.clone(), target);
+
+        t.drain_by_watcher(&watcher);
+
+        let downs = t.downs_on_nodedown();
+        assert!(
+            downs.is_empty(),
+            "drained entries must not appear in nodedown down list"
+        );
     }
 }

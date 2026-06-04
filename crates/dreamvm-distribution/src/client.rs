@@ -438,6 +438,82 @@ impl PeerConnection {
         self.local_monitors.insert(ref_, watcher, target);
     }
 
+    /// Send `DOP_MONITOR_P` to the peer and record the local-origin monitor.
+    ///
+    /// This is leg 1 of the dist monitor signal path: when a local process
+    /// (`watcher`) calls `erlang:monitor(process, RemotePid)`, DREAM must
+    /// send a `DOP_MONITOR_P` to the remote node so it registers the monitor
+    /// on the target process.  The connection-level record (`local_monitors`)
+    /// drives the nodedown fan-out (leg 4) if the peer drops before the target
+    /// exits.
+    ///
+    /// `local_id` resolves the locally-minted `watcher` pid to the registered
+    /// node + creation before it goes on the wire (C4c), matching OTP's
+    /// `enc_internal_pid` resolution in `external.c`.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_dsig_send_monitor` (line 1527):
+    /// `{DOP_MONITOR_P, Local pid, Remote pid or name, Ref}`.  The origin
+    /// monitor is recorded via `erts_monitor_dist_insert` in the same path.
+    pub async fn send_monitor_p(
+        &mut self,
+        watcher: &ErlPid,
+        target: &ErlPid,
+        ref_: ErlRef,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<(), DistError> {
+        let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
+        self.conn
+            .send(DistMessage::MonitorP {
+                from: wire_watcher,
+                to: MonitorTarget::Pid(target.clone()),
+                ref_: ref_.clone(),
+            })
+            .await?;
+        // Record after successful send so a send failure leaves no stale entry.
+        self.local_monitors
+            .insert(ref_, watcher.clone(), target.clone());
+        Ok(())
+    }
+
+    /// Send `DOP_DEMONITOR_P` to the peer and remove the local-origin entry.
+    ///
+    /// Called in two situations:
+    ///
+    /// 1. An explicit `erlang:demonitor/1,2` on a remote-pid monitor.
+    /// 2. The local watcher exits: `exit_local_process` walks the watcher's
+    ///    outstanding remote monitors and calls this for each, so the remote
+    ///    target's `monitors_in` is cleaned up rather than holding a stale entry.
+    ///
+    /// `local_id` resolves the locally-minted `watcher` pid (C4c).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_dsig_send_demonitor` (called from
+    /// `erts_proc_exit_handle_monitor` when the watcher exits, and from the
+    /// `demonitor/1,2` BIF path).  The control tuple is
+    /// `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
+    pub async fn send_demonitor_p(
+        &mut self,
+        watcher: &ErlPid,
+        target: &ErlPid,
+        ref_: &ErlRef,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<(), DistError> {
+        let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
+        self.conn
+            .send(DistMessage::DemonitorP {
+                from: wire_watcher,
+                to: MonitorTarget::Pid(target.clone()),
+                ref_: ref_.clone(),
+            })
+            .await?;
+        // Remove the connection-level record after a successful send.
+        self.local_monitors.remove(ref_);
+        Ok(())
+    }
+
     /// Send a DREAM `Term` message to `to` over this connection.
     ///
     /// Encodes `msg` to ETF and wraps it in a `DOP_SEND_SENDER` when the peer
