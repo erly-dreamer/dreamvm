@@ -135,12 +135,31 @@ pub enum Guard {
     IsPid(Expr),
     /// `{'is_number', E}`.
     IsNumber(Expr),
+    /// `{'is_reference', E}`.
+    IsReference(Expr),
+    /// `{'is_port', E}`.
+    IsPort(Expr),
+    /// `{'is_function', E}`.
+    IsFunction(Expr),
+    /// `{'is_map', E}`.
+    IsMap(Expr),
+    /// `{'is_boolean', E}`.
+    IsBoolean(Expr),
     /// `{'not', G}`.
     Not(Box<Guard>),
     /// `{'and', G1, G2}`.
     And(Box<Guard>, Box<Guard>),
     /// `{'or', G1, G2}`.
     Or(Box<Guard>, Box<Guard>),
+    /// `{'andalso', G1, G2}` -- short-circuit AND. In DREAM's match-spec
+    /// evaluator (no side effects in sub-guards), semantically equivalent
+    /// to `And` but kept as a distinct arm so error reporting and future
+    /// short-circuit-evaluation-divergence stays principled.
+    AndAlso(Box<Guard>, Box<Guard>),
+    /// `{'orelse', G1, G2}` -- short-circuit OR.
+    OrElse(Box<Guard>, Box<Guard>),
+    /// `{'xor', G1, G2}`.
+    Xor(Box<Guard>, Box<Guard>),
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +417,26 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             check_arity(elems, 2, &op)?;
             Ok(Guard::IsNumber(compile_expr(&elems[1])?))
         }
+        "is_reference" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsReference(compile_expr(&elems[1])?))
+        }
+        "is_port" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsPort(compile_expr(&elems[1])?))
+        }
+        "is_function" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsFunction(compile_expr(&elems[1])?))
+        }
+        "is_map" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsMap(compile_expr(&elems[1])?))
+        }
+        "is_boolean" => {
+            check_arity(elems, 2, &op)?;
+            Ok(Guard::IsBoolean(compile_expr(&elems[1])?))
+        }
         "not" => {
             check_arity(elems, 2, &op)?;
             Ok(Guard::Not(Box::new(compile_guard(&elems[1])?)))
@@ -416,13 +455,35 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
                 Box::new(compile_guard(&elems[2])?),
             ))
         }
+        "andalso" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::AndAlso(
+                Box::new(compile_guard(&elems[1])?),
+                Box::new(compile_guard(&elems[2])?),
+            ))
+        }
+        "orelse" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::OrElse(
+                Box::new(compile_guard(&elems[1])?),
+                Box::new(compile_guard(&elems[2])?),
+            ))
+        }
+        "xor" => {
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::Xor(
+                Box::new(compile_guard(&elems[1])?),
+                Box::new(compile_guard(&elems[2])?),
+            ))
+        }
         other => Err(format!(
             "unsupported guard operator '{other}'; supported: \
              ==, /=, =:=, =/=, <, >, =<, >=, is_integer, is_atom, \
              is_float, is_list, is_tuple, is_binary, is_pid, is_number, \
-             not, and, or. Complex guard forms (orelse, andalso with side \
-             effects, arithmetic/BIF guard calls) are deferred alongside the \
-             full DMC opcode set."
+             is_reference, is_port, is_function, is_map, is_boolean, \
+             not, and, or, andalso, orelse, xor. Arithmetic / bitwise / BIF \
+             guard calls (size, length, hd, tl, +, -, band, bsl, ...) are \
+             deferred."
         )),
     }
 }
@@ -656,6 +717,20 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         Guard::IsBinary(e) => Some(eval_expr(e, obj, bindings).is_binary()),
         Guard::IsPid(e) => Some(eval_expr(e, obj, bindings).is_pid()),
         Guard::IsNumber(e) => Some(eval_expr(e, obj, bindings).is_number()),
+        Guard::IsReference(e) => Some(eval_expr(e, obj, bindings).is_reference()),
+        Guard::IsPort(e) => Some(eval_expr(e, obj, bindings).is_port()),
+        Guard::IsFunction(e) => Some(eval_expr(e, obj, bindings).is_function()),
+        Guard::IsMap(e) => Some(eval_expr(e, obj, bindings).is_map()),
+        Guard::IsBoolean(e) => {
+            // is_boolean = atom `true` or atom `false`. Matches the
+            // `erlang:is_boolean/1` BIF in dreamvm-bif-erlang (the only
+            // BEAM-faithful definition: see type_tests.rs).
+            let v = eval_expr(e, obj, bindings);
+            Some(matches!(
+                &v.0,
+                dreamvm_term::Repr::Atom(a) if matches!(a.atom().as_str(), "true" | "false")
+            ))
+        }
         Guard::Not(inner) => eval_guard(inner, obj, bindings).map(|b| !b),
         Guard::And(a, b) => {
             let av = eval_guard(a, obj, bindings)?;
@@ -672,6 +747,32 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
             } else {
                 eval_guard(b, obj, bindings)
             }
+        }
+        // `andalso` / `orelse` are short-circuit boolean ops. In DREAM's
+        // match-spec evaluator there are no side effects in sub-guards,
+        // so the observable behaviour is identical to `And` / `Or`. The
+        // distinct arms exist so any future short-circuit divergence
+        // (e.g. exception-on-RHS-eval semantics) stays representable.
+        Guard::AndAlso(a, b) => {
+            let av = eval_guard(a, obj, bindings)?;
+            if !av {
+                Some(false)
+            } else {
+                eval_guard(b, obj, bindings)
+            }
+        }
+        Guard::OrElse(a, b) => {
+            let av = eval_guard(a, obj, bindings)?;
+            if av {
+                Some(true)
+            } else {
+                eval_guard(b, obj, bindings)
+            }
+        }
+        Guard::Xor(a, b) => {
+            let av = eval_guard(a, obj, bindings)?;
+            let bv = eval_guard(b, obj, bindings)?;
+            Some(av ^ bv)
         }
     }
 }
