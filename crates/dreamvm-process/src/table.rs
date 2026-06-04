@@ -912,7 +912,7 @@ impl ProcessTable {
     /// sequence walks the link set and monitor table in order.
     pub fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
         // Collect links and monitors before mutating other processes.
-        let (links, monitors_in, exit_pid_term, is_normal) = {
+        let (links, monitors_in, monitors_out, exit_pid_term, is_normal) = {
             let proc = match self.processes.get_mut(pid) {
                 Some(p) => p,
                 None => return, // already gone
@@ -925,10 +925,43 @@ impl ProcessTable {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            // monitors_out is keyed by ref (value = target PID). Captured so
+            // we can remove the symmetric `monitors_in` entry from each
+            // target before the dying watcher's record is dropped -- without
+            // this, the target retains a stale entry pointing at a dead
+            // observer, and a later exit on the target would walk a
+            // dangling pid that may now be reused by a new child the
+            // supervisor restarted under the same slot.
+            //
+            // OTP: `erts_continue_exit_process` (erl_process.c:14559) walks
+            // the exiting process's monitor tree and calls
+            // `erts_proc_exit_handle_monitor`; in the `origin` arm (the
+            // dying process WAS the watcher) it issues a demonitor to the
+            // target so both halves come down atomically. We mirror that
+            // local half here.
+            let monitors_out: Vec<(ErlRef, ErlPid)> = proc
+                .monitors_out
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             let exit_pid_term = proc.pid.clone();
             let is_normal = reason.is_normal();
-            (links, monitors_in, exit_pid_term, is_normal)
+            (links, monitors_in, monitors_out, exit_pid_term, is_normal)
         };
+
+        // Symmetric cleanup of monitors_out: the dying process was the
+        // watcher; each target's monitors_in still references this
+        // about-to-die pid. Drop those entries now so a later exit on the
+        // target does not iterate a stale ref + dead-watcher tuple. The
+        // ProcessTable holds the canonical state for in-VM monitors; no
+        // dist DEMONITOR is needed for local-only refs (the remote-pid
+        // monitor path is separately tracked in DistConnection and is its
+        // own task -- see backlog "Implement dist monitor signal path").
+        for (ref_id, target_pid) in &monitors_out {
+            if let Some(target_proc) = self.processes.get_mut(target_pid) {
+                target_proc.monitors_in.remove(ref_id);
+            }
+        }
 
         // Propagate exit signal to each linked process by ENQUEUEING a
         // `Signal::Exit { link_exit: true }` into the linked process's signal
@@ -1846,6 +1879,37 @@ mod tests {
         assert!(t.contains(&target), "target must survive observer's exit");
         let tgt = t.get(&target).unwrap();
         assert_eq!(tgt.mailbox.len(), 0, "target must receive no messages");
+    }
+
+    #[test]
+    fn exit_clears_stale_monitors_in_on_targets() {
+        // When a watcher exits, its `monitors_out` entries reference targets
+        // whose `monitors_in` still point at the dead watcher. Without the
+        // symmetric cleanup, a later exit on the target would walk the stale
+        // ref + dead-watcher tuple and could deliver DOWN to a reused pid.
+        // This is the supervisor `unexpected DOWN` symptom (H1 from the
+        // post-v0.5 backlog diagnosis).
+        let mut t = table();
+        let observer = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let r = make_ref(31);
+        t.monitor(&observer, &target, r.clone());
+
+        // Pre-condition: target's monitors_in has the ref + watcher tuple.
+        let in_before = t.get(&target).unwrap().monitors_in.clone();
+        assert_eq!(in_before.len(), 1, "monitor must register on target");
+        assert_eq!(in_before.get(&r), Some(&observer));
+
+        // Observer exits.
+        t.exit_process(&observer, ExitReason::Abnormal(Term::from(1i64)));
+
+        // Post-condition: target's monitors_in has the entry cleared.
+        let in_after = &t.get(&target).unwrap().monitors_in;
+        assert!(
+            in_after.is_empty(),
+            "target's monitors_in must be cleared after observer exits; \
+             got {in_after:?}"
+        );
     }
 
     // -----------------------------------------------------------------------
