@@ -146,8 +146,8 @@ pub struct ImproperListAtom {
 
 impl ImproperListAtom {
     /// Crate-private constructor. All callers outside this crate must
-    /// go through [`TypeCtx::improper_list_tail`] or the higher-level
-    /// improper-list constructors.
+    /// go through [`crate::ctx::TypeCtx::improper_list_tail`] or the
+    /// higher-level improper-list constructors.
     pub(crate) fn new(head: Type, term: Type) -> Self {
         Self { head, term }
     }
@@ -198,8 +198,9 @@ pub enum AtomKind {
     ProperList(Type),
     /// A non-empty, possibly-improper list with a custom termination.
     /// The payload is an [`ImproperListAtom`] newtype; use
-    /// [`TypeCtx::improper_list_tail`] (or the higher-level constructors)
-    /// to build one -- the newtype's constructor is crate-private so
+    /// [`crate::ctx::TypeCtx::improper_list_tail`] (or the higher-level
+    /// constructors) to build one -- the newtype's constructor is
+    /// crate-private so
     /// the structural invariant is enforced by construction.
     ///
     /// Semantically: `mu X. term | Cons(head, X)`, i.e. OTP's
