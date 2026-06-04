@@ -56,8 +56,8 @@ Items in `backlog.md`, in priority order:
   (in flight as parallel oracle-build chunks), then
   app-runtime + net-kernel + pg + global, then the
   cluster/cluster-mutate inline-parsing entries.
-- **Periodic-audit continuation.** Axis-3 batch 6, axis-4
-  batch 5, axis-2 batch 3.
+- **Periodic-audit continuation.** Axis-3 batch 7 (next
+  periodic-audit slice), axis-4 batch 5, axis-2 batch 3.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
   Needed before cover-tokio's form-patch + ClusterCoverSession
   deferrals can close.
@@ -84,34 +84,27 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Multi-track wave (2026-06): persistent-term oracle pilot +
-axis-3-b5 + axis-3-b4 + axis-4-b4 reframings.** Four parallel
-threads landed.
+**Axis-3 batch 6 drift-fix wave (2026-06): 7 drift + 1 cosmetic,
+7 scope docs.** All 8 findings from the test-discipline-axis-3-
+batch-6-2026-06 audit closed.
 
-- **persistent-term oracle (pilot).** ADR-0008 differential
-  oracle landed for `erly-persistent-term`: xtask probe
-  drives `persistent_term:put/2` to set state, rpc:call
-  captures `term_to_binary(Reply)` hex for 10 BIF scenarios,
-  Rust test decodes via erly-etf and asserts each
-  `parse_*_reply` typed result. Pilot for the queued 9
-  remaining BIF-codec oracle chunks.
-- **Axis-3 batch 5 (6 scope docs):** supervisor-host-core
-  test count corrected (4 -> 10) with F-0003/F-0007 markers;
-  genserver-core callback_dispatch.rs documented;
-  beam-format probe.rs + otp29 fixture declared;
-  crashdump with-distribution overclaim tightened;
-  elixir-quoted third fixture added; erl-ast
-  proptest_round_trip filename + missing test files
-  corrected.
-- **Axis-3 batch 4 leftover:** erly-cprof-blocking realotp
-  framing corrected (`#[ignore]` -> `OtpFixture` self-skip).
-- **Axis-4 batch 4 (6 crates):** ADR-0016 miscitation
-  removed from erly-app-runtime / erly-net-kernel / erly-pg
-  / erly-global BIF codecs; ADR-0015 category-error removed
-  from erly-cluster / erly-cluster-mutate. All six reframed
-  to deferred-with-engineering-reason under ADR 0008 +
-  ADR 0017 with concrete write-BIF / fixture-lifecycle
-  blockers and triggers.
+- **erly-epmd:** Removed overclaiming oracle scenario ("non-empty
+  extra echoed in PORT2_RESP") from the test strategy; the deferred
+  section already accurately described its status.
+- **erly-epmd-blocking:** Corrected DoD and test strategy from
+  `#[ignore]` mechanics to the actual inline `epmd_available()`
+  self-skip; fixed the `cargo test` invocation (no `--ignored`).
+- **erly-dialect (cosmetic):** "Five" -> "Six" integration test files.
+- **erly-symbols:** Added per-file bullets for 5 external test files
+  (105 tests) and 46 inline tests across 5 source files.
+- **erly-childspec:** Added inline unit test bullet for 6 Shutdown
+  boundary-condition tests in src/extract.rs.
+- **erly-app-resource:** Updated fixture count (Five -> Eight);
+  added full_properties.app.src to DoD fixture table.
+- **erly-boot-script:** Added probe.rs (22 tests) to both DoD and
+  test strategy.
+- **erly-source:** Added error_snippet.rs (3 tests) and
+  incremental.rs (1 test) to test strategy.
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
