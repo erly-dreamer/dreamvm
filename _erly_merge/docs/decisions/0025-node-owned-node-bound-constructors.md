@@ -7,18 +7,18 @@ Date: 2026-05-19
 
 ADR 0022 introduced the **standalone** vs **Node-bound**
 constructor pattern for client-style crates (`erly-rpc` and the
-phase-9.5 `-live` wrappers). ADR 0024 made the Node-bound
+phase-9.5 `-blocking` clients). ADR 0024 made the Node-bound
 constructor the canonical multi-family adapter-sharing entry
 point and named its anticipated signature uniformly as
-`XLive::with_node(&Node, ...)`.
+`XBlocking::with_node(&Node, ...)`.
 
 The signature as written cannot live in the client crate. The
 crates that own the standalone constructors are layer 4
-(`erly-rpc`) or layer 5 (the `-live` wrappers); `erly-node-blocking` is
+(`erly-rpc`) or layer 5 (the `-blocking` clients); `erly-node-blocking` is
 layer 7. `cargo xtask check-layers` forbids upward deps, and
 Cargo would refuse the cycle besides (`erly-node-blocking` already
 depends on `erly-rpc` and -- once the Node-bound surface lands
-on each family -- will depend on every `-live` crate too).
+on each family -- will depend on every `-blocking` client crate too).
 
 ADR 0024's *Implementation sequencing* section explicitly
 deferred the resolution:
@@ -32,20 +32,20 @@ Wave 4 has shipped `erly-node-blocking` at `ready (v0.1)`. The first
 Node-hosted consumer surface (a multi-family RPC wishlist entry
 from a downstream operator tool) is the forcing
 function ADR 0022 named. The deferred question is now in the
-critical path: every `-live` crate's scope-doc declaration of
-`XLive::with_node(&Node, ...)` is aspirational until this is
+critical path: every `-blocking` client crate's scope-doc declaration of
+`XBlocking::with_node(&Node, ...)` is aspirational until this is
 resolved, and the next phase of buildouts cannot ship that
 constructor under any signature.
 
 The three options ADR 0024 enumerated:
 
-1. **Feature-gated dep.** `erly-rpc` (and each `-live` crate)
+1. **Feature-gated dep.** `erly-rpc` (and each `-blocking` crate)
    declares an optional `node` feature that pulls in
    `erly-node-blocking`, gating the `with_node` constructor behind it.
 
-2. **Sibling `erly-X-live-node` adapter crate per family.** A
+2. **Sibling `erly-X-blocking-node` adapter crate per family.** A
    new layer-7 crate per client family, each exposing a thin
-   constructor that builds the underlying `XLive` from a Node
+   constructor that builds the underlying blocking client from a Node
    handle plus the family's existing `with_adapter` entry point.
 
 3. **Move the entry point onto `Node`.** `Node::start_rpc(...)`
@@ -435,8 +435,8 @@ impl Node {
     pub fn start_rpc(&mut self, peer: &NodeName, spawn_negotiated: bool)
         -> Result<(Rpc, NodePeerHandle, Pid, Mailbox), NodeError>;
 
-    pub fn start_process_info_live(&mut self, peer: &NodeName)
-        -> Result<(ProcessInfoLive<NodePeerHandle>, Pid, Mailbox), NodeError>;
+    pub fn start_process_info_blocking(&mut self, peer: &NodeName)
+        -> Result<(ProcessInfoBlocking<NodePeerHandle>, Pid, Mailbox), NodeError>;
     // ... one per family; `spawn_negotiated` derived from the
     //     peer's negotiated DFlags for the `-live` families ...
 }

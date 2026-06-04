@@ -94,10 +94,13 @@ This ADR makes that the documented direction.
 
 ## Decision
 
-**`with_node(&Node)` is the canonical multi-family adapter-
-sharing entry point on every phase-9.5 `-live` wrapper.** The
-existing `connect` and `with_adapter` constructors stay; their
-roles narrow to specific consumer profiles.
+**`Node::start_X` is the canonical multi-family Node-bound entry
+point for phase-9.5 `-blocking` clients.** (Note: this ADR
+originally named `XLive::with_node(&Node)` as the entry point;
+ADR 0025 moved the constructor onto `Node` to resolve the layer
+rule, and ADR 0032 renamed `-live` to `-blocking`.) The
+existing `connect` and `with_adapter` constructors stay on the
+client crate; their roles narrow to specific consumer profiles.
 
 The three entry points and their domains:
 
@@ -140,7 +143,7 @@ Rust-side services use `with_node`.
 
 ### Scope
 
-This ADR governs phase-9.5 `-live` wrappers covered by ADR 0017
+This ADR governs phase-9.5 `-blocking` clients covered by ADR 0017
 (trigger-and-collect and lifecycle-style BIF-query clients). It
 applies uniformly to:
 
@@ -157,7 +160,7 @@ applies uniformly to:
   `erly-file-blocking`.
 - `erly-cluster`'s `Session<'a, A>` already follows a
   borrow-based shape (`Session::new(&mut Rpc, &mut Adapter)`);
-  it is not a `-live` wrapper and falls outside this ADR's
+  it is not a `-blocking` client and falls outside this ADR's
   surface, but the `Session`-on-`Node` ergonomics surface
   ADR 0017 deferred can be revisited with the `with_node`
   pattern in mind.
@@ -195,25 +198,25 @@ crate's status:
 ## Consequences
 
 - **Three entry points, three profiles, no overlap of intent.**
-  The reader of a `-live` crate's scope doc and `Cargo.toml`
-  gets a clear answer to "which constructor matches my
-  deployment shape" without spelunking through ADRs.
+  The reader of a `-blocking` client crate's scope doc and
+  `Cargo.toml` gets a clear answer to "which constructor matches
+  my deployment shape" without spelunking through ADRs.
   `with_adapter`'s scope-doc framing changes from "escape
   hatch" to "first-class for non-default transports."
-  `with_node` becomes the explicit answer to "I have a real
+  `Node::start_X` becomes the explicit answer to "I have a real
   Node; how do I share its connection."
 
 - **The `Adapter` trait stays at the sans-io tier.** TLS
-  remains out-of-scope for embedding inside `-live` crates per
-  `capability-family-shape.md`. The seam between transport choice
-  and `-live` client lives at the `Adapter` trait, where
-  ADR 0017 placed it.
+  remains out-of-scope for embedding inside `-blocking` client
+  crates per `capability-family-shape.md`. The seam between
+  transport choice and the blocking client lives at the `Adapter`
+  trait, where ADR 0017 placed it.
 
 - **No new umbrella crate.** The "unified ergonomics surface"
   ADR 0017 deferred is achieved through the Node (already a
   planned crate per Wave 4), not through a new
-  `erly-live-session` crate. Each `-live` crate stays focused
-  per ADR 0017's discipline.
+  `erly-blocking-session` crate. Each `-blocking` client crate
+  stays focused per ADR 0017's discipline.
 
 - **Standalone consumers pay nothing.** `connect` stays the
   simplest path. Mode-A tools that want one family from one
@@ -232,13 +235,13 @@ crate's status:
   N connections per session as the explicit cost. The wishlist
   doc rewrite at the end of the sweep captures this trade-off.
 
-- **Scope-doc obligation.** Every `-live` crate's scope doc
-  carries an *Entry points* section that names all three
+- **Scope-doc obligation.** Every `-blocking` client crate's scope
+  doc carries an *Entry points* section that names all three
   constructors. The section makes the consumer-profile-to-
   constructor mapping explicit. New `-blocking` crates in the
   wishlist sweep ship the section from day one. Existing
-  `-live` crates add the section in the Wave 4 sweep that
-  introduces `with_node`.
+  `-blocking` crates add the section in the Wave 4 sweep that
+  introduces `Node::start_X`.
 
 - **`erly-cluster`'s `Session` ergonomics question is no
   longer load-bearing here.** ADR 0017 lines 292-296 paired
@@ -266,17 +269,17 @@ crate's status:
 
 - **`LiveSession` umbrella crate that re-exports each
   family.** Largest API surface and re-exports the universe.
-  Fights ADR 0017's whole point: each `-live` crate is
+  Fights ADR 0017's whole point: each `-blocking` client crate is
   focused; the umbrella defeats that focus at the import
   layer. The Node achieves the same ergonomic outcome
   through a single crate that already had a reason to exist.
 
-- **Adding `with_node` only to a subset of `-live` crates.**
+- **Adding `with_node` only to a subset of `-blocking` clients.**
   Considered briefly (only the crates the erly-node tool
   uses today). Rejected: the pattern is uniform and the
   scope-doc framing is uniform. Selective rollout means
-  future `-live` crates need to re-derive the question each
-  time a new consumer surfaces.
+  future `-blocking` client crates need to re-derive the question
+  each time a new consumer surfaces.
 
 - **Hiding the standalone constructor.** Considered as the
   "right design wins, no backcompat" version that recasts
@@ -297,7 +300,7 @@ crate's status:
   `SpawnHandler`; orthogonal but in the same Node-design
   family.
 - **`docs/stewardship/capability-family-shape.md`** -- the shape
-  every `-live` crate follows. Gains an *Entry points*
+  every `-blocking` client crate follows. Gains an *Entry points*
   reference and a `with_adapter`-for-TLS clarification in the
   capability-family-shape doc pass that lands alongside this ADR.
 - **`docs/crates/erly-node-blocking.md`** -- the Node scope doc;

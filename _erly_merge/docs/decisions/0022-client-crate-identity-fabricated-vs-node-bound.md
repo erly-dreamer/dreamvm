@@ -135,14 +135,15 @@ branch on which constructor was used.
 
 ### Pattern generalises to phase-9.5 wrappers
 
-Every phase-9.5 `-live` client wrapper that today takes a
+Every phase-9.5 `-blocking` client wrapper that takes a
 `Connection` (or wraps `erly-rpc::Rpc` internally) gains the
 same two-constructor split:
 
-- `XLive::connect(conn: Connection) -> XLive` (or current
-  shape) -- standalone, fabricates identity through erly-rpc.
-- `XLive::with_node(node: &Node) -> Result<XLive, ...>` --
-  Node-bound, threads through to `Rpc::with_node` internally.
+- `XBlocking::connect(conn: Connection) -> XBlocking` (or
+  current shape) -- standalone, fabricates identity through
+  erly-rpc. (`with_node` moved to `Node::start_X` per ADR 0025.)
+- `Node::start_X_blocking(&mut self, peer, ...) -> Result<...>`
+  -- Node-bound, threads through to `Rpc::with_node` internally.
 
 The wrappers do not need their own `LocalCaller` -- they
 inherit it transitively from erly-rpc.
