@@ -208,9 +208,33 @@ this doc becomes a graveyard.
   **Trigger:** maintainer-pulled per remaining item; the pilot
   pattern (1 commit per mode, serial sonnet dispatch, partial-
   strikethrough scope-doc convention) is proven and applies
-  cleanly to modes 6 and 7. Modes 5 and 8 need a design pass first.
-  OtpFixture extensions each carry their own setup complexity
-  (TLS cert config, BEAMASM build probe, multi-node coordination).
+  cleanly to modes 6 and 7. Modes 5 and 8 need a design pass first
+  (recorded in `by-design.md`). OtpFixture extensions each carry
+  their own setup complexity (TLS cert config, BEAMASM build probe,
+  multi-node coordination).
+
+  Pilot follow-ups (cosmetic, batch when convenient):
+  - **`Mode::WithExit` / `Mode::Fanout` / `Mode::InboundCall` are
+    one-shot; switch the inline fields to `Option<...>` and use
+    `Option::take()` in the `poll` arm** so the one-shot semantics
+    are structurally visible and the owned fields don't stay dead
+    after emission. Fresh-eyes review concern C2 on the `with_exit`
+    pilot; applies equally to the other one-shot modes.
+  - **`with_inbound_call` companion round-trip test in
+    `erly-node-blocking`.** The harness test
+    `with_inbound_call_send_captures_reply` hand-rolls an
+    `AliasSend` rather than driving `Node::reply_gen_call` to
+    produce one. The cross-crate round-trip belongs in
+    `erly-node-blocking::tests`, not the mock crate.
+  - **`with_slow_drain` wall-clock decoupling note in the harness
+    scope doc.** The mock's `pending_polls` counter decrements per
+    `poll` regardless of wall-time; consumers using
+    `send_blocking(deadline=100ms)` need to be aware -- the mock
+    does not model real wall-time, only poll-count latency. Worth
+    one sentence in `erly-otp-harness.md` `Test strategy`.
+  - **OtpFixture extensions numbering gap.** Items 1, 2, 4, 5, 6
+    in the *Pending implementation (foundation buildout)* list
+    (item 3 was removed at some point). Renumber on next touch.
 
 - **Multi-toolchain fixture regeneration infrastructure.** The
   workspace pins one OTP version in `mise.toml`; per-row fixture
