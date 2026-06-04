@@ -219,7 +219,53 @@ pub fn <verb>(
 ) -> Result<(PendingId, DistMessage, ReplyParser<T>), MutateError>;
 ```
 
+### `ReplyParser<T>`
+
+The central return component for every verb. Step 4 of the
+(build, send, poll, parse) dance: feed the received `Term`
+reply through `parse` to get the typed result.
+
+```text
+pub struct ReplyParser<T> { /* ... */ }
+
+impl<T> ReplyParser<T> {
+    pub fn parse(self, reply: erly_etf::Term) -> Result<T, ReplyParseError>;
+}
+```
+
+`is_badrpc` detection runs before the success-shape
+pattern-match inside every `parse` call (per the CLAUDE.md
+pitfall). Consumers building their own (build, send, poll)
+loop feed the polled `Term` here; `MutateSession` calls
+`parse` internally after polling.
+
 ### `process` submodule
+
+```text
+pub struct ExitOpts {
+    /// Signal priority override (OTP 26+, `erlang:exit/3` option list).
+    /// `None` sends with default priority.
+    pub priority: Option<ExitPriority>,
+}
+
+pub enum ExitPriority {
+    Normal,
+    High,
+    Max,
+}
+
+pub struct SuspendOpts {
+    /// Send the suspend signal asynchronously (`asynchronous` atom in
+    /// OTP option list; `erlang.erl:6367`). Default `false`.
+    pub asynchronous: bool,
+    /// Do not suspend if the target is already suspending another
+    /// process (`unless_suspending`; `erlang.erl:6378`).
+    pub unless_suspending: bool,
+    /// Do not actually suspend, only test applicability
+    /// (`no_suspending`; `erlang.erl:6383`). Default `false`.
+    pub no_suspending: bool,
+}
+```
 
 ```text
 pub fn exit(rpc: &mut Rpc, pid: Pid, reason: Term)
@@ -401,7 +447,7 @@ pub fn start_child(rpc: &mut Rpc, sup: SupervisorRef, spec_or_args: Term)
     -> Result<(PendingId, DistMessage, ReplyParser<StartChildResult>), MutateError>;
 
 pub fn restart_child(rpc: &mut Rpc, sup: SupervisorRef, id: Term)
-    -> Result<(PendingId, DistMessage, ReplyParser<RestartChildResult>), MutateError>;
+    -> Result<(PendingId, DistMessage, ReplyParser<RestartChildOk>), MutateError>;
 
 pub fn terminate_child(rpc: &mut Rpc, sup: SupervisorRef, id: Term)
     -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError>;
@@ -411,11 +457,32 @@ pub fn delete_child(rpc: &mut Rpc, sup: SupervisorRef, id: Term)
 ```
 
 All four delegate their wire encoding and reply decoding to
-`erly-supervisor` (the ready layer-4 ADR-0017 codec). Types
-`SupervisorRef`, `StartChildResult`, `RestartChildResult` are
-`pub use erly_supervisor::{SupervisorRef, StartChildResult,
-RestartChildResult}`. `ChildId` is `Term` (same as
-`erly-supervisor`'s encoding; any term can be a child id).
+`erly-supervisor` (the ready layer-4 ADR-0017 codec).
+
+`SupervisorRef` is **locally defined** in `erly-cluster-mutate`:
+
+```text
+pub enum SupervisorRef {
+    Pid(Pid),
+    Name(Atom),
+}
+```
+
+It accepts both a `Pid` and a local registered `Name`, which is
+the shape mutation callers need (you might restart a child of
+a supervisor you know only by name). `erly-supervisor`'s own
+`SupervisorRef` has a different shape; this crate's version is
+purpose-built for the RPC call site.
+
+`StartChildResult` and `RestartChildOk` are re-exported from
+`erly-supervisor`:
+
+```text
+pub use erly_supervisor::{StartChildResult, RestartChildOk};
+```
+
+`ChildId` is `Term` (same as `erly-supervisor`'s encoding;
+any term can be a child id).
 
 `start_child` is included because a deployment controller that
 dynamically manages a `simple_one_for_one` supervisor must be
@@ -491,7 +558,7 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
         -> Result<StartChildResult, SessionError<A::Error>>;
     pub fn restart_child(&mut self, sup: SupervisorRef, id: Term,
                          timeout: Duration)
-        -> Result<RestartChildResult, SessionError<A::Error>>;
+        -> Result<RestartChildOk, SessionError<A::Error>>;
     pub fn terminate_child(&mut self, sup: SupervisorRef, id: Term,
                            timeout: Duration)
         -> Result<(), SessionError<A::Error>>;
