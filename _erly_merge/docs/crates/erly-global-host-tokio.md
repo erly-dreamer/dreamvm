@@ -80,10 +80,22 @@ This bridge declares no additional scope beyond the core.
 
 ## Test strategy
 
-`tests/registry.rs` mirrors the blocking sibling's coverage over a real
-`erly-node-tokio` `Node` (subscribed mailboxes for liveness, dead-pid
-overwrite, remote-pid routing, multi-name opt-in, non-atom term names,
-`send` semantics). The cross-substrate behavioural proof lives in
+`tests/registry.rs` (17 tests) covers the core registry semantics over
+a real `erly-node-tokio` `Node`: liveness gating, dead-pid overwrite,
+remote-pid routing, multi-name opt-in, non-atom term names, `send`
+semantics, `PidAlreadyRegistered`, idempotent unregister, and
+`NotRegistered` on dead-pid send.
+
+Five blocking scenarios are not yet present in the tokio suite:
+`register_two_different_pids_under_different_names_succeeds`,
+`whereis_name_returns_pid_after_subscribe`,
+`send_distinguishes_same_name_different_creation_as_remote`,
+`distinct_term_names_do_not_collide`, and
+`multi_name_rejected_by_default`. These are deferred; the core
+semantics they exercise are covered by the blocking sibling and the
+cross-substrate battery.
+
+The cross-substrate behavioural proof lives in
 `erly-global-host-core/tests/cross_substrate.rs`.
 
 Differential oracle (ADR 0008): N/A at v0.1 -- local registry is in-memory
@@ -118,11 +130,12 @@ substrate guard; `unregister_name` / `registered_names` /
   `whereis_name`, `send` acquire `NodeSubstrateGuard` per call;
   `unregister_name`, `registered_names`, `registered_count` are pure
   registry ops (no guard).
-- Full parity surface vs blocking sibling: liveness gating, dead-pid
-  overwrite, remote routing, multi-name opt-in, non-atom term names,
-  `PidAlreadyRegistered`, idempotent unregister, `NotRegistered` on dead
-  pid send -- all present.
-- 17 parity tests (`tests/registry.rs`).
+- Core registry semantics tested in `tests/registry.rs` (17 tests):
+  liveness gating, dead-pid overwrite, remote routing, multi-name
+  opt-in, non-atom term names, `PidAlreadyRegistered`, idempotent
+  unregister, `NotRegistered` on dead-pid send.
+- Five blocking scenarios deferred (not yet in tokio suite): see
+  Test strategy for the list.
 
 ---
 
