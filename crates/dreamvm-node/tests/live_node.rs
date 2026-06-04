@@ -43,8 +43,10 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_resources::DistInbox;
 
 /// Connect `DreamNode` to a live OTP node, register a local name, and drive the
 /// receive loop.  Self-skips when `TEST_ERL_SNAME` is unset.
@@ -94,12 +96,16 @@ async fn dream_node_connects_and_routes_reg_send() {
     // zero messages; with an inbound REG_SEND to `echo` it resolves the name
     // against ProcessTable and delivers to the mailbox.  We poll a few times to
     // give a manually-driven peer send time to arrive, then report what landed.
+    //
+    // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
+    let (tx, rx) = DistInbox::new();
     let mut routed = 0usize;
     for _ in 0..5 {
         routed += node
-            .poll_all(&mut proc_table)
+            .poll_all(&tx)
             .await
             .expect("poll_all must not error against a live peer");
+        apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
         if !proc_table
             .get(&echo_pid)
             .map(|p| p.mailbox.is_empty())

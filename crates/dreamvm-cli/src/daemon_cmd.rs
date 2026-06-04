@@ -986,18 +986,15 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         flush_pending_dist_monitors(node, scheduler).await;
         flush_pending_dist_demonitors(node, scheduler).await;
 
-        // 3b. Deliver `{nodeup, Node}` to monitor_nodes subscribers for
-        //     any peer that joined since the last drain. Required by
-        //     OTP pg/data_publisher to converge cross-node state: the
-        //     publisher subscribes via `net_kernel:monitor_nodes(true)`
-        //     and on each `{nodeup, Node}` probes the remote scope.
-        let _ = node.drain_pending_nodeups(scheduler.process_table_mut());
-
-        // 3. Poll every peer once, routing inbound dist traffic into the
-        //    ProcessTable. ALSO drives the net-tick (every iteration, idle or
-        //    not). Transport errors are logged, not fatal -- a single bad peer
+        // 3. Poll every peer once, pushing inbound dist events onto the
+        //    scheduler's inbox (task #5 chunk 3b). NodeUp deliveries
+        //    (previously via `drain_pending_nodeups`) are now queued as
+        //    DistEvent::NodeUp and drained by the scheduler at slot entry.
+        //    ALSO drives the net-tick (every iteration, idle or not).
+        //    Transport errors are logged, not fatal -- a single bad peer
         //    must not down the node.
-        if let Err(e) = node.poll_all(scheduler.process_table_mut()).await {
+        let dist_inbox = scheduler.dist_inbox_sender();
+        if let Err(e) = node.poll_all(&dist_inbox).await {
             let msg = e.to_string();
             if last_dist_warning.as_ref() != Some(&msg) {
                 eprintln!("warning: dist poll error: {msg}");

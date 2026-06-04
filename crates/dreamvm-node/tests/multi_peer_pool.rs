@@ -30,8 +30,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::{DreamNode, PeerDirection};
 use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_resources::DistInbox;
 use erly_erldist_tokio::{
     AcceptOptions, AsyncAdapter, ConnectOptions, DFlag, DFlags, DistMessage, HandshakeIdentity,
     HandshakeRole, bind, connect,
@@ -200,12 +202,15 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     }
 
     // One drive-all-peers step routes both inbound SENDs (poll until delivered).
+    // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
+    let (tx, rx) = DistInbox::new();
     let mut routed = 0usize;
     for _ in 0..50 {
         routed += node
-            .poll_all(&mut proc_table)
+            .poll_all(&tx)
             .await
             .expect("poll_all must drive every peer in the pool");
+        apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
         if routed >= 2 {
             break;
         }

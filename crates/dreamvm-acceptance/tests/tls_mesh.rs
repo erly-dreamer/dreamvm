@@ -57,9 +57,10 @@ use std::time::Duration;
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_distribution::DistTlsConfig;
+use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, RegName, SpawnOpts};
+use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -75,6 +76,9 @@ struct MeshNode {
     proc_table: ProcessTable,
     atoms: Arc<AtomTable>,
     name: String,
+    // Chunk-3b: inbox for poll_all -> apply_events_to_table pattern.
+    dist_tx: DistInboxSender,
+    dist_rx: DistInboxReceiver,
 }
 
 impl MeshNode {
@@ -91,11 +95,14 @@ impl MeshNode {
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .expect("mesh node must listen + register with EPMD");
+        let (dist_tx, dist_rx) = DistInbox::new();
         Self {
             node,
             proc_table,
             atoms,
             name: name.to_string(),
+            dist_tx,
+            dist_rx,
         }
     }
 
@@ -226,7 +233,8 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     // pathological per-poll stall ever returns.
     let settle = std::time::Instant::now();
     for mn in &mut nodes {
-        let _ = mn.node.poll_all(&mut mn.proc_table).await;
+        let _ = mn.node.poll_all(&mn.dist_tx).await;
+        apply_events_to_table(mn.dist_rx.drain(), &mut mn.proc_table, &mn.atoms);
     }
     assert!(
         settle.elapsed() < Duration::from_secs(5),
@@ -277,7 +285,8 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
         for mn in tail.iter_mut() {
             let mut got = false;
             for _ in 0..100 {
-                let _ = mn.node.poll_all(&mut mn.proc_table).await;
+                let _ = mn.node.poll_all(&mn.dist_tx).await;
+                apply_events_to_table(mn.dist_rx.drain(), &mut mn.proc_table, &mn.atoms);
                 if !mn.mailbox_of("mesh_rx").is_empty() {
                     got = true;
                     break;
@@ -317,7 +326,8 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
         let mut saw_nodedown = false;
         for _ in 0..200 {
             let mn = &mut nodes[survivor_idx];
-            let _ = mn.node.poll_all(&mut mn.proc_table).await;
+            let _ = mn.node.poll_all(&mn.dist_tx).await;
+            apply_events_to_table(mn.dist_rx.drain(), &mut mn.proc_table, &mn.atoms);
             if mn
                 .mailbox_of("mesh_rx")
                 .iter()
@@ -438,8 +448,10 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     // surface as a {nodedown} on either survivor. Poll generously so a stray
     // close would have time to be observed if the tiebreak were wrong.
     for _ in 0..50 {
-        let _ = n1.node.poll_all(&mut n1.proc_table).await;
-        let _ = n2.node.poll_all(&mut n2.proc_table).await;
+        let _ = n1.node.poll_all(&n1.dist_tx).await;
+        apply_events_to_table(n1.dist_rx.drain(), &mut n1.proc_table, &n1.atoms);
+        let _ = n2.node.poll_all(&n2.dist_tx).await;
+        apply_events_to_table(n2.dist_rx.drain(), &mut n2.proc_table, &n2.atoms);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     for (mn, who) in [(&n1, NODE_NAMES[0]), (&n2, NODE_NAMES[1])] {

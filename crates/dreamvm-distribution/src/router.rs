@@ -30,8 +30,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{ExitReason, ProcessTable, RegName, signal_queue::Signal};
-use dreamvm_resources::{DistEvent, DistInboxSender};
-use dreamvm_term::{Pid as DreamPid, Repr, Term};
+use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::Pid as ErlPid;
 
@@ -545,7 +545,7 @@ pub fn collect_dist_events(
 /// legacy `route_message` accounting (only delivered / signal-pushed /
 /// reply-only / monitor-removed outcomes count; silent drops do not).
 #[derive(Debug, Default)]
-pub(crate) struct ApplyOutcome {
+pub struct ApplyOutcome {
     /// Reply messages that must be sent back to the peer on the same
     /// connection (`UNLINK_ID_ACK`, `MONITOR_P_EXIT noproc`).
     pub replies: Vec<DistMessage>,
@@ -589,7 +589,7 @@ pub(crate) struct ApplyOutcome {
 /// `Scheduler::apply_dist_events` (layer 7) performs the equivalent mutations
 /// without generating wire-level reply messages -- that is the chunk-3+ path
 /// where the scheduler drives the inbox at slot entry.
-pub(crate) fn apply_events_to_table(
+pub fn apply_events_to_table(
     events: Vec<DistEvent>,
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
@@ -785,9 +785,29 @@ pub(crate) fn apply_events_to_table(
                 // Dead pid: silent drop, no ack.
             }
 
-            // NodeUp / NodeDown originate from the coordinator lifecycle, not
-            // from individual wire messages. No-op here.
-            DistEvent::NodeUp { .. } | DistEvent::NodeDown { .. } => {}
+            // NodeUp -- deliver {nodeup, Node} to monitor_nodes subscribers.
+            // Mirrors Scheduler::apply_dist_events NodeUp arm (chunk 3b).
+            DistEvent::NodeUp { node } => {
+                deliver_nodeup(node.as_str(), table, atom_table);
+            }
+
+            // NodeDown -- synthesize EXIT/DOWN signals and {nodedown, Node}.
+            // Mirrors Scheduler::apply_dist_events NodeDown arm (chunk 3b).
+            DistEvent::NodeDown {
+                node,
+                cause,
+                link_pairs,
+                local_monitors,
+            } => {
+                deliver_nodedown(
+                    node.as_str(),
+                    cause,
+                    link_pairs,
+                    local_monitors,
+                    table,
+                    atom_table,
+                );
+            }
         }
     }
     outcome
@@ -815,6 +835,207 @@ fn term_to_exit_reason(reason: Term) -> ExitReason {
             ExitReason::Abnormal(reason)
         }
         _ => ExitReason::Abnormal(reason),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NodeUp / NodeDown delivery helpers (used by apply_events_to_table chunk 3b)
+// ---------------------------------------------------------------------------
+
+/// Deliver `{nodeup, Node}` / `{nodeup, Node, [{node_type, visible}]}` to
+/// every process with `monitor_nodes_count > 0`.
+///
+/// Called from [`apply_events_to_table`] for `DistEvent::NodeUp` events.
+/// Mirrors the scheduler's `apply_nodeup_to_subscribers`; placed here so
+/// `apply_events_to_table` callers (tests, DistClient/DistServer legacy path)
+/// get the same delivery as the scheduler-drain path.
+///
+/// OTP citation: `lib/kernel/src/net_kernel.erl::mark_nodeup_send`.
+fn deliver_nodeup(node: &str, table: &mut ProcessTable, atom_table: &Arc<AtomTable>) {
+    let (Ok(nodeup_idx), Ok(node_type_idx), Ok(visible_idx), Ok(node_atom_idx)) = (
+        atom_table.intern("nodeup"),
+        atom_table.intern("node_type"),
+        atom_table.intern("visible"),
+        atom_table.intern(node),
+    ) else {
+        return;
+    };
+
+    let subscribers: Vec<(ErlPid, u32, u32)> = table
+        .iter_pids()
+        .filter_map(|pid| {
+            table.get(&pid).and_then(|p| {
+                let total = p.flags.monitor_nodes_count;
+                let with_info = p.flags.monitor_nodes_with_info_count;
+                if total > 0 {
+                    Some((pid, total, with_info))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    for (pid, total, with_info) in subscribers {
+        let bare_count = total.saturating_sub(with_info);
+        for _ in 0..with_info {
+            let info_list = Term(Repr::Cons(Box::new((
+                Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(node_type_idx.clone())),
+                    Term(Repr::Atom(visible_idx.clone())),
+                ])),
+                Term(Repr::Nil),
+            ))));
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodeup_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+                info_list,
+            ]));
+            table.deliver_external(&pid, msg);
+        }
+        for _ in 0..bare_count {
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodeup_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+            ]));
+            table.deliver_external(&pid, msg);
+        }
+    }
+}
+
+/// Deliver EXIT signals (links), DOWN signals (local-origin monitors), and
+/// `{nodedown, Node}` messages (monitor_nodes subscribers) to `table`.
+///
+/// Called from [`apply_events_to_table`] for `DistEvent::NodeDown` events.
+/// Mirrors the scheduler's `apply_nodedown_to_table`.
+///
+/// OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
+/// `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
+fn deliver_nodedown(
+    node: &str,
+    cause: DistInboxNodeDownCause,
+    link_pairs: Vec<(DreamPid, DreamPid)>,
+    local_monitors: Vec<(DreamPid, DreamRef, DreamPid)>,
+    table: &mut ProcessTable,
+    atom_table: &Arc<AtomTable>,
+) {
+    let reason_atom_name = cause.exit_reason_atom();
+    let Ok(reason_idx) = atom_table.intern(reason_atom_name) else {
+        return;
+    };
+    let reason_atom = Term(Repr::Atom(reason_idx));
+
+    // 1. Links -> Signal::Exit { reason: noconnection, link_exit: true }
+    for (local_pid, remote_pid) in link_pairs {
+        let key = local_pid.into_inner();
+        let signal = Signal::Exit {
+            from: remote_pid,
+            reason: ExitReason::Abnormal(reason_atom.clone()),
+            link_exit: true,
+            normal_kills: false,
+        };
+        if let Some(proc) = table.get_mut(&key) {
+            proc.push_signal(signal);
+            table.pending_wakeups.push(key);
+        }
+    }
+
+    // 2. Local-origin monitors -> Signal::Down { reason: noconnection }
+    for (watcher, ref_, remote_target) in local_monitors {
+        let key = watcher.into_inner();
+        let signal = Signal::Down {
+            ref_id: ref_.into_inner(),
+            pid: remote_target,
+            reason: reason_atom.clone(),
+        };
+        if let Some(proc) = table.get_mut(&key) {
+            proc.push_signal(signal);
+            table.pending_wakeups.push(key);
+        }
+    }
+
+    // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
+    deliver_nodedown_subscribers(node, cause, table, atom_table);
+}
+
+/// Deliver `{nodedown, Node}` / `{nodedown, Node, Info}` to every
+/// `monitor_nodes` subscriber.
+///
+/// OTP citation: `lib/kernel/src/net_kernel.erl::send_list/2`.
+fn deliver_nodedown_subscribers(
+    node: &str,
+    cause: DistInboxNodeDownCause,
+    table: &mut ProcessTable,
+    atom_table: &Arc<AtomTable>,
+) {
+    let (Ok(nodedown_idx), Ok(node_atom_idx), Ok(nodedown_reason_idx)) = (
+        atom_table.intern("nodedown"),
+        atom_table.intern(node),
+        atom_table.intern("nodedown_reason"),
+    ) else {
+        return;
+    };
+    let reason_name = match cause {
+        DistInboxNodeDownCause::NetTickTimeout => "net_tick_timeout",
+        DistInboxNodeDownCause::SendNetTickFailed => "send_net_tick_failed",
+        DistInboxNodeDownCause::ConnectionClosed | DistInboxNodeDownCause::BadFrame => {
+            "connection_closed"
+        }
+    };
+    let Ok(reason_atom_idx) = atom_table.intern(reason_name) else {
+        return;
+    };
+
+    let subscribers: Vec<(ErlPid, u32, u32, u32)> = table
+        .iter_pids()
+        .filter_map(|pid| {
+            table.get(&pid).and_then(|p| {
+                let total = p.flags.monitor_nodes_count;
+                let with_info = p.flags.monitor_nodes_with_info_count;
+                let with_reason = p.flags.monitor_nodes_with_reason_count;
+                if total > 0 {
+                    Some((pid, total, with_info, with_reason))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    for (pid, total, with_info, with_reason) in subscribers {
+        let bare_count = total.saturating_sub(with_info);
+        let info_no_reason_count = with_info.saturating_sub(with_reason);
+
+        for _ in 0..with_reason {
+            let info_list = Term(Repr::Cons(Box::new((
+                Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(nodedown_reason_idx.clone())),
+                    Term(Repr::Atom(reason_atom_idx.clone())),
+                ])),
+                Term(Repr::Nil),
+            ))));
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodedown_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+                info_list,
+            ]));
+            table.deliver_external(&pid, msg);
+        }
+        for _ in 0..info_no_reason_count {
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodedown_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+                Term(Repr::Nil),
+            ]));
+            table.deliver_external(&pid, msg);
+        }
+        for _ in 0..bare_count {
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodedown_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+            ]));
+            table.deliver_external(&pid, msg);
+        }
     }
 }
 

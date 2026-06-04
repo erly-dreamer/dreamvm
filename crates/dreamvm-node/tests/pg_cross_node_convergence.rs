@@ -43,9 +43,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_distribution::apply_events_to_table;
 use dreamvm_host_runtime::{PgHostHandle, SupervisedPgHost};
 use dreamvm_node::DreamNode;
 use dreamvm_process::ProcessTable;
+use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
@@ -83,8 +85,12 @@ fn local_member(node: &str, id: u32) -> ErlPid {
 struct PgNode {
     node: DreamNode,
     table: ProcessTable,
+    atom_table: Arc<AtomTable>,
     host_drive: RustProcessHost<SupervisedPgHost>,
     handle: PgHostHandle,
+    // Shared inbox sender/receiver for chunk-3b inbox-based routing.
+    dist_tx: DistInboxSender,
+    dist_rx: DistInboxReceiver,
 }
 
 impl PgNode {
@@ -94,9 +100,10 @@ impl PgNode {
     async fn pump(&mut self) {
         let _ = self
             .node
-            .poll_all(&mut self.table)
+            .poll_all(&self.dist_tx)
             .await
             .expect("poll_all drives every peer");
+        apply_events_to_table(self.dist_rx.drain(), &mut self.table, &self.atom_table);
         self.host_drive.drive(&mut self.table);
     }
 
@@ -142,11 +149,15 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         .with_visibility(true);
     node.attach_pg_host(handle.clone(), outbound);
 
+    let (dist_tx, dist_rx) = DistInbox::new();
     PgNode {
         node,
         table,
+        atom_table,
         host_drive,
         handle,
+        dist_tx,
+        dist_rx,
     }
 }
 

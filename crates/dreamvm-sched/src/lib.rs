@@ -1972,8 +1972,47 @@ impl Scheduler {
                     }
                 }
 
-                // NodeUp / NodeDown originate from the coordinator lifecycle.
-                DistEvent::NodeUp { .. } | DistEvent::NodeDown { .. } => {}
+                // NodeUp -- deliver {nodeup, Node} / {nodeup, Node, Info} to
+                // every process whose monitor_nodes_count is non-zero.
+                //
+                // This is the scheduler-side counterpart of the deleted
+                // `DreamNode::drain_pending_nodeups` (task #5 chunk 3b):
+                // the node coordinator pushes DistEvent::NodeUp when a peer
+                // joins, and the scheduler fan-out fires at slot entry.
+                //
+                // OTP citation: `net_kernel.erl::mark_nodeup_send` fans
+                // `{nodeup, Node, Info}` to each monitor_nodes/2 subscriber.
+                DistEvent::NodeUp { node } => {
+                    apply_nodeup_to_subscribers(&node, &mut self.table, &self.atom_table);
+                }
+
+                // NodeDown -- synthesize EXIT signals (links), DOWN signals
+                // (local-origin monitors), and {nodedown, Node} deliveries
+                // (monitor_nodes subscribers).
+                //
+                // This is the scheduler-side counterpart of the deleted
+                // `DreamNode::nodedown_fanout` / `deliver_nodedown_to_subscribers`
+                // (task #5 chunk 3b): the node coordinator pushes
+                // DistEvent::NodeDown when a peer drops, and the scheduler
+                // applies all three delivery categories at slot entry.
+                //
+                // OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
+                // `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
+                DistEvent::NodeDown {
+                    node,
+                    cause,
+                    link_pairs,
+                    local_monitors,
+                } => {
+                    apply_nodedown_to_table(
+                        &node,
+                        cause,
+                        link_pairs,
+                        local_monitors,
+                        &mut self.table,
+                        &self.atom_table,
+                    );
+                }
             }
         }
     }
@@ -2795,6 +2834,233 @@ fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
             ExitReason::Abnormal(reason)
         }
         _ => ExitReason::Abnormal(reason),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// apply_dist_events helpers (task #5 chunk 3b) -- NodeUp / NodeDown delivery
+// ---------------------------------------------------------------------------
+
+/// Deliver `{nodeup, Node}` / `{nodeup, Node, [{node_type, visible}]}` to every
+/// `monitor_nodes` subscriber in `table`.
+///
+/// Mirrors the deleted `DreamNode::drain_pending_nodeups` (chunk 3b): the
+/// node coordinator now pushes `DistEvent::NodeUp` when a peer joins, and
+/// the scheduler delivers subscriber messages at slot entry.
+///
+/// OTP citation: `lib/kernel/src/net_kernel.erl::mark_nodeup_send`.
+fn apply_nodeup_to_subscribers(node: &str, table: &mut ProcessTable, atom_table: &AtomTable) {
+    let trace = tracing::enabled!(target: "dreamvm_node::nodeup", tracing::Level::TRACE);
+    let Ok(nodeup_atom_idx) = atom_table.intern("nodeup") else {
+        return;
+    };
+    let Ok(node_type_atom_idx) = atom_table.intern("node_type") else {
+        return;
+    };
+    let Ok(visible_atom_idx) = atom_table.intern("visible") else {
+        return;
+    };
+    let Ok(node_atom_idx) = atom_table.intern(node) else {
+        return;
+    };
+
+    let subscribers: Vec<(ErlPid, u32, u32)> = table
+        .iter_pids()
+        .filter_map(|pid| {
+            table.get(&pid).and_then(|p| {
+                let total = p.flags.monitor_nodes_count;
+                let with_info = p.flags.monitor_nodes_with_info_count;
+                if total > 0 {
+                    Some((pid, total, with_info))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    if trace {
+        tracing::trace!(
+            target: "dreamvm_node::nodeup",
+            node,
+            subscriber_count = subscribers.len(),
+            "nodeup (scheduler-drain)",
+        );
+    }
+
+    for (pid, total, with_info) in subscribers {
+        let bare_count = total.saturating_sub(with_info);
+        for _ in 0..with_info {
+            let info_list = Term(Repr::Cons(Box::new((
+                Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(node_type_atom_idx.clone())),
+                    Term(Repr::Atom(visible_atom_idx.clone())),
+                ])),
+                Term(Repr::Nil),
+            ))));
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodeup_atom_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+                info_list,
+            ]));
+            table.deliver_external(&pid, msg);
+        }
+        for _ in 0..bare_count {
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodeup_atom_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+            ]));
+            table.deliver_external(&pid, msg);
+        }
+    }
+}
+
+/// Deliver EXIT signals (links), DOWN signals (local-origin monitors), and
+/// `{nodedown, Node}` messages (monitor_nodes subscribers) to the local
+/// `ProcessTable` when a remote node goes down.
+///
+/// Mirrors the deleted `DreamNode::nodedown_fanout` +
+/// `DreamNode::deliver_nodedown_to_subscribers` (chunk 3b): the node
+/// coordinator now pushes `DistEvent::NodeDown` when a peer drops, and the
+/// scheduler applies all three deliveries at slot entry.
+///
+/// OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
+/// `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
+fn apply_nodedown_to_table(
+    node: &str,
+    cause: dreamvm_resources::DistInboxNodeDownCause,
+    link_pairs: Vec<(dreamvm_term::Pid, dreamvm_term::Pid)>,
+    local_monitors: Vec<(dreamvm_term::Pid, dreamvm_term::Ref, dreamvm_term::Pid)>,
+    table: &mut ProcessTable,
+    atom_table: &AtomTable,
+) {
+    use dreamvm_process::signal_queue::Signal;
+
+    // Build the exit-reason term for link/monitor signals.
+    let reason_atom_name = cause.exit_reason_atom();
+    let Ok(reason_idx) = atom_table.intern(reason_atom_name) else {
+        return;
+    };
+    let reason_atom = Term(Repr::Atom(reason_idx));
+
+    // 1. Links -> Signal::Exit { reason: noconnection, link_exit: true }
+    for (local_pid, remote_pid) in link_pairs {
+        // `local_pid` / `remote_pid` are `dreamvm_term::Pid` wrappers; `.into_inner()`
+        // unwraps to `erly_symbols::Pid` which is the ProcessTable key type.
+        let key = local_pid.into_inner();
+        let signal = Signal::Exit {
+            from: remote_pid,
+            reason: ExitReason::Abnormal(reason_atom.clone()),
+            link_exit: true,
+            normal_kills: false,
+        };
+        if let Some(proc) = table.get_mut(&key) {
+            proc.push_signal(signal);
+            table.pending_wakeups.push(key);
+        }
+    }
+
+    // 2. Local-origin monitors -> Signal::Down { reason: noconnection }
+    for (watcher, ref_, remote_target) in local_monitors {
+        let key = watcher.into_inner();
+        let signal = Signal::Down {
+            ref_id: ref_.into_inner(),
+            pid: remote_target,
+            reason: reason_atom.clone(),
+        };
+        if let Some(proc) = table.get_mut(&key) {
+            proc.push_signal(signal);
+            table.pending_wakeups.push(key);
+        }
+    }
+
+    // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
+    apply_nodedown_subscriber_messages(node, cause, table, atom_table);
+}
+
+/// Deliver `{nodedown, Node}` / `{nodedown, Node, Info}` to every
+/// `monitor_nodes` subscriber in `table`.
+///
+/// OTP citation: `lib/kernel/src/net_kernel.erl::send_list/2`.
+fn apply_nodedown_subscriber_messages(
+    node: &str,
+    cause: dreamvm_resources::DistInboxNodeDownCause,
+    table: &mut ProcessTable,
+    atom_table: &AtomTable,
+) {
+    let Ok(nodedown_atom_idx) = atom_table.intern("nodedown") else {
+        return;
+    };
+    let Ok(node_atom_idx) = atom_table.intern(node) else {
+        return;
+    };
+    let Ok(nodedown_reason_atom_idx) = atom_table.intern("nodedown_reason") else {
+        return;
+    };
+    // OTP `nodedown_reason` atom: distinct per cause
+    // (net_kernel.erl:583; dist.c). The link/monitor EXIT reason is always
+    // `noconnection` regardless of cause -- only the subscriber-facing
+    // `nodedown_reason` carries the wire-level cause.
+    let reason_name = match cause {
+        dreamvm_resources::DistInboxNodeDownCause::NetTickTimeout => "net_tick_timeout",
+        dreamvm_resources::DistInboxNodeDownCause::SendNetTickFailed => "send_net_tick_failed",
+        dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed
+        | dreamvm_resources::DistInboxNodeDownCause::BadFrame => "connection_closed",
+    };
+    let Ok(reason_atom_idx) = atom_table.intern(reason_name) else {
+        return;
+    };
+
+    let subscribers: Vec<(ErlPid, u32, u32, u32)> = table
+        .iter_pids()
+        .filter_map(|pid| {
+            table.get(&pid).and_then(|p| {
+                let total = p.flags.monitor_nodes_count;
+                let with_info = p.flags.monitor_nodes_with_info_count;
+                let with_reason = p.flags.monitor_nodes_with_reason_count;
+                if total > 0 {
+                    Some((pid, total, with_info, with_reason))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    for (pid, total, with_info, with_reason) in subscribers {
+        let bare_count = total.saturating_sub(with_info);
+        let info_no_reason_count = with_info.saturating_sub(with_reason);
+
+        for _ in 0..with_reason {
+            let info_list = Term(Repr::Cons(Box::new((
+                Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(nodedown_reason_atom_idx.clone())),
+                    Term(Repr::Atom(reason_atom_idx.clone())),
+                ])),
+                Term(Repr::Nil),
+            ))));
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodedown_atom_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+                info_list,
+            ]));
+            table.deliver_external(&pid, msg);
+        }
+        for _ in 0..info_no_reason_count {
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodedown_atom_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+                Term(Repr::Nil),
+            ]));
+            table.deliver_external(&pid, msg);
+        }
+        for _ in 0..bare_count {
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(nodedown_atom_idx.clone())),
+                Term(Repr::Atom(node_atom_idx.clone())),
+            ]));
+            table.deliver_external(&pid, msg);
+        }
     }
 }
 
@@ -4353,96 +4619,187 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with `DistEvent::NodeUp` and `DistEvent::NodeDown` are
-    /// coordinator-driven lifecycle events that the scheduler-side apply ignores
-    /// at chunk 2. A future chunk (3+) may consume the `link_pairs` /
-    /// `local_monitors` payloads to synthesise EXIT / DOWN signals; today the
-    /// arm is a deliberate no-op.
+    /// `apply_dist_events` with `DistEvent::NodeUp` delivers `{nodeup, Node}`
+    /// to every process whose `monitor_nodes_count` is non-zero.
     ///
-    /// This test passes NodeUp + NodeDown with populated payloads (a real local
-    /// pid in `link_pairs` and `local_monitors`, plus pre-existing `monitors_in`
-    /// on the same process) and asserts that NOTHING on the process table
-    /// changes: no signals queued, no wakeups recorded, monitors_in untouched.
-    /// The point is to prove the no-op is genuine against realistic input, not
-    /// just that the empty-payload case doesn't panic.
+    /// Chunk-3b wiring: the node coordinator pushes `DistEvent::NodeUp` when a
+    /// peer joins; the scheduler delivers subscriber messages at slot entry via
+    /// `apply_nodeup_to_subscribers`. This is the T1 audit test for the new arm
+    /// (replaces the old `apply_node_up_down_are_noop` which asserted a no-op).
+    ///
+    /// OTP: `net_kernel.erl::mark_nodeup_send`.
     #[test]
-    fn apply_node_up_down_are_noop() {
+    fn apply_node_up_delivers_to_subscribers() {
         use dreamvm_process::SpawnOpts;
-        use dreamvm_resources::DistInboxNodeDownCause;
-        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+        use dreamvm_term::Repr;
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // Spawn a local process; this is the watcher / link-holder a future
-        // chunk-3 fan-out would target.
-        let local = sched.process_table_mut().spawn(SpawnOpts::default());
-        let remote = make_erl_pid_remote("gone@host");
-        let monitor_ref = make_erl_ref_sched(101);
-
-        // Pre-populate monitors_in with one entry so we can detect any mutation.
+        // Spawn a process and subscribe it to monitor_nodes (bare form: count=1,
+        // with_info=0).
+        let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
         sched
             .process_table_mut()
-            .get_mut(&local)
+            .get_mut(&subscriber)
             .unwrap()
-            .monitors_in
-            .insert(monitor_ref.clone(), remote.clone());
+            .flags
+            .monitor_nodes_count = 1;
 
-        // Snapshot pre-state: signal queue presence + monitors_in entry.
-        let pre_has_signals = sched
-            .process_table()
-            .get(&local)
-            .unwrap()
-            .has_pending_signals();
-        let pre_monitor_count = sched.process_table().get(&local).unwrap().monitors_in.len();
-
-        // Drain any init-time wakeups before the test events.
+        // Drain init-time wakeups.
         sched.process_table_mut().take_pending_wakeups();
 
-        // Apply NodeUp + NodeDown with realistic non-empty payloads -- the
-        // exact shapes a future chunk-3 fan-out would consume.
-        sched.apply_dist_events(vec![
-            DistEvent::NodeUp {
-                node: "other@host".to_string(),
-            },
-            DistEvent::NodeDown {
-                node: "gone@host".to_string(),
-                cause: DistInboxNodeDownCause::ConnectionClosed,
-                link_pairs: vec![(DreamPid::new(local.clone()), DreamPid::new(remote.clone()))],
-                local_monitors: vec![(
-                    DreamPid::new(local.clone()),
-                    DreamRef::new(monitor_ref.clone()),
-                    DreamPid::new(remote.clone()),
-                )],
-            },
-        ]);
+        sched.apply_dist_events(vec![DistEvent::NodeUp {
+            node: "peer@host".to_string(),
+        }]);
 
-        // No wakeups recorded -- the arm did not touch pending_wakeups.
+        // The subscriber must have received {nodeup, <<"peer@host">>} in its
+        // mailbox (delivered via `deliver_external` -> mailbox, not via signal
+        // queue). No wakeup is expected (deliver_external transitions Waiting ->
+        // Runnable internally when the process is Waiting, but the process was
+        // just spawned and is Runnable by default, so no separate wakeup entry).
+        let proc = sched.process_table().get(&subscriber).unwrap();
+        assert_eq!(
+            proc.mailbox.len(),
+            1,
+            "monitor_nodes subscriber must receive one {{nodeup, Node}} message"
+        );
+        match &proc.mailbox.peek_all()[0].0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                let nodeup_idx = sched.atom_table().intern("nodeup").unwrap();
+                let peer_idx = sched.atom_table().intern("peer@host").unwrap();
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(idx) if *idx == nodeup_idx),
+                    "first element must be `nodeup`"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Atom(idx) if *idx == peer_idx),
+                    "second element must be the peer node atom"
+                );
+            }
+            other => panic!("expected {{nodeup, Node}} 2-tuple; got {other:?}"),
+        }
+    }
+
+    /// `apply_dist_events` with `DistEvent::NodeDown` synthesizes EXIT signals
+    /// for linked pids, DOWN signals for local-origin monitors, and
+    /// `{nodedown, Node}` for monitor_nodes subscribers.
+    ///
+    /// Chunk-3b wiring: the node coordinator pushes `DistEvent::NodeDown` when
+    /// a peer drops; the scheduler delivers all three categories at slot entry
+    /// via `apply_nodedown_to_table`. This replaces the old no-op arm and the
+    /// deleted `DreamNode::nodedown_fanout` + `deliver_nodedown_to_subscribers`.
+    ///
+    /// OTP: `erts/emulator/beam/dist.c::erts_do_net_exits`.
+    #[test]
+    fn apply_node_down_delivers_signals_and_subscriber_messages() {
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_resources::DistInboxNodeDownCause;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Spawn three local processes: a link-holder, a monitor watcher, and a
+        // monitor_nodes subscriber.
+        let linker = sched.process_table_mut().spawn(SpawnOpts::default());
+        let watcher = sched.process_table_mut().spawn(SpawnOpts::default());
+        let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
+
+        // Subscribe `subscriber` to monitor_nodes (bare form).
+        sched
+            .process_table_mut()
+            .get_mut(&subscriber)
+            .unwrap()
+            .flags
+            .monitor_nodes_count = 1;
+
+        let remote = make_erl_pid_remote("gone@host");
+        let monitor_ref = make_erl_ref_sched(202);
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        // Apply NodeDown: link (linker, remote), local-origin monitor (watcher
+        // -> remote via monitor_ref).
+        sched.apply_dist_events(vec![DistEvent::NodeDown {
+            node: "gone@host".to_string(),
+            cause: DistInboxNodeDownCause::ConnectionClosed,
+            link_pairs: vec![(DreamPid::new(linker.clone()), DreamPid::new(remote.clone()))],
+            local_monitors: vec![(
+                DreamPid::new(watcher.clone()),
+                DreamRef::new(monitor_ref.clone()),
+                DreamPid::new(remote.clone()),
+            )],
+        }]);
+
+        // 1. linker must have a Signal::Exit in its queue.
+        let linker_proc = sched.process_table_mut().get_mut(&linker).unwrap();
+        let exit = {
+            let mut found = None;
+            while let Some(sig) = linker_proc.next_signal() {
+                if matches!(sig, Signal::Exit { .. }) {
+                    found = Some(sig);
+                    break;
+                }
+            }
+            found
+        };
+        let Signal::Exit {
+            reason, link_exit, ..
+        } = exit.expect("linker must get Signal::Exit")
+        else {
+            panic!("expected Signal::Exit");
+        };
+        assert!(link_exit, "nodedown link exit must be link-propagated");
+        let noconn_idx = sched.atom_table().intern("noconnection").unwrap();
         assert!(
-            sched.process_table_mut().take_pending_wakeups().is_empty(),
-            "NodeUp/NodeDown must not record wakeups even with populated payloads"
+            matches!(&reason, dreamvm_process::ExitReason::Abnormal(t) if matches!(&t.0, Repr::Atom(idx) if *idx == noconn_idx)),
+            "link exit reason must be `noconnection`"
         );
 
-        let proc = sched.process_table().get(&local).unwrap();
-
-        // Signal queue unchanged: if no signals were queued before, none after.
-        assert_eq!(
-            proc.has_pending_signals(),
-            pre_has_signals,
-            "NodeUp/NodeDown must not push any signal onto the link-holder's queue"
+        // 2. watcher must have a Signal::Down in its queue.
+        let watcher_proc = sched.process_table_mut().get_mut(&watcher).unwrap();
+        let down = {
+            let mut found = None;
+            while let Some(sig) = watcher_proc.next_signal() {
+                if matches!(sig, Signal::Down { .. }) {
+                    found = Some(sig);
+                    break;
+                }
+            }
+            found
+        };
+        let Signal::Down { reason, .. } = down.expect("watcher must get Signal::Down") else {
+            panic!("expected Signal::Down");
+        };
+        assert!(
+            matches!(&reason.0, Repr::Atom(idx) if *idx == noconn_idx),
+            "DOWN reason must be `noconnection`"
         );
 
-        // monitors_in unchanged: same count, same entry still present.
+        // 3. subscriber must have {nodedown, <<"gone@host">>} in its mailbox.
+        let sub_proc = sched.process_table().get(&subscriber).unwrap();
         assert_eq!(
-            proc.monitors_in.len(),
-            pre_monitor_count,
-            "NodeUp/NodeDown must not mutate monitors_in"
+            sub_proc.mailbox.len(),
+            1,
+            "monitor_nodes subscriber must receive one {{nodedown, Node}} message"
         );
-        assert_eq!(
-            proc.monitors_in.get(&monitor_ref),
-            Some(&remote),
-            "pre-existing monitors_in entry must survive untouched"
-        );
+        match &sub_proc.mailbox.peek_all()[0].0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                let nodedown_idx = sched.atom_table().intern("nodedown").unwrap();
+                let gone_idx = sched.atom_table().intern("gone@host").unwrap();
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(idx) if *idx == nodedown_idx),
+                    "first element must be `nodedown`"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Atom(idx) if *idx == gone_idx),
+                    "second element must be the gone node atom"
+                );
+            }
+            other => panic!("expected {{nodedown, Node}} 2-tuple; got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------

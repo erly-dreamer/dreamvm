@@ -40,6 +40,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_node::DreamNode;
 use dreamvm_process::ProcessTable;
+use dreamvm_resources::DistInbox;
 use dreamvm_term::{Pid as DreamPid, Repr, Term};
 use erly_erldist_tokio::{
     AcceptOptions, ConnectOptions, DFlags, DistEvent, DistMessage, HandshakeIdentity,
@@ -150,7 +151,7 @@ async fn registered_local_pid_resolves_on_wire() {
     };
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
     let node_name = "dream_c4c@127.0.0.1";
 
     let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, daemon.addr())
@@ -211,7 +212,8 @@ async fn registered_local_pid_resolves_on_wire() {
     assert_eq!(observed.id(), 7);
     assert_eq!(observed.serial(), 0);
 
-    let _ = node.poll_all(&mut proc_table).await;
+    let (tx, _rx) = DistInbox::new();
+    let _ = node.poll_all(&tx).await;
     let _ = peer_conn.close().await;
 }
 
@@ -238,7 +240,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     };
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
     let node_name = "dream_c4c_pl@127.0.0.1";
 
     let mut node = DreamNode::with_epmd(node_name, COOKIE, Arc::clone(&atom_table), daemon.addr())
@@ -329,7 +331,8 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     assert_resolved(tp, node_name, creation, "tuple element");
     assert_eq!(tp.id(), 23);
 
-    let _ = node.poll_all(&mut proc_table).await;
+    let (tx, _rx) = DistInbox::new();
+    let _ = node.poll_all(&tx).await;
     let _ = peer_conn.close().await;
 }
 

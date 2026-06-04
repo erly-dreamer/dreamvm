@@ -89,7 +89,9 @@ pub use client::{DistClient, NodeDownCause, PeerConnection, PollOutcome};
 pub use dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 pub use error::DistError;
 pub use local_identity::LocalNodeIdentity;
-pub use router::{RouteOutcome, collect_dist_events, route_message};
+pub use router::{
+    ApplyOutcome, RouteOutcome, apply_events_to_table, collect_dist_events, route_message,
+};
 pub use server::DistServer;
 pub use tls_config::{DistTlsConfig, PeerVerifyMode};
 pub use transport::{DistListenerHandle, DistTransport};

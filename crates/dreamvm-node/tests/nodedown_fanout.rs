@@ -33,9 +33,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_resources::DistInbox;
 use dreamvm_term::Repr;
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistMessage, HandshakeIdentity, HandshakeRole, connect,
@@ -119,10 +121,14 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
         "the peer must be in the pool so the local monitor is recorded"
     );
 
+    // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
+    let (tx, rx) = DistInbox::new();
+
     // Drive one poll_all so the inbound LINK is recorded before we drop the peer.
-    node.poll_all(&mut proc_table)
+    node.poll_all(&tx)
         .await
         .expect("poll_all must route the inbound LINK");
+    apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
 
     // Drain the Signal::Link queued on `linker` so the next signal we observe is
     // unambiguously the nodedown exit.
@@ -137,9 +143,8 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     // Drive poll_all until DREAM observes the close and runs the fan-out.
     let mut dropped = false;
     for _ in 0..100 {
-        node.poll_all(&mut proc_table)
-            .await
-            .expect("poll_all must not error");
+        node.poll_all(&tx).await.expect("poll_all must not error");
+        apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
         if !node.is_connected(PEER) {
             dropped = true;
             break;

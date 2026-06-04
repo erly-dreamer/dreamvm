@@ -101,7 +101,8 @@ use dreamvm_distribution::{
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, ProcessTable};
-use dreamvm_term::{Pid as DreamPid, Repr, Term};
+use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
+use dreamvm_term::{Pid as DreamPid, Term};
 use erly_symbols::{NodeName, Pid as ErlPid};
 use futures_util::future::join_all;
 
@@ -238,19 +239,21 @@ impl InboundAcceptor {
 /// ```rust,no_run
 /// use std::sync::Arc;
 /// use dreamvm_atom_table::AtomTable;
-/// use dreamvm_process::ProcessTable;
 /// use dreamvm_node::DreamNode;
+/// use dreamvm_resources::DistInbox;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let atom_table = Arc::new(AtomTable::default());
 /// let mut node = DreamNode::start("dream@localhost", "secretcookie", Arc::clone(&atom_table))?;
-/// let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+///
+/// // Create a dist inbox (the scheduler holds the persistent pair).
+/// let (tx, _rx) = DistInbox::new();
 ///
 /// // Connect to a peer.
 /// node.connect("peer@localhost").await?;
 ///
-/// // Poll for incoming messages and route them.
-/// node.poll_all(&mut proc_table).await?;
+/// // Poll for incoming messages; events are pushed to inbox for scheduler drain.
+/// node.poll_all(&tx).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -1700,11 +1703,18 @@ impl DreamNode {
     /// `Signal::Down { reason: noconnection }` to every local monitor of a remote
     /// pid on it, and `{nodedown, Node}` to `monitor_nodes` subscribers
     /// (`erts_do_net_exits`). Auto-reconnect is a separate later concern.
-    pub async fn poll_all(
-        &mut self,
-        proc_table: &mut ProcessTable,
-    ) -> Result<usize, NodeCoordError> {
+    pub async fn poll_all(&mut self, inbox: &DistInboxSender) -> Result<usize, NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
+
+        // --- Phase 0: drain pending nodeups into the inbox. ---
+        // `fold_peer` queues a peer name on first pool entry; drain it here
+        // by pushing `DistEvent::NodeUp` onto the inbox so the scheduler
+        // delivers `{nodeup, Node}` to monitor_nodes subscribers at slot
+        // entry. Replaces the old `drain_pending_nodeups(&mut ProcessTable)`
+        // call in the daemon loop (task #5 chunk 3b).
+        while let Some(node_name) = self.pending_nodeups.pop_front() {
+            inbox.push(DistEvent::NodeUp { node: node_name });
+        }
 
         // --- Phase 1: gather wire events from every peer CONCURRENTLY. ---
         // Each future borrows one peer's connection mutably and only touches the
@@ -1717,6 +1727,8 @@ impl DreamNode {
         let gathered: Vec<(String, Result<Vec<_>, DistError>)> = join_all(gathers).await;
 
         // --- Phase 2: route the gathered events SEQUENTIALLY per peer. ---
+        // Uses `route_events_to_inbox` so events go onto the scheduler inbox
+        // instead of directly mutating ProcessTable (task #5 chunk 3b).
         let mut total = 0usize;
         // (node, cause) for peers that closed this cycle; drained after routing.
         let mut closed: Vec<(String, NodeDownCause)> = Vec::new();
@@ -1736,7 +1748,7 @@ impl DreamNode {
             if let Some(peer) = self.pool.get_mut(&node) {
                 let outcome = peer
                     .conn
-                    .route_events(events, proc_table, &atom_table)
+                    .route_events_to_inbox(events, inbox, &atom_table)
                     .await?;
                 total += outcome.routed;
                 if let Some(cause) = outcome.closed {
@@ -1747,7 +1759,7 @@ impl DreamNode {
 
         // --- Phase 3: nodedown fan-out, then remove the dead peers. ---
         for (node, cause) in closed {
-            self.nodedown_fanout(&node, cause, proc_table);
+            self.nodedown_fanout(&node, cause, inbox);
             // C7: tell the pg host the peer is gone so it drops that peer's
             // overlay contribution (the symmetric twin of the peer_connected
             // discover probe). Fire-and-forget; a shut-down host is ignored.
@@ -1798,16 +1810,9 @@ impl DreamNode {
     /// `lib/kernel/src/net_kernel.erl` nodedown: `{nodedown, Node[, Info]}` to
     /// each `monitor_nodes` subscriber, `nodedown_reason` = `connection_closed` /
     /// `net_tick_timeout`.
-    fn nodedown_fanout(&mut self, node: &str, cause: NodeDownCause, proc_table: &mut ProcessTable) {
-        // The reason atom for link/monitor signals (noconnection / net_tick_timeout).
-        let reason_idx = self
-            .atom_table
-            .intern(cause.exit_reason_atom())
-            .expect("atom table cap exceeded interning nodedown reason");
-        let reason_atom = Term(Repr::Atom(reason_idx));
-
+    fn nodedown_fanout(&mut self, node: &str, cause: NodeDownCause, inbox: &DistInboxSender) {
         // Pull the per-connection link/monitor data out of the (about-to-be
-        // removed) peer so the deliveries below can borrow `proc_table` freely.
+        // removed) peer so we can compose the DistEvent::NodeDown payload.
         let (link_pairs, local_monitors) = match self.pool.get(node) {
             Some(peer) => (
                 peer.conn.dist_links.links_on_nodedown(),
@@ -1816,274 +1821,46 @@ impl DreamNode {
             None => (Vec::new(), Vec::new()),
         };
 
-        // 1. Links -> Signal::Exit { reason } to each local end.
-        for (local_pid, remote_pid) in link_pairs {
-            self.push_signal(
-                &local_pid,
-                Signal::Exit {
-                    from: DreamPid::new(remote_pid),
-                    reason: ExitReason::Abnormal(reason_atom.clone()),
-                    // The peer dropped -- this arrives via the link, like a
-                    // remote DOP_EXIT, so it is a trappable link-propagated exit.
-                    link_exit: true,
-                    normal_kills: false,
-                },
-                proc_table,
-            );
-        }
-
-        // 2. Local-origin monitors -> Signal::Down { reason } to each watcher.
-        for (watcher, ref_, remote_target) in local_monitors {
-            self.push_signal(
-                &watcher,
-                Signal::Down {
-                    ref_id: ref_,
-                    pid: DreamPid::new(remote_target),
-                    reason: reason_atom.clone(),
-                },
-                proc_table,
-            );
-        }
-
-        // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}.
-        self.deliver_nodedown_to_subscribers(node, cause, proc_table);
-    }
-
-    /// Deliver `{nodedown, Node}` / `{nodedown, Node, Info}` to every
-    /// `monitor_nodes` subscriber.
-    ///
-    /// Walks `proc_table` for processes with `flags.monitor_nodes_count > 0`
-    /// (the per-process subscription counter the `process_flag(monitor_nodes,
-    /// _)` BIF maintains). Emits one message per subscription unit, mirroring
-    /// the nodeup drain. Per-subscription shape:
-    ///
-    /// - `bare_count = count - with_info_count` -> `{nodedown, Node}` 2-tuples.
-    /// - `(with_info_count - with_reason_count)` -> `{nodedown, Node, []}`
-    ///   3-tuples with an empty Info list.
-    /// - `with_reason_count` -> `{nodedown, Node, [{nodedown_reason, Reason}]}`
-    ///   3-tuples.
-    ///
-    /// # OTP citation
-    ///
-    /// `lib/kernel/src/net_kernel.erl::send_list/2` fans `{nodedown, Node,
-    /// MakeMsg(...)}` per subscriber after a peer disconnect; the InfoList
-    /// shape follows the subscriber's `monitor_nodes/2` option set.
-    fn deliver_nodedown_to_subscribers(
-        &self,
-        node: &str,
-        cause: NodeDownCause,
-        proc_table: &mut ProcessTable,
-    ) {
-        let nodedown_atom_idx = self
-            .atom_table
-            .intern("nodedown")
-            .expect("atom table cap exceeded interning `nodedown`");
-        let node_atom_idx = self
-            .atom_table
-            .intern(node)
-            .expect("atom table cap exceeded interning peer node name");
-        let nodedown_reason_atom_idx = self
-            .atom_table
-            .intern("nodedown_reason")
-            .expect("atom table cap exceeded interning `nodedown_reason`");
-        // OTP `nodedown_reason` keeps a distinct atom per cause
-        // (net_kernel.erl:583; dist.c). The link/monitor EXIT reason is always
-        // `noconnection` regardless of cause -- only this subscriber-facing
-        // `nodedown_reason` carries the wire-level cause.
-        let reason_name = match cause {
-            NodeDownCause::NetTickTimeout => "net_tick_timeout",
-            NodeDownCause::SendNetTickFailed => "send_net_tick_failed",
-            NodeDownCause::ConnectionClosed | NodeDownCause::BadFrame => "connection_closed",
+        // Convert NodeDownCause (layer 8) to DistInboxNodeDownCause (layer 5)
+        // so the scheduler can apply the exit/down reason without a layer-8 dep.
+        let inbox_cause = match cause {
+            NodeDownCause::ConnectionClosed => DistInboxNodeDownCause::ConnectionClosed,
+            NodeDownCause::NetTickTimeout => DistInboxNodeDownCause::NetTickTimeout,
+            NodeDownCause::SendNetTickFailed => DistInboxNodeDownCause::SendNetTickFailed,
+            NodeDownCause::BadFrame => DistInboxNodeDownCause::BadFrame,
         };
-        let reason_atom_idx = self
-            .atom_table
-            .intern(reason_name)
-            .expect("atom table cap exceeded interning nodedown_reason atom");
 
-        // The subscriber set is dynamic (a process can flip its
-        // monitor_nodes_count via `process_flag` in any slot), so walk the
-        // table at delivery time rather than caching a pid list. Capture each
-        // subscriber's count breakdown so the delivery pass emits the right
-        // tuple shape per subscription.
-        let subscribers: Vec<(ErlPid, u32, u32, u32)> = proc_table
-            .iter_pids()
-            .filter_map(|pid| {
-                proc_table.get(&pid).and_then(|p| {
-                    let total = p.flags.monitor_nodes_count;
-                    let with_info = p.flags.monitor_nodes_with_info_count;
-                    let with_reason = p.flags.monitor_nodes_with_reason_count;
-                    if total > 0 {
-                        Some((pid, total, with_info, with_reason))
-                    } else {
-                        None
-                    }
+        // Push one DistEvent::NodeDown; the scheduler's apply_dist_events arm
+        // synthesizes the EXIT signals (links), DOWN signals (local-origin
+        // monitors), and {nodedown, Node} messages (monitor_nodes subscribers)
+        // at slot entry. Replacing the old three-step direct delivery:
+        //   1. push_signal per link pair -> Signal::Exit
+        //   2. push_signal per local monitor -> Signal::Down
+        //   3. deliver_nodedown_to_subscribers -> mailbox {nodedown, Node}
+        //
+        // `DistEvent::NodeDown` uses `dreamvm_term::Pid` / `dreamvm_term::Ref`
+        // (layer-5 in-VM wrappers, ADR 0004); the link/monitor table returns
+        // `erly_symbols::Pid` / `ErlRef`, so we wrap via `DreamPid::new` /
+        // `DreamRef::new`.
+        inbox.push(DistEvent::NodeDown {
+            node: node.to_owned(),
+            cause: inbox_cause,
+            link_pairs: link_pairs
+                .into_iter()
+                .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
+                .collect(),
+            local_monitors: local_monitors
+                .into_iter()
+                .map(|(watcher, ref_, target)| {
+                    use dreamvm_term::Ref as DreamRef;
+                    (
+                        DreamPid::new(watcher),
+                        DreamRef::new(ref_),
+                        DreamPid::new(target),
+                    )
                 })
-            })
-            .collect();
-
-        for (pid, total, with_info, with_reason) in subscribers {
-            // OTP emits one message per net_kernel:monitor_nodes call.
-            let bare_count = total.saturating_sub(with_info);
-            let info_no_reason_count = with_info.saturating_sub(with_reason);
-
-            for _ in 0..with_reason {
-                let info_list = Term(Repr::Cons(Box::new((
-                    Term(Repr::Tuple(vec![
-                        Term(Repr::Atom(nodedown_reason_atom_idx.clone())),
-                        Term(Repr::Atom(reason_atom_idx.clone())),
-                    ])),
-                    Term(Repr::Nil),
-                ))));
-                let msg = Term(Repr::Tuple(vec![
-                    Term(Repr::Atom(nodedown_atom_idx.clone())),
-                    Term(Repr::Atom(node_atom_idx.clone())),
-                    info_list,
-                ]));
-                proc_table.deliver_external(&pid, msg);
-            }
-            for _ in 0..info_no_reason_count {
-                let msg = Term(Repr::Tuple(vec![
-                    Term(Repr::Atom(nodedown_atom_idx.clone())),
-                    Term(Repr::Atom(node_atom_idx.clone())),
-                    Term(Repr::Nil),
-                ]));
-                proc_table.deliver_external(&pid, msg);
-            }
-            for _ in 0..bare_count {
-                let msg = Term(Repr::Tuple(vec![
-                    Term(Repr::Atom(nodedown_atom_idx.clone())),
-                    Term(Repr::Atom(node_atom_idx.clone())),
-                ]));
-                proc_table.deliver_external(&pid, msg);
-            }
-        }
-    }
-
-    /// Deliver any queued `{nodeup, Node}` messages to monitor_nodes
-    /// subscribers.
-    ///
-    /// `fold_peer` queues a peer name on the first successful pool
-    /// insert; the daemon drains the queue once per loop iteration.
-    /// Delivery walks `proc_table` for processes whose
-    /// `monitor_nodes_count` is non-zero (the BIF-tracked subscription
-    /// counter that `process_flag(monitor_nodes, true)` increments)
-    /// and pushes `{nodeup, NodeAtom}` to each mailbox.
-    ///
-    /// Required by OTP `pg`/`data_publisher` cross-node convergence:
-    /// the publisher subscribes via `net_kernel:monitor_nodes(true)`
-    /// (which DREAM models via the per-process counter) and on each
-    /// `{nodeup, Node}` sends a `discover` to the remote scope.
-    /// Without this delivery, every cross-node pg scope is silent
-    /// and Phoenix.PubSub.PG2's broadcast iterates only local members.
-    ///
-    /// Returns the number of subscriber deliveries that fired (across
-    /// the drained nodeup events). Zero is the common case on a node
-    /// with no monitor_nodes subscribers.
-    ///
-    /// # OTP citation
-    ///
-    /// `lib/kernel/src/net_kernel.erl::mark_nodeup_send` fans
-    /// `{nodeup, Node, Info}` to each `monitor_nodes/2` subscriber
-    /// after the dist link transitions to `up`.
-    pub fn drain_pending_nodeups(&mut self, proc_table: &mut ProcessTable) -> usize {
-        if self.pending_nodeups.is_empty() {
-            return 0;
-        }
-        let trace = tracing::enabled!(target: "dreamvm_node::nodeup", tracing::Level::TRACE);
-        let nodeup_atom_idx = self
-            .atom_table
-            .intern("nodeup")
-            .expect("atom table cap exceeded interning `nodeup`");
-        let node_type_atom_idx = self
-            .atom_table
-            .intern("node_type")
-            .expect("atom table cap exceeded interning `node_type`");
-        let visible_atom_idx = self
-            .atom_table
-            .intern("visible")
-            .expect("atom table cap exceeded interning `visible`");
-        let mut delivered = 0usize;
-        while let Some(node_name) = self.pending_nodeups.pop_front() {
-            let node_atom_idx = self
-                .atom_table
-                .intern(&node_name)
-                .expect("atom table cap exceeded interning peer node name");
-            // The subscriber set is dynamic (a process can flip its
-            // monitor_nodes_count via `process_flag` in any slot), so
-            // walk the table at delivery time rather than caching a
-            // pid list. Capture each subscriber's bare-vs-info split so
-            // the delivery pass emits the right tuple shape per
-            // subscription.
-            let subscribers: Vec<(ErlPid, u32, u32)> = proc_table
-                .iter_pids()
-                .filter_map(|pid| {
-                    proc_table.get(&pid).and_then(|p| {
-                        let total = p.flags.monitor_nodes_count;
-                        let with_info = p.flags.monitor_nodes_with_info_count;
-                        if total > 0 {
-                            Some((pid, total, with_info))
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .collect();
-            if trace {
-                let labels: Vec<String> = subscribers
-                    .iter()
-                    .map(|(pid, total, with_info)| {
-                        let name = proc_table
-                            .registered_name(pid)
-                            .map(|a| a.as_str().to_string())
-                            .unwrap_or_else(|| "?".to_string());
-                        format!("{name}({}):total={total},info={with_info}", pid.id())
-                    })
-                    .collect();
-                tracing::trace!(
-                    target: "dreamvm_node::nodeup",
-                    node = node_name.as_str(),
-                    subscriber_count = subscribers.len(),
-                    subscribers = labels.join(", ").as_str(),
-                    "nodeup",
-                );
-            }
-            for (pid, total, with_info) in subscribers {
-                // OTP emits one message per net_kernel:monitor_nodes call.
-                // Subscribers that used the tuple form get the 3-tuple
-                // `{nodeup, Node, [{node_type, visible}]}`; subscribers
-                // that used the bare-atom form get the 2-tuple
-                // `{nodeup, Node}`. We honour the split: emit
-                // `with_info` 3-tuples and `total - with_info` 2-tuples.
-                let bare_count = total.saturating_sub(with_info);
-                for _ in 0..with_info {
-                    let info_list = Term(Repr::Cons(Box::new((
-                        Term(Repr::Tuple(vec![
-                            Term(Repr::Atom(node_type_atom_idx.clone())),
-                            Term(Repr::Atom(visible_atom_idx.clone())),
-                        ])),
-                        Term(Repr::Nil),
-                    ))));
-                    let msg = Term(Repr::Tuple(vec![
-                        Term(Repr::Atom(nodeup_atom_idx.clone())),
-                        Term(Repr::Atom(node_atom_idx.clone())),
-                        info_list,
-                    ]));
-                    if proc_table.deliver_external(&pid, msg) {
-                        delivered += 1;
-                    }
-                }
-                for _ in 0..bare_count {
-                    let msg = Term(Repr::Tuple(vec![
-                        Term(Repr::Atom(nodeup_atom_idx.clone())),
-                        Term(Repr::Atom(node_atom_idx.clone())),
-                    ]));
-                    if proc_table.deliver_external(&pid, msg) {
-                        delivered += 1;
-                    }
-                }
-            }
-        }
-        delivered
+                .collect(),
+        });
     }
 }
 
@@ -2364,11 +2141,12 @@ mod tests {
 
     #[tokio::test]
     async fn poll_all_with_no_connections_returns_zero() {
+        use dreamvm_resources::DistInbox;
         let at = atom_table();
         let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
+        let (tx, _rx) = DistInbox::new();
         let n = node
-            .poll_all(&mut pt)
+            .poll_all(&tx)
             .await
             .expect("poll_all must not error with no connections");
         assert_eq!(n, 0);
@@ -2503,31 +2281,41 @@ mod tests {
     }
 
     #[test]
-    fn drain_pending_nodeups_delivers_to_monitor_nodes_subscribers() {
+    fn nodeup_via_inbox_delivers_to_monitor_nodes_subscribers() {
         // `fold_peer` queues a `{nodeup, NodeAtom}` on the first
-        // successful pool insert; `drain_pending_nodeups` walks
-        // ProcessTable for processes whose `monitor_nodes_count` is
-        // non-zero and delivers `{nodeup, Node}` to each.
+        // successful pool insert; `poll_all` now drains `pending_nodeups`
+        // by pushing `DistEvent::NodeUp` onto the inbox. The scheduler
+        // applies `{nodeup, Node}` deliveries at slot entry via
+        // `apply_nodeup_to_subscribers`.
+        //
+        // This unit test asserts the inbox shape directly: push NodeUp,
+        // drain the inbox, apply events to ProcessTable, verify delivery.
+        use dreamvm_distribution::apply_events_to_table;
+        use dreamvm_resources::{DistEvent, DistInbox};
+
         let at = atom_table();
-        let mut node = dream_node(&at);
         let mut pt = process_table(&at);
 
-        // Two subscribers (count > 0) + one non-subscriber. Only the
-        // two with count > 0 should receive `{nodeup, Node}`.
+        // Two subscribers (count > 0) + one non-subscriber.
         let sub_a = spawn_pid(&mut pt);
         let sub_b = spawn_pid(&mut pt);
         let other = spawn_pid(&mut pt);
         pt.get_mut(&sub_a).unwrap().flags.monitor_nodes_count = 1;
         pt.get_mut(&sub_b).unwrap().flags.monitor_nodes_count = 1;
 
-        // Queue a nodeup directly (fold_peer is exercised at the
-        // connect/accept level by the integration tests; this unit
-        // test asserts the delivery half in isolation).
-        node.pending_nodeups
-            .push_back("dream2@localhost".to_string());
+        let (tx, rx) = DistInbox::new();
+        tx.push(DistEvent::NodeUp {
+            node: "dream2@localhost".to_string(),
+        });
 
-        let delivered = node.drain_pending_nodeups(&mut pt);
-        assert_eq!(delivered, 2, "two subscribers must each receive a nodeup");
+        let events = rx.drain();
+        let outcome = apply_events_to_table(events, &mut pt, &at);
+        // NodeUp delivers to subscribers via mailbox, not signal queue;
+        // `delivered` counts only ProcessTable mutations, not mailbox
+        // deliveries via deliver_external (which is counted separately).
+        // The important assertion is the mailbox state.
+        let _ = outcome;
+
         assert_eq!(
             pt.get(&sub_a).unwrap().mailbox.len(),
             1,
@@ -2539,10 +2327,6 @@ mod tests {
             0,
             "non-subscriber must not receive a nodeup"
         );
-
-        // Subsequent drain is a no-op (queue is empty).
-        let delivered = node.drain_pending_nodeups(&mut pt);
-        assert_eq!(delivered, 0, "drained queue must not redeliver");
     }
 
     /// `record_local_monitor` returns `false` when the target's node is not in
@@ -2560,9 +2344,33 @@ mod tests {
         assert!(!node.record_local_monitor("ghost@nowhere", ref_, watcher, target));
     }
 
+    /// A helper for the nodedown_fanout unit tests: calls `nodedown_fanout`
+    /// (which now pushes a `DistEvent::NodeDown` to the inbox), drains the
+    /// inbox, and applies the events to `proc_table` via `apply_events_to_table`.
+    /// This replicates the scheduler's drain-then-apply path for unit tests
+    /// that don't have a scheduler.
+    fn fanout_and_apply(
+        node: &mut DreamNode,
+        peer: &str,
+        cause: NodeDownCause,
+        pt: &mut ProcessTable,
+        at: &Arc<AtomTable>,
+    ) {
+        use dreamvm_distribution::apply_events_to_table;
+        use dreamvm_resources::DistInbox;
+        let (tx, rx) = DistInbox::new();
+        node.nodedown_fanout(peer, cause, &tx);
+        let events = rx.drain();
+        apply_events_to_table(events, pt, at);
+    }
+
     /// The nodedown fan-out delivers `{nodedown, Node}` to a plain
     /// `monitor_nodes(true)` subscriber even when the dead node held no pool
     /// peer (the subscriber leg is independent of the link/monitor legs).
+    ///
+    /// After chunk 3b: `nodedown_fanout` pushes a `DistEvent::NodeDown` to the
+    /// inbox; the scheduler (or `fanout_and_apply` in tests) delivers the
+    /// subscriber messages.
     #[test]
     fn nodedown_fanout_delivers_plain_nodedown_to_subscriber() {
         let at = atom_table();
@@ -2571,7 +2379,13 @@ mod tests {
         let sub = spawn_pid(&mut pt);
         node.monitor_nodes(&sub, false, false, &mut pt);
 
-        node.nodedown_fanout("peer@elsewhere", NodeDownCause::ConnectionClosed, &mut pt);
+        fanout_and_apply(
+            &mut node,
+            "peer@elsewhere",
+            NodeDownCause::ConnectionClosed,
+            &mut pt,
+            &at,
+        );
 
         let msgs = pt.get(&sub).expect("subscriber alive").mailbox.peek_all();
         assert_eq!(msgs.len(), 1, "exactly one {{nodedown, Node}} message");
@@ -2596,7 +2410,13 @@ mod tests {
         let sub = spawn_pid(&mut pt);
         node.monitor_nodes(&sub, true, true, &mut pt);
 
-        node.nodedown_fanout("peer@elsewhere", NodeDownCause::NetTickTimeout, &mut pt);
+        fanout_and_apply(
+            &mut node,
+            "peer@elsewhere",
+            NodeDownCause::NetTickTimeout,
+            &mut pt,
+            &at,
+        );
 
         let msgs = pt.get(&sub).expect("subscriber alive").mailbox.peek_all();
         assert_eq!(msgs.len(), 1);
@@ -2636,7 +2456,13 @@ mod tests {
 
         // No panic, no error: the subscriber has no flag set on the table,
         // so the walk skips it.
-        node.nodedown_fanout("peer@elsewhere", NodeDownCause::ConnectionClosed, &mut pt);
+        fanout_and_apply(
+            &mut node,
+            "peer@elsewhere",
+            NodeDownCause::ConnectionClosed,
+            &mut pt,
+            &at,
+        );
     }
 
     fn assert_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) {
@@ -2877,7 +2703,13 @@ mod tests {
         node.monitor_nodes(&sub, false, false, &mut pt);
 
         // Fan-out for a node not in the pool (no links, no local_monitors).
-        node.nodedown_fanout("peer@elsewhere", NodeDownCause::ConnectionClosed, &mut pt);
+        fanout_and_apply(
+            &mut node,
+            "peer@elsewhere",
+            NodeDownCause::ConnectionClosed,
+            &mut pt,
+            &at,
+        );
 
         // Subscriber receives {nodedown, peer@elsewhere}.
         let msgs = pt.get(&sub).unwrap().mailbox.peek_all();

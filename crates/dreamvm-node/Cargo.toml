@@ -13,6 +13,7 @@ dreamvm-distribution = { path = "../dreamvm-distribution" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-resources = { path = "../dreamvm-resources" }
 # v0.5 C7: the coordinator owns the L9 -> L8 peer-lifecycle wiring into the pg
 # host (peer_connected -> discover; nodedown -> remote-view removal). Optional:
 # a node with no pg host leaves the handle `None`. Downward dep (9 -> 8).
@@ -31,6 +32,9 @@ futures-util = { workspace = true }
 # the per-crate `tests/common/mod.rs` duplicate that lived alongside this one
 # under dreamvm-distribution.
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
+# For apply_events_to_table in integration tests that drain the dist inbox
+# after calling poll_all (chunk-3b inbox-based routing).
+dreamvm-distribution = { path = "../dreamvm-distribution" }
 # EPMD client for the visible-node round-trip test (port_please assertions).
 erly-epmd-tokio = { workspace = true }
 # ETF terms for the multi-peer pool test: the erly initiators dialing DREAM

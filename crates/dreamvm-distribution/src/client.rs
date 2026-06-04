@@ -28,7 +28,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_process::ProcessTable;
 // `DreamDistEvent` = the DREAM-internal event type from `dreamvm-resources`.
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
-use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
+use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Term};
 use erly_erldist_tls_tokio::{TlsConnectOptions, connect as tls_connect};
 use erly_erldist_tokio::{
@@ -460,6 +460,150 @@ impl PeerConnection {
                     // DOP_UNLINK, op 4) as a fatal protocol error surfaced here
                     // as BadFrame; close the connection. No live peer remains
                     // once a frame is unparseable, so this folds to noconnection.
+                    return Ok(PollOutcome {
+                        routed,
+                        closed: Some(NodeDownCause::BadFrame),
+                    });
+                }
+            }
+        }
+        Ok(PollOutcome {
+            routed,
+            closed: None,
+        })
+    }
+
+    /// Route a batch of gathered events by pushing each onto a persistent
+    /// [`DistInboxSender`] (the scheduler-drain path, task #5 chunk 3b).
+    ///
+    /// This is the chunk-3b cutover of [`route_events`](Self::route_events):
+    /// instead of calling `apply_events_to_table` to mutate `ProcessTable`
+    /// inline, each decoded [`DreamDistEvent`] is pushed onto the inbox and
+    /// the scheduler drains it at slot entry. `ProcessTable` is never touched
+    /// here; all mutations run at the scheduler drain site.
+    ///
+    /// # Wire-level replies
+    ///
+    /// Two message types require immediate wire replies that cannot wait for
+    /// the scheduler drain:
+    ///
+    /// - **`UNLINK_ID_ACK`**: the OTP-23 unlink protocol requires an ACK per
+    ///   UNLINK_ID; the ACK is emitted optimistically (even if the local pid
+    ///   has already exited -- a dead link's ack is harmless because the
+    ///   remote already tore down the link state on the UNLINK_ID send).
+    /// - **`MONITOR_P_EXIT noproc`**: when a remote process monitors a local
+    ///   pid that is absent, OTP replies immediately with `noproc`. In the
+    ///   inbox path we cannot check pid liveness without `ProcessTable`.
+    ///   **Chunk-3b decision**: optimistically skip the noproc reply --
+    ///   the scheduler's `MonitorP` arm will push `Signal::Monitor` to a
+    ///   non-existent pid (silent drop) and the remote watcher will hang.
+    ///   The proper fix (design Q1: scheduler-side `pending_dist_sends` reply
+    ///   queue) is chunk-4 material.
+    ///   TODO(Q1): wire scheduler-side noproc reply in chunk 4.
+    ///
+    /// # Connection-level recording (Q2)
+    ///
+    /// Same as [`route_events`]: `dist_links` / `dist_monitors` recording on
+    /// `PeerConnection` happens before pushing to the inbox, per design Q2(a).
+    /// Only `ProcessTable` writes move to the scheduler.
+    ///
+    /// # Return value
+    ///
+    /// Returns a [`PollOutcome`] where `routed` counts events pushed onto the
+    /// inbox (one per wire message that produced a `DreamDistEvent`). Events
+    /// for which `collect_dist_events` returned `false` (deferred ops,
+    /// conversion errors) do not count.
+    pub async fn route_events_to_inbox(
+        &mut self,
+        events: Vec<DistEvent>,
+        inbox: &DistInboxSender,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<PollOutcome, DistError> {
+        let mut routed = 0usize;
+        for event in events {
+            match event {
+                DistEvent::Message(msg) => {
+                    // --- Q2: connection-level recording (dist-side, before collect) ---
+                    match msg.as_ref() {
+                        DistMessage::Link { from, to } => {
+                            self.dist_links
+                                .insert(crate::router::strip_creation(to.clone()), from.clone());
+                        }
+                        DistMessage::UnlinkId { from, to, .. } => {
+                            let key = crate::router::strip_creation(to.clone());
+                            self.dist_links.remove(&key, from);
+                        }
+                        DistMessage::MonitorP {
+                            from,
+                            to: MonitorTarget::Pid(target),
+                            ref_,
+                        } => {
+                            self.dist_monitors.insert(
+                                ref_.clone(),
+                                crate::router::strip_creation(target.clone()),
+                                from.clone(),
+                            );
+                        }
+                        DistMessage::DemonitorP { ref_, .. } => {
+                            self.dist_monitors.remove(ref_);
+                        }
+                        _ => {}
+                    }
+
+                    // --- Collect: push DreamDistEvent to persistent inbox. ---
+                    // `collect_dist_events` pushes at most one event per wire
+                    // message. Returns `true` when pushed, `false` for skipped
+                    // / unsupported variants.
+                    let pushed = collect_dist_events(msg.as_ref(), atom_table, inbox);
+
+                    if pushed {
+                        routed += 1;
+
+                        // --- Wire replies: emit without touching ProcessTable. ---
+                        // Only UNLINK_ID_ACK is emitted optimistically here.
+                        // MONITOR_P noproc reply is skipped (see doc above).
+                        if let DistMessage::UnlinkId { id, from, to } = msg.as_ref()
+                            && *id != 0
+                        {
+                            // ACK: from = our local pid (to), to = remote unlinker (from).
+                            // Optimistic: ack even if the local pid has exited
+                            // (the link is already gone in that case; the ack
+                            // is harmless and prevents the remote's unlink
+                            // state machine from hanging).
+                            self.conn
+                                .send(DistMessage::UnlinkIdAck {
+                                    id: *id,
+                                    from: to.clone(),
+                                    to: from.clone(),
+                                })
+                                .await?;
+                        }
+                    }
+                    // If collect returned false (unsupported variant: SpawnRequest,
+                    // AliasSend, AltactSigSend), the message is silently dropped in
+                    // the inbox path. No proc_table shim is available here. These
+                    // variants are deferred to the same degree as in the legacy path
+                    // (route_message returns Skipped for them too).
+                }
+                DistEvent::Closed { reason } => {
+                    let cause = match reason {
+                        erly_erldist::NodeDownReason::ConnectionClosed => {
+                            NodeDownCause::ConnectionClosed
+                        }
+                        erly_erldist::NodeDownReason::NetTickTimeout => {
+                            NodeDownCause::NetTickTimeout
+                        }
+                        erly_erldist::NodeDownReason::SendNetTickFailed { .. } => {
+                            NodeDownCause::SendNetTickFailed
+                        }
+                    };
+                    return Ok(PollOutcome {
+                        routed,
+                        closed: Some(cause),
+                    });
+                }
+                DistEvent::Tick => {}
+                DistEvent::BadFrame { .. } => {
                     return Ok(PollOutcome {
                         routed,
                         closed: Some(NodeDownCause::BadFrame),

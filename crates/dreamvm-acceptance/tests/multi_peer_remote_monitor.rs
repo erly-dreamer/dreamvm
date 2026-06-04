@@ -72,9 +72,10 @@ use std::time::Duration;
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::PROCESS_BIF_REGISTRY;
-use dreamvm_distribution::DistTlsConfig;
+use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ExitReason, PidGenerator, ProcessTable, SpawnOpts, signal_queue::Signal};
+use dreamvm_resources::DistInbox;
 use dreamvm_term::{Pid as DvmPid, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -90,11 +91,11 @@ const NODE_NAMES: [&str; 2] = ["mon1@127.0.0.1", "mon2@127.0.0.1"];
 struct MonitorNode {
     node: DreamNode,
     proc_table: ProcessTable,
-    // Retained so the shared atom table stays alive for the node's lifetime.
-    // Individual tests may not reference it directly but it must not be dropped.
-    #[allow(dead_code)]
     atoms: Arc<AtomTable>,
     name: String,
+    // Chunk-3b: inbox sender/receiver for poll_all -> apply_events_to_table pattern.
+    dist_tx: dreamvm_resources::DistInboxSender,
+    dist_rx: dreamvm_resources::DistInboxReceiver,
 }
 
 impl MonitorNode {
@@ -118,11 +119,14 @@ impl MonitorNode {
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .expect("monitor node must listen + register with EPMD");
+        let (dist_tx, dist_rx) = DistInbox::new();
         Self {
             node,
             proc_table,
             atoms,
             name: name.to_string(),
+            dist_tx,
+            dist_rx,
         }
     }
 
@@ -167,7 +171,8 @@ impl MonitorNode {
         F: FnMut(&mut Self) -> bool,
     {
         for _ in 0..max_iters {
-            let _ = self.node.poll_all(&mut self.proc_table).await;
+            let _ = self.node.poll_all(&self.dist_tx).await;
+            apply_events_to_table(self.dist_rx.drain(), &mut self.proc_table, &self.atoms);
             if pred(self) {
                 return true;
             }
@@ -270,7 +275,8 @@ async fn remote_process_exit_delivers_down() {
 
     // Let n2 receive and absorb the DOP_MONITOR_P.
     for _ in 0..50 {
-        let _ = n2.node.poll_all(&mut n2.proc_table).await;
+        let _ = n2.node.poll_all(&n2.dist_tx).await;
+        apply_events_to_table(n2.dist_rx.drain(), &mut n2.proc_table, &n2.atoms);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -366,7 +372,8 @@ async fn demonitor_with_flush_suppresses_down() {
 
     // Let n2 process the incoming DOP_MONITOR_P so it records the monitor.
     for _ in 0..50 {
-        let _ = n2.node.poll_all(&mut n2.proc_table).await;
+        let _ = n2.node.poll_all(&n2.dist_tx).await;
+        apply_events_to_table(n2.dist_rx.drain(), &mut n2.proc_table, &n2.atoms);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -385,7 +392,8 @@ async fn demonitor_with_flush_suppresses_down() {
     // Let n2 process the DOP_DEMONITOR_P (so it removes the entry from
     // dist_monitors before the target exits).
     for _ in 0..50 {
-        let _ = n2.node.poll_all(&mut n2.proc_table).await;
+        let _ = n2.node.poll_all(&n2.dist_tx).await;
+        apply_events_to_table(n2.dist_rx.drain(), &mut n2.proc_table, &n2.atoms);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -398,7 +406,8 @@ async fn demonitor_with_flush_suppresses_down() {
 
     // Give n1 generous time to receive any spurious DOWN.
     for _ in 0..100 {
-        let _ = n1.node.poll_all(&mut n1.proc_table).await;
+        let _ = n1.node.poll_all(&n1.dist_tx).await;
+        apply_events_to_table(n1.dist_rx.drain(), &mut n1.proc_table, &n1.atoms);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -473,7 +482,8 @@ async fn nodedown_delivers_noconnection_down() {
 
     // Short settle so the DOP_MONITOR_P send completes on the wire.
     for _ in 0..20 {
-        let _ = n2.node.poll_all(&mut n2.proc_table).await;
+        let _ = n2.node.poll_all(&n2.dist_tx).await;
+        apply_events_to_table(n2.dist_rx.drain(), &mut n2.proc_table, &n2.atoms);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -677,7 +687,8 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     // -----------------------------------------------------------------------
 
     for _ in 0..50 {
-        let _ = n2.node.poll_all(&mut n2.proc_table).await;
+        let _ = n2.node.poll_all(&n2.dist_tx).await;
+        apply_events_to_table(n2.dist_rx.drain(), &mut n2.proc_table, &n2.atoms);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 

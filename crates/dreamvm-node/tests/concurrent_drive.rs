@@ -35,8 +35,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_resources::DistInbox;
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistMessage, HandshakeIdentity, HandshakeRole, connect,
 };
@@ -111,14 +113,18 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
     // within one short read window. Loop a few cycles to absorb scheduling jitter
     // (each poll_all is ~50 ms when no peer has new data), but bound the TOTAL
     // wall time well under a tick.
+    //
+    // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
+    let (tx, rx) = DistInbox::new();
     let start = Instant::now();
     let deadline = Duration::from_secs(3);
     let mut delivered = false;
     while start.elapsed() < deadline {
-        let n = tokio::time::timeout(Duration::from_secs(2), node.poll_all(&mut proc_table))
+        let n = tokio::time::timeout(Duration::from_secs(2), node.poll_all(&tx))
             .await
             .expect("poll_all must return promptly -- a quiet peer must not stall it")
             .expect("poll_all must not error");
+        apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
         if n > 0
             && !proc_table
                 .get(&local_target)
