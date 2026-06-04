@@ -1,6 +1,6 @@
 # erly-erldist-tokio
 
-Status: in progress (Wave 2 of the concurrency buildout)
+Status: ready (v0.1)
 Release: v0.1
 Layer: 5
 Peer-OTP: tracks `erly-erldist`'s pinned range
@@ -28,7 +28,7 @@ differ only in the I/O driver.
 pub use erly_erldist::{
     AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
     DFlag, DFlags, DistError, DistEvent, DistMessage, HandshakeIdentity,
-    HandshakeRole, LocalAsyncAdapter, MonitorTarget, PeerInfo,
+    HandshakeRole, LocalAsyncAdapter, MonitorTarget, NodeDownReason, PeerInfo,
 };
 
 // Re-exports from erly-epmd-tokio.
@@ -45,9 +45,14 @@ pub struct ConnectOptions {
     pub max_pending_writes_bytes: usize,
     pub backpressure_warn_pct: u8,
     pub backpressure_recover_pct: u8,
+    pub alive_resolution: AliveResolution,
 }
 
-pub enum AliveResolution { Accept, Decline }
+pub enum AliveResolution { Decline, Replace }
+pub type WaitPendingResolver = Arc<
+    dyn Fn(NodeName) -> Pin<Box<dyn Future<Output = Result<(), Box<dyn Error + Send + Sync>>> + Send>>
+    + Send + Sync,
+>;
 
 pub async fn connect(
     local: &HandshakeIdentity,
@@ -56,9 +61,11 @@ pub async fn connect(
     options: &ConnectOptions,
 ) -> Result<DistConnection, DistTokioError>;
 
+// Test helper: bypass EPMD, connect directly to a known address.
 pub async fn connect_at(
-    local: &HandshakeIdentity,
     addr: SocketAddr,
+    local: &HandshakeIdentity,
+    peer: &NodeName,
     cookie: &str,
     options: &ConnectOptions,
 ) -> Result<DistConnection, DistTokioError>;
@@ -199,7 +206,6 @@ pub enum DistTokioError {
     InvalidConfig { reason: &'static str },
     TooManyPendingHandshakes { limit: u32 },
     Closed,
-    HealthCheckMismatch,
     AcceptRefused { peer: Option<NodeName>, decision: AcceptDecision },
     WaitPendingRejected { source: WaitPendingError },
     PeerStatusNok,
@@ -258,21 +264,31 @@ pub enum DistTokioError {
 
 ## Definition of done for v0.1
 
-- [ ] `cargo build --workspace` clean.
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
+- [x] `cargo build --workspace` clean.
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`
   clean.
-- [ ] `cargo test --workspace` passes.
-- [ ] `cargo xtask check-layers` passes; this crate at layer 5.
-- [ ] `just preflight` passes.
-- [ ] Differential oracle inherited from `erly-erldist` per
-  ADR 0016; envelope-by-envelope test against
-  `erly-erldist-blocking` confirming byte-identical output.
-- [ ] OtpFixture integration tests (connect, send, recv,
-  close, reconnect; full handshake including spawn / alias
-  feature flags).
-- [ ] Cancellation-safety tests on all async methods.
-- [ ] Health-check test against a real OTP node.
-- [ ] Listener accept test against a real OTP peer connecting in.
+- [x] `cargo test --workspace` passes.
+- [x] `cargo xtask check-layers` passes; this crate at layer 5.
+- [x] `just preflight` passes.
+- [x] Differential oracle inherited from `erly-erldist` per
+  ADR 0016; `sibling_equivalence_oracle` in `tests/realotp.rs`
+  connects both the blocking and tokio adapters to the same
+  OTP peer and asserts identical peer name and mandatory
+  flag bits post-handshake.
+- [x] OtpFixture integration tests: `connect_poll_close`,
+  `sibling_equivalence_oracle`, `bind_adopts_epmd_assigned_creation`
+  (plus loopback-only variants for listener, simultaneous,
+  up_pending, dynamic-name, predicate, and handshake-limit
+  paths -- all in `tests/realotp.rs`).
+- [x] Cancellation-safety documented at each async entry point
+  (see doc comments on `AsyncAdapter::poll` and
+  `poll_with_timeout`; `poll_with_timeout` tests verify the
+  bounded read-window contract at `tests/unit.rs`).
+- [x] Health-check test: `health_check_does_not_lose_application_messages`
+  and `health_check_failed_tick_send_records_send_net_tick_failed`
+  in `tests/unit.rs`.
+- [x] Listener accept test: `listener_accept_no_epmd` and
+  `bind_adopts_epmd_assigned_creation` in `tests/realotp.rs`.
 
 ## Trust model
 

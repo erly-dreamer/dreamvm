@@ -45,4 +45,5 @@ pub use listener::{
 };
 pub use options::{
     AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions, DynamicNameAssigner,
+    WaitPendingResolver,
 };

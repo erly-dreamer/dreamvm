@@ -123,10 +123,6 @@ pub enum DistTokioError {
     #[error("connection is already closed")]
     Closed,
 
-    /// A health-check reply did not match the expected shape.
-    #[error("health check reply did not match expected shape")]
-    HealthCheckMismatch,
-
     /// The accept predicate refused the incoming connection.
     #[error("accept predicate refused connection from {peer:?} ({decision:?})")]
     AcceptRefused {
