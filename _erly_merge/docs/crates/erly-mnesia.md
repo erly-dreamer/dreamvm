@@ -890,6 +890,13 @@ total over input shape, never panic.
   `#cstruct{}` fields (`kind = "cstruct"`), and OTP's per-node
   storage class via `mnesia_lib:storage_type_at_node/2`
   (`kind = "node"`, the oracle for `Cstruct::storage_for_node`).
+- **Inline unit tests** (`src/cstruct.rs`, 22 tests):
+  `dominant_storage` pairwise-precedence rules (disc_copies
+  beats ram_copies / disc_only_copies / external; heterogeneous
+  sets resolve to highest-precedence member); `storage_for_node`
+  single-type and heterogeneous multi-node layouts; unknown-node
+  `None` returns; end-to-end `Cstruct::dominant_storage`
+  integration from a constructed value.
 - **Property tests.** `proptest`: arbitrary bytes never panic
   for any of the four per-file parsers.
 
