@@ -20,6 +20,7 @@ use erly_rpc_tokio::DriveError;
 
 // Re-export so consumers see the full anchor error vocabulary from one crate.
 pub use erly_anchor::{ActionCountOverflow, AnchorError, CompanionError, OrphanState};
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // AnchorTokioClientError
@@ -73,7 +74,7 @@ pub enum AnchorTokioClientError {
         /// The companion function whose reply was malformed.
         context: &'static str,
         /// Description of the reply term as received.
-        term: erly_etf::TermDescription,
+        term: TermDescription,
     },
 
     /// The companion accepted `install_anchor` and spawned the peer-side
