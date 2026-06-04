@@ -81,6 +81,11 @@ impl CoverTokioClient<erly_erldist_tokio::DistConnection> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
+    // ADR-0024 constructor for sharing an existing adapter across
+    // multiple BIF families. Bypasses connect; useful for multi-family
+    // wrappers. #[doc(hidden)]; not intended for production callers.
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+
     // -- Session lifecycle --
 
     /// Probe, resolve path, set_coverage_mode, record module set.

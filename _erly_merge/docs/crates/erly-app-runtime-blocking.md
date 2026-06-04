@@ -19,6 +19,13 @@ connection-driving wrapper:
   performs the EPMD lookup + dist handshake + local-caller
   synthesis, returning a ready-to-use client. The **standalone**
   constructor per ADR 0022; fabricates a `self_pid`.
+- `AppRuntimeClient::with_adapter(adapter, rpc, peer_info)` --
+  ADR-0024 constructor for sharing an existing adapter across
+  multiple BIF families. Bypasses `connect` when the consumer
+  already holds an authenticated adapter + Rpc; useful for
+  multi-family wrappers that chain several client constructors
+  on a single connection. `#[doc(hidden)]`; not intended for
+  production callers.
 - **Node-bound construction** lives on the host crate as
   [`Node::start_app_runtime_blocking`](erly-node-blocking-blocking.md), per ADR 0025.
   The Node-bound entry point cannot live on `AppRuntimeClient`
