@@ -819,6 +819,13 @@ pub fn bif_yield_0() -> Result<Term, Exception> {
 /// is required by OTP's `NEWER_REFERENCE_EXT` wire format (REF_MAX_IDS = 5
 /// since OTP 24; we use 3 words and zero-pad).
 ///
+/// The `nonode@nohost` node atom is the boot sentinel. On a distributed node,
+/// `dreamvm-distribution::local_identity::resolve` rewrites it to the live
+/// EPMD-registered node name + creation at wire-encode time, mirroring OTP's
+/// `erts_this_node` substitution in `enc_term` (`external.c` `REF_DEF` arm).
+/// On a non-distributed node the sentinel is preserved -- matching OTP
+/// (`erts_this_node` = `am_Noname` / creation 0 before `setnode`).
+///
 /// OTP source: `bif.c` `make_ref_0` / `erts_make_ref_inplace`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_ref", arity = 0, cost = 1)]
 pub fn bif_make_ref_0() -> Result<Term, Exception> {

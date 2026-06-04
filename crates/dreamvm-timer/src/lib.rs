@@ -151,7 +151,15 @@ pub struct TimerWheel {
     seq: u64,
 }
 
-/// Node atom for refs minted by the wheel. Single-node: `nonode@nohost`.
+/// Boot-sentinel node atom embedded in every locally-minted timer ref.
+///
+/// `nonode@nohost` is the discriminator that `dreamvm-distribution::
+/// local_identity::is_local_node` checks at wire-encode time: any ref
+/// bearing this atom is rewritten to the live EPMD-registered node name +
+/// creation before being serialised to the peer. On a non-distributed node
+/// the sentinel is preserved -- matching OTP (`erts_this_node` = `am_Noname`
+/// / creation 0 before `setnode`). This value MUST remain `nonode@nohost`
+/// to match `local_identity::LOCAL_NODE_SENTINEL`.
 fn nonode_atom() -> &'static Atom {
     static NODE: OnceLock<Atom> = OnceLock::new();
     NODE.get_or_init(|| {
@@ -324,6 +332,10 @@ pub fn now_ms() -> u64 {
 /// own "unify at v0.5" note, now pulled forward) guarantees every minted ref
 /// is globally unique. The 64-bit counter is split into low/high id words
 /// matching `make_ref/0`'s wire shape.
+///
+/// The returned ref carries `nonode@nohost` as the node atom -- the boot
+/// sentinel resolved to the live node name at wire-encode time by
+/// `dreamvm-distribution::local_identity`. See [`nonode_atom`].
 fn fresh_timer_ref() -> ErlRef {
     let counter = dreamvm_term::next_ref_counter();
     let (lo, hi) = dreamvm_term::ref_counter_words(counter);

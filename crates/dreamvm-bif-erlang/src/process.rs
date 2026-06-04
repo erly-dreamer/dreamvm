@@ -117,10 +117,33 @@ use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 // BIFs that create monitors issue a fresh `erly_symbols::Ref`. At v0.3 there
 // is no global ref-counter; we use a process-local (but shared) atomic counter.
 // OTP uses a per-scheduler 64-bit counter and the node atom. DREAM uses the
-// `nonode@nohost` atom (single-node) and a u32 pair [hi, lo].
+// `nonode@nohost` atom (single-node) and a u32 pair [lo, hi].
+//
+// Node-atom substitution contract (LOAD-BEARING INVARIANT)
+// --------------------------------------------------------
+// `nonode@nohost` is the boot sentinel. When this node is distributed and a
+// ref escapes over the wire, `dreamvm-distribution::local_identity::resolve`
+// rewrites the node atom to the live EPMD-registered name + creation --
+// matching OTP's `erts_this_node` substitution in `enc_term` (`external.c`
+// `REF_DEF` arm: `internal_ref_node_name(obj)` = `erts_this_node->sysname`).
+//
+// Consequence: this sentinel MUST remain `nonode@nohost`, because
+// `local_identity::is_local_node` is the discriminator for "this term was
+// minted locally and needs its node slot resolved." Any change to the sentinel
+// must be mirrored in `local_identity::LOCAL_NODE_SENTINEL` and vice versa.
+//
+// A non-distributed node never calls `resolve`, so refs legitimately keep
+// `nonode@nohost` -- which is exactly what OTP reports (`erts_this_node` is
+// initialised to `am_Noname` / creation 0 on a non-distributed node).
 // ---------------------------------------------------------------------------
 
-/// Node atom used for generated refs.
+/// Boot-sentinel node atom embedded in every locally-minted ref.
+///
+/// `nonode@nohost` is DREAM's stand-in for OTP's `erts_this_node` at ref-mint
+/// time. The distribution send path (`dreamvm-distribution::local_identity`)
+/// substitutes the live node name + creation at wire-encode time, so a ref
+/// sent to a peer always carries the correct node atom. See the "Node-atom
+/// substitution contract" block comment above.
 fn nonode_atom() -> &'static Atom {
     static NODE: OnceLock<Atom> = OnceLock::new();
     NODE.get_or_init(|| {
@@ -143,6 +166,10 @@ fn nonode_atom() -> &'static Atom {
 /// OTP uses a per-scheduler counter (`erl_process.h` `make_ref_` macro);
 /// DREAM uses one global atomic since the node-drive loop is single-threaded.
 /// creation=0 matches the `nonode@nohost` convention.
+///
+/// The returned ref always carries `nonode@nohost` as the node atom. This is
+/// intentional -- see [`nonode_atom`] and the "Node-atom substitution
+/// contract" block comment above.
 fn fresh_ref() -> ErlRef {
     let counter = dreamvm_term::next_ref_counter();
     let (lo, hi) = dreamvm_term::ref_counter_words(counter);
@@ -6140,5 +6167,51 @@ mod tests {
             }
             other => panic!("arity-0 spawn must produce Mfa intent, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // fresh_ref -- node-atom substitution contract
+    //
+    // The node atom embedded in every locally-minted ref MUST be
+    // `nonode@nohost`.  That sentinel is the discriminator used by
+    // `dreamvm-distribution::local_identity::is_local_node` to decide
+    // whether to rewrite the node slot to the live EPMD-registered name at
+    // wire-encode time.  If this invariant breaks, cross-node refs silently
+    // carry the wrong node atom on the wire -- silent BEAM divergence.
+    // -----------------------------------------------------------------------
+
+    /// `fresh_ref` mints with the `nonode@nohost` sentinel.
+    ///
+    /// This is the load-bearing discriminator for the distribution-side
+    /// `local_identity::is_local_node` substitution. The sentinel is defined
+    /// as `local_identity::LOCAL_NODE_SENTINEL = "nonode@nohost"`; the two
+    /// must agree.
+    #[test]
+    fn fresh_ref_carries_nonode_sentinel() {
+        let r = fresh_ref();
+        assert_eq!(
+            r.node().as_str(),
+            "nonode@nohost",
+            "fresh_ref must embed the nonode@nohost sentinel so \
+             local_identity::resolve rewrites it to the live node on the wire"
+        );
+        assert_eq!(r.creation(), 0, "pre-distribution creation must be 0");
+        assert_eq!(
+            r.ids().len(),
+            3,
+            "ref must have 3 id words (NEWER_REFERENCE_EXT wire shape)"
+        );
+    }
+
+    /// Two consecutive `fresh_ref` calls produce distinct refs (counter monotonicity).
+    #[test]
+    fn fresh_ref_is_unique_across_calls() {
+        let r1 = fresh_ref();
+        let r2 = fresh_ref();
+        assert_ne!(
+            r1.ids(),
+            r2.ids(),
+            "consecutive fresh_refs must have different id words"
+        );
     }
 }
