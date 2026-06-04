@@ -201,8 +201,9 @@ thousands of pg queries per second).
   `OtpNodeSpec`'s default args). The test joins a transient
   process into a known group via `erpc:call(Node, pg, join, [...])`,
   queries `which_groups` / `get_members` / `get_local_members`,
-  and asserts the expected shape. Per ADR 0016, no separate oracle
-  file; the codec sibling's pure-function tests pin the wire shape.
+  and asserts the expected shape. Per ADR 0016 (adapter-crate oracle
+  carve-out), no separate oracle file; the codec sibling's
+  pure-function tests pin the wire shape.
 - **Inline error tests** (`src/error.rs`, 8 tests): per-variant
   `Display` and `From` impl coverage for `PgClientError`,
   including `from_pg_error_lifts_bad_rpc`,

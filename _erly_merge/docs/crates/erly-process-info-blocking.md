@@ -168,7 +168,8 @@ Benchmarks deferred-with-trigger per ADR 0015.
   end-to-end against an ephemeral `erl` node from
   `erly-otp-harness::OtpFixture`. Runs by default; self-skips
   when the toolchain is absent (`OtpFixture::start` returns
-  `None`). Per ADR 0016, no codec oracle.
+  `None`). Per ADR 0016 (adapter-crate oracle carve-out), no
+  codec oracle.
 
 ## Runtime stance
 

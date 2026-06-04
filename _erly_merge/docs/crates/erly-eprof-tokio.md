@@ -284,8 +284,8 @@ Benchmarks deferred per ADR 0015.
   `NodeDown`, `InvalidWindow`, `NothingToAnalyze`, `AlreadyProfiling`,
   `SetProcessTraceFailed`, `FileRead`, `sample` cleanup paths, and the
   `AllProcesses` two-step expansion (pid-list then profiling-started).
-- **No oracle file.** Per ADR 0016: view crate; wire-format oracle lives
-  in `erly-eprof` and `erly-etf`.
+- **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out):
+  wire-format oracle lives in `erly-eprof` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the async path; deferred.
   See Out of scope.
 

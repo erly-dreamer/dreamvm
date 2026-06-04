@@ -330,9 +330,10 @@ typed-error-mapped; no panics on malformed remote responses.
   `NotEnabled`, `UnexpectedReply` (bare atom and unknown error
   reason), `BadRpc`, and `NodeDown` (adapter send failure drains
   wakers).
-- **No differential oracle.** Per ADR 0016, the format-decoder
-  oracle is owned by `erly-instrument`. Wire-encoding golden tests
-  live in `erly-instrument-blocking`, which this crate re-uses via
+- **No differential oracle.** Per ADR 0016 (adapter-crate oracle
+  carve-out), the format-decoder oracle is owned by
+  `erly-instrument`. Wire-encoding golden tests live in
+  `erly-instrument-blocking`, which this crate re-uses via
   `_internals`.
 - **No fuzz target.** Wire-format fuzzing is owned by `erly-etf`
   and `erly-instrument`.

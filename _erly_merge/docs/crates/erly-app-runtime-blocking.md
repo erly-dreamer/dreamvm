@@ -190,8 +190,9 @@ thousands of application-runtime queries per second).
 - **Real-OTP integration test** (`tests/realotp.rs`): runs the
   five BIFs end-to-end against an ephemeral `erl` node from
   `erly-otp-harness::OtpFixture`. Self-skips when `epmd`/`erl`
-  are absent. Per ADR 0016, no separate oracle file; the codec
-  sibling's oracle pins the wire shape.
+  are absent. Per ADR 0016 (adapter-crate oracle carve-out), no
+  separate oracle file; the codec sibling's oracle pins the wire
+  shape.
 
 ## Runtime stance
 

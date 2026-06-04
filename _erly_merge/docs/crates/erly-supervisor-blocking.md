@@ -226,7 +226,8 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
   test resolves `kernel_sup`'s pid via `erlang:whereis/1` and asserts
   `get_callback_module(pid)` returns `kernel`. The destructive verbs
   are exercised against a compiled-and-loaded one_for_one supervisor.
-  Per ADR 0016, no separate oracle file.
+  Per ADR 0016 (adapter-crate oracle carve-out), no separate
+  oracle file.
 
 ## Runtime stance
 

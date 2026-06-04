@@ -494,9 +494,9 @@ on malformed remote responses).
   happy-path `allocations` + `carriers` with default options
   against the mise-pinned OTP node. Uses
   `OtpFixture::start(...) -> Option` returning `None` when
-  the OTP toolchain is absent; no `#[ignore]`. Per ADR 0016,
-  no separate oracle file; the format-decoder bias risk is
-  owned by `erly-instrument`.
+  the OTP toolchain is absent; no `#[ignore]`. Per ADR 0016
+  (adapter-crate oracle carve-out), no separate oracle file;
+  the format-decoder bias risk is owned by `erly-instrument`.
 - **Inline unit tests**: `src/error.rs` (10 tests,
   per-`InstrumentClientError` variant `Display` and `From`
   impl coverage); `src/client.rs` (5 tests, internal

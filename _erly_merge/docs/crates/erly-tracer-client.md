@@ -259,8 +259,8 @@ request gigabytes. Above the cap returns
   asserts the event stream matches.
 - **`tests/timeouts.rs`** (2 tests). `TracerClientBuilder`
   `connect_timeout` and `read_timeout` behavioural assertions.
-- **No oracle file.** Per ADR 0016: the wire-format
-  oracle is owned by `erly-trace-events`; this crate's
+- **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out):
+  the wire-format oracle is owned by `erly-trace-events`; this crate's
   value-add is buffered framing from a Read source,
   which has no format-decoder bias risk to verify.
 - **No fuzz target.** No fuzz infra in the workspace yet.

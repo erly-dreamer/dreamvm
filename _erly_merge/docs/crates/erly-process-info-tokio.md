@@ -187,19 +187,19 @@ per-process decode).
 - **Unit tests** (`src/error.rs`): `From<DriveError<E>>` and
   `From<ProcessInfoError>` conversions; display assertions for each
   error variant.
-- **Real-OTP integration**: deferred; per ADR 0016, no separate codec
-  oracle. End-to-end realotp coverage lives in
-  `erly-process-info-blocking/tests/realotp.rs`. The tokio sibling
-  inherits confidence via the shared `erly-process-info` codec
-  correctness and the async mock suite.
+- **Real-OTP integration**: deferred; per ADR 0016 (adapter-crate
+  oracle carve-out), no separate codec oracle. End-to-end realotp
+  coverage lives in `erly-process-info-blocking/tests/realotp.rs`.
+  The tokio sibling inherits confidence via the shared
+  `erly-process-info` codec correctness and the async mock suite.
 
 ## ADR-0008 oracle posture
 
-**N/A** -- adapter carve-out (ADR 0016). This crate is a view over
-`erly-process-info`; it introduces no new wire decoding or independent
-decision rules. Format correctness is established by `erly-process-info`'s
-oracle; this crate's async mock suite verifies the drive-loop and
-error-surfacing plumbing.
+**N/A** -- adapter carve-out (ADR 0016). This crate is an adapter
+wrapper over `erly-process-info`; it introduces no new wire decoding
+or independent decision rules. Format correctness is established by
+`erly-process-info`'s oracle; this crate's async mock suite verifies
+the drive-loop and error-surfacing plumbing.
 
 ## Runtime stance
 

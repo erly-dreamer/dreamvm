@@ -436,7 +436,7 @@ crate docs for the full drive-loop sketches.
   asserts overlay-membership cardinality matches a real OTP B scope's
   `get_members`. `pg_host_reproduces_captured_member_pids` asserts the exact
   pid set carried in the captured wire bytes. The runtime bridges inherit this
-  oracle (ADR 0010 adapter-crate oracle carve-out).
+  oracle (ADR 0016 adapter-crate oracle carve-out).
 
 - **Integration tests** in `erly-pg-host-blocking/tests/` and
   `erly-pg-host-tokio/tests/`: drive against real `erly-node-blocking` and

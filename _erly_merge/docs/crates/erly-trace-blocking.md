@@ -813,8 +813,8 @@ opportunity, but per the trust model that is out of scope.
   (4 tests, per-limit-combination boundary cases);
   `src/error.rs` (2 tests, `TraceClientError::Display`
   correctness).
-- **No separate oracle file.** Per ADR 0016: the
-  wire-format and event-shape oracles are owned by
+- **No separate oracle file.** Per ADR 0016 (adapter-crate oracle
+  carve-out): the wire-format and event-shape oracles are owned by
   `erly-trace-events` (which inherits `erly-etf`'s
   oracle); erly-trace-blocking's value-add is recipe encoding
   and lifecycle ownership, neither of which carries the
