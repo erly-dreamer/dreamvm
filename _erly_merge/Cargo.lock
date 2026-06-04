@@ -767,6 +767,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-cluster-mutate"
+version = "0.0.0"
+dependencies = [
+ "erly-cluster",
+ "erly-code",
+ "erly-epmd-blocking",
+ "erly-erldist",
+ "erly-erldist-blocking",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-supervisor",
+ "erly-symbols",
+]
+
+[[package]]
 name = "erly-cluster-strategy"
 version = "0.0.0"
 dependencies = [

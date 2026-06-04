@@ -1,6 +1,6 @@
 # erly-cluster-mutate
 
-Status: anticipated (design resolved; awaiting trigger to implement)
+Status: ready
 Release: v0.1
 Layer: 6 (see xtask layer map; depends on `erly-symbols`,
 `erly-etf`, `erly-rpc`, `erly-erldist`; delegates to the

@@ -33,6 +33,7 @@ members = [
     "crates/erly-dist-pool-blocking",
     "crates/erly-dist-pool-types",
     "crates/erly-cluster",
+    "crates/erly-cluster-mutate",
     "crates/erly-cluster-blocking",
     "crates/erly-cluster-tokio",
     "crates/erly-cluster-strategy",
