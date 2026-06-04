@@ -30,6 +30,6 @@
 mod client;
 mod error;
 
-pub use client::FileClient;
+pub use client::{DEFAULT_MAX_BYTES, FileClient};
 pub use erly_file::{Access, FileError, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 pub use error::FileClientError;

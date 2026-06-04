@@ -77,6 +77,9 @@ coverage, reply shapes, error type rationale, `FileType` / `Access` /
 What this crate adds:
 
 - `FileClient<A>` and its constructors.
+- `pub const DEFAULT_MAX_BYTES: usize` -- the default cap applied by
+  `read_file` (16 MiB). Re-exported at the crate root so consumers
+  can reference the constant without naming the internal module.
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
