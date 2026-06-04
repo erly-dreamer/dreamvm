@@ -63,3 +63,17 @@ pub use error::{
     ActionCountOverflow, ActionFailure, AnchorError, CompanionError, OrphanState, TermDescription,
 };
 pub use types::CleanupAction;
+
+/// Internal codec helpers re-exported for `erly-anchor-tokio`.
+///
+/// Not part of the public API contract; prefixed with `_` per workspace
+/// convention for sibling-crate-only internals. The decoding functions are
+/// generic over the adapter error type so they can be projected into the
+/// tokio error space by the sibling without duplicating the decode logic.
+#[doc(hidden)]
+pub mod _decoding {
+    pub use super::decoding::{
+        decode_cleanup_anchor, decode_dismiss_anchor, decode_install_anchor, decode_load_binary,
+        decode_otp_release, decode_ping_anchor, decode_update_anchor, decode_version,
+    };
+}

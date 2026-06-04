@@ -30,6 +30,7 @@ members = [
     "crates/erly-rpc-tokio",
     "crates/erly-erldist-tls-blocking",
     "crates/erly-anchor",
+    "crates/erly-anchor-tokio",
     "crates/erly-dist-pool-blocking",
     "crates/erly-dist-pool-types",
     "crates/erly-cluster",

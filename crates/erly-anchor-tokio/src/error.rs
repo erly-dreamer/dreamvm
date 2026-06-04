@@ -1,0 +1,345 @@
+//! Error type for `erly-anchor-tokio`.
+//!
+//! Mirrors `erly-anchor::AnchorError` structurally, replacing the blocking
+//! adapter error bound with the boxed `dyn Error + Send + Sync` approach used
+//! by all tokio-tier capability crates (the adapter sends errors via the
+//! `DriveError` pathway in `AsyncClient`, not through a generic parameter).
+//!
+//! Tokio-only variants added:
+//! - `RpcTimeout` (local deadline -- the `AsyncClient` drive timeout).
+//! - `NodeDown` (dist channel closed before the reply arrived; async path).
+//! - `DriverGone` (async driver task exited unexpectedly).
+//!
+//! `OrphanedInstall` is re-used from `erly-anchor` directly via re-export.
+
+use std::error::Error as StdError;
+
+use erly_etf::Term;
+use erly_rpc::SpawnNotNegotiated;
+use erly_rpc_tokio::DriveError;
+
+// Re-export so consumers see the full anchor error vocabulary from one crate.
+pub use erly_anchor::{ActionCountOverflow, AnchorError, CompanionError, OrphanState};
+
+// ---------------------------------------------------------------------------
+// AnchorTokioClientError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`AsyncAnchorClient`](crate::AsyncAnchorClient).
+///
+/// Structurally mirrors [`erly_anchor::AnchorError`] with three tokio-specific
+/// additions: [`RpcTimeout`](Self::RpcTimeout),
+/// [`NodeDown`](Self::NodeDown), and [`DriverGone`](Self::DriverGone).
+///
+/// The `OrphanedInstall` / `OrphanState` semantics are identical to the
+/// blocking sibling; see `docs/crates/erly-anchor.md` *Install failure
+/// semantics* for the recovery posture.
+#[derive(Debug, thiserror::Error)]
+pub enum AnchorTokioClientError {
+    /// Connect / dist-handshake failure during
+    /// [`AsyncAnchorClient::connect`](crate::AsyncAnchorClient::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] erly_erldist_tokio::DistTokioError),
+
+    /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
+    ///
+    /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// Companion library is missing, mismatched, or returned its own error.
+    #[error("companion error: {0}")]
+    Companion(#[source] CompanionError),
+
+    /// The remote `rex` process returned `{badrpc, Reason}`.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
+    /// this shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). Detected before any
+    /// success-shape matching so that a `{badrpc, _}` envelope surfaces as
+    /// `BadRpc` rather than being fabricated into a success or swallowed as
+    /// `UnexpectedReply`.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
+
+    /// Reply term did not match any expected shape.
+    #[error("unexpected reply to {context}: {term:?}")]
+    UnexpectedReply {
+        /// The companion function whose reply was malformed.
+        context: &'static str,
+        /// Description of the reply term as received.
+        term: erly_etf::TermDescription,
+    },
+
+    /// The companion accepted `install_anchor` and spawned the peer-side
+    /// process, but the reply path failed before the Rust side observed
+    /// `{ok, AnchorPid}`. The peer-side anchor is alive (or has already run
+    /// its cleanup on disconnect) and is untracked from the Rust side. See
+    /// *Install failure semantics* in `docs/crates/erly-anchor.md`.
+    #[error("install completed on peer but reply was lost; orphan state: {last_known_state:?}")]
+    OrphanedInstall {
+        /// What the Rust side last knew about the orphaned peer-side anchor.
+        last_known_state: OrphanState,
+    },
+
+    /// The registered action count overflows `i32`, the wire width the
+    /// companion expects for the second arg of `cleanup_anchor/2`.
+    #[error(transparent)]
+    ActionCountOverflow(#[from] ActionCountOverflow),
+
+    /// `cleanup_now` was called with a timeout shorter than the companion's
+    /// reply window for the registered action count.
+    ///
+    /// Use [`crate::min_cleanup_timeout`] to compute the minimum sensible
+    /// timeout.
+    #[error(
+        "cleanup_now timeout {provided:?} is shorter than the minimum {minimum:?} for \
+         {action_count} actions"
+    )]
+    CleanupTimeoutTooShort {
+        /// Number of cleanup actions registered at the time of the call.
+        action_count: usize,
+        /// Timeout the caller supplied.
+        provided: std::time::Duration,
+        /// Minimum timeout the caller should have supplied.
+        minimum: std::time::Duration,
+    },
+
+    /// Spawn was not negotiated for this connection but an erpc call was
+    /// attempted.
+    #[error("rpc encode failed: {0}")]
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The companion function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    ///
+    /// In the async tier, adapter send errors drain all pending wakers with
+    /// `Status::Unknown` before the driver exits, so transport-level errors
+    /// surface here rather than as `Adapter` (unlike the blocking sibling,
+    /// which surfaces them as `Adapter`).
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The companion function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
+    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    ///
+    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    #[error("handshake identity has zero creation: {0}")]
+    ZeroCreation(erly_rpc::ZeroCreation),
+
+    /// The async driver task exited unexpectedly while the call was in flight.
+    #[error("async driver task ended unexpectedly during {call}")]
+    DriverGone {
+        /// The companion function we were waiting for.
+        call: &'static str,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// From<DriveError<E>> -- required by AsyncClient<A, AnchorTokioClientError>
+// ---------------------------------------------------------------------------
+
+impl<E> From<DriveError<E>> for AnchorTokioClientError
+where
+    E: StdError + Send + Sync + 'static,
+{
+    fn from(e: DriveError<E>) -> Self {
+        match e {
+            DriveError::Timeout { label, .. } => Self::RpcTimeout { call: label },
+            DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
+            DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
+            DriveError::DriverGone { label } => Self::DriverGone { call: label },
+        }
+    }
+}
+
+impl From<SpawnNotNegotiated> for AnchorTokioClientError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        AnchorTokioClientError::SpawnNotNegotiated(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mapping from blocking AnchorError -> AnchorTokioClientError
+// ---------------------------------------------------------------------------
+
+/// Convert a blocking [`AnchorError<E>`] (from shared codec helpers) into an
+/// [`AnchorTokioClientError`].
+///
+/// Used inside the async client methods which call blocking codec/decoding
+/// helpers and need to project their errors into the tokio error space.
+pub(crate) fn from_blocking<E>(e: AnchorError<E>) -> AnchorTokioClientError
+where
+    E: StdError + Send + Sync + 'static,
+{
+    match e {
+        AnchorError::Companion(c) => AnchorTokioClientError::Companion(c),
+        AnchorError::BadRpc { call, reason } => AnchorTokioClientError::BadRpc { call, reason },
+        AnchorError::Rpc(_) => AnchorTokioClientError::NodeDown {
+            call: "rpc (status unknown)",
+        },
+        AnchorError::Timeout { call } => AnchorTokioClientError::RpcTimeout { call },
+        AnchorError::Adapter(e) => AnchorTokioClientError::Adapter(Box::new(e)),
+        AnchorError::SpawnNotNegotiated(e) => AnchorTokioClientError::SpawnNotNegotiated(e),
+        AnchorError::UnexpectedReply { context, term } => {
+            AnchorTokioClientError::UnexpectedReply { context, term }
+        }
+        AnchorError::OrphanedInstall { last_known_state } => {
+            AnchorTokioClientError::OrphanedInstall { last_known_state }
+        }
+        AnchorError::ActionCountOverflow(e) => AnchorTokioClientError::ActionCountOverflow(e),
+        AnchorError::CleanupTimeoutTooShort {
+            action_count,
+            provided,
+            minimum,
+        } => AnchorTokioClientError::CleanupTimeoutTooShort {
+            action_count,
+            provided,
+            minimum,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_etf::Term;
+    use erly_otp_harness::mock_async::MockAsyncError;
+    use erly_rpc_tokio::ClosedReason;
+    use erly_symbols::Atom;
+
+    fn known_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn unexpected_reply_displays_context() {
+        let err = AnchorTokioClientError::UnexpectedReply {
+            context: "erly_companion:ping_anchor",
+            term: erly_etf::describe_term(&Term::Atom(known_atom("nope"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("erly_companion:ping_anchor"), "{msg}");
+    }
+
+    #[test]
+    fn badrpc_displays_call_and_reason() {
+        let err = AnchorTokioClientError::BadRpc {
+            call: "erly_companion:install_anchor",
+            reason: Box::new(Term::Atom(known_atom("undef"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("erly_companion:install_anchor"), "{msg}");
+    }
+
+    #[test]
+    fn rpc_timeout_displays_call() {
+        let err = AnchorTokioClientError::RpcTimeout {
+            call: "erly_companion:cleanup_anchor",
+        };
+        assert!(err.to_string().contains("erly_companion:cleanup_anchor"));
+    }
+
+    #[test]
+    fn node_down_displays_call() {
+        let err = AnchorTokioClientError::NodeDown {
+            call: "erly_companion:ping_anchor",
+        };
+        assert!(err.to_string().contains("erly_companion:ping_anchor"));
+    }
+
+    #[test]
+    fn driver_gone_displays_call() {
+        let err = AnchorTokioClientError::DriverGone {
+            call: "erly_companion:dismiss_anchor",
+        };
+        assert!(err.to_string().contains("erly_companion:dismiss_anchor"));
+    }
+
+    #[test]
+    fn cleanup_timeout_too_short_displays() {
+        let err = AnchorTokioClientError::CleanupTimeoutTooShort {
+            action_count: 3,
+            provided: std::time::Duration::from_secs(1),
+            minimum: std::time::Duration::from_secs(16),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("cleanup_now"), "{msg}");
+    }
+
+    #[test]
+    fn from_drive_error_timeout_maps_to_rpc_timeout() {
+        let err: AnchorTokioClientError = DriveError::<MockAsyncError>::Timeout {
+            label: "test",
+            timeout: std::time::Duration::from_secs(1),
+        }
+        .into();
+        assert!(
+            matches!(err, AnchorTokioClientError::RpcTimeout { .. }),
+            "expected RpcTimeout, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_node_down_maps_to_node_down() {
+        let err: AnchorTokioClientError = DriveError::<MockAsyncError>::NodeDown {
+            label: "test",
+            reason: ClosedReason::ConnectionClosed,
+        }
+        .into();
+        assert!(
+            matches!(err, AnchorTokioClientError::NodeDown { .. }),
+            "expected NodeDown, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_adapter_wraps_box() {
+        let err: AnchorTokioClientError =
+            DriveError::<MockAsyncError>::Adapter(MockAsyncError("test")).into();
+        assert!(matches!(err, AnchorTokioClientError::Adapter(_)));
+    }
+
+    #[test]
+    fn from_drive_error_driver_gone() {
+        let err: AnchorTokioClientError =
+            DriveError::<MockAsyncError>::DriverGone { label: "test" }.into();
+        assert!(matches!(err, AnchorTokioClientError::DriverGone { .. }));
+    }
+
+    #[test]
+    fn action_count_overflow_from_impl() {
+        let inner = ActionCountOverflow {
+            action_count: usize::MAX,
+        };
+        let err = AnchorTokioClientError::from(inner);
+        assert!(matches!(
+            err,
+            AnchorTokioClientError::ActionCountOverflow(_)
+        ));
+    }
+
+    #[test]
+    fn spawn_not_negotiated_from_impl() {
+        let err = AnchorTokioClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, AnchorTokioClientError::SpawnNotNegotiated(_)));
+    }
+}

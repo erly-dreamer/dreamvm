@@ -1,0 +1,33 @@
+[package]
+name = "erly-anchor-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Async tokio client over the peer-side cleanup-on-disconnect primitive (erly-anchor)."
+
+# Layer 7 per crates/xtask/src/main.rs::layer_map. Lifecycle-oriented
+# single crate -- the tokio sibling of erly-anchor (layer 6). Codec and
+# companion-loading logic are shared via erly-anchor re-exports; this crate
+# adds only the AsyncClient wiring and the tokio-specific error variants.
+# ADR 0017 sans-io / -live split does NOT apply (value-add is the lifecycle
+# contract, not BIF wrapping). ADR 0029 capability triplet applies: the
+# sans-io codec lives in erly-anchor; this crate is the tokio half.
+# See docs/crates/erly-anchor-tokio.md for scope, behavioural guarantees,
+# and design notes.
+
+[dependencies]
+erly-anchor = { path = "../erly-anchor" }
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio" }
+erly-erldist = { path = "../erly-erldist" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio" }
+erly-companion-beams = { path = "../erly-companion-beams" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

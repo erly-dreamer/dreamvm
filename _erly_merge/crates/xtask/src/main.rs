@@ -2605,7 +2605,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // siblings (layer 7) and the host crates (layer 8) depend on it without
         // an upward edge. Per ADR 0034.
         ("erly-node-substrate", 6),
-        // Layer 7: cluster fan-out + node + cover-live + cluster-blocking + cluster-tokio.
+        // Layer 7: cluster fan-out + node + cover-live + anchor-tokio +
+        // cluster-blocking + cluster-tokio.
+        ("erly-anchor-tokio", 7),
         ("erly-cluster-fanout", 7),
         ("erly-cluster-blocking", 7),
         ("erly-cluster-tokio", 7),
