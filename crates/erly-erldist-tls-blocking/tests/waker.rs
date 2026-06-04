@@ -1,0 +1,145 @@
+//! Waker integration test for [`TlsDistConnection`].
+//!
+//! Verifies that `TlsDistConnection::poll` is interrupted promptly by
+//! `waker.wake()`, confirming the ADR 0030 contract for the TLS adapter.
+
+mod gen_certs;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+use erly_erldist::{Adapter, AdapterWaker, DFlags, HandshakeIdentity, HandshakeRole};
+use erly_erldist_tls_blocking::{
+    AddressFamily, TlsAcceptOptions, TlsClientMode, TlsConfig, TlsConnectOptions, TlsListener,
+    TlsServerConfig, TlsServerMode, connect_at,
+};
+use erly_symbols::NodeName;
+
+use gen_certs::{TestCerts, generate_test_certs};
+
+const COOKIE: &str = "wakertlscookie";
+
+fn local_identity() -> (HandshakeIdentity, NodeName) {
+    let node = NodeName::parse("client@127.0.0.1").expect("valid");
+    let id = HandshakeIdentity::new(node.clone(), 1, HandshakeRole::Initiator, DFlags::default());
+    (id, node)
+}
+
+fn acceptor_identity() -> HandshakeIdentity {
+    let node = NodeName::parse("server@127.0.0.1").expect("valid");
+    HandshakeIdentity::new(node, 1, HandshakeRole::Acceptor, DFlags::default())
+}
+
+fn insecure_client_config() -> TlsConfig {
+    TlsConfig {
+        mode: TlsClientMode::Insecure,
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    }
+}
+
+fn insecure_server_config(certs: &TestCerts) -> TlsServerConfig {
+    TlsServerConfig {
+        mode: TlsServerMode::Insecure,
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certs.server_key_der.clone(),
+        )),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    }
+}
+
+/// `TlsDistConnection::poll` returns promptly after `waker.wake()`.
+///
+/// Mirrors the `wake_interrupts_dist_connection_poll` test in
+/// `erly-erldist-blocking` but exercises the TLS adapter path.
+///
+/// Fail-when-reverted: if `driver::poll` is reverted to `set_read_timeout`,
+/// `wake()` has no effect mid-poll and the assertion fails.
+#[test]
+fn wake_interrupts_tls_dist_connection_poll() {
+    let certs = generate_test_certs();
+
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        l.local_addr().expect("local_addr").port()
+    };
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity();
+    let server_tls = insecure_server_config(&certs);
+
+    let accept_opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(10),
+        tick: Default::default(),
+        tls: server_tls,
+        check_ip: false,
+        iface_provider: erly_erldist_blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
+    };
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), accept_opts).expect("bind");
+
+    // Accept in a background thread; keep the server-side connection alive.
+    let server_handle = thread::spawn(move || {
+        let conn = listener.accept().expect("accept");
+        // Hold open for up to 10s, discarding any inbound traffic (ticks).
+        let mut held = conn;
+        let _ = held.poll(Duration::from_secs(10));
+        // Drop: connection closes gracefully.
+    });
+
+    let (local_id, _) = local_identity();
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid");
+
+    let connect_opts = TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: erly_erldist_blocking::TickConfig {
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        tls: insecure_client_config(),
+    };
+
+    let mut client = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect");
+
+    let waker = client.waker();
+
+    // Wake after 50 ms.
+    let t = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        waker.wake();
+    });
+
+    let start = Instant::now();
+
+    // Poll with 10-second timeout; waker fires at ~50ms.
+    let result = client.poll(Duration::from_secs(10));
+    let elapsed = start.elapsed();
+
+    t.join().expect("waker thread panicked");
+    // Server thread may still be running; that's fine -- it holds the conn.
+    drop(server_handle);
+
+    assert!(
+        result.is_ok(),
+        "TLS poll must return Ok after wake(); got: {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "TLS poll took {elapsed:?} after wake(); expected < 500ms"
+    );
+}

@@ -8,6 +8,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::unix::io::AsFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -141,6 +142,18 @@ impl BlockingTransport for TlsStream {
         }
     }
 
+    /// The underlying TCP socket fd.
+    ///
+    /// `select(2)` watches this alongside the wakeup pipe to detect when
+    /// TLS data is available at the TCP layer. Once the TCP socket is readable,
+    /// `TlsStream::read` drives the rustls decrypt path internally.
+    fn socket_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
+        match self {
+            TlsStream::Client(s) => s.sock.as_fd(),
+            TlsStream::Server(s) => s.sock.as_fd(),
+        }
+    }
+
     /// Half-close the write side of the connection.
     ///
     /// rustls's `StreamOwned` does not expose a direct half-close. The
@@ -224,9 +237,8 @@ pub struct TlsDistConnection {
     // handshake completes so these are always populated.
     tls_version: rustls::ProtocolVersion,
     cipher_suite: rustls::SupportedCipherSuite,
-    /// Read end of the wakeup descriptor. Reserved for a future non-blocking
-    /// TLS poll variant; the current `Adapter::poll` doesn't interrupt mid-read.
-    #[allow(dead_code)]
+    /// Read end of the wakeup descriptor. Watched by `select(2)` inside
+    /// `Adapter::poll` so `wake()` calls interrupt a blocked poll promptly.
     wakeup_rx: std::os::unix::io::OwnedFd,
     /// Write end of the wakeup descriptor, shared with [`PipeWaker`] clones.
     wakeup_tx: Arc<std::os::unix::io::OwnedFd>,
@@ -393,8 +405,14 @@ impl TlsDistConnection {
         deadline: Instant,
     ) -> Result<(), TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
-        erly_erldist_blocking::driver::send_blocking(&mut self.state, stream, msg, deadline)
-            .map_err(Into::into)
+        erly_erldist_blocking::driver::send_blocking(
+            &mut self.state,
+            stream,
+            self.wakeup_rx.as_fd(),
+            msg,
+            deadline,
+        )
+        .map_err(Into::into)
     }
 
     /// Send a minimal health-check probe to the peer's `rex` server and
@@ -407,8 +425,13 @@ impl TlsDistConnection {
     /// Returns the elapsed round-trip time on success.
     pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
-        erly_erldist_blocking::driver::health_check(&mut self.state, stream, timeout)
-            .map_err(Into::into)
+        erly_erldist_blocking::driver::health_check(
+            &mut self.state,
+            stream,
+            self.wakeup_rx.as_fd(),
+            timeout,
+        )
+        .map_err(Into::into)
     }
 
     /// Drive the connection for up to `timeout`.
@@ -427,7 +450,13 @@ impl TlsDistConnection {
     /// dead-peer deadline fires.
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
-        erly_erldist_blocking::driver::poll(&mut self.state, stream, timeout).map_err(Into::into)
+        erly_erldist_blocking::driver::poll(
+            &mut self.state,
+            stream,
+            self.wakeup_rx.as_fd(),
+            timeout,
+        )
+        .map_err(Into::into)
     }
 
     /// Flush pending writes and close the TLS connection gracefully.
@@ -465,12 +494,22 @@ impl Adapter for TlsDistConnection {
         TlsDistConnection::send(self, msg)
     }
 
-    /// Poll for inbound events using `select(2)` over the TLS socket and the
-    /// implementation. See ADR 0030 (Wave 3 will plumb wake() through the
-    /// pool tier; the trait-level interruption-during-poll is best-effort).
+    /// Poll for inbound events, blocking until `timeout` elapses, TLS data
+    /// arrives, or `waker().wake()` is called.
+    ///
+    /// Uses `select(2)` over the underlying TCP socket fd and the wakeup pipe.
+    /// A `wake()` call interrupts the blocked select promptly, allowing the
+    /// dist pool worker to drain its command queue without waiting the full
+    /// timeout. Mirrors the same ADR 0030 contract as `DistConnection::poll`.
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
-        erly_erldist_blocking::driver::poll(&mut self.state, stream, timeout).map_err(Into::into)
+        erly_erldist_blocking::driver::poll(
+            &mut self.state,
+            stream,
+            self.wakeup_rx.as_fd(),
+            timeout,
+        )
+        .map_err(Into::into)
     }
 
     fn waker(&self) -> PipeWaker {
