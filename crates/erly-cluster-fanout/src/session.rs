@@ -397,35 +397,44 @@ mod tests {
         });
         pool.add_peer(peer.clone());
 
-        // Wait until the peer is stably Up on the SECOND (healthy) adapter,
-        // not just any PeerUp. The closing adapter fires Closed on its first
-        // poll (no sleep), so the event stream can contain:
-        //   PeerUp -> PeerDown -> PeerUp(2nd)
-        // in rapid succession. If we break on the first PeerUp the snapshot
-        // may still be Reconnecting by the time fan_out drains events.
+        // Wait until the peer snapshot is Up AND a PeerDown has been observed.
+        // The closing adapter fires Closed on its very first poll, so the
+        // worker cycles: PeerUp(closing) -> PeerDown -> PeerUp(healthy).
+        // We require PeerDown before proceeding so we know the snapshot
+        // reflects the STABLE second connection, not the transient first one.
         //
-        // The correct guard: accumulate events until we have seen at least one
-        // PeerDown AND healthy_count() >= 1 AFTER that PeerDown. This
-        // guarantees the closing adapter cycle has completed and the snapshot
-        // reflects the stable second connection.
+        // Approach: a single accumulating loop that processes all events until
+        // both conditions are met. If only PeerUp(closing) has arrived but
+        // PeerDown has not, saw_down stays false and we keep polling. Once
+        // PeerDown arrives and healthy_count() reflects PeerUp(healthy), both
+        // conditions are met and we break.
         //
-        // 30s budget absorbs OS-scheduler starvation under workspace-parallel
-        // preflight (200+ threads, 32 cores; worker may wait several seconds
-        // before getting CPU to complete the reconnect and emit PeerUp #2).
+        // 30s budget: under workspace-parallel preflight with many concurrent
+        // test binaries, the worker thread may be starved. The closing adapter
+        // fires Closed immediately (no idle sleep), so PeerDown arrives very
+        // soon after the worker is first scheduled -- typically within 10ms,
+        // but occasionally several seconds under extreme load.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut saw_down = false;
+        let mut saw_up2 = false;
         loop {
             let events = pool.poll_events(Duration::from_millis(10));
             for e in &events {
-                if matches!(e, PoolEvent::PeerDown { node, .. } if node == &peer) {
-                    saw_down = true;
+                match e {
+                    PoolEvent::PeerDown { node, .. } if *node == peer => saw_down = true,
+                    PoolEvent::PeerUp { node, .. } if *node == peer && saw_down => saw_up2 = true,
+                    _ => {}
                 }
             }
-            if saw_down && pool.healthy_count() >= 1 {
+            // Re-check snapshot after events are processed.
+            if saw_up2 && pool.healthy_count() >= 1 {
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                panic!("peer did not complete closing-adapter cycle within 30s");
+                panic!(
+                    "closing-adapter cycle did not complete within 30s \
+                     (saw_down={saw_down}, saw_up2={saw_up2})"
+                );
             }
         }
 

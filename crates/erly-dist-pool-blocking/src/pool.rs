@@ -219,8 +219,17 @@ where
             }
 
             // Connected! Send the waker to the coordinator.
+            //
+            // Use try_send (non-blocking): on a fast reconnect the
+            // coordinator may not have consumed the previous waker yet
+            // (waker_rx is drained lazily on the first with_peer / fan_out
+            // call). If the channel is full, the new waker is silently
+            // dropped; the coordinator keeps the stale waker or none at all.
+            // Both are safe: waker.wake() is best-effort and the worker
+            // drains commands after every WORKER_POLL_TIMEOUT regardless,
+            // so command latency is bounded even without a functioning waker.
             let waker = adapter.waker();
-            let _ = waker_tx.send(waker);
+            let _ = waker_tx.try_send(waker);
 
             let now = Instant::now();
             let _ = event_tx.send(WorkerEvent::PeerUp {
