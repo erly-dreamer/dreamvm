@@ -1,59 +1,268 @@
 # erly-global-tokio
 
-Status: anticipated (Wave 4 of the concurrency buildout)
+Status: ready
+Release: v0.1
 Layer: 5 (depends on `erly-global`, `erly-symbols`, `erly-etf`,
 `erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
 Peer-OTP: 26.0+ (inherits from `erly-global`)
 
 ## What this crate is
 
-The async tokio client half of ADR 0017's sans-io / -tokio pair for the OTP
-`global` module. The async counterpart of `erly-global-blocking`; pairs with
-`erly-global` (the sans-io codec, layer 4). This crate owns the async
-connection-driving wrapper:
+The async tokio client half of the ADR-0029 capability triplet for OTP's
+`global` name-registration module. Pairs with the sans-io codec in
+`erly-global`: the codec owns the wire encoders, decoders, and typed
+reply shapes; this crate owns the async connection-driving client.
 
-- `GlobalClient<A: AsyncAdapter>` -- a connection-owning async client generic
-  over the `erly_erldist::AsyncAdapter` trait.
-- `GlobalClient::connect(local, peer, cookie, options).await` -- performs the
-  EPMD lookup + dist handshake + local-caller synthesis, returning a
-  ready-to-use client. The **standalone** constructor per ADR 0022;
-  fabricates a `self_pid`. Spawns an inner `AsyncClient` driver task.
-- `GlobalClient::with_adapter(adapter, rpc, peer_info)` -- test-only
-  constructor for `MockAsyncAdapter`-backed unit tests.
-- One typed async method per BIF: `registered_names` and `whereis_name`.
-  Each encodes via the sans-io sibling's encoder, drives the async RPC round
-  trip via `AsyncClient::run_rpc`, and decodes the reply via the sibling's
-  decoder.
-- `GlobalClientError` -- the async error type, mirroring the blocking
-  sibling's variants with `DistTokioError` in place of `DistBlockingError`
-  and `DriverGone` added for async driver-task failure. Implements
-  `From<DriveError<A::Error>>` and `From<GlobalError>`.
+A tool builder calls `GlobalClient::connect(...).await` and gets typed
+`global` query results back without hand-assembling RPC envelopes or
+per-reply term decoding.
 
-Per ADR 0017, the sans-io codec is `erly-global`. The blocking alternative
-is `erly-global-blocking`.
+Two BIF methods:
+
+- `registered_names()` -- list of all globally-registered names in the
+  cluster. Names are arbitrary `Term` values per OTP (`Name :: term()`).
+- `whereis_name(name)` -- `Ok(Some(pid))` when the name is registered,
+  `Ok(None)` for `undefined`, typed error for unexpected shapes.
+
+Consumer profile: same as `erly-global` -- cluster topology tools,
+name-registry dashboards, distributed debugging aids. The tokio client
+serves the same consumer profile as `erly-global-blocking` but in an
+async runtime context; both clients are available per ADR 0029.
+
+This crate is the tokio client half of the `erly-global` capability
+triplet. The sans-io codec is `erly-global`; the blocking sibling client
+is `erly-global-blocking`. All three share the same wire shape and method
+names.
 
 Reference: `lib/kernel/src/global.erl`.
 
-## In scope
+See `docs/stewardship/capability-family-shape.md` for the cross-crate
+shape conventions (entry points, BadRpc lifting, test strategy).
 
-- `GlobalClient<A: AsyncAdapter>` with the same BIF surface as the blocking
-  sibling.
-- Async connect via `erly-erldist-tokio`.
-- `GlobalClientError` with `From<DriveError<A::Error>>` and `From<GlobalError>`.
-- `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling's
-  `reply_unwrapping.rs` test file.
+## Scope
+
+### Crate-wide shape
+
+One struct (`GlobalClient<A: AsyncAdapter + Send + 'static>`), two
+entry-point constructors, two async BIF-wrapper methods, two timeout
+accessors, one peer accessor, one graceful shutdown method, and one
+error type (`GlobalClientError`).
+
+### Entry points
+
+- **`GlobalClient::connect(local, peer, cookie, options).await`** --
+  standalone Mode-A consumer per ADR 0022. Performs EPMD lookup + dist
+  handshake via `erly-erldist-tokio`, fabricates the local caller
+  identity from the `HandshakeIdentity`, spawns the inner `AsyncClient`
+  driver task. Returns `GlobalClient<DistConnection>`.
+- **`GlobalClient::with_adapter(adapter, rpc, peer_info)`** -- generic
+  over the adapter; `#[doc(hidden)]` entry point for tests using
+  `MockAsyncAdapter`. Not intended for production callers.
+- **Node-bound construction** lives on the node crate per ADR 0025 (the
+  layer rule prevents this crate at layer 5 from depending on
+  `erly-node-tokio` at layer 7). Lands when the first Node-hosted tokio
+  consumer materialises.
+
+### Async BIF methods
+
+Both methods are `async fn`, taking `&self`. Each encodes via the
+codec's encoder, drives the round trip via `AsyncClient::run_rpc`,
+and decodes the reply via the codec's decoder:
+
+- `registered_names(&self) -> Result<Vec<Term>, GlobalClientError>`
+- `whereis_name(&self, name: Term) -> Result<Option<Pid>, GlobalClientError>`
+
+### Error type
+
+`GlobalClientError` mirrors `GlobalClientError` from the blocking
+sibling, replacing `DistBlockingError` with `DistTokioError` and adding
+one variant for async-specific failure. Eight variants:
+
+- `Connect(DistTokioError)` -- dist handshake failed.
+- `Adapter(Box<dyn Error + Send + Sync>)` -- mid-call control-plane
+  failure from the underlying `AsyncAdapter`.
+- `BadRpc { call, reason: Box<Term> }` -- the remote node returned a
+  `{badrpc, Reason}` envelope. Lifted top-level from
+  `GlobalError::BadRpc` per the capability-family-shape convention.
+- `UnexpectedReply { call, term: Box<Term> }` -- reply was neither a
+  list (for `registered_names`) nor a `pid()` / `undefined` (for
+  `whereis_name`). Lifted from `GlobalError::UnexpectedReply`.
+- `RpcTimeout { call }` -- round-trip exceeded the per-call timeout
+  (default 5s).
+- `NodeDown { call }` -- dist channel closed before reply arrived, or
+  adapter send error drained wakers (see *Notes on design choices*).
+- `ZeroCreation(erly_rpc::ZeroCreation)` -- the supplied
+  `HandshakeIdentity` carried `creation == 0`, which is invalid per
+  ADR 0012.
+- `DriverGone { call }` -- the async driver task exited unexpectedly
+  while a call was in flight. Not present in the blocking sibling's
+  error type.
+
+`From<DriveError<A::Error>>` and `From<GlobalError>` are both
+implemented; `BadRpc` and `UnexpectedReply` are lifted top-level by
+the `From<GlobalError>` impl.
 
 ## Out of scope
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6),
-  same reason as the blocking sibling: the layer rule prevents this crate
-  (layer 5) from depending on the node crate (layer 7).
-- **Differential oracle** -- not applicable; this is a view crate over
-  `erly-global` per ADR 0010.
-- **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
-- **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
+See `docs/crates/erly-global.md` *Out of scope*; all out-of-domain
+entries there (mutating BIFs, distributed locking, cluster sync, etc.)
+apply equally here. The tokio client does not add new verbs beyond the
+codec's two.
+
+### Out of domain
+
+- **Blocking I/O.** Handled by the sibling crate `erly-global-blocking`.
+  This crate is tokio-only.
+- **Connection pooling.** Out of domain; compose with
+  `erly-dist-pool-tokio`.
+- **TLS transport.** Out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
-- **Mutation BIFs** (`global:register_name/2`, `global:unregister_name/1`,
-  `global:re_register_name/2`, `global:send/2`) -- out of domain per the
-  `erly-global` codec scope; this crate is read-only, mirroring the blocking
-  sibling.
+
+### Deferred (with engineering reason)
+
+- **Differential oracle against OTP.** ADR 0016 carve-out:
+  `erly-global-tokio` is an adapter crate that threads `AsyncClient`
+  RPC over the `erly-global` codec without reinterpreting the wire
+  format. Wire-format correctness is pinned by the codec's encode/decode
+  surface, end-to-end verified by `erly-global-blocking`'s
+  `tests/realotp.rs`. No committed oracle file is needed at this tier.
+- **`tests/realotp.rs`.** Same engineering reason as the oracle entry
+  above: this crate is an ADR-0016 adapter over the `erly-global`
+  codec, so a parallel async harness test would exercise identical wire
+  shapes to the blocking sibling's `tests/realotp.rs` without surfacing
+  different-runtime failure modes. The async-specific failure paths
+  (`NodeDown` on adapter send error, `DriverGone` on driver exit) are
+  covered by `tests/reply_unwrapping.rs` against `MockAsyncAdapter`.
+  Lands when the async drive loop grows behaviour (timer cancellation,
+  multi-call interleaving) that the mock cannot exercise faithfully.
+- **Node-bound construction.** Deferred per ADR 0025; lands when
+  `erly-node-tokio` reaches the same readiness level as
+  `erly-node-blocking` and a Node-hosted tokio consumer materialises.
+
+## Definition of done for v0.1
+
+- [x] `GlobalClient::connect` and `with_adapter` present; `connect`
+  performs dist handshake + local-caller synthesis via
+  `erly-erldist-tokio` per ADR 0022.
+- [x] `registered_names` and `whereis_name` methods implemented and
+  tested.
+- [x] `GlobalClientError` implements `From<DriveError<A::Error>>` and
+  `From<GlobalError>`; lifts `BadRpc` and `UnexpectedReply` top-level;
+  adds `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`,
+  `DriverGone`.
+- [x] `tests/reply_unwrapping.rs` -- async tests covering happy-path
+  drive-loop sanity per BIF, `undefined`-atom `whereis_name` (`Ok(None)`),
+  tuple name argument, malformed reply paths (`UnexpectedReply` for
+  non-list, non-pid/undefined, other-atom cases), adapter send error
+  (`NodeDown`), `BadRpc` detection, and `NodeDown` display assertion.
+- [x] `src/error.rs` inline tests -- `From` impl round-trips
+  (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
+  NodeDown`, `GlobalError::BadRpc -> BadRpc`, `GlobalError::UnexpectedReply
+  -> UnexpectedReply`), display assertions, and `Connect` error
+  propagation.
+- [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- [x] `just gate` passes.
+- [x] `cargo clippy -p erly-global-tokio --all-targets -- -D warnings`
+  passes.
+- [x] This scope doc present, sections complete.
+
+## Trust model
+
+Inherits from `erly-global` (format-crate tier) and from
+`erly-erldist-tokio` (authenticated-peer tier for the connection).
+The tokio client trusts the remote node is one the consumer chose to
+connect to. Decode errors surface as typed values; no panics on
+malformed replies.
+
+Same-access caveat: a user attacking their own toolchain is out of scope.
+
+## Performance budget
+
+Same workload as `erly-global` and `erly-global-blocking`. The tokio
+layer adds one round-trip latency per call (5-second default timeout);
+the async runtime overhead is negligible compared to the network cost.
+No caching; stateless per-call. The async driver task is spawned once
+at `connect` and held for the lifetime of the client. Benchmarks
+deferred-with-trigger per ADR 0015.
+
+## Test strategy
+
+**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`). Happy-path
+drive-loop sanity tests for each BIF via `MockAsyncAdapter`. Mirrors the
+blocking sibling's `tests/reply_unwrapping.rs` with async shapes. Also
+covers the critical async-specific failure paths:
+
+- Adapter send error surfaces as `NodeDown` (the async tier drains
+  wakers on send failure; see *Notes on design choices*).
+- `BadRpc` surfaces when OTP wraps the reply in `{badrpc, Reason}`.
+- `whereis_name` with `undefined` returns `Ok(None)`.
+- `whereis_name` with a non-pid/non-undefined atom or integer surfaces
+  as `UnexpectedReply`.
+- Tuple names are passed and decoded verbatim.
+
+**`src/error.rs` inline tests.** Unit-level coverage of `From` impl
+round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown
+-> NodeDown`, `GlobalError::BadRpc -> BadRpc`,
+`GlobalError::UnexpectedReply -> UnexpectedReply`), display assertions,
+and `Connect` error propagation.
+
+**Oracle posture.** ADR 0016 carve-out: this crate is an adapter over
+the `erly-global` codec's encode/decode surface. The codec's own
+deferred oracle (integration-tested via `erly-global-blocking`'s
+`tests/realotp.rs`) covers the wire-format boundary. No committed oracle
+file is needed at this tier.
+
+## Runtime stance
+
+Tokio async. `GlobalClient::connect` spawns an `AsyncClient<A, _>`
+driver task at construction time. Each BIF method call awaits
+`AsyncClient::run_rpc` through the spawned task's channel. `close()`
+gracefully shuts down the driver task via `AsyncClient::shutdown`.
+No blocking std I/O; no sync primitives.
+
+Cancellation-state-safe: dropping a future in flight leaves the driver
+task consistent (per `erly-rpc-tokio`'s contract); the dropped call's
+reply is discarded on the driver side.
+
+## Open questions
+
+1. **Connection re-use across multiple `XClient` families.** A tool
+   builder driving cluster-style queries across multiple BIF families
+   currently builds one `XClient` per family. A shared-connection
+   abstraction earns its place when a consumer surfaces multi-wrapper
+   composition; not earned at v0.1.
+
+## Notes on design choices
+
+- **`NodeDown` on adapter send error.** In the async tier, when `send`
+  fails the driver calls `drain_wakers_closed`, which fires
+  `Status::Unknown` on all pending wakers before returning
+  `StepResult::AdapterError`. The client receives `Status::Unknown` on
+  the reply oneshot, which maps to `NodeDown`. The blocking sibling
+  surfaces this differently; the comment in `tests/reply_unwrapping.rs`
+  records the async-specific mapping.
+- **`DriverGone` is a tokio-only variant.** The blocking sibling never
+  spawns a driver task, so it has no equivalent variant. `DriverGone`
+  fires when the inner `AsyncClient` driver task exits before the call
+  completes -- e.g. the tokio runtime is dropped while a call is in
+  flight.
+- **Connection-owning, not borrowing.** Same call as the blocking
+  sibling and the rest of the phase-9.5 family. v0.1 keeps the
+  connection-owning shape for symmetry.
+- **Error wrapping over flattening.** `GlobalClientError` mirrors the
+  codec's `GlobalError` variants (`BadRpc`, `UnexpectedReply`) directly
+  rather than carrying a `Codec(GlobalError)` wrapper.
+  `From<GlobalError>` flattens at the boundary so call sites use `?`
+  naturally. Matches the blocking sibling's convention.
+
+## Cross-references
+
+- **`erly-global`** -- the sans-io codec; scope doc is the authority on
+  BIF coverage, wire shapes, name-term semantics, and out-of-domain
+  entries.
+- **`erly-global-blocking`** -- the blocking sibling; same BIF surface.
+- **`erly-rpc-tokio`** -- the `AsyncClient` drive loop this crate
+  wraps.
+- **`erly-dist-pool-tokio`** -- compose for multi-peer fan-out.
+- **`erly-erldist-tokio`** -- the default concrete `AsyncAdapter`
+  implementation used by `GlobalClient::connect`.

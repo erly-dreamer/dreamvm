@@ -1,58 +1,268 @@
 # erly-pg-tokio
 
-Status: anticipated (Wave 4 of the concurrency buildout)
+Status: ready
+Release: v0.1
 Layer: 5 (depends on `erly-pg`, `erly-symbols`, `erly-etf`,
-`erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
+`erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`;
+same-layer DAG over `erly-erldist-tokio` per ADR 0009)
 Peer-OTP: 26.0+ (inherits from `erly-pg`)
 
 ## What this crate is
 
-The async tokio client half of ADR 0017's sans-io / -tokio pair for the OTP
-`pg` module. The async counterpart of `erly-pg-blocking`; pairs with
-`erly-pg` (the sans-io codec, layer 4). This crate owns the async
-connection-driving wrapper:
+The async tokio client half of the ADR-0029 capability triplet for OTP's
+`pg` process-groups BIFs. Pairs with the sans-io codec in `erly-pg`: the
+codec owns the wire shapes and decoders; this crate owns the async
+connection-driving client.
 
-- `PgClient<A: AsyncAdapter>` -- a connection-owning async client generic
-  over the `erly_erldist::AsyncAdapter` trait.
-- `PgClient::connect(local, peer, cookie, options).await` -- performs the
-  EPMD lookup + dist handshake + local-caller synthesis, returning a
-  ready-to-use client. The **standalone** constructor per ADR 0022;
-  fabricates a `self_pid`. Spawns an inner `AsyncClient` driver task.
-- `PgClient::with_adapter(adapter, rpc, peer_info)` -- test-only constructor
-  for `MockAsyncAdapter`-backed unit tests.
-- One typed async method per BIF: `which_groups`, `get_members`, and
-  `get_local_members`. Each encodes via the sans-io sibling's encoder,
-  drives the async RPC round trip via `AsyncClient::run_rpc`, and decodes
-  the reply via the sibling's decoder.
-- `PgClientError` -- the async error type, mirroring the blocking sibling's
-  variants with `DistTokioError` in place of `DistBlockingError` and
-  `DriverGone` added for async driver-task failure. Implements
-  `From<DriveError<A::Error>>` and `From<PgError>`.
+A tool builder calls `PgClient::connect(...).await` and gets typed process-
+group information back without hand-assembling RPC envelopes or per-reply
+term decoding. Three async methods cover the full query-only `pg` surface:
 
-Note: the `which_groups` vs `get_members`/`get_local_members` unknown-scope
-asymmetry is in OTP (`pg.erl`), not in this client. Unknown scope to
-`which_groups` surfaces as `BadRpc`; the other two return `[]`.
+- `which_groups(scope)` -- list of non-empty group names known in the scope.
+- `get_members(scope, group)` -- all pids across the cluster in the group.
+- `get_local_members(scope, group)` -- pids on the peer node only.
 
-Per ADR 0017, the sans-io codec is `erly-pg`. The blocking alternative is
-`erly-pg-blocking`.
+Consumer profile: same as `erly-pg` -- deployment tooling, cluster-topology
+dashboards, HCR safety checks. The tokio client serves the same consumer
+profile as the blocking sibling but in an async runtime context; both are
+available per ADR 0029.
+
+This crate is the tokio client half of the `erly-pg` capability triplet.
+The sans-io codec is `erly-pg`; the blocking sibling client is
+`erly-pg-blocking`. All three share the same wire shape and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate
+shape conventions (entry points, BadRpc lifting, group-leader handling,
+test strategy).
 
 Reference: `lib/kernel/src/pg.erl`.
 
-## In scope
+## Scope
 
-- `PgClient<A: AsyncAdapter>` with the same BIF surface as the blocking sibling.
-- Async connect via `erly-erldist-tokio`.
-- `PgClientError` with `From<DriveError<A::Error>>` and `From<PgError>`.
-- `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling's
-  `reply_unwrapping.rs` test file.
+### Crate-wide shape
+
+One struct (`PgClient<A: AsyncAdapter + Send + 'static>`), two entry-point
+constructors, three async BIF-wrapper methods, two timeout accessors, one
+peer accessor, one graceful shutdown method, and one error type
+(`PgClientError`).
+
+### Entry points
+
+- **`PgClient::connect(local, peer, cookie, options).await`** --
+  standalone Mode-A consumer per ADR 0022. Performs EPMD lookup + dist
+  handshake via `erly-erldist-tokio`, fabricates the local caller identity
+  from the `HandshakeIdentity`, spawns the inner `AsyncClient` driver task.
+  Returns `PgClient<DistConnection>`.
+- **`PgClient::with_adapter(adapter, rpc, peer_info)`** -- generic over
+  the adapter; `#[doc(hidden)]` entry point for tests using
+  `MockAsyncAdapter`. Not intended for production callers.
+- **Node-bound construction** lives on the node crate per ADR 0025. The
+  layer rule prevents this crate at layer 5 from depending on
+  `erly-node-tokio` at layer 7. Lands when the first node-hosted tokio
+  consumer materialises.
+
+### Async BIF methods
+
+All three methods are `async fn`, taking `&self`. Each encodes via the
+codec's encoder, drives the round trip via `AsyncClient::run_rpc`, and
+decodes the reply via the codec's decoder. Return types mirror the blocking
+sibling:
+
+- `which_groups(&self, scope: Atom) -> Result<Vec<Term>, PgClientError>`
+- `get_members(&self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError>`
+- `get_local_members(&self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError>`
+
+The `which_groups` vs `get_members`/`get_local_members` unknown-scope
+asymmetry is in OTP (`pg.erl`), not in this client:
+
+- `which_groups` with an unknown scope surfaces as `BadRpc` (`pg.erl`
+  lines 411-413 has no `try`/`catch` around `ets:match`).
+- `get_members` and `get_local_members` with an unknown scope return
+  `Ok(vec![])` (OTP catches `error:badarg` server-side).
+
+### Error type
+
+`PgClientError` mirrors `PgClientError` from `erly-pg-blocking`, replacing
+`DistBlockingError` with `DistTokioError` and adding one variant for
+async-specific failure. Nine variants:
+
+```text
+pub enum PgClientError {
+    Connect(erly_erldist_tokio::DistTokioError),
+    Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    DecodeMember { call: &'static str, got: TermDescription },
+    RpcTimeout { call: &'static str },
+    NodeDown { call: &'static str },
+    ZeroCreation(erly_rpc::ZeroCreation),
+    DriverGone { call: &'static str },
+}
+```
+
+`BadRpc`, `UnexpectedReply`, and `DecodeMember` mirror the codec's
+`PgError` variants. `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, and
+`ZeroCreation` match the blocking sibling. `DriverGone` is the tokio-only
+variant for async driver-task exit.
+
+`From<DriveError<A::Error>> for PgClientError` maps the four `DriveError`
+variants to `RpcTimeout`, `NodeDown`, `Adapter`, and `DriverGone`.
+`From<PgError> for PgClientError` lifts the three codec variants verbatim.
 
 ## Out of scope
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6),
-  same reason as the blocking sibling: the layer rule prevents this crate
-  (layer 5) from depending on the node crate (layer 7).
-- **Differential oracle** -- not applicable; this is a view crate over
-  `erly-pg` per ADR 0010.
-- **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
-- **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
+See `docs/crates/erly-pg.md` *Out of scope*; all out-of-domain entries
+there apply here. This tokio client does not add new verbs beyond the
+codec's three.
+
+### Out of domain
+
+- **Blocking I/O.** Handled by the sibling crate `erly-pg-blocking`.
+  This crate is tokio-only.
+- **Sans-io codec.** Wire encoders, decoders, and typed reply shapes live
+  in `erly-pg`. ADR 0017 split that surface out so the sans-io property
+  is preserved by construction.
+- **Mutating `pg` operations.** `join/2,3`, `leave/2,3`, `start/1`,
+  `start_link/0,1` are mutating operations. Out of domain for the
+  query-only tokio client.
+- **Subscriptions.** `monitor_scope`, `monitor`, `demonitor` require a
+  different I/O model. Out of domain here.
+- **Connection pooling.** Out of domain; compose with
+  `erly-dist-pool-tokio`.
+- **TLS transport.** Out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
+- **Wire-format hardening / DoS resistance.** Per the trust model:
+  this crate trusts its peer is cookie-authenticated.
+
+### Deferred (with engineering reason)
+
+- **Differential oracle against OTP.** ADR 0016 carve-out: `erly-pg-tokio`
+  is an adapter crate that threads `AsyncClient` RPC over the `erly-pg`
+  codec without reinterpreting the wire format. Wire-format correctness
+  is pinned by `erly-pg`'s own tests, validated end-to-end via
+  `erly-pg-blocking`'s `tests/realotp.rs`. No committed oracle file is
+  needed at this tier.
+- **`tests/realotp.rs`.** Real-OTP integration coverage lives in
+  `erly-pg-blocking`. Adding a parallel async harness test is engineering
+  work deferred until `erly-otp-harness` gains stable async integration
+  fixtures -- the same prerequisite that gates all Wave-4 tokio crates'
+  async realotp suites.
+- **Node-bound construction.** Per ADR 0025, the Node-bound entry point
+  lives on `erly-node-tokio` rather than `PgClient`. Deferred until
+  `erly-node-tokio` reaches the same readiness level as
+  `erly-node-blocking` and a Node-hosted tokio consumer materialises.
+  The layer rule enforces the sequencing: this crate at layer 5 cannot
+  depend on `erly-node-tokio` at layer 7.
+
+## Definition of done for v0.1
+
+- [x] `PgClient::connect` and `with_adapter` constructors present.
+  `connect` performs EPMD lookup + dist handshake + local-caller synthesis
+  via `erly-erldist-tokio` per ADR 0022.
+- [x] `which_groups`, `get_members`, and `get_local_members` methods
+  implemented: encode via codec, drive via `AsyncClient::run_rpc`, decode
+  via codec, propagate errors via `From` impls.
+- [x] `PgClientError` -- nine variants including `DriverGone`; implements
+  `From<DriveError<A::Error>>` and `From<PgError>`; lifts `BadRpc`
+  top-level from codec.
+- [x] `tests/reply_unwrapping.rs` -- 12 async tests: happy-path
+  drive-loop sanity for all three BIFs (empty + non-empty replies),
+  malformed-reply paths (`UnexpectedReply`, `DecodeMember`), adapter
+  send-error path (`NodeDown` in async tier), `BadRpc` surface, and
+  `NodeDown` display assertion.
+- [x] `src/error.rs` inline tests (8) -- `From` impl round-trips,
+  display assertions, `Connect` error propagation.
+- [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- [x] All five workspace gates green.
+- [x] This scope doc present, sections complete.
+
+## Trust model
+
+Inherits from `erly-pg` (format-crate tier) and from
+`erly-erldist-tokio` (authenticated-peer tier for the connection).
+The tokio client trusts the remote node is one the consumer chose to
+connect to. Decode errors surface as typed values; no panics on
+malformed replies. Same-access caveat: a user attacking their own
+toolchain is out of scope.
+
+## Performance budget
+
+Same workload as `erly-pg` and `erly-pg-blocking`. The tokio layer
+adds async overhead per call that is negligible compared to the network
+round trip. The async driver task is spawned once at `connect` and held
+for the lifetime of the client. Benchmarks deferred-with-trigger per
+ADR 0015: trigger is a workload that issues thousands of `pg` queries
+per second.
+
+## Test strategy
+
+**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`). Happy-path
+drive-loop sanity tests for each of the three BIFs via `MockAsyncAdapter`:
+empty and non-empty replies for `which_groups`, `get_members`, and
+`get_local_members`. Also covers the critical async-specific failure
+paths:
+
+- Adapter send error surfaces as `NodeDown` (the async tier drains wakers
+  on send failure; see *Notes on design choices*).
+- Malformed reply to `which_groups` surfaces as `UnexpectedReply`.
+- Non-pid element in member list surfaces as `DecodeMember`.
+- `{badrpc, Reason}` reply surfaces as `BadRpc`.
+
+**`src/error.rs` inline tests (8).** Unit-level coverage of `From` impl
+round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown
+-> NodeDown`, `PgError::BadRpc -> BadRpc`, `PgError::UnexpectedReply ->
+UnexpectedReply`), display assertions, and `Connect` error propagation.
+
+**Oracle posture.** ADR 0016 carve-out: this crate is an adapter over
+the `erly-pg` codec's encode/decode surface. The codec's correctness is
+pinned by `erly-pg-blocking`'s `tests/realotp.rs` against a real OTP
+node. No committed oracle file is needed at this tier.
+
+**Test gap: real-BEAM async integration.** The blocking sibling's
+`tests/realotp.rs` covers all three BIFs round-trip against a real BEAM.
+Adding a parallel `erly-pg-tokio` async integration test is deferred until
+`erly-otp-harness` gains stable async integration fixtures (see *Deferred*
+above).
+
+## Runtime stance
+
+Tokio async. `PgClient::connect` spawns an `AsyncClient<A, _>` driver
+task at construction time. Each BIF method awaits `AsyncClient::run_rpc`
+through the spawned task's channel. `close()` gracefully shuts down the
+driver task via `AsyncClient::shutdown`. No blocking std I/O; no sync
+primitives. Cancellation-state-safe: dropping a future in flight leaves
+the driver task consistent (per `erly-rpc-tokio`'s contract); the dropped
+call's reply is discarded on the driver side.
+
+## Open questions
+
+None open.
+
+## Notes on design choices
+
+**`NodeDown` on async adapter send failure.** In the blocking client, an
+adapter send error surfaces as `PgClientError::Adapter` (the typed error
+propagates up directly). In the async client, a send failure causes the
+`AsyncClient` driver to drain all pending wakers with `Status::Unknown`,
+which callers receive as `NodeDown`. This asymmetry is intentional: the
+async driver task cannot propagate a typed per-caller send error through
+the channel; it signals channel-closed instead. The
+`tests/reply_unwrapping.rs` test `adapter_send_error_surfaces_as_node_down`
+pins this behaviour. It is not a bug; the distinction from the blocking
+sibling is documented here and in the test file.
+
+**`DriverGone` is a tokio-only variant.** The blocking client has no
+driver task; all I/O is synchronous and either succeeds or fails in the
+call frame. The async `AsyncClient` spawns a background task; if that task
+exits for any reason other than `NodeDown` or a timeout, outstanding calls
+receive `DriveError::DriverGone`. Surfacing this as a distinct variant lets
+callers distinguish "channel is down" from "our own driver crashed" for
+retry logic.
+
+**`PgClientError` re-uses the same variant names as `erly-pg-blocking`'s
+`PgClientError`.** Both live in different crates so there is no ambiguity.
+Consumers upgrading from blocking to tokio replace the import path;
+match arms and error-handling code are unchanged. The codec-side variants
+(`BadRpc`, `UnexpectedReply`, `DecodeMember`) are re-listed directly rather
+than carried in a `Codec(PgError)` wrapper, matching the blocking sibling's
+shape and `From<PgError>` flattening convention.
