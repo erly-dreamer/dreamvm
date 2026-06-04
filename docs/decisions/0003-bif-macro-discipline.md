@@ -85,6 +85,25 @@ restriction at v0.3 when the multi-threaded scheduler redesigns `ProcessTable`
 access (`Arc<Mutex<...>>` vs `RefCell` vs sharded). Locking the macro
 signature now would freeze a shape that has to change at v0.3 anyway.
 
+**v0.5 exception (added 2026-06-04): `dreamvm-bif-pg` exemption is
+permanent**, not deferred. The 5 hand-rolled BIF crates that completed
+the `#[bif]` migration this milestone (`dreamvm-bif-asn1` /
+`dreamvm-bif-crypto` / `dreamvm-bif-file` / `dreamvm-bif-ssl` /
+`dreamvm-bif-inet`) all use the free-function shim model the macro
+emits. `dreamvm-bif-pg` does not: pg BIFs are struct methods on
+`PgBifDispatch<A>` / `PgHostBifDispatch` carrying live async
+infrastructure (`Arc<PgScope>`, `PgHostHandle`, `Arc<AtomTable>`).
+The `#[bif]` macro generates free-function shims that explicitly
+reject `self` receivers, and the macro target requires a `BIF_REGISTRY`
+static which pg does not have (struct-dispatch is the correct ADR for
+stateful BIFs backed by live channels). Promoting pg's BIFs to the
+free-function shape would force the live infrastructure into a thread-
+local (or worse, a global) — the inverse of the scheduler-on-its-own-
+thread direction. The principled exemption stands: struct-dispatch is
+the right shape for stateful BIFs; the macro does not need to absorb
+it. Task #74 (`dreamvm-bif-pg macro migration`) closed by this
+amendment.
+
 ## What this does not say
 
 - The macro does not own BIF semantics. It owns the **wiring**.

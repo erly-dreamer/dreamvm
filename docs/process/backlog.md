@@ -288,22 +288,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   state-mutation + `DispatchStep`). Worth a real chunk; defer until
   the ProcessBif divergence forces it.
 
-- **Hand-rolled BIF crates -- 5 migrated + dreamvm-bif-pg exempt.**
-  dreamvm-bif-asn1 (014c5fa+1acc0e1), dreamvm-bif-crypto
-  (bfaa192), dreamvm-bif-file (a16a26f), dreamvm-bif-ssl
-  (7586242), dreamvm-bif-inet (93ea984) landed this session.
-  dreamvm-bif-pg is a principled exemption per ADR 0003: pg BIFs
-  are struct methods on `PgBifDispatch<A>` / `PgHostBifDispatch`
-  carrying live async infrastructure (`Arc<PgScope>`,
-  `PgHostHandle`, `Arc<AtomTable>`) -- the `#[bif]` macro
-  generates free-function shims that explicitly reject `self`
-  receivers, and the macro target requires a `BIF_REGISTRY` static
-  which pg does not have (struct-dispatch is the correct ADR for
-  stateful BIFs backed by live channels). Same reasoning as the
-  v0.2 amendment for `wants_process` BIFs that needed a macro
-  extension before they could be migrated; this is a known
-  exemption-class.
-
 ## Known issues (latent)
 
 Test infra glitches and design characteristics worth recording so
